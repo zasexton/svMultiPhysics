@@ -28,7 +28,10 @@
  * extrapolated to the constrained vertex. A fixed guard contract bounds graph
  * path length, reference-domain extrapolation, individual coefficients, and
  * row L1 amplification; a globally rooted candidate with no guarded proposal
- * fails closed.
+ * fails closed. When every rejected proposal left a guard (no inversion or
+ * empty-line failure on any rank), the failure is InadmissibleGeneratedGeometry,
+ * a limit of the generated geometry that a caller may retry like an exhausted
+ * root path.
  *
  * Current scope: nodal Lagrange H1 scalar or Product fields on
  * ISO-parametric meshes, i.e. the mesh nodes of every band cell carry the
@@ -44,12 +47,19 @@
  * emitted corner extensions would not be a partition of unity.
  *
  * Full-active cells are preferred roots. If a strict path guard would
- * reject an affine simplex P1 candidate, an authoritative LinearCorner cut
- * can instead supply a terminal basis with at least half of its uncut mass
- * norm. Every candidate support cell must reach this donor on material
- * faces within the guard. Each donor basis function must have connected
- * material support, and the component must contain a genuine full cell.
- * The selected donor remains a cut cell in geometry and integration reports.
+ * reject a candidate, a cut cell with an authoritative linear-corner cut can
+ * instead supply a terminal basis when its retained active part controls the
+ * whole cell basis: lambda_min(M_active, M_cell) of the field's Lagrange cell
+ * basis, of any element type and order, must reach
+ * SmallCutAggregationGuardOptions::minimum_cut_root_relative_mass (one half
+ * by default). The certificate is the smaller of the values for the
+ * represented cut subcells and for the installed cut-volume rule. Every
+ * candidate support cell must reach this donor on material faces within the
+ * guard. Each donor basis function must have connected material support, and
+ * the component must contain a genuine full cell. The best certified donor at
+ * each path length is proposed, nearest first, so a donor whose row leaves the
+ * extension guards passes the candidate to the next one. The proposed donors
+ * remain cut cells in geometry and integration reports.
  *
  * Under-aggregation policy: candidates without a reachable full-active root
  * are isolated cut ISLANDS — a routine geometric condition in breaking
@@ -216,6 +226,9 @@ struct SmallCutAggregationGuardOptions {
     Real maximum_reference_extrapolation_distance{4.0};
     Real maximum_absolute_coefficient{16.0};
     Real maximum_row_l1_norm{32.0};
+    /// Smallest relative mass lambda_min(M_active, M_cell) of the field's cell
+    /// basis that lets a cut cell serve as a certified root, in (0, 1].
+    Real minimum_cut_root_relative_mass{0.5};
     /// If no root proposal meets the guards, apply a homogeneous pin to the
     /// candidate and count it in the refresh report. By default the refresh fails.
     bool rootless_fallback{false};
@@ -596,7 +609,11 @@ struct SmallCutAggregationProlongationPatch {
     std::vector<GlobalIndex> slave_dofs{};
 };
 
-/** Conditioning of a partial affine P1 simplex used as a terminal aggregation root. */
+/**
+ * Conditioning of a cut cell used as a terminal aggregation root:
+ * minimum_relative_mass is lambda_min(M_active, M_cell) of the field's cell
+ * basis. The name is historical; any Lagrange element type qualifies.
+ */
 struct SmallCutAggregationSimplexRootSupport {
     GlobalIndex cell_gid{INVALID_GLOBAL_INDEX};
     Real retained_volume_fraction{0};

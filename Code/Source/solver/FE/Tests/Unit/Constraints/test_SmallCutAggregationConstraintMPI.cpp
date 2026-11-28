@@ -1340,7 +1340,9 @@ TEST(SmallCutAggregationConstraintMPI, ConditionedSimplexDonorUsesTheSameMateria
         const auto donor = std::find_if(report.conditioned_simplex_roots.begin(),
             report.conditioned_simplex_roots.end(), [&](const auto& c) { return c.cell_gid == row->root_cell_gid; });
         ASSERT_NE(donor, report.conditioned_simplex_roots.end());
-        EXPECT_NEAR(donor->minimum_relative_mass, 1.0 - 9.0 / 121.0, 2.0e-14);
+        // lambda_min(M_active, M_cell) of the triangle without the corner cut
+        // at edge ratio 1/11, by independent polygon integration.
+        EXPECT_NEAR(donor->minimum_relative_mass, 0.9370351243171834, 1.0e-12);
         std::array<Real, 3> constant_and_position{};
         for (const auto& entry : row->final_entries) {
             const auto& point = locations.at(entry.master_dof);
@@ -1373,6 +1375,165 @@ TEST(SmallCutAggregationConstraintMPI, ConditionedSimplexDonorUsesTheSameMateria
         root_owners.push_back(row->root_cell_owner_rank);
     }
     EXPECT_NE(root_owners[0], root_owners[1]);
+#else
+    GTEST_SKIP() << "requires the native mesh partitioner";
+#endif
+}
+
+TEST(SmallCutAggregationConstraintMPI, CertifiedCutRootsOfAnActiveColumnDoNotDependOnThePartition)
+{
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    int size, rank;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (size != 2) {
+        GTEST_SKIP() << "compares two block partitions of two ranks";
+    }
+    // A one-cell-wide active column over a full base below an inactive top:
+    // above y = 1 the x = 1 vertices lie 3/7 on the inactive side, so no
+    // cell above the base is full and the top candidates need certified cut
+    // roots (relative mass 0.5507) within the two-link guard.
+    constexpr auto side = geometry::CutIntegrationSide::Negative;
+    constexpr int rows = 6;
+    using Row = std::pair<std::array<Real, 2>, std::vector<std::pair<std::array<Real, 2>, Real>>>;
+    std::vector<std::vector<Row>> partitions;
+    for (const bool reverse : {false, true}) {
+        for (const Real extrapolation_limit : {Real{4}, Real{0.05}}) {
+            std::vector<real_t> coordinates;
+            std::vector<std::array<index_t, 3>> triangles;
+            for (index_t row = 0; row <= rows; ++row) {
+                coordinates.insert(coordinates.end(), {0, Real(row), 1, Real(row)});
+                if (row < rows) {
+                    const auto v = 2 * row;
+                    triangles.push_back({v, v + 1, v + 3});
+                    triangles.push_back({v, v + 3, v + 2});
+                }
+            }
+            if (reverse) {
+                std::reverse(triangles.begin(), triangles.end());
+            }
+            std::vector<index_t> vertices;
+            std::vector<offset_t> offsets{0};
+            for (const auto& triangle : triangles) {
+                vertices.insert(vertices.end(), triangle.begin(), triangle.end());
+                offsets.push_back(vertices.size());
+            }
+            CellShape shape{};
+            shape.family = CellFamily::Triangle;
+            shape.num_corners = 3;
+            shape.order = 1;
+            auto mesh = std::make_shared<Mesh>(MeshComm(MPI_COMM_WORLD));
+            mesh->build_from_arrays_global_and_partition(2, coordinates, offsets, vertices,
+                std::vector<CellShape>(triangles.size(), shape), PartitionHint::Cells, 6,
+                {{"partition_method", "block"}});
+            systems::FESystem system(mesh);
+            const auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+            const auto trace = system.addField({.name = "trace", .space = space});
+            const auto phi = system.addField({.name = "phi", .space = space});
+            system.addOperator("trace");
+            SmallCutAggregationGuardOptions guards;
+            guards.maximum_root_path_length = 2;
+            guards.maximum_reference_extrapolation_distance = extrapolation_limit;
+            system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+                trace, side, kInterfaceMarker, std::vector<int>{}, std::vector<GlobalIndex>{}, guards));
+            systems::SetupOptions options;
+            options.dof_options.my_rank = rank;
+            options.dof_options.world_size = size;
+            options.dof_options.mpi_comm = MPI_COMM_WORLD;
+            options.dof_options.global_numbering = dofs::GlobalNumberingMode::OwnerContiguous;
+            options.dof_options.ownership = dofs::OwnershipStrategy::LowestRank;
+            options.assembly_options.ghost_policy = assembly::GhostPolicy::ReverseScatter;
+            options.use_backend_row_ownership_for_assembly = true;
+            system.setup(options);
+            const auto& access = system.meshAccess();
+            std::vector<Real> values(access.numVertices());
+            std::map<GlobalIndex, std::array<Real, 2>> locations;
+            for (GlobalIndex vertex = 0; vertex < access.numVertices(); ++vertex) {
+                const auto x = access.getNodeCoordinates(vertex);
+                locations.emplace(vertexDof(system, trace, vertex), std::array<Real, 2>{x[0], x[1]});
+                values[vertex] = x[1] == rows ? Real{1}
+                                              : (x[1] <= 1 ? Real{-1} : (x[0] == 0 ? Real{-1} : Real{3} / Real{7}));
+            }
+            level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+            publishSimplexBand(system, phi, values, lifecycle, side, kInterfaceMarker);
+            if (extrapolation_limit < 1) {
+                // Every proposal leaves the extrapolation guard: inadmissible
+                // geometry on both ranks, not a structural failure.
+                bool inadmissible = false;
+                try {
+                    system.rebuildConstraintState();
+                } catch (const InadmissibleGeneratedGeometry&) {
+                    inadmissible = true;
+                } catch (const std::exception& error) {
+                    ADD_FAILURE() << "rank " << rank << " received a structural error: " << error.what();
+                }
+                EXPECT_TRUE(inadmissible) << "rank " << rank;
+                continue;
+            }
+            ASSERT_NO_THROW(system.rebuildConstraintState());
+            const auto reports = system.finalizedSmallCutAggregationProlongations();
+            ASSERT_EQ(reports.size(), 1u);
+            const auto& report = *reports.front();
+            EXPECT_FALSE(report.conditioned_simplex_roots.empty());
+            for (const auto& root : report.conditioned_simplex_roots) {
+                EXPECT_NEAR(root.minimum_relative_mass, 0.55072260556401942, 1.0e-12);
+            }
+            // Rows in physical terms: slave position, master positions and
+            // weights, gathered from both ranks and sorted.
+            std::vector<double> words;
+            for (const auto& row : report.rows) {
+                if (row.final_kind != SmallCutAggregationFinalRowKind::MasterBearing) {
+                    continue;
+                }
+                const auto slave = locations.find(row.slave_dof);
+                if (slave == locations.end()) {
+                    continue;
+                }
+                words.insert(words.end(), {slave->second[0], slave->second[1],
+                                           static_cast<double>(row.final_entries.size())});
+                for (const auto& entry : row.final_entries) {
+                    const auto master = locations.find(entry.master_dof);
+                    ASSERT_NE(master, locations.end());
+                    words.insert(words.end(), {master->second[0], master->second[1], entry.weight});
+                }
+            }
+            int local_count = static_cast<int>(words.size());
+            std::vector<int> counts(size);
+            MPI_Allgather(&local_count, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+            std::vector<int> displacements(size, 0);
+            for (int r = 1; r < size; ++r) {
+                displacements[r] = displacements[r - 1] + counts[r - 1];
+            }
+            std::vector<double> all(displacements.back() + counts.back());
+            MPI_Allgatherv(words.data(), local_count, MPI_DOUBLE, all.data(), counts.data(), displacements.data(),
+                           MPI_DOUBLE, MPI_COMM_WORLD);
+            std::vector<Row> parsed;
+            for (std::size_t i = 0; i < all.size();) {
+                Row row{{all[i], all[i + 1]}, {}};
+                const auto entries = static_cast<std::size_t>(all[i + 2]);
+                i += 3;
+                for (std::size_t e = 0; e < entries; ++e, i += 3) {
+                    row.second.push_back({{all[i], all[i + 1]}, all[i + 2]});
+                }
+                std::sort(row.second.begin(), row.second.end());
+                parsed.push_back(std::move(row));
+            }
+            std::sort(parsed.begin(), parsed.end());
+            parsed.erase(std::unique(parsed.begin(), parsed.end()), parsed.end());
+            EXPECT_FALSE(parsed.empty());
+            partitions.push_back(std::move(parsed));
+        }
+    }
+    ASSERT_EQ(partitions.size(), 2u);
+    ASSERT_EQ(partitions[0].size(), partitions[1].size());
+    for (std::size_t i = 0; i < partitions[0].size(); ++i) {
+        EXPECT_EQ(partitions[0][i].first, partitions[1][i].first);
+        ASSERT_EQ(partitions[0][i].second.size(), partitions[1][i].second.size());
+        for (std::size_t e = 0; e < partitions[0][i].second.size(); ++e) {
+            EXPECT_EQ(partitions[0][i].second[e].first, partitions[1][i].second[e].first);
+            EXPECT_NEAR(partitions[0][i].second[e].second, partitions[1][i].second[e].second, 1.0e-13);
+        }
+    }
 #else
     GTEST_SKIP() << "requires the native mesh partitioner";
 #endif

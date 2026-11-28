@@ -60,6 +60,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -2015,7 +2016,10 @@ TEST(SmallCutAggregationConstraint, BoundedSimplexDonorRequiresMaterialFacesAndM
         const auto certificate = std::find_if(report.conditioned_simplex_roots.begin(),
             report.conditioned_simplex_roots.end(), [](const auto& c) { return c.cell_gid == 3; });
         ASSERT_NE(certificate, report.conditioned_simplex_roots.end());
-        EXPECT_NEAR(certificate->minimum_relative_mass, 1.0 - 9.0 / 121.0, 2.0e-14);
+        // lambda_min(M_active, M_cell) of the P1 triangle without the corner
+        // cut at edge ratio 1/11, by independent polygon integration. The
+        // former bound 1 - 9/121 = 0.92562 was smaller.
+        EXPECT_NEAR(certificate->minimum_relative_mass, 0.9370351243171834, 1.0e-12);
         expectEntries(lineEntries(system, top), {{cellNodeDof(system, trace, 3, 0), -1},
                                                 {cellNodeDof(system, trace, 3, 2), 2}});
         // Same corner-sign topology, different mass. A prior conditioning
@@ -2061,7 +2065,9 @@ TEST(SmallCutAggregationConstraint, TetrahedralDonorKeepsTheAffineTraceAndCutMea
                                 [](const auto& root) { return root.cell_gid == 2; });
     ASSERT_NE(c, report.conditioned_simplex_roots.end());
     EXPECT_NEAR(c->retained_volume_fraction, 1.0 - 1.0 / 9261.0, 2.0e-14);
-    EXPECT_NEAR(c->minimum_relative_mass, 1.0 - 16.0 / 9261.0, 4.0e-14);
+    // lambda_min of the P1 tetrahedron without the corner cut at edge ratio
+    // 1/21, by independent integration; the former bound was 1 - 16/9261.
+    EXPECT_NEAR(c->minimum_relative_mass, 0.9984226806481347, 1.0e-12);
     expectEntries(lineEntries(system, top), {{cellNodeDof(system, trace, 2, 0), -1},
                                            {cellNodeDof(system, trace, 2, 3), 2}});
 #endif
@@ -2135,6 +2141,259 @@ TEST(SmallCutAggregationConstraint, ReachableFullRootPrecedesCloserConditionedSi
     EXPECT_EQ(row->root_distance, 4u);
     expectEntries(lineEntries(system, top), {{cellNodeDof(system, trace, 1, 0), -2},
                                             {cellNodeDof(system, trace, 1, 2), 3}});
+#endif
+}
+
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+/// Column of unit Q1 quads over [0,1]x[0,rows]: vertex v(i,j) = 2j + i and
+/// cell j = {v(0,j), v(1,j), v(1,j+1), v(0,j+1)}.
+std::shared_ptr<Mesh> buildQuadColumn(int rows)
+{
+    auto base = std::make_shared<MeshBase>();
+    std::vector<real_t> x_ref;
+    for (int j = 0; j <= rows; ++j) {
+        x_ref.insert(x_ref.end(), {0, static_cast<real_t>(j), 1, static_cast<real_t>(j)});
+    }
+    std::vector<offset_t> offsets{0};
+    std::vector<index_t> nodes;
+    for (index_t j = 0; j < rows; ++j) {
+        nodes.insert(nodes.end(), {2 * j, 2 * j + 1, 2 * j + 3, 2 * j + 2});
+        offsets.push_back(static_cast<offset_t>(nodes.size()));
+    }
+    CellShape shape{};
+    shape.family = CellFamily::Quad;
+    shape.num_corners = 4;
+    shape.order = 1;
+    base->build_from_arrays(2, x_ref, offsets, nodes, std::vector<CellShape>(static_cast<std::size_t>(rows), shape));
+    base->finalize();
+    return create_mesh(std::move(base));
+}
+
+/// Column of unit cubes over [0,1]x[0,rows]x[0,1], each split into the six
+/// positively oriented Kuhn tetrahedra along its (0,0,0)-(1,1,1) diagonal.
+std::shared_ptr<Mesh> buildKuhnTetrahedralColumn(int rows)
+{
+    const auto vertex = [](int i, int j, int k) { return static_cast<index_t>(4 * j + 2 * k + i); };
+    std::vector<real_t> x_ref;
+    for (int j = 0; j <= rows; ++j) {
+        for (int k = 0; k < 2; ++k) {
+            for (int i = 0; i < 2; ++i) {
+                x_ref.insert(x_ref.end(), {static_cast<real_t>(i), static_cast<real_t>(j), static_cast<real_t>(k)});
+            }
+        }
+    }
+    std::vector<offset_t> offsets{0};
+    std::vector<index_t> nodes;
+    std::array<int, 3> axes{0, 1, 2};
+    for (int j = 0; j < rows; ++j) {
+        std::sort(axes.begin(), axes.end());
+        do {
+            std::array<int, 3> corner{0, 0, 0};
+            std::array<index_t, 4> tet{};
+            std::array<std::array<real_t, 3>, 4> x{};
+            for (int step = 0; step <= 3; ++step) {
+                if (step > 0) {
+                    corner[axes[step - 1]] = 1;
+                }
+                tet[step] = vertex(corner[0], j + corner[1], corner[2]);
+                x[step] = {static_cast<real_t>(corner[0]), static_cast<real_t>(j + corner[1]),
+                           static_cast<real_t>(corner[2])};
+            }
+            const auto d = [&](int a, int c) { return x[a][c] - x[0][c]; };
+            const real_t volume = d(1, 0) * (d(2, 1) * d(3, 2) - d(2, 2) * d(3, 1)) -
+                                  d(1, 1) * (d(2, 0) * d(3, 2) - d(2, 2) * d(3, 0)) +
+                                  d(1, 2) * (d(2, 0) * d(3, 1) - d(2, 1) * d(3, 0));
+            if (volume < 0) {
+                std::swap(tet[2], tet[3]);
+            }
+            nodes.insert(nodes.end(), tet.begin(), tet.end());
+            offsets.push_back(static_cast<offset_t>(nodes.size()));
+        } while (std::next_permutation(axes.begin(), axes.end()));
+    }
+    CellShape shape{};
+    shape.family = CellFamily::Tetra;
+    shape.num_corners = 4;
+    shape.order = 1;
+    auto base = std::make_shared<MeshBase>();
+    base->build_from_arrays(3, x_ref, offsets, nodes, std::vector<CellShape>(offsets.size() - 1u, shape));
+    base->finalize();
+    return create_mesh(std::move(base));
+}
+
+/// Level-set values (negative active) of a one-cell-wide active column over
+/// an active base, below an inactive top: every vertex with y <= 1 is
+/// active; above it the x = 0 vertices are active and the x = 1 vertices lie
+/// delta on the inactive side; the top vertices are inactive. No cell above
+/// the first layer is fully active. This is the configuration of a sheet
+/// whose wall-side vertices are held just outside the active side.
+std::vector<Real> activeColumnValues(const assembly::IMeshAccess& mesh, Real delta, Real top)
+{
+    std::vector<Real> values(static_cast<std::size_t>(mesh.numVertices()));
+    for (GlobalIndex vertex = 0; vertex < mesh.numVertices(); ++vertex) {
+        const auto x = mesh.getNodeCoordinates(vertex);
+        values[static_cast<std::size_t>(vertex)] =
+            x[1] == top ? Real{1} : (x[1] <= 1 ? Real{-1} : (x[0] == 0 ? Real{-1} : delta));
+    }
+    return values;
+}
+
+/// Coordinates of every field DOF that is a mesh node.
+std::map<GlobalIndex, std::array<Real, 3>> fieldDofCoordinates(const systems::FESystem& system, FieldId field)
+{
+    std::map<GlobalIndex, std::array<Real, 3>> located;
+    const auto& mesh = system.meshAccess();
+    std::vector<GlobalIndex> nodes;
+    for (GlobalIndex cell = 0; cell < mesh.numCells(); ++cell) {
+        mesh.getCellNodes(cell, nodes);
+        for (std::size_t local = 0; local < nodes.size(); ++local) {
+            located.emplace(cellNodeDof(system, field, cell, local), mesh.getNodeCoordinates(nodes[local]));
+        }
+    }
+    return located;
+}
+#endif
+
+TEST(SmallCutAggregationConstraint, CertifiedCutRootsCarryAnActiveColumnWithoutFullCellsOnEveryElementType)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    // Exact relative masses lambda_min(M_active, M_cell), computed
+    // independently by exact polygon clipping and barycentric integration
+    // (the certificate is the smaller of the represented and the installed
+    // cut-rule values, so it may lie below these on cells whose installed
+    // rule is not exact for the mass):
+    //  - a P1 triangle without a corner cut at edge ratio 0.3 (f = 0.91):
+    //    0.55072260556401942, while the former bound 1 - 9(1 - f) = 0.19
+    //    certified nothing;
+    //  - a Q1 square restricted to x < 20/21 (the 1D P1 pencil on that
+    //    interval): 0.82272633828449104; quadrilaterals had no cut roots.
+    // The path guard is a few cells: three Kuhn tetrahedra cover a vertex
+    // star layer, so the tetrahedral column uses a longer guard.
+    struct Case {
+        ElementType type;
+        int order;
+        std::shared_ptr<Mesh> mesh;
+        Real delta;
+        Real column_relative_mass;
+        std::size_t path_guard;
+    };
+    constexpr int rows = 6;
+    const std::array<Case, 3> cases{{
+        {ElementType::Triangle3, 1, buildTriangleColumn(rows), Real{3} / Real{7}, Real{0.55072260556401942}, 2},
+        {ElementType::Quad4, 1, buildQuadColumn(rows), Real{0.05}, Real{0.82272633828449104}, 2},
+        {ElementType::Tetra4, 1, buildKuhnTetrahedralColumn(rows), Real{0.05}, Real{-1}, 6},
+    }};
+    constexpr auto side = geometry::CutIntegrationSide::Negative;
+    for (const auto& c : cases) {
+        SCOPED_TRACE("element type " + std::to_string(static_cast<int>(c.type)) + " order " + std::to_string(c.order));
+        systems::FESystem system(c.mesh);
+        const auto space = std::make_shared<spaces::H1Space>(c.type, c.order);
+        const auto trace = system.addField({.name = "trace", .space = space});
+        const auto phi = system.addField({.name = "phi", .space = space});
+        system.addOperator("trace");
+        SmallCutAggregationGuardOptions guards;
+        guards.maximum_root_path_length = c.path_guard;
+        system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+            trace, side, kInterfaceMarker, std::vector<int>{}, std::vector<GlobalIndex>{}, guards));
+        system.setup();
+        const auto values = activeColumnValues(system.meshAccess(), c.delta, rows);
+        level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+        publishLinearCornerBand(system, phi, values, lifecycle, side, kInterfaceMarker);
+        ASSERT_NO_THROW(system.rebuildConstraintState());
+        const auto reports = system.finalizedSmallCutAggregationProlongations();
+        ASSERT_EQ(reports.size(), 1u);
+        const auto& report = *reports.front();
+        ASSERT_FALSE(report.conditioned_simplex_roots.empty());
+        std::size_t column_roots = 0;
+        for (const auto& root : report.conditioned_simplex_roots) {
+            EXPECT_GE(root.minimum_relative_mass, guards.minimum_cut_root_relative_mass);
+            EXPECT_LE(root.minimum_relative_mass, 1.0);
+            if (c.column_relative_mass > 0) {
+                // The certificate never exceeds the exact value of the cell
+                // geometry; it equals it when the installed rule integrates
+                // the mass exactly (degree 2 suffices on P1 simplices).
+                EXPECT_LE(root.minimum_relative_mass, c.column_relative_mass + 1.0e-12);
+                const bool exact = std::abs(root.minimum_relative_mass - c.column_relative_mass) < 1.0e-12;
+                column_roots += exact ? 1u : 0u;
+            }
+        }
+        if (c.column_relative_mass > 0 && c.type == ElementType::Triangle3) {
+            EXPECT_GT(column_roots, 0u);
+        }
+        // Every extension row reproduces constants and the coordinates.
+        const auto located = fieldDofCoordinates(system, trace);
+        std::size_t rows_to_cut_roots = 0;
+        Real top = 0;
+        for (const auto& [dof, x] : located) {
+            top = std::max(top, x[1]);
+        }
+        bool top_row_rooted = false;
+        for (const auto& row : report.rows) {
+            if (row.final_kind != SmallCutAggregationFinalRowKind::MasterBearing) {
+                continue;
+            }
+            std::array<Real, 4> moments{};
+            for (const auto& entry : row.final_entries) {
+                const auto& x = located.at(entry.master_dof);
+                moments[0] += entry.weight;
+                for (int d = 0; d < 3; ++d) {
+                    moments[d + 1] += entry.weight * x[d];
+                }
+            }
+            const auto& slave = located.at(row.slave_dof);
+            EXPECT_NEAR(moments[0], 1, 1.0e-12);
+            for (int d = 0; d < 3; ++d) {
+                EXPECT_NEAR(moments[d + 1], slave[d], 1.0e-11);
+            }
+            const auto root = std::find_if(report.active_cells.begin(), report.active_cells.end(),
+                                           [&](const auto& cell) { return cell.cell_gid == row.root_cell_gid; });
+            ASSERT_NE(root, report.active_cells.end());
+            if (root->kind == SmallCutAggregationActiveCellKind::Cut) {
+                ++rows_to_cut_roots;
+                EXPECT_LE(row.root_distance, guards.maximum_root_path_length);
+            }
+            top_row_rooted = top_row_rooted || slave[1] == top;
+        }
+        EXPECT_GT(rows_to_cut_roots, 0u);
+        EXPECT_TRUE(top_row_rooted);
+    }
+#endif
+}
+
+TEST(SmallCutAggregationConstraint, CutRootRelativeMassThresholdIsAGuardOption)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    SmallCutAggregationGuardOptions invalid;
+    invalid.minimum_cut_root_relative_mass = 0;
+    EXPECT_FALSE(validSmallCutAggregationGuards(invalid));
+    invalid.minimum_cut_root_relative_mass = 1.5;
+    EXPECT_FALSE(validSmallCutAggregationGuards(invalid));
+    // The column cells certify 0.5507...; a stricter threshold leaves the
+    // top of the column without an admissible root.
+    for (const Real threshold : {Real{0.5}, Real{0.56}}) {
+        systems::FESystem system(buildTriangleColumn(6));
+        const auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+        const auto trace = system.addField({.name = "trace", .space = space});
+        const auto phi = system.addField({.name = "phi", .space = space});
+        system.addOperator("trace");
+        SmallCutAggregationGuardOptions guards;
+        guards.maximum_root_path_length = 2;
+        guards.minimum_cut_root_relative_mass = threshold;
+        ASSERT_TRUE(validSmallCutAggregationGuards(guards));
+        system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+            trace, geometry::CutIntegrationSide::Negative, kInterfaceMarker, std::vector<int>{},
+            std::vector<GlobalIndex>{}, guards));
+        system.setup();
+        level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+        publishLinearCornerBand(system, phi, activeColumnValues(system.meshAccess(), Real{3} / Real{7}, 6), lifecycle,
+                                geometry::CutIntegrationSide::Negative, kInterfaceMarker);
+        if (threshold == Real{0.5}) {
+            EXPECT_NO_THROW(system.rebuildConstraintState());
+        } else {
+            expectSimplexRootGuard(system);
+        }
+    }
 #endif
 }
 
@@ -2364,6 +2623,10 @@ TEST(SmallCutAggregationConstraint,
             EXPECT_NE(message.find("diagnostic=aggregation_no_root_inside_guards"),
                       std::string::npos)
                 << message;
+            // Every proposal left a row guard: a limit of the generated
+            // geometry that a smaller step can avoid, like an exhausted root
+            // path, so it is reported as inadmissible geometry.
+            EXPECT_NE(dynamic_cast<const InadmissibleGeneratedGeometry*>(&error), nullptr) << message;
             EXPECT_EQ(message.find("incomplete_distributed_aggregation_halo"),
                       std::string::npos)
                 << message;

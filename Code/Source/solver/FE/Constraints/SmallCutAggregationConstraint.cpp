@@ -24,8 +24,11 @@
 #include "Geometry/GeometryFrameUtils.h"
 #include "Geometry/MappingFactory.h"
 #include "Geometry/CutQuadratureMapping.h"
+#include "Geometry/LinearMapping.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "LevelSet/LevelSetRecordLabels.h"
+#include "Math/DenseLinearAlgebra.h"
+#include "Quadrature/QuadratureFactory.h"
 #include "Systems/FESystem.h"
 #include "Core/EnvironmentNames.h"
 
@@ -4954,6 +4957,7 @@ computeAggregationReuseInputs(
         guards.maximum_reference_extrapolation_distance));
     inputs.mixReal(static_cast<double>(guards.maximum_absolute_coefficient));
     inputs.mixReal(static_cast<double>(guards.maximum_row_l1_norm));
+    inputs.mixReal(static_cast<double>(guards.minimum_cut_root_relative_mass));
     inputs.mix(runtime_options.slave_all_cut ? 1u : 0u);
     inputs.mix(runtime_options.linear_extension ? 1u : 0u);
 
@@ -5769,31 +5773,251 @@ void buildActiveFeatureLedger(const AggregationCellGraph& graph,
         " covers every root path the guard admits (" + std::to_string(root_path_guard) + ").");
 }
 
-// The corner DOFs identify strictly material vertices. On an affine P1
-// simplex, a shared face containing such a vertex has positive material area
-// (length in 2D). A vertex that merely touches the interface is insufficient.
-struct MaterialSimplex {
+// A certified cut root is a cut cell whose retained active part controls every
+// function of the field's cell basis: the smallest generalized eigenvalue of
+// the active-part and whole-cell mass matrices, lambda_min(M_active, M_cell),
+// bounds ||v||^2 over the active part from below by lambda_min ||v||^2 over
+// the cell for all v in the cell basis span.  This is the conditioning that
+// a terminal aggregation root needs. It is defined for every Lagrange element
+// type, order and dimension, and it is formed wherever the cut supplies an
+// authoritative linear-corner decomposition with signed subcell values
+// (affine and multilinear triangles, quadrilaterals and tetrahedra today).
+//
+// The material vertices are the cell corners at which the level set lies
+// strictly on the active side.  A face containing such a corner carries
+// active material of positive measure; a corner that only touches the
+// interface does not.
+struct CertifiedCutRoot {
     SmallCutAggregationSimplexRootSupport conditioning{};
-    std::array<GlobalIndex, 4> material_vertices{
-        INVALID_GLOBAL_INDEX, INVALID_GLOBAL_INDEX, INVALID_GLOBAL_INDEX, INVALID_GLOBAL_INDEX};
+    std::vector<GlobalIndex> material_vertices{}; // sorted corner field DOFs
 };
-using MaterialSimplexMap = std::map<GlobalIndex, MaterialSimplex>;
+using CertifiedCutRootMap = std::map<GlobalIndex, CertifiedCutRoot>;
 
-// A supported donor requires an authoritative single affine cut of the parent.
-// Its source decomposition carries the signed values used by that very cut.
-// Missing/subdivided geometry cannot certify a donor or a material face.
-template <class RetainedFraction, class CornerDof>
-std::vector<std::int64_t> localMaterialSimplexWords(
+// Total polynomial degree of a Lagrange basis of the given order on the
+// corner topology of an element type (negative when it is not polynomial).
+[[nodiscard]] int lagrangeBasisTotalDegree(ElementType type, int order) noexcept
+{
+    switch (linearElementType(type)) {
+        case ElementType::Triangle3:
+        case ElementType::Tetra4: return order;
+        case ElementType::Quad4:
+        case ElementType::Wedge6: return 2 * order;
+        case ElementType::Hex8: return 3 * order;
+        default: return -1;
+    }
+}
+
+[[nodiscard]] ElementType unitSimplexType(int dimension) noexcept
+{
+    return dimension == 3 ? ElementType::Tetra4 : ElementType::Triangle3;
+}
+
+// Lower bound of the smallest eigenvalue of the symmetric pencil (A, B) with
+// B positive definite, both n x n row-major: eig(L^-1 A L^-T) with B = L L^T.
+// After the Jacobi sweeps every eigenvalue lies in a Gershgorin disc of the
+// nearly diagonal matrix, so (n - 1) times the largest remaining
+// off-diagonal entry and the reported tolerance are subtracted.
+[[nodiscard]] std::optional<Real> smallestGeneralizedEigenvalue(std::vector<Real> a,
+                                                                std::vector<Real> b,
+                                                                std::size_t n)
+{
+    for (std::size_t j = 0; j < n; ++j) {
+        Real diagonal = b[j * n + j];
+        for (std::size_t k = 0; k < j; ++k) {
+            diagonal -= b[j * n + k] * b[j * n + k];
+        }
+        if (!(diagonal > Real{0}) || !std::isfinite(diagonal)) {
+            return std::nullopt;
+        }
+        b[j * n + j] = std::sqrt(diagonal);
+        for (std::size_t i = j + 1; i < n; ++i) {
+            Real value = b[i * n + j];
+            for (std::size_t k = 0; k < j; ++k) {
+                value -= b[i * n + k] * b[j * n + k];
+            }
+            b[i * n + j] = value / b[j * n + j];
+        }
+    }
+    // A <- L^-1 A (forward substitution on each column), then A <- A L^-T.
+    for (std::size_t column = 0; column < n; ++column) {
+        for (std::size_t i = 0; i < n; ++i) {
+            Real value = a[i * n + column];
+            for (std::size_t k = 0; k < i; ++k) {
+                value -= b[i * n + k] * a[k * n + column];
+            }
+            a[i * n + column] = value / b[i * n + i];
+        }
+    }
+    for (std::size_t row = 0; row < n; ++row) {
+        for (std::size_t j = 0; j < n; ++j) {
+            Real value = a[row * n + j];
+            for (std::size_t k = 0; k < j; ++k) {
+                value -= a[row * n + k] * b[j * n + k];
+            }
+            a[row * n + j] = value / b[j * n + j];
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = i + 1; j < n; ++j) {
+            const Real mean = Real{0.5} * (a[i * n + j] + a[j * n + i]);
+            a[i * n + j] = mean;
+            a[j * n + i] = mean;
+        }
+    }
+    const auto bounds = math::dense_symmetric_eigenvalue_bounds(a, n, "aggregation root relative mass");
+    if (!bounds.converged || !std::isfinite(bounds.smallest_eigenvalue)) {
+        return std::nullopt;
+    }
+    return bounds.smallest_eigenvalue - static_cast<Real>(n > 0 ? n - 1 : 0) * bounds.maximum_off_diagonal -
+           bounds.tolerance;
+}
+
+// lambda_min(M_active, M_cell) of one cut cell for the field's cell basis.
+// M_active is formed twice: over the source subcells of the retained region
+// (the decomposition that also certifies its moments), with a rule exact for
+// the integrand degree, and with the installed cut-volume rule that assembly
+// uses.  The smaller value is certified, so neither an inexact installed
+// rule nor a decomposition that differs from it can overstate the control.
+// Both matrices carry |det J| of the cell map. The subcells must reproduce
+// the retained fraction; otherwise nothing is certified.
+[[nodiscard]] std::optional<Real> cutCellRelativeMass(const assembly::IMeshAccess& mesh,
+                                                      GlobalIndex cell,
+                                                      const basis::BasisFunction& basis,
+                                                      const interfaces::CutInterfaceVolumeRegion& region,
+                                                      Real retained_fraction,
+                                                      const geometry::CutQuadratureRule& installed_rule)
+{
+    if (installed_rule.frame != geometry::CutGeometryFrame::Reference || installed_rule.points.empty() ||
+        installed_rule.released_point_count != 0u) {
+        return std::nullopt;
+    }
+    const int dimension = mesh.dimension();
+    const auto type = mesh.getCellType(cell);
+    const int basis_degree = lagrangeBasisTotalDegree(type, basis.order());
+    const int geometry_degree = lagrangeBasisTotalDegree(type, std::max(1, mesh.getCellGeometryOrder(cell)));
+    if ((dimension != 2 && dimension != 3) || basis_degree < 0 || geometry_degree < 0) {
+        return std::nullopt;
+    }
+    const auto mapping = geometry::makeCutCellGeometryMapping(mesh, cell);
+    if (!mapping) {
+        return std::nullopt;
+    }
+    const bool affine = dynamic_cast<const geometry::LinearMapping*>(mapping.get()) != nullptr;
+    // A Jacobian entry of the cell map has total degree geometry_degree - 1.
+    const int determinant_degree = affine ? 0 : dimension * (geometry_degree - 1);
+    const int order = 2 * basis_degree + determinant_degree;
+    const auto n = static_cast<std::size_t>(basis.size());
+    std::vector<Real> values;
+    const auto accumulate = [&](std::vector<Real>& matrix, const math::Vector<Real, 3>& xi, Real weight) {
+        const Real determinant = std::abs(mapping->jacobian_determinant(xi));
+        if (!std::isfinite(determinant) || !(determinant > Real{0})) {
+            return false;
+        }
+        basis.evaluate_values(xi, values);
+        if (values.size() != n) {
+            return false;
+        }
+        const Real w = weight * determinant;
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = i; j < n; ++j) {
+                matrix[i * n + j] += w * values[i] * values[j];
+            }
+        }
+        return true;
+    };
+    std::vector<Real> cell_mass(n * n, Real{0});
+    const auto cell_rule = quadrature::QuadratureFactory::create_pinned(type, order);
+    Real reference_cell_measure = 0;
+    for (std::size_t q = 0; q < cell_rule->num_points(); ++q) {
+        reference_cell_measure += cell_rule->weight(q);
+        if (!accumulate(cell_mass, cell_rule->point(q), cell_rule->weight(q))) {
+            return std::nullopt;
+        }
+    }
+    std::vector<Real> active_mass(n * n, Real{0});
+    const auto subcell_rule = quadrature::QuadratureFactory::create_pinned(unitSimplexType(dimension), order);
+    Real reference_active_measure = 0;
+    for (const auto& subcell : region.reference_subcells) {
+        if (subcell.vertex_count != static_cast<std::uint8_t>(dimension + 1) || subcell.measure_scale != Real{1}) {
+            return std::nullopt;
+        }
+        std::array<std::array<Real, 3>, 3> edges{};
+        for (int k = 0; k < dimension; ++k) {
+            for (int c = 0; c < 3; ++c) {
+                edges[k][c] = subcell.vertices[k + 1][c] - subcell.vertices[0][c];
+            }
+        }
+        const Real volume_scale = std::abs(
+            dimension == 2 ? edges[0][0] * edges[1][1] - edges[0][1] * edges[1][0]
+                           : edges[0][0] * (edges[1][1] * edges[2][2] - edges[1][2] * edges[2][1]) -
+                                 edges[0][1] * (edges[1][0] * edges[2][2] - edges[1][2] * edges[2][0]) +
+                                 edges[0][2] * (edges[1][0] * edges[2][1] - edges[1][1] * edges[2][0]));
+        for (std::size_t q = 0; q < subcell_rule->num_points(); ++q) {
+            const auto x = subcell_rule->point(q);
+            math::Vector<Real, 3> xi{};
+            for (int c = 0; c < 3; ++c) {
+                xi[c] = subcell.vertices[0][c];
+                for (int k = 0; k < dimension; ++k) {
+                    xi[c] += x[k] * edges[k][c];
+                }
+            }
+            const Real weight = subcell_rule->weight(q) * volume_scale;
+            reference_active_measure += weight;
+            if (!accumulate(active_mass, xi, weight)) {
+                return std::nullopt;
+            }
+        }
+    }
+    // The subcells must reproduce the region's reference fraction, which on
+    // an affine cell is also the retained physical fraction.
+    const Real subcell_fraction = reference_active_measure / reference_cell_measure;
+    if (!(std::abs(subcell_fraction - region.volume_fraction) <= Real{1.0e-10}) ||
+        (affine && !(std::abs(subcell_fraction - retained_fraction) <= Real{1.0e-10}))) {
+        return std::nullopt;
+    }
+    std::vector<Real> installed_mass(n * n, Real{0});
+    for (const auto& point : installed_rule.points) {
+        math::Vector<Real, 3> xi{};
+        for (int c = 0; c < 3; ++c) {
+            xi[c] = point.point[c];
+        }
+        if (!std::isfinite(point.weight) || !(point.weight > Real{0}) ||
+            !accumulate(installed_mass, xi, point.weight)) {
+            return std::nullopt;
+        }
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            cell_mass[i * n + j] = cell_mass[j * n + i];
+            active_mass[i * n + j] = active_mass[j * n + i];
+            installed_mass[i * n + j] = installed_mass[j * n + i];
+        }
+    }
+    const auto represented = smallestGeneralizedEigenvalue(std::move(active_mass), cell_mass, n);
+    const auto installed = smallestGeneralizedEigenvalue(std::move(installed_mass), std::move(cell_mass), n);
+    if (!represented || !installed) {
+        return std::nullopt;
+    }
+    return std::min(*represented, *installed);
+}
+
+// A supported donor requires an authoritative single linear-corner cut of the
+// parent.  Its source decomposition carries the signed values used by that
+// very cut.  Missing or subdivided geometry cannot certify a donor or a
+// material face.  Records: [cell, fraction, relative mass, count, corners...].
+template <class RetainedFraction, class RetainedRule, class CornerDof>
+std::vector<std::int64_t> localCertifiedCutRootWords(
     const assembly::CutIntegrationContext& context,
     const assembly::IMeshAccess& mesh,
     const basis::BasisFunction& field_basis,
     int marker,
     geometry::CutIntegrationSide side,
     const RetainedFraction& retained_fraction,
+    const RetainedRule& retained_rule,
     const CornerDof& corner_dof)
 {
     std::vector<std::int64_t> words;
-    if (field_basis.order() != 1 || field_basis.basis_type() != BasisType::Lagrange) {
+    if (field_basis.order() < 1 || field_basis.basis_type() != BasisType::Lagrange) {
         return words;
     }
     for (const auto& snapshot : context.levelSetGeometrySnapshots()) {
@@ -5817,62 +6041,65 @@ std::vector<std::int64_t> localMaterialSimplexWords(
                 continue;
             }
             const auto type = mesh.getCellType(cell);
-            if ((type != ElementType::Triangle3 && type != ElementType::Tetra4) ||
-                mesh.getCellGeometryOrder(cell) != 1 || field_basis.element_type() != type) {
+            if (linearElementType(field_basis.element_type()) != linearElementType(type)) {
                 continue;
             }
             const auto fraction = retained_fraction(region);
             if (!fraction || !std::isfinite(*fraction) || *fraction <= 0 || *fraction > 1) {
                 continue;
             }
-            const auto n = type == ElementType::Triangle3 ? 3u : 4u;
-            MaterialSimplex simplex;
+            const auto corners = elements::ReferenceElement::shared(linearElementType(type)).num_nodes();
+            std::vector<GlobalIndex> material;
             bool certified = true;
             for (const auto& subcell : region.reference_subcells) {
-                if (!subcell.has_represented_signed_values || subcell.vertex_count != n) {
+                if (!subcell.has_represented_signed_values || subcell.vertex_count == 0u ||
+                    subcell.vertex_count > subcell.vertices.size()) {
                     certified = false;
                     break;
                 }
-                for (std::size_t vertex = 0; vertex < n; ++vertex) {
+                for (std::size_t vertex = 0; vertex < subcell.vertex_count; ++vertex) {
                     const auto signed_value = subcell.represented_signed_values[vertex];
                     const bool interior = side == geometry::CutIntegrationSide::Negative
                         ? signed_value < 0 : signed_value > 0;
                     if (!interior) {
                         continue;
                     }
-                    for (std::size_t i = 0; i < n; ++i) {
+                    for (std::size_t i = 0; i < corners; ++i) {
                         const auto x = basis::ReferenceNodeLayout::get_node_coords(type, i);
                         const auto& y = subcell.vertices[vertex];
                         if (x[0] == y[0] && x[1] == y[1] && x[2] == y[2]) {
-                            simplex.material_vertices[i] = corner_dof(cell, i);
+                            if (const auto dof = corner_dof(cell, i); dof >= 0) {
+                                material.push_back(dof);
+                            }
                         }
                     }
                 }
             }
-            if (!certified ||
-                std::none_of(simplex.material_vertices.begin(), simplex.material_vertices.end(),
-                             [](GlobalIndex vertex) { return vertex >= 0; })) {
+            std::sort(material.begin(), material.end());
+            material.erase(std::unique(material.begin(), material.end()), material.end());
+            if (!certified || material.empty()) {
                 continue;
             }
-            // M = V (I + 11^T) / [n(n+1)]. On the parent simplex the
-            // maximum of N^T M^-1 N is n^2/V (at a vertex). Removing
-            // fraction e can therefore remove at most n^2 e of any P1
-            // mass norm. Its affine stiffness retains exactly fraction f.
-            const Real lower_bound = std::nextafter(
-                std::fma(-Real(n * n), Real{1} - *fraction, Real{1}),
-                -std::numeric_limits<Real>::infinity());
-            std::sort(simplex.material_vertices.begin(), simplex.material_vertices.end());
+            const auto* rule = retained_rule(region);
+            if (rule == nullptr) {
+                continue;
+            }
+            const auto relative_mass =
+                cutCellRelativeMass(mesh, static_cast<GlobalIndex>(cell), field_basis, region, *fraction, *rule);
+            if (!relative_mass || !std::isfinite(*relative_mass)) {
+                continue;
+            }
             words.push_back(region.parent_cell_global_id);
             words.push_back(std::bit_cast<std::int64_t>(static_cast<double>(*fraction)));
-            words.push_back(std::bit_cast<std::int64_t>(static_cast<double>(lower_bound)));
-            words.insert(words.end(), simplex.material_vertices.begin(), simplex.material_vertices.end());
+            words.push_back(std::bit_cast<std::int64_t>(static_cast<double>(*relative_mass)));
+            words.push_back(static_cast<std::int64_t>(material.size()));
+            words.insert(words.end(), material.begin(), material.end());
         }
     }
     return words;
 }
 
-MaterialSimplexMap gatherMaterialSimplexSupport(const systems::FESystem& system,
-                                                 std::vector<std::int64_t> local)
+CertifiedCutRootMap gatherCertifiedCutRoots(const systems::FESystem& system, std::vector<std::int64_t> local)
 {
 #if FE_HAS_MPI
     int initialized = 0;
@@ -5886,23 +6113,26 @@ MaterialSimplexMap gatherMaterialSimplexSupport(const systems::FESystem& system,
         }
     }
 #endif
-    constexpr std::size_t stride = 7; // physical cell, fraction, bound, four corner DOFs
-    if (local.size() % stride != 0) {
-        throw std::logic_error("SmallCutAggregationConstraint: malformed material simplex support");
-    }
-    MaterialSimplexMap support;
-    for (std::size_t i = 0; i < local.size(); i += stride) {
-        MaterialSimplex cell;
+    CertifiedCutRootMap support;
+    for (std::size_t i = 0; i < local.size();) {
+        if (local.size() - i < 4u || local[i + 3] < 0 ||
+            static_cast<std::uint64_t>(local[i + 3]) > local.size() - i - 4u) {
+            throw std::logic_error("SmallCutAggregationConstraint: malformed certified cut root support");
+        }
+        CertifiedCutRoot cell;
         cell.conditioning.cell_gid = local[i];
         cell.conditioning.retained_volume_fraction = std::bit_cast<double>(local[i + 1]);
         cell.conditioning.minimum_relative_mass = std::bit_cast<double>(local[i + 2]);
-        std::copy_n(local.begin() + i + 3, cell.material_vertices.size(), cell.material_vertices.begin());
+        const auto count = static_cast<std::size_t>(local[i + 3]);
+        cell.material_vertices.assign(local.begin() + static_cast<std::ptrdiff_t>(i + 4),
+                                      local.begin() + static_cast<std::ptrdiff_t>(i + 4 + count));
         const auto [it, added] = support.try_emplace(local[i], cell);
         if (!added && (it->second.conditioning != cell.conditioning ||
                        it->second.material_vertices != cell.material_vertices)) {
             throw std::runtime_error("SmallCutAggregationConstraint: inconsistent distributed "
-                                     "material simplex support");
+                                     "certified cut root support");
         }
+        i += 4u + count;
     }
     return support;
 }
@@ -5927,17 +6157,18 @@ using ConditionedRoots = std::map<GlobalIndex, SmallCutAggregationSimplexRootSup
         " maximum_allowed_path=" + std::to_string(limit) + ": " + hint + ".");
 }
 
-ConditionedRoots resolveGuardedSimplexRoots(const AggregationCellGraph& graph,
-                                           const MaterialSimplexMap& support,
-                                           GlobalCandidateMap& candidates,
-                                           CandidateRootTraversal& traversal,
-                                           std::size_t limit,
-                                           const char* rootless_hint)
+ConditionedRoots resolveCertifiedCutRoots(const AggregationCellGraph& graph,
+                                         const CertifiedCutRootMap& support,
+                                         GlobalCandidateMap& candidates,
+                                         CandidateRootTraversal& traversal,
+                                         std::size_t limit,
+                                         Real minimum_relative_mass,
+                                         const char* rootless_hint)
 {
     ConditionedRoots selected;
     std::set<GlobalIndex> anchor_dofs;
     std::map<GlobalIndex, std::size_t> star_sizes;
-    std::vector<const MaterialSimplex*> cut(graph.cells.size(), nullptr);
+    std::vector<const CertifiedCutRoot*> cut(graph.cells.size(), nullptr);
     for (std::size_t cell = 0; cell < graph.cells.size(); ++cell) {
         if (!graph.klass[cell].full_active && !graph.klass[cell].cut) {
             continue;
@@ -6053,34 +6284,45 @@ ConditionedRoots resolveGuardedSimplexRoots(const AggregationCellGraph& graph,
                 }
             }
         }
-        std::optional<GlobalRootCandidate> best;
+        // The best conditioned certified root at each path length within the
+        // guard, nearest first. The rank that holds a root checks its row
+        // guards later, and a root whose extension leaves them passes the
+        // candidate to the next path length, as for full roots. One root per
+        // length keeps the (distance, physical cell) order of that final
+        // choice equal to this (distance, -mass, physical cell) order.
         const auto ordering = [&](const GlobalRootCandidate& root) {
             return std::tuple{root.distance, -cut[root.cell]->conditioning.minimum_relative_mass,
                               graph.physical_gid[root.cell]};
         };
+        std::vector<GlobalRootCandidate> roots;
         for (const auto& [cell, distance] : common) {
             if (!cut[cell] || !reaches_full_cell[cell] ||
-                cut[cell]->conditioning.minimum_relative_mass < Real{0.5} ||
+                cut[cell]->conditioning.minimum_relative_mass < minimum_relative_mass ||
                 !has_connected_anchor_support(cell)) {
                 continue;
             }
-            const GlobalRootCandidate candidate{cell, distance};
-            if (!best || ordering(candidate) < ordering(*best)) {
-                best = candidate;
-            }
+            roots.push_back(GlobalRootCandidate{cell, distance});
         }
+        std::sort(roots.begin(), roots.end(),
+                  [&](const auto& a, const auto& b) { return ordering(a) < ordering(b); });
+        roots.erase(std::unique(roots.begin(), roots.end(),
+                                [](const auto& a, const auto& b) { return a.distance == b.distance; }),
+                    roots.end());
+        const auto best = roots.empty() ? std::optional<GlobalRootCandidate>{} : roots.front();
         if (!best) {
             throwExhaustedRootPath(dof, limit, rootless_hint);
         }
         candidates.at(dof).globally_rooted = true;
-        traversal.roots_by_candidate[dof] = {*best};
         traversal.maximum_observed_root_path =
             std::max(traversal.maximum_observed_root_path, best->distance);
-        selected.emplace(graph.physical_gid[best->cell], cut[best->cell]->conditioning);
-        const auto& key = graph.cells.key(best->cell);
-        anchor_dofs.insert(key.begin(), key.end());
+        for (const auto& root : roots) {
+            selected.emplace(graph.physical_gid[root.cell], cut[root.cell]->conditioning);
+            const auto& key = graph.cells.key(root.cell);
+            anchor_dofs.insert(key.begin(), key.end());
+        }
+        traversal.roots_by_candidate[dof] = std::move(roots);
     }
-    // The certified simplex carries its nodal basis independently. All other
+    // A certified root carries its nodal basis independently. All other
     // candidates which already had a full root keep the original selection.
     for (const auto dof : anchor_dofs) {
         candidates.erase(dof);
@@ -6352,7 +6594,9 @@ bool validSmallCutAggregationGuards(
         std::isfinite(guards.maximum_absolute_coefficient) &&
         guards.maximum_row_l1_norm >= Real{1.0} &&
         std::isfinite(guards.maximum_row_l1_norm) &&
-        guards.maximum_row_l1_norm >= guards.maximum_absolute_coefficient;
+        guards.maximum_row_l1_norm >= guards.maximum_absolute_coefficient &&
+        guards.minimum_cut_root_relative_mass > Real{0.0} &&
+        guards.minimum_cut_root_relative_mass <= Real{1.0};
 }
 
 SmallCutAggregationConstraint::SmallCutAggregationConstraint(
@@ -6598,14 +6842,15 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                           MPI_UINT64_T,
                           MPI_MAX,
                           comm);
-            const std::array<double, 3> local_guard_values{{
+            const std::array<double, 4> local_guard_values{{
                 static_cast<double>(
                     guards_.maximum_reference_extrapolation_distance),
                 static_cast<double>(guards_.maximum_absolute_coefficient),
                 static_cast<double>(guards_.maximum_row_l1_norm),
+                static_cast<double>(guards_.minimum_cut_root_relative_mass),
             }};
-            std::array<double, 3> minimum_guard_values{};
-            std::array<double, 3> maximum_guard_values{};
+            std::array<double, 4> minimum_guard_values{};
+            std::array<double, 4> maximum_guard_values{};
             MPI_Allreduce(local_guard_values.data(),
                           minimum_guard_values.data(),
                           static_cast<int>(local_guard_values.size()),
@@ -9932,7 +10177,7 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
         std::exception_ptr error;
         try {
             std::vector<GlobalIndex> nodes;
-            words = localMaterialSimplexWords(
+            words = localCertifiedCutRootWords(
                 *cut_context, mesh, field_basis, interface_marker_, active_side_,
                 [&](const interfaces::CutInterfaceVolumeRegion& region) -> std::optional<Real> {
                     const auto measure = local_active_cell_measures.find(region.parent_cell);
@@ -9942,12 +10187,39 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                     }
                     const Real parent = geometry::physicalCellMeasureFromMapping(mesh, region.parent_cell);
                     const Real fraction = measure->second.physical_volume / parent;
-                    // Parent and cut rules integrate the same constant Jacobian.
-                    if (!std::isfinite(fraction) || std::abs(fraction - region.volume_fraction) >
+                    if (!std::isfinite(fraction)) {
+                        return std::nullopt;
+                    }
+                    // Parent and cut rules of an affine cell integrate the
+                    // same constant Jacobian, so its reference fraction is
+                    // the physical one; a multilinear or curved cell keeps
+                    // its physical fraction.
+                    const auto map = geometry::makeCutCellGeometryMapping(mesh, region.parent_cell);
+                    if (dynamic_cast<const geometry::LinearMapping*>(map.get()) == nullptr) {
+                        return fraction;
+                    }
+                    if (std::abs(fraction - region.volume_fraction) >
                         Real{128} * std::numeric_limits<Real>::epsilon()) {
                         return std::nullopt;
                     }
                     return std::min(fraction, region.volume_fraction);
+                },
+                [&](const interfaces::CutInterfaceVolumeRegion& region) -> const geometry::CutQuadratureRule* {
+                    const auto& rules = cut_context->volumeRules();
+                    const auto& metadata = cut_context->metadata();
+                    for (const auto index :
+                         cut_context->generatedVolumeRuleIndicesForMarkerAndSide(interface_marker_, active_side_)) {
+                        if (index >= rules.size() || index >= metadata.size()) {
+                            continue;
+                        }
+                        const auto& meta = metadata[index];
+                        const auto rule_cell = meta.cell >= 0 ? meta.cell : meta.parent_entity;
+                        if (rule_cell == region.parent_cell && !rules[index].full_cell_equivalent &&
+                            rules[index].provenance.cut_topology_revision == region.stable_id) {
+                            return &rules[index];
+                        }
+                    }
+                    return nullptr;
                 },
                 [&](GlobalIndex cell, std::size_t corner) {
                     mesh.getCellNodes(cell, nodes);
@@ -9959,9 +10231,10 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
         }
         coordinateLocalPhaseFailure(error, "partial_simplex_root_support");
         try {
-            const auto material = gatherMaterialSimplexSupport(system, std::move(words));
-            conditioned_simplex_roots = resolveGuardedSimplexRoots(
+            const auto material = gatherCertifiedCutRoots(system, std::move(words));
+            conditioned_simplex_roots = resolveCertifiedCutRoots(
                 graph, material, global_candidates, traversal, guards_.maximum_root_path_length,
+                guards_.minimum_cut_root_relative_mass,
                 level_set::levelSetRecordLabels(system).aggregation_rootless_hint);
             // An existing tie could extend a donor to masters outside its
             // certified support. Prescribed values restrict its tangent space.
@@ -10221,6 +10494,16 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                             .value("outcome", note.outcome);
                     }
                     logRecord(detail);
+                }
+                // Every failed proposal left a row guard: an admissibility
+                // limit of the generated geometry, retryable like an
+                // exhausted root path. Inversion failures and other empty
+                // lines remain machinery failures. A row-guard rejection is
+                // also counted as an empty line.
+                if (communicator_root_proposal_failures ==
+                    communicator_extrapolation_guard_rejections +
+                        2u * communicator_line_guard_rejections) {
+                    throw InadmissibleGeneratedGeometry(message);
                 }
             }
             throw;
@@ -11771,6 +12054,11 @@ buildProlongationReport(
             static_cast<double>(
                 report->guards.maximum_row_l1_norm)));
     aggregationDigestMix(
+        digest,
+        aggregationDigestReal(
+            static_cast<double>(
+                report->guards.minimum_cut_root_relative_mass)));
+    aggregationDigestMix(
         digest, static_cast<std::uint64_t>(report->rows.size()));
     for (const auto& row : report->rows) {
         aggregationDigestMix(
@@ -12071,6 +12359,8 @@ bool smallCutAggregationProlongationReportsBitwiseEqual(
         !sameFloatBits(lg.maximum_absolute_coefficient,
                        rg.maximum_absolute_coefficient) ||
         !sameFloatBits(lg.maximum_row_l1_norm, rg.maximum_row_l1_norm) ||
+        !sameFloatBits(lg.minimum_cut_root_relative_mass,
+                       rg.minimum_cut_root_relative_mass) ||
         lg.rootless_fallback != rg.rootless_fallback ||
         lr.local_rank != rr.local_rank ||
         lr.communicator_size != rr.communicator_size ||
