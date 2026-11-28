@@ -1564,45 +1564,63 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             cells[c], transported_level_set, isovalue, geometry_tolerance, minimum_fraction);
     }
 
-    // ---- vanished compact components (LevelSetComponentHandoffOptions) ------
+    // ---- vanished or new compact components (LevelSetComponentHandoffOptions)
     // A donor had a cut before the step and has none at the transported
-    // endpoint on any rank. Its nodes keep their values; the nearest
-    // surviving component takes its volume in addition to its own budget.
+    // endpoint on any rank, or had none before and has one at the endpoint.
+    // Its nodes keep their values; the nearest other component takes the
+    // difference between its budget and its volume change in addition to its
+    // own budget.
     std::vector<char> donor(component.count, 0);
     std::vector<long long> recipient_of(component.count, -1);
     std::vector<char> donor_node(n, 0);
+    // A node on the cut edges of a donor (possibly shared with another
+    // component): it keeps its transported value, wall trace included.
+    std::vector<char> donor_member(n, 0);
     std::vector<Real> received(component.count, 0);
     bool any_donor = false;
     if (handoff && handoff->enabled && component.count > 1u) {
         const std::size_t count = component.count;
         // Per label: previous cut, transported cut, transported negative and
-        // positive measure.
-        std::vector<Real> presence(4u * count, 0);
+        // positive measure, previous negative and positive measure.
+        constexpr std::size_t kPresence = 6u;
+        std::vector<Real> presence(kPresence * count, 0);
+        std::vector<Real> transported_fraction(cells.size(), 0);
         for (std::size_t c = 0; c < cells.size(); ++c) {
             const auto label = component.cell[c];
             if (label < 0) continue;
-            Real fraction = 0;
+            Real& fraction = transported_fraction[c];
             (void)cutClass(cells[c], transported_level_set, isovalue, geometry_tolerance, minimum_fraction,
                            &fraction);
-            Real* p = &presence[4u * static_cast<std::size_t>(label)];
+            Real* p = &presence[kPresence * static_cast<std::size_t>(label)];
             p[0] = std::max(p[0], cells[c].previous_has_surface ? Real{1} : Real{0});
             p[1] = std::max(p[1], hasCutSurface(transported_cut_class[c]) ? Real{1} : Real{0});
             p[2] = std::max(p[2], fraction > 0 ? Real{1} : Real{0});
             p[3] = std::max(p[3], fraction < 1 ? Real{1} : Real{0});
+            p[4] = std::max(p[4], cells[c].previous_fraction > 0 ? Real{1} : Real{0});
+            p[5] = std::max(p[5], cells[c].previous_fraction < 1 ? Real{1} : Real{0});
         }
         maxInPlace(context, presence);
-        std::vector<char> candidate(count, 0), erased_negative(count, 0);
+        // erased_negative: the side whose region disappears (vanished) or
+        // appears (new, then `born` is set).
+        std::vector<char> candidate(count, 0), erased_negative(count, 0), born(count, 0);
         bool any_candidate = false;
         for (std::size_t c = 0; c < count; ++c) {
-            const Real* p = &presence[4u * c];
+            const Real* p = &presence[kPresence * c];
             if (p[0] > 0 && !(p[1] > 0) && ((p[2] > 0) != (p[3] > 0))) {
                 candidate[c] = 1;
                 erased_negative[c] = p[3] > 0;
                 any_candidate = true;
+            } else if (!(p[0] > 0) && p[1] > 0 && ((p[4] > 0) != (p[5] > 0))) {
+                candidate[c] = 1;
+                born[c] = 1;
+                erased_negative[c] = p[5] > 0;
+                any_candidate = true;
             }
         }
+
         if (any_candidate) {
             const auto previous_negative = [&](std::size_t i) { return previous_level_set[i] - isovalue < 0; };
+            const auto transported_negative = [&](std::size_t i) { return transported_level_set[i] - isovalue < 0; };
             const auto crossing = [&](const SimplexCell& cell, int a, int b, std::span<const Real> phi) {
                 const Real va = phi[cell.dof[a]] - isovalue;
                 const Real vb = phi[cell.dof[b]] - isovalue;
@@ -1636,10 +1654,16 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const auto& cell = cells[c];
                 const auto d = static_cast<std::size_t>(label);
                 const bool negative_side = erased_negative[d];
+                // The region that disappears (its previous measure) or appears
+                // (its transported measure), with its vertices and cut points.
+                const Real fraction = born[d] ? transported_fraction[c] : cell.previous_fraction;
+                const auto& phi = born[d] ? transported_level_set : previous_level_set;
+                const auto on_side = [&](std::size_t i) {
+                    return (born[d] ? transported_negative(i) : previous_negative(i)) == negative_side;
+                };
                 erased_records.insert(erased_records.end(),
                                       {static_cast<Real>(label), static_cast<Real>(mesh.getCellGlobalId(cell.id)),
-                                       cell.measure * (negative_side ? cell.previous_fraction
-                                                                     : Real{1} - cell.previous_fraction)});
+                                       cell.measure * (negative_side ? fraction : Real{1} - fraction)});
                 extent[2u * d] = std::max(extent[2u * d], -std::pow(cell.measure, Real{1} / dimension));
                 const auto append = [&](const Point& x) {
                     local_points.insert(local_points.end(), {static_cast<Real>(label), x[0], x[1], x[2]});
@@ -1647,10 +1671,10 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 for (int a = 0; a < cell.corners; ++a) {
                     const auto i = cell.dof[a];
                     if (swept_outside[i] > 0) extent[2u * d + 1u] = 1;
-                    if (previous_negative(i) == negative_side) append(cell.x[a]);
+                    if (on_side(i)) append(cell.x[a]);
                     for (int b = a + 1; b < cell.corners; ++b) {
-                        if (previous_negative(i) != previous_negative(cell.dof[b])) {
-                            append(crossing(cell, a, b, previous_level_set));
+                        if (on_side(i) != on_side(cell.dof[b])) {
+                            append(crossing(cell, a, b, phi));
                         }
                     }
                 }
@@ -1741,13 +1765,17 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const auto label = component.node[i];
                 if (label < 0) continue;
                 bool all_donors = donor[static_cast<std::size_t>(label)] != 0;
+                bool any_donor_label = all_donors;
                 if (component.shared[i]) {
                     for (auto it = component.splits.lower_bound({i, -1});
                          it != component.splits.end() && it->first.first == i; ++it) {
-                        all_donors = all_donors && donor[static_cast<std::size_t>(it->first.second)] != 0;
+                        const bool is_donor = donor[static_cast<std::size_t>(it->first.second)] != 0;
+                        all_donors = all_donors && is_donor;
+                        any_donor_label = any_donor_label || is_donor;
                     }
                 }
                 donor_node[i] = all_donors ? 1 : 0;
+                donor_member[i] = any_donor_label ? 1 : 0;
             }
         }
     }
@@ -2077,7 +2105,9 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         }
         for (std::size_t i = 0; i < n; ++i) {
             gbar[i] = Real{0.5} * (previous.g[i] + current.g[i]);
-            delta[i] = wall_delta[i];
+            // A donor's nodes keep their transported values, wall traces
+            // included, so that its budget and the transfer stay fixed.
+            delta[i] = any_donor && donor_member[i] ? Real{0} : wall_delta[i];
             if (!(gbar[i] > Real{0.0}) || (any_donor && donor_node[i])) {
                 continue;
             }
@@ -2155,7 +2185,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 for (const auto i : nodes) {
                     usable = usable && gbar[i] > Real{0} && cut_cell_mass[i] > Real{0} &&
                              std::isfinite(free_step[i]) &&
-                             !component.shared[i] && transported_class[i] != 0;
+                             !component.shared[i] && transported_class[i] != 0 && !(any_donor && donor_member[i]);
                 }
                 if (!usable) continue;
                 // Relative to the wall values w: delta = w + e with e the

@@ -101,22 +101,27 @@ struct LevelSetKinematicReconciliationResult {
 };
 
 /*
- * Optional volume handoff of compact components whose interface vanished
- * during the step (LevelSetComponentHandoffOptions, off by default).
+ * Optional volume handoff of compact components whose interface vanished or
+ * appeared during the step (LevelSetComponentHandoffOptions, off by default).
  *
  * A component has vanished when it had a cut cell before the step and none
- * at the transported endpoint on any rank, and its cells all lie on one side.
- * It qualifies when the region that disappeared is compact relative to
- * h_C = min |K|^(1/d) over its cells: measure at most
+ * at the transported endpoint on any rank, and its cells all lie on one side
+ * there; it is new when it had no cut cell before the step and its cells all
+ * lay on one side then.  It qualifies when the region that disappeared (its
+ * previous measure) or appeared (its transported measure) is compact
+ * relative to h_C = min |K|^(1/d) over its cells: measure at most
  * maximum_measure_factor * h_C^d and diameter (over its vertices and cut
  * points) at most maximum_diameter_factor * h_C, no node of it was swept by a
- * cell outside every component, and a surviving component has a transported
+ * cell outside every component, and another component has a transported
  * interface point within maximum_recipient_distance_factor * h_C.  The
- * nearest such component (the smaller label on a tie) then takes
- * T = K_d - dV_d, the donor's trapezoidal flux volume minus its actual volume
- * change, in addition to its own budget, so the transfers sum to zero.  The
- * donor's nodes keep their values.  A recipient that cannot place T, and a
- * vanished component that does not qualify, fail as without the handoff.
+ * nearest such component (the one with the smallest global cell id on a
+ * tie) then takes T = K_d - dV_d, the donor's trapezoidal flux volume minus
+ * its actual volume change, in addition to its own budget, so the transfers
+ * sum to zero.  The donor's nodes keep their values.  A new component's
+ * trapezoidal budget has no previous flux, so it cannot follow a region that
+ * appeared within the step; its recipient takes the difference.  A recipient
+ * that cannot place T, and a component that does not qualify, fail as
+ * without the handoff.
  */
 
 /// Physical endpoint of a candidate representation, measured with its actual

@@ -695,6 +695,73 @@ TEST(LevelSetKinematicReconciliation, BoundsTheOutwardCorrectionOfANodeOfVanishi
     }
 }
 
+namespace {
+
+std::size_t dofAt(const SimplexSystem& s, FE::Real x0, FE::Real y0)
+{
+    const auto* map = s.phiDofs().getEntityDofMap();
+    for (FE::GlobalIndex v = 0; v < map->numVertices(); ++v) {
+        const auto p = s.system.meshAccess().getNodeCoordinates(v);
+        if (std::abs(p[0] - x0) < 1.0e-12 && std::abs(p[1] - y0) < 1.0e-12) {
+            return static_cast<std::size_t>(map->getVertexDofs(v).front());
+        }
+    }
+    ADD_FAILURE() << "no vertex at (" << x0 << ", " << y0 << ")";
+    return 0u;
+}
+
+} // namespace
+
+TEST(LevelSetKinematicReconciliation, HandsTheVolumeOfANewCompactComponentToTheNearestInterface)
+{
+    // A vertex 2.2 h above a straight interface, at rest, crosses the isovalue
+    // during transport, and so does a vertex 2.2 h below another one for the
+    // other side. The new region has no previous interface, so its
+    // trapezoidal budget is zero while its area is not; its crossing vertex
+    // may move only halfway back, so the budget cannot be met with the cut
+    // topology kept. With the handoff the new region stays and the nearest
+    // interface gives up its area: the total measure follows the flux.
+    SimplexSystem s(buildStructuredTriangleMesh(8), 2);
+    const auto zero = s.vector([](const Point&) { return Point{}; });
+    constexpr FE::Real r = 0.05;
+    struct Case {
+        const char* name;
+        std::vector<FE::Real> previous;
+        FE::Real sign;  // +1 when negative measure appears, -1 when it disappears
+    };
+    const std::vector<Case> cases{
+        {"new negative region above y = 0.3",
+         s.scalar([](const Point& x) {
+             return std::min(x[1] - 0.3, std::abs(x[0] - 0.5) + std::abs(x[1] - 0.625) + r);
+         }),
+         1.0},
+        {"new positive region below y = 0.8",
+         s.scalar([](const Point& x) {
+             return std::max(x[1] - 0.8, -r - std::abs(x[0] - 0.5) - std::abs(x[1] - 0.5));
+         }),
+         -1.0},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const auto vertex = dofAt(s, 0.5, c.sign > 0 ? 0.625 : 0.5);
+        auto transported = c.previous;
+        transported[vertex] = -1.0e-3 * c.sign;
+        const FE::Real created = s.negativeVolume(transported) - s.negativeVolume(c.previous);
+        ASSERT_GT(c.sign * created, 0.0);
+        std::vector<FE::Real> endpoint;
+        EXPECT_FALSE(s.reconcile(0.01, c.previous, transported, zero, zero, endpoint).success);
+        const level_set::LevelSetComponentHandoffOptions handoff{.enabled = true};
+        const auto result = level_set::reconcileLevelSetWithKinematicFlux(
+            s.system.meshAccess(), s.phiDofs(), s.velocityDofs(), 0.0, 1.0e-12, 0.01, c.previous, transported,
+            zero, zero, endpoint, s.system.fieldRecord(s.velocity).space.get(), &handoff);
+        ASSERT_TRUE(result.success) << result.diagnostic;
+        EXPECT_EQ(result.handed_off_components, 1u);
+        EXPECT_NEAR(result.handed_off_volume, -created, 1.0e-15);
+        EXPECT_EQ(endpoint[vertex], transported[vertex]);
+        EXPECT_NEAR(s.negativeVolume(endpoint), s.negativeVolume(c.previous), 1.0e-14);
+    }
+}
+
 TEST(LevelSetKinematicReconciliation, UncutCoefficientsCannotCertifyAnInexactStationaryTrace)
 {
     auto mesh = std::make_shared<svmp::MeshBase>();
