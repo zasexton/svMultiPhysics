@@ -98,6 +98,10 @@ struct LevelSetKinematicReconciliationResult {
     // Global ids of the cells of the handed-off components (sorted, identical
     // on every rank).
     std::vector<GlobalIndex> handed_off_cells{};
+    // Transported nodes put back on their side before reconciling because
+    // their whole patch lay in one phase (set by the accepted-step
+    // maintenance when its sign-definite patch bounds apply).
+    std::size_t spurious_crossings_removed{0u};
 };
 
 /*

@@ -324,15 +324,63 @@ LevelSetKinematicReconciliationResult solveKinematicCandidate(
   }
   requireCollectivePhasePreparation(preparation_failure, activeFESystemCommunicator(system),
                                     "kinematic_candidate_inputs");
+  // Under exact transport a node whose whole patch lies in one phase cannot
+  // cross the isovalue. A Galerkin step can make it cross and create a
+  // spurious interface, which the sign-definite patch bounds of the accepted
+  // step then remove again (LevelSetSignDefinitePatchBounds.h). That
+  // interface has no previous flux, and its crossing node may move only
+  // halfway back, so its volume cannot be reconciled with the cut topology
+  // kept. When the bounds apply, reconcile the candidate without it, so that
+  // the gate, the reconciliation and the bounds agree on the endpoint.
+  std::vector<Real> without_spurious_crossings;
+  std::size_t spurious_crossings = 0u;
+  const bool inflow = std::any_of(configuration.open_boundaries.begin(), configuration.open_boundaries.end(),
+                                  [](const auto& open) { return open.inflow; });
+  if (!inflow && shouldApplyLevelSetSignDefinitePatchBounds(configuration.transport.sign_definite_patch_bounds,
+                                                            prospective_step)) {
+    const LevelSetPatchBoundTransport bound_transport{
+        .velocity_dofs = &system.fieldDofHandler(baseline->velocity_field),
+        .previous_velocity = baseline->velocity.size() == velocity.size()
+                                 ? std::span<const Real>(baseline->velocity)
+                                 : std::span<const Real>(velocity),
+        .transported_velocity = velocity,
+        .dt = dt,
+    };
+    std::vector<Real> bounded;
+    const auto bounds = boundLevelSetOnSignDefinitePatches(
+        system.meshAccess(), system.fieldDofHandler(field), volume_options.isovalue, volume_options.tolerance,
+        baseline->level_set, transported, bounded,
+        configuration.transport.velocity.source == LevelSetVelocitySource::ConstantVector ? nullptr
+                                                                                            : &bound_transport);
+    if (bounds.success && bounds.sign_changes_prevented > 0u) {
+      const auto side = [&](Real value) {
+        const Real s = value - volume_options.isovalue;
+        return s < -volume_options.tolerance ? -1 : (s > volume_options.tolerance ? 1 : 0);
+      };
+      without_spurious_crossings.assign(transported.begin(), transported.end());
+      for (std::size_t i = 0; i < bounded.size(); ++i) {
+        if (side(bounded[i]) != side(transported[i])) {
+          without_spurious_crossings[i] = bounded[i];
+          ++spurious_crossings;
+        }
+      }
+      transported = without_spurious_crossings;
+    }
+  }
   const auto& handoff = configuration.transport.kinematic_reconciliation.component_handoff;
   std::vector<std::size_t> removable;
   if (handoff.enabled && handoff.remove_rootless_features) {
     removable = rootlessFeatureCoefficients(system, configuration, field, transported, volume_options.isovalue);
   }
-  return reconcileLevelSetWithKinematicFlux(system.meshAccess(), system.fieldDofHandler(field),
+  auto result = reconcileLevelSetWithKinematicFlux(system.meshAccess(), system.fieldDofHandler(field),
       system.fieldDofHandler(baseline->velocity_field), volume_options.isovalue, volume_options.tolerance,
       dt, baseline->level_set, transported, baseline->velocity, velocity, reconciled,
       system.fieldRecord(baseline->velocity_field).space.get(), handoff.enabled ? &handoff : nullptr, removable);
+  result.spurious_crossings_removed = spurious_crossings;
+  if (result.success && spurious_crossings > 0u) {
+    result.applied = true;
+  }
+  return result;
 }
 
 // Stage 1, kinematic reconciliation of the transport step.
@@ -404,6 +452,9 @@ LevelSetKinematicReconciliationResult reconcileMaintainedLevelSetStep(
       .value("reconciled_volume_error", result.reconciled_volume_error)
       .value("volume_balance_tolerance", result.volume_tolerance)
       .value("max_abs_correction", result.max_abs_correction);
+  if (request.configuration->transport.sign_definite_patch_bounds.enabled) {
+    record.value("spurious_crossings_removed", result.spurious_crossings_removed);
+  }
   if (request.configuration->transport.kinematic_reconciliation.component_handoff.enabled) {
     record.value("removed_feature_dofs", result.removed_feature_dofs)
         .value("handed_off_components", result.handed_off_components)

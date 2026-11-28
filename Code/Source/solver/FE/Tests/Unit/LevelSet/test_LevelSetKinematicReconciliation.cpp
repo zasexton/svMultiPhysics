@@ -971,6 +971,69 @@ TEST(LevelSetKinematicReconciliation, RedistancingIsJudgedByItsOwnVolumeAndDispl
     EXPECT_GT(0.5 * 0.001 * std::abs(flux(redistanced) - flux(reconciled)), 1.0e3 * transport.volume_tolerance);
 }
 
+TEST(LevelSetKinematicReconciliation, ReconcilesACandidateWithoutTheCrossingThatThePatchBoundsRemove)
+{
+    // A vertex 2.2 h above a straight interface, at rest, crosses the isovalue
+    // in a Galerkin step although its whole patch lies on the other side
+    // before and after. The sign-definite patch bounds of the accepted step
+    // put it back; the reconciliation of the candidate, in the gate and in
+    // the accepted step, takes the candidate without that crossing. Without
+    // the bounds the candidate is rejected, because the new region's volume
+    // has no flux and its crossing vertex may move only halfway back.
+    namespace ts = FE::timestepping;
+    SimplexSystem s(buildStructuredTriangleMesh(8), 2);
+    constexpr FE::Real r = 0.05;
+    const auto previous = s.scalar([](const Point& x) {
+        return std::min(x[1] - 0.3, std::abs(x[0] - 0.5) + std::abs(x[1] - 0.625) + r);
+    });
+    const auto vertex = dofAt(s, 0.5, 0.625);
+    auto transported = previous;
+    transported[vertex] = -1.0e-3;
+    const auto velocity = s.vector([](const Point&) { return Point{}; });
+    const auto factory = ts::test::createTestFactory();
+    auto history = ts::TimeHistory::allocate(*factory, s.system.dofHandler().getNumDofs(), 1);
+    std::vector<FE::Real> state(s.system.dofHandler().getNumDofs(), 0.);
+    std::copy(transported.begin(), transported.end(), state.begin() + s.system.fieldDofOffset(s.phi));
+    std::copy(velocity.begin(), velocity.end(), state.begin() + s.system.fieldDofOffset(s.velocity));
+    ts::test::setVectorByDof(history.u(), state);
+    ts::test::setVectorByDof(history.uPrev(), state);
+    history.setStepIndex(1);
+    history.setTime(0.001);
+    history.setDt(0.001);
+    const auto baseline = level_set::LevelSetKinematicBaseline{
+        .level_set_field = s.phi, .velocity_field = s.velocity, .step = 0, .level_set = previous,
+        .velocity = velocity};
+    for (const bool bounds : {false, true}) {
+        SCOPED_TRACE(bounds);
+        auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
+        config->transport.level_set.field_name = "phi";
+        config->transport.velocity.field_name = "w";
+        config->transport.kinematic_reconciliation.enabled = true;
+        config->transport.sign_definite_patch_bounds.enabled = bounds;
+        const auto rejection = level_set::levelSetKinematicCandidateRejection(
+            s.system, *config, 1, 0.001, state, {&baseline, 1});
+        if (!bounds) {
+            EXPECT_TRUE(rejection.has_value());
+            continue;
+        }
+        ASSERT_FALSE(rejection.has_value()) << *rejection;
+        std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
+        std::vector<FE::LogRecord> logs;
+        ASSERT_TRUE(level_set::applyLevelSetMaintenance({.fe_system = &s.system}, history, requests, {}, {},
+                                                        &logs, nullptr, {&baseline, 1}));
+        const auto published = ts::test::getVectorByDof(history.u());
+        const auto offset = static_cast<std::ptrdiff_t>(s.system.fieldDofOffset(s.phi));
+        const std::vector<FE::Real> phi(published.begin() + offset,
+                                        published.begin() + offset + static_cast<std::ptrdiff_t>(previous.size()));
+        EXPECT_GT(phi[vertex], 0.0);
+        EXPECT_NEAR(s.negativeVolume(phi), s.negativeVolume(previous), 1.0e-14);
+        const auto recorded = std::find_if(logs.begin(), logs.end(), [](const auto& entry) {
+            return entry.str().find("spurious_crossings_removed=1") != std::string::npos;
+        });
+        EXPECT_NE(recorded, logs.end());
+    }
+}
+
 TEST(LevelSetKinematicReconciliation, InadmissibleRedistancingKeepsTheReconciledStepAndItsHistory)
 {
     namespace ts = FE::timestepping;
