@@ -1561,6 +1561,49 @@ TEST(LevelSetKinematicReconciliation, AdvancesAWallRootPastASlopeChangeAtTheVert
     EXPECT_NEAR(wallRoot(s, endpoint, 1, 0), 0.52, 1.0e-12);
 }
 
+TEST(LevelSetKinematicReconciliation, KeepsTheCutWallCellGradientAsTheRootNearsAVertex)
+{
+    // u = (-1, 0) carries the floor root of phi = x - r - y/4 toward the
+    // active end (1/4, 0) of its cut wall facet, whose triangle has its third
+    // vertex above the inactive end (3/8, 0).  An interior transport error
+    // that vanishes on both walls must be removed without turning the
+    // gradient of that triangle.  The interface weight of the inactive end
+    // falls with the square of the root's distance s h from the active end.
+    // A crossing projection weighted by it moved that vertex by the crossing
+    // residual over s and turned the gradient by 2 degrees at s = 0.01.
+    constexpr int n = 8;
+    constexpr FE::Real h = 1.0 / n;
+    SimplexSystem s(buildStructuredTriangleMesh(n), 2);
+    const auto* map = s.phiDofs().getEntityDofMap();
+    const auto dof = [&](int i, int j) {
+        return static_cast<std::size_t>(map->getVertexDofs(j * (n + 1) + i).front());
+    };
+    const FE::Real dt = 0.002;
+    const FE::Real error = 0.01;
+    const auto shift = s.vector([](const Point&) { return Point{-1.0, 0.0, 0.0}; });
+    const auto line = [](FE::Real r) { return [r](const Point& x) { return x[0] - r - 0.25 * x[1]; }; };
+    // Direction of the P1 gradient in the triangle (2,0), (3,0), (3,1).
+    const auto direction = [&](const std::vector<FE::Real>& v) {
+        return std::atan2(v[dof(3, 1)] - v[dof(3, 0)], v[dof(3, 0)] - v[dof(2, 0)]);
+    };
+    for (const FE::Real fraction : {0.5, 0.25, 0.1, 0.05, 0.02, 0.01}) {
+        SCOPED_TRACE(fraction);
+        const FE::Real root = 2 * h + fraction * h;
+        const auto previous = s.scalar(line(root + dt));
+        const auto transported = s.scalar([&](const Point& x) {
+            return line(root)(x) + error * x[1] * (1.0 - x[1]);
+        });
+        std::vector<FE::Real> endpoint;
+        const auto result = s.reconcile(dt, previous, transported, shift, shift, endpoint);
+        ASSERT_TRUE(result.success) << result.diagnostic;
+        EXPECT_LE(std::abs(result.reconciled_volume_error), result.volume_tolerance);
+        EXPECT_NEAR(wallRoot(s, endpoint, 1, 0), root, 1.0e-12);
+        // The transport error on the first interior row is error h (1 - h).
+        EXPECT_LE(std::abs(endpoint[dof(3, 0)] - transported[dof(3, 0)]), 0.2 * error * h * (1.0 - h));
+        EXPECT_NEAR(direction(endpoint), std::atan2(-0.25, 1.0), 0.3 * std::acos(-1.0) / 180.0);
+    }
+}
+
 TEST(LevelSetKinematicReconciliation, KeepsTheWallCharacteristicUnderAnInteriorTransportError)
 {
     // The same strain field on a mesh with interior trace nodes.  An interior

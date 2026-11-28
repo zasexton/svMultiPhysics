@@ -1841,6 +1841,28 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             result.wall_trace_limited_dofs += wall_delta[i] != wall.delta[i] ? 1u : 0u;
         }
     }
+    // Lumped measure of the cut cells around every wall-trace node: the weight
+    // of its change in the crossing projection below.  A vertex of a cut wall
+    // facet lies in at least the cut cell of that facet, so it is positive.
+    // The crossings are identical on every rank, so every rank reduces.
+    std::vector<Real> cut_cell_mass;
+    if (!wall.crossings.empty()) {
+        cut_cell_mass.assign(n, Real{0});
+        for (const auto& cell : cells) {
+            bool negative = false;
+            bool other = false;
+            for (int k = 0; k < cell.corners; ++k) {
+                (transported_level_set[cell.dof[static_cast<std::size_t>(k)]] - isovalue < Real{0} ? negative
+                                                                                                  : other) = true;
+            }
+            if (!(negative && other)) continue;
+            for (int k = 0; k < cell.corners; ++k) {
+                const auto i = cell.dof[static_cast<std::size_t>(k)];
+                if (wall_node[i]) cut_cell_mass[i] += cell.measure / static_cast<Real>(cell.corners);
+            }
+        }
+        sumInPlace(context, cut_cell_mass);
+    }
     const auto previous_volume = computeLevelSetCutCellVolume(
         mesh, level_set_dofs, volume_options, previous_level_set);
     Real previous_flux = 0.0;
@@ -1955,8 +1977,16 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         // A connected group of cut wall-facet edges keeps the zero of every
         // edge at its wall-characteristic fraction t, while its vertex values
         // follow the lumped steps s as far as those zeros allow: the
-        // gbar-weighted least-squares projection of s onto
-        //     (1 - t) (phi_a + delta_a - c) + t (phi_b + delta_b - c) = 0.
+        // least-squares projection of s onto
+        //     (1 - t) (phi_a + delta_a - c) + t (phi_b + delta_b - c) = 0
+        // in the lumped L2 norm of the cut cells, W = diag(m), with m the
+        // lumped measure of the cut cells around each node.  The change of
+        // phi_h is measured on the cells whose geometry it sets.  The weight
+        // must not vanish with the cut: as the zero nears one end of its edge,
+        // the interface weight gbar of the other end can fall like t^2 while
+        // its coefficient falls only like t, so weighting by gbar would move
+        // that end by the residual over t and turn the gradient of the cut
+        // cell, which a normal or an angle read in that cell inherits.
         // The rest of their share goes to the other trace nodes. A group that
         // cannot be projected admissibly keeps its wall-characteristic values.
         {
@@ -1983,7 +2013,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
                 bool usable = true;
                 for (const auto i : nodes) {
-                    usable = usable && gbar[i] > Real{0} && std::isfinite(free_step[i]) &&
+                    usable = usable && gbar[i] > Real{0} && cut_cell_mass[i] > Real{0} &&
+                             std::isfinite(free_step[i]) &&
                              !component.shared[i] && transported_class[i] != 0;
                 }
                 if (!usable) continue;
@@ -2026,7 +2057,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                         continue;
                     }
                 }
-                // Normal equations (C W^-1 C^T) lambda = rhs, W = diag(gbar).
+                // Normal equations (C W^-1 C^T) lambda = rhs, W = diag(m).
                 const std::size_t m = rows.size();
                 std::vector<Real> normal(m * m, 0), lambda(m, 0);
                 for (std::size_t e = 0; e < m; ++e) {
@@ -2035,7 +2066,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                         Real value = 0;
                         for (const auto& [i, ce] : rows[e].c) {
                             for (const auto& [j, cf] : rows[f].c) {
-                                if (i == j) value += ce * cf / gbar[i];
+                                if (i == j) value += ce * cf / cut_cell_mass[i];
                             }
                         }
                         normal[e * m + f] = value;
@@ -2072,7 +2103,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 std::map<std::size_t, Real> projected;
                 for (const auto i : nodes) projected[i] = wall_delta[i] + r(i);
                 for (std::size_t e = 0; e < m; ++e) {
-                    for (const auto& [i, ce] : rows[e].c) projected[i] += ce * lambda[e] / gbar[i];
+                    for (const auto& [i, ce] : rows[e].c) projected[i] += ce * lambda[e] / cut_cell_mass[i];
                 }
                 bool admissible_group = true;
                 for (const auto& [i, value] : projected) {

@@ -27,11 +27,13 @@ namespace level_set = svmp::FE::level_set;
 
 // Structured triangle mesh of the unit square with a block partition of the
 // cells over the ranks.  Every rank sees the whole mesh; only the owned cells
-// differ, which is the replicated level-set layout used in production.
+// differ, which is the replicated level-set layout used in production.  With
+// `floor` the edges on y = 0 are boundary faces (local face 0 of their cells);
+// with `columns` the blocks are columns of cells instead of rows.
 class StructuredTrianglePartition final : public FE::assembly::IMeshAccess {
 public:
-    StructuredTrianglePartition(int n, int rank, int size)
-        : rank_(rank), size_(size)
+    StructuredTrianglePartition(int n, int rank, int size, bool floor = false, bool columns = false)
+        : rank_(rank), size_(size), n_(n), floor_(floor), columns_(columns)
     {
         const int extent = n + 1;
         for (int j = 0; j <= n; ++j) {
@@ -59,6 +61,10 @@ public:
 
     [[nodiscard]] int owner(FE::GlobalIndex cell) const
     {
+        if (columns_) {
+            const auto column = (cell / 2) % n_;
+            return static_cast<int>((column * size_) / n_);
+        }
         return static_cast<int>((cell * size_) / static_cast<FE::GlobalIndex>(cells_.size()));
     }
 
@@ -100,7 +106,7 @@ public:
     {
         return static_cast<FE::GlobalIndex>(coordinates_.size());
     }
-    [[nodiscard]] FE::GlobalIndex numBoundaryFaces() const override { return 0; }
+    [[nodiscard]] FE::GlobalIndex numBoundaryFaces() const override { return floor_ ? n_ : 0; }
     [[nodiscard]] FE::GlobalIndex numInteriorFaces() const override { return 0; }
     [[nodiscard]] int dimension() const override { return 2; }
     [[nodiscard]] bool cellIdsAreDense() const override { return true; }
@@ -154,8 +160,12 @@ public:
         }
     }
     void forEachBoundaryFace(int,
-                             std::function<void(FE::GlobalIndex, FE::GlobalIndex)>) const override
+                             std::function<void(FE::GlobalIndex, FE::GlobalIndex)> callback) const override
     {
+        // The floor edge of column i is edge (0, 1) of the first triangle of cell (i, 0).
+        for (FE::GlobalIndex i = 0; floor_ && i < n_; ++i) {
+            callback(i, 2 * i);
+        }
     }
     void forEachInteriorFace(
         std::function<void(FE::GlobalIndex, FE::GlobalIndex, FE::GlobalIndex)>) const override
@@ -165,6 +175,9 @@ public:
 private:
     int rank_{0};
     int size_{1};
+    FE::GlobalIndex n_{0};
+    bool floor_{false};
+    bool columns_{false};
     std::vector<std::array<FE::Real, 3>> coordinates_;
     std::vector<std::array<FE::GlobalIndex, 3>> cells_;
 };
@@ -185,8 +198,8 @@ struct Layout {
     FE::dofs::DofHandler phi;
     FE::dofs::DofHandler velocity;
 
-    Layout(int n, MPI_Comm communicator, int rank, int size)
-        : mesh(n, rank, size)
+    Layout(int n, MPI_Comm communicator, int rank, int size, bool floor = false, bool columns = false)
+        : mesh(n, rank, size, floor, columns)
     {
         FE::spaces::H1Space scalar(FE::ElementType::Triangle3, /*order=*/1);
         phi.distributeDofs(mesh.topology(), scalar, dofOptions(communicator, rank, size));
@@ -463,6 +476,76 @@ TEST(LevelSetKinematicReconciliationMPI, ComponentHandoffMatchesSerialReferenceA
                       MPI_COMM_WORLD);
         MPI_Allreduce(MPI_IN_PLACE, minimum.data(), static_cast<int>(minimum.size()), MPI_DOUBLE, MPI_MIN,
                       MPI_COMM_WORLD);
+        for (std::size_t v = 0; v < pv.size(); ++v) {
+            EXPECT_EQ(maximum[v], minimum[v]) << "vertex " << v;
+        }
+    }
+}
+
+TEST(LevelSetKinematicReconciliationMPI, CutWallCellGradientMatchesSerialReferenceAcrossThePartition)
+{
+    // The floor root of phi = x - r - y/4 nears the active end (1/2, 0) of its
+    // cut wall facet, whose triangle has its third vertex above the inactive
+    // end.  The active end lies on the boundary of the column blocks, and its
+    // cut cells belong to one rank only, so the lumped cut-cell measures that
+    // weigh the crossing projection must be summed before every rank projects.
+    // The partitioned endpoint must equal the serial one on every rank, and
+    // the wall-cell gradient must not turn as the root nears the vertex.
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    constexpr int n = 8;
+    constexpr FE::Real h = 1.0 / n;
+    const Layout parallel(n, MPI_COMM_WORLD, rank, size, /*floor=*/true, /*columns=*/true);
+    const Layout serial(n, MPI_COMM_SELF, 0, 1, /*floor=*/true, /*columns=*/true);
+    const FE::Real dt = 0.002;
+    const FE::Real error = 0.01;
+    const auto shift = [](const std::array<FE::Real, 3>&) { return std::array<FE::Real, 2>{-1.0, 0.0}; };
+    for (const FE::Real fraction : {0.25, 0.02}) {
+        SCOPED_TRACE(fraction);
+        const FE::Real root = 4 * h + fraction * h;
+        const auto previous = [&](const std::array<FE::Real, 3>& x) { return x[0] - root - dt - 0.25 * x[1]; };
+        const auto transported = [&](const std::array<FE::Real, 3>& x) {
+            return x[0] - root - 0.25 * x[1] + error * x[1] * (1.0 - x[1]);
+        };
+        const auto run = [&](const Layout& layout, std::vector<FE::Real>& reconciled) {
+            return level_set::reconcileLevelSetWithKinematicFlux(
+                layout.mesh, layout.phi, layout.velocity, 0.0, 1.0e-12, dt,
+                layout.scalar(previous), layout.scalar(transported),
+                layout.vector(shift), layout.vector(shift), reconciled);
+        };
+        std::vector<FE::Real> parallel_values;
+        std::vector<FE::Real> serial_values;
+        const auto p = run(parallel, parallel_values);
+        const auto s = run(serial, serial_values);
+        ASSERT_TRUE(p.success) << p.diagnostic;
+        ASSERT_TRUE(s.success) << s.diagnostic;
+        EXPECT_GT(s.wall_trace_dofs, 0u);
+        EXPECT_EQ(p.wall_trace_dofs, s.wall_trace_dofs);
+        EXPECT_EQ(p.iterations, s.iterations);
+        EXPECT_NEAR(p.reconciled_volume_error, s.reconciled_volume_error, 1.0e-14);
+        const auto pv = parallel.byVertex(parallel_values);
+        const auto sv = serial.byVertex(serial_values);
+        ASSERT_EQ(pv.size(), sv.size());
+        for (std::size_t v = 0; v < pv.size(); ++v) {
+            EXPECT_NEAR(pv[v], sv[v], 1.0e-14) << "vertex " << v;
+        }
+        // Vertices (4,0), (5,0), (5,1) of the cut wall cell and the floor root.
+        const auto vertex = [&](int i, int j) { return static_cast<std::size_t>(j * (n + 1) + i); };
+        const auto transported_values = parallel.byVertex(parallel.scalar(transported));
+        const FE::Real a = pv[vertex(4, 0)];
+        const FE::Real b = pv[vertex(5, 0)];
+        EXPECT_NEAR(4 * h + h * a / (a - b), root, 1.0e-12);
+        EXPECT_LE(std::abs(b - transported_values[vertex(5, 0)]), 0.2 * error * h * (1.0 - h));
+        EXPECT_NEAR(std::atan2(pv[vertex(5, 1)] - b, b - a), std::atan2(-0.25, 1.0), 0.3 * std::acos(-1.0) / 180.0);
+        std::vector<FE::Real> maximum(pv);
+        std::vector<FE::Real> minimum(pv);
+        MPI_Allreduce(MPI_IN_PLACE, maximum.data(), static_cast<int>(maximum.size()),
+                      MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, minimum.data(), static_cast<int>(minimum.size()),
+                      MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
         for (std::size_t v = 0; v < pv.size(); ++v) {
             EXPECT_EQ(maximum[v], minimum[v]) << "vertex " << v;
         }
