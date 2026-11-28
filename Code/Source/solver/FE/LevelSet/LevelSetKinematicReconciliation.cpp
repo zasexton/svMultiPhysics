@@ -2189,11 +2189,14 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 }
                 if (!usable) continue;
                 // Relative to the wall values w: delta = w + e with e the
-                // projection of r = s - w.  The characteristic values v (before
-                // the admissibility limit) need not have their zero at t.
+                // projection of r = s - w.  The wall values need not have their
+                // zero at t: the characteristic values may miss it, and the
+                // admissibility limit may have clipped them. The miss is that of
+                // the clipped values w themselves, so that the projected values
+                // meet C (phi_t - c + delta) = 0 exactly.
                 const auto r = [&](std::size_t i) { return free_step[i] - wall_delta[i]; };
                 const auto v = [&](std::size_t i) {
-                    return transported_level_set[i] - isovalue + wall.delta[i];
+                    return transported_level_set[i] - isovalue + wall_delta[i];
                 };
                 Real largest = 0;
                 for (const auto i : nodes) largest = std::max(largest, std::abs(v(i)));
