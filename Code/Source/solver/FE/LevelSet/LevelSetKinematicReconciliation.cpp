@@ -1832,6 +1832,42 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                    ? halfway
                    : Real{0.0};
     };
+    // The mirror of the halfway bound for a correction share: on an edge (i, j)
+    // cut by the transported level set, the correction of i moves the cut
+    // point at most halfway toward j, that is
+    //     |phi_i - c| <= 2 |phi_t,i - c| + |phi_t,j - c|,
+    // taken over the cut edges at i (2 |phi_t,i - c| at a node with none).
+    // With the halfway bound above, every cut point then stays in the middle
+    // of what remains of its edge and the lumped interface weight of the node
+    // stays within a fixed factor of its transported value. Without it, a node
+    // whose weight vanishes as it moves away (the interface of its cells
+    // approaching the facet opposite it) takes an unbounded lumped step for a
+    // share its cells cannot sweep, and the fixed point diverges. The part of
+    // a share beyond the bound is limited like any other.
+    std::vector<Real> away_limit(n, -std::numeric_limits<Real>::infinity());
+    for (const auto& cell : cells) {
+        for (int a = 0; a < cell.corners; ++a) {
+            const auto i = cell.dof[a];
+            if (transported_class[i] == 0) continue;
+            for (int b = 0; b < cell.corners; ++b) {
+                const auto j = cell.dof[b];
+                if (b == a || transported_class[j] == transported_class[i]) continue;
+                const Real limit = Real{2} * std::abs(transported_level_set[i] - isovalue) +
+                                   std::abs(transported_level_set[j] - isovalue);
+                away_limit[i] = std::max(away_limit[i], -limit);
+            }
+        }
+    }
+    maxInPlace(context, away_limit);
+    const auto bounded = [&](std::size_t i, Real proposed) {
+        const Real distance = transported_level_set[i] - isovalue;
+        const Real moved = distance + proposed;
+        const Real limit = std::isfinite(away_limit[i]) ? -away_limit[i] : Real{2} * std::abs(distance);
+        if (std::isfinite(moved) && (moved > 0) == (distance > 0) && std::abs(moved) > limit) {
+            return (distance > 0 ? limit : -limit) - distance;
+        }
+        return admissible(i, proposed);
+    };
     // A wall-trace node takes its wall-characteristic value within the same limits.
     std::vector<char> wall_node = wall.node;
     std::vector<Real> wall_delta(n, 0);
@@ -1897,6 +1933,47 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             result.handed_off_absolute_volume += std::abs(transfer);
         }
     }
+    // The acceptance test of the returned endpoint (below): its sharp volume
+    // change meets the trapezoidal flux within the attainable tolerance,
+    // nothing remains unplaced and every connected interface meets its own
+    // budget. Evaluating it leaves the endpoint sums of that endpoint.
+    const auto component_defect = [&](std::size_t c) {
+        const Real* terms = &budget[kBudgetTerms * c];
+        const Real error = terms[0] - Real{0.5} * dt * (terms[1] + terms[2]) - received[c];
+        const Real allowed = std::abs(terms[3]) + kGeometryRelativeTolerance * correction_volume +
+                             Real{128} * std::numeric_limits<Real>::epsilon() *
+                                 (terms[4] + dt * (std::abs(terms[1]) + std::abs(terms[2])) +
+                                  std::abs(received[c]));
+        return std::abs(error) <= allowed ? Real{0} : std::abs(error);
+    };
+    const auto balance_holds = [&](const std::vector<Real>& endpoint) {
+        InterfaceSums sums(n);
+        if (!evaluate_endpoint(endpoint, sums, true)) {
+            return false;
+        }
+        const auto volume = computeLevelSetCutCellVolume(
+            mesh, level_set_dofs, volume_options, std::span<const Real>(endpoint.data(), endpoint.size()));
+        if (!volume.success || !previous_volume.success) {
+            return false;
+        }
+        const Real error = (volume.negative_volume - previous_volume.negative_volume) -
+                           Real{0.5} * dt * (previous_flux + current_flux);
+        const Real solver_volume_tolerance = solver_tolerance(volume.negative_volume, correction_volume);
+        if (!(std::abs(error) <= std::abs(temporal_volume_remainder) + solver_volume_tolerance) ||
+            !(unplaced_volume <= solver_volume_tolerance)) {
+            return false;
+        }
+        for (std::size_t c = 0; c < component.count; ++c) {
+            if ((!any_donor || !donor[c]) && component_defect(c) > 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // Set once the nodal test has passed on an endpoint that fails the
+    // acceptance test while it still moves: the iteration then continues to
+    // the first endpoint that passes it.
+    bool balance_pending = false;
     for (int iteration = 0; iteration < kMaxGeometryIterations; ++iteration) {
         InterfaceSums current(n);
         if (!evaluate_endpoint(iterate, current, false)) {
@@ -1965,7 +2042,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             // A node once limited stops receiving shares, so that its
             // change stays continuous in the geometry and the iteration
             // cannot cycle between two active sets.
-            delta[i] = admissible(i, step);
+            delta[i] = bounded(i, step);
             if (delta[i] == step && !limited[i]) {
                 eligible[i] = 1;
             } else {
@@ -2196,7 +2273,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             for (std::size_t i = 0; i < n; ++i) {
                 if (added[i] == 0) continue;
                 const Real proposed = delta[i] + added[i];
-                const Real accepted = admissible(i, proposed);
+                const Real accepted = bounded(i, proposed);
                 if (proposed != accepted) {
                     unplaced[i] += gbar[i] * (proposed - accepted);
                     added[i] = accepted - delta[i];
@@ -2302,7 +2379,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 for (std::size_t i = 0; i < n; ++i) {
                     if (!front[i] || !eligible[i] || frozen_flag[i]) continue;
                     const Real proposed = delta[i] + share;
-                    const Real accepted = admissible(i, proposed);
+                    const Real accepted = bounded(i, proposed);
                     added[i] = accepted == proposed ? share : accepted - delta[i];
                     remaining += gbar[i] * (share - added[i]);
                 }
@@ -2377,6 +2454,16 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         iterate.swap(candidate);
         result.iterations = iteration + 1;
         const bool nodal_convergence = change_above_roundoff <= kGeometryRelativeTolerance * correction;
+        if (balance_pending) {
+            if (balance_holds(iterate)) {
+                result.converged = true;
+                break;
+            }
+            if (!(change > 0)) {
+                break;
+            }
+            continue;
+        }
         if (nodal_convergence || (stopped_above_nodal_roundoff && change <= field_roundoff.front())) {
             // The volume budget takes precedence: wall-trace nodes of a connected
             // interface that cannot otherwise meet it join the interior correction.
@@ -2399,6 +2486,16 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             if (!released) {
                 if (stopped_above_nodal_roundoff) {
                     *stopped_above_nodal_roundoff = !nodal_convergence && unplaced_volume <= limit;
+                }
+                // The nodal test bounds the last change relative to the largest
+                // correction, typically at a node of small interface weight; it
+                // does not bound the volume residual that acceptance compares
+                // with the correction volume. If that residual is all that
+                // fails while the endpoint still moves, iterate on.
+                if (nodal_convergence && change_above_roundoff > 0 && unplaced_volume <= limit &&
+                    iteration + 1 < kMaxGeometryIterations && !balance_holds(iterate)) {
+                    balance_pending = true;
+                    continue;
                 }
                 result.converged = true;
                 break;
@@ -2463,14 +2560,9 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     for (std::size_t c = 0; c < component.count; ++c) {
         // A donor's volume is booked on its recipient.
         if (any_donor && donor[c]) continue;
-        const Real* terms = &budget[kBudgetTerms * c];
-        const Real error = terms[0] - Real{0.5} * dt * (terms[1] + terms[2]) - received[c];
-        const Real allowed = std::abs(terms[3]) + kGeometryRelativeTolerance * correction_volume +
-                             Real{128} * std::numeric_limits<Real>::epsilon() *
-                                 (terms[4] + dt * (std::abs(terms[1]) + std::abs(terms[2])) +
-                                  std::abs(received[c]));
-        if (!(std::abs(error) <= allowed) && std::abs(error) > worst_component) {
-            worst_component = std::abs(error);
+        const Real defect = component_defect(c);
+        if (defect > worst_component) {
+            worst_component = defect;
             worst_component_index = c;
         }
     }
@@ -2486,6 +2578,13 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 << ", tolerance=" << result.volume_tolerance
                 << ", unplaced constrained volume=" << unplaced_volume
                 << ", largest connected-interface defect=" << worst_component;
+        if (handoff && handoff->enabled) {
+            message << ", handed-off components=" << result.handed_off_components
+                    << ", handed-off volume=" << result.handed_off_volume;
+            if (worst_component_index < component.count && received[worst_component_index] != 0) {
+                message << ", the largest defect is on a recipient";
+            }
+        }
         if (worst_component_index < component.count) {
             // A translated closed interface can miss every vertex of its former
             // support. Distinguish loss of the retained P1 cut from a constraint

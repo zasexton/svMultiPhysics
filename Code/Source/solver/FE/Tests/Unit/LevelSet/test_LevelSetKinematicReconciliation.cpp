@@ -24,7 +24,9 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -633,6 +635,64 @@ TEST(LevelSetKinematicReconciliation, RemovesAFeatureOnlyWhenItsVolumeFindsAReci
     ASSERT_TRUE(ignored.success) << ignored.diagnostic;
     EXPECT_EQ(ignored.removed_feature_dofs, 0u);
     EXPECT_EQ(endpoint[island.front()], previous[island.front()]);
+}
+
+TEST(LevelSetKinematicReconciliation, BoundsTheOutwardCorrectionOfANodeOfVanishingWeight)
+{
+    // Random perturbations of up to 0.3 h of the nodes within 2 h of a wavy
+    // interface, at rest. Without the outward bound the lumped step of a node
+    // whose interface weight vanishes as it moves away grows without limit,
+    // and this case stops at the fixed-point iteration limit. With it, every
+    // correction keeps each cut point within the middle of its edge and the
+    // candidate reconciles.
+    constexpr int n = 8;
+    SimplexSystem s(buildStructuredTriangleMesh(n), 2);
+    const auto zero = s.vector([](const Point&) { return Point{}; });
+    const FE::Real h = 1.0 / n;
+    std::uint64_t state = 0x9E3779B97F4A7C15ull * 8u;  // seed 7
+    const auto uniform = [&]() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        return static_cast<FE::Real>(state % 1000003ull) / 1000003.0;
+    };
+    const FE::Real phase = uniform();
+    const FE::Real level = 0.3 + 0.4 * uniform();
+    const auto previous = s.scalar([&](const Point& x) {
+        return x[1] - level - 0.06 * std::sin(2 * M_PI * (x[0] * 1.7 + phase));
+    });
+    auto transported = previous;
+    for (auto& value : transported) {
+        if (std::abs(value) < 2 * h) value += 0.3 * h * (2 * uniform() - 1);
+    }
+    const auto* map = s.phiDofs().getEntityDofMap();
+    std::vector<FE::Real> endpoint;
+    const auto result = s.reconcile(0.01, previous, transported, zero, zero, endpoint);
+    ASSERT_TRUE(result.success) << result.diagnostic;
+    EXPECT_NEAR(s.negativeVolume(endpoint), s.negativeVolume(previous), 1.0e-13);
+    // Every node keeps its sign and stays within the mirror of the halfway
+    // bound over its cut edges.
+    const auto& mesh = s.system.meshAccess();
+    std::vector<FE::Real> limit(endpoint.size(), std::numeric_limits<FE::Real>::infinity());
+    std::vector<FE::GlobalIndex> nodes;
+    mesh.forEachCell([&](FE::GlobalIndex cell) {
+        mesh.getCellNodes(cell, nodes);
+        for (const auto a : nodes) {
+            for (const auto b : nodes) {
+                const auto i = static_cast<std::size_t>(map->getVertexDofs(a).front());
+                const auto j = static_cast<std::size_t>(map->getVertexDofs(b).front());
+                if (i != j && (transported[i] < 0) != (transported[j] < 0)) {
+                    limit[i] = std::min(limit[i], 2 * std::abs(transported[i]) + std::abs(transported[j]));
+                }
+            }
+        }
+    });
+    for (std::size_t i = 0; i < endpoint.size(); ++i) {
+        EXPECT_EQ(endpoint[i] < 0, transported[i] < 0) << "dof " << i;
+        if (std::isfinite(limit[i])) {
+            EXPECT_LE(std::abs(endpoint[i]), limit[i] * (1 + 1.0e-14)) << "dof " << i;
+        }
+    }
 }
 
 TEST(LevelSetKinematicReconciliation, UncutCoefficientsCannotCertifyAnInexactStationaryTrace)
