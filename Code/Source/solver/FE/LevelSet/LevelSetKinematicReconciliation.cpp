@@ -603,6 +603,26 @@ void maxInPlace(const Collective& context, std::vector<Real>& values)
     return 0;
 }
 
+// Per-label sums of records (label, cell id, value_1 .. value_m) gathered from
+// every rank, taken in ascending cell-id order: the sums do not depend on
+// the partition or on the rank order.
+[[nodiscard]] std::vector<Real> orderedLabelSums(const std::vector<Real>& records, std::size_t width,
+                                                 std::size_t labels)
+{
+    const std::size_t stride = 2u + width;
+    std::vector<std::size_t> order;
+    for (std::size_t r = 0; r + stride <= records.size(); r += stride) order.push_back(r);
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return std::make_pair(records[a], records[a + 1u]) < std::make_pair(records[b], records[b + 1u]);
+    });
+    std::vector<Real> sums(width * labels, 0);
+    for (const auto r : order) {
+        const auto label = static_cast<std::size_t>(records[r]);
+        for (std::size_t k = 0; k < width; ++k) sums[width * label + k] += records[r + 2u + k];
+    }
+    return sums;
+}
+
 // Gather every rank's values in rank order on every rank.
 [[nodiscard]] std::vector<Real> gatherAll(const Collective& context, const std::vector<Real>& local)
 {
@@ -1607,7 +1627,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             maxInPlace(context, swept_outside);
             // Erased measure, -h_C and swept flag per label; erased points as (label, x, y, z).
-            std::vector<Real> erased(count, 0);
+            std::vector<Real> erased_records;
             std::vector<Real> extent(2u * count, -std::numeric_limits<Real>::infinity());
             std::vector<Real> local_points;
             for (std::size_t c = 0; c < cells.size(); ++c) {
@@ -1616,8 +1636,10 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const auto& cell = cells[c];
                 const auto d = static_cast<std::size_t>(label);
                 const bool negative_side = erased_negative[d];
-                erased[d] += cell.measure * (negative_side ? cell.previous_fraction
-                                                           : Real{1} - cell.previous_fraction);
+                erased_records.insert(erased_records.end(),
+                                      {static_cast<Real>(label), static_cast<Real>(mesh.getCellGlobalId(cell.id)),
+                                       cell.measure * (negative_side ? cell.previous_fraction
+                                                                     : Real{1} - cell.previous_fraction)});
                 extent[2u * d] = std::max(extent[2u * d], -std::pow(cell.measure, Real{1} / dimension));
                 const auto append = [&](const Point& x) {
                     local_points.insert(local_points.end(), {static_cast<Real>(label), x[0], x[1], x[2]});
@@ -1633,8 +1655,18 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                     }
                 }
             }
-            sumInPlace(context, erased);
+            const auto erased = orderedLabelSums(gatherAll(context, erased_records), 1u, count);
             maxInPlace(context, extent);
+            // A canonical identity of each component for ties: the smallest
+            // global id among its cells, which does not depend on the partition.
+            std::vector<Real> canonical(count, -std::numeric_limits<Real>::infinity());
+            for (std::size_t c = 0; c < cells.size(); ++c) {
+                const auto label = component.cell[c];
+                if (label < 0) continue;
+                auto& id = canonical[static_cast<std::size_t>(label)];
+                id = std::max(id, -static_cast<Real>(mesh.getCellGlobalId(cells[c].id)));
+            }
+            maxInPlace(context, canonical);
             const auto points = gatherAll(context, local_points);
             std::vector<std::vector<Point>> region(count);
             for (std::size_t r = 0; r + 3u < points.size(); r += 4u) {
@@ -1678,7 +1710,10 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const auto d = static_cast<std::size_t>(triples[r]);
                 const auto s = static_cast<long long>(triples[r + 1u]);
                 const Real distance = triples[r + 2u];
-                if (distance < best_distance[d] || (distance == best_distance[d] && s < best_label[d])) {
+                if (distance < best_distance[d] ||
+                    (distance == best_distance[d] &&
+                     (best_label[d] < 0 || canonical[static_cast<std::size_t>(s)] >
+                                               canonical[static_cast<std::size_t>(best_label[d])]))) {
                     best_distance[d] = distance;
                     best_label[d] = s;
                 }
@@ -1733,6 +1768,9 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     // Per component: volume change, previous and current flux, exact remainder, volume scale.
     constexpr std::size_t kBudgetTerms = 5u;
     std::vector<Real> budget;
+    // When set, every owned cell of a donor appends (label, cell id, volume
+    // change, previous flux, current flux) to it.
+    std::vector<Real>* donor_cell_terms = nullptr;
     auto evaluate_endpoint = [&](std::span<const Real> endpoint, InterfaceSums& current, bool with_budget) {
         unsigned long long local_cut_cells = 0;
         std::vector<Real> remainder(1, 0);
@@ -1789,6 +1827,18 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                     }
                     terms[3] += exact && weight > 0 ? defect : Real{0};
                     terms[4] += cell.measure * (fraction + cell.previous_fraction);
+                    if (donor_cell_terms && donor[static_cast<std::size_t>(label)]) {
+                        Real previous_cell_flux = 0;
+                        Real current_cell_flux = 0;
+                        for (int j = 0; j < cell.corners; ++j) {
+                            previous_cell_flux += cell.previous_trace.f[j];
+                            current_cell_flux += trace.f[j];
+                        }
+                        donor_cell_terms->insert(donor_cell_terms->end(),
+                                                 {static_cast<Real>(label), static_cast<Real>(mesh.getCellGlobalId(cell.id)),
+                                                  cell.measure * (fraction - cell.previous_fraction),
+                                                  previous_cell_flux, current_cell_flux});
+                    }
                 }
             }
         } catch (const std::exception& error) {
@@ -1919,13 +1969,26 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     std::set<std::size_t> projected_groups;
     if (any_donor) {
         // T = K_d - dV_d is fixed: the donor's cells keep their uncut classes.
+        // It is summed cell by cell in global cell order, so that the
+        // transfer does not depend on the partition.
+        std::vector<Real> local_donor_terms;
+        donor_cell_terms = &local_donor_terms;
         InterfaceSums probe(n);
         if (!evaluate_endpoint(iterate, probe, true)) {
             return result;
         }
+        donor_cell_terms = nullptr;
+        const auto donor_terms = gatherAll(context, local_donor_terms);
+        const auto donor_sums = orderedLabelSums(donor_terms, 3u, component.count);
+        for (std::size_t r = 0; r + 5u <= donor_terms.size(); r += 5u) {
+            result.handed_off_cells.push_back(static_cast<GlobalIndex>(donor_terms[r + 1u]));
+        }
+        std::sort(result.handed_off_cells.begin(), result.handed_off_cells.end());
+        result.handed_off_cells.erase(std::unique(result.handed_off_cells.begin(), result.handed_off_cells.end()),
+                                      result.handed_off_cells.end());
         for (std::size_t d = 0; d < component.count; ++d) {
             if (!donor[d]) continue;
-            const Real* terms = &budget[kBudgetTerms * d];
+            const Real* terms = &donor_sums[3u * d];
             const Real transfer = Real{0.5} * dt * (terms[1] + terms[2]) - terms[0];
             received[static_cast<std::size_t>(recipient_of[d])] += transfer;
             ++result.handed_off_components;

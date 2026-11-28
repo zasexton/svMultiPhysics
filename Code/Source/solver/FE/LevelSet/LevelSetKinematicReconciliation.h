@@ -95,6 +95,9 @@ struct LevelSetKinematicReconciliationResult {
     Real handed_off_absolute_volume{0.0};
     // Removable coefficients reflected across the isovalue before reconciling.
     std::size_t removed_feature_dofs{0u};
+    // Global ids of the cells of the handed-off components (sorted, identical
+    // on every rank).
+    std::vector<GlobalIndex> handed_off_cells{};
 };
 
 /*

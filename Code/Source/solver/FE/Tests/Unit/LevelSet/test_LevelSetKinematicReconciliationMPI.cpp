@@ -461,7 +461,7 @@ TEST(LevelSetKinematicReconciliationMPI, ComponentHandoffMatchesSerialReferenceA
         EXPECT_EQ(s.handed_off_components, 1u);
         EXPECT_EQ(p.handed_off_components, s.handed_off_components);
         EXPECT_GT(sign * s.handed_off_volume, 0.0);
-        EXPECT_NEAR(p.handed_off_volume, s.handed_off_volume, 1.0e-15);
+        EXPECT_EQ(p.handed_off_volume, s.handed_off_volume);
         EXPECT_NEAR(p.reconciled_negative_volume, s.reconciled_negative_volume, 1.0e-14);
         EXPECT_NEAR(s.reconciled_negative_volume, s.previous_negative_volume, 1.0e-14);
         const auto pv = parallel.byVertex(parallel_values);
