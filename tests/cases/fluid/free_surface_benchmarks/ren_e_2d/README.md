@@ -84,6 +84,81 @@ error at which a law speed is still quantitatively useful; 2% mirrors the D19
 time-step criteria of the static drop and capillary wave in relative terms.  The
 convergence requirement is the D1 working criterion (error decreasing with h).
 
+## Regression after the wall-crossing projection and its correction (2026-11-28)
+
+**FAIL at the integration tip, PASS after 6637bb913.** At 4e784ef9b, and already at
+780720311, the 18 runs failed `advancing_time_step`, `receding_geometric_rms_every_level`,
+`receding_geometric_mean_signed_every_level` and `receding_time_step`.  Binaries
+6e21160c (2026-10-11) and 7fd81048c (2026-11-24) reproduce the recorded pass on the
+runs repeated with them.  For example, R/h = 32 receding at dt0 gives a displacement of
+-0.03665 and -0.03667 and a geometric RMS of 2.9% and 2.8%, against -0.03432 and 7.3%
+at the tip.
+
+The cause was the R5 wall-crossing projection of kinematic reconciliation
+(a241d4ad8).  Each cut wall edge keeps its zero at the wall-characteristic fraction,
+and the projection measured the change of the wall vertex values in the interface
+weight gbar.  The contact triangle of an edge whose third vertex lies above its
+inactive end is (active wall vertex, inactive wall vertex, vertex above it).  As the
+root nears the active end (s -> 0), the gbar of the inactive end, which lies in no
+other cut cell, falls like s^2 while its constraint coefficient falls like s, so that
+vertex was moved by the residual over s.
+
+The per-step trace at R/h = 32, dt0 shows the effect.  The inactive wall vertex took
+-1.4e-3 at s = 0.008, twenty times its lumped step, and the cell angle that the strong
+law reads fell from 80.3 to 70.6 degrees.  The law speed nearly doubled before the
+crossing of an even wall vertex.  Just after the crossing one output sample had
+theta_d = 89.57 degrees, and that single sample produced the receding RMS of 1.93 at
+dt0/2.  Both wall triangles that share an even-numbered wall vertex have their third
+vertex above the other end of their edge, so the same geometry occurs on both sides of
+every even-vertex crossing.  The advancing contact met it on its way to x = 0.875 early
+in the run, where its angle rose from 104.5 to 105.6 degrees, and the advancing RMS
+grew as dt shrank.
+
+6637bb913 weighs the projection by the lumped measure of the cut cells around each
+node, which does not vanish with the cut.  The 18 runs with that binary pass every
+gate:
+
+| case | geometric RMS error, R/h = 8 / 16 / 32 (dt0/4) | mean signed geometric error | displacement at t = 0.25 | displacement changes, observed order |
+|---|---|---|---|---|
+| advancing | 2.1% / 0.98% / 1.3% | +0.4% / +0.3% / +0.4% | 0.03303 / 0.03291 / 0.03103 | 1.2e-4, 1.9e-3 (order -3.95) |
+| receding | 0.23% / 0.56% / 2.5% | -0.1% / -0.1% / -0.7% | -0.05216 / -0.04065 / -0.03644 | 1.2e-2, 4.2e-3 (order 1.45) |
+
+At R/h = 32 the displacement changes by 0.30% (advancing) and 0.03% (receding) from
+dt0/2 to dt0/4 (tip: 4.8% and 6.6%).  The geometric RMS now decreases as dt shrinks
+(advancing R/h = 32: 1.6%, 1.4%, 1.3%).  Signs agree in every sample, and the area drift
+is at most 3.0e-5.
+
+### What the geometric statistic sees
+
+* With the strong law the wall fluid speed equals V(theta_cell).  The wall trace of
+  phi_h moves on the wall characteristic of the advection velocity (A30/R5).  The
+  geometric error therefore measures how well the transported wall root follows the
+  imposed speed, sampled at the output cadence.
+* theta_d is the angle of the P1 contour in the one cut wall triangle.  On the
+  alternating-diagonal mesh the third vertex of a wall triangle lies above one end of
+  its edge, and the column of that vertex changes when the contact line crosses an
+  even-numbered wall vertex.  theta_d then jumps by about 2 degrees even in a correct
+  run (R/h = 32 receding: 80.0 to 82.1 degrees), and the imposed speed jumps with it.
+  The centred difference over the 2 x 0.0125 window around the crossing differs from
+  the instantaneous law after the crossing by 9 to 13% in that one sample.  Such
+  samples set a floor of about 1 to 3% on the RMS and up to about 1% on the mean signed
+  error.  This floor comes from the single-cell angle and is not a defect.
+* The per-sample normalization by |V(theta_d)| is ill-conditioned near theta_e.  In a
+  correct run |V| stays at or above 0.077 here, so the statistic is well defined.  The
+  sample at theta_d = 89.57 degrees recorded a real solver event, not differencing
+  noise.
+* A window-consistent statistic would remove the crossing floor.  It would compare the
+  centred difference with the law averaged over the same window, which needs per-step
+  law speeds, and normalize by the RMS of the law over the run.  It is recommended for
+  a revision of the criteria; the D39 criteria are unchanged.
+* The dt0/2 to dt0/4 displacement criterion compares a nonzero endpoint at fixed mesh
+  and time.  It uses no differencing and is sound as a time-step sensitivity check.
+* With the physical slip length fixed (l_s = R/4, so l_s/h = 2, 4, 8) the continuum
+  problem is the same at every level.  The displacement should converge as h
+  decreases, at about first order for a P1 angle taken one cell from the wall.  The
+  crossing times and jumps make the observed order noisy, and the advancing case is
+  still not monotone, as in the 2026-10-11 result.
+
 ## Result with the strong law (job 47330724, re-verified under D39 on 2026-10-11)
 
 **PASS.** The 18 runs of the strong-law protocol set (binary 62df122c, decks equal to
