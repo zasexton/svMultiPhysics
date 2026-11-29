@@ -105,6 +105,81 @@ TEST(GhostContributionManagerMPITest, TwoRankGhostExchange) {
     }
 }
 
+TEST(GhostContributionManagerMPITest, DeterministicReceiverOrdersShuffledContributions) {
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 2) {
+        GTEST_SKIP() << "Run with 2 MPI ranks to enable this test";
+    }
+
+    dofs::DofMap dof_map(1, 6, 6);
+    dof_map.setCellDofs(0, std::array<GlobalIndex, 6>{0, 1, 2, 3, 4, 5});
+    dof_map.setNumDofs(6);
+    dof_map.setNumLocalDofs(0);
+    dof_map.setMyRank(rank);
+    dof_map.setDofOwnership([](GlobalIndex row) { return row < 3 ? 0 : 1; });
+    dof_map.finalize();
+
+    GhostContributionManager manager(dof_map, MPI_COMM_WORLD);
+    manager.setPolicy(GhostPolicy::ReverseScatter);
+    // Preserve the sender's insertion order so only the receiver can sort the message.
+    manager.setDeterministic(rank == 1);
+    manager.initialize();
+
+    if (rank == 0) {
+        manager.addMatrixContribution(5, 1, -11.0);
+        manager.addMatrixRowOperation(3, false);
+        manager.addMatrixContribution(3, 3, 21.0, AddMode::Max);
+        manager.addMatrixContribution(5, 0, 4.0);
+        manager.addMatrixContribution(3, 3, 8.0);
+        manager.addMatrixContribution(3, 0, 7.0);
+        manager.addVectorContribution(5, -2.0);
+        manager.addVectorZeroOperation(3);
+        manager.addVectorContribution(3, 6.0, AddMode::Max);
+        manager.addVectorContribution(4, 1.0);
+        manager.addVectorContribution(3, 9.0);
+    }
+    manager.exchangeContributions();
+
+    const auto matrix = manager.getReceivedMatrixContributions();
+    const auto vector = manager.getReceivedVectorContributions();
+    if (rank == 0) {
+        EXPECT_TRUE(matrix.empty());
+        EXPECT_TRUE(vector.empty());
+        return;
+    }
+
+    const std::array<GhostContribution, 6> expected_matrix{{
+        {3, 0, 7.0}, {3, 3, 8.0}, {3, 3, 21.0, AddMode::Max},
+        {3, 3, 0.0, AddMode::Insert, GhostMatrixOp::ZeroRow},
+        {5, 0, 4.0}, {5, 1, -11.0},
+    }};
+    ASSERT_EQ(matrix.size(), expected_matrix.size());
+    for (std::size_t i = 0; i < expected_matrix.size(); ++i) {
+        SCOPED_TRACE(::testing::Message() << "matrix entry " << i);
+        EXPECT_EQ(matrix[i].global_row, expected_matrix[i].global_row);
+        EXPECT_EQ(matrix[i].global_col, expected_matrix[i].global_col);
+        EXPECT_EQ(matrix[i].op, expected_matrix[i].op);
+        EXPECT_EQ(matrix[i].mode, expected_matrix[i].mode);
+        EXPECT_DOUBLE_EQ(matrix[i].value, expected_matrix[i].value);
+    }
+
+    const std::array<GhostVectorContribution, 5> expected_vector{{
+        {3, 9.0}, {3, 6.0, AddMode::Max},
+        {3, 0.0, AddMode::Insert, GhostVectorOp::Zero}, {4, 1.0}, {5, -2.0},
+    }};
+    ASSERT_EQ(vector.size(), expected_vector.size());
+    for (std::size_t i = 0; i < expected_vector.size(); ++i) {
+        SCOPED_TRACE(::testing::Message() << "vector entry " << i);
+        EXPECT_EQ(vector[i].global_row, expected_vector[i].global_row);
+        EXPECT_EQ(vector[i].op, expected_vector[i].op);
+        EXPECT_EQ(vector[i].mode, expected_vector[i].mode);
+        EXPECT_DOUBLE_EQ(vector[i].value, expected_vector[i].value);
+    }
+}
+
 TEST(GhostContributionManagerMPITest, MultiRankGhostExchange) {
     int rank = 0;
     int size = 1;
