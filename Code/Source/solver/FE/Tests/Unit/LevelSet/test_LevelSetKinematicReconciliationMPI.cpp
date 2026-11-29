@@ -32,8 +32,10 @@ namespace level_set = svmp::FE::level_set;
 // with `columns` the blocks are columns of cells instead of rows.
 class StructuredTrianglePartition final : public FE::assembly::IMeshAccess {
 public:
-    StructuredTrianglePartition(int n, int rank, int size, bool floor = false, bool columns = false)
-        : rank_(rank), size_(size), n_(n), floor_(floor), columns_(columns)
+    StructuredTrianglePartition(int n, int rank, int size, bool floor, bool columns,
+                                std::vector<FE::GlobalIndex> cell_global_ids)
+        : rank_(rank), size_(size), n_(n), floor_(floor), columns_(columns),
+          cell_global_ids_(std::move(cell_global_ids))
     {
         const int extent = n + 1;
         for (int j = 0; j <= n; ++j) {
@@ -81,7 +83,7 @@ public:
             }
             info.cell2vertex_offsets.push_back(
                 static_cast<FE::MeshOffset>(info.cell2vertex_data.size()));
-            info.cell_gids.push_back(static_cast<FE::MeshGlobalId>(c));
+            info.cell_gids.push_back(getCellGlobalId(static_cast<FE::GlobalIndex>(c)));
             info.cell_owner_ranks.push_back(owner(static_cast<FE::GlobalIndex>(c)));
         }
         for (std::size_t v = 0; v < coordinates_.size(); ++v) {
@@ -93,6 +95,10 @@ public:
     [[nodiscard]] FE::GlobalIndex numCells() const override
     {
         return static_cast<FE::GlobalIndex>(cells_.size());
+    }
+    [[nodiscard]] FE::GlobalIndex getCellGlobalId(FE::GlobalIndex cell) const override
+    {
+        return cell_global_ids_.empty() ? cell : cell_global_ids_.at(static_cast<std::size_t>(cell));
     }
     [[nodiscard]] FE::GlobalIndex numOwnedCells() const override
     {
@@ -178,6 +184,7 @@ private:
     FE::GlobalIndex n_{0};
     bool floor_{false};
     bool columns_{false};
+    std::vector<FE::GlobalIndex> cell_global_ids_;
     std::vector<std::array<FE::Real, 3>> coordinates_;
     std::vector<std::array<FE::GlobalIndex, 3>> cells_;
 };
@@ -198,8 +205,9 @@ struct Layout {
     FE::dofs::DofHandler phi;
     FE::dofs::DofHandler velocity;
 
-    Layout(int n, MPI_Comm communicator, int rank, int size, bool floor = false, bool columns = false)
-        : mesh(n, rank, size, floor, columns)
+    Layout(int n, MPI_Comm communicator, int rank, int size, bool floor = false, bool columns = false,
+           std::vector<FE::GlobalIndex> cell_global_ids = {})
+        : mesh(n, rank, size, floor, columns, std::move(cell_global_ids))
     {
         FE::spaces::H1Space scalar(FE::ElementType::Triangle3, /*order=*/1);
         phi.distributeDofs(mesh.topology(), scalar, dofOptions(communicator, rank, size));
@@ -480,6 +488,79 @@ TEST(LevelSetKinematicReconciliationMPI, ComponentHandoffMatchesSerialReferenceA
             EXPECT_EQ(maximum[v], minimum[v]) << "vertex " << v;
         }
     }
+}
+
+TEST(LevelSetKinematicReconciliationMPI, CompactHandoffKeepsExactCellIdsAndBreaksDistanceTiesByGlobalId)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    constexpr int n = 16;
+    constexpr int cells = 2 * n * n;
+    constexpr FE::GlobalIndex base = FE::GlobalIndex{1} << 62;
+    // The upper interface has the smaller cell IDs. All 512 high IDs round to
+    // the same double, although ordering them must give the same recipient.
+    std::vector<FE::GlobalIndex> small_ids, large_ids;
+    for (int cell = 0; cell < cells; ++cell) {
+        small_ids.push_back(cells - 1 - cell);
+        large_ids.push_back(base + small_ids.back());
+    }
+    const Layout serial(n, MPI_COMM_SELF, 0, 1, false, false, small_ids);
+    const Layout parallel(n, MPI_COMM_WORLD, rank, size, false, false, large_ids);
+    constexpr FE::Real radius = 1.0 / 64.0;
+    const auto background = [](const auto& x) {
+        return std::min(x[1] - 23.0 / 64.0, 41.0 / 64.0 - x[1]);
+    };
+    const auto previous = [&](const auto& x) {
+        return std::min(background(x), std::abs(x[0] - 0.5) + std::abs(x[1] - 0.5) - radius);
+    };
+    const auto transported = [&](const auto& x) {
+        return (x[0] == 0.5 && x[1] == 0.5) ? radius : previous(x);
+    };
+    const level_set::LevelSetComponentHandoffOptions handoff{.enabled = true};
+    const auto run = [&](const Layout& layout, std::vector<FE::Real>& endpoint) {
+        const auto zero = layout.vector([](const auto&) { return std::array<FE::Real, 2>{}; });
+        return level_set::reconcileLevelSetWithKinematicFlux(
+            layout.mesh, layout.phi, layout.velocity, 0.0, 1.0e-12, 0.01, layout.scalar(previous),
+            layout.scalar(transported), zero, zero, endpoint, nullptr, &handoff);
+    };
+    std::vector<FE::Real> serial_endpoint, parallel_endpoint;
+    const auto reference = run(serial, serial_endpoint);
+    const auto result = run(parallel, parallel_endpoint);
+    ASSERT_TRUE(reference.success) << reference.diagnostic;
+    ASSERT_TRUE(result.success) << result.diagnostic;
+    ASSERT_EQ(reference.handed_off_components, 1u);
+    ASSERT_EQ(result.handed_off_components, 1u);
+    EXPECT_EQ(result.handed_off_volume, reference.handed_off_volume);
+
+    // The only donor cells are the triangles incident to the central vertex.
+    std::vector<FE::GlobalIndex> expected_cells;
+    for (int cell = 0; cell < cells; ++cell) {
+        std::vector<FE::GlobalIndex> vertices;
+        parallel.mesh.getCellNodes(cell, vertices);
+        constexpr FE::GlobalIndex center = (n / 2) * (n + 1) + n / 2;
+        if (std::find(vertices.begin(), vertices.end(), center) != vertices.end()) {
+            expected_cells.push_back(large_ids[cell]);
+        }
+    }
+    std::sort(expected_cells.begin(), expected_cells.end());
+    EXPECT_EQ(result.handed_off_cells, expected_cells);
+
+    const auto expected = serial.byVertex(serial_endpoint);
+    const auto observed = parallel.byVertex(parallel_endpoint);
+    FE::Real upper_change = 0.0;
+    for (FE::GlobalIndex v = 0; v < parallel.mesh.numVertices(); ++v) {
+        const auto x = parallel.mesh.getNodeCoordinates(v);
+        EXPECT_NEAR(observed[v], expected[v], 1.0e-14) << "vertex " << v;
+        if (x[1] > 0.5) {
+            upper_change = std::max(upper_change, std::abs(expected[v] - transported(x)));
+        } else {
+            EXPECT_NEAR(expected[v], transported(x), 1.0e-14);
+        }
+    }
+    EXPECT_GT(upper_change, 1.0e-6);
 }
 
 TEST(LevelSetKinematicReconciliationMPI, CutWallCellGradientMatchesSerialReferenceAcrossThePartition)

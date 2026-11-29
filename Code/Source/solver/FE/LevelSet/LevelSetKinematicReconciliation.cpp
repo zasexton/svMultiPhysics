@@ -19,6 +19,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -603,29 +604,11 @@ void maxInPlace(const Collective& context, std::vector<Real>& values)
     return 0;
 }
 
-// Per-label sums of records (label, cell id, value_1 .. value_m) gathered from
-// every rank, taken in ascending cell-id order: the sums do not depend on
-// the partition or on the rank order.
-[[nodiscard]] std::vector<Real> orderedLabelSums(const std::vector<Real>& records, std::size_t width,
-                                                 std::size_t labels)
-{
-    const std::size_t stride = 2u + width;
-    std::vector<std::size_t> order;
-    for (std::size_t r = 0; r + stride <= records.size(); r += stride) order.push_back(r);
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        return std::make_pair(records[a], records[a + 1u]) < std::make_pair(records[b], records[b + 1u]);
-    });
-    std::vector<Real> sums(width * labels, 0);
-    for (const auto r : order) {
-        const auto label = static_cast<std::size_t>(records[r]);
-        for (std::size_t k = 0; k < width; ++k) sums[width * label + k] += records[r + 2u + k];
-    }
-    return sums;
-}
-
 // Gather every rank's values in rank order on every rank.
-[[nodiscard]] std::vector<Real> gatherAll(const Collective& context, const std::vector<Real>& local)
+template <typename T>
+[[nodiscard]] std::vector<T> gatherAll(const Collective& context, const std::vector<T>& local)
 {
+    static_assert(std::is_same_v<T, Real> || std::is_same_v<T, GlobalIndex>);
 #if FE_HAS_MPI
     if (context.active) {
         int size = 1;
@@ -643,9 +626,10 @@ void maxInPlace(const Collective& context, std::vector<Real>& values)
             displacements[r] = static_cast<int>(total);
             total += counts[r];
         }
-        std::vector<Real> all(static_cast<std::size_t>(total));
-        MPI_Allgatherv(local.data(), count, realType(), all.data(), counts.data(),
-                       displacements.data(), realType(), context.communicator);
+        const auto type = std::is_same_v<T, GlobalIndex> ? MPI_INT64_T : realType();
+        std::vector<T> all(static_cast<std::size_t>(total));
+        MPI_Allgatherv(local.data(), count, type, all.data(), counts.data(),
+                       displacements.data(), type, context.communicator);
         return all;
     }
 #else
@@ -653,6 +637,58 @@ void maxInPlace(const Collective& context, std::vector<Real>& values)
 #endif
     return local;
 }
+
+void minCellIdsInPlace(const Collective& context, std::vector<GlobalIndex>& ids)
+{
+#if FE_HAS_MPI
+    if (context.active && !ids.empty()) {
+        if (ids.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::overflow_error("level-set kinematic reconciliation exceeds the MPI count range");
+        }
+        MPI_Allreduce(MPI_IN_PLACE, ids.data(), static_cast<int>(ids.size()), MPI_INT64_T, MPI_MIN,
+                      context.communicator);
+    }
+#else
+    (void)context;
+    (void)ids;
+#endif
+}
+
+// Sum each component's contributions in global cell order on every rank.
+// IDs and physical values travel in their respective native MPI types.
+template <std::size_t Width>
+struct HandoffCellContributions {
+    std::vector<GlobalIndex> keys; // (component label, global cell ID) per contribution
+    std::vector<Real> values;
+
+    void append(GlobalIndex label, GlobalIndex id, const std::array<Real, Width>& terms)
+    {
+        keys.insert(keys.end(), {label, id});
+        values.insert(values.end(), terms.begin(), terms.end());
+    }
+
+    [[nodiscard]] std::vector<Real> orderedSums(const Collective& context, std::size_t labels,
+                                                std::vector<GlobalIndex>* donor_cells = nullptr) const
+    {
+        const auto all_keys = gatherAll(context, keys);
+        const auto all_values = gatherAll(context, values);
+        std::vector<std::size_t> order(all_keys.size() / 2u);
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            return std::pair{all_keys[2u * a], all_keys[2u * a + 1u]} <
+                   std::pair{all_keys[2u * b], all_keys[2u * b + 1u]};
+        });
+        std::vector<Real> sums(Width * labels, 0);
+        for (const auto record : order) {
+            const auto label = static_cast<std::size_t>(all_keys[2u * record]);
+            for (std::size_t k = 0; k < Width; ++k) {
+                sums[Width * label + k] += all_values[Width * record + k];
+            }
+            if (donor_cells) donor_cells->push_back(all_keys[2u * record + 1u]);
+        }
+        return sums;
+    }
+};
 
 // ---- wall-trace kinematics ---------------------------------------------------
 // On an impermeable boundary facet (w . n = 0 at both time levels) the trace of
@@ -1645,7 +1681,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             maxInPlace(context, swept_outside);
             // Erased measure, -h_C and swept flag per label; erased points as (label, x, y, z).
-            std::vector<Real> erased_records;
+            HandoffCellContributions<1> erased_records;
             std::vector<Real> extent(2u * count, -std::numeric_limits<Real>::infinity());
             std::vector<Real> local_points;
             for (std::size_t c = 0; c < cells.size(); ++c) {
@@ -1661,9 +1697,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const auto on_side = [&](std::size_t i) {
                     return (born[d] ? transported_negative(i) : previous_negative(i)) == negative_side;
                 };
-                erased_records.insert(erased_records.end(),
-                                      {static_cast<Real>(label), static_cast<Real>(mesh.getCellGlobalId(cell.id)),
-                                       cell.measure * (negative_side ? fraction : Real{1} - fraction)});
+                erased_records.append(label, mesh.getCellGlobalId(cell.id),
+                                      {cell.measure * (negative_side ? fraction : Real{1} - fraction)});
                 extent[2u * d] = std::max(extent[2u * d], -std::pow(cell.measure, Real{1} / dimension));
                 const auto append = [&](const Point& x) {
                     local_points.insert(local_points.end(), {static_cast<Real>(label), x[0], x[1], x[2]});
@@ -1679,18 +1714,18 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                     }
                 }
             }
-            const auto erased = orderedLabelSums(gatherAll(context, erased_records), 1u, count);
+            const auto erased = erased_records.orderedSums(context, count);
             maxInPlace(context, extent);
             // A canonical identity of each component for ties: the smallest
             // global id among its cells, which does not depend on the partition.
-            std::vector<Real> canonical(count, -std::numeric_limits<Real>::infinity());
+            std::vector<GlobalIndex> canonical(count, std::numeric_limits<GlobalIndex>::max());
             for (std::size_t c = 0; c < cells.size(); ++c) {
                 const auto label = component.cell[c];
                 if (label < 0) continue;
                 auto& id = canonical[static_cast<std::size_t>(label)];
-                id = std::max(id, -static_cast<Real>(mesh.getCellGlobalId(cells[c].id)));
+                id = std::min(id, mesh.getCellGlobalId(cells[c].id));
             }
-            maxInPlace(context, canonical);
+            minCellIdsInPlace(context, canonical);
             const auto points = gatherAll(context, local_points);
             std::vector<std::vector<Point>> region(count);
             for (std::size_t r = 0; r + 3u < points.size(); r += 4u) {
@@ -1736,7 +1771,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 const Real distance = triples[r + 2u];
                 if (distance < best_distance[d] ||
                     (distance == best_distance[d] &&
-                     (best_label[d] < 0 || canonical[static_cast<std::size_t>(s)] >
+                     (best_label[d] < 0 || canonical[static_cast<std::size_t>(s)] <
                                                canonical[static_cast<std::size_t>(best_label[d])]))) {
                     best_distance[d] = distance;
                     best_label[d] = s;
@@ -1798,7 +1833,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     std::vector<Real> budget;
     // When set, every owned cell of a donor appends (label, cell id, volume
     // change, previous flux, current flux) to it.
-    std::vector<Real>* donor_cell_terms = nullptr;
+    HandoffCellContributions<3>* donor_cell_terms = nullptr;
     auto evaluate_endpoint = [&](std::span<const Real> endpoint, InterfaceSums& current, bool with_budget) {
         unsigned long long local_cut_cells = 0;
         std::vector<Real> remainder(1, 0);
@@ -1862,9 +1897,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                             previous_cell_flux += cell.previous_trace.f[j];
                             current_cell_flux += trace.f[j];
                         }
-                        donor_cell_terms->insert(donor_cell_terms->end(),
-                                                 {static_cast<Real>(label), static_cast<Real>(mesh.getCellGlobalId(cell.id)),
-                                                  cell.measure * (fraction - cell.previous_fraction),
+                        donor_cell_terms->append(label, mesh.getCellGlobalId(cell.id),
+                                                 {cell.measure * (fraction - cell.previous_fraction),
                                                   previous_cell_flux, current_cell_flux});
                     }
                 }
@@ -1999,18 +2033,14 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         // T = K_d - dV_d is fixed: the donor's cells keep their uncut classes.
         // It is summed cell by cell in global cell order, so that the
         // transfer does not depend on the partition.
-        std::vector<Real> local_donor_terms;
+        HandoffCellContributions<3> local_donor_terms;
         donor_cell_terms = &local_donor_terms;
         InterfaceSums probe(n);
         if (!evaluate_endpoint(iterate, probe, true)) {
             return result;
         }
         donor_cell_terms = nullptr;
-        const auto donor_terms = gatherAll(context, local_donor_terms);
-        const auto donor_sums = orderedLabelSums(donor_terms, 3u, component.count);
-        for (std::size_t r = 0; r + 5u <= donor_terms.size(); r += 5u) {
-            result.handed_off_cells.push_back(static_cast<GlobalIndex>(donor_terms[r + 1u]));
-        }
+        const auto donor_sums = local_donor_terms.orderedSums(context, component.count, &result.handed_off_cells);
         std::sort(result.handed_off_cells.begin(), result.handed_off_cells.end());
         result.handed_off_cells.erase(std::unique(result.handed_off_cells.begin(), result.handed_off_cells.end()),
                                       result.handed_off_cells.end());
