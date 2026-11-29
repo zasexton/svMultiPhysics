@@ -1302,9 +1302,11 @@ struct InterfaceComponents {
     return components;
 }
 
-struct SharedTraceRetry {
-    bool available{false};
-    bool enabled{false};
+struct TraceRedistributionRetry {
+    bool shared_available{false};
+    bool adjust_shared{false};
+    bool ring_available{false};
+    bool refill_ring{false};
 };
 
 // A read-only endpoint measurement stops after the first trace integration.
@@ -1328,7 +1330,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     const LevelSetComponentHandoffOptions* handoff = nullptr,
     bool* used_connected_shared_patch = nullptr,
     bool* stopped_above_nodal_roundoff = nullptr,
-    SharedTraceRetry* shared_trace = nullptr)
+    TraceRedistributionRetry* retry = nullptr)
 {
     LevelSetKinematicReconciliationResult result;
     const auto context = collectiveFor(level_set_dofs);
@@ -1558,7 +1560,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
 
     // ---- wall-trace kinematics (collective) ----------------------------------
     LocalWallTrace local_wall;
-    const bool adjust_shared = shared_trace && shared_trace->enabled;
+    const bool adjust_shared = retry && retry->adjust_shared;
+    const bool refill_ring = retry && retry->refill_ring;
     std::vector<Real> boundary_node(adjust_shared ? n : 0, 0);
     try {
         std::unordered_map<GlobalIndex, std::size_t> owned;
@@ -2111,6 +2114,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     // acceptance test while it still moves: the iteration then continues to
     // the first endpoint that passes it.
     bool balance_pending = false;
+    bool ring_left_capacity = false;
     for (int iteration = 0; iteration < kMaxGeometryIterations; ++iteration) {
         InterfaceSums current(n);
         if (!evaluate_endpoint(iterate, current, false)) {
@@ -2123,6 +2127,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         // The limited part of its correction is moved to the available tests
         // on its connected cut-cell patch.
         unplaced_volume = 0;
+        ring_left_capacity = false;
         skipped = 0u;
         redistributed = 0u;
         std::vector<Real> delta(n, 0.0);
@@ -2438,10 +2443,10 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                                              const auto& remove) {
             for (;;) {
                 for (std::size_t i = 0; i < n; ++i) {
-                    // On the shared retry use the same rounded correction as
-                    // the returned endpoint, including the carried nodal change.
-                    trial[i] = adjust_shared ? transported_level_set[i] + (base[i] + added[i])
-                                             : transported_level_set[i] + base[i] + added[i];
+                    // For retried shares use the rounded correction that the
+                    // returned endpoint will actually store.
+                    trial[i] = adjust_shared || refill_ring ? transported_level_set[i] + (base[i] + added[i])
+                                                            : transported_level_set[i] + base[i] + added[i];
                 }
                 std::vector<Real> strip(n, 0);
                 for (std::size_t c = 0; c < cells.size(); ++c) {
@@ -2497,6 +2502,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         const auto distribute_remaining = [&](std::size_t source, long long label, Real remaining) {
             std::vector<Real> seen(n, 0), front(n, 0);
             seen[source] = front[source] = 1;
+            bool partly_saturated_ring = false;
             while (remaining != 0) {
                 std::vector<Real> next(n, 0);
                 for (std::size_t c = 0; c < cells.size(); ++c) {
@@ -2514,25 +2520,41 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 if (std::none_of(next.begin(), next.end(), [](Real value) { return value != 0; })) break;
                 front.swap(next);
                 Real weight = 0;
+                std::vector<std::size_t> receivers;
                 for (std::size_t i = 0; i < n; ++i) {
                     if (!front[i]) continue;
                     seen[i] = 1;
-                    if (eligible[i] && !frozen_flag[i]) weight += gbar[i];
+                    if (eligible[i] && !frozen_flag[i]) {
+                        receivers.push_back(i);
+                        weight += gbar[i];
+                    }
                 }
-                if (!(weight > 0)) continue;
-                const Real share = remaining / weight;
-                std::vector<Real> added(n, 0);
-                remaining = 0;
-                for (std::size_t i = 0; i < n; ++i) {
-                    if (!front[i] || !eligible[i] || frozen_flag[i]) continue;
-                    const Real proposed = delta[i] + share;
-                    const Real accepted = bounded(i, proposed);
-                    added[i] = accepted == proposed ? share : accepted - delta[i];
-                    remaining += gbar[i] * (share - added[i]);
+                while (weight > 0 && remaining != 0) {
+                    const Real share = remaining / weight;
+                    std::vector<Real> added(n, 0);
+                    remaining = 0;
+                    for (const auto i : receivers) {
+                        const Real proposed = delta[i] + share;
+                        const Real accepted = bounded(i, proposed);
+                        added[i] = accepted == proposed ? share : accepted - delta[i];
+                        remaining += gbar[i] * (share - added[i]);
+                    }
+                    protect_cut_classes(delta, added, [&](auto, Real rejected) { remaining += rejected; });
+                    for (const auto i : receivers) delta[i] += added[i];
+                    if (remaining == 0) break;
+
+                    // A clipped or stripped node cannot take the rest of
+                    // this share. Nodes that took the full increment may
+                    // still have room in this same connected ring.
+                    const auto blocked = std::erase_if(receivers, [&](auto i) { return added[i] != share; });
+                    if (blocked == 0 || receivers.empty()) break;
+                    partly_saturated_ring = true;
+                    if (!refill_ring) break;
+                    weight = 0;
+                    for (const auto i : receivers) weight += gbar[i];
                 }
-                protect_cut_classes(delta, added, [&](auto, Real rejected) { remaining += rejected; });
-                for (std::size_t i = 0; i < n; ++i) delta[i] += added[i];
             }
+            if (remaining != 0 && partly_saturated_ring) ring_left_capacity = true;
             unplaced_by_interface[label] += remaining;
             if (remaining == 0) ++redistributed;
             else ++skipped;
@@ -2753,11 +2775,12 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                                       unplaced_volume <= solver_volume_tolerance && worst_component == 0;
     if (!result.converged || !result.volume_balance_satisfied) {
         result.retryable_failure = true;
-        if (shared_trace && !adjust_shared) {
+        if (retry && ring_left_capacity) retry->ring_available = true;
+        if (retry && !adjust_shared) {
             for (const auto& [origin, k] : component.splits) {
                 const auto [i, label] = origin;
                 if (movable_shared_trace(i) && split_g[k] > 0 && component_defect(label) > 0) {
-                    shared_trace->available = true;
+                    retry->shared_available = true;
                     break;
                 }
             }
@@ -2826,13 +2849,13 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
     std::vector<Real>& reconciled_level_set, const spaces::FunctionSpace* velocity_space,
     const LevelSetComponentHandoffOptions* handoff, std::span<const std::size_t> removable_dofs)
 {
-    const auto solve = [&](std::span<const Real> endpoint, SharedTraceRetry* shared_trace) {
+    const auto solve = [&](std::span<const Real> endpoint, TraceRedistributionRetry* retry) {
         const auto reconcile = [&](bool* used_connected_shared_patch) {
             const auto attempt = [&](bool* stopped_above_nodal_roundoff) {
                 return integrateKinematicStep(mesh, level_set_dofs, velocity_dofs, isovalue, tolerance, dt,
                     previous_level_set, endpoint, previous_velocity, transported_velocity,
                     &reconciled_level_set, velocity_space, handoff, used_connected_shared_patch,
-                    stopped_above_nodal_roundoff, shared_trace);
+                    stopped_above_nodal_roundoff, retry);
             };
             bool stopped_above_nodal_roundoff = false;
             auto result = attempt(&stopped_above_nodal_roundoff);
@@ -2852,13 +2875,22 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
             // the transported field so the failed geometry cannot bias the solve.
             result = reconcile(nullptr);
         }
-        if (result.retryable_failure && shared_trace && shared_trace->available) {
+        if (result.retryable_failure && retry && retry->shared_available) {
             // Only a rejected constrained solve may vary an interior trace
             // shared by multiple components. Start again from the transported
             // field and keep the result only if all endpoint budgets pass.
-            shared_trace->enabled = true;
+            retry->adjust_shared = true;
             auto adjusted = reconcile(&used_connected_shared_patch);
             if (adjusted.success) return adjusted;
+        }
+        if (result.retryable_failure && retry && retry->ring_available) {
+            // The earlier searches left a signed share after exhausting the
+            // connected patch. Retry with fixed shared traces and reallocate
+            // within a partly saturated ring before advancing the search front.
+            retry->adjust_shared = false;
+            retry->refill_ring = true;
+            auto refilled = reconcile(&used_connected_shared_patch);
+            if (refilled.success) return refilled;
         }
         return result;
     };
@@ -2884,8 +2916,8 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
         }
         reconciled_level_set = output;
     }
-    SharedTraceRetry shared_trace;
-    return solve(transported_level_set, &shared_trace);
+    TraceRedistributionRetry retry;
+    return solve(transported_level_set, &retry);
 }
 
 std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,

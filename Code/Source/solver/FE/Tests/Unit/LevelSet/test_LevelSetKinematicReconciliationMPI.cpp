@@ -379,6 +379,50 @@ TEST(LevelSetKinematicReconciliationMPI, BalancesTwoRegionsSharingAPartitionEdge
     }
 }
 
+TEST(LevelSetKinematicReconciliationMPI, RedistributesWithinARingSplitAcrossRanks)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const Layout parallel(2, MPI_COMM_WORLD, rank, size);
+    const Layout serial(2, MPI_COMM_SELF, 0, 1);
+    // The middle vertex and its eight dry neighbors form one cut-cell ring.
+    const std::array<FE::Real, 9> previous{8., 8., 4., 0.125, -0.25, 1., 16., 0.125, 2.};
+    const std::array<FE::Real, 9> transported{4., 8., 2., 0.25, -2., 2., 16., 0.0625, 4.};
+    const auto run = [&](const Layout& layout, std::vector<FE::Real>& endpoint) {
+        const auto field = [&](const auto& coefficients) {
+            return layout.scalar([&](const auto& x) {
+                const auto column = static_cast<std::size_t>(2 * x[0]);
+                const auto row = static_cast<std::size_t>(2 * x[1]);
+                return coefficients[3 * row + column];
+            });
+        };
+        const auto zero = layout.vector([](const auto&) { return std::array<FE::Real, 2>{0., 0.}; });
+        return level_set::reconcileLevelSetWithKinematicFlux(
+            layout.mesh, layout.phi, layout.velocity, 0., 1.e-12, 0.01,
+            field(previous), field(transported), zero, zero, endpoint);
+    };
+    std::vector<FE::Real> partitioned, reference;
+    const auto p = run(parallel, partitioned);
+    const auto s = run(serial, reference);
+    ASSERT_TRUE(p.success) << p.diagnostic;
+    ASSERT_TRUE(s.success) << s.diagnostic;
+    const auto values = parallel.byVertex(partitioned);
+    const auto serial_values = serial.byVertex(reference);
+    for (std::size_t i = 0; i < values.size(); ++i) EXPECT_NEAR(values[i], serial_values[i], 1.e-12);
+    const auto area = [](const auto& phi) {
+        constexpr std::array<int, 8> ring{0, 1, 2, 5, 8, 7, 6, 3};
+        const auto root = [&](int v) { return phi[4] / (phi[4] - phi[v]); };
+        FE::Real measure = 0;
+        for (std::size_t k = 0; k < ring.size(); ++k) {
+            measure += 0.125 * root(ring[k]) * root(ring[(k + 1) % ring.size()]);
+        }
+        return measure;
+    };
+    EXPECT_NEAR(area(values), area(previous), 1.e-11);
+}
+
 TEST(LevelSetKinematicReconciliationMPI, BlockedNodeRedistributionMatchesSerialReference)
 {
     int rank = 0;

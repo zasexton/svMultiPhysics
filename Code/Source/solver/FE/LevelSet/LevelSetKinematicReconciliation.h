@@ -202,8 +202,11 @@ struct LevelSetKinematicEndpoint {
  * transported value; the volume they would have moved goes to the eligible
  * nodes of their cells in the same way, except into a cell whose class that
  * would change. If those nodes are blocked, the unused share follows successive
- * connected cut-cell rings to available trace nodes. Pinned interface vertices
- * retain their coefficients and contribute their complete flux in this allocation.
+ * connected cut-cell rings to available trace nodes. When a rejected search
+ * leaves a partly saturated ring, a retry apportions its bounded remainder
+ * among the nodes in that ring that accepted the full increment. Pinned
+ * interface vertices retain their coefficients and contribute their complete
+ * flux in this allocation.
  * Interface components are connected through the cut edges of their cells and
  * through the nodes the interface swept over. At a node shared by components,
  * each component first redistributes its part to its own trace nodes. If the

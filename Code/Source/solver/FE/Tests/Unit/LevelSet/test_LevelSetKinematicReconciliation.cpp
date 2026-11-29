@@ -1964,6 +1964,37 @@ static std::shared_ptr<svmp::Mesh> sharedDryEdgeMesh(bool include_donor)
     return svmp::create_mesh(std::move(mesh));
 }
 
+TEST(LevelSetKinematicReconciliation, RedistributesTheRemainderWithinAPartlySaturatedRing)
+{
+    // Six half-unit triangles surround one wet vertex. Some dry vertices
+    // reach their bounds while another in the same ring can still take volume.
+    const svmp::CellShape triangle{svmp::CellFamily::Triangle, 3, 1};
+    auto mesh = std::make_shared<svmp::MeshBase>();
+    mesh->build_from_arrays(2, {0., 0., 1., 0., 1., 1., 0., 1., -1., 0., -1., -1., 0., -1.},
+                            {0, 3, 6, 9, 12, 15, 18},
+                            {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0, 5, 6, 0, 6, 1},
+                            std::vector<svmp::CellShape>(6, triangle));
+    mesh->finalize();
+    SimplexSystem s(svmp::create_mesh(std::move(mesh)), 2);
+    const auto dof = [&](int v) { return s.phiDofs().getEntityDofMap()->getVertexDofs(v).front(); };
+    const std::array<FE::Real, 7> initial{-0.25, 2., 0.5, 2., 0.5, 8., 0.25};
+    std::vector<FE::Real> previous(initial.size());
+    for (int v = 0; v < 7; ++v) previous[dof(v)] = initial[v];
+    auto transported = previous;
+    transported[dof(0)] = -2.;
+    transported[dof(2)] = transported[dof(3)] = 1.;
+    const auto zero = s.vector([](const Point&) { return Point{}; });
+    std::vector<FE::Real> endpoint;
+    const auto result = s.reconcile(0.01, previous, transported, zero, zero, endpoint);
+    ASSERT_TRUE(result.success) << result.diagnostic;
+    EXPECT_EQ(builderCutClasses(s, endpoint), builderCutClasses(s, previous));
+    const auto root = [&](int v) { return endpoint[dof(0)] / (endpoint[dof(0)] - endpoint[dof(v)]); };
+    FE::Real area = 0;
+    for (int v = 1; v <= 6; ++v) area += 0.5 * root(v) * root(1 + v % 6);
+    // The six initial edge fractions are 1/9, 1/3, 1/9, 1/3, 1/33 and 1/2.
+    EXPECT_NEAR(area, 19. / 198., 1.e-11);
+}
+
 TEST(LevelSetKinematicReconciliation, BalancesEachRegionAcrossASharedDryEdge)
 {
     SimplexSystem s(sharedDryEdgeMesh(false), 2);
