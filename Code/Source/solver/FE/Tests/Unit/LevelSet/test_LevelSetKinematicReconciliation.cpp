@@ -1944,6 +1944,123 @@ TEST(LevelSetKinematicReconciliation, UsesWallFreedomWhenADistantTraceCannotClos
                 result.kinematic_volume_change, result.volume_tolerance);
 }
 
+static std::shared_ptr<svmp::Mesh> sharedDryEdgeMesh(bool include_donor)
+{
+    // The two central triangles each have unit area and meet on a dry edge.
+    // The four thin exterior triangles put both ends of this edge in the interior.
+    const svmp::CellShape triangle{svmp::CellFamily::Triangle, 3, 1};
+    auto mesh = std::make_shared<svmp::MeshBase>();
+    std::vector<svmp::real_t> coordinates{-1., 0., 1., 0., 0., -1., 0., 1., 0., -1.01, 0., 1.01};
+    std::vector<svmp::offset_t> offsets{0, 3, 6, 9, 12, 15, 18};
+    std::vector<svmp::index_t> vertices{0, 2, 3, 1, 3, 2, 0, 3, 5, 1, 5, 3, 0, 4, 2, 1, 2, 4};
+    if (include_donor) {
+        // A separate triangle of area 0.04 just above the western interface.
+        coordinates.insert(coordinates.end(), {-0.16, 1.04, 0.04, 1.24, -0.36, 1.24});
+        offsets.push_back(21);
+        vertices.insert(vertices.end(), {6, 7, 8});
+    }
+    mesh->build_from_arrays(2, coordinates, offsets, vertices, std::vector<svmp::CellShape>(offsets.size() - 1, triangle));
+    mesh->finalize();
+    return svmp::create_mesh(std::move(mesh));
+}
+
+TEST(LevelSetKinematicReconciliation, BalancesEachRegionAcrossASharedDryEdge)
+{
+    SimplexSystem s(sharedDryEdgeMesh(false), 2);
+    const auto previous = s.scalar([](const Point& x) {
+        if (x[0] < 0) return -1.;
+        if (x[0] > 0) return -0.75;
+        return 1.;
+    });
+    const auto dof = [&](int vertex) { return s.phiDofs().getEntityDofMap()->getVertexDofs(vertex).front(); };
+    auto transported = previous;
+    transported[dof(2)] = transported[dof(3)] = 0.4;
+    // Even halving the western tip magnitude with both shared values at 0.4
+    // leaves (5/9)^2 in its central triangle alone. Its entire area at rest is 1.01/4.
+    constexpr FE::Real dt = 0.01;
+    for (const FE::Real speed : {0., 0.1}) {
+        SCOPED_TRACE(speed);
+        const auto velocity = s.vector([&](const Point&) { return Point{speed, 0., 0.}; });
+        std::vector<FE::Real> endpoint;
+        const auto result = s.reconcile(dt, previous, transported, velocity, velocity, endpoint);
+        ASSERT_TRUE(result.success) << result.diagnostic;
+        EXPECT_EQ(builderCutClasses(s, endpoint), builderCutClasses(s, previous));
+        EXPECT_EQ(result.handed_off_components, 0u);
+        for (int tip : {0, 1}) {
+            SCOPED_TRACE(tip);
+            const auto fraction = [&](int vertex) {
+                return endpoint[dof(tip)] / (endpoint[dof(tip)] - endpoint[dof(vertex)]);
+            };
+            const FE::Real root = tip == 0 ? 0.5 : 3. / 7.;
+            const FE::Real area = fraction(2) * fraction(3) +
+                                  0.005 * (fraction(2) * fraction(4) + fraction(3) * fraction(5));
+            // A uniform horizontal velocity has zero divergence. Its interface
+            // flux is minus the exterior flux, given by the two wet edge heights.
+            const FE::Real normal_speed = tip == 0 ? speed : -speed;
+            const FE::Real swept = 0.5 * dt * normal_speed * 1.01 *
+                                   (2. * root + fraction(4) + fraction(5));
+            EXPECT_NEAR(area, 1.01 * root * root + swept, 1.e-12);
+            if (speed == 0.) {
+                EXPECT_NEAR(fraction(4), root, 1.e-12);
+                EXPECT_NEAR(fraction(5), root, 1.e-12);
+            }
+        }
+    }
+}
+
+TEST(LevelSetKinematicReconciliation, PreservesTheTransportedFieldAfterAnInfeasibleFeatureRemoval)
+{
+    SimplexSystem s(sharedDryEdgeMesh(true), 2);
+    const auto dof = [&](int vertex) { return s.phiDofs().getEntityDofMap()->getVertexDofs(vertex).front(); };
+    auto previous = s.scalar([](const Point&) { return 0.01; });
+    previous[dof(0)] = previous[dof(6)] = -1.;
+    previous[dof(1)] = -0.75;
+    previous[dof(7)] = previous[dof(8)] = 1.;
+    const auto zero = s.vector([](const Point&) { return Point{}; });
+    const level_set::LevelSetComponentHandoffOptions handoff{.enabled = true};
+    const auto run = [&](const std::vector<FE::Real>& field, std::span<const std::size_t> removable,
+                         std::vector<FE::Real>& endpoint) {
+        return level_set::reconcileLevelSetWithKinematicFlux(
+            s.system.meshAccess(), s.phiDofs(), s.velocityDofs(), 0., 1.e-12, 0.01,
+            previous, field, zero, zero, endpoint, nullptr, &handoff, removable);
+    };
+    // As an input in its own right, the removed feature's area of 0.01 can
+    // be handed off using the shared interior edge of the remaining regions.
+    const std::size_t tip = dof(6);
+    auto cleaned = previous;
+    cleaned[tip] = 1.;
+    std::vector<FE::Real> endpoint;
+    const auto handed = run(cleaned, {}, endpoint);
+    ASSERT_TRUE(handed.success) << handed.diagnostic;
+    EXPECT_EQ(handed.handed_off_components, 1u);
+    EXPECT_NEAR(handed.handed_off_volume, 0.01, 1.e-14);
+    // If removal was optional, the already balanced stationary field takes precedence.
+    const auto kept = run(previous, std::span<const std::size_t>(&tip, 1), endpoint);
+    ASSERT_TRUE(kept.success) << kept.diagnostic;
+    EXPECT_EQ(kept.removed_feature_dofs, 0u);
+    EXPECT_EQ(kept.handed_off_components, 0u);
+    EXPECT_EQ(endpoint, previous);
+}
+
+TEST(LevelSetKinematicReconciliation, LeavesSharedVerticesOnOpenBoundaryFacesFixed)
+{
+    SimplexSystem s(buildStructuredTriangleMesh(1), 2);
+    const auto field = [&](FE::Real diagonal) {
+        return s.scalar([&](const Point& x) {
+            if (x[0] == x[1]) return diagonal;
+            return x[0] > x[1] ? -1. : -0.75;
+        });
+    };
+    const auto velocity = s.vector([](const Point&) { return Point{0.1, 0.2, 0.}; });
+    const auto previous = field(1.);
+    const auto transported = field(0.4);
+    auto output = previous;
+    const auto result = s.reconcile(0.01, previous, transported, velocity, velocity, output);
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.retryable_failure);
+    EXPECT_EQ(output, previous);
+}
+
 TEST(LevelSetKinematicReconciliation, KeepsTheVolumeOfEachDisconnectedRegion)
 {
     // A diamond of four triangles around its centre holds two liquid tips that

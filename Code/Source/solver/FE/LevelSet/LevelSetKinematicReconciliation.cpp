@@ -1302,6 +1302,11 @@ struct InterfaceComponents {
     return components;
 }
 
+struct SharedTraceRetry {
+    bool available{false};
+    bool enabled{false};
+};
+
 // A read-only endpoint measurement stops after the first trace integration.
 // A supplied flag enables the connected-patch search for a shared node and
 // records whether any of its volume was distributed beyond the first ring.
@@ -1322,7 +1327,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     const spaces::FunctionSpace* velocity_space,
     const LevelSetComponentHandoffOptions* handoff = nullptr,
     bool* used_connected_shared_patch = nullptr,
-    bool* stopped_above_nodal_roundoff = nullptr)
+    bool* stopped_above_nodal_roundoff = nullptr,
+    SharedTraceRetry* shared_trace = nullptr)
 {
     LevelSetKinematicReconciliationResult result;
     const auto context = collectiveFor(level_set_dofs);
@@ -1552,6 +1558,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
 
     // ---- wall-trace kinematics (collective) ----------------------------------
     LocalWallTrace local_wall;
+    const bool adjust_shared = shared_trace && shared_trace->enabled;
+    std::vector<Real> boundary_node(adjust_shared ? n : 0, 0);
     try {
         std::unordered_map<GlobalIndex, std::size_t> owned;
         for (std::size_t c = 0; c < cells.size(); ++c) owned.emplace(cells[c].id, c);
@@ -1566,8 +1574,11 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 throw std::invalid_argument("found a boundary face outside its cell");
             }
             const int order = cell.higher_order_velocity ? std::max(1, velocity_space->polynomial_order(cell_id)) : 1;
-            collectWallFacet(cell, reference.face_nodes(static_cast<std::size_t>(local_face)), order, isovalue,
-                             previous_level_set, transported_level_set, local_wall);
+            const auto& face_nodes = reference.face_nodes(static_cast<std::size_t>(local_face));
+            collectWallFacet(cell, face_nodes, order, isovalue, previous_level_set, transported_level_set, local_wall);
+            if (adjust_shared) {
+                for (const auto corner : face_nodes) boundary_node[cell.dof[corner]] = 1;
+            }
         });
     } catch (const std::exception& error) {
         local_failure = error.what();
@@ -1577,6 +1588,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                                                   : "level-set kinematic reconciliation " + local_failure;
         return result;
     }
+    if (adjust_shared) maxInPlace(context, boundary_node);
     const auto wall = wallTraceKinematics(context, local_wall, dimension, n, isovalue, tolerance, dt,
                                           previous_level_set, transported_level_set);
     const auto component = interfaceComponents(context, cells, previous_level_set, transported_level_set, isovalue, n);
@@ -1982,6 +1994,10 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     };
     // A wall-trace node takes its wall-characteristic value within the same limits.
     std::vector<char> wall_node = wall.node;
+    const auto movable_shared_trace = [&](std::size_t i) {
+        return !wall.node[i] && (!adjust_shared || !boundary_node[i]) &&
+               transported_class[i] != 0 && !(any_donor && donor_member[i]);
+    };
     std::vector<Real> wall_delta(n, 0);
     for (std::size_t i = 0; i < n; ++i) {
         if (wall_node[i] && transported_class[i] != 0) {
@@ -2152,6 +2168,9 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             }
             free_step[i] = step;
             if (component.shared[i]) {
+                if (adjust_shared && movable_shared_trace(i)) {
+                    delta[i] = iterate[i] - transported_level_set[i];
+                }
                 continue;  // its share is split by component below
             }
             if (transported_class[i] == 0 || wall_node[i]) {
@@ -2321,9 +2340,8 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                 }
             }
         }
-        // A node shared by interface components keeps its value (or its wall
-        // value); the part of its share that belongs to each component stays
-        // in that component, so no correction moves volume between them.
+        // Each component supplies its own residual and weight at a shared
+        // node. Charge its part of the current nodal change before redistributing.
         std::vector<Real> split_deficit(splits, 0), split_dropped(splits, 0);
         for (const auto& [key, k] : component.splits) {
             if (!(gbar[key.first] > Real{0.0}) || (any_donor && donor[static_cast<std::size_t>(key.second)])) continue;
@@ -2420,7 +2438,10 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                                              const auto& remove) {
             for (;;) {
                 for (std::size_t i = 0; i < n; ++i) {
-                    trial[i] = transported_level_set[i] + base[i] + added[i];
+                    // On the shared retry use the same rounded correction as
+                    // the returned endpoint, including the carried nodal change.
+                    trial[i] = adjust_shared ? transported_level_set[i] + (base[i] + added[i])
+                                             : transported_level_set[i] + base[i] + added[i];
                 }
                 std::vector<Real> strip(n, 0);
                 for (std::size_t c = 0; c < cells.size(); ++c) {
@@ -2536,6 +2557,42 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             } else {
                 unplaced_by_interface[label] += share;
             }
+        }
+        if (adjust_shared && !unplaced_by_interface.empty()) {
+            // Distribute each remaining component residual over its movable
+            // shared traces. At a common node average the requested changes
+            // with each component's fraction of the nodal interface weight.
+            std::vector<Real> shared_weight(component.count, 0);
+            for (const auto& [origin, k] : component.splits) {
+                const auto [i, label] = origin;
+                if (movable_shared_trace(i) && !frozen_flag[i]) shared_weight[label] += split_g[k];
+            }
+            std::vector<Real> extra(n, 0);
+            for (const auto& [origin, k] : component.splits) {
+                const auto [i, label] = origin;
+                const auto residual = unplaced_by_interface.find(label);
+                if (residual != unplaced_by_interface.end() && movable_shared_trace(i) && !frozen_flag[i] &&
+                    shared_weight[label] > 0 && gbar[i] > 0) {
+                    extra[i] += (split_g[k] / gbar[i]) * residual->second / shared_weight[label];
+                }
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                if (extra[i] == 0) continue;
+                const Real proposed = delta[i] + extra[i];
+                extra[i] = std::isfinite(proposed) ? bounded(i, proposed) - delta[i] : Real{0};
+            }
+            // Every rank has the reduced weights and residuals. Check the
+            // collective cut classes only if there is a bounded change to try.
+            if (std::any_of(extra.begin(), extra.end(), [](Real value) { return value != 0; })) {
+                protect_cut_classes(delta, extra, [](std::size_t, Real) {});
+            }
+            // Even a component with zero requested change sees the motion of
+            // a shared node. Debit every incident component by its actual share.
+            for (const auto& [origin, k] : component.splits) {
+                const auto [i, label] = origin;
+                if (extra[i] != 0) unplaced_by_interface[label] -= split_g[k] * extra[i];
+            }
+            for (std::size_t i = 0; i < n; ++i) delta[i] += extra[i];
         }
         for (const auto& [label, remaining] : unplaced_by_interface) unplaced_volume += std::abs(remaining);
         result.degeneracy_frozen_dof_indices.clear();
@@ -2696,6 +2753,15 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
                                       unplaced_volume <= solver_volume_tolerance && worst_component == 0;
     if (!result.converged || !result.volume_balance_satisfied) {
         result.retryable_failure = true;
+        if (shared_trace && !adjust_shared) {
+            for (const auto& [origin, k] : component.splits) {
+                const auto [i, label] = origin;
+                if (movable_shared_trace(i) && split_g[k] > 0 && component_defect(label) > 0) {
+                    shared_trace->available = true;
+                    break;
+                }
+            }
+        }
         std::ostringstream message;
         message.precision(std::numeric_limits<Real>::max_digits10);
         message << (result.converged ? "kinematic volume target unattainable on the constrained interface"
@@ -2760,13 +2826,13 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
     std::vector<Real>& reconciled_level_set, const spaces::FunctionSpace* velocity_space,
     const LevelSetComponentHandoffOptions* handoff, std::span<const std::size_t> removable_dofs)
 {
-    const auto solve = [&](std::span<const Real> endpoint) {
+    const auto solve = [&](std::span<const Real> endpoint, SharedTraceRetry* shared_trace) {
         const auto reconcile = [&](bool* used_connected_shared_patch) {
             const auto attempt = [&](bool* stopped_above_nodal_roundoff) {
                 return integrateKinematicStep(mesh, level_set_dofs, velocity_dofs, isovalue, tolerance, dt,
                     previous_level_set, endpoint, previous_velocity, transported_velocity,
                     &reconciled_level_set, velocity_space, handoff, used_connected_shared_patch,
-                    stopped_above_nodal_roundoff);
+                    stopped_above_nodal_roundoff, shared_trace);
             };
             bool stopped_above_nodal_roundoff = false;
             auto result = attempt(&stopped_above_nodal_roundoff);
@@ -2786,6 +2852,14 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
             // the transported field so the failed geometry cannot bias the solve.
             result = reconcile(nullptr);
         }
+        if (result.retryable_failure && shared_trace && shared_trace->available) {
+            // Only a rejected constrained solve may vary an interior trace
+            // shared by multiple components. Start again from the transported
+            // field and keep the result only if all endpoint budgets pass.
+            shared_trace->enabled = true;
+            auto adjusted = reconcile(&used_connected_shared_patch);
+            if (adjusted.success) return adjusted;
+        }
         return result;
     };
     if (handoff && handoff->enabled && !removable_dofs.empty()) {
@@ -2800,7 +2874,9 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
             }
         }
         const auto output = reconciled_level_set;
-        auto result = solve(cleaned);
+        // Preserve an accepted transported field when the fixed-trace removal
+        // fails. The shared-trace retry acts on the original represented cuts.
+        auto result = solve(cleaned, nullptr);
         if (result.success && result.handed_off_components > 0u) {
             result.removed_feature_dofs = removed;
             result.applied = true;
@@ -2808,7 +2884,8 @@ LevelSetKinematicReconciliationResult reconcileLevelSetWithKinematicFlux(
         }
         reconciled_level_set = output;
     }
-    return solve(transported_level_set);
+    SharedTraceRetry shared_trace;
+    return solve(transported_level_set, &shared_trace);
 }
 
 std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,

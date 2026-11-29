@@ -332,6 +332,53 @@ TEST(LevelSetKinematicReconciliationMPI, PartitionedResultMatchesSerialReference
     }
 }
 
+TEST(LevelSetKinematicReconciliationMPI, BalancesTwoRegionsSharingAPartitionEdge)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    // Each triangle has a different wet corner. At two or more ranks the
+    // shared dry diagonal has a cut on each side owned by a different rank.
+    const Layout parallel(1, MPI_COMM_WORLD, rank, size);
+    const Layout serial(1, MPI_COMM_SELF, 0, 1);
+    const auto run = [](const Layout& layout, bool exact_neighbor, std::vector<FE::Real>& endpoint) {
+        const auto field = [&](FE::Real diagonal, FE::Real upper_tip) {
+            return layout.scalar([&](const auto& x) {
+                if (x[0] == x[1]) return diagonal;
+                return x[0] > x[1] ? -1.0 : upper_tip;
+            });
+        };
+        const auto zero = layout.vector([](const auto&) { return std::array<FE::Real, 2>{0., 0.}; });
+        return level_set::reconcileLevelSetWithKinematicFlux(
+            layout.mesh, layout.phi, layout.velocity, 0., 1.e-12, 0.01,
+            field(1., -0.75), field(0.4, exact_neighbor ? -0.3 : -0.75), zero, zero, endpoint);
+    };
+    // Scaling all three coefficients of the upper triangle by 0.4 leaves
+    // its cut exactly in place. It must still account for its neighbor's move.
+    for (const bool exact_neighbor : {false, true}) {
+        SCOPED_TRACE(exact_neighbor);
+        std::vector<FE::Real> parallel_coefficients, serial_coefficients;
+        const auto p = run(parallel, exact_neighbor, parallel_coefficients);
+        const auto s = run(serial, exact_neighbor, serial_coefficients);
+        ASSERT_TRUE(p.success) << p.diagnostic;
+        ASSERT_TRUE(s.success) << s.diagnostic;
+        EXPECT_LT(p.volume_tolerance, 1.e-10);
+        const auto values = parallel.byVertex(parallel_coefficients);
+        const auto reference = serial.byVertex(serial_coefficients);
+        for (std::size_t v = 0; v < values.size(); ++v) {
+            EXPECT_NEAR(values[v], reference[v], 1.e-12) << "vertex " << v;
+        }
+        for (int tip : {1, 2}) {
+            const auto root = [&](int other) { return values[tip] / (values[tip] - values[other]); };
+            const FE::Real previous_root = tip == 1 ? 0.5 : 3. / 7.;
+            const FE::Real area = 0.5 * root(0) * root(3);
+            const FE::Real tolerance = exact_neighbor ? p.volume_tolerance : 1.e-12;
+            EXPECT_NEAR(area, 0.5 * previous_root * previous_root, tolerance) << "tip " << tip;
+        }
+    }
+}
+
 TEST(LevelSetKinematicReconciliationMPI, BlockedNodeRedistributionMatchesSerialReference)
 {
     int rank = 0;

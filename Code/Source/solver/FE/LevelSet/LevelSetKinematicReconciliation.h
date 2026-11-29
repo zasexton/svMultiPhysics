@@ -205,10 +205,12 @@ struct LevelSetKinematicEndpoint {
  * connected cut-cell rings to available trace nodes. Pinned interface vertices
  * retain their coefficients and contribute their complete flux in this allocation.
  * Interface components are connected through the cut edges of their cells and
- * through the nodes the interface swept over. A node on the cut edges of two
- * components keeps its value; each component's part of its share goes to that
- * component's other trace nodes, and every component meets its own budget, so
- * no correction moves volume between disconnected regions.
+ * through the nodes the interface swept over. At a node shared by components,
+ * each component first redistributes its part to its own trace nodes. If the
+ * transported field still fails a component budget, a bounded retry may vary
+ * shared interior vertices outside the zero band and donor components. It
+ * charges each incident component for its part of the accepted motion and
+ * verifies every component's sharp-volume budget on the returned geometry.
  * Volume that no node can take is summed over its connected interface.
  * The cut topology of the accepted state is preserved.
  *
