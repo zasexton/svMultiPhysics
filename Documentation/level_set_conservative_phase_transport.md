@@ -50,58 +50,47 @@ For the assembled gradient matrix
 C_{ij}=\int_\Omega N_i\nabla N_j\,dx,
 \]
 
-the strong conservative CG contribution is
+integration by parts gives the exterior trace moment
+\(S_{ij}=C_{ij}+C_{ji}=\int_{\partial\Omega}N_iN_j n\,ds\).
+For a nodally interpolated velocity field, define the directed coefficient
 
 \[
--\sum_j C_{ij}\cdot(q_j u_j).
+t_{ij}=\tfrac12 S_{ij}\cdot(u_j-u_i),\qquad
+a_{ij}=C_{ij}\cdot u_j-t_{ij},\qquad
+a_{ji}=C_{ji}\cdot u_i+t_{ij}.
 \]
 
-Every unordered edge `i<j` is stored once. The central mass-transfer rate into
-`i` is
+The shift vanishes on interior edges and for constant normal velocity on
+the contributing boundary facets. Each unordered edge supplies a central
+mass-transfer rate into node \(i\) of
+\(T_{ij}=a_{ji}q_i-a_{ij}q_j\), with \(T_{ji}=-T_{ij}\).
+The exterior flux integrates the two interpolated fields on the same trace.
+Its nodal contributions are
 
 \[
-T_{ij}=C_{ji}\cdot(q_i u_i)-C_{ij}\cdot(q_j u_j),
-\qquad T_{ji}=-T_{ij}.
+B_i=-q_i\sum_j S_{ij}\cdot u_j,\qquad
+\sum_i B_i=-\int_{\partial\Omega}q_h u_h\cdot n\,ds.
 \]
 
-The part not represented by pair transfers is the physical-boundary remainder
+The diagonal gains \(\sum_{j\ne i}t_{ij}\), preserving the assembled
+divergence contribution \(D_i=\sum_j C_{ij}\cdot u_j\).
+The advective equation supplies the source \(q_i D_i\). The edge,
+boundary and divergence terms sum to
+\(\sum_{j\ne i} a_{ij}(q_i-q_j)\), which vanishes for constant
+\(q\) at every node. When the velocity sample supplies integrated FE
+convection coefficients, the operator uses the supplied matrix and
+boundary trace directly.
+
+The symmetric graph viscosity \(d_{ij}=\max(|a_{ij}|,|a_{ji}|)\)
+makes both directed low-order coefficients nonnegative. The
+forward-Euler Courant condition is
 
 \[
-B_i=-q_i u_i\cdot b_i,
-\qquad b_i=\sum_j C_{ji}=\int_{\partial\Omega}N_i n\,ds.
-\]
-
-Writing advective indicator transport in conservative form adds the explicit
-discrete-divergence source
-
-\[
-S_i=q_i\sum_j C_{ij}\cdot u_j.
-\]
-
-Consequently `sum_edges(T_ij) + B_i + S_i` equals the lumped strong-CG
-advective operator node by node. For constant `q`, the boundary, edge, and
-divergence terms cancel exactly even for a nodal velocity field with nonzero
-discrete divergence.
-
-The symmetric low-order graph-viscosity coefficient is
-
-\[
-d_{ij}=\max\left(\left|C_{ij}\cdot u_j\right|,
-                  \left|C_{ji}\cdot u_i\right|\right).
-\]
-
-It makes both directed off-diagonal update coefficients nonnegative. The
-forward-Euler stage is accepted only when
-
-\[
-\max_i \frac{\Delta t}{m_i}
-\sum_{j\ne i}\left(d_{ij}-C_{ij}\cdot u_j\right)\le 1.
+\max_i \frac{\Delta t}{m_i}\sum_{j\ne i}(d_{ij}-a_{ij})\le 1.
 \]
 
 Each low-order edge transfer includes graph diffusion
-\(\Delta t\,d_{ij}(q_j-q_i)\). For the high-order target, define
-\(a_{ij}=C_{ij}\cdot u_j\), or use the integrated endpoint convection
-coefficient when supplied. The central and graph-upwind nodal rates are
+\(\Delta t\,d_{ij}(q_j-q_i)\). The central and graph-upwind nodal rates are
 
 \[
 r_i^C = m_i^{-1}\sum_{j\ne i} a_{ij}(q_i-q_j),\qquad
@@ -129,7 +118,11 @@ the fraction of the two endpoint control volumes retained by the low-order
 step. Its symmetric coefficient gives equal and opposite transfers, with
 zero correction for a spatially constant increment. If the chosen gradient
 rule underintegrates the mapped basis product, the graph evaluates the
-off-diagonal mass with a separate quadrature rule. The existing nodal
+off-diagonal mass with a separate quadrature rule. A requested reduced rule
+still defines the reported gradient coefficients and lumped volumes. When it
+underintegrates a gradient moment, the nodal transport stage and its Courant
+estimate use fully integrated gradients for the exterior trace and matching
+divergence. The graph retains these extra coefficients only when needed. The nodal
 flux limiter enforces the supplied bounds. External boundary flux and the
 discrete-divergence source retain their original time level.
 

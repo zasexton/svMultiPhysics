@@ -33,6 +33,13 @@ namespace svmp::FE::level_set {
 
 namespace detail {
 
+struct LevelSetP1PhaseIntegratedGradients {
+    std::vector<std::array<Real, 3>> diagonal;
+    std::vector<std::array<Real, 3>> boundary;
+    std::vector<LevelSetP1PhaseGradientEdge> edges;
+    std::uint64_t graph_revision{};
+};
+
 struct LevelSetP1PhaseCollectiveState {
 #if FE_HAS_MPI
     MPI_Comm communicator{MPI_COMM_NULL};
@@ -510,6 +517,19 @@ template <typename ValueAt>
 [[nodiscard]] bool validConvectionEntries(const LevelSetP1PhaseTransportGraph& graph,
                                           std::span<const Real> entries)
 {
+    if (graph.integrated_gradients) {
+        const auto moments = graph.nodalVelocityGradients();
+        if (moments.diagonal.size() != graph.nodes || moments.boundary.size() != graph.nodes ||
+            moments.edges.size() != graph.edges.size()) {
+            return false;
+        }
+        for (std::size_t e = 0; e < graph.edges.size(); ++e) {
+            if (graph.edges[e].first_node != moments.edges[e].first_node ||
+                graph.edges[e].second_node != moments.edges[e].second_node) {
+                return false;
+            }
+        }
+    }
     return entries.empty() ||
            (entries.size() == 2 * (graph.nodes + graph.edges.size()) &&
             std::all_of(entries.begin(), entries.end(), [](Real x) { return std::isfinite(x); }));
@@ -1361,6 +1381,17 @@ void mixPhaseFluxEdgeLedger(
     return integrated.empty() ? dot(gradient, velocity, dimension) : integrated[index];
 }
 
+[[nodiscard]] LevelSetP1PhaseEdgeConvection phaseConvectionPair(
+    const LevelSetP1PhaseGradientEdge& edge, std::size_t offset,
+    std::span<const Vector3> velocity, int dimension, std::span<const Real> integrated)
+{
+    if (!integrated.empty()) {
+        return {integrated[offset], integrated[offset + 1], 0};
+    }
+    return edge.nodalConvection(velocity[static_cast<std::size_t>(edge.first_node)],
+                                velocity[static_cast<std::size_t>(edge.second_node)], dimension);
+}
+
 struct PhaseRatePredictor {
     Real central_rate{0.0};
     Real monotone_rate{0.0};
@@ -1419,6 +1450,7 @@ struct PhaseRatePredictor {
 }
 
 struct PhaseStageVerificationNode {
+    Real boundary_shift{0.0};
     Real row_divergence{0.0};
     Real direct_strong_rate{0.0};
     Real decomposed_strong_rate{0.0};
@@ -1513,6 +1545,7 @@ struct PhaseStageVerificationNode {
     const auto& options = stage.executed_options;
     const auto& correction = stage.correction;
     const std::size_t node_count = graph.nodes;
+    const auto moments = graph.nodalVelocityGradients();
     if (scratch.size() != node_count) {
         return fail("requires complete nodal scratch storage");
     }
@@ -1526,7 +1559,7 @@ struct PhaseStageVerificationNode {
         values.expected_lower = previous_phase_indicator[node];
         values.expected_upper = previous_phase_indicator[node];
         const Real diagonal_velocity = convectionEntry(
-            stage.integrated_velocity_couplings, 2 * node, graph.diagonal_gradient[node],
+            stage.integrated_velocity_couplings, 2 * node, moments.diagonal[node],
             stage.sampled_nodal_velocity[node], graph.dimension);
         values.row_divergence = diagonal_velocity;
         values.direct_strong_rate =
@@ -1544,14 +1577,11 @@ struct PhaseStageVerificationNode {
             static_cast<std::size_t>(graph_edge.first_node);
         const auto second =
             static_cast<std::size_t>(graph_edge.second_node);
-        const Real first_to_second_speed = convectionEntry(
-            stage.integrated_velocity_couplings, 2 * (node_count + edge_index),
-            graph_edge.first_test_second_gradient,
-            stage.sampled_nodal_velocity[second], graph.dimension);
-        const Real second_to_first_speed = convectionEntry(
-            stage.integrated_velocity_couplings, 2 * (node_count + edge_index) + 1,
-            graph_edge.second_test_first_gradient,
-            stage.sampled_nodal_velocity[first], graph.dimension);
+        const auto [first_to_second_speed, second_to_first_speed, boundary_shift] = phaseConvectionPair(
+            moments.edges[edge_index], 2 * (node_count + edge_index), stage.sampled_nodal_velocity,
+            graph.dimension, stage.integrated_velocity_couplings);
+        scratch[first].boundary_shift += boundary_shift;
+        scratch[second].boundary_shift -= boundary_shift;
         const Real diffusion = std::max(
             std::abs(first_to_second_speed),
             std::abs(second_to_first_speed));
@@ -1644,15 +1674,9 @@ struct PhaseStageVerificationNode {
         const auto& edge = graph.edges[e];
         const auto i = static_cast<std::size_t>(edge.first_node);
         const auto j = static_cast<std::size_t>(edge.second_node);
-        const Real aij = convectionEntry(
-            stage.integrated_velocity_couplings, 2 * (node_count + e),
-            edge.first_test_second_gradient,
-            stage.sampled_nodal_velocity[j], graph.dimension);
-        const Real aji = convectionEntry(
-            stage.integrated_velocity_couplings, 2 * (node_count + e) + 1,
-            edge.second_test_first_gradient,
-            stage.sampled_nodal_velocity[i], graph.dimension);
-        const Real diffusion = std::max(std::abs(aij), std::abs(aji));
+        const auto pair = phaseConvectionPair(moments.edges[e], 2 * (node_count + e), stage.sampled_nodal_velocity,
+                                              graph.dimension, stage.integrated_velocity_couplings);
+        const Real diffusion = std::max(std::abs(pair.first_to_second), std::abs(pair.second_to_first));
         const Real diffusive_rate =
             diffusion * (previous_phase_indicator[j] - previous_phase_indicator[i]);
         const Real raw_transfer = -stage.time_step * diffusive_rate +
@@ -1680,11 +1704,11 @@ struct PhaseStageVerificationNode {
     for (std::size_t node = 0u; node < node_count; ++node) {
         auto& values = scratch[node];
         const Real indicator = previous_phase_indicator[node];
-        const Real boundary_rate =
-            -indicator * convectionEntry(
-                stage.integrated_velocity_couplings, 2 * node + 1,
-                graph.boundary_column_sum[node],
-                stage.sampled_nodal_velocity[node], graph.dimension);
+        values.row_divergence += values.boundary_shift;
+        values.direct_strong_rate -= indicator * values.boundary_shift;
+        const Real boundary_rate = -indicator * (convectionEntry(
+            stage.integrated_velocity_couplings, 2 * node + 1, moments.boundary[node],
+            stage.sampled_nodal_velocity[node], graph.dimension) + Real{2} * values.boundary_shift);
         const Real divergence_rate =
             indicator * values.row_divergence;
         const Real boundary_transfer = stage.time_step * boundary_rate;
@@ -2601,12 +2625,37 @@ void add(Vector3& target, const Vector3& source, int dimension) noexcept
 
 } // namespace
 
+LevelSetP1PhaseGradientView LevelSetP1PhaseTransportGraph::nodalVelocityGradients() const noexcept
+{
+    if (integrated_gradients) {
+        return {integrated_gradients->diagonal, integrated_gradients->boundary, integrated_gradients->edges};
+    }
+    return {diagonal_gradient, boundary_column_sum, edges};
+}
+
+LevelSetP1PhaseEdgeConvection LevelSetP1PhaseGradientEdge::nodalConvection(
+    const std::array<Real, 3>& first_velocity, const std::array<Real, 3>& second_velocity, int dimension) const noexcept
+{
+    // S_ij = C_ij + C_ji = integral_boundary N_i N_j n. Half of
+    // S_ij.(u_j-u_i) shifts the two directed coefficients oppositely.
+    // Their matching diagonal shifts preserve the FE divergence.
+    dimension = std::clamp(dimension, 0, 3);
+    Real shift = 0;
+    for (int d = 0; d < dimension; ++d) {
+        const Real surface_moment = first_test_second_gradient[d] + second_test_first_gradient[d];
+        shift += surface_moment * (Real{0.5} * second_velocity[d] - Real{0.5} * first_velocity[d]);
+    }
+    return {dot(first_test_second_gradient, second_velocity, dimension) - shift,
+            dot(second_test_first_gradient, first_velocity, dimension) + shift, shift};
+}
+
 LevelSetP1PhaseGraphIdentity levelSetP1PhaseGraphIdentity(
     const LevelSetP1PhaseTransportGraph& graph) noexcept
 {
     std::uint64_t hash = kPhaseStageHashOffset;
-    mixPhaseStageHashWord(hash, UINT64_C(0x4752415048315632));
+    mixPhaseStageHashWord(hash, UINT64_C(0x4752415048315633));
     mixPhaseStageHashWord(hash, 1u);
+    mixPhaseStageHashWord(hash, graph.integrated_gradients ? graph.integrated_gradients->graph_revision : 0u);
     mixPhaseStageHashBool(hash, graph.success);
     mixPhaseStageHashBool(hash, graph.partition_of_unity_satisfied);
     mixPhaseStageHashBool(hash, graph.gradient_partition_satisfied);
@@ -3083,6 +3132,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
         long double local_physical_measure_accumulator = 0.0L;
         Real maximum_gradient_coefficient{0.0};
         Real maximum_physical_basis_gradient{0.0};
+        bool underintegrated_gradients = false;
 
         bool local_assembly_success = true;
         std::string local_assembly_diagnostic;
@@ -3131,6 +3181,13 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
                 }
 
                 const std::size_t local_size = cell_dofs.size();
+                // After the determinant cancels the inverse Jacobian, the
+                // gradient is weighted by a cofactor. On tensor/product
+                // cells the degree bound is per reference coordinate.
+                const int min_gradient_order = local_size == static_cast<std::size_t>(result.dimension + 1)
+                    ? 1 + (result.dimension - 1) * (geometry_order - 1)
+                    : 1 + (result.dimension - 1) * geometry_order;
+                underintegrated_gradients |= quadrature->order() < min_gradient_order;
                 std::vector<Real> local_mass(local_size, Real{0.0});
                 std::vector<Real> local_consistent_mass(
                     local_size * local_size, Real{0.0});
@@ -3538,6 +3595,35 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
                 "graph result materialization")) {
             return result;
         }
+        if (options.quadrature_order > 0 && allReduceIntMax(collective, underintegrated_gradients)) {
+            assembled_edges.clear();
+            // Retain the requested graph and its control volumes. Reuse the
+            // canonical owned-cell assembly with the default full rule for
+            // the transport gradients (including partition-face cancellation).
+            auto full = buildLevelSetP1PhaseTransportGraph(
+                system, phase_indicator_field, {.quadrature_order = 0, .invariant_tolerance = options.invariant_tolerance});
+            if (!full.success) {
+                result.diagnostic = full.diagnostic;
+                return result;
+            }
+            bool stored = true;
+            std::string storage_error;
+            try {
+                auto moments = std::make_shared<detail::LevelSetP1PhaseIntegratedGradients>();
+                moments->graph_revision = levelSetP1PhaseGraphIdentity(full).content_revision;
+                moments->diagonal = std::move(full.diagonal_gradient);
+                moments->boundary = std::move(full.boundary_column_sum);
+                moments->edges = std::move(full.edges);
+                result.integrated_gradients = std::move(moments);
+            } catch (const std::exception& exception) {
+                stored = false;
+                storage_error = exception.what();
+            }
+            if (!synchronizeLocalFailure(collective, stored, storage_error, result.diagnostic,
+                                         "integrated transport gradient storage")) {
+                return result;
+            }
+        }
         result.success = true;
         result.diagnostic = "ok";
     } catch (const std::exception& exception) {
@@ -3688,6 +3774,7 @@ advanceLevelSetP1ConservativePhaseStage(
             node_count, Real{0.0});
         std::vector<PhaseRatePredictor> predictors(node_count);
         std::vector<Real> row_divergence(node_count, Real{0.0});
+        std::vector<Real> boundary_shift(node_count, Real{0.0});
         std::vector<Real> direct_strong_rate(node_count, Real{0.0});
         std::vector<Real> decomposed_strong_rate(node_count, Real{0.0});
         result.flux_edges.reserve(graph.edges.size());
@@ -3695,10 +3782,11 @@ advanceLevelSetP1ConservativePhaseStage(
             std::numeric_limits<Real>::infinity();
         result.low_order_coefficients_nonnegative = true;
 
+        const auto moments = graph.nodalVelocityGradients();
         for (std::size_t node = 0; node < node_count; ++node) {
             const auto& velocity = nodal_velocity[node];
             const Real diagonal_velocity = convectionEntry(
-                integrated_velocity_couplings, 2 * node, graph.diagonal_gradient[node],
+                integrated_velocity_couplings, 2 * node, moments.diagonal[node],
                 velocity, graph.dimension);
             row_divergence[node] = diagonal_velocity;
             direct_strong_rate[node] =
@@ -3718,14 +3806,11 @@ advanceLevelSetP1ConservativePhaseStage(
             }
             const auto first = static_cast<std::size_t>(edge.first_node);
             const auto second = static_cast<std::size_t>(edge.second_node);
-            const Real first_to_second_speed = convectionEntry(
-                integrated_velocity_couplings, 2 * (node_count + edge_index),
-                edge.first_test_second_gradient,
-                nodal_velocity[second], graph.dimension);
-            const Real second_to_first_speed = convectionEntry(
-                integrated_velocity_couplings, 2 * (node_count + edge_index) + 1,
-                edge.second_test_first_gradient,
-                nodal_velocity[first], graph.dimension);
+            const auto [first_to_second_speed, second_to_first_speed, shift] = phaseConvectionPair(
+                moments.edges[edge_index], 2 * (node_count + edge_index), nodal_velocity,
+                graph.dimension, integrated_velocity_couplings);
+            boundary_shift[first] += shift;
+            boundary_shift[second] -= shift;
             const Real diffusion = std::max(
                 std::abs(first_to_second_speed),
                 std::abs(second_to_first_speed));
@@ -3802,9 +3887,11 @@ advanceLevelSetP1ConservativePhaseStage(
             result.maximum_courant = std::max(
                 result.maximum_courant, result.nodal_courant[node]);
             const Real indicator = previous_phase_indicator[node];
-            const Real boundary_rate =
-                -indicator * convectionEntry(integrated_velocity_couplings, 2 * node + 1,
-                    graph.boundary_column_sum[node], nodal_velocity[node], graph.dimension);
+            row_divergence[node] += boundary_shift[node];
+            direct_strong_rate[node] -= indicator * boundary_shift[node];
+            const Real boundary_rate = -indicator * (convectionEntry(
+                integrated_velocity_couplings, 2 * node + 1, moments.boundary[node],
+                nodal_velocity[node], graph.dimension) + Real{2} * boundary_shift[node]);
             const Real divergence_rate = indicator * row_divergence[node];
             result.physical_boundary_mass_transfer[node] =
                 time_step * boundary_rate;

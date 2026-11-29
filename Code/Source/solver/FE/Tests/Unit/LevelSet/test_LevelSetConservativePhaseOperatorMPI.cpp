@@ -244,6 +244,53 @@ private:
     return checksum;
 }
 
+TEST(LevelSetConservativePhaseOperatorMPI, IntegratesTheExteriorVelocityTraceAcrossTwoOwnedQuads)
+{
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 2) GTEST_SKIP() << "This test requires exactly two ranks.";
+    auto mesh = std::make_shared<TwoRankQuadPhaseMeshAccess>(rank);
+    FE::systems::FESystem system(mesh);
+    const auto field = system.addField(FE::systems::FieldSpec{
+        .name = "q",
+        .space = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Quad4, 1),
+        .components = 1,
+    });
+    system.setup(phaseSetupOptions(rank, MPI_COMM_WORLD), phaseSetupInputs());
+    for (const int order : {0, 1}) {
+        SCOPED_TRACE(order);
+        const auto graph = level_set::buildLevelSetP1PhaseTransportGraph(
+            system, field, {.quadrature_order = order});
+        ASSERT_TRUE(graph.success) << graph.diagnostic;
+        const auto& dofs = system.fieldDofHandler(field);
+        std::vector<FE::Real> q(graph.nodes);
+        std::vector<std::array<FE::Real, 3>> velocity(graph.nodes);
+        for (FE::GlobalIndex v = 0; v < mesh->numVertices(); ++v) {
+            const auto x = mesh->getNodeCoordinates(v);
+            const auto i = vertexDof(dofs, v);
+            ASSERT_GE(i, 0);
+            q[i] = 0.25 + 0.5 * x[1];
+            velocity[i] = {x[0] * x[1], 0., 0.};
+        }
+        const std::vector<FE::Real> lower(graph.nodes, 0.25), upper(graph.nodes, 0.75);
+        constexpr FE::Real dt = 0.01;
+        const auto stage = level_set::advanceLevelSetP1ConservativePhaseStage(graph, q, lower, upper, velocity, dt);
+        ASSERT_TRUE(stage.success) << stage.diagnostic;
+        for (FE::GlobalIndex v = 0; v < mesh->numVertices(); ++v) {
+            if (mesh->getNodeCoordinates(v)[0] == 1.) {
+                EXPECT_NEAR(stage.physical_boundary_mass_transfer[vertexDof(dofs, v)], 0., 2e-16);
+            }
+        }
+        // Only the x=2 face carries exterior flux. Its integral is
+        // integral_0^1 (1/4 + y/2)*2y dy = 7/12. The volume integral of
+        // q*div(u) is the same, since q is constant along the velocity.
+        EXPECT_NEAR(stage.correction.total_physical_boundary_mass_transfer, -dt * 7. / 12., 2e-16);
+        EXPECT_NEAR(stage.correction.total_discrete_divergence_mass_source, dt * 7. / 12., 2e-16);
+        EXPECT_NEAR(stage.correction.total_limited_active_measure, stage.correction.total_previous_active_measure, 3e-15);
+    }
+}
+
 TEST(LevelSetConservativePhaseOperatorMPI,
      MergesOwnedCellFragmentsAndTransportsAcrossThePartition)
 {

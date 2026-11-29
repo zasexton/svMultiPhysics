@@ -433,7 +433,7 @@ TEST(LevelSetConservativePhaseOperator,
         {1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {1.0, 0.0, 0.0}}};
     // The basis gradients are (-1,-1), (1,0), (0,1). Each lumped
     // mass is 1/6, each off-diagonal mass is 1/24, and the Courant
-    // rates of the three nodes are 1, 5, 2.
+    // rates with the integrated boundary trace are 1, 4, 2.
     for (const FE::Real dt : {1.0 / 16.0, 1.0 / 8.0}) {
         const auto advance = [&](FE::Real third_value) {
             const std::array<FE::Real, 3> q{0.5, 0.75, third_value};
@@ -443,20 +443,98 @@ TEST(LevelSetConservativePhaseOperator,
         const auto stage = advance(0.0);
         ASSERT_TRUE(stage.success) << stage.diagnostic;
         ASSERT_EQ(stage.flux_edges.size(), 3u);
-        // The central rates are (-1/2,-1/4,-1) and the monotone rates
-        // are (-1/2,-9/4,1). The third rate changes sign, so it
-        // contributes zero to the consistent-mass defect.
+        // The central rates are (-1/2,1/8,-5/8) and the monotone rates
+        // are (-1/2,-3/2,1). Only the first predictor retains its sign.
         EXPECT_NEAR(stage.flux_edges[0].raw_antidiffusive_mass_transfer,
-                    -dt / 12.0 - dt * (1.0 - 5.0 * dt) / 96.0, 2e-16);
+                    -dt / 12.0 - dt * (1.0 - 4.0 * dt) / 48.0, 2e-16);
         EXPECT_NEAR(stage.flux_edges[1].raw_antidiffusive_mass_transfer,
                     dt / 12.0 - dt * (1.0 - 2.0 * dt) / 48.0, 2e-16);
-        // At node 0 the doubled monotone rate is -1/8. Its centered
-        // rate -1/2 differs from the two others by 1/4 and 1/16, so
-        // the variation bound limits the change to 5/16, giving -3/16.
-        const auto capped = advance(7.0 / 16.0);
+        // With velocity (2,0) at the third node, its centered rate is
+        // -9/16 and its monotone rate is positive. The two neighboring
+        // centered rates (-7/16,-1/4) limit its change to 7/16, giving
+        // -1/8. The first predictor is -1/4 and the edge Courant rate is 3.
+        auto capped_velocity = velocity;
+        capped_velocity[2][0] = 2.0;
+        const std::array<FE::Real, 3> capped_q{0.5, 0.75, 3.0 / 8.0};
+        const auto capped = level_set::advanceLevelSetP1ConservativePhaseStage(
+            graph, capped_q, lower, upper, capped_velocity, dt);
         ASSERT_TRUE(capped.success) << capped.diagnostic;
-        EXPECT_NEAR(capped.flux_edges[0].raw_antidiffusive_mass_transfer,
-                    -dt / 12.0 + dt * (1.0 - 5.0 * dt) / 384.0, 2e-16);
+        EXPECT_NEAR(capped.flux_edges[1].raw_antidiffusive_mass_transfer,
+                    dt / 32.0 - dt * (1.0 - 3.0 * dt) / 192.0, 2e-16);
+    }
+}
+
+TEST(LevelSetConservativePhaseOperator, IntegratesTheBoundaryFluxOfAnAffineIndicatorInLinearShear)
+{
+    // On the unit simplex, q = 1/4 + x/2 and u = (y,0,0).
+    // div(u) = 0 and the outward integral of q*u is the volume integral
+    // of y/2. The interpolated vertex products alone lose the x*y term.
+    for (const int dimension : {2, 3}) {
+        SCOPED_TRACE(dimension);
+        std::vector<std::array<FE::Real, 3>> points{
+            {0., 0., 0.}, {1., 0., 0.}, {0., 1., 0.}};
+        if (dimension == 3) points.push_back({0., 0., 1.});
+        PhaseSystemFixture fixture(dimension == 2 ? FE::ElementType::Triangle3 : FE::ElementType::Tetra4,
+                                   dimension, points);
+        const auto graph = level_set::buildLevelSetP1PhaseTransportGraph(fixture.system, fixture.indicator);
+        ASSERT_TRUE(graph.success) << graph.diagnostic;
+        std::vector<FE::Real> q;
+        std::vector<std::array<FE::Real, 3>> velocity;
+        for (const auto& point : points) {
+            q.push_back(0.25 + 0.5 * point[0]);
+            velocity.push_back({point[1], 0., 0.});
+        }
+        const std::vector<FE::Real> lower(q.size(), 0.25), upper(q.size(), 0.75);
+        constexpr FE::Real dt = 0.01;
+        const auto stage = level_set::advanceLevelSetP1ConservativePhaseStage(graph, q, lower, upper, velocity, dt);
+        ASSERT_TRUE(stage.success) << stage.diagnostic;
+        const auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage);
+        const auto replay = level_set::validateLevelSetP1PhaseSplitStage(graph, q, stage, provenance);
+        EXPECT_TRUE(replay.valid) << replay.diagnostic;
+        const FE::Real integral_y = dimension == 2 ? 1. / 6. : 1. / 24.;
+        // By the divergence theorem, integral_boundary N_i*u.n = grad(N_i)_x * integral y.
+        for (std::size_t i = 0; i < q.size(); ++i) {
+            const FE::Real grad_x = i == 0 ? -1. : (i == 1 ? 1. : 0.);
+            EXPECT_NEAR(stage.physical_boundary_mass_transfer[i], -dt * q[i] * grad_x * integral_y, 2e-16);
+        }
+        const FE::Real expected = -dt * 0.5 * integral_y;
+        EXPECT_NEAR(stage.correction.total_physical_boundary_mass_transfer, expected, 2e-16);
+        EXPECT_NEAR(stage.correction.total_discrete_divergence_mass_source, 0., 2e-16);
+        EXPECT_NEAR(stage.correction.total_limited_active_measure - stage.correction.total_previous_active_measure,
+                    expected, 2e-16);
+    }
+}
+
+TEST(LevelSetConservativePhaseOperator, IntegratesTheShearFluxOnAMappedQuadWithReducedQuadrature)
+{
+    const std::vector<std::array<FE::Real, 3>> points{
+        {0., 0., 0.}, {1., 0., 0.}, {2., 1., 0.}, {0., 1., 0.}};
+    PhaseSystemFixture fixture(FE::ElementType::Quad4, 2, points);
+    const std::vector<FE::Real> q{0.25, 0.50, 0.75, 0.25};
+    const std::vector<FE::Real> lower(4, 0.25), upper(4, 0.75);
+    const std::vector<std::array<FE::Real, 3>> velocity{
+        {0., 0., 0.}, {0., 0., 0.}, {1., 0., 0.}, {1., 0., 0.}};
+    constexpr FE::Real dt = 0.01;
+    for (const int order : {0, 1}) {
+        SCOPED_TRACE(order);
+        const auto graph = level_set::buildLevelSetP1PhaseTransportGraph(
+            fixture.system, fixture.indicator, {.quadrature_order = order});
+        ASSERT_TRUE(graph.success) << graph.diagnostic;
+        const auto stage = level_set::advanceLevelSetP1ConservativePhaseStage(
+            graph, q, lower, upper, velocity, dt);
+        ASSERT_TRUE(stage.success) << stage.diagnostic;
+        // The x component of n ds on the two sides is +/-dy. Integrating
+        // the linear trace against u_x=y gives the endpoint weights 1/6 and 1/3.
+        const std::array<FE::Real, 4> normal_velocity{-1./6., 1./6., 1./3., -1./3.};
+        for (std::size_t i = 0; i < q.size(); ++i) {
+            EXPECT_NEAR(stage.physical_boundary_mass_transfer[i], -dt*q[i]*normal_velocity[i], 2e-16);
+        }
+        // q=1/4+x/4, with x=1+y on the right and x=0 on the left.
+        EXPECT_NEAR(stage.correction.total_physical_boundary_mass_transfer, -dt * 5./24., 2e-16);
+        EXPECT_NEAR(stage.correction.total_discrete_divergence_mass_source, 0., 2e-16);
+        const auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage);
+        const auto replay = level_set::validateLevelSetP1PhaseSplitStage(graph, q, stage, provenance);
+        EXPECT_TRUE(replay.valid) << replay.diagnostic;
     }
 }
 

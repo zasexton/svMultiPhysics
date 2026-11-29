@@ -26,7 +26,16 @@ namespace svmp::FE::level_set {
 
 namespace detail {
 struct LevelSetP1PhaseCollectiveState;
+struct LevelSetP1PhaseIntegratedGradients;
 }
+
+/// Directed nodal transport coefficients and the signed half-difference
+/// of the two velocity samples in the edge's exterior trace moment.
+struct LevelSetP1PhaseEdgeConvection {
+    Real first_to_second;
+    Real second_to_first;
+    Real boundary_shift;
+};
 
 /**
  * @brief One canonical algebraic edge of the assembled gradient matrix.
@@ -43,12 +52,25 @@ struct LevelSetP1PhaseGradientEdge {
     std::array<Real, 3> first_test_second_gradient{};
     std::array<Real, 3> second_test_first_gradient{};
     Real consistent_mass{0.0}; ///< Symmetric off-diagonal integral of N_i N_j.
+
+    /// Use the graph dimension and the two endpoint velocities to evaluate
+    /// the same coefficients as the conservative stage and its Courant bound.
+    [[nodiscard]] LevelSetP1PhaseEdgeConvection nodalConvection(
+        const std::array<Real, 3>& first_velocity, const std::array<Real, 3>& second_velocity,
+        int dimension) const noexcept;
+};
+
+struct LevelSetP1PhaseGradientView {
+    std::span<const std::array<Real, 3>> diagonal;
+    std::span<const std::array<Real, 3>> boundary;
+    std::span<const LevelSetP1PhaseGradientEdge> edges;
 };
 
 struct LevelSetP1PhaseGraphOptions {
     /// Control-volume and gradient rule. Zero selects a geometry-aware
     /// order per cell. The consistent mass always integrates the mapped
-    /// product of both basis functions.
+    /// product of both basis functions. Nodal velocity transport also
+    /// integrates the gradient moments needed for the exterior trace.
     int quadrature_order{0};
     Real invariant_tolerance{1.0e-12};
 };
@@ -98,6 +120,9 @@ struct LevelSetP1PhaseTransportGraph {
     std::vector<std::array<Real, 3>> diagonal_gradient{};
     std::vector<std::array<Real, 3>> boundary_column_sum{};
     std::vector<LevelSetP1PhaseGradientEdge> edges{};
+    /// Present only when the selected rule underintegrates N_i grad(N_j).
+    std::shared_ptr<const detail::LevelSetP1PhaseIntegratedGradients> integrated_gradients{};
+    [[nodiscard]] LevelSetP1PhaseGradientView nodalVelocityGradients() const noexcept;
     /**
      * Opaque ownership of the duplicated communicator used by collective
      * stage APIs. In a distributed call every rank must retain the collective
@@ -280,7 +305,11 @@ struct LevelSetP1PhaseSplitStageValidationResult {
  * Velocity values use the graph's nodal numbering. The low-order graph
  * viscosity is symmetric. Its coefficient on edge `(i,j)` is
  *
- *     d_ij = max(abs(C_ij dot u_j), abs(C_ji dot u_i)).
+ *     d_ij = max(abs(a_ij), abs(a_ji)),
+ *
+ * with both directed coefficients supplied by the graph edge's nodalConvection.
+ * The symmetric gradient moment C_ij + C_ji integrates N_i N_j n on the
+ * exterior and accounts for variation of the normal boundary velocity.
  *
  * The raw transfer removes this viscosity and adds a symmetric, Courant-
  * weighted consistent-mass correction from the slope-limited central rate.

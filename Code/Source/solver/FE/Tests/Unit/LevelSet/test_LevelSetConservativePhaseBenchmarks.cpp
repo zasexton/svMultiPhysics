@@ -1223,19 +1223,6 @@ void expectMidcycleTransport(const Fixture& fixture, const TransportRun& run,
     };
 }
 
-[[nodiscard]] FE::Real vectorDot(
-    const std::array<FE::Real, 3>& first,
-    const std::array<FE::Real, 3>& second,
-    int dimension)
-{
-    FE::Real value{0.0};
-    for (int d = 0; d < dimension; ++d) {
-        value += first[static_cast<std::size_t>(d)] *
-                 second[static_cast<std::size_t>(d)];
-    }
-    return value;
-}
-
 template <typename Fixture>
 [[nodiscard]] FE::Real maximumCourantRate(
     const Fixture& fixture,
@@ -1248,22 +1235,15 @@ template <typename Fixture>
             time, fixture.node_coordinates[node]);
     }
     std::vector<FE::Real> rate(fixture.graph.nodes, FE::Real{0.0});
-    for (const auto& edge : fixture.graph.edges) {
+    for (const auto& edge : fixture.graph.nodalVelocityGradients().edges) {
         const auto first = static_cast<std::size_t>(edge.first_node);
         const auto second = static_cast<std::size_t>(edge.second_node);
-        const FE::Real first_speed = vectorDot(
-            edge.first_test_second_gradient,
-            velocity[second], fixture.graph.dimension);
-        const FE::Real second_speed = vectorDot(
-            edge.second_test_first_gradient,
-            velocity[first], fixture.graph.dimension);
-        const FE::Real diffusion = std::max(
-            std::abs(first_speed), std::abs(second_speed));
-        rate[first] += std::max(FE::Real{0.0},
-                                diffusion - first_speed) /
+        const auto convection = edge.nodalConvection(velocity[first], velocity[second], fixture.graph.dimension);
+        const FE::Real diffusion = std::max(std::abs(convection.first_to_second),
+                                            std::abs(convection.second_to_first));
+        rate[first] += std::max(FE::Real{0.0}, diffusion - convection.first_to_second) /
                        fixture.graph.lumped_control_volume[first];
-        rate[second] += std::max(FE::Real{0.0},
-                                 diffusion - second_speed) /
+        rate[second] += std::max(FE::Real{0.0}, diffusion - convection.second_to_first) /
                         fixture.graph.lumped_control_volume[second];
     }
     return *std::max_element(rate.begin(), rate.end());
