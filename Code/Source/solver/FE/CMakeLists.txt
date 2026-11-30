@@ -6,6 +6,14 @@
 
 cmake_minimum_required(VERSION 3.12)
 
+# The top-level build adds -w (SV_SUPPRESS_WARNINGS) and -fpermissive for the
+# legacy sources. They are removed here: -w hides diagnostics that are errors in
+# this code (an ill-formed narrowing once disabled an error check), and
+# -fpermissive turns errors into warnings.
+remove_definitions("-w")
+string(REPLACE "-fpermissive" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+string(REPLACE "-fpermissive" "" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
+
 #------------------------------------------------------------------------------
 # Project setup for standalone vs integrated builds
 #------------------------------------------------------------------------------

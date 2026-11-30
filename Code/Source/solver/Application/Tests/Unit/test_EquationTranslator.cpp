@@ -2331,7 +2331,7 @@ TEST(PeerEquationKeys, EveryDeckResolvesToTheRecordedKeys)
     if (doc.LoadFile((root / deck).string().c_str()) != tinyxml2::XML_SUCCESS) {
       continue;
     }
-    const auto* file = doc.FirstChildElement("svMultiPhysicsFile");
+    auto* file = doc.FirstChildElement("svMultiPhysicsFile");
     const auto* general = file != nullptr ? file->FirstChildElement("GeneralSimulationParameters") : nullptr;
     const auto oop = general != nullptr ? text_of(general->FirstChildElement("Use_new_OOP_solver")) : "";
     if (oop != "true" && oop != "1") {
