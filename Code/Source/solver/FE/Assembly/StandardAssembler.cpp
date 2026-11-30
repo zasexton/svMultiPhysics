@@ -1854,14 +1854,14 @@ std::atomic<bool> g_p1_field_derivative_shortcut_enabled{true};
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 // The face of @p cell, numbered as its reference element numbers its faces,
-// whose corners are all vertices of face @p iface of @p interface_mesh, or -1;
+// whose corners are all vertices of face @p iface of @p interface_mesh, or none;
 // the facet of either side of an interface face, single- or two-sided.
 // Found by the vertices, it needs neither the mesh's canonical face numbering
 // (which the InterfaceMesh records, and which differs for Tetra4) nor the
 // InterfaceMesh's volume face id (stale once setup stores more faces).
 // @p vertices and @p cell_nodes are scratch; @p cell_nodes ends up holding the
 // cell's nodes.
-[[nodiscard]] LocalIndex interfaceFacetOf(const IMeshAccess& mesh,
+[[nodiscard]] std::optional<LocalIndex> interfaceFacetOf(const IMeshAccess& mesh,
                                           const svmp::InterfaceMesh& interface_mesh,
                                           svmp::index_t iface,
                                           GlobalIndex cell,
@@ -1888,7 +1888,7 @@ std::atomic<bool> g_p1_field_derivative_shortcut_enabled{true};
             return static_cast<LocalIndex>(lf);
         }
     }
-    return LocalIndex{-1};
+    return std::nullopt;
 }
 #endif
 
@@ -6078,12 +6078,12 @@ AssemblyResult StandardAssembler::assembleInterfaceFaces(
         // nor its volume face id can say which.
         std::vector<GlobalIndex> selected_iface_vertices;
         auto facet_of = [&](svmp::index_t iface, GlobalIndex cell, const char* op_name) -> LocalIndex {
-            const LocalIndex facet = interfaceFacetOf(mesh, interface_mesh, iface, cell, selected_iface_vertices,
-                                                      selected_cell_nodes);
-            FE_THROW_IF(facet < 0, FEException,
+            const auto facet = interfaceFacetOf(mesh, interface_mesh, iface, cell, selected_iface_vertices,
+                                                selected_cell_nodes);
+            FE_THROW_IF(!facet, FEException,
                         std::string(op_name) + ": the selected cell has no facet with the vertices of "
                                                "interface face " + std::to_string(iface));
-            return facet;
+            return *facet;
         };
         auto select_cell = [&](svmp::index_t iface,
                                const char* op_name) -> std::pair<GlobalIndex, LocalIndex> {
@@ -6387,13 +6387,15 @@ AssemblyResult StandardAssembler::assembleInterfaceFaces(
                         interface_mesh.local_face_in_cell_plus(iface) < 0,
                     FEException,
                     "StandardAssembler::assembleInterfaceFaces: invalid local face index in InterfaceMesh");
-        const LocalIndex local_face_minus =
+        const auto matched_face_minus =
             interfaceFacetOf(mesh, interface_mesh, iface, cell_minus, iface_vertices, cell_nodes_minus);
-        const LocalIndex local_face_plus =
+        const auto matched_face_plus =
             interfaceFacetOf(mesh, interface_mesh, iface, cell_plus, iface_vertices, cell_nodes_plus);
-        FE_THROW_IF(local_face_minus < 0 || local_face_plus < 0, FEException,
+        FE_THROW_IF(!matched_face_minus || !matched_face_plus, FEException,
                     "StandardAssembler::assembleInterfaceFaces: a cell of interface face " +
                         std::to_string(iface) + " has no facet with the face's vertices");
+        const LocalIndex local_face_minus = *matched_face_minus;
+        const LocalIndex local_face_plus = *matched_face_plus;
 
         // Get DOFs for both cells (rows/cols may differ)
         minus_row_dofs = getCellDofsCached(mesh, cell_minus, row_dof_map_, row_dof_offset_);

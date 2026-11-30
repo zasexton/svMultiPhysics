@@ -1056,4 +1056,58 @@ TEST(InterfaceFaceGeometry, TwoSidedInterfaceFacesSurviveTheFacesSetupStores)
     }
 }
 
+// An interface face whose vertices are not a facet of its parent cell (here:
+// an InterfaceMesh built on a renumbered copy of the system mesh) is reported,
+// not assembled on a face index that does not exist.
+TEST(InterfaceTraceConventions, InterfaceFaceThatIsNoFacetOfItsCellIsReported)
+{
+    using forms::FormExpr;
+    auto space = std::make_shared<spaces::L2Space>(ElementType::Quad4, 1);
+    FESystem sys(twoUnitSquaresSharingAnInterface());
+
+    // The same two squares with the coordinates of vertices 4 and 5 exchanged,
+    // so the shared edge is {1, 5}: no edge of the system mesh's cells.
+    auto renumbered = std::make_shared<svmp::MeshBase>();
+    const std::vector<svmp::real_t> X = {0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 1.0, 2.0, 1.0, 1.0, 1.0};
+    svmp::CellShape shape{};
+    shape.family = svmp::CellFamily::Quad;
+    shape.num_corners = 4;
+    shape.order = 1;
+    renumbered->build_from_arrays(2, X, {0, 4, 8}, {0, 1, 5, 3, 1, 2, 4, 5}, {shape, shape});
+    renumbered->finalize();
+    for (svmp::index_t f = 0; f < static_cast<svmp::index_t>(renumbered->n_faces()); ++f) {
+        if (renumbered->face2cell()[static_cast<std::size_t>(f)][1] != svmp::INVALID_INDEX) {
+            renumbered->add_to_set(svmp::EntityKind::Face, "shared", f);
+        }
+    }
+    sys.setInterfaceMesh(kInterfaceMarker, std::make_shared<svmp::InterfaceMesh>(
+                                               svmp::InterfaceMesh::build_from_face_set(*renumbered, "shared", false)));
+    const FieldId u_id = sys.addField(FieldSpec{.name = "u", .space = space});
+    sys.addOperator("op");
+    const auto u = forms::StateField(u_id, *space, "u");
+    const auto v = forms::TestField(u_id, *space, "v");
+    FormInstallOptions options;
+    options.compiler_options.jit.enable = false;
+    (void)installFormulation(sys, "op", {u_id},
+                             (FormExpr::constant(0.0) * u * v).dx() + (forms::jump(u) * forms::jump(v)).dI(kInterfaceMarker),
+                             options);
+    sys.setup();
+
+    const auto n_dofs = sys.dofHandler().getNumDofs();
+    std::vector<Real> zero(static_cast<std::size_t>(n_dofs), 0.0);
+    SystemStateView state;
+    state.u = zero;
+    AssemblyRequest request;
+    request.op = "op";
+    request.want_matrix = true;
+    assembly::DenseMatrixView A(n_dofs);
+    std::string message;
+    try {
+        (void)sys.assemble(request, state, &A, nullptr);
+    } catch (const std::exception& error) {
+        message = error.what();
+    }
+    EXPECT_NE(message.find("has no facet with the face's vertices"), std::string::npos) << message;
+}
+
 } // namespace svmp::FE::systems::test
