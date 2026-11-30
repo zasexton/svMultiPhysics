@@ -641,12 +641,15 @@ TEST(NavierStokesVMSManufactured, TetrahedronGradDivWorkIsInvariantToVertexOrder
                              0.025 * 0.0125 * 0.05 / 6.0, 188.40938681709790);
 }
 
-TEST(NavierStokesVMSManufactured, CutTetrahedronGradDivWorkUsesBarycentricGradientsAcrossReferenceOrigins)
+TEST(NavierStokesVMSManufactured, CutTetrahedronGradDivWorkUsesTheFittedCellScaleAcrossReferenceOrigins)
 {
-    // For an axis-aligned tetrahedron sum_a |grad lambda_a|^2 = 2 sum_i h_i^-2.
-    // The transient and viscous terms in tau_M still use the unit-determinant metric.
+    // A cell integrated on one side of a level set uses the fitted cell's
+    // scales, so that an uncut phase restriction is the fitted operator: the
+    // trace of the unit-determinant metric, sum_a |grad lambda_a|^2 / 4^(1/3),
+    // with sum_a |grad lambda_a|^2 = 2 sum_i h_i^-2 on an axis-aligned tetrahedron.
     constexpr double hx = 0.025, hy = 0.0125, hz = 0.05;
-    const double inverse_length_squared = 2.0 * (1.0 / (hx * hx) + 1.0 / (hy * hy) + 1.0 / (hz * hz));
+    const double inverse_length_squared =
+        2.0 * (1.0 / (hx * hx) + 1.0 / (hy * hy) + 1.0 / (hz * hz)) / std::cbrt(4.0);
     const std::array<double, 3> h{hx, hy, hz};
     double metric_norm_squared = 0.0;
     for (int i = 0; i < 3; ++i) {

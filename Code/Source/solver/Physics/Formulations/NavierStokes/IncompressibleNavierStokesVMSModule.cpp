@@ -153,7 +153,9 @@ struct BulkCellScales {
     FormExpr inverse_divergence_length_squared;
 };
 
-BulkCellScales bulkCellScales(const NavierStokesTerms& terms, bool phase_restricted)
+// The same scales on a fitted cell and on a cell integrated on one side of a
+// level set, so that an uncut phase restriction is the fitted operator.
+BulkCellScales bulkCellScales(const NavierStokesTerms& terms)
 {
     auto cell = FE::ElementType::Unknown;
     bool mixed_families = false;
@@ -173,13 +175,6 @@ BulkCellScales bulkCellScales(const NavierStokesTerms& terms, bool phase_restric
     if (cell != FE::ElementType::Unknown && !mixed_families) {
         auto metric = cellMetric(cell);
         auto inverse_length_squared = trace(metric);
-        if (phase_restricted && to_mesh_family(cell) == CellFamily::Tetra) {
-            // On the active tetrahedral mesh, scale the pressure subscale by
-            // sum_a |grad lambda_a|^2 for the four parent barycentric coordinates.
-            // Their reference Gram sum is I + 11^T, whereas cellMetric normalizes
-            // that matrix to unit determinant. This length also applies on fully wet parents.
-            inverse_length_squared = FormExpr::constant(std::cbrt(4.0)) * inverse_length_squared;
-        }
         return {metric, inverse_length_squared};
     }
     // A form written without a unique parent cell uses the original chart metric.
@@ -236,7 +231,7 @@ NavierStokesVMSIntegrands navierStokesVMSIntegrands(const NavierStokesTerms& t,
     const auto dts = FormExpr::timeStep();
     const auto ct_m = FormExpr::constant(s.ct_m);
     const auto ct_c = FormExpr::constant(s.ct_c);
-    const auto [K, inverse_divergence_length_squared] = bulkCellScales(t, s.phase_restricted);
+    const auto [K, inverse_divergence_length_squared] = bulkCellScales(t);
     const auto nu = mu / rho;
     const auto kT = FormExpr::constant(4.0) * (ct_m * ct_m) / (dts * dts);
     const auto tau_m = FormExpr::constant(1.0) /
@@ -508,8 +503,7 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     const auto r = navierStokesVMSIntegrands(
         t, {.convection = o.enable_convection, .ale = o.enable_ale, .moving_control_volume = mcv,
             .conservative_transport = conservative, .vms = preflight.enable_vms,
-            .ct_m = o.ct_m, .ct_c = o.ct_c, .epsilon = o.stabilization_epsilon,
-            .phase_restricted = cut_liquid});
+            .ct_m = o.ct_m, .ct_c = o.ct_c, .epsilon = o.stabilization_epsilon});
     FormExpr M = r.momentum.dx(Omega);
     FormExpr C = r.continuity.dx(Omega);
     const auto pspg_grad_p = r.pspg_pressure_gradient.isValid() ? r.pspg_pressure_gradient.dx(Omega) : FormExpr{};

@@ -9095,6 +9095,14 @@ void runDistributedFrozenMatrix(int expected_ranks)
 
 } // namespace
 
+// Pressure-control limits re-based on 2026-11-30, when tau_C on tetrahedra
+// integrated on one side of a level set took the fitted cell scale (the cube
+// root of 4 it had carried was removed, so an uncut phase restriction is the
+// fitted operator).  The coarse-mesh stabilized control fell from 0.498 to
+// 0.409 (moving cut: 0.491 to 0.405); each limit keeps its previous margin to
+// the measured value.
+constexpr FE::Real kMinimumAcceptedStabilizedPressureControl = FE::Real{0.36};
+
 TEST(FreeSurfaceCutStability,
      PhysicalWetBlocksAreInvariantToDryDepthAndState)
 {
@@ -10443,7 +10451,7 @@ TEST(FreeSurfaceCutStability,
         EXPECT_GT(sample.pressure_control.stabilized_pressure_control,
                   FE::Real{0.0});
         EXPECT_GE(sample.pressure_control.stabilized_pressure_control,
-                  FE::Real{0.45});
+                  kMinimumAcceptedStabilizedPressureControl);
     }
 
     ASSERT_FALSE(samples.empty());
@@ -10550,7 +10558,7 @@ TEST(FreeSurfaceCutStability,
     constexpr FE::Real maximum_accepted_aggregate_reach_over_h =
         FE::Real{3.5};
     constexpr FE::Real minimum_accepted_stabilized_pressure_control =
-        FE::Real{0.45};
+        kMinimumAcceptedStabilizedPressureControl;
     constexpr FE::Real maximum_accepted_stabilized_control_spread =
         FE::Real{1.05};
     const auto condition_spread = max_condition / min_condition;
@@ -10777,10 +10785,13 @@ TEST(FreeSurfaceCutStability,
     // Fixed finite-fixture gates.  They qualify only these three meshes and
     // this physical plane; they are not asymptotic lower/upper bounds.
     constexpr FE::Real minimum_accepted_stabilized_pressure_control =
-        FE::Real{0.45};
+        kMinimumAcceptedStabilizedPressureControl;
+    // Re-based with kMinimumAcceptedStabilizedPressureControl: spread 1.671
+    // -> 1.764 (limit 1.75 -> 1.85), equilibrated sigma 0.098 -> 0.083
+    // (floor 0.08 -> 0.067).
     constexpr FE::Real maximum_accepted_stabilized_control_spread =
-        FE::Real{1.75};
-    constexpr FE::Real minimum_accepted_equilibrated_sigma = FE::Real{0.08};
+        FE::Real{1.85};
+    constexpr FE::Real minimum_accepted_equilibrated_sigma = FE::Real{0.067};
     constexpr FE::Real maximum_accepted_aggregate_weight_l1 =
         FE::Real{5.0} + FE::Real{1.0e-12};
     constexpr FE::Real maximum_accepted_aggregate_reach_over_h =
@@ -10921,7 +10932,7 @@ TEST(FreeSurfaceCutStability,
         EXPECT_GT(sample.pressure_control.stabilized_pressure_control,
                   FE::Real{0.0});
         EXPECT_GE(sample.pressure_control.stabilized_pressure_control,
-                  FE::Real{0.45});
+                  kMinimumAcceptedStabilizedPressureControl);
 
         cut_cell_counts.insert(sample.cut_cells);
         cut_facet_counts.insert(sample.cut_adjacent_facets);
