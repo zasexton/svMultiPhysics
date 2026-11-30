@@ -142,6 +142,12 @@ struct LevelSetP1PhaseGeometryCorrectionOptions {
     /// Isovalue of the interface; the scaling null modes are phi - isovalue.
     Real isovalue{0.0};
     Real invariant_tolerance{1.0e-12};
+    /// Absolute tolerance on the moment mismatch at nodes without interface
+    /// support, which no shape update can change.  Zero uses
+    /// invariant_tolerance times the moment scale.  A caller that accepts a
+    /// nodal moment residual up to some tolerance passes that tolerance, so
+    /// that a mismatch it would accept does not refuse the correction.
+    Real inactive_mismatch_tolerance{0.0};
     Real relative_linear_tolerance{1.0e-10};
     /// Zero selects a size-dependent bounded iteration count.
     int maximum_linear_iterations{0};

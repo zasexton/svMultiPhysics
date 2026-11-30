@@ -539,6 +539,38 @@ TEST(LevelSetConservativePhaseState, ScalingNullModeIsTheLevelSetRelativeToItsIs
     }
 }
 
+// A moment mismatch at a node without interface support cannot be changed by
+// a shape update.  Below the caller's moment tolerance it must not refuse the
+// correction of the supported nodes; by default the gate is the much tighter
+// invariant tolerance.
+TEST(LevelSetConservativePhaseState, InactiveMismatchBelowTheCallersToleranceDoesNotRefuseTheCorrection)
+{
+    level_set::LevelSetP1PhaseGeometrySensitivityResult sensitivity;
+    sensitivity.success = true;
+    sensitivity.nodes = 3u;
+    sensitivity.diagonal = {2.0, 2.0, 0.0};
+    sensitivity.edges = {level_set::LevelSetP1PhaseGeometrySensitivityEdge{0, 1, 1.0}};
+    const std::vector<FE::Real> phi{-1.0, 1.0, 3.0};
+    const std::vector<FE::Real> current{0.5, 0.5, 0.0};
+    // A representable change on the supported nodes (orthogonal to the
+    // scaling mode phi) and 1e-11 at the unsupported node.
+    std::vector<FE::Real> target{0.5 + 1.0e-6, 0.5 + 1.0e-6, 1.0e-11};
+
+    const auto strict = level_set::solveLevelSetP1PhaseGeometryCorrection(
+        sensitivity, FE::geometry::CutIntegrationSide::Negative, phi, current, target, {});
+    EXPECT_FALSE(strict.success);
+    EXPECT_GT(strict.inactive_residual, strict.absolute_tolerance);
+
+    level_set::LevelSetP1PhaseGeometryCorrectionOptions options;
+    options.inactive_mismatch_tolerance = 1.0e-10;
+    const auto corrected = level_set::solveLevelSetP1PhaseGeometryCorrection(
+        sensitivity, FE::geometry::CutIntegrationSide::Negative, phi, current, target, options);
+    ASSERT_TRUE(corrected.success) << corrected.diagnostic;
+    ASSERT_EQ(corrected.level_set_increment.size(), 3u);
+    EXPECT_EQ(corrected.level_set_increment[2], FE::Real{0.0});
+    EXPECT_NE(corrected.level_set_increment[0], FE::Real{0.0});
+}
+
 TEST(LevelSetConservativePhaseState,
      SolvesTheRepresentableLocalMomentUpdateAndRejectsAPureScalingTarget)
 {

@@ -201,6 +201,10 @@ reconcileConservativePhaseGeometry(
     correction_options.isovalue = volume_options.isovalue;
     correction_options.invariant_tolerance =
         request.configuration->transport.conservative_phase.invariant_tolerance;
+    // The moment gate above accepts a nodal mismatch up to moment_tolerance;
+    // the same mismatch at nodes without interface support must not refuse
+    // the correction of the others.
+    correction_options.inactive_mismatch_tolerance = moment_tolerance;
     correction_options.relative_linear_tolerance = std::max(
         request.configuration->transport.conservative_phase.invariant_tolerance,
         std::min(svmp::FE::Real{1.0e-8},

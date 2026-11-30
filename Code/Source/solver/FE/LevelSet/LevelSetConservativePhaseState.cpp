@@ -1445,7 +1445,11 @@ solveLevelSetP1PhaseGeometryCorrection(
             result.diagnostic = "ok";
             return result;
         }
-        if (inactive_residual > absolute_tolerance ||
+        const Real inactive_tolerance =
+            options.inactive_mismatch_tolerance > Real{0.0}
+                ? options.inactive_mismatch_tolerance
+                : absolute_tolerance;
+        if (inactive_residual > inactive_tolerance ||
             projected_norm <= absolute_tolerance) {
             result.diagnostic =
                 "P1 phase geometry correction target has no interface-supported shape update";
