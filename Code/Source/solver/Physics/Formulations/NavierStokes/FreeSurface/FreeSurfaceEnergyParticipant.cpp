@@ -1222,8 +1222,64 @@ void EnergyParticipant::publishAcceptedEnergy(
     }
 
     FreeSurfaceCompleteEnergyBuildResult complete_energy_build;
-    FreeSurfaceAggregationEnergyClassification
-        aggregation_energy;
+    const auto aggregation_prolongations =
+        sim.fe_system
+            ->finalizedSmallCutAggregationProlongations();
+    const auto aggregation_refresh_reports =
+        sim.fe_system
+            ->completedSmallCutAggregationRefreshReports();
+    const auto aggregation_energy = classifyAcceptedAggregationEnergy(
+        aggregation_prolongations,
+        aggregation_refresh_reports,
+        std::span<const svmp::FE::Real>(
+            accepted_state_solution.data(),
+            accepted_state_solution.size()));
+    const auto [minimum_aggregation_present,
+                maximum_aggregation_present] =
+        collectiveMinMaxUint64(
+            aggregation_energy.present ? 1u : 0u,
+            active_comm);
+    const auto [minimum_aggregation_neutral,
+                maximum_aggregation_neutral] =
+        collectiveMinMaxUint64(
+            aggregation_energy.neutral ? 1u : 0u,
+            active_comm);
+    const auto [minimum_aggregation_rootless,
+                maximum_aggregation_rootless] =
+        collectiveMinMaxUint64(
+            aggregation_energy.rootless ? 1u : 0u,
+            active_comm);
+    const auto [minimum_aggregation_rooted_rows,
+                maximum_aggregation_rooted_rows] =
+        collectiveMinMaxUint64(
+            static_cast<std::uint64_t>(
+                aggregation_energy.rooted_row_count),
+            active_comm);
+    const auto [minimum_installed_pins, maximum_installed_pins] =
+        collectiveMinMaxUint64(aggregation_energy.installed_pin_count, active_comm);
+    const auto minimum_aggregation_residual =
+        collectiveMinDouble(
+            aggregation_energy.maximum_constraint_residual,
+            active_comm);
+    const auto maximum_aggregation_residual =
+        collectiveMaxDouble(
+            aggregation_energy.maximum_constraint_residual,
+            active_comm);
+    if (minimum_aggregation_present !=
+            maximum_aggregation_present ||
+        minimum_aggregation_neutral !=
+            maximum_aggregation_neutral ||
+        minimum_aggregation_rootless !=
+            maximum_aggregation_rootless ||
+        minimum_aggregation_rooted_rows !=
+            maximum_aggregation_rooted_rows ||
+        minimum_installed_pins != maximum_installed_pins ||
+        minimum_aggregation_residual !=
+            maximum_aggregation_residual) {
+      throw std::runtime_error(
+          "[svMultiPhysics::Application] Accepted aggregation energy classification differs across the active FE communicator.");
+    }
+
     const auto functional_history =
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).acceptedFunctionalHistory();
     const auto declaration_count =
@@ -1248,61 +1304,6 @@ void EnergyParticipant::publishAcceptedEnergy(
           summarizeAcceptedFreeSurfaceEnergyGroup(
               functional_history.subspan(
                   current_group_begin, declaration_count));
-
-      const auto aggregation_prolongations =
-          sim.fe_system
-              ->finalizedSmallCutAggregationProlongations();
-      const auto aggregation_refresh_reports =
-          sim.fe_system
-              ->completedSmallCutAggregationRefreshReports();
-      aggregation_energy = classifyAcceptedAggregationEnergy(
-          aggregation_prolongations,
-          aggregation_refresh_reports,
-          std::span<const svmp::FE::Real>(
-              accepted_state_solution.data(),
-              accepted_state_solution.size()));
-      const auto [minimum_aggregation_present,
-                  maximum_aggregation_present] =
-          collectiveMinMaxUint64(
-              aggregation_energy.present ? 1u : 0u,
-              active_comm);
-      const auto [minimum_aggregation_neutral,
-                  maximum_aggregation_neutral] =
-          collectiveMinMaxUint64(
-              aggregation_energy.neutral ? 1u : 0u,
-              active_comm);
-      const auto [minimum_aggregation_rootless,
-                  maximum_aggregation_rootless] =
-          collectiveMinMaxUint64(
-              aggregation_energy.rootless ? 1u : 0u,
-              active_comm);
-      const auto [minimum_aggregation_rooted_rows,
-                  maximum_aggregation_rooted_rows] =
-          collectiveMinMaxUint64(
-              static_cast<std::uint64_t>(
-                  aggregation_energy.rooted_row_count),
-              active_comm);
-      const auto minimum_aggregation_residual =
-          collectiveMinDouble(
-              aggregation_energy.maximum_constraint_residual,
-              active_comm);
-      const auto maximum_aggregation_residual =
-          collectiveMaxDouble(
-              aggregation_energy.maximum_constraint_residual,
-              active_comm);
-      if (minimum_aggregation_present !=
-              maximum_aggregation_present ||
-          minimum_aggregation_neutral !=
-              maximum_aggregation_neutral ||
-          minimum_aggregation_rootless !=
-              maximum_aggregation_rootless ||
-          minimum_aggregation_rooted_rows !=
-              maximum_aggregation_rooted_rows ||
-          minimum_aggregation_residual !=
-              maximum_aggregation_residual) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Accepted aggregation energy classification differs across the active FE communicator.");
-      }
 
       FreeSurfaceResidualWorkChannels residual_work;
       std::uint64_t residual_work_state_revision = 0u;
@@ -1375,6 +1376,7 @@ void EnergyParticipant::publishAcceptedEnergy(
                     .boolean("aggregation_neutral", aggregation_energy.neutral)
                     .boolean("aggregation_rootless", aggregation_energy.rootless)
                     .value("aggregation_rooted_row_count", aggregation_energy.rooted_row_count)
+                    .value("aggregation_installed_pin_count", aggregation_energy.installed_pin_count)
                     .value("aggregation_maximum_constraint_residual",
                            aggregation_energy.maximum_constraint_residual)
                     .boolean("complete_energy_record_connected", false));
@@ -1436,6 +1438,7 @@ void EnergyParticipant::publishAcceptedEnergy(
           .boolean("aggregation_present", aggregation_energy.present)
           .boolean("aggregation_neutral", aggregation_energy.neutral)
           .value("aggregation_rooted_row_count", aggregation_energy.rooted_row_count)
+          .value("aggregation_installed_pin_count", aggregation_energy.installed_pin_count)
           .value("aggregation_maximum_constraint_residual", aggregation_energy.maximum_constraint_residual)
           .boolean("accepted_history_contiguous", true)
           .boolean("complete_energy_record_connected", true);

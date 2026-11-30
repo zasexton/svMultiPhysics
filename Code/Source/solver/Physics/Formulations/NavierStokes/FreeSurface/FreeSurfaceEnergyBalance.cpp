@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1038,6 +1039,9 @@ classifyAcceptedAggregationEnergy(
     std::span<const svmp::FE::Real> accepted_solution)
 {
   FreeSurfaceAggregationEnergyClassification classification;
+  using svmp::FE::constraints::SmallCutAggregationFinalRowKind;
+  using svmp::FE::constraints::SmallCutAggregationProvisionalRowKind;
+  std::set<svmp::FE::GlobalIndex> installed_pins;
   classification.rootless = std::any_of(
       refresh_reports.begin(),
       refresh_reports.end(),
@@ -1051,20 +1055,18 @@ classifyAcceptedAggregationEnergy(
           "Accepted aggregation energy classification received a null prolongation report.");
     }
     for (const auto& row : report->rows) {
-      if (row.provisional_kind ==
-          svmp::FE::constraints::
-              SmallCutAggregationProvisionalRowKind::
-                  RootlessHomogeneousPin) {
+      if (row.provisional_kind == SmallCutAggregationProvisionalRowKind::RootlessHomogeneousPin) {
         classification.rootless = true;
-      }
-      if (row.provisional_kind !=
-          svmp::FE::constraints::
-              SmallCutAggregationProvisionalRowKind::
-                  RootedExtension) {
+        if (row.preconstrained_at_apply || row.final_kind != SmallCutAggregationFinalRowKind::HomogeneousPin) {
+          continue;
+        }
+        installed_pins.insert(row.slave_dof);
+      } else if (row.provisional_kind == SmallCutAggregationProvisionalRowKind::RootedExtension) {
+        ++classification.rooted_row_count;
+      } else {
         continue;
       }
       classification.present = true;
-      ++classification.rooted_row_count;
       if (row.slave_dof >= accepted_solution.size()) {
         throw std::out_of_range(
             "Accepted aggregation energy classification has a slave outside the FE-ordered state.");
@@ -1098,6 +1100,7 @@ classifyAcceptedAggregationEnergy(
                   scale;
     }
   }
+  classification.installed_pin_count = installed_pins.size();
   return classification;
 }
 

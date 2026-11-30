@@ -187,6 +187,8 @@ struct FreeSurfaceAggregationEnergyClassification {
   bool rootless{false};
   std::size_t rooted_row_count{0u};
   double maximum_constraint_residual{0.0};
+  /// Distinct algebraic DOFs with an installed homogeneous aggregation pin.
+  std::size_t installed_pin_count{0u};
 };
 
 FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
