@@ -7395,13 +7395,39 @@ public:
                     input.reference_min[2],
                     input.reference_max[2]};
                 SayeHyperrectangleDiagnostics diagnostics;
-                appendLinearizedBoxCut(
-                    result.cut,
-                    request,
-                    input,
-                    root,
-                    boxMeasure(root),
-                    diagnostics);
+                // A trilinear level set takes its extreme values at the
+                // corners.  With every corner strictly on one side the cell
+                // is a full cell of that side, integrated by its own tensor
+                // rule, not a union of linearized tetrahedral rules.
+                Real min_corner = std::numeric_limits<Real>::infinity();
+                Real max_corner = -std::numeric_limits<Real>::infinity();
+                for (const auto& corner : boxVertices(root)) {
+                    const Real value = signedLevelSetValue(input, corner);
+                    min_corner = std::min(min_corner, value);
+                    max_corner = std::max(max_corner, value);
+                }
+                const Real sign_tolerance = request.implicit_cut_root_tolerance;
+                if (max_corner < -sign_tolerance || min_corner > sign_tolerance) {
+                    appendFullBoxRegion(
+                        result.cut,
+                        request,
+                        input,
+                        root,
+                        max_corner < -sign_tolerance ? geometry::CutIntegrationSide::Negative
+                                                     : geometry::CutIntegrationSide::Positive,
+                        boxMeasure(root),
+                        min_corner,
+                        max_corner,
+                        diagnostics);
+                } else {
+                    appendLinearizedBoxCut(
+                        result.cut,
+                        request,
+                        input,
+                        root,
+                        boxMeasure(root),
+                        diagnostics);
+                }
                 reduceOrderMetadataToGeneratedRules(result, request);
                 recordRecursiveBackendDiagnostics(result, diagnostics, request);
                 result.cut.diagnostic =

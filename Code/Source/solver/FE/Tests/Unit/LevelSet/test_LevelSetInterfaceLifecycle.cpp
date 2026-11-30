@@ -7483,6 +7483,49 @@ TEST(LevelSetInterfaceLifecycle, SayeHyperrectangleP1PlaneMatchesHexMeasures)
     }
 }
 
+// A hexahedron with a trilinear level set of one sign at every corner is a
+// full cell: one region, flagged full, integrated by the cell's own tensor
+// rule (six linearized tetrahedral sub-rules are exact only to total degree 3,
+// are never full, and are rejected as a fallback by the default policy).
+TEST(LevelSetInterfaceLifecycle, WhollyActiveTrilinearHexIsOneFullCell)
+{
+    for (const FE::Real sign : {FE::Real{-1.0}, FE::Real{1.0}}) {
+        const auto mesh = std::make_shared<SingleHexMeshAccess>(FE::ElementType::Hex8);
+        auto scalar_space = FE::spaces::Space(FE::spaces::SpaceType::H1, mesh, /*order=*/1, /*components=*/1);
+        FE::systems::FESystem system(mesh);
+        const auto phi = system.addField(FE::systems::FieldSpec{.name = "phi", .space = scalar_space, .components = 1});
+        ASSERT_NO_THROW(system.setup({}, makeSingleHexSetupInputs()));
+        std::vector<FE::Real> solution(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
+        for (FE::GlobalIndex vertex = 0; vertex < 8; ++vertex) {
+            const auto x = mesh->getNodeCoordinates(vertex);
+            // Trilinear and of one sign: 3 + x y z on [-1, 1]^3 lies in [2, 4].
+            setFieldComponentValue(solution, system, phi, vertex, sign * (FE::Real{3.0} + x[0] * x[1] * x[2]));
+        }
+        level_set::LevelSetGeneratedInterfaceOptions options{};
+        options.level_set_field_name = "phi";
+        options.requested_interface_marker = 93;
+        options.domain_id = "full-hex";
+        options.geometry_mode = level_set::GeneratedInterfaceGeometryMode::HighOrderImplicit;
+        options.implicit_cut_quadrature_backend = level_set::ImplicitCutQuadratureBackend::SayeHyperrectangle;
+        options.volume_quadrature_order = 3;
+
+        level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+        const auto result = lifecycle.build(system, options, solution);
+        ASSERT_TRUE(result.success) << result.diagnostic;
+        std::size_t regions = 0u;
+        for (const auto& region : result.domain.volumeRegions()) {
+            if (!region.active()) continue;
+            ++regions;
+            EXPECT_TRUE(region.full_cell_equivalent);
+            EXPECT_EQ(region.side, sign < 0 ? FE::geometry::CutIntegrationSide::Negative
+                                            : FE::geometry::CutIntegrationSide::Positive);
+        }
+        EXPECT_EQ(regions, 1u) << "sign " << sign;
+        EXPECT_NEAR(sign < 0 ? result.summary.negative_volume_measure : result.summary.positive_volume_measure,
+                    8.0, 1.0e-12);
+    }
+}
+
 TEST(LevelSetInterfaceLifecycle,
      SayeHexReferenceVolumeRulesMapToPhysicalCutVolume)
 {
