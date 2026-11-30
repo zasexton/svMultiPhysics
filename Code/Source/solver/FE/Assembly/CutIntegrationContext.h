@@ -393,20 +393,9 @@ public:
         return Real{1.0e-8};
     }
 
-    [[nodiscard]] static Real minGeneratedCutVolumeFraction() noexcept {
-        static const Real value = []() noexcept {
-            const char* env = environment::value("SVMP_MIN_GENERATED_CUT_VOLUME_FRACTION");
-            if (env != nullptr && env[0] != '\0') {
-                char* end = nullptr;
-                const double parsed = std::strtod(env, &end);
-                if (end != env && std::isfinite(parsed) &&
-                    parsed > 0.0 && parsed < 1.0) {
-                    return static_cast<Real>(parsed);
-                }
-            }
-            return defaultMinGeneratedCutVolumeFraction();
-        }();
-        return value;
+    /// Volume fraction below which a generated cut sub-volume rule is pruned.
+    [[nodiscard]] static constexpr Real minGeneratedCutVolumeFraction() noexcept {
+        return defaultMinGeneratedCutVolumeFraction();
     }
 
     [[nodiscard]] static bool shouldPruneGeneratedVolumeRule(

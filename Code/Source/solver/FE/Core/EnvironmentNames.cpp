@@ -202,8 +202,6 @@ std::span<const NameDeclaration> solverCatalogue() noexcept
          "traces the ghost contributions sent to this global row DOF"},
         {"SVMP_INTERIOR_FACE_TIMING", Diagnostic, kAssembly, Flag, "off", Reference,
          "prints the interior-face assembly timing"},
-        {"SVMP_MIN_GENERATED_CUT_VOLUME_FRACTION", NumericalOverride, kAssembly, Real, "1e-8", NonReference,
-         "volume fraction below which a generated cut sub-volume rule is pruned"},
         {"SVMP_MONO_AUX_TRACE_DOF_GATHER", Diagnostic, kAssembly, Flag, "off", Reference,
          "prints the norms of functional-assembler coefficient gathers"},
         {"SVMP_PARALLEL_ASSEMBLER_TRACE", Diagnostic, kAssembly, Flag, "off", Reference,
@@ -797,7 +795,12 @@ const char* EnvironmentNameRegistry::value(std::string_view name) const
 
 bool EnvironmentNameRegistry::isSet(std::string_view name) const
 {
-    return value(name) != nullptr;
+    const auto& declared = declaration(name);
+    if (declared.type == ValueType::Flag) {
+        // A flag set to 0, false, off or no is off, as for enabled().
+        return enabled(name);
+    }
+    return std::getenv(declared.name) != nullptr;
 }
 
 bool EnvironmentNameRegistry::enabled(std::string_view name) const

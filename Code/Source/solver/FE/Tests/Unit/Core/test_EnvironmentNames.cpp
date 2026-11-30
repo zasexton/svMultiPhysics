@@ -158,6 +158,22 @@ TEST_F(EnvironmentNamesTest, ReadsTheProcessEnvironmentOnEveryCall)
     EXPECT_FALSE(registry_.isSet("SVMP_TEST_ENVIRONMENT_CACHE_ENTRIES"));
 }
 
+TEST_F(EnvironmentNamesTest, AFlagSetToAFalseWordIsNotSet)
+{
+    const char* flag = "SVMP_TEST_ENVIRONMENT_FORCE_PATH";
+    EXPECT_FALSE(registry_.isSet(flag));
+    for (const auto& [text, set] : std::map<std::string, bool>{
+             {"0", false}, {"false", false}, {"OFF", false}, {"No", false}, {"", false},
+             {"1", true}, {"true", true}, {"on", true}, {"yes", true}}) {
+        ScopedVariable variable(flag, text.c_str());
+        EXPECT_EQ(registry_.isSet(flag), set) << "value '" << text << "'";
+        EXPECT_EQ(registry_.isSet(flag), registry_.enabled(flag)) << "value '" << text << "'";
+    }
+    // A value that is not a flag is set whatever its text.
+    ScopedVariable entries("SVMP_TEST_ENVIRONMENT_CACHE_ENTRIES", "0");
+    EXPECT_TRUE(registry_.isSet("SVMP_TEST_ENVIRONMENT_CACHE_ENTRIES"));
+}
+
 TEST_F(EnvironmentNamesTest, EnabledFollowsTheSharedFlagRule)
 {
     const char* name = "SVMP_TEST_ENVIRONMENT_TRACE";

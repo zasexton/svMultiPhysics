@@ -119,7 +119,9 @@ public:
     /// result of std::getenv).
     [[nodiscard]] const char* value(std::string_view name) const;
 
-    /// True when the declared name is set, to any value.
+    /// For a flag, the same as enabled(): set to a nonempty value other than
+    /// 0, false, off or no.  For any other name, true when it is set, to any
+    /// value.
     [[nodiscard]] bool isSet(std::string_view name) const;
 
     /// True when the declared flag is set to a nonempty value other than
