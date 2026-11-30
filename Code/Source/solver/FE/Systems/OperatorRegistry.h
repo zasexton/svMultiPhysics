@@ -76,6 +76,36 @@ struct OperatorDefinition {
     std::vector<std::shared_ptr<GlobalKernel>> global;
 };
 
+/// The kinds of term an operator holds, in the order forEachTermKernel visits them.
+enum class OperatorTermKind { Cell, Boundary, InteriorFace, InterfaceFace, CutVolume };
+
+/**
+ * Calls @p visit(kind, kernel, trial_field) for the kernel of every term of
+ * @p def, of every term kind, and @p visit_global(kernel) for every global
+ * kernel.  Queries over all of an operator's terms go through here so that no
+ * term kind can be left out: a member added to OperatorDefinition stops this
+ * function from compiling until it is visited.  Kernels may be null.
+ */
+template <class TermVisitor, class GlobalVisitor>
+void forEachTermKernel(const OperatorDefinition& def, TermVisitor&& visit, GlobalVisitor&& visit_global)
+{
+    const auto& [tag, cells, boundary, interior, interface_faces, cut_volumes, global] = def;
+    (void)tag;
+    const auto terms = [&](OperatorTermKind kind, const auto& list) {
+        for (const auto& term : list) {
+            visit(kind, term.kernel.get(), term.trial_field);
+        }
+    };
+    terms(OperatorTermKind::Cell, cells);
+    terms(OperatorTermKind::Boundary, boundary);
+    terms(OperatorTermKind::InteriorFace, interior);
+    terms(OperatorTermKind::InterfaceFace, interface_faces);
+    terms(OperatorTermKind::CutVolume, cut_volumes);
+    for (const auto& kernel : global) {
+        visit_global(kernel.get());
+    }
+}
+
 class OperatorRegistry {
 public:
     void addOperator(OperatorTag tag);

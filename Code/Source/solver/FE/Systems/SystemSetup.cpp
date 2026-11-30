@@ -2887,32 +2887,27 @@ SetupStoragePlan FESystem::computeSetupStoragePlan() const
         const auto& def = operator_registry_.get(tag);
 
         SetupStorageRequirements req;
-        for (const auto& term : def.cells) {
-            FE_CHECK_NOT_NULL(term.kernel.get(),
-                              "FESystem::computeSetupStoragePlan: null cell kernel");
-            mergeKernelDomainRequirements(term.kernel.get(), req);
-        }
-        for (const auto& term : def.boundary) {
-            FE_CHECK_NOT_NULL(term.kernel.get(),
-                              "FESystem::computeSetupStoragePlan: null boundary kernel");
-            req.boundary_face_topology = true;
-            mergeKernelDomainRequirements(term.kernel.get(), req);
-        }
-        for (const auto& term : def.interior) {
-            FE_CHECK_NOT_NULL(term.kernel.get(),
-                              "FESystem::computeSetupStoragePlan: null interior-face kernel");
-            req.interior_face_topology = true;
-            mergeKernelDomainRequirements(term.kernel.get(), req);
-        }
-        for (const auto& term : def.interface_faces) {
-            FE_CHECK_NOT_NULL(term.kernel.get(),
-                              "FESystem::computeSetupStoragePlan: null interface-face kernel");
-            req.interface_face_topology = true;
-            mergeKernelDomainRequirements(term.kernel.get(), req);
-        }
-        if (!def.global.empty()) {
-            req.cell_topology = true;
-        }
+        forEachTermKernel(
+            def,
+            [&](OperatorTermKind kind, const assembly::AssemblyKernel* kernel, FieldId) {
+                FE_CHECK_NOT_NULL(kernel, "FESystem::computeSetupStoragePlan: null kernel");
+                switch (kind) {
+                    case OperatorTermKind::Cell:
+                    case OperatorTermKind::CutVolume:
+                        break;
+                    case OperatorTermKind::Boundary:
+                        req.boundary_face_topology = true;
+                        break;
+                    case OperatorTermKind::InteriorFace:
+                        req.interior_face_topology = true;
+                        break;
+                    case OperatorTermKind::InterfaceFace:
+                        req.interface_face_topology = true;
+                        break;
+                }
+                mergeKernelDomainRequirements(kernel, req);
+            },
+            [&](const GlobalKernel*) { req.cell_topology = true; });
         plan.merge(req, "operator:" + tag);
     }
 
@@ -3836,35 +3831,15 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                 }
             };
 
-            // Cell kernels
-            for (const auto& term : def.cells) {
-                if (!term.kernel) continue;
-                collectContributions(term.kernel);
-            }
-
-            // Boundary kernels
-            for (const auto& term : def.boundary) {
-                if (!term.kernel) continue;
-                collectContributions(term.kernel);
-            }
-
-            // Interior face kernels
-            for (const auto& term : def.interior) {
-                if (!term.kernel) continue;
-                collectContributions(term.kernel);
-            }
-
-            // Interface face kernels
-            for (const auto& term : def.interface_faces) {
-                if (!term.kernel) continue;
-                collectContributions(term.kernel);
-            }
-
-            // Global kernels
-            for (const auto& gk : def.global) {
-                if (!gk) continue;
-                collectContributions(gk);
-            }
+            // Every term kind, cut volumes included, and the global kernels.
+            forEachTermKernel(
+                def,
+                [&](OperatorTermKind, const assembly::AssemblyKernel* kernel, FieldId) {
+                    if (kernel) collectContributions(kernel);
+                },
+                [&](const GlobalKernel* kernel) {
+                    if (kernel) collectContributions(kernel);
+                });
         }
     }
 

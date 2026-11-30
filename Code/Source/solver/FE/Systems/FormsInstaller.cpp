@@ -1218,15 +1218,15 @@ void populateLevelSetCutDomainSpaces(forms::GeometrySensitivityOptions& options,
     }
 }
 
+// The interface part of a level-set shape tangent is registered here, and only
+// here, on the markers of its cut domains, merged with the form's own interface
+// markers: FESystem::addCellKernel registers only the cell part of a kernel,
+// also when the install's cells are restricted to a side of a cut.
 void addLevelSetShapeTangentInterfaceDispatch(
     DomainDispatch& dispatch,
-    const forms::GeometrySensitivityOptions& options,
-    bool cell_terms_are_domain_restricted)
+    const forms::GeometrySensitivityOptions& options)
 {
     if (!hasLevelSetCutDomainSensitivity(options)) {
-        return;
-    }
-    if (dispatch.has_cell && cell_terms_are_domain_restricted) {
         return;
     }
     if (std::find(dispatch.interface_markers.begin(),
@@ -2296,8 +2296,7 @@ KernelPtr installResidualForm(
     auto dispatch = analyzeDispatch(ir);
     addLevelSetShapeTangentInterfaceDispatch(
         dispatch,
-        block_options.compiler_options.geometry_sensitivity,
-        !system.formInstallCellDomainRestrictions().empty());
+        block_options.compiler_options.geometry_sensitivity);
     FE_THROW_IF(!dispatchHasAnyTerm(dispatch),
                 InvalidArgumentException,
                 "installResidualForm: compiled residual has no integral terms");
@@ -2460,8 +2459,7 @@ std::vector<std::vector<KernelPtr>> installResidualBlocks(
             auto dispatch = analyzeDispatch(ir);
             addLevelSetShapeTangentInterfaceDispatch(
                 dispatch,
-                block_options.compiler_options.geometry_sensitivity,
-                !system.formInstallCellDomainRestrictions().empty());
+                block_options.compiler_options.geometry_sensitivity);
             FE_THROW_IF(!dispatchHasAnyTerm(dispatch),
                         InvalidArgumentException,
                         "installResidualBlocks: compiled residual block has no integral terms");
@@ -2695,8 +2693,7 @@ CoupledResidualKernels installCoupledResidual(
             auto dispatch = analyzeDispatch(residual_ir);
             addLevelSetShapeTangentInterfaceDispatch(
                 dispatch,
-                block_options.compiler_options.geometry_sensitivity,
-                !system.formInstallCellDomainRestrictions().empty());
+                block_options.compiler_options.geometry_sensitivity);
             FE_THROW_IF(!dispatchHasAnyTerm(dispatch), InvalidArgumentException,
                         "installCoupledResidual: compiled Jacobian block has no integral terms");
 
@@ -3431,8 +3428,7 @@ CoupledResidualKernels installCoupledResidualMixed(
             auto dispatch = analyzeDispatch(residual_ir);
             addLevelSetShapeTangentInterfaceDispatch(
                 dispatch,
-                block_options.compiler_options.geometry_sensitivity,
-                !system.formInstallCellDomainRestrictions().empty());
+                block_options.compiler_options.geometry_sensitivity);
             FE_THROW_IF(!dispatchHasAnyTerm(dispatch), InvalidArgumentException,
                         "installFormulation: the block of the row of '" + system.fieldRecord(test_fields[i]).name +
                             "' in the unknown '" + system.fieldRecord(trial).name +

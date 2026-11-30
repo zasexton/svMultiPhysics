@@ -14456,6 +14456,9 @@ void FESystem::addCellKernel(OperatorTag op, FieldId test_field, FieldId trial_f
                              std::shared_ptr<assembly::AssemblyKernel> kernel)
 {
     if (!form_install_cell_domain_restrictions_.empty()) {
+        // Only the cell part is restricted here.  The interface part of a
+        // kernel is registered once, on its own markers, by whoever installs
+        // it (the forms installer for every installed form).
         for (const auto& restriction : form_install_cell_domain_restrictions_) {
             addCutVolumeKernel(op,
                                restriction.interface_marker,
@@ -14463,13 +14466,6 @@ void FESystem::addCellKernel(OperatorTag op, FieldId test_field, FieldId trial_f
                                test_field,
                                trial_field,
                                kernel);
-            if (kernel && kernel->hasInterfaceFace()) {
-                addInterfaceFaceKernel(op,
-                                       restriction.interface_marker,
-                                       test_field,
-                                       trial_field,
-                                       kernel);
-            }
         }
         return;
     }
@@ -14609,6 +14605,16 @@ void FESystem::addInterfaceFaceKernel(OperatorTag op, InterfaceId interface_mark
         operator_registry_.addOperator(op);
     }
     auto& def = operator_registry_.get(op);
+    // The same kernel registered twice on one interface would add its
+    // contribution twice.
+    FE_THROW_IF(kernel && std::any_of(def.interface_faces.begin(), def.interface_faces.end(),
+                                      [&](const InterfaceFaceTerm& term) {
+                                          return term.kernel == kernel && term.marker == interface_marker &&
+                                                 term.test_field == test_field && term.trial_field == trial_field;
+                                      }),
+                InvalidArgumentException,
+                "FESystem::addInterfaceFaceKernel: kernel already registered on interface " +
+                    std::to_string(interface_marker) + " of operator '" + op + "'");
     if (kernel) {
         field_registry_.markTimeDependent(trial_field, kernel->maxTemporalDerivativeOrder());
     }
@@ -15504,44 +15510,31 @@ int FESystem::temporalOrder() const noexcept
 {
     int max_order = 0;
     for (const auto& tag : operator_registry_.list()) {
-        const auto& def = operator_registry_.get(tag);
-        for (const auto& term : def.cells) {
-            if (term.kernel) max_order = std::max(max_order, term.kernel->maxTemporalDerivativeOrder());
-        }
-        for (const auto& term : def.boundary) {
-            if (term.kernel) max_order = std::max(max_order, term.kernel->maxTemporalDerivativeOrder());
-        }
-        for (const auto& term : def.interior) {
-            if (term.kernel) max_order = std::max(max_order, term.kernel->maxTemporalDerivativeOrder());
-        }
-        for (const auto& term : def.interface_faces) {
-            if (term.kernel) max_order = std::max(max_order, term.kernel->maxTemporalDerivativeOrder());
-        }
-        for (const auto& kernel : def.global) {
-            if (kernel) max_order = std::max(max_order, kernel->maxTemporalDerivativeOrder());
-        }
+        forEachTermKernel(
+            operator_registry_.get(tag),
+            [&](OperatorTermKind, const assembly::AssemblyKernel* kernel, FieldId) {
+                if (kernel) max_order = std::max(max_order, kernel->maxTemporalDerivativeOrder());
+            },
+            [&](const GlobalKernel* kernel) {
+                if (kernel) max_order = std::max(max_order, kernel->maxTemporalDerivativeOrder());
+            });
     }
     return max_order;
 }
 
 bool FESystem::hasExplicitTimeDependency() const noexcept
 {
+    bool dependent = false;
     for (const auto& tag : operator_registry_.list()) {
-        const auto& def = operator_registry_.get(tag);
-        for (const auto& term : def.cells) {
-            if (term.kernel && term.kernel->hasExplicitTimeDependency()) return true;
-        }
-        for (const auto& term : def.boundary) {
-            if (term.kernel && term.kernel->hasExplicitTimeDependency()) return true;
-        }
-        for (const auto& term : def.interior) {
-            if (term.kernel && term.kernel->hasExplicitTimeDependency()) return true;
-        }
-        for (const auto& term : def.interface_faces) {
-            if (term.kernel && term.kernel->hasExplicitTimeDependency()) return true;
-        }
+        // A global kernel declares no explicit time dependency.
+        forEachTermKernel(
+            operator_registry_.get(tag),
+            [&](OperatorTermKind, const assembly::AssemblyKernel* kernel, FieldId) {
+                dependent = dependent || (kernel && kernel->hasExplicitTimeDependency());
+            },
+            [](const GlobalKernel*) {});
     }
-    return false;
+    return dependent;
 }
 
 bool FESystem::hasTimeDependentConstraints() const noexcept
@@ -15680,21 +15673,13 @@ void collectTimeDerivativeInputsFromKernel(const assembly::AssemblyKernel* kerne
 void collectTimeDerivativeInputsFromOperator(const OperatorDefinition& def,
                                              std::vector<TimeDerivativeSearchInput>& out)
 {
-    for (const auto& term : def.cells) {
-        collectTimeDerivativeInputsFromKernel(term.kernel.get(), term.trial_field, out);
-    }
-    for (const auto& term : def.boundary) {
-        collectTimeDerivativeInputsFromKernel(term.kernel.get(), term.trial_field, out);
-    }
-    for (const auto& term : def.interior) {
-        collectTimeDerivativeInputsFromKernel(term.kernel.get(), term.trial_field, out);
-    }
-    for (const auto& term : def.interface_faces) {
-        collectTimeDerivativeInputsFromKernel(term.kernel.get(), term.trial_field, out);
-    }
-    for (const auto& term : def.cut_volumes) {
-        collectTimeDerivativeInputsFromKernel(term.kernel.get(), term.trial_field, out);
-    }
+    // Global kernels are added by withGlobalKernelTimeDerivativeFields.
+    forEachTermKernel(
+        def,
+        [&](OperatorTermKind, const assembly::AssemblyKernel* kernel, FieldId trial_field) {
+            collectTimeDerivativeInputsFromKernel(kernel, trial_field, out);
+        },
+        [](const GlobalKernel*) {});
 }
 
 std::vector<FieldId> sortedUnique(std::unordered_set<FieldId> ids)

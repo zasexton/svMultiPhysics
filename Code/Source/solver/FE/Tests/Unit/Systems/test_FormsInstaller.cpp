@@ -2268,6 +2268,39 @@ TEST(FormsInstaller, FormsInstaller_RegistersCutVolumeKernel)
 	              0u);
 }
 
+// A system whose only time derivative lies in cut-volume kernels is
+// transient: the temporal queries visit every term kind.
+TEST(FormsInstaller, FormsInstaller_TimeDerivativeOnlyInCutVolumesIsTransient)
+{
+    for (const bool restricted : {false, true}) {
+        auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+        auto space = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+        svmp::FE::systems::FESystem sys(mesh);
+        const auto u_field =
+            sys.addField(svmp::FE::systems::FieldSpec{.name = "u", .space = space, .components = 1});
+        sys.addOperator("op");
+        constexpr int marker = 77;
+        if (restricted) {
+            sys.setFormInstallCellDomainRestrictions({svmp::FE::systems::FESystem::FormCellDomainRestriction{
+                .interface_marker = marker,
+                .side = svmp::FE::geometry::CutIntegrationSide::Negative,
+                .diagnostic = "test_restriction"}});
+        }
+        const auto u = svmp::FE::forms::FormExpr::stateField(u_field, *space, "u");
+        const auto v = svmp::FE::forms::FormExpr::testFunction(*space, "v");
+        const auto form = restricted ? (u.dt() * v).dx()
+                                     : (u.dt() * v).dCutVolume(marker, svmp::FE::forms::CutVolumeSide::Negative);
+        (void)svmp::FE::systems::installFormulation(sys, "op", {u_field}, form);
+
+        const auto& def = sys.operatorDefinition("op");
+        ASSERT_TRUE(def.cells.empty());
+        ASSERT_EQ(def.cut_volumes.size(), 1u);
+        EXPECT_EQ(sys.temporalOrder(), 1) << "restricted=" << restricted;
+        EXPECT_TRUE(sys.isTransient()) << "restricted=" << restricted;
+        EXPECT_EQ(sys.timeDerivativeFields(), std::vector<svmp::FE::FieldId>{u_field}) << "restricted=" << restricted;
+    }
+}
+
 TEST(FormsInstaller, FormsInstaller_CellRestrictionRoutesDxToCutVolumeKernel)
 {
     auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
@@ -2456,6 +2489,63 @@ TEST(FormsInstaller,
     EXPECT_EQ(def.interface_faces.front().trial_field, phi_field);
     EXPECT_EQ(def.interface_faces.front().kernel,
               def.cut_volumes.front().kernel);
+}
+
+// Under a cell-domain restriction with the level-set shape tangent, a residual
+// with its own interface term on the restriction's marker registers each
+// interface kernel once: the cell part goes to the cut volume, the interface
+// part (form term and shape tangent) to the interface, never twice.
+TEST(FormsInstaller, FormsInstaller_CellRestrictionRegistersEachInterfaceKernelOnce)
+{
+    for (const bool level_set_owns_residual : {false, true}) {
+        auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+        auto space = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+        svmp::FE::systems::FESystem sys(mesh);
+        const auto u_field =
+            sys.addField(svmp::FE::systems::FieldSpec{.name = "u", .space = space, .components = 1});
+        const auto phi_field =
+            sys.addField(svmp::FE::systems::FieldSpec{.name = "phi", .space = space, .components = 1});
+        sys.addOperator("op");
+        constexpr int marker = 94;
+        sys.setFormInstallCellDomainRestrictions({svmp::FE::systems::FESystem::FormCellDomainRestriction{
+            .interface_marker = marker,
+            .side = svmp::FE::geometry::CutIntegrationSide::Negative,
+            .level_set_field = phi_field,
+            .enable_level_set_shape_tangent = true,
+            .diagnostic = "test_single_interface_registration"}});
+
+        const auto u = svmp::FE::forms::FormExpr::stateField(u_field, *space, "u");
+        const auto v = svmp::FE::forms::FormExpr::testFunction(u_field, *space, "v");
+        const auto one = svmp::FE::forms::FormExpr::constant(1.0);
+        svmp::FE::forms::BlockLinearForm residual(1);
+        residual.setBlock(0, ((one + u * u) * v).dx() + ((one + u) * v).dI(marker));
+        svmp::FE::systems::FormInstallOptions opts;
+        const FieldId test_fields[] = {u_field};
+        const FieldId both_trials[] = {u_field, phi_field};
+        const FieldId phi_trial[] = {phi_field};
+        (void)svmp::FE::systems::installCoupledResidual(
+            sys, "op", std::span<const FieldId>(test_fields, 1u),
+            level_set_owns_residual ? std::span<const FieldId>(phi_trial, 1u)
+                                    : std::span<const FieldId>(both_trials, 2u),
+            residual, opts);
+
+        const auto& def = sys.operatorDefinition("op");
+        ASSERT_FALSE(def.interface_faces.empty());
+        for (std::size_t i = 0; i < def.interface_faces.size(); ++i) {
+            const auto& a = def.interface_faces[i];
+            EXPECT_EQ(a.marker, marker);
+            for (std::size_t j = i + 1; j < def.interface_faces.size(); ++j) {
+                const auto& b = def.interface_faces[j];
+                EXPECT_FALSE(a.kernel == b.kernel && a.marker == b.marker && a.test_field == b.test_field &&
+                             a.trial_field == b.trial_field)
+                    << "interface kernel registered twice (terms " << i << " and " << j
+                    << "), level-set owns the residual: " << level_set_owns_residual;
+            }
+        }
+        // The shape tangent of the volume term still reaches the interface.
+        EXPECT_TRUE(std::any_of(def.interface_faces.begin(), def.interface_faces.end(),
+                                [&](const auto& term) { return term.trial_field == phi_field; }));
+    }
 }
 
 TEST(FormsInstaller,
