@@ -3139,6 +3139,11 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
                 .boolean("limited_by_displacement", reconciliation.limited_by_displacement)
                 .boolean("limited_by_topology", reconciliation.limited_by_topology)
                 .quoted("reconciliation_diagnostic", reconciliation.diagnostic)
+                .text("rejecting_gate", reconciliation.rejecting_gate.empty() ? "none" : reconciliation.rejecting_gate)
+                .value("moment_tolerance", reconciliation.moment_tolerance)
+                .value("shape_update_tolerance", reconciliation.correction_absolute_tolerance)
+                .value("shape_update_inactive_residual", reconciliation.correction_inactive_residual)
+                .value("shape_update_projected_norm", reconciliation.correction_projected_norm)
                 .value("dt", history.dt()));
         transaction->rollback();
         result.accept_step = false;

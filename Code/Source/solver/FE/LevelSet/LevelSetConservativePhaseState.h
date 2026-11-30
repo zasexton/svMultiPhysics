@@ -166,6 +166,14 @@ struct LevelSetP1PhaseGeometryCorrectionResult {
     std::size_t interface_components{0u};
     Real right_hand_side_norm{0.0};
     Real maximum_null_compatibility_residual{0.0};
+    // The acceptance gate: invariant_tolerance times the moment scale, the
+    // largest moment mismatch at an inactive node, and the norm of the
+    // right-hand side after the null modes are removed.  The correction is
+    // rejected when the inactive mismatch exceeds the gate or the projected
+    // norm does not.
+    Real absolute_tolerance{0.0};
+    Real inactive_residual{0.0};
+    Real projected_right_hand_side_norm{0.0};
     Real linear_residual_norm{0.0};
     Real maximum_predicted_mass_residual{0.0};
     std::vector<Real> level_set_increment{};

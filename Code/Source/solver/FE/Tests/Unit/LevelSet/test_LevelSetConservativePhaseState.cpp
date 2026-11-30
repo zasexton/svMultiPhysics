@@ -662,6 +662,13 @@ TEST(LevelSetConservativePhaseState,
     EXPECT_FALSE(incompatible.target_compatible);
     EXPECT_NE(incompatible.diagnostic.find("no interface-supported"),
               std::string::npos);
+    // The record states which side of the gate the target fell on.
+    EXPECT_GT(incompatible.absolute_tolerance, FE::Real{0.0});
+    EXPECT_TRUE(incompatible.inactive_residual > incompatible.absolute_tolerance ||
+                incompatible.projected_right_hand_side_norm <= incompatible.absolute_tolerance);
+    EXPECT_GT(correction.absolute_tolerance, FE::Real{0.0});
+    EXPECT_LE(correction.inactive_residual, correction.absolute_tolerance);
+    EXPECT_GT(correction.projected_right_hand_side_norm, correction.absolute_tolerance);
 }
 
 } // namespace

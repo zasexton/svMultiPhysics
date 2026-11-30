@@ -1433,6 +1433,9 @@ solveLevelSetP1PhaseGeometryCorrection(
         const Real absolute_tolerance =
             options.invariant_tolerance * mass_scale;
         const Real projected_norm = norm(projected_right_hand_side);
+        result.absolute_tolerance = absolute_tolerance;
+        result.inactive_residual = inactive_residual;
+        result.projected_right_hand_side_norm = projected_norm;
         if (result.right_hand_side_norm <= absolute_tolerance) {
             result.target_compatible = true;
             result.linear_solve_converged = true;

@@ -75,6 +75,17 @@ struct ConservativePhaseGeometryReconciliationResult {
   svmp::FE::Real maximum_final_nodal_residual{0.0};
   svmp::FE::Real final_total_residual{0.0};
   svmp::FE::Real maximum_removed_contact_increment{0.0};
+  // The two acceptance gates.  The moment gate accepts when the largest nodal
+  // and the total moment residual are within moment_tolerance; the last shape
+  // correction reports its own gate (LevelSetP1PhaseGeometryCorrectionResult).
+  // rejecting_gate names the gate that ended an unsuccessful reconciliation:
+  // "shape_update" (no admissible correction), "moment" (iterations ended
+  // with the moment residual above its tolerance), or empty.
+  svmp::FE::Real moment_tolerance{0.0};
+  svmp::FE::Real correction_absolute_tolerance{0.0};
+  svmp::FE::Real correction_inactive_residual{0.0};
+  svmp::FE::Real correction_projected_norm{0.0};
+  std::string rejecting_gate{};
   std::string last_rejected_trial_diagnostic{};
   std::string diagnostic{};
 };

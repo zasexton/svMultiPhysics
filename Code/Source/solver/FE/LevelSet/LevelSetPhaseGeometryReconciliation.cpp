@@ -143,6 +143,7 @@ reconcileConservativePhaseGeometry(
     return result;
   }
 
+  result.moment_tolerance = moment_tolerance;
   ++result.geometry_refresh_requests;
   result.geometry_rebuilds +=
       transaction.refresh(candidate).refreshed ? 1 : 0;
@@ -212,7 +213,11 @@ reconcileConservativePhaseGeometry(
             projection.active_phase_mass,
             target_active_phase_mass,
             correction_options);
+    result.correction_absolute_tolerance = correction.absolute_tolerance;
+    result.correction_inactive_residual = correction.inactive_residual;
+    result.correction_projected_norm = correction.projected_right_hand_side_norm;
     if (!correction.success) {
+      result.rejecting_gate = "shape_update";
       result.diagnostic =
           "Conservative phase local geometry correction has no admissible shape update: " +
           correction.diagnostic;
@@ -365,6 +370,7 @@ reconcileConservativePhaseGeometry(
       ++result.geometry_refresh_requests;
       result.geometry_rebuilds +=
           transaction.refresh(candidate).refreshed ? 1 : 0;
+      result.rejecting_gate = "moment";
       result.diagnostic =
           "Conservative phase local geometry correction line search did not reduce the nodal moment residual";
       if (!result.last_rejected_trial_diagnostic.empty()) {
@@ -375,6 +381,7 @@ reconcileConservativePhaseGeometry(
     }
   }
 
+  result.rejecting_gate = "moment";
   result.diagnostic =
       "Conservative phase local geometry correction did not reach its nodal moment tolerance within the bounded iteration count";
   return result;
