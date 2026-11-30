@@ -1406,6 +1406,37 @@ TEST(NedelecBasis, TriangleAndTetraCurls) {
     EXPECT_GE(nonzero, 3);
 }
 
+// Every edge DOF has its tangential moment on the edge that dof_associations()
+// assigns to it, and none on the other edges, for every order.
+TEST(NedelecBasis, EdgeMomentsLieOnTheAssociatedEdges) {
+    for (int k = 0; k <= 2; ++k) {
+        const NedelecBasis triangle(ElementType::Triangle3, k);
+        const auto associations = triangle.dof_associations();
+        for (std::size_t j = 0; j < triangle.size(); ++j) {
+            if (associations[j].entity_type != DofEntity::Edge) continue;
+            for (int e = 0; e < 3; ++e) {
+                const double moment = integrate_triangle_edge_tangential_moment(
+                    triangle, e, associations[j].moment_index, static_cast<int>(j), k);
+                EXPECT_NEAR(moment, e == associations[j].entity_id ? 1.0 : 0.0, 1e-10)
+                    << "triangle order " << k << ", dof " << j << ", edge " << e;
+            }
+        }
+    }
+    for (int k = 0; k <= 1; ++k) {
+        const NedelecBasis tetra(ElementType::Tetra4, k);
+        const auto associations = tetra.dof_associations();
+        for (std::size_t j = 0; j < tetra.size(); ++j) {
+            if (associations[j].entity_type != DofEntity::Edge) continue;
+            for (int e = 0; e < 6; ++e) {
+                const double moment = integrate_tetra_edge_tangential_moment(
+                    tetra, e, associations[j].moment_index, static_cast<int>(j), k);
+                EXPECT_NEAR(moment, e == associations[j].entity_id ? 1.0 : 0.0, 1e-10)
+                    << "tetrahedron order " << k << ", dof " << j << ", edge " << e;
+            }
+        }
+    }
+}
+
 TEST(NedelecBasis, TriangleOrderOneEdgeDofsAreKronecker) {
     constexpr int k = 1;
     NedelecBasis basis(ElementType::Triangle3, k);

@@ -39,11 +39,13 @@ void NedelecBasis::evaluate_vector_values(const math::Vector<Real, 3>& xi,
         const Real y = xi[1];
 
         if (is_triangle(element_type_)) {
-            // Simple edge-oriented Nedelec0-like fields on reference triangle
+            // Whitney edge fields on the reference triangle, in the reference
+            // edge order (0-1), (1-2), (2-0) of dof_associations(): field i
+            // has unit tangential moment on edge i and none on the others.
             values.resize(3);
-            values[0] = math::Vector<Real, 3>{-y,           x,            Real(0)};
-            values[1] = math::Vector<Real, 3>{-y,           x - Real(1),  Real(0)};
-            values[2] = math::Vector<Real, 3>{Real(1) - y,  x,            Real(0)};
+            values[0] = math::Vector<Real, 3>{Real(1) - y,  x,            Real(0)};   // edge 0-1
+            values[1] = math::Vector<Real, 3>{-y,           x,            Real(0)};   // edge 1-2
+            values[2] = math::Vector<Real, 3>{-y,           x - Real(1),  Real(0)};   // edge 2-0
         } else {
             // Quadrilateral Nedelec0 on [-1,1]^2 with one edge DOF per edge:
             //   E_e(w) = ∫_{edge e} w · t_e ds, with edge orientation following
