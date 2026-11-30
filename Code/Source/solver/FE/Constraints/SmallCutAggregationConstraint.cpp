@@ -3918,13 +3918,12 @@ resolveDistributedAggregationDeclarations(
         const auto inverse =
             geometry::scaleConditionedJacobianInverse(j_inv);
         {
-            Real inverse_norm_sq = Real(0);
+            last_inverse_norm = Real(0);
             for (std::size_t r = 0; r < dimension_size; ++r) {
                 for (std::size_t c = 0; c < dimension_size; ++c) {
-                    inverse_norm_sq += inverse(r, c) * inverse(r, c);
+                    last_inverse_norm = std::hypot(last_inverse_norm, inverse(r, c));
                 }
             }
-            last_inverse_norm = std::sqrt(inverse_norm_sq);
         }
         Vector<Real, 3> reference_update{};
         for (std::size_t r = 0; r < 3u; ++r) {
@@ -3973,88 +3972,6 @@ resolveDistributedAggregationDeclarations(
     return false;
 }
 
-[[nodiscard]] Real unitSimplexExtrapolationDistance(
-    const Vector<Real, 3>& xi,
-    int dimension)
-{
-    std::array<Real, 3> projected{{0.0, 0.0, 0.0}};
-    Real positive_sum = 0.0;
-    for (int d = 0; d < dimension; ++d) {
-        projected[static_cast<std::size_t>(d)] =
-            std::max(xi[static_cast<std::size_t>(d)], Real{0.0});
-        positive_sum += projected[static_cast<std::size_t>(d)];
-    }
-    if (positive_sum > Real{1.0}) {
-        std::array<Real, 3> sorted{{xi[0], xi[1], xi[2]}};
-        std::sort(sorted.begin(), sorted.begin() + dimension,
-                  std::greater<Real>{});
-        Real prefix = 0.0;
-        Real theta = 0.0;
-        for (int i = 0; i < dimension; ++i) {
-            prefix += sorted[static_cast<std::size_t>(i)];
-            const Real candidate =
-                (prefix - Real{1.0}) / static_cast<Real>(i + 1);
-            if (i + 1 == dimension ||
-                sorted[static_cast<std::size_t>(i + 1)] <= candidate) {
-                theta = candidate;
-                break;
-            }
-        }
-        for (int d = 0; d < dimension; ++d) {
-            projected[static_cast<std::size_t>(d)] =
-                std::max(xi[static_cast<std::size_t>(d)] - theta, Real{0.0});
-        }
-    }
-
-    Real squared_distance = 0.0;
-    for (int d = 0; d < dimension; ++d) {
-        const Real delta =
-            xi[static_cast<std::size_t>(d)] -
-            projected[static_cast<std::size_t>(d)];
-        squared_distance += delta * delta;
-    }
-    return std::sqrt(squared_distance);
-}
-
-// unitSimplexExtrapolationDistance measures in the chart whose origin is the
-// simplex vertex the mesh lists first, so the same physical point gets
-// different distances under different vertex orders: three cells above a
-// right-triangle root it measures 3.0 in the chart of the right-angle vertex
-// and 4.24 or 5.0 in the sheared charts of the other two.  The guard uses the
-// smallest distance over the d + 1 vertex charts.  It depends only on the
-// barycentric coordinates (the extension weights), so it does not depend on
-// the vertex order, and it never exceeds the first-vertex chart distance:
-// every proposal that passed before still passes.
-[[nodiscard]] Real vertexOrderInvariantSimplexExtrapolationDistance(
-    const Vector<Real, 3>& xi,
-    int dimension)
-{
-    Real distance = unitSimplexExtrapolationDistance(xi, dimension);
-    if (!(distance > Real{0.0})) {
-        return distance;
-    }
-    std::array<Real, 4> barycentric{};
-    Real coordinate_sum = 0.0;
-    for (int d = 0; d < dimension; ++d) {
-        barycentric[static_cast<std::size_t>(d + 1)] =
-            xi[static_cast<std::size_t>(d)];
-        coordinate_sum += xi[static_cast<std::size_t>(d)];
-    }
-    barycentric[0] = Real{1.0} - coordinate_sum;
-    for (int origin = 1; origin <= dimension; ++origin) {
-        Vector<Real, 3> chart{};
-        std::size_t slot = 0u;
-        for (int vertex = 0; vertex <= dimension; ++vertex) {
-            if (vertex != origin) {
-                chart[slot++] = barycentric[static_cast<std::size_t>(vertex)];
-            }
-        }
-        distance = std::min(
-            distance, unitSimplexExtrapolationDistance(chart, dimension));
-    }
-    return distance;
-}
-
 [[nodiscard]] Real normalizedReferenceExtrapolationDistance(
     ElementType element_type,
     const Vector<Real, 3>& xi)
@@ -4074,18 +3991,18 @@ resolveDistributedAggregationDeclarations(
 
     switch (type) {
     case ElementType::Line2:
-        return tensor_distance(1);
+        return geometry::simplexReferenceExtrapolationDistance(xi, 1);
     case ElementType::Quad4:
         return tensor_distance(2);
     case ElementType::Hex8:
         return tensor_distance(3);
     case ElementType::Triangle3:
-        return vertexOrderInvariantSimplexExtrapolationDistance(xi, 2);
+        return geometry::simplexReferenceExtrapolationDistance(xi, 2);
     case ElementType::Tetra4:
-        return vertexOrderInvariantSimplexExtrapolationDistance(xi, 3);
+        return geometry::simplexReferenceExtrapolationDistance(xi, 3);
     case ElementType::Wedge6: {
         const Real in_plane =
-            vertexOrderInvariantSimplexExtrapolationDistance(xi, 2);
+            geometry::simplexReferenceExtrapolationDistance(xi, 2);
         const Real projected_z =
             std::clamp(xi[2], Real{-1.0}, Real{1.0});
         const Real dz = xi[2] - projected_z;
@@ -7788,6 +7705,8 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
         const Real limit = guards_.maximum_reference_extrapolation_distance;
         const Real guard_round_off = Real{128} * std::numeric_limits<Real>::epsilon() *
                                      std::max(Real{1}, limit);
+        const Real maximum_distance = limit + guard_round_off;
+        bool exceeds_guard = reference_extrapolation > maximum_distance;
         // Evaluating an extrapolated point in world coordinates can lose
         // precision proportional to the sum of the absolute basis weights.
         // On a simplex this sum is at most 1 + 2 sqrt(d) |xi|. Changing the
@@ -7800,9 +7719,10 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
             const Vector<Real, 3> physical{candidate.coordinates[0], candidate.coordinates[1],
                                            candidate.coordinates[2]};
             if (const auto exact = geometry::exactAffineSimplexReferencePoint(
-                    mapping->element_type(), mapping->nodes(), physical)) {
-                xi = *exact;
+                    mapping->element_type(), mapping->nodes(), physical, maximum_distance)) {
+                xi = exact->coordinates;
                 reference_extrapolation = normalizedReferenceExtrapolationDistance(root_type, xi);
+                exceeds_guard = !exact->within_extrapolation_limit;
             }
         }
         traced_xi = xi;
@@ -7810,8 +7730,7 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
         attempt.attempted_reference_extrapolation = std::max(
             attempt.attempted_reference_extrapolation,
             reference_extrapolation);
-        if (!std::isfinite(reference_extrapolation) ||
-            reference_extrapolation > limit + guard_round_off) {
+        if (!std::isfinite(reference_extrapolation) || exceeds_guard) {
             attempt.extrapolation_rejected = true;
             trace_proposal("extrapolation_guard");
             return attempt;

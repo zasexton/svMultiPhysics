@@ -2981,6 +2981,49 @@ TEST(SmallCutAggregationConstraint, TranslatedSimplexAtTheExtrapolationLimit)
 #endif
 }
 
+TEST(SmallCutAggregationConstraint, StoredCoordinateJustBeyondTheRoundedGuard)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    // The exterior neighbor exceeds the allowed 4 + 128 epsilon * 4
+    // by 2.22e-16. Its nearest Real reference distance equals that limit.
+    constexpr Real h = 511.0 / 262144.0;
+    checkSimplexAtExtrapolationLimit({1.25, 0}, {1.25 + h, h}, {1.25, h});
+#endif
+}
+
+TEST(SmallCutAggregationConstraint, LargeLineAtTheExtrapolationLimit)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    // These stored coordinates satisfy P = 3A - 2B. The inverse Jacobian
+    // is finite, but its square underflows in double precision.
+    constexpr Real a = 0x1.330d4fdf3b646p+570;
+    constexpr Real b = 0x1.3340346dc5d64p+570;
+    constexpr Real p = 0x1.32a786c22680ap+570;
+    auto mesh = std::make_shared<MeshBase>();
+    CellShape line{};
+    line.family = CellFamily::Line;
+    line.num_corners = 2;
+    line.order = 1;
+    mesh->build_from_arrays(1, {a, b, p}, {0, 2, 4}, {0, 1, 2, 0}, {line, line});
+    mesh->finalize();
+    systems::FESystem system(create_mesh(std::move(mesh)));
+    const auto field = system.addField({.name = "u",
+        .space = std::make_shared<spaces::H1Space>(ElementType::Line2, 1)});
+    system.addOperator("u");
+    system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+        field, geometry::CutIntegrationSide::Negative, kInterfaceMarker));
+    ASSERT_NO_THROW(system.setup());
+    system.setCutIntegrationContext(makeCutContext({
+        {.cell = 0, .volume_fraction = 1, .full_cell_equivalent = true},
+        {.cell = 1, .volume_fraction = 0.5, .full_cell_equivalent = false}}));
+    ASSERT_NO_THROW(system.rebuildConstraintState());
+    expectEntries(lineEntries(system, vertexDof(system, field, 2)),
+                  {{vertexDof(system, field, 0), 3.0}, {vertexDof(system, field, 1), -2.0}});
+#endif
+}
+
 TEST(SmallCutAggregationConstraint, ObliqueSimplexAtTheExtrapolationLimit)
 {
     SVMP_AGG_TEST_BODY

@@ -36,11 +36,12 @@ TEST(InverseMapping, ExactCoordinatesUseTheGeometryOfHigherOrderSimplexParents) 
         auto vertices = triangle;
         if (type == ElementType::Tetra10) vertices.push_back({10000,6500,2});
         const auto map = MappingFactory::create({.element_type=type, .geometry_order=1}, vertices);
-        const auto xi = exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), target);
+        const auto xi = exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), target, 4);
         ASSERT_TRUE(xi.has_value());
-        EXPECT_EQ((*xi)[0], -4);
-        EXPECT_EQ((*xi)[1], 5);
-        EXPECT_EQ((*xi)[2], 0);
+        EXPECT_TRUE(xi->within_extrapolation_limit);
+        EXPECT_EQ(xi->coordinates[0], -4);
+        EXPECT_EQ(xi->coordinates[1], 5);
+        EXPECT_EQ(xi->coordinates[2], 0);
     }
 
     // A line has reference coordinates [-1,1], including when the only
@@ -49,9 +50,10 @@ TEST(InverseMapping, ExactCoordinatesUseTheGeometryOfHigherOrderSimplexParents) 
     for (const Real expected : {-5., 5.}) {
         const auto map = MappingFactory::create(
             {.element_type=ElementType::Line3, .geometry_order=1}, line);
-        const auto xi = exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), {1,2,8});
+        const auto xi = exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), {1,2,8}, 4);
         ASSERT_TRUE(xi.has_value());
-        EXPECT_EQ((*xi)[0], expected);
+        EXPECT_TRUE(xi->within_extrapolation_limit);
+        EXPECT_EQ(xi->coordinates[0], expected);
         std::swap(line[0], line[1]);
     }
 }
@@ -59,16 +61,16 @@ TEST(InverseMapping, ExactCoordinatesUseTheGeometryOfHigherOrderSimplexParents) 
 TEST(InverseMapping, ExactAffineCoordinatesRequireARepresentedPointAndVertexGeometry) {
     using Point = math::Vector<Real, 3>;
     std::vector<Point> tri{{0,0,1}, {1,0,1}, {0,1,1}};
-    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Triangle3, tri, {0,0,2}));
-    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Quad4, tri, {0,0,1}));
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Triangle3, tri, {0,0,2}, 4));
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Quad4, tri, {0,0,1}, 4));
     tri[2] = tri[1];
-    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Triangle3, tri, {0,0,1}));
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Triangle3, tri, {0,0,1}, 4));
 
     const std::vector<Point> curved{{0,0,0}, {1,0,0}, {0,1,0},
                                     {0.5,0,0.125}, {0.5,0.5,0}, {0,0.5,0}};
     const auto map = MappingFactory::create(
         {.element_type=ElementType::Triangle6, .geometry_order=2}, curved);
-    EXPECT_FALSE(exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), {0,0,0}));
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), {0,0,0}, 4));
 }
 
 TEST(InverseMapping, SingularJacobianThrows) {
