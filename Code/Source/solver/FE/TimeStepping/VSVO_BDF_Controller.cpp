@@ -200,12 +200,13 @@ StepDecision VSVO_BDF_Controller::onRejected(const StepAttemptInfo& info, StepRe
 
     double next = info.dt;
     if (reason == StepRejectReason::NonlinearSolveFailed ||
+        reason == StepRejectReason::LinearSolveFailed ||
         reason == StepRejectReason::CutTopologyChanged) {
         next *= options_.nonlinear_decrease_factor;
         d.message =
-            reason == StepRejectReason::NonlinearSolveFailed
-                ? "rejected: nonlinear solve failed"
-                : "rejected: cut topology changed";
+            reason == StepRejectReason::NonlinearSolveFailed ? "rejected: nonlinear solve failed"
+            : reason == StepRejectReason::LinearSolveFailed  ? "rejected: linear solve failed"
+                                                             : "rejected: cut topology changed";
     } else {
         const double err = info.error_norm;
         if (!(err > 0.0) || !std::isfinite(err)) {

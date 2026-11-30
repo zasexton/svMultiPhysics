@@ -525,16 +525,23 @@ TEST(TimeLoopAdaptiveStep, RetriesWhenLinearSolveFailsThenRecovers)
 
     svmp::FE::timestepping::TimeLoopCallbacks callbacks;
     int rejected = 0;
-    callbacks.on_step_rejected = [&rejected](const svmp::FE::timestepping::TimeHistory&,
-                                             svmp::FE::timestepping::StepRejectReason,
-                                             const svmp::FE::timestepping::NewtonReport&) {
+    std::vector<svmp::FE::timestepping::StepRejectReason> reasons;
+    callbacks.on_step_rejected = [&](const svmp::FE::timestepping::TimeHistory&,
+                                     svmp::FE::timestepping::StepRejectReason reason,
+                                     const svmp::FE::timestepping::NewtonReport& report) {
         rejected += 1;
+        reasons.push_back(reason);
+        EXPECT_GE(report.linear_solve_failures, 1);
     };
 
     svmp::FE::timestepping::TimeLoop loop(opts);
     const auto rep = loop.run(transient, *factory, linear, history, callbacks);
     EXPECT_TRUE(rep.success);
     EXPECT_GE(rejected, 1);
+    // The rejection names the linear solve, not the nonlinear iteration.
+    for (const auto reason : reasons) {
+        EXPECT_EQ(reason, svmp::FE::timestepping::StepRejectReason::LinearSolveFailed);
+    }
     EXPECT_NEAR(rep.final_time, 0.5, 1e-12);
 }
 

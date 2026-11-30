@@ -20,7 +20,10 @@ namespace timestepping {
 enum class StepRejectReason : std::uint8_t {
     NonlinearSolveFailed,
     ErrorTooLarge,
-    CutTopologyChanged
+    CutTopologyChanged,
+    /// A linear solve of the step did not converge (also when pseudo-transient
+    /// continuation was tried before the Newton iteration gave up).
+    LinearSolveFailed
 };
 
 /// The enumerator name of @p reason ("NonlinearSolveFailed", ...); the

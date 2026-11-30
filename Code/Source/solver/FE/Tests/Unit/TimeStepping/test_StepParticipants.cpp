@@ -330,5 +330,7 @@ TEST(StepController, RejectReasonNamesAreTheEnumeratorNames)
     EXPECT_EQ(ts::stepRejectReasonName(ts::StepRejectReason::ErrorTooLarge), "ErrorTooLarge");
     EXPECT_EQ(ts::stepRejectReasonName(ts::StepRejectReason::CutTopologyChanged),
               "CutTopologyChanged");
+    EXPECT_EQ(ts::stepRejectReasonName(ts::StepRejectReason::LinearSolveFailed),
+              "LinearSolveFailed");
     EXPECT_EQ(ts::stepRejectReasonName(static_cast<ts::StepRejectReason>(7)), "7");
 }

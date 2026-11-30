@@ -855,16 +855,7 @@ std::optional<int> first_defined_int_parameter(
 
 std::string step_reject_reason_to_string(svmp::FE::timestepping::StepRejectReason r)
 {
-  using svmp::FE::timestepping::StepRejectReason;
-  switch (r) {
-    case StepRejectReason::NonlinearSolveFailed:
-      return "NonlinearSolveFailed";
-    case StepRejectReason::ErrorTooLarge:
-      return "ErrorTooLarge";
-    case StepRejectReason::CutTopologyChanged:
-      return "CutTopologyChanged";
-  }
-  return std::to_string(static_cast<int>(r));
+  return svmp::FE::timestepping::stepRejectReasonName(r);
 }
 
 const EquationParameters* first_equation(const Parameters& params)

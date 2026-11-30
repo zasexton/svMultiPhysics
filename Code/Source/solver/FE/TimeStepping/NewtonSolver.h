@@ -12,6 +12,7 @@
 #include "Backends/Interfaces/GenericMatrix.h"
 #include "Backends/Interfaces/GenericVector.h"
 #include "Backends/Interfaces/LinearSolver.h"
+#include "Core/FEException.h"
 #include "Core/Types.h"
 #include "Systems/TransientSystem.h"
 #include "TimeStepping/TimeHistory.h"
@@ -499,6 +500,13 @@ private:
     std::vector<Entry> entries_{};
 };
 
+/// Thrown when a linear solve of a Newton iteration does not converge and no
+/// further retry is possible; TimeLoop rejects the step as LinearSolveFailed.
+class LinearSolveFailure : public ConvergenceException {
+public:
+    using ConvergenceException::ConvergenceException;
+};
+
 struct NewtonReport {
     bool converged{false};
     std::string failure_message{};
@@ -554,6 +562,9 @@ struct NewtonReport {
     double auxiliary_residual_norm{0.0};
     bool component_residual_convergence{false};
     backends::SolverReport linear{};
+    /// Linear solves of this step that did not converge, including those that
+    /// pseudo-transient continuation then retried.
+    int linear_solve_failures{0};
     /// The decisions of the acceptance checks at the last acceptance of
     /// the solve, in check order.
     std::vector<CertificateDecision> certificates{};

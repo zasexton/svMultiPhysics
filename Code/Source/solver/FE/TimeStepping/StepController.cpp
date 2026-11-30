@@ -26,6 +26,8 @@ std::string stepRejectReasonName(StepRejectReason reason)
             return "ErrorTooLarge";
         case StepRejectReason::CutTopologyChanged:
             return "CutTopologyChanged";
+        case StepRejectReason::LinearSolveFailed:
+            return "LinearSolveFailed";
     }
     return std::to_string(static_cast<int>(reason));
 }
@@ -101,6 +103,9 @@ StepDecision SimpleStepController::onRejected(const StepAttemptInfo& info, StepR
             break;
         case StepRejectReason::CutTopologyChanged:
             d.message = "rejected: cut topology changed";
+            break;
+        case StepRejectReason::LinearSolveFailed:
+            d.message = "rejected: linear solve failed";
             break;
     }
 

@@ -10645,9 +10645,11 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 break;
             }
 
+            ++report.linear_solve_failures;
             const bool can_activate_ptc = ptc_can_run && options_.pseudo_transient.activate_on_linear_failure;
             if (!can_activate_ptc) {
-                FE_THROW(FEException, "NewtonSolver: linear solve did not converge: " + report.linear.message);
+                throw LinearSolveFailure("NewtonSolver: linear solve did not converge: " + report.linear.message,
+                                         it, static_cast<Real>(report.linear.relative_residual), __FILE__, __LINE__);
             }
 
             // Lazily build the dt-only lumped diagonal when first needed.
@@ -10704,8 +10706,11 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
             applyPtcDiagonalShift(ptc_gamma);
 
             ++ptc_retries;
-            FE_THROW_IF(ptc_retries >= options_.pseudo_transient.max_linear_retries, FEException,
-                        "NewtonSolver: linear solve did not converge (PTC retries exhausted): " + report.linear.message);
+            if (ptc_retries >= options_.pseudo_transient.max_linear_retries) {
+                throw LinearSolveFailure(
+                    "NewtonSolver: linear solve did not converge (PTC retries exhausted): " + report.linear.message,
+                    it, static_cast<Real>(report.linear.relative_residual), __FILE__, __LINE__);
+            }
             du.zero();
         }
 

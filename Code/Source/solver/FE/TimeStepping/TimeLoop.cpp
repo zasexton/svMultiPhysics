@@ -3932,6 +3932,13 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 nr.converged = false;
                 nr.external_state_discontinuity = true;
                 nr.failure_message = error.what();
+            } catch (const LinearSolveFailure& error) {
+                threw = true;
+                caught_exception = std::current_exception();
+                nr = NewtonReport{};
+                nr.converged = false;
+                nr.linear_solve_failures = 1;
+                nr.failure_message = error.message();
             } catch (const FEException& error) {
                 threw = true;
                 caught_exception = std::current_exception();
@@ -4865,9 +4872,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             }
 
             const auto solve_rejection_reason =
-                nr.external_state_discontinuity
-                    ? StepRejectReason::CutTopologyChanged
-                    : StepRejectReason::NonlinearSolveFailed;
+                nr.external_state_discontinuity ? StepRejectReason::CutTopologyChanged
+                : nr.linear_solve_failures > 0  ? StepRejectReason::LinearSolveFailed
+                                                : StepRejectReason::NonlinearSolveFailed;
 
             if (!adaptive) {
                 restoreAcceptedStateAfterFailedSolve();
