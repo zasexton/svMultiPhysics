@@ -33,7 +33,7 @@
  * | G.contactLine(wall)         | ContactLineDomain(intersection marker)   -> dI (codim 2)    |
  * | L.boundary(b)               | BoundaryDomain::generatedActiveSubset(b, generated marker)   |
  * | L.cutFacets()               | FacetDomain::cutAdjacent(marker, side)   -> dS              |
- * | G.cutFacets()               | FacetDomain::cutAdjacent(marker)         -> dS (both sides) |
+ * | G.cutFacets()               | FacetDomain::cutAdjacent(marker)         -> dS (active side)  |
  * | L.outwardNormal()           | the rule normal, pointing out of the side                   |
  *
  * The markers are the stable generated markers of the interfaces module
@@ -226,7 +226,10 @@ public:
     /// of cutGeometry() records the side for its cut.
     [[nodiscard]] CutSide side(forms::CutVolumeSide side) const;
 
-    /// The interior facets adjacent to the cut, on both sides.
+    /// The interior facets adjacent to the cut in the facet set registered for
+    /// the interface marker without a side: the active side's set (facets with
+    /// a cut cell, both of whose cells support the active side).  It is not the
+    /// union of both sides; for one side use side(s).cutFacets().
     [[nodiscard]] forms::FacetDomain cutFacets() const;
 
     /// Key of the generated intersection of Gamma with a physical boundary.
