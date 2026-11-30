@@ -271,13 +271,15 @@ void appendTwoFluidPhaseMomentumReconciliation(
     const IncompressibleTwoFluidPhaseMomentumReconciliation& phase)
 {
     appendMeshBoundaryIntegral(tokens, phase.side);
-    const std::array<Real, 7> scalars{
+    const std::array<Real, 9> scalars{
         phase.density,
         phase.raw_volume,
         phase.corrected_volume,
         phase.raw_mass,
         phase.corrected_mass,
         phase.momentum_delta_norm,
+        phase.maximum_speed,
+        phase.momentum_scale,
         phase.momentum_reference_norm};
     for (const auto value : scalars) {
         appendMeshBoundaryToken(

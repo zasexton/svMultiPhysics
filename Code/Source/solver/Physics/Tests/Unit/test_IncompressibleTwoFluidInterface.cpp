@@ -1627,6 +1627,63 @@ TEST(IncompressibleTwoFluidDiagnostics,
           record));
 }
 
+// A phase near rest has almost no net momentum.  A geometry correction that
+// moves volume between the phases moves the momentum of that volume; that
+// change is accepted, an untracked change of the same phase is not.
+TEST(IncompressibleTwoFluidDiagnostics,
+     MomentumReconciliationAcceptsTheMomentumOfACorrectedVolumeNearRest) {
+  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+  tf::IncompressibleTwoFluidDiagnosticState raw;
+  raw.snapshot_revision_key = 501u;
+  raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
+  raw.negative_phase.density = FE::Real{1000.0};
+  raw.negative_phase.volume = FE::Real{0.2};
+  raw.negative_phase.mass = FE::Real{200.0};
+  raw.negative_phase.momentum = {{1.0e-9, 0.0, 0.0}};
+  raw.negative_phase.maximum_quadrature_speed = FE::Real{1.0e-3};
+  raw.positive_phase.side = FE::geometry::CutIntegrationSide::Positive;
+  raw.positive_phase.density = FE::Real{1.0};
+  raw.positive_phase.volume = FE::Real{0.8};
+  raw.positive_phase.mass = FE::Real{0.8};
+  raw.positive_phase.momentum = {{0.0, 0.0, 0.0}};
+  raw.positive_phase.maximum_quadrature_speed = FE::Real{1.0e-3};
+  auto corrected = raw;
+  corrected.snapshot_revision_key = 502u;
+  constexpr FE::Real dV = 1.0e-10;
+  corrected.negative_phase.volume += dV;
+  corrected.negative_phase.mass = corrected.negative_phase.density * corrected.negative_phase.volume;
+  corrected.positive_phase.volume -= dV;
+  corrected.positive_phase.mass = corrected.positive_phase.density * corrected.positive_phase.volume;
+  // The momentum of the moved volume: density * speed * dV = 1e-10.
+  corrected.negative_phase.momentum[0] += FE::Real{1000.0} * FE::Real{1.0e-3} * dV;
+
+  FE::interfaces::LevelSetGeometryRevision raw_geometry;
+  raw_geometry.source_id = "field:0";
+  raw_geometry.domain_id = "material_interface";
+  raw_geometry.interface_marker = 71;
+  raw_geometry.source_value_revision = 31u;
+  raw_geometry.snapshot_revision_key = 501u;
+  auto corrected_geometry = raw_geometry;
+  corrected_geometry.source_value_revision = 32u;
+  corrected_geometry.snapshot_revision_key = 502u;
+
+  const auto record = tf::buildIncompressibleTwoFluidMomentumReconciliation(
+      71, raw_geometry, raw, 601u, corrected_geometry, corrected, 602u, FE::Real{1.0e-10});
+  EXPECT_TRUE(record.negative_phase.satisfied)
+      << record.negative_phase.momentum_delta_norm << " > " << record.negative_phase.allowed_momentum_delta;
+  EXPECT_TRUE(record.satisfied);
+  EXPECT_DOUBLE_EQ(record.negative_phase.momentum_scale, corrected.negative_phase.mass * FE::Real{1.0e-3});
+  EXPECT_NO_THROW(tf::validateIncompressibleTwoFluidMomentumReconciliation(record));
+
+  // A change a hundred times larger is not carried by the volume.
+  auto untracked = corrected;
+  untracked.negative_phase.momentum[0] = raw.negative_phase.momentum[0] + FE::Real{1.0e-8};
+  const auto rejected = tf::buildIncompressibleTwoFluidMomentumReconciliation(
+      71, raw_geometry, raw, 601u, corrected_geometry, untracked, 603u, FE::Real{1.0e-10});
+  EXPECT_FALSE(rejected.negative_phase.satisfied);
+  EXPECT_NO_THROW(tf::validateIncompressibleTwoFluidMomentumReconciliation(rejected));
+}
+
 TEST(IncompressibleTwoFluidDiagnostics,
      MomentumReconciliationRejectsUntrackedPhaseMomentumChange) {
   svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticState raw;

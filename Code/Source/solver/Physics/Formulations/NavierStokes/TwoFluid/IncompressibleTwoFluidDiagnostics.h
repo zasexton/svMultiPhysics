@@ -190,7 +190,18 @@ struct IncompressibleTwoFluidPhaseMomentumReconciliation {
     std::array<FE::Real, 3> corrected_momentum{{0.0, 0.0, 0.0}};
     std::array<FE::Real, 3> momentum_delta{{0.0, 0.0, 0.0}};
     FE::Real momentum_delta_norm{0.0};
+    /// Largest quadrature speed of the raw and corrected phase.
+    FE::Real maximum_speed{0.0};
+    /// Phase mass times maximum_speed, an upper bound of |momentum|.  A phase
+    /// near rest has almost no net momentum, so the change is measured
+    /// against this scale as well.
+    FE::Real momentum_scale{0.0};
+    /// max(|raw momentum|, |corrected momentum|, momentum_scale).
     FE::Real momentum_reference_norm{0.0};
+    /// relative_tolerance * momentum_reference_norm plus the momentum the
+    /// corrected volume can carry, density * maximum_speed * |volume change|:
+    /// a geometry correction that moves volume between the phases moves its
+    /// momentum with it.
     FE::Real allowed_momentum_delta{0.0};
     bool satisfied{false};
 

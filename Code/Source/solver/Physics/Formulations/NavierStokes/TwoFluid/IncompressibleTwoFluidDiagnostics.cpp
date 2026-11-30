@@ -1118,10 +1118,17 @@ buildPhaseMomentumReconciliation(
             corrected.momentum[component] - raw.momentum[component];
     }
     phase.momentum_delta_norm = vectorNorm(phase.momentum_delta);
+    phase.maximum_speed =
+        std::max(raw.maximum_quadrature_speed, corrected.maximum_quadrature_speed);
+    phase.momentum_scale =
+        std::max(raw.mass, corrected.mass) * phase.maximum_speed;
     phase.momentum_reference_norm =
-        std::max(vectorNorm(raw.momentum), vectorNorm(corrected.momentum));
+        std::max({vectorNorm(raw.momentum), vectorNorm(corrected.momentum),
+                  phase.momentum_scale});
     phase.allowed_momentum_delta =
-        relative_tolerance * phase.momentum_reference_norm;
+        relative_tolerance * phase.momentum_reference_norm +
+        phase.density * phase.maximum_speed *
+            std::abs(corrected.volume - raw.volume);
     phase.satisfied =
         phase.momentum_delta_norm <= phase.allowed_momentum_delta;
     return phase;
@@ -1151,7 +1158,11 @@ void validatePhaseMomentumReconciliation(
         !finiteVector(phase.momentum_delta) ||
         !std::isfinite(phase.momentum_delta_norm) ||
         !std::isfinite(phase.momentum_reference_norm) ||
+        !std::isfinite(phase.momentum_scale) ||
+        !std::isfinite(phase.maximum_speed) ||
         !std::isfinite(phase.allowed_momentum_delta) ||
+        phase.momentum_scale < Real{0.0} ||
+        phase.maximum_speed < Real{0.0} ||
         phase.momentum_delta_norm < Real{0.0} ||
         phase.momentum_reference_norm < Real{0.0} ||
         phase.allowed_momentum_delta < Real{0.0}) {
@@ -1172,10 +1183,12 @@ void validatePhaseMomentumReconciliation(
     }
     const Real expected_delta_norm = vectorNorm(expected_delta);
     const Real expected_reference_norm = std::max(
-        vectorNorm(phase.raw_momentum),
-        vectorNorm(phase.corrected_momentum));
+        {vectorNorm(phase.raw_momentum),
+         vectorNorm(phase.corrected_momentum), phase.momentum_scale});
     const Real expected_allowed =
-        relative_tolerance * expected_reference_norm;
+        relative_tolerance * expected_reference_norm +
+        phase.density * phase.maximum_speed *
+            std::abs(phase.corrected_volume - phase.raw_volume);
     const bool expected_satisfied =
         expected_delta_norm <= expected_allowed;
     if (!reconciliationNear(
