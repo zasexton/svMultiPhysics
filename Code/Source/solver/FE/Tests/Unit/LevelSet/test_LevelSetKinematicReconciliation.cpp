@@ -1993,6 +1993,16 @@ TEST(LevelSetKinematicReconciliation, RedistributesTheRemainderWithinAPartlySatu
     for (int v = 1; v <= 6; ++v) area += 0.5 * root(v) * root(1 + v % 6);
     // The six initial edge fractions are 1/9, 1/3, 1/9, 1/3, 1/33 and 1/2.
     EXPECT_NEAR(area, 19. / 198., 1.e-11);
+
+    // The wet magnitude is at least 1 and the dry maxima are 6, 4, 4, 3, 18
+    // and 2.5, giving a minimum area of 0.09379. A previous wet magnitude
+    // of 1/8 asks for an area of 0.03155.
+    previous[dof(0)] = -0.125;
+    endpoint = transported;
+    const auto impossible = s.reconcile(0.01, previous, transported, zero, zero, endpoint);
+    EXPECT_FALSE(impossible.success);
+    EXPECT_TRUE(impossible.retryable_failure);
+    EXPECT_EQ(endpoint, transported);
 }
 
 TEST(LevelSetKinematicReconciliation, BalancesEachRegionAcrossASharedDryEdge)
