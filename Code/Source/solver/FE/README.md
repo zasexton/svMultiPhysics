@@ -1322,6 +1322,11 @@ These classes do not inherit from `Assembler` and have specialized interfaces:
 | **Mesh quality metrics** | Minimum Jacobian determinant, aspect ratio |
 | **Wall shear stress** | Boundary integral of τ·n for cardiovascular flows |
 
+Measured 0-forms (`systems::evaluateFunctionalForms`, `FunctionalAssembler`)
+do not evaluate fields on vector bases (`H(div)`, `H(curl)`): such a form
+throws `NotImplementedException` at evaluation. Interior-facet (`dS`) terms are
+rejected as well.
+
 ```cpp
 // Example: Compute L² error norm
 assembly::FunctionalAssembler functional_assembler;
@@ -1709,6 +1714,16 @@ public:
 
 LLVM-based JIT compilation for weak forms. The JIT system includes ~24 files totaling significant infrastructure.
 
+**Which kernels are compiled.** A residual installed with the default
+`FormInstallOptions` (`ad_mode = ADMode::Forward`, `use_symbolic_tangent =
+false`) runs the dual-number interpreter even with the JIT enabled
+(`SVMP_FE_KERNEL_TRACE=selection` prints `selected=ad-reference`). Set
+`compiler_options.use_symbolic_tangent = true` (or call
+`FormulationBuilder::symbolicTangent()`) to get compiled kernels
+(`selected=symbolic+llvm-jit`). Compiled objects persist in
+`JITOptions::cache_directory`, else `$SVMP_JIT_CACHE_DIR`, else
+`~/.cache/svMultiPhysics/jit_cache`, shared by every program of the user.
+
 | File | Description |
 |------|-------------|
 | `JITCompiler.h` | High-level JIT compilation orchestration |
@@ -1723,12 +1738,12 @@ LLVM-based JIT compilation for weak forms. The JIT system includes ~24 files tot
 namespace svmp::FE::forms {
 
 struct JITOptions {
-    bool enable{false};
+    bool enable{SVMP_FE_ENABLE_LLVM_JIT != 0};   // on in LLVM builds
+    std::string cache_directory;                // empty: $SVMP_JIT_CACHE_DIR, else ~/.cache/svMultiPhysics/jit_cache
     int optimization_level{2};        // 0-3
     bool cache_kernels{true};
     bool vectorize{true};
-    std::string cache_directory;
-    std::size_t max_in_memory_kernels{0};  // 0 = unlimited
+    std::size_t max_in_memory_kernels{1024};
     bool dump_kernel_ir{false};
     bool dump_llvm_ir{false};
     bool dump_llvm_ir_optimized{false};
@@ -2188,16 +2203,16 @@ enum class SchemeKind {
 };
 
 struct TimeLoopOptions {
+    double t0{0.0};
+    double t_end{0.0};
+    double dt{0.0};
+    int max_steps{1000000};
     SchemeKind scheme{SchemeKind::BackwardEuler};
-    double theta{1.0};                    // For theta-method
-    double rho_inf{0.5};                  // For generalized-alpha
-    bool use_adaptive_stepping{false};
-    double t_start{0.0};
-    double t_end{1.0};
-    double dt_initial{0.01};
-    double dt_min{1e-10};
-    double dt_max{1.0};
-    int max_steps{10000};
+    double theta{1.0};                          // For theta-method
+    double generalized_alpha_rho_inf{1.0};      // For generalized-alpha
+    NewtonOptions newton{};                     // residual_op / jacobian_op name the operators
+    std::shared_ptr<StepController> step_controller{};   // null: fixed dt
+    // ... (TimeStepping/TimeLoop.h)
 };
 
 struct TimeLoopCallbacks {
@@ -2217,9 +2232,12 @@ struct TimeLoopReport {
 
 class TimeLoop {
 public:
-    TimeLoopReport run(systems::FESystem& system,
-                       const TimeLoopOptions& options,
-                       const TimeLoopCallbacks& callbacks = {});
+    explicit TimeLoop(TimeLoopOptions options);
+    TimeLoopReport run(systems::TransientSystem& transient,   // FESystem + TimeIntegrator
+                       const backends::BackendFactory& factory,
+                       backends::LinearSolver& linear,
+                       TimeHistory& history,                  // u, u_prev, u_prev2, ... (TimeHistory::allocate)
+                       const TimeLoopCallbacks& callbacks = {}) const;
 };
 }
 ```
@@ -2232,12 +2250,12 @@ Nonlinear system solver with line search and modified Newton options.
 namespace svmp::FE::timestepping {
 
 struct NewtonOptions {
-    OperatorTag residual_operator{"Residual"};
-    OperatorTag jacobian_operator{"Jacobian"};
-    int max_iterations{30};
-    double absolute_tolerance{1e-10};
-    double relative_tolerance{1e-6};
-    double step_tolerance{1e-12};
+    OperatorTag residual_op{"residual"};
+    OperatorTag jacobian_op{"jacobian"};
+    int max_iterations{25};
+    double abs_tolerance{1e-10};
+    double rel_tolerance{1e-8};
+    double step_tolerance{0.0};
     int jacobian_rebuild_period{1};       // 1 = full Newton, >1 = modified Newton
     bool use_line_search{false};
     double line_search_alpha{1e-4};
@@ -2255,10 +2273,16 @@ struct NewtonReport {
 
 class NewtonSolver {
 public:
-    NewtonReport solve(systems::FESystem& system,
-                       const systems::SystemStateView& state,
-                       std::span<Real> solution,
-                       const NewtonOptions& options);
+    explicit NewtonSolver(NewtonOptions options = {});
+    void allocateWorkspace(const systems::FESystem& system,
+                           const backends::BackendFactory& factory,
+                           NewtonWorkspace& workspace) const;
+    NewtonReport solveStep(systems::TransientSystem& transient,
+                           backends::LinearSolver& linear,
+                           double solve_time,
+                           TimeHistory& history,
+                           NewtonWorkspace& workspace,
+                           const backends::GenericVector* residual_addition = nullptr) const;
 };
 }
 ```
@@ -2556,13 +2580,14 @@ auto beta = FormExpr::coefficient([](Real x, Real y, Real z) {
     return std::array<Real, 3>{1.0, 0.5, 0.0};
 });
 
-auto n = FormExpr::n();
-auto beta_n = inner(beta, n);
+auto n_minus = FormExpr::normal().minus();   // jump(u) = u(-) - u(+) is taken along n(-)
+auto n = FormExpr::normal();                  // outward normal on boundary faces
 
 // Cell + interior face + boundary integrals
+// upwindValue(u, beta) = avg(u) + 0.5 sign(avg(beta) . n(-)) jump(u) (Vocabulary.h)
 auto cell_term = (-u * inner(beta, grad(v))).dx();
-auto face_term = (upwindValue(beta_n, u.minus(), u.plus()) * jump(v) * beta_n).dS();
-auto bc_term   = (FormExpr::constant(0.0) * v * beta_n).ds(/*inflow_marker=*/1);
+auto face_term = (inner(beta, n_minus) * upwindValue(u, beta) * jump(v)).dS();
+auto bc_term   = (FormExpr::constant(0.0) * v * inner(beta, n)).ds(/*inflow_marker=*/1);
 
 auto residual = cell_term + face_term + bc_term;
 systems::installFormulation(system, "advection", {u_id}, residual);

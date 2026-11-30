@@ -229,6 +229,12 @@ Status: `implemented/public`, unless noted.
 | `FieldSpec{.space = GlobalSpace, .scope = FieldScope::Global}`, `FESystem::hasGlobalFields()` | `Systems/FieldRegistry.h`, `Systems/FESystem.h` | A global field (an unknown; the scope follows a `GlobalSpace`). Every cell maps to its DOF, which follows the field DOFs in the monolithic numbering; the lowest rank owns it and the other ranks hold it as a ghost. It has no mesh entity, so the entity map and the VTK output leave it out. It is never a gauge candidate. Setup refuses a constraint on its DOF, and a global row (without `.dGlobal()` terms in global fields) whose every coupled DOF is constrained (the multiplier and an essential condition on the same DOFs). Refused with colored or work-stream assembly, with `GhostPolicy::OwnedRowsOnly` at several ranks, and with FSILS |
 | `FESystem::traceMultiplierFields()`, `FESystem::unstabilizedTraceMultiplierFields()` | `Systems/FESystem.h` | The fields a `SupportRestrictionConstraint` restricts (trace multipliers, D54 T1), and those whose rows hold no term in themselves (a zero diagonal on the active rows): the Application refuses those under an FSILS solve other than its direct solve (scaling, ILU and the Krylov solvers need the diagonal) |
 
+Known defect (lane P5, out/p2/basischeck.log): the order-0 first-kind Nedelec
+basis on `Triangle3` puts the unit tangential moment of DOF i on reference
+edge (i+1) mod 3 while `dof_associations()` reports edge i, so the global
+order-0 `HCurlSpace` on triangles does not reproduce the rotation field and
+does not converge. Order 1 is consistent.
+
 `TestFunction(FieldId, ...)` was removed; `TestField` is the only field-bound
 test symbol. Supported FE space concepts live in `FE/Spaces` and are consumable
 by Forms: `FunctionSpace`, `H1Space`, `L2Space`, `HDivSpace` (Raviart-Thomas,
@@ -409,7 +415,7 @@ formulation never computes a marker by hand:
 | `L.outwardNormal()`, `outwardInterfaceNormal(side)` | The interface rule normal, negated on the positive side, so it points out of L |
 | `L.boundary(b)`, `L.boundary(w)` | `BoundaryDomain::generatedActiveSubset(b, generated marker)` |
 | `L.cutFacets()` | `FacetDomain::cutAdjacent(marker, side)` |
-| `G.cutFacets()` | `FacetDomain::cutAdjacent(marker)`: the facets next to the cut on both sides |
+| `G.cutFacets()` | `FacetDomain::cutAdjacent(marker)`. Measured at 9eb3d99ea on Triangle3 meshes (lane P5, out/p4/facetdiag.log): the same facet set as `G.side(Negative).cutFacets()`, i.e. the facets between two cut cells plus the facets between a cut cell and an uncut cell of the negative side; `side(Positive).cutFacets()` holds the facets between two cut cells plus those between a cut cell and an uncut cell of the positive side. No handle returns the facets between two cut cells only (the face set of a TraceFEM ghost penalty) |
 | `G.contactLine(wall)`, `L.contactLine(wall)` | `ContactLineDomain` of Gamma intersected with a wall |
 | `G.contactLineKey(wall)`, `L.boundaryKey(b)` | `implemented/expert`; the generated marker keys |
 
@@ -440,7 +446,7 @@ Status: `implemented/public`.
 | `grad(u)` | Scalar-to-vector, vector-to-matrix, and supported intrinsic vector FE gradients |
 | `symgrad(u)` | Symmetric gradient of a vector field; exactly the expression tree `sym(grad(u))` |
 | `advect(a, u)` | Vector advection `(a . grad) u`, direction first: exactly `grad(u) * a`, the matrix `grad(u)` of a vector field u (rows its components) times the vector a, preserving all state dependencies in both operands. For a scalar field, whose gradient is a vector, the advection is `inner(grad(u), a)` |
-| `div(u)`, `curl(u)` | Vector differential operators |
+| `div(u)`, `curl(u)` | Vector differential operators. In 2D `curl(u)` of a two-component field is the three-vector (0, 0, d_x u_y - d_y u_x); take `curl(u).component(2)` for the scalar curl |
 | `hessian(u)` | Spatial Hessian support for supported scalar/composite expressions and mappings; the Hessian of every field (the active unknown, other fields, earlier time levels) is the physical one, with the mapping curvature on non-affine and curved cells, in interpreted and compiled kernels |
 | `laplacian(u)` | `trace(hessian(u))` helper |
 | `dt(u, order)` | Symbolic time derivative; the stencil comes from the time integrator of the transient system. Its operand is a field (`StateField`, `TrialFunction` or `DiscreteField`); `dt()` of anything else is refused where it is built. The schemes that weight terms (the theta method and the Crank-Nicolson starter of BDF2: theta for the terms without a time derivative, 1 - theta at the old state) and the consistent startup of first-order generalized alpha (the rate solve with the rate terms only) act on the integral terms as written: the compiler splits an integrand at its top-level sums only, and a term that holds `dt()` anywhere is a rate term as a whole. `((dt(y) - g) * v).dx()` is one rate term, so `g` takes the rate weight and leaves the startup's rate-free residual, while `(dt(y) * v).dx() - (g * v).dx()` (or `(dt(y) * v - g * v).dx()`) is a rate term and a rate-free term, as meant. Write rate terms as separate integrals (decision D71). `grad(dt(u))` and `div(dt(u))` of a vector field read the gradient history of the stencil, also for a field of another row, with the inverse Jacobian of the current derivatives, so a field equal at both steps has a rate of exactly zero; compiled, `div(dt(u))` of an H1 vector field is `trace(grad(dt(u)))`, and `curl(dt(u))` and `div(dt(u))` of other fields run interpreted (`test_JacobianVerification.cpp`, `test_VectorBasisConstraints.cpp`) |
