@@ -20,9 +20,19 @@
 
 #include "GeometryMapping.h"
 
+#include <optional>
+#include <span>
+
 namespace svmp {
 namespace FE {
 namespace geometry {
+
+/// Invert a vertex-only line, triangle or tetrahedron using the exact values
+/// of its stored coordinates. Returns no point for other geometry, singular
+/// simplices, or points outside the affine span. The result is rounded to Real.
+[[nodiscard]] std::optional<math::Vector<Real, 3>> exactAffineSimplexReferencePoint(
+    ElementType geometry_type, std::span<const math::Vector<Real, 3>> vertices,
+    const math::Vector<Real, 3>& physical);
 
 /**
  * @brief Configuration options for inverse mapping solver

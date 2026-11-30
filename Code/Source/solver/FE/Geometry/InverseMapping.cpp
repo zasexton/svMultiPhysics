@@ -6,6 +6,11 @@
  */
 
 #include "InverseMapping.h"
+
+#include <boost/multiprecision/cpp_int.hpp>
+
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -118,6 +123,76 @@ math::Vector<Real, 3> default_initial_guess(ElementType type) {
 }
 
 } // namespace
+
+std::optional<math::Vector<Real, 3>> exactAffineSimplexReferencePoint(
+    ElementType geometry_type, std::span<const math::Vector<Real, 3>> vertices,
+    const math::Vector<Real, 3>& physical)
+{
+    if (geometry_type != ElementType::Line2 && geometry_type != ElementType::Triangle3 &&
+        geometry_type != ElementType::Tetra4) {
+        return std::nullopt;
+    }
+    const auto dimension = static_cast<std::size_t>(element_dimension(geometry_type));
+    if (vertices.size() != dimension + 1) {
+        return std::nullopt;
+    }
+
+    // Solve x - x0 = sum_j lambda_j (x_j - x0). Form the differences
+    // after exact conversion, so a translation or a skinny cell cannot
+    // cancel a significant bit before the reference guard is evaluated.
+    using Rational = boost::multiprecision::cpp_rational;
+    std::array<std::array<Rational, 4>, 3> system{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        if (!std::isfinite(physical[row]) || !std::isfinite(vertices[0][row])) {
+            return std::nullopt;
+        }
+        const Rational origin(vertices[0][row]);
+        for (std::size_t col = 0; col < dimension; ++col) {
+            if (!std::isfinite(vertices[col + 1][row])) {
+                return std::nullopt;
+            }
+            system[row][col] = Rational(vertices[col + 1][row]) - origin;
+        }
+        system[row][dimension] = Rational(physical[row]) - origin;
+    }
+    for (std::size_t col = 0; col < dimension; ++col) {
+        std::size_t pivot = col;
+        while (pivot < 3 && system[pivot][col] == 0) {
+            ++pivot;
+        }
+        if (pivot == 3) {
+            return std::nullopt;
+        }
+        std::swap(system[col], system[pivot]);
+        for (std::size_t row = 0; row < 3; ++row) {
+            if (row == col || system[row][col] == 0) {
+                continue;
+            }
+            const Rational factor = system[row][col] / system[col][col];
+            for (std::size_t k = col + 1; k <= dimension; ++k) {
+                system[row][k] -= factor * system[col][k];
+            }
+            system[row][col] = 0;
+        }
+    }
+    for (std::size_t row = dimension; row < 3; ++row) {
+        if (system[row][dimension] != 0) {
+            return std::nullopt;
+        }
+    }
+    math::Vector<Real, 3> xi{};
+    for (std::size_t col = 0; col < dimension; ++col) {
+        Rational coordinate = system[col][dimension] / system[col][col];
+        if (geometry_type == ElementType::Line2) {
+            coordinate = 2 * coordinate - 1;
+        }
+        xi[col] = coordinate.convert_to<Real>();
+        if (!std::isfinite(xi[col])) {
+            return std::nullopt;
+        }
+    }
+    return xi;
+}
 
 Real InverseMapping::residual_norm_sq(const GeometryMapping& mapping,
                                       const math::Vector<Real, 3>& xi,

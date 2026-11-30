@@ -23,6 +23,7 @@
 #include "Geometry/FrameGeometry.h"
 #include "Geometry/GeometryFrameUtils.h"
 #include "Geometry/MappingFactory.h"
+#include "Geometry/InverseMapping.h"
 #include "Geometry/CutQuadratureMapping.h"
 #include "Geometry/LinearMapping.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
@@ -3816,8 +3817,12 @@ resolveDistributedAggregationDeclarations(
                                  const std::array<Real, 3>& physical,
                                  int dimension,
                                  Vector<Real, 3>& xi,
-                                 bool* stalled_at_round_off = nullptr)
+                                 bool* stalled_at_round_off = nullptr,
+                                 Real* reference_accuracy = nullptr)
 {
+    if (reference_accuracy != nullptr) {
+        *reference_accuracy = std::numeric_limits<Real>::infinity();
+    }
     if (stalled_at_round_off != nullptr) {
         *stalled_at_round_off = false;
     }
@@ -3892,6 +3897,9 @@ resolveDistributedAggregationDeclarations(
             if (!tolerance_is_machine_limited || residual_norm == Real(0) ||
                 (have_update &&
                  last_update_norm <= reference_update_tolerance)) {
+                if (reference_accuracy != nullptr) {
+                    *reference_accuracy = last_inverse_norm * physical_tolerance;
+                }
                 return true;
             }
         }
@@ -3956,6 +3964,9 @@ resolveDistributedAggregationDeclarations(
         last_update_norm <= attainable_reference_accuracy) {
         if (stalled_at_round_off != nullptr) {
             *stalled_at_round_off = true;
+        }
+        if (reference_accuracy != nullptr) {
+            *reference_accuracy = attainable_reference_accuracy;
         }
         return true;
     }
@@ -7759,10 +7770,11 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
         const auto& mapping = mapping_it->second;
         Vector<Real, 3> xi{};
         bool inversion_stalled_at_round_off = false;
+        Real reference_accuracy{};
         if (mapping == nullptr ||
             !invertMapping(*mapping, candidate.coordinates,
                            mesh.dimension(), xi,
-                           &inversion_stalled_at_round_off)) {
+                           &inversion_stalled_at_round_off, &reference_accuracy)) {
             attempt.inversion_failed = true;
             traced_xi = xi;
             trace_proposal("inversion_failed");
@@ -7771,22 +7783,35 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
         if (inversion_stalled_at_round_off) {
             attempt.round_off_acceptance = true;
         }
-        const Real reference_extrapolation =
-            normalizedReferenceExtrapolationDistance(
-                mesh.getCellType(root), xi);
+        const auto root_type = mesh.getCellType(root);
+        Real reference_extrapolation = normalizedReferenceExtrapolationDistance(root_type, xi);
+        const Real limit = guards_.maximum_reference_extrapolation_distance;
+        const Real guard_round_off = Real{128} * std::numeric_limits<Real>::epsilon() *
+                                     std::max(Real{1}, limit);
+        // Evaluating an extrapolated point in world coordinates can lose
+        // precision proportional to the sum of the absolute basis weights.
+        // On a simplex this sum is at most 1 + 2 sqrt(d) |xi|. Changing the
+        // barycentric origin amplifies coordinate errors by at most sqrt(d+1).
+        // For d <= 3, 8 (1 + |xi|) covers both factors. This interval selects
+        // an exact-coordinate check. The guard itself is fixed.
+        const Real decision_accuracy =
+            8 * (1 + geometry::detail::stable_vector_norm(xi)) * reference_accuracy;
+        if (std::abs(reference_extrapolation - limit) <= guard_round_off + decision_accuracy) {
+            const Vector<Real, 3> physical{candidate.coordinates[0], candidate.coordinates[1],
+                                           candidate.coordinates[2]};
+            if (const auto exact = geometry::exactAffineSimplexReferencePoint(
+                    mapping->element_type(), mapping->nodes(), physical)) {
+                xi = *exact;
+                reference_extrapolation = normalizedReferenceExtrapolationDistance(root_type, xi);
+            }
+        }
         traced_xi = xi;
         traced_extrapolation = reference_extrapolation;
         attempt.attempted_reference_extrapolation = std::max(
             attempt.attempted_reference_extrapolation,
             reference_extrapolation);
         if (!std::isfinite(reference_extrapolation) ||
-            reference_extrapolation >
-                guards_.maximum_reference_extrapolation_distance +
-                    Real{128.0} * std::numeric_limits<Real>::epsilon() *
-                        std::max(
-                            Real{1.0},
-                            guards_
-                                .maximum_reference_extrapolation_distance)) {
+            reference_extrapolation > limit + guard_round_off) {
             attempt.extrapolation_rejected = true;
             trace_proposal("extrapolation_guard");
             return attempt;
