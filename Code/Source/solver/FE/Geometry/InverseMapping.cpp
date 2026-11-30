@@ -6,8 +6,15 @@
  */
 
 #include "InverseMapping.h"
+
+#include <boost/multiprecision/cpp_int.hpp>
+
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace svmp {
@@ -117,7 +124,157 @@ math::Vector<Real, 3> default_initial_guess(ElementType type) {
     }
 }
 
+// Squared distance to {x >= 0, sum(x) <= 1} in one vertex chart. Use the
+// same projection for Real diagnostics and exact guard comparisons.
+template<class Scalar>
+Scalar unitSimplexSquaredDistance(const std::array<Scalar, 3>& xi, int dimension)
+{
+    std::array<Scalar, 3> projected{};
+    Scalar positive_sum{};
+    for (int d = 0; d < dimension; ++d) {
+        projected[d] = std::max(xi[d], Scalar{0});
+        positive_sum += projected[d];
+    }
+    if (positive_sum > 1) {
+        auto sorted = xi;
+        std::sort(sorted.begin(), sorted.begin() + dimension, std::greater<Scalar>{});
+        Scalar prefix{};
+        Scalar theta{};
+        for (int i = 0; i < dimension; ++i) {
+            prefix += sorted[i];
+            theta = (prefix - 1) / (i + 1);
+            if (i + 1 == dimension || sorted[i + 1] <= theta) break;
+        }
+        for (int d = 0; d < dimension; ++d) {
+            const Scalar shifted = xi[d] - theta;
+            projected[d] = std::max(shifted, Scalar{0});
+        }
+    }
+
+    Scalar squared{};
+    for (int d = 0; d < dimension; ++d) {
+        const Scalar delta = xi[d] - projected[d];
+        squared += delta * delta;
+    }
+    return squared;
+}
+
+// Barycentric coordinates are independent of vertex order. Omitting each
+// vertex in turn and choosing the smallest distance gives the same guard
+// in every ordering, including when the field and geometry orders differ.
+template<class Scalar>
+Scalar simplexSquaredDistance(const std::array<Scalar, 3>& xi, int dimension)
+{
+    if (dimension == 1) {
+        const Scalar delta = xi[0] - std::clamp(xi[0], Scalar{-1}, Scalar{1});
+        return delta * delta;
+    }
+
+    Scalar squared = unitSimplexSquaredDistance(xi, dimension);
+    if (!(squared > 0)) return squared;
+    std::array<Scalar, 4> barycentric{};
+    Scalar sum{};
+    for (int d = 0; d < dimension; ++d) {
+        barycentric[d + 1] = xi[d];
+        sum += xi[d];
+    }
+    barycentric[0] = 1 - sum;
+    for (int origin = 1; origin <= dimension; ++origin) {
+        std::array<Scalar, 3> chart{};
+        std::size_t slot = 0;
+        for (int vertex = 0; vertex <= dimension; ++vertex) {
+            if (vertex != origin) chart[slot++] = barycentric[vertex];
+        }
+        squared = std::min(squared, unitSimplexSquaredDistance(chart, dimension));
+    }
+    return squared;
+}
+
 } // namespace
+
+Real simplexReferenceExtrapolationDistance(const math::Vector<Real, 3>& xi, int dimension)
+{
+    if (dimension < 1 || dimension > 3) {
+        throw std::invalid_argument("simplex reference distance requires dimension 1 through 3");
+    }
+    return std::sqrt(simplexSquaredDistance(std::array{xi[0], xi[1], xi[2]}, dimension));
+}
+
+std::optional<AffineSimplexReferencePoint> exactAffineSimplexReferencePoint(
+    ElementType geometry_type, std::span<const math::Vector<Real, 3>> vertices,
+    const math::Vector<Real, 3>& physical, Real maximum_distance)
+{
+    if (geometry_type != ElementType::Line2 && geometry_type != ElementType::Triangle3 &&
+        geometry_type != ElementType::Tetra4) {
+        return std::nullopt;
+    }
+    const auto dimension = static_cast<std::size_t>(element_dimension(geometry_type));
+    if (vertices.size() != dimension + 1) {
+        return std::nullopt;
+    }
+
+    // Solve x - x0 = sum_j lambda_j (x_j - x0). Form the differences
+    // after exact conversion, so a translation or a skinny cell cannot
+    // cancel a significant bit before the reference guard is evaluated.
+    using Rational = boost::multiprecision::cpp_rational;
+    std::array<std::array<Rational, 4>, 3> system{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        if (!std::isfinite(physical[row]) || !std::isfinite(vertices[0][row])) {
+            return std::nullopt;
+        }
+        const Rational origin(vertices[0][row]);
+        for (std::size_t col = 0; col < dimension; ++col) {
+            if (!std::isfinite(vertices[col + 1][row])) {
+                return std::nullopt;
+            }
+            system[row][col] = Rational(vertices[col + 1][row]) - origin;
+        }
+        system[row][dimension] = Rational(physical[row]) - origin;
+    }
+    for (std::size_t col = 0; col < dimension; ++col) {
+        std::size_t pivot = col;
+        while (pivot < 3 && system[pivot][col] == 0) {
+            ++pivot;
+        }
+        if (pivot == 3) {
+            return std::nullopt;
+        }
+        std::swap(system[col], system[pivot]);
+        for (std::size_t row = 0; row < 3; ++row) {
+            if (row == col || system[row][col] == 0) {
+                continue;
+            }
+            const Rational factor = system[row][col] / system[col][col];
+            for (std::size_t k = col + 1; k <= dimension; ++k) {
+                system[row][k] -= factor * system[col][k];
+            }
+            system[row][col] = 0;
+        }
+    }
+    for (std::size_t row = dimension; row < 3; ++row) {
+        if (system[row][dimension] != 0) {
+            return std::nullopt;
+        }
+    }
+    std::array<Rational, 3> exact{};
+    math::Vector<Real, 3> xi{};
+    for (std::size_t col = 0; col < dimension; ++col) {
+        auto& coordinate = exact[col];
+        coordinate = system[col][dimension] / system[col][col];
+        if (geometry_type == ElementType::Line2) {
+            coordinate = 2 * coordinate - 1;
+        }
+        xi[col] = coordinate.convert_to<Real>();
+        if (!std::isfinite(xi[col])) {
+            return std::nullopt;
+        }
+    }
+    const bool within_limit = maximum_distance >= 0 &&
+        (std::isinf(maximum_distance) ||
+         simplexSquaredDistance(exact, static_cast<int>(dimension)) <=
+             Rational(maximum_distance) * Rational(maximum_distance));
+    return AffineSimplexReferencePoint{xi, within_limit};
+}
 
 Real InverseMapping::residual_norm_sq(const GeometryMapping& mapping,
                                       const math::Vector<Real, 3>& xi,

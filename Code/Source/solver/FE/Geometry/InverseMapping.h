@@ -20,9 +20,29 @@
 
 #include "GeometryMapping.h"
 
+#include <optional>
+#include <span>
+
 namespace svmp {
 namespace FE {
 namespace geometry {
+
+/// Minimum Euclidean distance to the reference simplex over its vertex charts.
+/// The line uses [-1,1]. Triangles and tetrahedra use the unit simplex.
+[[nodiscard]] Real simplexReferenceExtrapolationDistance(const math::Vector<Real, 3>& xi,
+                                                         int dimension);
+
+struct AffineSimplexReferencePoint {
+    math::Vector<Real, 3> coordinates;
+    bool within_extrapolation_limit;
+};
+
+/// Invert the stored vertex coordinates and compare the exact squared distance
+/// to maximum_distance squared before rounding the interpolation coordinates.
+/// Returns no point for other geometry, singular cells or points off the affine span.
+[[nodiscard]] std::optional<AffineSimplexReferencePoint> exactAffineSimplexReferencePoint(
+    ElementType geometry_type, std::span<const math::Vector<Real, 3>> vertices,
+    const math::Vector<Real, 3>& physical, Real maximum_distance);
 
 /**
  * @brief Configuration options for inverse mapping solver

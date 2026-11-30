@@ -2899,6 +2899,141 @@ TEST(SmallCutAggregationConstraint,
 #endif
 }
 
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+void checkSimplexAtExtrapolationLimit(const std::array<Real, 2>& a,
+                                      const std::array<Real, 2>& b,
+                                      const std::array<Real, 2>& c)
+{
+    // The candidate is on the extension of the donor edge BC. Its exact
+    // weights on that edge are (-4, 5), even in the stored mesh coordinates.
+    const std::array<Real, 2> at_limit{c[0] + 4 * (c[0] - b[0]),
+                                       c[1] + 4 * (c[1] - b[1])};
+    for (const int dimension : {2, 3}) {
+        for (const bool rotate : {false, true}) {
+            for (const bool outside : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << dimension << "D, rotate=" << rotate
+                                                  << ", outside=" << outside);
+                const Real x = outside ? std::nextafter(at_limit[0], -std::numeric_limits<Real>::infinity())
+                                       : at_limit[0];
+                const auto type = dimension == 2 ? ElementType::Triangle3 : ElementType::Tetra4;
+                const std::vector<real_t> coordinates = dimension == 2
+                    ? std::vector<real_t>{a[0], a[1], b[0], b[1], c[0], c[1], x, at_limit[1]}
+                    : std::vector<real_t>{a[0], a[1], 1, b[0], b[1], 1, c[0], c[1], 1,
+                                          x, at_limit[1], 1, a[0], a[1], 1.001};
+                std::vector<index_t> cells = dimension == 2
+                    ? std::vector<index_t>{0, 1, 2, 0, 2, 3}
+                    : std::vector<index_t>{0, 1, 2, 4, 0, 2, 3, 4};
+                if (rotate) {
+                    std::rotate(cells.begin(), cells.begin() + 1, cells.begin() + 3);
+                }
+                auto mesh = std::make_shared<MeshBase>();
+                CellShape shape{};
+                shape.family = dimension == 2 ? CellFamily::Triangle : CellFamily::Tetra;
+                shape.num_corners = dimension + 1;
+                shape.order = 1;
+                const auto corners = static_cast<offset_t>(shape.num_corners);
+                mesh->build_from_arrays(dimension, coordinates, {0, corners, 2 * corners},
+                                        cells, {shape, shape});
+                mesh->finalize();
+                systems::FESystem system(create_mesh(std::move(mesh)));
+                const auto field = system.addField({.name = "u",
+                    .space = std::make_shared<spaces::H1Space>(type, 1)});
+                system.addOperator("u");
+                system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+                    field, geometry::CutIntegrationSide::Negative, kInterfaceMarker));
+                ASSERT_NO_THROW(system.setup());
+                system.setCutIntegrationContext(makeCutContext({
+                    {.cell = 0, .volume_fraction = 1, .full_cell_equivalent = true},
+                    {.cell = 1, .volume_fraction = 0.5, .full_cell_equivalent = false}}));
+                if (outside) {
+                    const ScopedLogLevel diagnostics(LogLevel::DEBUG);
+                    testing::internal::CaptureStdout();
+                    testing::internal::CaptureStderr();
+                    try {
+                        system.rebuildConstraintState();
+                        ADD_FAILURE() << "the candidate one coordinate beyond the guard was accepted";
+                    } catch (const std::runtime_error& error) {
+                        EXPECT_NE(std::string(error.what()).find("aggregation_no_root_inside_guards"),
+                                  std::string::npos);
+                    }
+                    const auto output = testing::internal::GetCapturedStdout() +
+                                        testing::internal::GetCapturedStderr();
+                    EXPECT_NE(output.find("outcome=extrapolation_guard"), std::string::npos) << output;
+                } else {
+                    ASSERT_NO_THROW(system.rebuildConstraintState());
+                    expectEntries(lineEntries(system, vertexDof(system, field, 3)),
+                                  {{vertexDof(system, field, 1), -4.0},
+                                   {vertexDof(system, field, 2), 5.0}}, 5e-14);
+                }
+            }
+        }
+    }
+}
+#endif
+
+TEST(SmallCutAggregationConstraint, TranslatedSimplexAtTheExtrapolationLimit)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    checkSimplexAtExtrapolationLimit({1.1994218750000001, 0.034241071428571433},
+                                     {1.2001984375000001, 0.034285714285714287},
+                                     {1.1994218750000001, 0.034285714285714287});
+#endif
+}
+
+TEST(SmallCutAggregationConstraint, StoredCoordinateJustBeyondTheRoundedGuard)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    // The exterior neighbor exceeds the allowed 4 + 128 epsilon * 4
+    // by 2.22e-16. Its nearest Real reference distance equals that limit.
+    constexpr Real h = 511.0 / 262144.0;
+    checkSimplexAtExtrapolationLimit({1.25, 0}, {1.25 + h, h}, {1.25, h});
+#endif
+}
+
+TEST(SmallCutAggregationConstraint, LargeLineAtTheExtrapolationLimit)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    // These stored coordinates satisfy P = 3A - 2B. The inverse Jacobian
+    // is finite, but its square underflows in double precision.
+    constexpr Real a = 0x1.330d4fdf3b646p+570;
+    constexpr Real b = 0x1.3340346dc5d64p+570;
+    constexpr Real p = 0x1.32a786c22680ap+570;
+    auto mesh = std::make_shared<MeshBase>();
+    CellShape line{};
+    line.family = CellFamily::Line;
+    line.num_corners = 2;
+    line.order = 1;
+    mesh->build_from_arrays(1, {a, b, p}, {0, 2, 4}, {0, 1, 2, 0}, {line, line});
+    mesh->finalize();
+    systems::FESystem system(create_mesh(std::move(mesh)));
+    const auto field = system.addField({.name = "u",
+        .space = std::make_shared<spaces::H1Space>(ElementType::Line2, 1)});
+    system.addOperator("u");
+    system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+        field, geometry::CutIntegrationSide::Negative, kInterfaceMarker));
+    ASSERT_NO_THROW(system.setup());
+    system.setCutIntegrationContext(makeCutContext({
+        {.cell = 0, .volume_fraction = 1, .full_cell_equivalent = true},
+        {.cell = 1, .volume_fraction = 0.5, .full_cell_equivalent = false}}));
+    ASSERT_NO_THROW(system.rebuildConstraintState());
+    expectEntries(lineEntries(system, vertexDof(system, field, 2)),
+                  {{vertexDof(system, field, 0), 3.0}, {vertexDof(system, field, 1), -2.0}});
+#endif
+}
+
+TEST(SmallCutAggregationConstraint, ObliqueSimplexAtTheExtrapolationLimit)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    // The edge vectors (109,108) and (120,119) have determinant 11. A small
+    // physical residual alone does not resolve the reference guard on this cell.
+    checkSimplexAtExtrapolationLimit({10000, 6500}, {10109, 6608}, {10120, 6619});
+#endif
+}
+
 TEST(SmallCutAggregationConstraint,
      RootInversionStallingAtRoundOffKeepsTheExtension)
 {

@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include "FE/Geometry/InverseMapping.h"
 #include "FE/Geometry/LinearMapping.h"
+#include "FE/Geometry/MappingFactory.h"
 #include "FE/Geometry/IsoparametricMapping.h"
 #include "FE/Basis/LagrangeBasis.h"
 
@@ -25,6 +26,51 @@ TEST(InverseMapping, SucceedsForAffineTriangle) {
     auto xi_back = InverseMapping::solve(map, x);
     EXPECT_NEAR(xi_back[0], xi[0], 1e-8);
     EXPECT_NEAR(xi_back[1], xi[1], 1e-8);
+}
+
+TEST(InverseMapping, ExactCoordinatesUseTheGeometryOfHigherOrderSimplexParents) {
+    using Point = math::Vector<Real, 3>;
+    const std::vector<Point> triangle{{10000,6500,1}, {10109,6608,1}, {10120,6619,1}};
+    const Point target{10164,6663,1};
+    for (const auto type : {ElementType::Triangle6, ElementType::Tetra10}) {
+        auto vertices = triangle;
+        if (type == ElementType::Tetra10) vertices.push_back({10000,6500,2});
+        const auto map = MappingFactory::create({.element_type=type, .geometry_order=1}, vertices);
+        const auto xi = exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), target, 4);
+        ASSERT_TRUE(xi.has_value());
+        EXPECT_TRUE(xi->within_extrapolation_limit);
+        EXPECT_EQ(xi->coordinates[0], -4);
+        EXPECT_EQ(xi->coordinates[1], 5);
+        EXPECT_EQ(xi->coordinates[2], 0);
+    }
+
+    // A line has reference coordinates [-1,1], including when the only
+    // nonzero tangent component is perpendicular to the first physical axis.
+    std::vector<Point> line{{1,2,10}, {1,2,11}};
+    for (const Real expected : {-5., 5.}) {
+        const auto map = MappingFactory::create(
+            {.element_type=ElementType::Line3, .geometry_order=1}, line);
+        const auto xi = exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), {1,2,8}, 4);
+        ASSERT_TRUE(xi.has_value());
+        EXPECT_TRUE(xi->within_extrapolation_limit);
+        EXPECT_EQ(xi->coordinates[0], expected);
+        std::swap(line[0], line[1]);
+    }
+}
+
+TEST(InverseMapping, ExactAffineCoordinatesRequireARepresentedPointAndVertexGeometry) {
+    using Point = math::Vector<Real, 3>;
+    std::vector<Point> tri{{0,0,1}, {1,0,1}, {0,1,1}};
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Triangle3, tri, {0,0,2}, 4));
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Quad4, tri, {0,0,1}, 4));
+    tri[2] = tri[1];
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(ElementType::Triangle3, tri, {0,0,1}, 4));
+
+    const std::vector<Point> curved{{0,0,0}, {1,0,0}, {0,1,0},
+                                    {0.5,0,0.125}, {0.5,0.5,0}, {0,0.5,0}};
+    const auto map = MappingFactory::create(
+        {.element_type=ElementType::Triangle6, .geometry_order=2}, curved);
+    EXPECT_FALSE(exactAffineSimplexReferencePoint(map->element_type(), map->nodes(), {0,0,0}, 4));
 }
 
 TEST(InverseMapping, SingularJacobianThrows) {
