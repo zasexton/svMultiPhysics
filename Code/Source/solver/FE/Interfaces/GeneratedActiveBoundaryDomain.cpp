@@ -609,12 +609,21 @@ constexpr int kEdgeLevelSetDegree = 4;
     const Point& a,
     const Point& b,
     const Point& normal,
-    int order)
+    int order,
+    bool planar_material_diagonal)
 {
     const Real measure = norm(sub(b, a));
     std::vector<geometry::CutQuadraturePoint> points;
     const auto append = [&](Real t, Real fraction) {
-        const auto point = interpolate(a, b, t);
+        auto point = interpolate(a, b, t);
+        if (planar_material_diagonal) {
+            // The material tests membership in the closed reference triangle
+            // exactly. On this edge xi + eta = 1, and subtracting its larger
+            // coordinate (at least 1/2) from one represents the other exactly.
+            const std::size_t larger = point[0] >= point[1] ? 0 : 1;
+            point[larger] = std::max(Real{0.5}, point[larger]);
+            point[1 - larger] = Real{1} - point[larger];
+        }
         points.push_back(geometry::CutQuadraturePoint{
             .point = point,
             .normal = normal,
@@ -817,6 +826,74 @@ contactFragmentsForFace(
         return {};
     }
     return found->second;
+}
+
+// PlanarMaterial publishes the negative phase as clipped reference triangles.
+using WallInterval = std::array<Point, 2>;
+
+[[nodiscard]] std::vector<WallInterval> planarMaterialWallIntervals(
+    const LevelSetInterfaceDomain& domain, const CellSourceIndex& index, MeshIndex cell,
+    LocalIndex local_face, const Point& a, const Point& b, geometry::CutIntegrationSide side)
+{
+    const auto on_wall = [local_face](const Point& p) {
+        switch (local_face) {
+        case 0: return p[1] == 0;
+        case 1: return p[0] + p[1] == 1;
+        case 2: return p[0] == 0;
+        default: throw std::invalid_argument("planar material requires a Triangle3 boundary edge");
+        }
+    };
+    const Point direction = sub(b, a);
+    const auto precedes = [&](const Point& p, const Point& q) { return dot(sub(p, q), direction) < 0; };
+    std::vector<WallInterval> edges;
+    bool has_negative_region = false;
+    for (const auto i : CellSourceIndex::of(index.regions, cell)) {
+        const auto& region = domain.volumeRegions()[i];
+        if (!region.active()) continue;
+        if (region.full_cell_equivalent) {
+            if (region.side == side) return {{a, b}};
+            return {};
+        }
+        if (region.side != geometry::CutIntegrationSide::Negative) continue;
+        has_negative_region = true;
+        if (region.reference_subcells.empty()) {
+            throw std::invalid_argument("a cut planar material region requires its reference triangles");
+        }
+        for (const auto& triangle : region.reference_subcells) {
+            if (triangle.vertex_count != 3) {
+                throw std::invalid_argument("planar material wall clipping requires reference triangles");
+            }
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto& p = triangle.vertices[j];
+                const auto& q = triangle.vertices[(j + 1) % 3];
+                if (on_wall(p) && on_wall(q) && p != q) {
+                    edges.push_back(precedes(p, q) ? WallInterval{p, q} : WallInterval{q, p});
+                }
+            }
+        }
+    }
+    if (!has_negative_region) {
+        throw std::invalid_argument("a mixed planar material parent requires negative reference regions");
+    }
+    // A triangulation can split a single wetted interval at interior material seams.
+    std::sort(edges.begin(), edges.end(), [&](const auto& l, const auto& r) { return precedes(l[0], r[0]); });
+    std::vector<WallInterval> wet;
+    for (const auto& edge : edges) {
+        if (wet.empty() || precedes(wet.back()[1], edge[0])) {
+            wet.push_back(edge);
+        } else if (precedes(wet.back()[1], edge[1])) {
+            wet.back()[1] = edge[1];
+        }
+    }
+    if (side == geometry::CutIntegrationSide::Negative) return wet;
+    std::vector<WallInterval> dry;
+    Point left = a;
+    for (const auto& interval : wet) {
+        if (precedes(left, interval[0])) dry.push_back({left, interval[0]});
+        left = interval[1];
+    }
+    if (precedes(left, b)) dry.push_back({left, b});
+    return dry;
 }
 
 [[nodiscard]] bool matchesAuthoritativeContactVertex(
@@ -1364,6 +1441,7 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
             const auto type = mesh.getCellType(cell);
             const auto represented = representedImplicitForCell(
                 interface_domain, source_index, static_cast<MeshIndex>(cell));
+            const bool planar_material = represented.backend == "PlanarMaterial";
             if (item.local_face_error) {
                 std::rethrow_exception(item.local_face_error);
             }
@@ -1488,7 +1566,8 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                         clipped[0],
                         clipped[1],
                         normal,
-                        fragment.achieved_quadrature_order);
+                        fragment.achieved_quadrature_order,
+                        planar_material && local_face == 1);
                 } else {
                     fragment.quadrature_points = polygonQuadrature(
                         clipped,
@@ -1501,11 +1580,7 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                 result.push_back(std::move(fragment));
             };
             if (represented.backend != "LinearCorner") {
-                // The level set restricted to the face: on an edge (2D) a
-                // polynomial whose certified roots split it; the active
-                // sub-segment's root ends must be authoritative contact
-                // points.
-                if (mesh.dimension() != 2 || !scalar_field.value_in_cell) {
+                if (mesh.dimension() != 2 || (!planar_material && !scalar_field.value_in_cell)) {
                     throw std::invalid_argument(
                         "sharp active-boundary clipping of " + represented.backend +
                         " geometry restricts the level set to 2D boundary edges and needs it in the cell");
@@ -1517,6 +1592,40 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                 }
                 const auto& a = reference_nodes[corners[0]];
                 const auto& b = reference_nodes[corners[1]];
+                const std::vector<Point> face_ends{a, b};
+                const auto normal = outwardReferenceNormal(reference_nodes, face_ends, mesh.dimension());
+                const Real parent_measure = polygonMeasure(face_ends, mesh.dimension());
+                if (!(parent_measure > Real{0.0}) || !std::isfinite(parent_measure)) {
+                    throw std::invalid_argument(
+                        "sharp active-boundary clipping found a degenerate parent face");
+                }
+                const auto contacts = contactFragmentsForFace(source_index, static_cast<MeshIndex>(cell),
+                                                              static_cast<MeshIndex>(face));
+                if (planar_material) {
+                    if (type != ElementType::Triangle3) {
+                        throw std::invalid_argument("planar material wall clipping requires a Triangle3 parent");
+                    }
+                    // Each free end and its contact are rounded from the same
+                    // material vertex. Keep the coordinates and identity of that trace.
+                    std::set<Point> ends{a, b};
+                    for (const auto* contact : contacts) {
+                        ends.insert(contact->vertices.begin(), contact->vertices.end());
+                    }
+                    const auto intervals = planarMaterialWallIntervals(
+                        interface_domain, source_index, static_cast<MeshIndex>(cell), local_face, a, b, req.side);
+                    result.reserve(intervals.size());
+                    for (const auto& interval : intervals) {
+                        if (!ends.contains(interval[0]) || !ends.contains(interval[1])) {
+                            throw std::invalid_argument(
+                                "planar material wall interval lacks an authoritative contact vertex");
+                        }
+                        const std::vector<Point> clipped{interval[0], interval[1]};
+                        emit_fragment(clipped, {}, contacts, normal, norm(sub(interval[1], interval[0])),
+                                      parent_measure, observation);
+                    }
+                    return;
+                }
+                // A polynomial restriction supplies the edge roots for the implicit FE backends.
                 const auto value_at = [&](Real t) {
                     const Real value =
                         scalar_field.value_in_cell(static_cast<MeshIndex>(cell), interpolate(a, b, t)) -
@@ -1527,13 +1636,6 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                     }
                     return value;
                 };
-                const std::vector<Point> face_ends{a, b};
-                const auto normal = outwardReferenceNormal(reference_nodes, face_ends, mesh.dimension());
-                const Real parent_measure = polygonMeasure(face_ends, mesh.dimension());
-                if (!(parent_measure > Real{0.0}) || !std::isfinite(parent_measure)) {
-                    throw std::invalid_argument(
-                        "sharp active-boundary clipping found a degenerate parent face");
-                }
                 // A cell without an interface fragment is one represented phase.
                 std::vector<Real> breaks{Real{0.0}};
                 std::optional<Real> full_value;
@@ -1574,8 +1676,6 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                 if (active.empty()) {
                     return;
                 }
-                const auto contacts = contactFragmentsForFace(source_index, static_cast<MeshIndex>(cell),
-                                                              static_cast<MeshIndex>(face));
                 // A root end of each interval is the authoritative contact
                 // vertex of that root: on the edge, nearer to it than halfway
                 // to the next break, and on the represented zero set as the

@@ -76,10 +76,10 @@ struct GeneratedActiveBoundaryRequest {
 
 struct GeneratedActiveBoundaryScalarField {
     std::function<Real(GlobalIndex)> value_at_node{};
-    /// The level set in a cell at a reference point.  Geometry other than
-    /// LinearCorner restricts it to each boundary face (2D: its roots on the
-    /// edge, certified by Bernstein subdivision); without it, such geometry
-    /// is refused.
+    /// The represented FE level set at a cell reference point. The implicit FE
+    /// backends require it to certify the polynomial restriction on a 2D edge.
+    /// LinearCorner uses nodal values. PlanarMaterial uses its published phase
+    /// regions and contact vertices to determine the wall intervals.
     std::function<Real(MeshIndex, const std::array<Real, 3>&)> value_in_cell{};
 
     [[nodiscard]] bool valid() const noexcept {
