@@ -749,6 +749,8 @@ set(FE_ANALYSIS_HEADERS
     Analysis/ConstraintAnalysisSummary.h
     Analysis/DiscreteEnergyIdentity.h
     Analysis/RowConsistencyHarness.h
+    Analysis/SaddlePointSchurSpectrum.h
+    Analysis/GradientVisibilityCertificate.h
 )
 
 set(FE_ANALYSIS_SOURCES
@@ -790,6 +792,8 @@ set(FE_ANALYSIS_SOURCES
     Analysis/FormContributionLowerer.cpp
     Analysis/DiscreteEnergyIdentity.cpp
     Analysis/RowConsistencyHarness.cpp
+    Analysis/SaddlePointSchurSpectrum.cpp
+    Analysis/GradientVisibilityCertificate.cpp
 )
 
 # Assembly sources
@@ -2797,6 +2801,8 @@ if(FE_BUILD_TESTS)
         Tests/Unit/Analysis/test_AnalysisEvidenceContracts.cpp
         Tests/Unit/Analysis/test_AnalysisSummaryProducer.cpp
         Tests/Unit/Analysis/test_FortinOperatorAutogeneration.cpp
+        Tests/Unit/Analysis/test_SaddlePointSchurSpectrum.cpp
+        Tests/Unit/Analysis/test_GradientVisibilityCertificate.cpp
         Tests/Unit/Analysis/test_main.cpp
     )
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/Tests/Unit/Analysis/test_main.cpp)

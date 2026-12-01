@@ -61,6 +61,19 @@ struct DenseSymmetricEigenvalueBounds {
     bool converged{false};
 };
 
+/** Full eigendecomposition of a real symmetric matrix by cyclic Jacobi.
+ * `eigenvalues` ascend; column k of the row-major n x n `eigenvectors`
+ * (entry [row * n + k]) is the orthonormal eigenvector of eigenvalue k. */
+struct DenseSymmetricEigendecomposition {
+    std::size_t dimension{0};
+    std::vector<Real> eigenvalues{};
+    std::vector<Real> eigenvectors{};
+    Real maximum_off_diagonal{0};
+    Real tolerance{0};
+    std::size_t sweeps{0};
+    bool converged{false};
+};
+
 /**
  * Exact certificate for a binary64 symmetric generalized quotient.
  *
@@ -270,6 +283,19 @@ struct DenseLUSolver {
  * backends and is intended for small certification matrices. */
 [[nodiscard]] DenseSymmetricEigenvalueBounds
 dense_symmetric_eigenvalue_bounds(
+    std::span<const Real> matrix,
+    std::size_t n,
+    std::string_view label = "dense symmetric matrix");
+
+/** Eigenvalues and eigenvectors of a real symmetric matrix, by the same
+ * deterministic cyclic Jacobi as dense_symmetric_eigenvalue_bounds.  The
+ * stopping tolerance is relative to the largest entry (64 eps n max|a_ij|),
+ * so eigenvalues are resolved to absolute accuracy of order eps ||A|| at any
+ * scale of A.  Inputs must be symmetric to that tolerance.  The cost is
+ * O(n^3) per sweep: intended for small certification matrices (n up to a
+ * few thousand). */
+[[nodiscard]] DenseSymmetricEigendecomposition
+dense_symmetric_eigendecomposition(
     std::span<const Real> matrix,
     std::size_t n,
     std::string_view label = "dense symmetric matrix");
