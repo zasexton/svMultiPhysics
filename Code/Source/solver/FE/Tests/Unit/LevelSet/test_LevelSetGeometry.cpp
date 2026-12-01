@@ -719,6 +719,10 @@ TEST(CutGeometry, OrdinaryRefreshInstallsCarriedMaterialAndRestoresTheAcceptedGe
     system.setPrescribedFieldCoefficients(phi, std::vector<Real>(phi_values.begin(), phi_values.end()));
     (void)G.refresh();
     const auto accepted = system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0);
+    const auto seed = G.service()->captureMaterialSource("material");
+    ASSERT_TRUE(seed);
+    ASSERT_EQ(seed->domain.volumeRegions().size(), 1u);
+    EXPECT_TRUE(seed->domain.volumeRegions().front().full_cell_equivalent);
     auto req = accepted->interfaceDomain().request();
     ++req.source.value_revision;
     interfaces::PlanarMaterialTriangle patch;
@@ -749,6 +753,26 @@ TEST(CutGeometry, OrdinaryRefreshInstallsCarriedMaterialAndRestoresTheAcceptedGe
     const auto stale = std::make_shared<interfaces::PlanarMaterialCut>(
         interfaces::buildPlanarMaterialCut(req, system.meshAccess(), {&patch, 1}));
     EXPECT_THROW(G.service()->setMaterialSource("material", stale), std::invalid_argument);
+    const auto from = G.service()->captureMaterialSource("material");
+    EXPECT_EQ(from, carried);
+    for (const Real dx : {.1, -.05}) {
+        const auto stage = G.service()->stageMaterialDisplacement(*from, [&](const auto&) {
+            const std::array<Real, 3> displacement{dx, 0, 0};
+            return interfaces::PlanarTriangleCoordinates{displacement, displacement, displacement};
+        });
+        (void)G.refresh();
+        EXPECT_EQ(G.service()->captureMaterialSource("material"), stage);
+        const auto installed = system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0);
+        const auto& regions = installed->interfaceDomain().volumeRegions();
+        const auto it = std::find_if(regions.begin(), regions.end(), [](const auto& r) {
+            return r.side == geometry::CutIntegrationSide::Negative;
+        });
+        ASSERT_NE(it, regions.end());
+        EXPECT_NEAR(it->centroid[0], .3 + dx, 1e-13);
+        EXPECT_NEAR(it->measure, .01, 1e-13);
+        EXPECT_GT(stage->domain.request().source.value_revision,
+                  from->domain.request().source.value_revision);
+    }
     transaction->rollback();
     (void)G.refresh();
     EXPECT_EQ(system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0), accepted);

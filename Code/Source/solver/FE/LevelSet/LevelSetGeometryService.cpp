@@ -6,7 +6,7 @@
  */
 
 #include "LevelSet/LevelSetGeometryService.h"
-#include "Interfaces/PlanarMaterialCut.h"
+#include "Systems/PlanarMaterialTransport.h"
 
 #include "Assembly/Assembler.h"
 #include "Assembly/CutGeometryMemoryReport.h"
@@ -4666,6 +4666,109 @@ void LevelSetGeometryService::setMaterialSource(const std::string& domain_id,
     *slot = std::move(source);
     refresh_cache_.invalidateGeneratedState();
   }
+}
+
+namespace
+{
+std::shared_ptr<const interfaces::PlanarMaterialCut>
+collectMaterialCut(interfaces::CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
+                   std::span<const interfaces::PlanarMaterialTriangle> images,
+                   const systems::CollectiveCommunicator& comm)
+{
+  auto cut = systems::buildDistributedPlanarMaterialCut(std::move(request), mesh, images, comm);
+  std::shared_ptr<const interfaces::PlanarMaterialCut> source;
+  std::exception_ptr failure;
+  try {
+    source = std::make_shared<interfaces::PlanarMaterialCut>(std::move(cut));
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  requireCollectivePhasePreparation(failure, comm, "retain incoming material");
+  return source;
+}
+} // namespace
+
+std::shared_ptr<const interfaces::PlanarMaterialCut>
+LevelSetGeometryService::captureMaterialSource(const std::string& domain_id) const
+{
+  if (!host_.fe_system)
+    throw std::invalid_argument("capturing material requires a registered FE system");
+  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  const auto& mesh = host_.fe_system->meshAccess();
+  const auto source = lifecycle_.materialSource(domain_id);
+  const interfaces::LevelSetInterfaceDomain* installed = nullptr;
+  std::vector<interfaces::PlanarMaterialTriangle> seed;
+  std::array<std::uint64_t, 3> identity{};
+  std::exception_ptr failure;
+  try {
+    const auto* context = host_.fe_system->cutIntegrationContext();
+    if (!context)
+      throw std::invalid_argument("refresh the cut geometry before capturing material");
+    context->assertAllLevelSetGeometrySnapshotsCurrent(mesh);
+    for (const auto& snapshot : context->levelSetGeometrySnapshots()) {
+      if (!snapshot || snapshot->interfaceDomain().request().generated_domain_id != domain_id)
+        continue;
+      if (installed)
+        throw std::invalid_argument("ambiguous material domain in the installed cut context");
+      installed = &snapshot->interfaceDomain();
+    }
+    if (!installed)
+      throw std::invalid_argument("no installed material domain '" + domain_id + "'");
+    const auto& req = installed->request();
+    if ((req.implicit_quadrature_backend == "PlanarMaterial") != bool(source) ||
+        (source && source->domain.request().source.value_revision != req.source.value_revision))
+      throw std::invalid_argument("refresh the staged material before capturing it");
+    identity = {static_cast<std::uint64_t>(req.interface_marker), req.source.value_revision,
+                source ? 1u : 0u};
+    if (!source) {
+      seed = interfaces::mapPlanarMaterialVertices(*installed, mesh,
+                                                   [](const auto&, const auto&, const auto& x) { return x; });
+    }
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  requireCollectivePhasePreparation(failure, comm, "capture accepted material");
+  if (!systems::collectiveCanonicalWordsAgree(identity, comm, "capture accepted material identity"))
+    throw std::invalid_argument("ranks selected different accepted material sources");
+  if (source)
+    return source;
+  return collectMaterialCut(installed->request(), mesh, seed, comm);
+}
+
+std::shared_ptr<const interfaces::PlanarMaterialCut> LevelSetGeometryService::stageMaterialDisplacement(
+    const interfaces::PlanarMaterialCut& accepted,
+    const interfaces::PlanarMaterialP1Displacement& displacement)
+{
+  if (!host_.fe_system)
+    throw std::invalid_argument("staging material requires a registered FE system");
+  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  const auto& mesh = host_.fe_system->meshAccess();
+  std::vector<interfaces::PlanarMaterialTriangle> moved;
+  interfaces::CutInterfaceDomainRequest request;
+  std::exception_ptr failure;
+  try {
+    request = accepted.domain.request();
+    const auto current = lifecycle_.materialSource(request.generated_domain_id);
+    auto& revision = request.source.value_revision;
+    revision = std::max(revision, lifecycle_.valueRevision());
+    if (current)
+      revision = std::max(revision, current->domain.request().source.value_revision);
+    if (revision == std::numeric_limits<std::uint64_t>::max())
+      throw std::overflow_error("carried material exhausted its value revisions");
+    ++revision;
+    moved = accepted.mapP1Displacement(mesh, displacement);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  requireCollectivePhasePreparation(failure, comm, "trace accepted material displacement");
+  const std::array<std::uint64_t, 4> identity{static_cast<std::uint64_t>(request.interface_marker),
+                                              accepted.domain.request().source.value_revision,
+                                              request.source.value_revision, request.quadrature_policy_key};
+  if (!systems::collectiveCanonicalWordsAgree(identity, comm, "trace accepted material identity"))
+    throw std::invalid_argument("ranks proposed different source or trial material revisions");
+  const auto source = collectMaterialCut(std::move(request), mesh, moved, comm);
+  setMaterialSource(source->domain.request().generated_domain_id, source);
+  return source;
 }
 
 ActiveCutContextRefreshReport LevelSetGeometryService::refreshCached(
