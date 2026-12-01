@@ -342,6 +342,15 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
     FieldId velocity, FieldId pressure, const Layout& source_layout,
     const interfaces::PlanarMaterialCut& source_cut)
 {
+    return capturePlanarMaterialFlowHistory(system, history, velocity, pressure, source_layout, source_cut,
+                                            PlanarMaterialFlowTimeLevel::Accepted);
+}
+
+PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
+    const systems::FESystem& system, const timestepping::TimeHistory& history,
+    FieldId velocity, FieldId pressure, const Layout& source_layout,
+    const interfaces::PlanarMaterialCut& source_cut, PlanarMaterialFlowTimeLevel level)
+{
     const auto comm = communicator(system);
     std::shared_ptr<PlanarMaterialFlowHistory::Data> data;
     collectivelyPrepare(comm, "validate native flow history vector sizes", [&] {
@@ -380,7 +389,7 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
                     static_cast<std::uint64_t>(history.historyDepth()), static_cast<std::uint64_t>(data->step),
                     static_cast<std::uint64_t>(data->has_rate), std::bit_cast<std::uint64_t>(data->time),
                     std::bit_cast<std::uint64_t>(data->dt), std::bit_cast<std::uint64_t>(data->dt_prev),
-                    static_cast<std::uint64_t>(n), source_cut.trajectorySourceDigest()};
+                    static_cast<std::uint64_t>(n), source_cut.trajectorySourceDigest(), static_cast<std::uint64_t>(level)};
         for (const double dt : data->dt_history)
             metadata.push_back(std::bit_cast<std::uint64_t>(dt));
         for (const auto* name : {&data->velocity_name, &data->pressure_name}) {
@@ -404,7 +413,7 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
     }
     collectivelyPrepare(comm, "capture accepted material flow coefficients", [&] {
         data->coefficients.reserve(rows.size() * data->channels());
-        const auto& endpoint = data->solutions[1];
+        const auto& endpoint = data->solutions[level == PlanarMaterialFlowTimeLevel::CandidateEndpoint ? 0 : 1];
         for (const auto& row : rows) {
             for (const auto coefficient : row)
                 data->coefficients.push_back(endpoint.at(coefficient));

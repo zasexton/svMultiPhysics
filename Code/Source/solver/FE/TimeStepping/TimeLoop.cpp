@@ -4773,8 +4773,6 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         static_cast<Real>(dt),
                         static_cast<Real>(t + dt));
                 }
-                const auto accepted_time_step_state =
-                    makeAcceptedTimeStepStateView(history, solve_time);
                 // A commit-ready callback may itself cross an external
                 // publication boundary.  It signals that recovery is no
                 // longer safe by refusing candidate discard in the catch
@@ -4804,6 +4802,10 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 // onward a fatal exception must retain candidate rates rather
                 // than rolling them back independently of an accepted or
                 // partially accepted system state.
+                // Commit-ready field transfer may replace the vector storage.
+                // Bind the accepted views after its final reversible update.
+                const auto accepted_time_step_state =
+                    makeAcceptedTimeStepStateView(history, solve_time);
                 attempt_state.commit();
                 transient.system().acceptGeometricNonlinearityState(
                     accepted_time_step_state,

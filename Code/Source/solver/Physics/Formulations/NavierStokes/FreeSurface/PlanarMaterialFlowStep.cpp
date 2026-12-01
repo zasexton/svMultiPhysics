@@ -117,9 +117,19 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
     options.t_end = committed.time() + dt;
     options.max_steps = 1;
     options.step_controller.reset();
+    const auto make_solvers = [&] {
+        PlanarMaterialFlowSolvers solvers;
+        prepareCollectively(comm, "prepare native solver for regional field layout", [&] {
+            solvers = create_solvers();
+            if (!solvers.factory || !solvers.linear)
+                throw std::invalid_argument("material fluid step requires a receiving backend and linear solver");
+        });
+        return solvers;
+    };
     Real defect = 0;
     for (int iteration = 1; iteration <= max_geometry_iterations; ++iteration) {
         auto transaction = geometry.beginTransaction();
+        PlanarMaterialFlowStep result;
         try {
             std::vector<PlanarMaterialTriangle> trial;
             prepareCollectively(comm, "trace corrected material vertices", [&] {
@@ -129,18 +139,17 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
             });
             auto arriving = geometry.stageMaterialImages(*source, trial);
             auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
-                refresh_geometry(previous);
+                prepareCollectively(comm, "refresh material geometry", [&] { refresh_geometry(previous); });
                 auto stage = preparePlanarMaterialFlowStage(system, cut, elapsed, elapsed);
                 system.setCutIntegrationContext(stage.context);
                 system.rebindCutFieldLayout();
                 return stage;
             };
             auto stage = install(*arriving, stage_elapsed, committed);
-            auto solvers = create_solvers();
+            auto solvers = make_solvers();
             auto candidate = restorePlanarMaterialFlowHistory(saved, source_layout, *stage.layout, *arriving,
                                                                system, *solvers.factory, 3, density);
             bool correction_requested = false;
-            std::shared_ptr<const PlanarMaterialCut> endpoint_cut;
             ts::TimeLoopCallbacks callbacks;
             callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observed) {
                 const auto field = stageVelocity(observed, system, fluid->velocity, *stage.layout, comm);
@@ -177,14 +186,35 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
             };
             callbacks.on_step_candidate_ready = [&](ts::TimeHistory&, const ts::NewtonReport&) -> std::optional<ts::StepRejectReason> {
                 if (defect > displacement_tolerance) return ts::StepRejectReason::ErrorTooLarge;
-                if (stage_elapsed < dt) {
+                return {};
+            };
+            callbacks.on_step_commit_ready = [&](ts::TimeHistory& pending) {
+                if (stage_elapsed == dt) return;
+                const auto endpoint_fields = capturePlanarMaterialFlowHistory(system, pending, fluid->velocity,
+                    fluid->pressure, *stage.layout, *arriving, PlanarMaterialFlowTimeLevel::CandidateEndpoint);
+                // The native candidate still belongs to the stage backend until
+                // the endpoint geometry, algebra and projection all succeed.
+                try {
                     std::vector<PlanarMaterialTriangle> continuation;
                     prepareCollectively(comm, "continue converged material to the endpoint", [&] {
                         continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt);
                     });
-                    endpoint_cut = geometry.stageMaterialImages(*arriving, continuation);
+                    auto cut = geometry.stageMaterialImages(*arriving, continuation);
+                    auto endpoint = install(*cut, dt - stage_elapsed, pending);
+                    auto backend = make_solvers();
+                    auto transferred = restorePlanarMaterialFlowHistory(endpoint_fields, *stage.layout,
+                        *endpoint.layout, *cut, system, *backend.factory, 3, density);
+                    result.layout = std::move(endpoint.layout);
+                    result.material = std::move(cut);
+                    result.solvers = std::move(backend);
+                    pending = std::move(transferred);
+                } catch (...) {
+                    // Native rejection restores its stage-sized rate vectors.
+                    geometry.setMaterialSource(fluid->domain_id, arriving);
+                    system.setCutIntegrationContext(stage.context);
+                    system.rebindCutFieldLayout();
+                    throw;
                 }
-                return {};
             };
             callbacks.on_step_rejected = [&](const auto&, auto reason, const auto&) {
                 correction_requested = reason == ts::StepRejectReason::ErrorTooLarge && defect > displacement_tolerance;
@@ -199,23 +229,20 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
                 transaction->rollback();
                 continue;
             }
-            if (endpoint_cut) {
-                const auto at_endpoint = capturePlanarMaterialFlowHistory(system, candidate, fluid->velocity, fluid->pressure,
-                                                                          *stage.layout, *arriving);
-                auto endpoint = install(*endpoint_cut, dt-stage_elapsed, candidate);
-                auto endpoint_solvers = create_solvers();
-                candidate = restorePlanarMaterialFlowHistory(at_endpoint, *stage.layout, *endpoint.layout, *endpoint_cut,
-                                                             system, *endpoint_solvers.factory, 3, density);
-                stage = std::move(endpoint);
-                solvers = std::move(endpoint_solvers);
-                arriving = std::move(endpoint_cut);
+            if (!result.material) {
+                result.solvers = std::move(solvers);
+                result.material = std::move(arriving);
+                result.layout = std::move(stage.layout);
             }
-            transaction->commit();
-            return {std::move(solvers), std::move(candidate), std::move(arriving), std::move(stage.layout), iteration, defect};
+            result.history = std::move(candidate);
+            result.geometry_iterations = iteration;
+            result.kinematic_defect = defect;
         } catch (...) {
             transaction->rollback();
             throw;
         }
+        transaction->commit();
+        return result;
     }
     throw std::runtime_error("material interface did not converge within " + std::to_string(max_geometry_iterations)
                              + " geometry iterations, displacement defect " + std::to_string(defect));

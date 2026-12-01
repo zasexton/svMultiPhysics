@@ -50,7 +50,7 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
     bc.generated_interface_domain_id = "drop";
     bc.level_set_field_name = "phi";
     bc.active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative;
-    bc.external_pressure = pressure;
+    bc.external_pressure = pressure + FE::forms::FormExpr::time();
     bc.carry_material_interface = true;
     physics.free_surface.push_back(bc);
     ns::IncompressibleNavierStokesVMSModule(vec, p1, physics).registerOn(system);
@@ -88,7 +88,7 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
         const auto ux = map.componentToGlobal(u_field, 0, row);
         initial[ux] = speed;
         rate[ux] = acceleration;
-        initial[map.componentToGlobal(p_field, 0, row)] = pressure;
+        initial[map.componentToGlobal(p_field, 0, row)] = pressure + .2;
     }
     FE::systems::assignFeOrderedVectorCollectively(input.u(), initial, {});
     FE::systems::assignFeOrderedVectorCollectively(input.uDot(), rate, {});
@@ -116,6 +116,20 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
     EXPECT_EQ(service->captureMaterialSource("drop"), source);
     EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(input.uPrev(), {}), initial);
     EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(input.uDot(), {}), rate);
+    int refreshes = 0;
+    const auto reject_endpoint = [&](const ts::TimeHistory& candidate) {
+        (void)geometry.refresh();
+        if (++refreshes == 3) {
+            EXPECT_EQ(candidate.stepIndex(), input.stepIndex());
+            EXPECT_DOUBLE_EQ(candidate.time(), input.time());
+            throw std::runtime_error("endpoint layout unavailable");
+        }
+    };
+    EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, input, options, 4, 1.e-11,
+                                                      make_solvers, reject_endpoint), std::runtime_error);
+    EXPECT_EQ(refreshes, 3);
+    EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+    EXPECT_EQ(service->captureMaterialSource("drop"), source);
     auto step = flow::advancePlanarMaterialFlow(transient, *service, input, options, 4, 1.e-11,
                                                      make_solvers, refresh);
     EXPECT_EQ(step.geometry_iterations, 2);
@@ -130,7 +144,7 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
         EXPECT_NEAR(field.velocity(row, 1), 0., 1.e-9);
         ASSERT_TRUE(field.velocityRate(row, 0));
         EXPECT_NEAR(*field.velocityRate(row, 0), acceleration, 1.e-8);
-        EXPECT_NEAR(endpoint[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure, 1.e-9);
+        EXPECT_NEAR(endpoint[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure + .25, 1.e-9);
     }
     double area = 0., moment = 0.;
     for (const auto& rule : step.material->domain.volumeQuadratureRules()) {

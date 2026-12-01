@@ -13,6 +13,10 @@
 namespace svmp::Physics::formulations::navier_stokes::free_surface
 {
 
+/// During the final reversible gate the reconstructed endpoint is in u().
+/// After native step acceptance it is in uPrev().
+enum class PlanarMaterialFlowTimeLevel { Accepted, CandidateEndpoint };
+
 /// Committed first-order flow state on the material support and the native
 /// history of the unrelated FE fields.
 class PlanarMaterialFlowHistory
@@ -30,7 +34,7 @@ class PlanarMaterialFlowHistory
 
     friend PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
         const FE::systems::FESystem&, const FE::timestepping::TimeHistory&, FE::FieldId, FE::FieldId,
-        const FE::dofs::PlanarMaterialP1Layout&, const FE::interfaces::PlanarMaterialCut&);
+        const FE::dofs::PlanarMaterialP1Layout&, const FE::interfaces::PlanarMaterialCut&, PlanarMaterialFlowTimeLevel);
 
     friend FE::timestepping::TimeHistory restorePlanarMaterialFlowHistory(
         const PlanarMaterialFlowHistory&, const FE::dofs::PlanarMaterialP1Layout&,
@@ -47,6 +51,10 @@ class PlanarMaterialFlowHistory
     const FE::systems::FESystem& system, const FE::timestepping::TimeHistory& history,
     FE::FieldId velocity, FE::FieldId pressure, const FE::dofs::PlanarMaterialP1Layout& source_layout,
     const FE::interfaces::PlanarMaterialCut& source_cut);
+[[nodiscard]] PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
+    const FE::systems::FESystem& system, const FE::timestepping::TimeHistory& history,
+    FE::FieldId velocity, FE::FieldId pressure, const FE::dofs::PlanarMaterialP1Layout& source_layout,
+    const FE::interfaces::PlanarMaterialCut& source_cut, PlanarMaterialFlowTimeLevel level);
 
 /// Collective on the receiving system's communicator. Set up the system with
 /// the arriving restricted fields before calling this function. Both systems
