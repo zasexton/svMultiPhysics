@@ -1258,10 +1258,20 @@ public:
 
     using ParentPhase = std::pair<MeshIndex, geometry::CutIntegrationSide>;
 
-    /** Apply a volume-fraction threshold to each entire phase of a parent.
-     * Subdivision may split that phase into many small integration regions.
+    [[nodiscard]] bool hasExactMaterialGeometry() const noexcept {
+        return request_.implicit_geometry_mode == "PlanarMaterial" &&
+               request_.implicit_quadrature_backend == "PlanarMaterial";
+    }
+
+    /** Apply a nodal cut volume-fraction threshold to each entire phase of a
+     * parent, which subdivision may split into many integration regions.
+     * Exact material geometry already supplies positive-measure regions and
+     * their incidence, so retain each such region regardless of fraction.
      */
     [[nodiscard]] std::set<ParentPhase> prunedVolumePhases(Real minimum_fraction) const {
+        if (hasExactMaterialGeometry()) {
+            return {};
+        }
         std::map<ParentPhase, long double> candidate_fractions;
         for (const auto& region : volumeRegions()) {
             if (region.active() && !region.full_cell_equivalent &&
