@@ -4771,7 +4771,7 @@ TEST(FormsInstaller, FormsInstaller_FullSideCutVolumeUsesCellQuadrature)
 }
 
 TEST(FormsInstaller,
-     FormsInstaller_RevisionBoundFullSideCutVolumeUsesSnapshotRulePoints)
+     FormsInstaller_RevisionBoundFullSideCutVolumeUsesCellQuadrature)
 {
     auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
     auto space = std::make_shared<svmp::FE::spaces::H1Space>(
@@ -4825,13 +4825,18 @@ TEST(FormsInstaller,
     ASSERT_TRUE(result.success) << result.error_message;
     EXPECT_EQ(result.elements_assembled, 1);
 
-    constexpr Real expected_matrix = Real{1.0} / Real{96.0};
-    constexpr Real expected_vector = Real{1.0} / Real{24.0};
+    // The snapshot's one-point region rule describes the whole cell; the cell's
+    // own rule integrates the mass matrix exactly (the one-point rule would give
+    // 1/96 in every entry).
+    const auto u_trial = svmp::FE::forms::FormExpr::trialFunction(*space, "u");
+    const auto mass = assembleBilinear((u_trial * v).dx(), *space, *space, *mesh);
     for (GlobalIndex i = 0; i < 4; ++i) {
-        EXPECT_NEAR(out.getVectorEntry(i), expected_vector, 1.0e-12);
+        Real expected_vector = Real{0.0};
         for (GlobalIndex j = 0; j < 4; ++j) {
-            EXPECT_NEAR(out.getMatrixEntry(i, j), expected_matrix, 1.0e-12);
+            EXPECT_NEAR(out.getMatrixEntry(i, j), mass.getMatrixEntry(i, j), 1.0e-12);
+            expected_vector += mass.getMatrixEntry(i, j) * U[static_cast<std::size_t>(j)];
         }
+        EXPECT_NEAR(out.getVectorEntry(i), expected_vector, 1.0e-12);
     }
 }
 
