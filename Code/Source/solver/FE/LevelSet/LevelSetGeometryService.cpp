@@ -4756,6 +4756,23 @@ std::shared_ptr<const interfaces::PlanarMaterialCut> LevelSetGeometryService::st
   const auto comm = activeFESystemCommunicator(*host_.fe_system);
   const auto& mesh = host_.fe_system->meshAccess();
   std::vector<interfaces::PlanarMaterialTriangle> moved;
+  std::exception_ptr failure;
+  try {
+    moved = accepted.mapP1Displacement(mesh, displacement);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  requireCollectivePhasePreparation(failure, comm, "trace accepted material displacement");
+  return stageMaterialImages(accepted, moved);
+}
+
+std::shared_ptr<const interfaces::PlanarMaterialCut> LevelSetGeometryService::stageMaterialImages(
+    const interfaces::PlanarMaterialCut& accepted, std::span<const interfaces::PlanarMaterialTriangle> moved)
+{
+  if (!host_.fe_system)
+    throw std::invalid_argument("staging material requires a registered FE system");
+  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  const auto& mesh = host_.fe_system->meshAccess();
   interfaces::CutInterfaceDomainRequest request;
   std::exception_ptr failure;
   try {
@@ -4768,11 +4785,19 @@ std::shared_ptr<const interfaces::PlanarMaterialCut> LevelSetGeometryService::st
     if (revision == std::numeric_limits<std::uint64_t>::max())
       throw std::overflow_error("carried material exhausted its value revisions");
     ++revision;
-    moved = accepted.mapP1Displacement(mesh, displacement);
+    std::set<std::pair<GlobalIndex, std::uint64_t>> expected, supplied;
+    for (const auto& region : accepted.domain.volumeRegions()) {
+      if (region.side == geometry::CutIntegrationSide::Negative && region.active() && mesh.isOwnedCell(region.parent_cell))
+        expected.emplace(region.parent_cell_global_id, region.stable_id);
+    }
+    for (const auto& triangle : moved)
+      supplied.emplace(triangle.source_parent_global_id, triangle.source_region);
+    if (supplied != expected)
+      throw std::invalid_argument("material images must cover the source owner's active regions");
   } catch (...) {
     failure = std::current_exception();
   }
-  requireCollectivePhasePreparation(failure, comm, "trace accepted material displacement");
+  requireCollectivePhasePreparation(failure, comm, "prepare regional material images");
   const std::array<std::uint64_t, 4> identity{static_cast<std::uint64_t>(request.interface_marker),
                                               accepted.domain.request().source.value_revision,
                                               request.source.value_revision, request.quadrature_policy_key};
