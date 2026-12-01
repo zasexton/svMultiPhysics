@@ -4,7 +4,11 @@
 
 #include <gtest/gtest.h>
 #if SVMP_FE_WITH_MESH
+#include "Assembly/CutIntegrationContext.h"
 #include "Assembly/MeshAccess.h"
+#include "Spaces/H1Space.h"
+#include "Systems/FESystem.h"
+#include "Systems/FunctionalFormEvaluator.h"
 #include "Interfaces/PlanarMaterialCut.h"
 #include "Mesh/Mesh.h"
 #include "Systems/SystemCollectives.h"
@@ -108,6 +112,80 @@ TEST(PlanarMaterialCutMPI, MovesOwnedMaterialAcrossBothOrientationsOfAPartition)
         }
     }
     EXPECT_EQ(departure_owners, (std::set<int>{0, 1}));
+}
+
+TEST(PlanarMaterialCutMPI, RejectsMixedRetryChartsOnTheWetAndEmptyOwners)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two parent owners";
+    // Disjoint rank bounds: the empty owner has neither a source packet nor
+    // a ghost of the wet parent from which to reconstruct a local signature.
+    const auto mesh = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    mesh->build_from_arrays_global_and_partition(2, {0, 0, 1, 0, 0, 1, 3, 0, 4, 0, 3, 1},
+        {0, 3, 6}, {0, 1, 2, 3, 4, 5}, {tri, tri}, svmp::PartitionHint::Cells, 0,
+        {{"partition_method", "block"}});
+    systems::FESystem system(mesh);
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    system.addField({.name = "u", .space = space});
+    system.setup();
+    const auto& access = system.meshAccess();
+    ASSERT_FALSE(systems::collectiveAnyTrue(access.numCells() != 1, comm));
+    const bool wet = access.getCellGlobalId(0) == 0;
+    auto req = materialRequest();
+    req.mesh_geometry_revision = access.geometryRevision();
+    req.mesh_topology_revision = access.topologyRevision();
+    req.ownership_revision = access.ownershipRevision();
+    const auto candidate = [&](Real displacement) {
+        std::vector<PlanarMaterialTriangle> sources;
+        if (wet) {
+            auto& t = sources.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = 7;
+            t.arrival = {{{.25, .125, 0}, {.5, .125, 0}, {.25, .375, 0}}};
+            t.departure = t.arrival;
+            for (auto& x : t.departure)
+                x[0] -= displacement;
+            t.source_coordinates = t.departure;
+            t.interface_edges = {1, 2, 3};
+        }
+        const auto cut = systems::buildDistributedPlanarMaterialCut(req, access, sources, comm);
+        EXPECT_EQ(cut.overlaps.size(), wet ? 1u : 0u);
+        assembly::CutIntegrationContext frozen;
+        frozen.addLevelSetGeometrySnapshot(buildLevelSetGeometrySnapshot(cut.domain, {}, {}, access, {},
+            cut.evaluator, req.generated_domain_id, systems::ownershipCollective(comm)));
+        const auto retained = cut;
+        return frozen.withPlanarMaterialTrajectory(retained, .5, .5);
+    };
+
+    const auto accepted = candidate(.0625);
+    const auto retried = candidate(.125);
+    ASSERT_FALSE(systems::collectiveAnyTrue(
+        accepted->levelSetGeometrySnapshotRevisionForMarker(req.interface_marker) !=
+        retried->levelSetGeometrySnapshotRevisionForMarker(req.interface_marker), comm));
+    // Reconstructing the same original source on a separate attempt is a
+    // legal publication, including when the dry rank supplies that copy.
+    const auto reconstructed = candidate(.0625);
+    system.setCutIntegrationContext(wet ? accepted : reconstructed);
+    system.setCutIntegrationContext(accepted);
+    std::vector<Real> zeros(static_cast<std::size_t>(system.dofHandler().getNumDofs()));
+    systems::SystemStateView state;
+    state.u = zeros;
+    const auto form = forms::FormExpr::meshVelocity().component(0).dCutVolume(
+        req.interface_marker, forms::CutVolumeSide::Negative);
+    const auto integral = [&] {
+        return systems::evaluateFunctionalForms(system, {&form, 1}, state, comm).front().value;
+    };
+    EXPECT_NEAR(integral(), 1. / 256, 1e-14);
+    for (bool retry_on_wet : {true, false}) {
+        EXPECT_THROW(system.setCutIntegrationContext(wet == retry_on_wet ? retried : accepted),
+                     std::exception);
+        EXPECT_EQ(system.cutIntegrationContext(), accepted.get());
+        EXPECT_NEAR(integral(), 1. / 256, 1e-14);
+    }
+    system.setCutIntegrationContext(retried);
+    EXPECT_NEAR(integral(), 1. / 128, 1e-14);
 }
 
 TEST(PlanarMaterialCutMPI, EvaluatesMigratingAffineTrajectoryWithoutSourceHalo)

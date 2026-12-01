@@ -394,6 +394,11 @@ struct CutVolumeMaterialTrajectory {
     std::vector<std::array<std::array<Real, 3>, 3>> velocity_gradients;
 };
 
+struct CutMaterialTrajectoryBinding {
+    Real elapsed{};
+    std::uint64_t source_digest{};
+};
+
 class CutIntegrationContext {
 public:
     /// Build an immutable assembly candidate for the negative side of this frozen cut.
@@ -402,8 +407,13 @@ public:
         const interfaces::PlanarMaterialCut& cut, Real map_elapsed, Real assembly_elapsed) const;
 
     [[nodiscard]] std::optional<Real> materialTrajectoryElapsed(int marker) const noexcept {
-        const auto it = material_trajectory_elapsed_.find(marker);
-        return it == material_trajectory_elapsed_.end() ? std::nullopt : std::optional{it->second};
+        const auto* binding = materialTrajectoryBinding(marker);
+        return binding ? std::optional{binding->elapsed} : std::nullopt;
+    }
+
+    [[nodiscard]] const CutMaterialTrajectoryBinding* materialTrajectoryBinding(int marker) const noexcept {
+        const auto it = material_trajectory_bindings_.find(marker);
+        return it == material_trajectory_bindings_.end() ? nullptr : &it->second;
     }
 
     [[nodiscard]] const CutVolumeMaterialTrajectory* materialTrajectory(std::size_t index) const noexcept {
@@ -446,7 +456,7 @@ public:
     }
 
     void clear() {
-        material_trajectory_elapsed_.clear();
+        material_trajectory_bindings_.clear();
         material_trajectories_.clear();
         field_dof_maps_.reset();
         metadata_.clear();
@@ -3931,7 +3941,7 @@ private:
     std::uint64_t snapshot_validation_epoch_{1u};
     SnapshotCurrencyMemo snapshot_currency_memo_{};
     std::shared_ptr<const CutFieldDofMaps> field_dof_maps_;
-    std::unordered_map<int, Real> material_trajectory_elapsed_;
+    std::unordered_map<int, CutMaterialTrajectoryBinding> material_trajectory_bindings_;
     std::vector<std::shared_ptr<const CutVolumeMaterialTrajectory>> material_trajectories_;
 };
 

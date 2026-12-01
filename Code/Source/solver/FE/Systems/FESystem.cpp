@@ -1008,8 +1008,10 @@ cutIntegrationContextPublicationSignature(
                 has_snapshot
                     ? std::uint8_t{1u}
                     : std::uint8_t{0u});
-            const auto elapsed = cut_context.materialTrajectoryElapsed(marker);
-            mix_real(elapsed.value_or(0.0));
+            const auto* frame = cut_context.materialTrajectoryBinding(marker);
+            mix_real(frame ? frame->elapsed : 0.0);
+            if (frame)
+                mix_u64(frame->source_digest);
             if (has_snapshot) {
                 mix_u64(
                     cut_context

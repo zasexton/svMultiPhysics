@@ -3,6 +3,7 @@
  */
 
 #include "Systems/PlanarMaterialTransport.h"
+#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Assembly/Assembler.h"
 
 #include <algorithm>
@@ -58,16 +59,7 @@ bool intersects(const Box& a, const Box& b)
 constexpr int fixed_words = 34; // source key, 3x3x3 coordinates, three edge ids, exact chart size
 void append(std::vector<std::uint64_t>& words, const PlanarMaterialTriangle& t)
 {
-    words.push_back(static_cast<std::uint64_t>(t.source_parent_global_id));
-    words.push_back(t.source_region);
-    words.push_back(t.source_simplex);
-    for (auto* chart : {&t.source_coordinates, &t.departure, &t.arrival})
-        for (const auto& p : *chart)
-            for (const auto x : p)
-                words.push_back(std::bit_cast<std::uint64_t>(x));
-    words.insert(words.end(), t.interface_edges.begin(), t.interface_edges.end());
-    words.push_back(t.source_chart_words.size());
-    words.insert(words.end(), t.source_chart_words.begin(), t.source_chart_words.end());
+    interfaces::detail::forEachSourceWord(t, [&](std::uint64_t word) { words.push_back(word); });
 }
 PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& record)
 {
@@ -130,6 +122,12 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     if (!comm.isParallel())
         return interfaces::buildPlanarMaterialCut(std::move(request), mesh, owned);
 #if FE_HAS_MPI
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    // Reduce original owned sources once, before routing can replicate them or
+    // drop an image that misses a receiver. Dry receivers take the same identity.
+    const auto owned_digest = Builder::sourceDigest(owned);
+    std::uint64_t source_digest = 0;
+    MPI_Allreduce(&owned_digest, &source_digest, 1, MPI_UINT64_T, MPI_SUM, comm.native());
     Box local = emptyBox();
     std::vector<Box> destinations;
     std::optional<WireBuffer> send, recv;
@@ -181,7 +179,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
             while (!records.empty())
                 visible.push_back(unpack(records));
         }
-        result.emplace(interfaces::buildPlanarMaterialCut(std::move(request), mesh, visible));
+        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest));
     });
     return std::move(*result);
 #else

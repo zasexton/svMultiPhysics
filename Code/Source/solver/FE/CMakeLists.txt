@@ -903,6 +903,7 @@ set(FE_GEOMETRY_HEADERS
     Interfaces/LevelSetInterfaceGeometryWriter.h
     Interfaces/LevelSetInterfaceBuilder.h
     Interfaces/PlanarMaterialCut.h
+    Interfaces/detail/PlanarMaterialCutBuilder.h
     Interfaces/LevelSetInterfaceDomain.h
     Interfaces/detail/ProducerArithmeticAssessment.h
     Geometry/FrameAwareTransform.h

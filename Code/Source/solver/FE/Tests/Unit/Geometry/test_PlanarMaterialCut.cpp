@@ -141,6 +141,8 @@ TEST(PlanarMaterialCut, TrajectoryQuadratureResolvesBothAffineMapsOfAFullWetPare
     std::array sources{material({a, b, old_split}, 11), material({a, old_split, c}, 12)};
     sources[0].arrival[2] = sources[1].arrival[1] = split;
     auto cut = I::buildPlanarMaterialCut(request(), mesh, sources);
+    std::reverse(sources.begin(), sources.end());
+    EXPECT_EQ(cut.trajectorySourceDigest(), I::buildPlanarMaterialCut(request(), mesh, sources).trajectorySourceDigest());
     ASSERT_EQ(cut.overlaps.size(), 2u);
     ASSERT_EQ(cut.overlaps[0].target_region, cut.overlaps[1].target_region);
     std::reverse(cut.overlaps.begin(), cut.overlaps.end());
@@ -220,6 +222,15 @@ TEST(PlanarMaterialCut, TrajectoryQuadratureUsesTheExactImageWhenItsRoundedChart
         EXPECT_EQ(x[0], .5);
     ASSERT_FALSE(moved.front().source_chart_words.empty());
     const auto cut = I::buildPlanarMaterialCut(request(), mesh, moved);
+    const auto wider = accepted.mapP1Displacement(mesh, [](const auto&) {
+        return Triangle{{{.5, 0, 0}, {std::nextafter(std::nextafter(-.5, 0.), 0.), 0, 0}, {.5, 0, 0}}};
+    });
+    ASSERT_EQ(wider.size(), 1u);
+    EXPECT_EQ(wider.front().arrival, moved.front().arrival);
+    EXPECT_EQ(wider.front().departure, moved.front().departure);
+    EXPECT_EQ(wider.front().source_coordinates, moved.front().source_coordinates);
+    EXPECT_NE(wider.front().source_chart_words, moved.front().source_chart_words);
+    EXPECT_NE(cut.trajectorySourceDigest(), I::buildPlanarMaterialCut(request(), mesh, wider).trajectorySourceDigest());
     const auto rules = cut.trajectoryQuadrature(1., 1.);
     ASSERT_EQ(rules.size(), 1u);
     double old_measure = 0, new_measure = 0;

@@ -58,7 +58,7 @@ std::shared_ptr<const CutIntegrationContext> CutIntegrationContext::withPlanarMa
         }
         candidate->material_trajectories_[index] = std::move(frame);
     }
-    candidate->material_trajectory_elapsed_[marker] = map_elapsed;
+    candidate->material_trajectory_bindings_[marker] = {map_elapsed, cut.trajectorySourceDigest()};
     candidate->markModified();
     return candidate;
 }
