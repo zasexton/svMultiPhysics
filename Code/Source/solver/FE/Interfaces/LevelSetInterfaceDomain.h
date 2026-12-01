@@ -725,6 +725,8 @@ struct CutInterfaceVolumeRegion {
 struct CutInterfaceVolumeIncidence {
     std::uint64_t negative{0};
     std::uint64_t positive{0};
+    friend bool operator==(const CutInterfaceVolumeIncidence&,
+                           const CutInterfaceVolumeIncidence&) = default;
 };
 
 struct CutInterfaceFragment {

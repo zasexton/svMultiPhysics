@@ -2205,11 +2205,11 @@ template <std::size_t N>
 
 // The comparisons name every field; these sizes make a new field fail to
 // compile until it is compared too.
-static_assert(sizeof(interfaces::CutInterfaceVertex) == 64u);
+static_assert(sizeof(interfaces::CutInterfaceVertex) == 72u);
 static_assert(sizeof(interfaces::CutInterfaceQuadraturePoint) == 104u);
-static_assert(sizeof(interfaces::CutInterfaceReferenceSimplex) == 152u);
+static_assert(sizeof(interfaces::CutInterfaceReferenceSimplex) == 160u);
 static_assert(sizeof(geometry::CutQuadraturePoint) == 152u);
-static_assert(sizeof(interfaces::CutInterfaceFragment) == 432u);
+static_assert(sizeof(interfaces::CutInterfaceFragment) == 456u);
 static_assert(sizeof(interfaces::CutInterfaceVolumeRegion) == 304u);
 static_assert(sizeof(GeneratedInterfaceCellDiagnostics) == 144u);
 
@@ -2219,6 +2219,7 @@ static_assert(sizeof(GeneratedInterfaceCellDiagnostics) == 144u);
     return sameBits(a.point, b.point) &&
            sameBits(a.parent_coordinate, b.parent_coordinate) &&
            sameBits(a.level_set_value, b.level_set_value) &&
+           a.parent_facet_mask == b.parent_facet_mask &&
            a.stable_id == b.stable_id;
 }
 
@@ -2251,6 +2252,7 @@ static_assert(sizeof(GeneratedInterfaceCellDiagnostics) == 144u);
     const interfaces::CutInterfaceReferenceSimplex& b) noexcept
 {
     if (a.vertex_count != b.vertex_count ||
+        a.parent_facet_masks != b.parent_facet_masks ||
         a.has_represented_signed_values != b.has_represented_signed_values ||
         !sameBits(a.represented_signed_values, b.represented_signed_values) ||
         !sameBits(a.measure_scale, b.measure_scale)) {
@@ -2289,6 +2291,7 @@ template <typename T, typename Same>
            a.parent_cell_global_id == b.parent_cell_global_id &&
            a.owner_rank == b.owner_rank &&
            a.local_fragment_index == b.local_fragment_index &&
+           a.volume_incidence == b.volume_incidence &&
            a.stable_id == b.stable_id && a.kind == b.kind &&
            a.degeneracy == b.degeneracy && a.minus_side == b.minus_side &&
            a.plus_side == b.plus_side && sameBits(a.normal, b.normal) &&
