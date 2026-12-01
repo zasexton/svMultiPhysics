@@ -98,6 +98,65 @@ TEST(PlanarMaterialP1VertexTrace, RejectsStaleOrMissingSourcesAndAWrongFrozenLay
                                                 mesh, {}, 4).empty());
 }
 
+TEST(PlanarMaterialP1VertexTrace, UsesAnIteratedSparseReceivingParent)
+{
+    forms::test::SingleTriangleMeshAccess mesh(7);
+    const auto t = patch(3, {{{.125, .25, 0}, {.5, .125, 0}, {.125, .375, 0}}});
+    const auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, {&t, 1});
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh);
+    ASSERT_FALSE(mesh.cellIdsAreDense());
+    ASSERT_EQ(mesh.numCells(), 1);
+    const std::array<Real, 3> x{0, 1, 0};
+    EXPECT_EQ(samplePlanarMaterialP1Vertices({&t, 1}, cut, layout, mesh, x, 1),
+              (std::vector<Real>{.125, .5, .125}));
+    forms::test::SingleTriangleMeshAccess renumbered(8);
+    EXPECT_THROW((void)samplePlanarMaterialP1Vertices({&t, 1}, cut, layout, renumbered, x, 1), std::exception);
+}
+
+TEST(PlanarMaterialP1VertexTrace, BindsTheOrderedReceivingVerticesAndPhysicalCoordinates)
+{
+    forms::test::SingleTriangleMeshAccess native, swapped(0, {0, 2, 1});
+    forms::test::SingleTriangleMeshAccess shifted(0, {0, 1, 2}, {{{0, 0, 0}, {2, 0, 0}, {0, 1, 0}}});
+    // ordered physical coordinates match the producer but the vertex identities do not
+    forms::test::SingleTriangleMeshAccess relabeled(0, {0, 2, 1}, {{{0, 0, 0}, {0, 1, 0}, {1, 0, 0}}});
+    const auto t = patch(3, {{{.125, .25, 0}, {.5, .125, 0}, {.125, .375, 0}}});
+    const auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), native, {&t, 1});
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut, native);
+    const std::array<Real, 3> x{0, 1, 0};
+    ASSERT_FALSE(native.revisionTrackingAvailable());
+    for (const auto* other : {&swapped, &shifted, &relabeled}) {
+        try {
+            const auto rebound = dofs::buildPlanarMaterialP1Layout(cut, *other);
+            const auto values = samplePlanarMaterialP1Vertices({&t, 1}, cut, rebound, *other, x, 1);
+            ADD_FAILURE() << "a changed chart supplied the x field " << ::testing::PrintToString(values);
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("chart"), std::string::npos) << e.what();
+        }
+        EXPECT_THROW((void)samplePlanarMaterialP1Vertices({&t, 1}, cut, layout, *other, x, 1), std::exception);
+    }
+}
+
+TEST(PlanarMaterialP1VertexTrace, SamplesOnlyTheFrozenIncidencesWhenProjectionRecordsChange)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    const auto left = patch(3, {{{.125, .25, 0}, {.25, .125, 0}, {.125, .375, 0}}});
+    const auto right = patch(4, {{{.5, .125, 0}, {.75, .125, 0}, {.5, .25, 0}}});
+    const std::array owned{left, right};
+    auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, owned);
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh);
+    ASSERT_EQ(cut.overlaps.size(), 2u);
+    std::reverse(cut.overlaps.begin(), cut.overlaps.end());
+    cut.validateRegisteredOverlaps();
+    std::vector<Real> x;
+    for (GlobalIndex row = 0; row < layout.numRows(); ++row)
+        x.push_back(layout.key(row).vertex_global_id == 1);
+    const std::vector<Real> expected{.125, .25, .125, .5, .75, .5};
+    EXPECT_EQ(samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1), expected);
+    cut.overlaps.clear();
+    EXPECT_THROW(cut.validateRegisteredOverlaps(), std::exception);
+    EXPECT_EQ(samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1), expected);
+}
+
 TEST(PlanarMaterialP1VertexTrace, RejectsAnOutsideVertexEvenWhenItRoundsOntoTheReceivingFace)
 {
     forms::test::SingleTriangleMeshAccess mesh;

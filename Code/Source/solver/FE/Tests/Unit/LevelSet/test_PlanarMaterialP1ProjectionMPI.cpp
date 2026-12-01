@@ -14,10 +14,10 @@ namespace svmp::FE::systems
 {
 namespace
 {
-std::shared_ptr<svmp::Mesh> projectedSquare(int halo, int rank)
+std::shared_ptr<svmp::Mesh> projectedSquare(int halo, int rank, Real top_right_x = 1.)
 {
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
-    const std::vector<Real> points{0, 0, 1, 0, 0, 1, 1, 1};
+    const std::vector<Real> points{0, 0, 1, 0, 0, 1, top_right_x, 1};
     if (!halo) {
         auto native = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
         native->build_from_arrays_global_and_partition(2, points, {0, 3, 6}, {0, 1, 2, 1, 3, 2},
@@ -181,6 +181,51 @@ TEST(PlanarMaterialP1ProjectionMPI, AffineFieldsCrossFromAnOwnerIntoAnEmptyNeigh
     }
 }
 #endif
+
+TEST(PlanarMaterialP1VertexTraceMPI, RejectsMixedReceivingChartsWithTheSameSourcesAndRowCount)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two triangle owners";
+    auto square = projectedSquare(0, comm.rank());
+    auto stretched = projectedSquare(0, comm.rank(), 2.);
+    assembly::MeshAccess mesh_a(*square), mesh_b(*stretched);
+    const bool publishes = mesh_a.getCellGlobalId(0) == 0;
+    std::vector<interfaces::PlanarMaterialTriangle> owned;
+    if (publishes) {
+        auto& t = owned.emplace_back();
+        t.source_parent_global_id = 0;
+        t.source_region = 71;
+        t.source_simplex = 17;
+        t.source_coordinates = t.departure = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .3125, 0}}};
+        t.arrival = {{{.75, .75, 0}, {.875, .75, 0}, {.75, .875, 0}}};
+        t.interface_edges = {31, 32, 33};
+    }
+    // Only the receiving parent changes shape. Both coherent distributed stages use
+    // the same source, request, field bits, row identities and dry source owner.
+    const auto a = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh_a, owned, comm);
+    const auto b = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh_b, owned, comm);
+    const auto rows_a = dofs::buildPlanarMaterialP1Layout(a, mesh_a, comm);
+    const auto rows_b = dofs::buildPlanarMaterialP1Layout(b, mesh_b, comm);
+    ASSERT_FALSE(collectiveAnyTrue(a.trajectorySourceDigest() != b.trajectorySourceDigest() ||
+                                   rows_a.numRows() != 3 || rows_b.numRows() != 3, comm));
+    const std::array<Real, 3> field{0, 0, 1};
+    const auto f_a = samplePlanarMaterialP1Vertices(owned, a, rows_a, mesh_a, field, 1, comm);
+    const auto f_b = samplePlanarMaterialP1Vertices(owned, b, rows_b, mesh_b, field, 1, comm);
+    if (publishes) {
+        EXPECT_EQ(f_a, (std::vector<Real>{.5, .625, .625}));
+        EXPECT_EQ(f_b, (std::vector<Real>{.25, .3125, .3125}));
+    }
+    EXPECT_THROW((void)samplePlanarMaterialP1Vertices(owned, publishes ? a : b, publishes ? rows_a : rows_b,
+        publishes ? mesh_a : mesh_b, field, 1, comm), std::exception);
+
+    auto order_four = projectionRequest(5);
+    order_four.volume_quadrature_order = 4;
+    const auto four = buildDistributedPlanarMaterialCut(order_four, mesh_a, owned, comm);
+    const auto rows_four = dofs::buildPlanarMaterialP1Layout(four, mesh_a, comm);
+    EXPECT_THROW((void)samplePlanarMaterialP1Vertices(owned, publishes ? a : four, publishes ? rows_a : rows_four,
+        mesh_a, field, 1, comm), std::exception);
+}
 
 TEST(PlanarMaterialP1VertexTraceMPI, ReturnsTheReceivingTraceToTheOriginalOwner)
 {

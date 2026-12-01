@@ -14,6 +14,8 @@ namespace svmp::FE::systems
 /// produced arriving, in any triangle order, and the layout built from that cut. On every
 /// rank coefficients[row * channels + channel] holds the same finite receiving field.
 /// The local result index is (triangle * 3 + original_vertex) * channels + channel.
+/// Source and receiving charts come from the immutable cut producer. Reordering
+/// or consuming the public mass-transfer overlaps does not change these samples.
 /// A vertex without a unique positive-area incident material trace raises an error.
 /// The replicated input and global result are each limited to 2^22 scalar entries.
 /// All receiving owners together may emit 2^23 64-bit words of exact nonzero weights.

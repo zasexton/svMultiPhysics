@@ -42,6 +42,9 @@ class PlanarMaterialP1Layout
     /// True for the frozen local producer from which these regional rows were built.
     [[nodiscard]] bool matchesCut(const interfaces::PlanarMaterialCut& cut) const;
 
+    /// Distributed owner charts and connected regional numbering from the layout build.
+    [[nodiscard]] std::uint64_t receivingChartDigest() const noexcept { return receiving_chart_digest_; }
+
     /// Incident wet regions on each locally visible (global parent, local facet).
     /// Only a positive-length trace contributes to an exterior condition.
     [[nodiscard]] const LinearEdgeTraces& edgeTraces() const noexcept { return edge_traces_; }
@@ -80,6 +83,7 @@ class PlanarMaterialP1Layout
     std::vector<int> owners_;
     LinearEdgeTraces edge_traces_;
     std::weak_ptr<const void> producer_;
+    std::uint64_t receiving_chart_digest_{};
     friend PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut&,
                                                               const assembly::IMeshAccess&,
                                                               const systems::CollectiveCommunicator&);

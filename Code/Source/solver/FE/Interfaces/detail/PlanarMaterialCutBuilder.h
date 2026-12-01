@@ -33,6 +33,31 @@ void forEachSourceWord(const PlanarMaterialTriangle& t, Emit emit)
         emit(word);
 }
 
+// Content digest of an ordered word sequence. Keep the established trajectory
+// signature byte order and finalization for transport, chart and layout records.
+class PlanarMaterialWordDigest {
+  public:
+    void append(std::uint64_t word)
+    {
+        for (unsigned i = 0; i < 8; ++i) {
+            hash_ ^= word & 0xffu;
+            hash_ *= 1099511628211ull;
+            word >>= 8;
+        }
+    }
+    [[nodiscard]] std::uint64_t value() const
+    {
+        auto h = hash_;
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53ull;
+        return h ^ (h >> 33);
+    }
+  private:
+    std::uint64_t hash_{14695981039346656037ull};
+};
+
 struct PlanarMaterialSourceId {
     GlobalIndex parent;
     std::uint64_t region;
@@ -48,7 +73,12 @@ inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
 
 struct PlanarMaterialCutBuilder {
     using SourceSignatures = std::map<PlanarMaterialSourceId, std::uint64_t>;
-    using VertexRows = std::function<std::array<GlobalIndex, 3>(MeshIndex, GlobalIndex, std::uint64_t)>;
+    using VertexRows = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
+    /// Verify the mesh charts used to build this layout and return the signature
+    /// of the wet owner charts for the existing layout ownership exchange.
+    static std::uint64_t validateLayoutCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh);
+    /// Check only charts with retained owner vertex incidences during sampling.
+    static void validateVertexCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh);
     static std::shared_ptr<const void> producer(const PlanarMaterialCut& cut);
     static const SourceSignatures& ownedSources(const PlanarMaterialCut& cut);
     /// One record per exact original vertex incident on a positive-area owner piece.

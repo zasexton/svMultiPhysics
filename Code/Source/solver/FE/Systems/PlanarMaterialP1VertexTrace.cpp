@@ -139,13 +139,17 @@ std::vector<Real> samplePlanarMaterialP1Vertices(
             for (const auto& entry : registered)
                 if (!sources.contains(entry.first))
                     throw std::invalid_argument("missing " + entry.first.description());
-        cut.validateRegisteredOverlaps();
+        Builder::validateVertexCharts(cut, mesh);
         if (comm.isParallel()) {
             const interfaces::GeneratedInterfaceMarkerKey key{r.source, r.generated_domain_id, r.isovalue,
                                                               r.interface_marker};
             const auto domain = key.stableKey();
-            identity = {rows, channels, cut.trajectorySourceDigest(), r.source.layout_revision, r.source.value_revision,
-                        r.quadrature_policy_key, static_cast<std::uint64_t>(r.interface_marker)};
+            identity = {rows, channels, cut.trajectorySourceDigest(), target.receivingChartDigest(),
+                        r.source.layout_revision, r.source.value_revision,
+                        r.quadrature_policy_key, static_cast<std::uint64_t>(r.interface_marker),
+                        static_cast<std::uint64_t>(r.resolvedInterfaceQuadratureOrder()),
+                        static_cast<std::uint64_t>(r.resolvedVolumeQuadratureOrder()),
+                        static_cast<std::uint64_t>(r.resolvedClippedVolumeQuadratureOrder())};
             identity.insert(identity.end(), domain.begin(), domain.end());
         }
     });
@@ -155,11 +159,8 @@ std::vector<Real> samplePlanarMaterialP1Vertices(
         throw std::length_error("material vertex trace exceeds its global result size limit");
     checkCoefficients(coefficients, comm);
     collectively(comm, [&] {
-        const auto rows = [&](MeshIndex local_parent, GlobalIndex global, std::uint64_t region) {
-            if (local_parent < 0 || local_parent >= mesh.numCells() || !mesh.isOwnedCell(local_parent) ||
-                mesh.getCellGlobalId(local_parent) != global || mesh.getCellOwnerRank(local_parent) != comm.rank())
-                throw std::invalid_argument("stale receiving material vertex parent " + std::to_string(global));
-            return target.ownerVolumeRows(global, region);
+        const auto rows = [&](GlobalIndex parent, std::uint64_t region) {
+            return target.ownerVolumeRows(parent, region);
         };
         local = Builder::ownedVertexStencils(cut, rows, word_limit);
     });

@@ -5,6 +5,9 @@
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 
 #include "Assembly/Assembler.h"
+#if SVMP_FE_WITH_MESH
+#include "Assembly/MeshAccess.h"
+#endif
 #include "Interfaces/LevelSetInterfaceBuilder.h"
 #include "Quadrature/QuadratureFactory.h"
 
@@ -653,6 +656,62 @@ struct TrajectoryPiece {
     long double old_area, new_area;
 };
 
+struct ParentChart {
+    GlobalIndex global;
+    int owner;
+    std::array<GlobalIndex, 3> vertices;
+    PlanarTriangleCoordinates coordinates;
+    bool operator==(const ParentChart&) const = default;
+
+    std::uint64_t digest() const
+    {
+        detail::PlanarMaterialWordDigest content;
+        content.append(static_cast<std::uint64_t>(global));
+        content.append(static_cast<std::uint64_t>(owner));
+        for (std::size_t j = 0; j < 3; ++j) {
+            content.append(static_cast<std::uint64_t>(vertices[j]));
+            for (const auto x : coordinates[j])
+                content.append(std::bit_cast<std::uint64_t>(x == 0 ? Real{0} : x));
+        }
+        return content.value();
+    }
+};
+
+std::array<GlobalIndex, 3> chartVertices(const assembly::IMeshAccess& mesh, std::array<GlobalIndex, 3> nodes)
+{
+#if SVMP_FE_WITH_MESH
+    if (const auto* native = dynamic_cast<const assembly::MeshAccess*>(&mesh))
+        for (auto& node : nodes)
+            node = native->vertexGlobalId(node);
+#else
+    (void)mesh;
+#endif
+    return nodes;
+}
+
+ParentChart producerChart(const Parent& parent, const assembly::IMeshAccess& mesh)
+{
+    ParentChart chart{parent.global, parent.owner, chartVertices(mesh, parent.nodes), {}};
+    for (std::size_t i = 0; i < 3; ++i) {
+        chart.coordinates[i] = rounded(parent.physical[i]);
+        chart.coordinates[i][2] = parent.elevation;
+    }
+    return chart;
+}
+
+ParentChart currentChart(const assembly::IMeshAccess& mesh, MeshIndex cell)
+{
+    std::vector<GlobalIndex> nodes;
+    std::vector<Point> coordinates;
+    mesh.getCellNodes(cell, nodes);
+    mesh.getCellCoordinates(cell, coordinates);
+    if (mesh.getCellType(cell) != ElementType::Triangle3 || nodes.size() != 3 || coordinates.size() != 3)
+        throw std::invalid_argument("invalid planar receiving parent chart");
+    return {mesh.getCellGlobalId(cell), mesh.getCellOwnerRank(cell),
+            chartVertices(mesh, {nodes[0], nodes[1], nodes[2]}),
+            {coordinates[0], coordinates[1], coordinates[2]}};
+}
+
 // Indices into the exact owned wet polygon already retained for region operations.
 struct OriginalVertex {
     detail::PlanarMaterialSourceId source;
@@ -1015,6 +1074,9 @@ struct PlanarMaterialCut::Storage {
     LevelSetInterfaceDomain registered_domain;
     RepresentedDomain cells;
     std::vector<OriginalVertex> original_vertices;
+    std::map<MeshIndex, ParentChart> owned_vertex_charts;
+    std::uint64_t visible_chart_digest{};
+    std::size_t visible_wet_parents{};
     std::vector<PlanarMaterialOverlap> registered_overlaps;
 };
 
@@ -1035,6 +1097,63 @@ detail::PlanarMaterialCutBuilder::ownedSources(const PlanarMaterialCut& cut)
     return cut.geometry_->owned_sources;
 }
 
+std::uint64_t detail::PlanarMaterialCutBuilder::validateLayoutCharts(const PlanarMaterialCut& cut,
+                                                                     const assembly::IMeshAccess& mesh)
+{
+    if (!cut.matchesTrajectoryDomain(cut.domain))
+        throw std::invalid_argument("planar P1 layout requires the frozen receiving domain");
+    const auto& geometry = *cut.geometry_;
+    std::uint64_t visible = 0, owned = 0;
+    std::size_t count = 0;
+    mesh.forEachCell([&](GlobalIndex cell) {
+        const auto local = static_cast<MeshIndex>(cell);
+        const auto it = geometry.cells.find(local);
+        if (it == geometry.cells.end() || it->second.regions.empty())
+            return;
+        const auto chart = currentChart(mesh, local);
+        const auto retained = geometry.owned_vertex_charts.find(local);
+        if (retained != geometry.owned_vertex_charts.end() && retained->second != chart)
+            throw std::invalid_argument("stale receiving material chart on parent " + std::to_string(chart.global));
+        const auto signature = chart.digest();
+        visible += signature;
+        if (it->second.owned)
+            owned += signature;
+        ++count;
+    });
+    if (count != geometry.visible_wet_parents || visible != geometry.visible_chart_digest)
+        throw std::invalid_argument("planar P1 layout mesh differs from the frozen receiving charts");
+    return owned;
+}
+
+void detail::PlanarMaterialCutBuilder::validateVertexCharts(const PlanarMaterialCut& cut,
+                                                            const assembly::IMeshAccess& mesh)
+{
+    const auto& charts = cut.geometry_->owned_vertex_charts;
+    const auto check = [&](MeshIndex local, const ParentChart& expected) {
+        if (!mesh.isOwnedCell(local) || currentChart(mesh, local) != expected)
+            throw std::invalid_argument("stale receiving material chart on parent " + std::to_string(expected.global));
+    };
+    if (mesh.cellIdsAreDense()) {
+        for (const auto& [local, chart] : charts) {
+            if (local < 0 || local >= mesh.numCells())
+                throw std::invalid_argument("missing receiving material parent " + std::to_string(chart.global));
+            check(local, chart);
+        }
+    } else if (!charts.empty()) {
+        std::set<MeshIndex> found;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            const auto it = charts.find(static_cast<MeshIndex>(cell));
+            if (it != charts.end()) {
+                check(it->first, it->second);
+                found.insert(it->first);
+            }
+        });
+        for (const auto& [local, chart] : charts)
+            if (!found.contains(local))
+                throw std::invalid_argument("missing receiving material parent " + std::to_string(chart.global));
+    }
+}
+
 std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedVertexStencils(
     const PlanarMaterialCut& cut, const VertexRows& rows, std::size_t word_limit)
 {
@@ -1049,7 +1168,7 @@ std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedVertexStencils
         const auto& cell = geometry.cells.at(hit.parent);
         const auto& x = cell.material[hit.polygon][hit.corner];
         const std::array<Rational, 3> basis{1 - x.x - x.y, x.x, x.y};
-        const auto indices = rows(hit.parent, hit.parent_global, cell.regions[hit.polygon]);
+        const auto indices = rows(hit.parent_global, cell.regions[hit.polygon]);
         std::array<std::size_t, 3> order{0, 1, 2};
         std::sort(order.begin(), order.end(), [&](auto a, auto b) { return indices[a] < indices[b]; });
         for (const auto i : order) {
@@ -1864,20 +1983,9 @@ std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const Pla
 {
     std::uint64_t sum = 0;
     for (const auto& t : owned) {
-        // FNV-1a in low-byte-first order, followed by the MurmurHash3 64-bit finalizer.
-        std::uint64_t h = 14695981039346656037ull;
-        forEachSourceWord(t, [&](std::uint64_t word) {
-            for (unsigned i = 0; i < 8; ++i) {
-                h ^= word & 0xffu;
-                h *= 1099511628211ull;
-                word >>= 8;
-            }
-        });
-        h ^= h >> 33;
-        h *= 0xff51afd7ed558ccdull;
-        h ^= h >> 33;
-        h *= 0xc4ceb9fe1a85ec53ull;
-        const auto digest = h ^ (h >> 33);
+        PlanarMaterialWordDigest content;
+        forEachSourceWord(t, [&](std::uint64_t word) { content.append(word); });
+        const auto digest = content.value();
         if (signatures && !signatures->emplace(sourceId(t), digest).second)
             throw std::invalid_argument("duplicate " + sourceId(t).description());
         sum += digest;
@@ -1993,8 +2101,16 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
             candidates.insert(by_x[next++]);
         }
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
-        appendCell(result, represented->cells[parent.local], parent, sources, candidates, *rule,
-                   represented->original_vertices);
+        auto& cell = represented->cells[parent.local];
+        const auto prior_hits = represented->original_vertices.size();
+        appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices);
+        if (!cell.regions.empty()) {
+            const auto chart = producerChart(parent, mesh);
+            represented->visible_chart_digest += chart.digest();
+            ++represented->visible_wet_parents;
+            if (represented->original_vertices.size() != prior_hits)
+                represented->owned_vertex_charts.emplace(parent.local, chart);
+        }
     }
     represented->source_digest = source_digest;
     represented->owned_sources = std::move(owned_sources);
