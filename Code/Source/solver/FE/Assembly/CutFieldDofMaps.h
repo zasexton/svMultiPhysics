@@ -4,6 +4,7 @@
 #pragma once
 
 #include "Dofs/DofHandler.h"
+#include "Dofs/FieldDofMap.h"
 
 #include <cstdint>
 #include <map>
@@ -30,16 +31,19 @@ class CutFieldDofMaps
     struct FieldBinding {
         std::shared_ptr<const dofs::DofHandler> handler;
         LocalIndex components;
+        std::optional<dofs::FieldLayout> component_layout;
+        /// Fields built on this same scalar support can share backend nodes.
+        std::shared_ptr<const void> scalar_support;
         bool operator==(const FieldBinding&) const = default;
     };
 
     /// Bind a registered FE field to its already prepared cell and rule maps.
-    void bindField(FieldId id, std::shared_ptr<const dofs::DofHandler> handler, LocalIndex components)
+    void bindField(FieldId id, FieldBinding binding)
     {
-        if (id == INVALID_FIELD_ID || components <= 0 || !handler || !handler->isFinalized() ||
-            !contains(&handler->getDofMap()))
+        if (id == INVALID_FIELD_ID || binding.components == 0 || !binding.handler ||
+            !binding.handler->isFinalized() || !contains(&binding.handler->getDofMap()))
             throw std::invalid_argument("cut field binding requires its registered, finalized handler");
-        if (!bindings_.emplace(id, FieldBinding{std::move(handler), components}).second)
+        if (!bindings_.emplace(id, std::move(binding)).second)
             throw std::invalid_argument("cut field ID already bound");
     }
 

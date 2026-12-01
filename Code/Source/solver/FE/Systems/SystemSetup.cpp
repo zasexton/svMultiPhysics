@@ -1834,12 +1834,6 @@ constexpr std::uint64_t kSfcMaxCoord = (1ULL << kSfcBits) - 1ULL;
                                                                            : dofs::SpatialCurveType::Morton)
             : dof_options.spatial_curve;
 
-    enum class NodeLayout { Block, Interleaved };
-    // Decode per-field node/component indices using the actual monolithic field-map layout
-    // (which may differ from dof_options.numbering when default spatial locality ordering is enabled).
-    const NodeLayout node_layout =
-        (field_map.layout() == dofs::FieldLayout::Block) ? NodeLayout::Block : NodeLayout::Interleaved;
-
     const auto& part = dof_handler.getPartition();
     const auto owned_size = part.localOwnedSize();
     // Representative field/component used to identify node ownership. Prefer the field with the
@@ -1915,7 +1909,7 @@ constexpr std::uint64_t kSfcMaxCoord = (1ULL << kSfcBits) - 1ULL;
         if (local_dof < 0 || local_dof >= field.n_dofs || field.n_components <= 0) {
             return std::nullopt;
         }
-        if (node_layout == NodeLayout::Interleaved) {
+        if (field.component_layout.value_or(field_map.layout()) != dofs::FieldLayout::Block) {
             const auto c = static_cast<LocalIndex>(local_dof % field.n_components);
             const auto node = local_dof / field.n_components;
             return std::make_pair(node, c);
@@ -3757,6 +3751,12 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                                           n_dofs_field / n_components);
             }
         }
+        if (setup_cut_field_maps_) {
+            const auto& bindings = setup_cut_field_maps_->bindings();
+            const auto it = bindings.find(rec.id);
+            if (it != bindings.end() && it->second.component_layout)
+                field_map_.setComponentLayout(field_map_.numFields() - 1, *it->second.component_layout);
+        }
     }
     field_map_.finalize();
     block_map_.reset();
@@ -5001,7 +5001,26 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
     int mpi_initialized_dof_map = 0;
     MPI_Initialized(&mpi_initialized_dof_map);
     if (mpi_initialized_dof_map) {
-        backend_map = tryBuildNodalInterleavedDofMap(dof_handler_, field_map_, meshAccess(), opts.dof_options);
+        const dofs::FieldDofMap* backend_fields = &field_map_;
+        dofs::FieldDofMap scalar_rows;
+        if (setup_cut_field_maps_ && !setup_cut_field_maps_->bindings().empty()) {
+            const auto& bindings = setup_cut_field_maps_->bindings();
+            const auto& support = bindings.begin()->second.scalar_support;
+            // A uniform backend block can group u and p when they share the same
+            // scalar supports. An additional background field needs different
+            // nodes, even when its DOF count happens to match.
+            const bool mixed_supports = bindings.size() != field_map_.numFields() || !support ||
+                                        std::any_of(bindings.begin(), bindings.end(), [&](const auto& pair) {
+                                            return pair.second.scalar_support != support;
+                                        });
+            if (collectiveAnyTrue(mixed_supports, CollectiveCommunicator(opts.dof_options.mpi_comm))) {
+                scalar_rows.addScalarField("algebraic row", dof_handler_.getNumDofs());
+                scalar_rows.finalize();
+                backend_fields = &scalar_rows;
+            }
+        }
+        backend_map =
+            tryBuildNodalInterleavedDofMap(dof_handler_, *backend_fields, meshAccess(), opts.dof_options);
     }
 #endif
 

@@ -1331,6 +1331,7 @@ cutIntegrationContextPublicationSignature(
         for (const auto& [id, binding] : fields) {
             mix_u64(id);
             mix_signed(binding.components);
+            mix_signed(binding.component_layout ? static_cast<int>(*binding.component_layout) : -1);
             mix_signed(binding.handler->getNumDofs());
         }
     }

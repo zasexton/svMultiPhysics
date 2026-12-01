@@ -61,6 +61,8 @@ enum class FieldComponentDofLayout : std::uint8_t {
     VectorBasis
 };
 
+enum class FieldLayout : std::uint8_t;
+
 /**
  * @brief Field descriptor for multi-field systems
  */
@@ -71,6 +73,8 @@ struct FieldDescriptor {
     GlobalIndex n_dofs{0};              ///< Total DOFs for this field
     int block_index{0};                 ///< Block index in block systems
     FieldComponentDofLayout component_dof_layout{FieldComponentDofLayout::ComponentWise};
+    /// Prepared fields may have a different within-field component order.
+    std::optional<FieldLayout> component_layout{};
 
     // Function space information
     std::string space_type;             ///< Type of function space (e.g., "Lagrange")
@@ -186,6 +190,8 @@ public:
      * @throws FEException if already finalized
      */
     void setLayout(FieldLayout layout);
+
+    void setComponentLayout(std::size_t field, FieldLayout layout);
 
     /**
      * @brief Finalize the field DOF map
