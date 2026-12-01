@@ -1,0 +1,223 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+#include "PlanarMaterialFlowStep.h"
+#include "PlanarMaterialFlowHistory.h"
+#include "FE/Interfaces/PlanarMaterialCut.h"
+#include "FE/LevelSet/LevelSetGeometryService.h"
+#include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialP1VertexTrace.h"
+#include "FE/TimeStepping/TimeSteppingUtils.h"
+#include <bit>
+#include <cmath>
+
+namespace svmp::Physics::formulations::navier_stokes::free_surface {
+namespace {
+namespace ts = FE::timestepping;
+using FE::Real;
+using FE::dofs::PlanarMaterialP1Layout;
+using FE::interfaces::PlanarMaterialCut;
+using FE::interfaces::PlanarMaterialTriangle;
+using FE::interfaces::PlanarTriangleCoordinates;
+using FE::systems::CollectiveCommunicator;
+
+template<class F>
+void prepareCollectively(const CollectiveCommunicator& comm, const char* phase, F&& prepare)
+{
+    std::exception_ptr failure;
+    try { prepare(); } catch (...) { failure = std::current_exception(); }
+    FE::systems::requireCollectivePhasePreparation(failure, comm, phase);
+}
+
+// P1 evaluation in difference form preserves a constant even at a vertex
+// whose reference coordinates round very close to a parent edge.
+template<class Coefficient>
+Real evaluateP1(const std::array<Real, 3>& xi, const Coefficient& coefficient)
+{
+    const auto base = coefficient(0);
+    return base + xi[0] * (coefficient(1) - base) + xi[1] * (coefficient(2) - base);
+}
+
+std::vector<Real> stageVelocity(const ts::CandidateStageObservation& observation,
+                                const FE::systems::FESystem& system, FE::FieldId velocity,
+                                const PlanarMaterialP1Layout& layout, const CollectiveCommunicator& comm)
+{
+    FE::systems::SystemStateView state;
+    state.u_vector = observation.state_vector;
+    const auto values = FE::systems::captureFeOrderedVectorCollectively(state, comm);
+    std::vector<Real> field;
+    prepareCollectively(comm, "read regional Newton stage", [&] {
+        field.resize(2 * layout.numRows());
+        const auto& map = system.fieldMap();
+        const auto u = map.getFieldIndex(system.fieldRecord(velocity).name);
+        for (FE::GlobalIndex row = 0; row < layout.numRows(); ++row)
+            for (int d = 0; d < 2; ++d)
+                field[2 * row + d] = values.at(map.componentToGlobal(u, d, row));
+    });
+    return field;
+}
+} // namespace
+
+PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& transient,
+    FE::level_set::LevelSetGeometryService& geometry, const ts::TimeHistory& committed,
+    const ts::TimeLoopOptions& requested, int max_geometry_iterations, Real displacement_tolerance,
+    const std::function<PlanarMaterialFlowSolvers()>& create_solvers,
+    const std::function<void(const ts::TimeHistory&)>& refresh_geometry)
+{
+    auto& system = transient.system();
+    const auto& mesh = system.meshAccess();
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(system.activeMpiCommunicator());
+#else
+    const CollectiveCommunicator comm;
+#endif
+    const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
+    const Real dt = requested.dt;
+    const bool generalized_alpha = requested.scheme == ts::SchemeKind::GeneralizedAlpha;
+    Real stage_elapsed = dt;
+    prepareCollectively(comm, "prepare material fluid time step", [&] {
+        if (!fluid || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
+            !std::isfinite(dt) || dt <= 0 || !std::isfinite(displacement_tolerance) || displacement_tolerance < 0 ||
+            !std::isfinite(committed.time()+dt) || !(committed.time()+dt > committed.time()) ||
+            system.temporalOrder() != 1 ||
+            (!generalized_alpha && requested.scheme != ts::SchemeKind::BackwardEuler && requested.scheme != ts::SchemeKind::DG0))
+            throw std::invalid_argument("invalid first-order planar material fluid step");
+        if (generalized_alpha) {
+            const Real previous = committed.stepIndex() > 0 && committed.hasUDotState() ? committed.dtPrev() : dt;
+            stage_elapsed *= ts::utils::generalizedAlphaFirstOrderForStep(requested.generalized_alpha_rho_inf, previous, dt).alpha_f;
+        }
+    });
+    const std::array<std::uint64_t, 6> policy{static_cast<std::uint64_t>(requested.scheme),
+        static_cast<std::uint64_t>(max_geometry_iterations), std::bit_cast<std::uint64_t>(dt),
+        std::bit_cast<std::uint64_t>(stage_elapsed), std::bit_cast<std::uint64_t>(displacement_tolerance),
+        std::bit_cast<std::uint64_t>(fluid->density)};
+    if (!FE::systems::collectiveCanonicalWordsAgree(policy, comm, "material fluid step policy"))
+        throw std::invalid_argument("ranks selected different material fluid step policies");
+
+    const auto source = geometry.captureMaterialSource(fluid->domain_id);
+    const auto source_layout = FE::dofs::buildPlanarMaterialP1Layout(*source, mesh, comm);
+    const auto saved = capturePlanarMaterialFlowHistory(system, committed, fluid->velocity, fluid->pressure, source_layout, *source);
+    const FE::systems::PlanarMaterialSourceDensity density = [rho = fluid->density](auto, auto, const auto&) { return rho; };
+    std::vector<PlanarMaterialTriangle> images;
+    std::vector<PlanarTriangleCoordinates> displacements;
+    prepareCollectively(comm, "predict material motion from accepted velocity", [&] {
+        images = source->mapP1Displacement(mesh, [](const auto&) { return PlanarTriangleCoordinates{}; });
+        displacements.resize(images.size());
+        for (std::size_t i = 0; i < images.size(); ++i) {
+            const auto& image = images[i];
+            const auto& rows = source_layout.volumeRows(image.source_parent_global_id, image.source_region);
+            for (std::size_t k = 0; k < 3; ++k)
+                for (int d = 0; d < 2; ++d)
+                    displacements[i][k][d] = stage_elapsed * evaluateP1(image.source_coordinates[k],
+                        [&](int j) { return saved.velocity(rows[j], d); });
+        }
+    });
+    auto options = requested;
+    options.t0 = committed.time();
+    options.t_end = committed.time() + dt;
+    options.max_steps = 1;
+    options.step_controller.reset();
+    Real defect = 0;
+    for (int iteration = 1; iteration <= max_geometry_iterations; ++iteration) {
+        auto transaction = geometry.beginTransaction();
+        try {
+            std::vector<PlanarMaterialTriangle> trial;
+            prepareCollectively(comm, "trace corrected material vertices", [&] {
+                trial.reserve(images.size());
+                for (std::size_t i = 0; i < images.size(); ++i)
+                    trial.push_back(images[i].withVertexDisplacements(displacements[i]));
+            });
+            auto arriving = geometry.stageMaterialImages(*source, trial);
+            auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
+                refresh_geometry(previous);
+                auto stage = preparePlanarMaterialFlowStage(system, cut, elapsed, elapsed);
+                system.setCutIntegrationContext(stage.context);
+                system.rebindCutFieldLayout();
+                return stage;
+            };
+            auto stage = install(*arriving, stage_elapsed, committed);
+            auto solvers = create_solvers();
+            auto candidate = restorePlanarMaterialFlowHistory(saved, source_layout, *stage.layout, *arriving,
+                                                               system, *solvers.factory, 3, density);
+            bool correction_requested = false;
+            std::shared_ptr<const PlanarMaterialCut> endpoint_cut;
+            ts::TimeLoopCallbacks callbacks;
+            callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observed) {
+                const auto field = stageVelocity(observed, system, fluid->velocity, *stage.layout, comm);
+                const auto values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout, mesh, field, 2, comm);
+                Real local_defect = 0;
+                prepareCollectively(comm, "measure material kinematic defect", [&] {
+                    for (std::size_t i = 0; i < images.size(); ++i) {
+                        for (std::size_t k = 0; k < 3; ++k) {
+                            std::array<Real, 2> difference{};
+                            for (int d = 0; d < 2; ++d) {
+                                const Real dx = stage_elapsed * values.at((3*i+k)*2+d);
+                                difference[d] = dx - displacements[i][k][d];
+                                displacements[i][k][d] = dx;
+                            }
+                            local_defect = std::max(local_defect, std::hypot(difference[0], difference[1]));
+                        }
+                    }
+                    // A receiving cell boundary can cross the interior of a
+                    // transported simplex. Check its actual affine field on
+                    // each positive overlap as well as on the original vertices.
+                    for (const auto& [rule, points] : arriving->trajectoryQuadrature(stage_elapsed, stage_elapsed)) {
+                        const auto& rows = stage.layout->volumeRows(mesh.getCellGlobalId(rule.provenance.parent_entity),
+                                                                    rule.provenance.source_stable_id);
+                        for (std::size_t k = 0; k < points.size(); ++k) {
+                            std::array<Real, 2> dv{};
+                            for (int d = 0; d < 2; ++d)
+                                dv[d] = evaluateP1(rule.points.at(k).point, [&](int j) { return field.at(2*rows[j]+d); })
+                                        - points[k].velocity[d];
+                            local_defect = std::max(local_defect, stage_elapsed * std::hypot(dv[0], dv[1]));
+                        }
+                    }
+                });
+                defect = FE::systems::collectiveMaxDouble(local_defect, comm);
+            };
+            callbacks.on_step_candidate_ready = [&](ts::TimeHistory&, const ts::NewtonReport&) -> std::optional<ts::StepRejectReason> {
+                if (defect > displacement_tolerance) return ts::StepRejectReason::ErrorTooLarge;
+                if (stage_elapsed < dt) {
+                    std::vector<PlanarMaterialTriangle> continuation;
+                    prepareCollectively(comm, "continue converged material to the endpoint", [&] {
+                        continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt);
+                    });
+                    endpoint_cut = geometry.stageMaterialImages(*arriving, continuation);
+                }
+                return {};
+            };
+            callbacks.on_step_rejected = [&](const auto&, auto reason, const auto&) {
+                correction_requested = reason == ts::StepRejectReason::ErrorTooLarge && defect > displacement_tolerance;
+            };
+            try {
+                const auto report = ts::TimeLoop(options).run(transient, *solvers.factory, *solvers.linear, candidate, callbacks);
+                if (!report.success || report.steps_taken != 1) throw std::runtime_error(report.message);
+            } catch (...) {
+                if (!correction_requested) throw;
+            }
+            if (correction_requested) {
+                transaction->rollback();
+                continue;
+            }
+            if (endpoint_cut) {
+                const auto at_endpoint = capturePlanarMaterialFlowHistory(system, candidate, fluid->velocity, fluid->pressure,
+                                                                          *stage.layout, *arriving);
+                auto endpoint = install(*endpoint_cut, dt-stage_elapsed, candidate);
+                auto endpoint_solvers = create_solvers();
+                candidate = restorePlanarMaterialFlowHistory(at_endpoint, *stage.layout, *endpoint.layout, *endpoint_cut,
+                                                             system, *endpoint_solvers.factory, 3, density);
+                stage = std::move(endpoint);
+                solvers = std::move(endpoint_solvers);
+                arriving = std::move(endpoint_cut);
+            }
+            transaction->commit();
+            return {std::move(solvers), std::move(candidate), std::move(arriving), std::move(stage.layout), iteration, defect};
+        } catch (...) {
+            transaction->rollback();
+            throw;
+        }
+    }
+    throw std::runtime_error("material interface did not converge within " + std::to_string(max_geometry_iterations)
+                             + " geometry iterations, displacement defect " + std::to_string(defect));
+}
+} // namespace svmp::Physics::formulations::navier_stokes::free_surface

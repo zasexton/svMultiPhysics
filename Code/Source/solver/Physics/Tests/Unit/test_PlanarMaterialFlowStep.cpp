@@ -1,0 +1,148 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+#include <gtest/gtest.h>
+#if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Geometry/CutQuadratureMapping.h"
+#include "FE/LevelSet/LevelSetGeometryService.h"
+#include "FE/Spaces/H1Space.h"
+#include "FE/Spaces/ProductSpace.h"
+#include "FE/Systems/FESystem.h"
+#include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/TimeStepping/TimeSteppingUtils.h"
+#include "Mesh/Mesh.h"
+
+namespace svmp::Physics::test {
+namespace {
+namespace ns = formulations::navier_stokes;
+namespace flow = ns::free_surface;
+namespace ts = FE::timestepping;
+
+TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAndTransfersTheEndpoint)
+{
+    constexpr double speed = .4, acceleration = .4, dt = .05, previous_dt = .035, pressure = 1.7;
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<MeshBase>();
+    base->build_from_arrays(2, {0., 0., 1., 0., 0., 1.}, {0, 3}, {0, 1, 2}, {tri});
+    base->finalize();
+    const auto mesh = create_mesh(base);
+    FE::systems::FESystem system(mesh);
+    const auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
+    const auto vec = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
+    const auto phi = system.addField({.name="phi", .space=p1, .source_kind=FE::systems::FieldSourceKind::PrescribedData});
+    constexpr int marker = 19327;
+    auto geometry = FE::level_set::cutGeometry(system, *mesh,
+        {.level_set_field_name="phi", .domain_id="drop", .interface_marker=marker});
+    (void)geometry.side(FE::forms::CutVolumeSide::Negative);
+    ns::IncompressibleNavierStokesVMSOptions physics;
+    physics.density = 1.1;
+    physics.viscosity = .02;
+    physics.body_force = {acceleration, 0., 0.};
+    physics.jit_policy.enable = false;
+    physics.jit_policy.enable_was_explicitly_set = true;
+    ns::FreeSurfaceBoundary bc;
+    bc.implementation = ns::FreeSurfaceImplementation::UnfittedLevelSet;
+    bc.interface_marker = marker;
+    bc.generated_interface_domain_id = "drop";
+    bc.level_set_field_name = "phi";
+    bc.active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative;
+    bc.external_pressure = pressure;
+    bc.carry_material_interface = true;
+    physics.free_surface.push_back(bc);
+    ns::IncompressibleNavierStokesVMSModule(vec, p1, physics).registerOn(system);
+    system.setup();
+    system.setPrescribedFieldCoefficients(phi, std::vector<FE::Real>{-.2,.8,.8});
+    (void)geometry.refresh();
+    auto request = system.cutIntegrationContext()->levelSetGeometrySnapshots().front()->interfaceDomain().request();
+    ++request.source.value_revision;
+    FE::interfaces::PlanarMaterialTriangle body;
+    body.source_parent_global_id = 0;
+    body.source_region = 11;
+    body.source_coordinates = body.departure = body.arrival = {{{.2,.2,0}, {.4,.2,0}, {.2,.4,0}}};
+    body.interface_edges = {10, 11, 12};
+    const auto source = std::make_shared<FE::interfaces::PlanarMaterialCut>(
+        FE::interfaces::buildPlanarMaterialCut(request, system.meshAccess(), std::array{body}));
+    auto service = geometry.service();
+    service->setMaterialSource("drop", source);
+    (void)geometry.refresh();
+    const auto* accepted_context = system.cutIntegrationContext();
+    auto make_solvers = [&] {
+        auto factory = FE::backends::BackendFactory::create(FE::backends::BackendKind::Eigen);
+        FE::backends::SolverOptions options;
+        options.method = FE::backends::SolverMethod::Direct;
+        auto linear = factory->createLinearSolver(options);
+        return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
+    };
+    auto initial_solvers = make_solvers();
+    const auto u = system.findFieldByName("u"), p = system.findFieldByName("p");
+    const auto& map = system.fieldMap();
+    const auto u_field = map.getFieldIndex("u"), p_field = map.getFieldIndex("p");
+    const auto n = system.dofHandler().getNumDofs();
+    auto input = ts::TimeHistory::allocate(*initial_solvers.factory, n, 2, true);
+    std::vector<double> initial(n), rate(n);
+    for (FE::GlobalIndex row = 0; row < 3; ++row) {
+        const auto ux = map.componentToGlobal(u_field, 0, row);
+        initial[ux] = speed;
+        rate[ux] = acceleration;
+        initial[map.componentToGlobal(p_field, 0, row)] = pressure;
+    }
+    FE::systems::assignFeOrderedVectorCollectively(input.u(), initial, {});
+    FE::systems::assignFeOrderedVectorCollectively(input.uDot(), rate, {});
+    for (int k = 1; k <= input.historyDepth(); ++k) input.uPrevK(k).copyFrom(input.u());
+    input.setTime(.2);
+    input.setStepIndex(2);
+    input.setDt(previous_dt);
+    input.setPrevDt(previous_dt);
+    input.primeDtHistory(previous_dt);
+    ts::TimeLoopOptions options;
+    options.scheme = ts::SchemeKind::GeneralizedAlpha;
+    options.generalized_alpha_rho_inf = .5;
+    options.dt = dt;
+    options.newton.abs_tolerance = 1.e-12;
+    options.newton.rel_tolerance = 1.e-11;
+    options.newton.residual_op = options.newton.jacobian_op = "equations";
+    const auto a = ts::utils::generalizedAlphaFirstOrderForStep(.5, previous_dt, dt);
+    auto integrator = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
+        ts::GeneralizedAlphaFirstOrderIntegratorOptions{a.alpha_m, a.alpha_f, a.gamma, 0});
+    FE::systems::TransientSystem transient(system, integrator);
+    const auto refresh = [&](const ts::TimeHistory&) { (void)geometry.refresh(); };
+    EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, input, options, 1, 1.e-11,
+                                                      make_solvers, refresh), std::runtime_error);
+    EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+    EXPECT_EQ(service->captureMaterialSource("drop"), source);
+    EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(input.uPrev(), {}), initial);
+    EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(input.uDot(), {}), rate);
+    auto step = flow::advancePlanarMaterialFlow(transient, *service, input, options, 4, 1.e-11,
+                                                     make_solvers, refresh);
+    EXPECT_EQ(step.geometry_iterations, 2);
+    EXPECT_LE(step.kinematic_defect, 1.e-11);
+    EXPECT_NEAR(step.history.time(), .25, 1.e-14);
+    EXPECT_EQ(step.history.stepIndex(), 3);
+    EXPECT_NEAR(step.history.dtPrev(), dt, 1.e-14);
+    const auto field = flow::capturePlanarMaterialFlowHistory(system, step.history, u, p, *step.layout, *step.material);
+    const auto endpoint = FE::systems::captureFeOrderedVectorCollectively(step.history.uPrev(), {});
+    for (FE::GlobalIndex row = 0; row < step.layout->numRows(); ++row) {
+        EXPECT_NEAR(field.velocity(row, 0), speed + dt * acceleration, 1.e-9);
+        EXPECT_NEAR(field.velocity(row, 1), 0., 1.e-9);
+        ASSERT_TRUE(field.velocityRate(row, 0));
+        EXPECT_NEAR(*field.velocityRate(row, 0), acceleration, 1.e-8);
+        EXPECT_NEAR(endpoint[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure, 1.e-9);
+    }
+    double area = 0., moment = 0.;
+    for (const auto& rule : step.material->domain.volumeQuadratureRules()) {
+        if (rule.side != FE::geometry::CutIntegrationSide::Negative) continue;
+        for (const auto& q : FE::geometry::mapCutQuadratureRuleToPhysical(system.meshAccess(), rule).points) {
+            area += q.physical_weight;
+            moment += q.physical_weight * q.physical_point[0];
+        }
+    }
+    EXPECT_NEAR(area, .02, 1.e-13);
+    EXPECT_NEAR(moment / area, .8/3. + dt * (speed + a.alpha_f * dt * acceleration), 1.e-10);
+}
+} // namespace
+} // namespace svmp::Physics::test
+#endif

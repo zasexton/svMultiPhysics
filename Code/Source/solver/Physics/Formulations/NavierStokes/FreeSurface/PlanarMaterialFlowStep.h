@@ -1,0 +1,37 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+#pragma once
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+#include "FE/TimeStepping/TimeLoop.h"
+
+namespace svmp::FE::level_set { class LevelSetGeometryService; }
+
+namespace svmp::Physics::formulations::navier_stokes::free_surface {
+
+/// The backend must be constructed after the receiving field layout is installed.
+struct PlanarMaterialFlowSolvers {
+    std::unique_ptr<FE::backends::BackendFactory> factory;
+    std::unique_ptr<FE::backends::LinearSolver> linear;
+};
+
+struct PlanarMaterialFlowStep {
+    PlanarMaterialFlowSolvers solvers;
+    FE::timestepping::TimeHistory history;
+    std::shared_ptr<const FE::interfaces::PlanarMaterialCut> material;
+    std::shared_ptr<const FE::dofs::PlanarMaterialP1Layout> layout;
+    int geometry_iterations{};
+    FE::Real kinematic_defect{}; // physical length
+};
+
+/// Advance one attempted interval from the committed history. Each inner
+/// Newton solve uses a fixed cut and the history projected from that same
+/// accepted source. A rejected geometry iterate rolls back before the retry.
+[[nodiscard]] PlanarMaterialFlowStep advancePlanarMaterialFlow(
+    FE::systems::TransientSystem&, FE::level_set::LevelSetGeometryService&,
+    const FE::timestepping::TimeHistory& committed, const FE::timestepping::TimeLoopOptions&,
+    int max_geometry_iterations, FE::Real displacement_tolerance,
+    const std::function<PlanarMaterialFlowSolvers()>& create_solvers,
+    const std::function<void(const FE::timestepping::TimeHistory&)>& refresh_geometry);
+
+} // namespace svmp::Physics::formulations::navier_stokes::free_surface
