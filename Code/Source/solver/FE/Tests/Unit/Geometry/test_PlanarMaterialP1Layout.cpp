@@ -398,6 +398,9 @@ TEST(PlanarMaterialP1Layout, SystemSetupRebuildsTheRestrictedFieldAlongsideABack
     const auto a = material(11, {{{.0625, .125, 0}, {.3125, .125, 0}, {.0625, .375, 0}}});
     const auto b = material(12, {{{.5, .125, 0}, {.75, .125, 0}, {.5, .375, 0}}});
     for (const auto& pieces : {std::vector{a, b}, std::vector{a}}) {
+        const bool trial = pieces.size() == 1;
+        if (trial)
+            system.beginCutIntegrationContextTransaction();
         auto req = request(pieces.size());
         const auto& mesh = system.meshAccess();
         const auto cut = interfaces::buildPlanarMaterialCut(req, mesh, pieces);
@@ -412,7 +415,14 @@ TEST(PlanarMaterialP1Layout, SystemSetupRebuildsTheRestrictedFieldAlongsideABack
         system.setCutIntegrationContext(context);
         assembly::DenseSystemView stale(9);
         EXPECT_THROW((void)system.assembleMass({}, stale), std::exception);
-        system.setup();
+        if (trial) {
+            systems::SetupOptions trial_options;
+            trial_options.assembly_options.num_threads = 2;
+            system.setup(trial_options);
+        } else {
+            EXPECT_TRUE(system.rebindCutFieldLayout());
+        }
+        EXPECT_FALSE(system.rebindCutFieldLayout());
         const auto n = layout->numRows();
         EXPECT_EQ(system.fieldDofHandler(pressure).getNumDofs(), n);
         EXPECT_EQ(system.fieldDofOffset(phi), n);
@@ -434,6 +444,27 @@ TEST(PlanarMaterialP1Layout, SystemSetupRebuildsTheRestrictedFieldAlongsideABack
         for (GlobalIndex i = 0; i < 3; ++i)
             for (GlobalIndex j = 0; j < 3; ++j)
                 EXPECT_NEAR(matrix.matrixEntry(n + i, n + j), i == j ? 1. / 12 : 1. / 24, 1e-14);
+        if (trial) {
+            system.rollbackCutIntegrationContextTransaction();
+            EXPECT_EQ(system.assemblyThreadCount(), 1);
+            EXPECT_EQ(system.fieldDofHandler(pressure).getNumDofs(), 6);
+            EXPECT_EQ(system.fieldDofOffset(phi), 6);
+            EXPECT_EQ(system.dofHandler().getNumDofs(), 9);
+            assembly::DenseSystemView restored(9);
+            ASSERT_TRUE(system.assembleMass({}, restored).success);
+            EXPECT_NEAR(restored.matrixEntry(6, 6), 1. / 12, 1.e-14);
+            system.beginCutIntegrationContextTransaction();
+            system.setCutIntegrationContext(context);
+            systems::SetupOptions invalid;
+            invalid.assembler_name = "missing_assembler";
+            EXPECT_THROW(system.setup(invalid), std::exception);
+            system.rollbackCutIntegrationContextTransaction();
+            EXPECT_EQ(system.dofHandler().getNumDofs(), 9);
+            EXPECT_FALSE(system.rebindCutFieldLayout());
+            assembly::DenseSystemView retried(9);
+            ASSERT_TRUE(system.assembleMass({}, retried).success);
+            EXPECT_NEAR(retried.matrixEntry(6, 6), 1. / 12, 1.e-14);
+        }
     }
 }
 

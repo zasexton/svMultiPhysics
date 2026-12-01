@@ -1301,6 +1301,9 @@ public:
     [[nodiscard]] SetupStoragePlan computeSetupStoragePlan() const;
     [[nodiscard]] const SetupStoragePlan& setupStoragePlan() const noexcept { return setup_storage_plan_; }
     void setup(const SetupOptions& opts = {}, const SetupInputs& inputs = {});
+    /// Rebuild once if the installed cut changed field numbering, preserving
+    /// the application's setup and distribution options. Collective.
+    bool rebindCutFieldLayout();
 
     // ---- Constraints lifecycle ----
     void updateConstraints(double time, double dt = 0.0);
@@ -2766,6 +2769,9 @@ private:
     std::unordered_map<int, std::string>
         generated_active_boundary_owner_bindings_{};
     struct CutIntegrationContextTransactionBackup {
+        SetupOptions setup_options;
+        SetupInputs setup_inputs;
+        bool setup_attempted{false};
         std::shared_ptr<const assembly::CutIntegrationContext> context{};
         std::shared_ptr<const assembly::CutIntegrationContext>
             context_content_snapshot{};

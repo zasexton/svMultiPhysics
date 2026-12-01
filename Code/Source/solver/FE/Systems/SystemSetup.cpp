@@ -145,8 +145,7 @@ void coordinateConstraintPrepublicationFailure(
         MPI_Finalized(&finalized);
     }
     if (initialized != 0 && finalized == 0) {
-        const auto communicator =
-            system.dofHandler().mpiComm();
+        const auto communicator = system.activeMpiCommunicator();
         int world_size = 1;
         MPI_Comm_size(communicator, &world_size);
         if (world_size > 1) {
@@ -2941,10 +2940,29 @@ SetupStoragePlan FESystem::computeSetupStoragePlan() const
     return plan;
 }
 
+bool FESystem::rebindCutFieldLayout()
+{
+    FE_THROW_IF(!has_last_setup_, InvalidStateException,
+                "FESystem::rebindCutFieldLayout requires an initial setup");
+    const auto* maps = cut_integration_context_ ? cut_integration_context_->fieldDofMaps().get() : nullptr;
+    const bool rebuild = !is_setup_ || !assembly::CutFieldDofMaps::sameFieldLayout(setup_cut_field_maps_.get(), maps);
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(activeMpiCommunicator());
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (!collectiveAnyTrue(rebuild, comm))
+        return false;
+    setup(last_setup_options_, last_setup_inputs_);
+    return true;
+}
+
 void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 {
     SetupOptions opts = user_opts;
 
+    if (cut_integration_context_transaction_backup_)
+        cut_integration_context_transaction_backup_->setup_attempted = true;
     invalidateSetup();
 
     FE_THROW_IF(field_registry_.size() == 0u, InvalidStateException,
@@ -7831,6 +7849,8 @@ void FESystem::beginCutIntegrationContextTransaction()
         }
         candidate_backup =
             std::make_unique<CutIntegrationContextTransactionBackup>();
+        candidate_backup->setup_options = last_setup_options_;
+        candidate_backup->setup_inputs = last_setup_inputs_;
         candidate_backup->context = cut_integration_context_;
         candidate_backup->generated_active_boundary_owner_bindings =
             generated_active_boundary_owner_bindings_;
@@ -7950,8 +7970,7 @@ void FESystem::rollbackCutIntegrationContextTransaction()
             ? backup.context_content_snapshot
             : backup.context;
     requireConsistentCutIntegrationContextCandidate(
-        rollback_context.get(),
-        /*use_dof_handler_communicator=*/true);
+        rollback_context.get());
     std::exception_ptr local_restore_exception;
     try {
         cut_integration_context_ =
@@ -7959,6 +7978,10 @@ void FESystem::rollbackCutIntegrationContextTransaction()
         generated_active_boundary_owner_bindings_ =
             backup
                 .generated_active_boundary_owner_bindings;
+        // A trial setup may already have replaced the handlers, field offsets
+        // and assembly plans, even if that setup subsequently threw.
+        if (backup.setup_attempted)
+            setup(backup.setup_options, backup.setup_inputs);
         affine_constraints_ = backup.affine_constraints;
         refreshSparsityForConstraintStructureChange();
         fe_layout_revisions_ = backup.fe_layout_revisions;
