@@ -1164,6 +1164,7 @@ set(FE_SYSTEMS_HEADERS
     Systems/SystemCollectives.h
     Dofs/PlanarMaterialP1Layout.h
     Systems/PlanarMaterialP1Field.h
+    Systems/PlanarMaterialP1Projection.h
     Systems/SystemSetup.h
     Systems/SystemState.h
     Systems/TimeIntegrator.h
@@ -1217,6 +1218,7 @@ set(FE_SYSTEMS_SOURCES
     Dofs/PlanarMaterialP1Layout.cpp
     Systems/PlanarMaterialP1Field.cpp
     Systems/PlanarMaterialTransport.cpp
+    Systems/PlanarMaterialP1Projection.cpp
     Systems/SystemSetup.cpp
     Systems/TimeIntegrator.cpp
     Systems/BoundaryReductionService.cpp
@@ -2516,6 +2518,7 @@ if(FE_BUILD_TESTS)
         Tests/Unit/Geometry/test_LevelSetInterfaceBuilder.cpp
         Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
         Tests/Unit/Geometry/test_PlanarMaterialP1Layout.cpp
+        Tests/Unit/Geometry/test_PlanarMaterialP1Projection.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDiagnostics.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDomain.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceGeometryWriter.cpp
