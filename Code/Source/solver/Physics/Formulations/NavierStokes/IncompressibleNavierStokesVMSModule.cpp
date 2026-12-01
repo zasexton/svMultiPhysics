@@ -224,6 +224,41 @@ NavierStokesVMSIntegrands navierStokesVMSIntegrands(const NavierStokesTerms& t,
         return r;
     }
 
+    if (s.stabilization == NavierStokesStabilization::ContinuousInteriorPenalty) {
+        // Continuous interior penalty on each interior facet F, counted once
+        // (Burman, Fernandez and Hansbo 2006, SINUM 44; Burman and Fernandez
+        // 2007, Numer. Math. 107; Burman, Ern and Fernandez 2017, M2AN 51):
+        //   s_b = g_b rho h^2 xi N [grad u]n . [grad v]n
+        //   s_d = g_d rho h^2 xi U [div u][div v]
+        //   s_p = g_p h^3 / D [grad p] . [grad q]
+        // with h = avg(2|K|/|F|), U = |beta|, N = |beta . n| of the advector
+        // beta of the Galerkin transport, Pe = rho U h / mu, xi = min(1, Pe)
+        // and D = max(mu, rho U h).  At rest the pressure weight is h^3 / mu,
+        // at high Peclet number h^2 / (rho U); no weight holds the time step.
+        // The weights read the current iterate and are held fixed in the
+        // tangent (Picard weights, Newton jumps).
+        const auto& g = s.continuous_interior_penalty;
+        const auto uf = frozen(u);
+        const auto beta = s.convection ? (s.ale ? (uf - w_mesh) : uf) : (s.ale ? -w_mesh : zero);
+        const auto n = FormExpr::normal().minus();
+        const auto beta_f = avg(beta);
+        const auto h = avg(hNormal());
+        const auto mu_f = avg(frozen(mu));
+        const auto speed = sqrt(inner(beta_f, beta_f));
+        const auto normal_speed = abs(inner(beta_f, n));
+        const auto convective_viscosity = rho * speed * h;
+        const auto xi = min(FormExpr::constant(1.0), convective_viscosity / mu_f);
+        const auto diffusivity = max(mu_f, convective_viscosity);
+        const auto h2 = h * h;
+        r.interior_facet_momentum =
+            FormExpr::constant(g.streamline) * rho * h2 * xi * normal_speed *
+                inner(jump(grad(u)) * n, jump(grad(v)) * n) +
+            FormExpr::constant(g.divergence) * rho * h2 * xi * speed * jump(div(u)) * jump(div(v));
+        r.interior_facet_continuity =
+            FormExpr::constant(g.pressure) * (h2 * h / diffusivity) * inner(jump(grad(p)), jump(grad(q)));
+        return r;
+    }
+
     // Static subscales use the physical step between endpoints and the parent cell's inverse-length metric.
     //   tau_M = 1 / (rho sqrt(4 ct_m^2/dt^2 + a.K a + ct_c (K:K) nu^2 + eps)),
     //   tau_C = 1 / (tau_M h_div^-2). The frequency-squared floor belongs in tau_M.
@@ -503,9 +538,18 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     const auto r = navierStokesVMSIntegrands(
         t, {.convection = o.enable_convection, .ale = o.enable_ale, .moving_control_volume = mcv,
             .conservative_transport = conservative, .vms = preflight.enable_vms,
-            .ct_m = o.ct_m, .ct_c = o.ct_c, .epsilon = o.stabilization_epsilon});
+            .ct_m = o.ct_m, .ct_c = o.ct_c, .epsilon = o.stabilization_epsilon,
+            .stabilization = o.stabilization, .continuous_interior_penalty = o.continuous_interior_penalty});
     FormExpr M = r.momentum.dx(Omega);
     FormExpr C = r.continuity.dx(Omega);
+    // Continuous interior penalty: the facet terms over every interior facet
+    // (fitted meshes; the preflight refuses a cut active domain).
+    if (r.interior_facet_momentum.isValid()) {
+        M = M + r.interior_facet_momentum.dS();
+    }
+    if (r.interior_facet_continuity.isValid()) {
+        C = C + r.interior_facet_continuity.dS();
+    }
     const auto pspg_grad_p = r.pspg_pressure_gradient.isValid() ? r.pspg_pressure_gradient.dx(Omega) : FormExpr{};
 
     // Bookkeeping of the opt-in diagnostics and of the free-surface work ledger (exact additive groups of

@@ -1184,6 +1184,48 @@ TEST(NavierStokesLegacyBCs, VelocityInletZeroSkipsMissingMarkerGeometry)
 #endif
 }
 
+TEST(NavierStokesLegacyBCs, StabilizationMethodKeySelectsTheBulkStabilization)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+    GTEST_SKIP() << "Requires FE built with Mesh integration (FE_WITH_MESH=ON).";
+#else
+    // Without the key the residual VMS stays; ContinuousInteriorPenalty
+    // selects the face-penalty stabilization; any other value is refused.
+    using svmp::Physics::formulations::navier_stokes::NavierStokesStabilization;
+    auto mesh = buildSingleTetraTwoWallMesh(76, 77, 78);
+    const auto resolve = [&](std::optional<std::string> method) {
+        svmp::Physics::EquationModuleInput input{};
+        input.equation_type = "fluid";
+        input.mesh_name = "single_tetra_stabilization";
+        input.mesh = mesh->local_mesh_ptr();
+        input.default_domain.params["Density"] = defined("1.0");
+        input.default_domain.params["Viscosity.model"] = defined("Constant");
+        input.default_domain.params["Viscosity.Value"] = defined("0.01");
+        if (method) {
+            input.equation_params["Stabilization_method"] = defined(*method);
+        }
+        svmp::FE::systems::FESystem system(mesh);
+        auto resolved = svmp::Physics::options::resolveNavierStokesInput(input, system);
+        if (!resolved.one_phase.has_value()) {
+            throw std::runtime_error("Expected one-phase options");
+        }
+        return std::move(resolved.one_phase->options);
+    };
+    EXPECT_EQ(resolve(std::nullopt).stabilization, NavierStokesStabilization::ResidualVMS);
+    EXPECT_EQ(resolve("ResidualVMS").stabilization, NavierStokesStabilization::ResidualVMS);
+    const auto cip = resolve("ContinuousInteriorPenalty");
+    EXPECT_EQ(cip.stabilization, NavierStokesStabilization::ContinuousInteriorPenalty);
+    EXPECT_TRUE(cip.enable_vms);
+    EXPECT_NE(cip.resolved_input_json.find("ContinuousInteriorPenalty"), std::string::npos);
+    try {
+        (void)resolve("SUPG");
+        ADD_FAILURE() << "an unknown stabilization method was accepted";
+    } catch (const std::exception& error) {
+        EXPECT_NE(std::string(error.what()).find("Stabilization_method"), std::string::npos) << error.what();
+    }
+#endif
+}
+
 TEST(NavierStokesLegacyBCs, WeakVelocityDirichletReadsPenaltyParameterAsTheNitscheGamma)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)

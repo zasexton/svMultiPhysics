@@ -313,6 +313,8 @@ opt::OptionSchema<NavierStokesInputView> makeNavierStokesEquationSchema()
     opt::OptionSchema<V> schema("Navier-Stokes equation");
     addPhysicalModelKey(schema, &V::physical_model);
     schema.key("Use_taylor_hood_type_basis", &V::use_taylor_hood_type_basis, relaxedBool());
+    schema.key("Stabilization_method", &V::stabilization_method, opt::StringCodec{},
+               opt::KeySettings{.doc = "ResidualVMS (default) or ContinuousInteriorPenalty"});
     addSharedNavierStokesKeys(schema);
     return schema;
 }
@@ -1044,6 +1046,25 @@ tangentialPolicyProvenance(
 
 } // namespace
 
+/// The method and face penalties of the continuous interior penalty
+/// stabilization, when selected; nothing for the default residual VMS, whose
+/// artifact is unchanged.
+std::string continuousInteriorPenaltyJson(
+    const formulations::navier_stokes::IncompressibleNavierStokesVMSOptions& options)
+{
+    if (options.stabilization !=
+        formulations::navier_stokes::NavierStokesStabilization::ContinuousInteriorPenalty) {
+        return {};
+    }
+    std::ostringstream out;
+    out << ",\"method\":\"ContinuousInteriorPenalty\",\"continuous_interior_penalty\":{\"streamline\":"
+        << jsonReal(options.continuous_interior_penalty.streamline)
+        << ",\"divergence\":" << jsonReal(options.continuous_interior_penalty.divergence)
+        << ",\"pressure\":" << jsonReal(options.continuous_interior_penalty.pressure)
+        << ",\"face_length\":\"avg(2|K|/|F|)\",\"weights\":\"current_iterate_held_in_tangent\"}";
+    return out.str();
+}
+
 [[nodiscard]] EffectiveConfigurationArtifact makeEffectiveConfigurationArtifact(
     const IncompressibleNavierStokesVMSOptions& options,
     std::vector<FreeSurfaceBoundary> free_surfaces,
@@ -1135,6 +1156,7 @@ tangentialPolicyProvenance(
         << ",\"ct_m\":" << jsonReal(options.ct_m)
         << ",\"ct_c\":" << jsonReal(options.ct_c)
         << ",\"epsilon\":" << jsonReal(options.stabilization_epsilon)
+        << continuousInteriorPenaltyJson(options)
         << '}'
         << ",\"maintenance_policy\":{\"owner_component\":\"level_set_transport\",\"coupling\":\"one_way_velocity_to_extension_to_level_set\"}"
         << ",\"extension_guards\":{\"physical_momentum_dry_extension_allowed\":false,\"auxiliary_extension_owner\":\"level_set_transport\",\"external_owner_required\":true}"

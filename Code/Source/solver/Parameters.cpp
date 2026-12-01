@@ -170,6 +170,7 @@ bool is_oop_equation_extension_parameter(const std::string& name)
     "Mesh_displacement_field",
     "Auto_register_mesh_displacement_field",
     "Free_surface_physical_model",
+    "Stabilization_method",
     "Material_interface_marker",
     "Negative_phase_density",
     "Negative_phase_dynamic_viscosity",

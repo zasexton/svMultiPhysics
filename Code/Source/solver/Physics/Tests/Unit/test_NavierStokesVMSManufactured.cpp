@@ -90,7 +90,15 @@ std::shared_ptr<Mesh> makeSquare(int n)
     return create_mesh(std::move(base));
 }
 
-void installFluid(FE::systems::FESystem& system)
+/// The bulk stabilization of a run: the method and, for residual VMS, ct_m
+/// (ct_m = 0 drops the 4 ct_m^2/dt^2 term: tau without the time step).
+struct Stabilization {
+    ns::NavierStokesStabilization method{ns::NavierStokesStabilization::ResidualVMS};
+    double ct_m{1.0};
+    ns::ContinuousInteriorPenaltyCoefficients penalty{};
+};
+
+void installFluid(FE::systems::FESystem& system, const Stabilization& stabilization = {})
 {
     // Each parameter is updated at the assembly time. The spatial polynomial
     // is part of the compiled residual, including its occurrences in PSPG and SUPG.
@@ -107,6 +115,9 @@ void installFluid(FE::systems::FESystem& system)
     options.viscosity = ns_mms::kViscosity;
     options.enable_convection = true;
     options.enable_vms = true;
+    options.stabilization = stabilization.method;
+    options.ct_m = stabilization.ct_m;
+    options.continuous_interior_penalty = stabilization.penalty;
     options.jit_policy.enable = true;
     options.jit_policy.enable_was_explicitly_set = true;
     options.has_body_force_spacetime = true;
@@ -218,13 +229,13 @@ struct Result {
     double temporal_peak, late_temporal_peak;
 };
 
-Result solve(int n, int steps, bool monitor_pressure = false)
+Result solve(int n, int steps, bool monitor_pressure = false, const Stabilization& stabilization = {})
 {
     const double dt = final_time / steps;
     SCOPED_TRACE(::testing::Message() << "N=" << n << ", dt=" << dt);
     const auto mesh = makeSquare(n);
     FE::systems::FESystem system(mesh);
-    installFluid(system);
+    installFluid(system, stabilization);
     const auto dofs = vertexDofs(system, mesh->n_vertices());
 
     using namespace FE::backends;
@@ -896,6 +907,113 @@ TEST(NavierStokesVMSManufactured, DISABLED_SmallStepPressure)
                   << result.spatial.ripple << ' ' << result.spatial.extrema << ' '
                   << result.spatial.largest_reversal << ' ' << result.temporal_peak << ' '
                   << result.late_temporal_peak << '\n';
+    }
+}
+
+TEST(NavierStokesVMSManufactured, ContinuousInteriorPenaltyAccuracyDoesNotDegradeAtSmallSteps)
+{
+    // The residual VMS tau_M holds 4 ct_m^2/dt^2, so at fixed h its pressure
+    // stabilization fades as dt -> 0 and the error grows (review finding
+    // T-M2).  The continuous interior penalty weights hold no time step: its
+    // error at dt = 1e-3 equals the one at dt = 1e-2 and stays within 2x of
+    // the VMS operator with tau free of the time step (ct_m = 0).
+    constexpr int n = 12;
+    const Stabilization cip{.method = ns::NavierStokesStabilization::ContinuousInteriorPenalty};
+    const Stabilization tau_without_dt{.ct_m = 0.0};
+    const auto cip_large = norms(solve(n, 25, false, cip).error);
+    const auto cip_small = norms(solve(n, 250, false, cip).error);
+    const auto reference_small = norms(solve(n, 250, false, tau_without_dt).error);
+    printRow("cip", n, final_time / 25, cip_large);
+    printRow("cip", n, final_time / 250, cip_small);
+    printRow("tau_without_dt", n, final_time / 250, reference_small);
+    for (const std::size_t norm : {0u, 1u, 2u}) {   // velocity L2, H1, pressure L2
+        EXPECT_LE(cip_small[norm], 1.05 * cip_large[norm]) << "norm " << norm;
+    }
+    EXPECT_LE(cip_small[0], 2.0 * reference_small[0]);
+    EXPECT_LE(cip_small[2], 2.0 * reference_small[2]);
+
+    // The same gate separates the default VMS operator.
+    const auto vms_small = norms(solve(n, 250, false, Stabilization{}).error);
+    printRow("vms", n, final_time / 250, vms_small);
+    EXPECT_GT(vms_small[2], 2.0 * reference_small[2]);
+}
+
+TEST(NavierStokesVMSManufactured, ContinuousInteriorPenaltySpatialConvergence)
+{
+    const Stabilization cip{.method = ns::NavierStokesStabilization::ContinuousInteriorPenalty};
+    const auto coarse = norms(solve(12, 8, false, cip).error);
+    const auto fine = norms(solve(24, 8, false, cip).error);
+    const auto order = rates(coarse, fine);
+    printRow("cip_spatial_rate", 24, final_time / 8, order);
+    EXPECT_GT(order[0], 1.8);   // velocity L2
+    EXPECT_GT(order[1], 0.9);   // velocity H1
+    EXPECT_GT(order[2], 1.4);   // pressure L2
+    EXPECT_GT(order[3], 0.9);   // divergence L2
+}
+
+TEST(NavierStokesVMSManufactured, ContinuousInteriorPenaltyRefusesACutActiveDomain)
+{
+    // The face penalties need the interior facets of the active mesh of a cut
+    // phase, which no facet domain provides yet: the option is refused there.
+    namespace fs = FE::systems;
+    auto base = std::make_shared<MeshBase>();
+    base->build_from_arrays(3, {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 4}, {0, 1, 2, 3},
+                            {{CellFamily::Tetra, 4, 1}});
+    base->finalize();
+    auto mesh = create_mesh(base);
+    fs::FESystem system(mesh);
+    auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Tetra4, 1);
+    auto velocity = std::make_shared<FE::spaces::ProductSpace>(scalar, 3);
+    (void)system.addField({.name = "phi", .space = scalar, .source_kind = fs::FieldSourceKind::PrescribedData});
+    constexpr int interface_marker = 27191;
+    auto geometry = FE::level_set::cutGeometry(system, *mesh, {.level_set_field_name = "phi",
+        .domain_id = "slab", .interface_marker = interface_marker});
+    (void)geometry.side(FE::forms::CutVolumeSide::Negative);
+    ns::IncompressibleNavierStokesVMSOptions options;
+    options.density = 1.0;
+    options.viscosity = 0.01;
+    options.enable_convection = false;
+    options.stabilization = ns::NavierStokesStabilization::ContinuousInteriorPenalty;
+    options.free_surface.push_back({.implementation = ns::FreeSurfaceImplementation::UnfittedLevelSet,
+        .interface_marker = interface_marker, .level_set_field_name = "phi", .generated_interface_domain_id = "slab",
+        .active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative, .surface_tension = 0.0,
+        .small_cut_aggregation = false});
+    try {
+        ns::IncompressibleNavierStokesVMSModule(velocity, scalar, options).registerOn(system);
+        ADD_FAILURE() << "the continuous interior penalty was accepted on a cut active domain";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string(error.what()).find("continuous interior penalty"), std::string::npos) << error.what();
+    }
+}
+
+TEST(NavierStokesVMSManufactured, DISABLED_StabilizationSmallStepSweep)
+{
+    constexpr int n = 12;
+    const Stabilization cip{.method = ns::NavierStokesStabilization::ContinuousInteriorPenalty};
+    const Stabilization frozen{.ct_m = 0.0};
+    const Stabilization vms{};
+    std::cout << "quantity N dt velocity_L2 velocity_H1 pressure_L2 divergence_L2\n";
+    for (int steps : {25, 250, 2500}) {
+        const double dt = final_time / steps;
+        printRow("cip", n, dt, norms(solve(n, steps, false, cip).error));
+        printRow("vms_tau_without_dt", n, dt, norms(solve(n, steps, false, frozen).error));
+        printRow("vms", n, dt, norms(solve(n, steps, false, vms).error));
+    }
+}
+
+TEST(NavierStokesVMSManufactured, DISABLED_ContinuousInteriorPenaltyCoefficientSweep)
+{
+    constexpr int n = 12;
+    constexpr int steps = 250;
+    std::cout << "quantity gamma_b gamma_d gamma_p velocity_L2 velocity_H1 pressure_L2 divergence_L2\n";
+    for (const double gp : {0.001, 0.003, 0.01, 0.03}) {
+        for (const double gb : {0.003, 0.01, 0.03}) {
+            Stabilization cip{.method = ns::NavierStokesStabilization::ContinuousInteriorPenalty};
+            cip.penalty = {.streamline = gb, .divergence = 0.01, .pressure = gp};
+            const auto e = norms(solve(n, steps, false, cip).error);
+            std::cout << "sweep " << gb << ' ' << 0.01 << ' ' << gp << ' ' << e[0] << ' ' << e[1] << ' ' << e[2]
+                      << ' ' << e[3] << '\n';
+        }
     }
 }
 

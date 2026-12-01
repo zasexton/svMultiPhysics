@@ -1983,6 +1983,13 @@ NavierStokesPreflight preflightNavierStokes(
     }
     auto bulk_volume = FE::forms::VolumeDomain::full();
     std::optional<FE::LogRecord> active_domain_log;
+    if (active_boundary_index.has_value() && enable_vms &&
+        options.stabilization ==
+            svmp::Physics::formulations::navier_stokes::NavierStokesStabilization::ContinuousInteriorPenalty) {
+        throw std::invalid_argument(
+            "IncompressibleNavierStokesVMSModule::registerOn: the continuous interior penalty stabilization is "
+            "implemented on fitted meshes; a cut active domain needs the interior facets of its active mesh");
+    }
     if (active_boundary_index.has_value()) {
         const auto index = *active_boundary_index;
         const auto& boundary = effective_free_surfaces[index];

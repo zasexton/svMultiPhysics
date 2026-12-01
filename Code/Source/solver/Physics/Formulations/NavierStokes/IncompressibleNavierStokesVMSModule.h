@@ -369,6 +369,47 @@ struct FreeSurfaceBoundary {
  *   divergence terms cancel for a uniform flow.
  * The strong residual of the VMS subscales follows the same choice.
  */
+/**
+ * @brief The stabilization of the equal-order bulk equations.
+ *
+ * ResidualVMS: residual-based variational multiscale stabilization with
+ * static subscales (SUPG, PSPG, LSIC, cross stress), tau_M with the
+ * 4 ct_m^2 / dt^2 term (Bazilevs et al. 2007); the default.
+ *
+ * ContinuousInteriorPenalty: the Galerkin bulk equations with symmetric
+ * penalties on the jumps of the velocity and pressure gradients across
+ * interior facets (Burman and Hansbo 2006; Burman, Fernandez and Hansbo
+ * 2006; Burman and Fernandez 2007, 2008; Burman, Ern and Fernandez 2017).
+ * Its weights hold no time step, so the stabilization does not weaken as
+ * dt -> 0 (Burman and Fernandez 2008 prove pressure stability of symmetric
+ * stabilization without a lower bound on the step).  Fitted meshes only for
+ * now: a cut phase needs the interior facets of its active mesh.
+ */
+enum class NavierStokesStabilization : std::uint8_t {
+    ResidualVMS,
+    ContinuousInteriorPenalty,
+};
+
+/**
+ * @brief Face penalties of the continuous interior penalty stabilization,
+ *        one count per interior facet.
+ *
+ * Burman, Ern and Fernandez (2017, eq. 2.7 and their numerical section) use
+ * 0.01 for the convection and pressure penalties with the face diameter as
+ * h.  Here h is the facet-normal length 2|K|/|F|, which on triangles is the
+ * face diameter or down to half of it, so the h^3 pressure weight of their
+ * 0.01 corresponds to 0.01-0.08 here; 0.03 is taken in that range (the
+ * manufactured study of test_NavierStokesVMSManufactured: pressure within
+ * 1.5x of the operator with tau free of the time step at every step size,
+ * spatial pressure rate 1.5).  The divergence penalty is an engineering
+ * choice at the convection value.
+ */
+struct ContinuousInteriorPenaltyCoefficients {
+    FE::Real streamline{0.01};   // gamma_b: rho h^2 xi |beta.n| [grad u]n . [grad v]n
+    FE::Real divergence{0.01};   // gamma_d: rho h^2 xi |beta| [div u][div v]
+    FE::Real pressure{0.03};     // gamma_p: h^3 / max(mu, rho |beta| h) [grad p].[grad q]
+};
+
 enum class ALEMomentumForm : std::uint8_t {
     Legacy,
     NonConservative,
@@ -654,8 +695,11 @@ struct IncompressibleNavierStokesVMSOptions {
     FE::forms::ShapeDerivative moving_mesh_shape_derivative{
         FE::forms::ShapeDerivative::FrameExplicit};
 
-    // Enable residual-based VMS stabilization (static subscales u', p').
+    // Enable stabilization of the equal-order bulk equations; `stabilization`
+    // selects the method (residual-based VMS by default).
     bool enable_vms{true};
+    NavierStokesStabilization stabilization{NavierStokesStabilization::ResidualVMS};
+    ContinuousInteriorPenaltyCoefficients continuous_interior_penalty{};
     core::PhysicsJITPolicy jit_policy{};
 
     // The equation and domain keys of the input this module was translated
@@ -1106,10 +1150,12 @@ struct NavierStokesVMSSettings {
     bool ale{false};
     bool moving_control_volume{false};      // chi = div(w) u (ALE only)
     bool conservative_transport{false};     // adds div(a) u to the transport (ALE only)
-    bool vms{true};
+    bool vms{true};   // stabilization on (the method below)
     FE::Real ct_m{1.0};
     FE::Real ct_c{36.0};
     FE::Real epsilon{1.0e-12}; // Inverse time squared.
+    NavierStokesStabilization stabilization{NavierStokesStabilization::ResidualVMS};
+    ContinuousInteriorPenaltyCoefficients continuous_interior_penalty{};
 };
 
 /// Integrands of the bulk residual.
@@ -1124,6 +1170,9 @@ struct NavierStokesVMSIntegrands {
     FE::forms::FormExpr convection;              // moving control volume + convection
     FE::forms::FormExpr pressure;                // -p div v
     FE::forms::FormExpr forcing;                 // -rho f . v
+    // Continuous interior penalty: integrands over the interior facets (.dS()).
+    FE::forms::FormExpr interior_facet_momentum;     // streamline and divergence jumps
+    FE::forms::FormExpr interior_facet_continuity;   // pressure-gradient jumps
 };
 
 /// Velocity and pressure fields and their tests identify the parent cell family.

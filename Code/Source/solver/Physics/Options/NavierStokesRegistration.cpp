@@ -1107,6 +1107,7 @@ std::string resolved_navier_stokes_input_json(
   const auto& equation = keys.equation.value;
   used.physical_model = equation.physical_model;
   used.use_taylor_hood_type_basis = equation.use_taylor_hood_type_basis;
+  used.stabilization_method = equation.stabilization_method;
   used.enable_ale = options.enable_ale;
   used.mesh_velocity_field = options.mesh_velocity_field_name;
   used.mesh_displacement_field = options.mesh_displacement_field_name;
@@ -1933,6 +1934,19 @@ ResolvedOnePhaseNavierStokesInput resolve_one_phase_navier_stokes_input(
   options.jit_policy = svmp::Physics::core::resolveOopJitPolicy(input, options.jit_policy);
   options.conservative_balance_diagnostics =
       input.derived_requests.conservative_balance_diagnostics;
+  {
+    using svmp::Physics::formulations::navier_stokes::NavierStokesStabilization;
+    const auto& method = keys.equation.value.stabilization_method;
+    if (method == "ResidualVMS") {
+      options.stabilization = NavierStokesStabilization::ResidualVMS;
+    } else if (method == "ContinuousInteriorPenalty") {
+      options.stabilization = NavierStokesStabilization::ContinuousInteriorPenalty;
+    } else {
+      throw std::runtime_error(
+          "[svMultiPhysics::Physics] Stabilization_method must be ResidualVMS or ContinuousInteriorPenalty, got '" +
+          method + "'");
+    }
+  }
 
   apply_fluid_moving_domain_options(keys, options);
   apply_fluid_momentum_source_params(keys, options);
