@@ -8049,6 +8049,36 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                                return out;
 	                            };
 
+	                            // div(sym(grad(v))) of the test basis function i: (lap v_r + d_r div v) / 2,
+	                            // from the Hessians of its components (one nonzero for a component-blocked basis).
+	                            auto divSymGradTestBasis = [&](std::size_t rows, std::size_t dim) -> CodeValue {
+	                                CodeValue out = makeZero(vectorShape(static_cast<std::uint32_t>(rows)));
+	                                const auto dim_u32 = static_cast<std::uint32_t>(dim);
+	                                const std::size_t n = std::min(rows, dim);
+	                                std::vector<CodeValue> H;
+	                                H.reserve(n);
+	                                for (std::size_t c = 0; c < n; ++c) {
+	                                    H.push_back(loadComponentBasisHessianMaybeBaked(
+	                                        side, true, i_index, side.n_test_dofs, c, rows, q_index, dim_u32));
+	                                }
+	                                for (std::size_t r = 0; r < rows; ++r) {
+	                                    if (r >= dim) {
+	                                        out.elems[r] = rc(0.0);
+	                                        continue;
+	                                    }
+	                                    llvm::Value* lap = rc(0.0);
+	                                    for (std::size_t d = 0; d < dim; ++d) {
+	                                        lap = builder.CreateFAdd(lap, H[r].elems[d * dim + d]);
+	                                    }
+	                                    llvm::Value* gd = rc(0.0);
+	                                    for (std::size_t d = 0; d < n; ++d) {
+	                                        gd = builder.CreateFAdd(gd, H[d].elems[r * dim + d]);
+	                                    }
+	                                    out.elems[r] = builder.CreateFMul(rc(0.5), builder.CreateFAdd(lap, gd));
+	                                }
+	                                return out;
+	                            };
+
 	                            auto divSymGradForU = [&](std::size_t u_idx,
 	                                                      std::size_t rows,
 	                                                      std::size_t dim) -> CodeValue {
@@ -8133,6 +8163,9 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                                        return is_residual ? divSymGradFromCoeffs(side.solution_coefficients, rows2, dim2)
 	                                                          : divSymGradTrialBasis(rows2, dim2);
 	                                    }
+	                                    if (uop.type == FormExprType::TestFunction) {
+	                                        return divSymGradTestBasis(rows2, dim2);
+	                                    }
 	                                    if (uop.type == FormExprType::DiscreteField) {
 	                                        const int fid = unpackFieldIdImm1(uop.imm1);
 	                                        return divSymGradFromField(fid, rows2, dim2);
@@ -8188,7 +8221,7 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
 	                                        }
 	                                    }
 	                                    throw std::runtime_error(
-	                                        "LLVMGen: div(sym(grad(u))) expects u = TrialFunction, DiscreteField, StateField(CURRENT_SOLUTION_FIELD_ID), PreviousSolutionRef, or linear scalar*vector ops");
+	                                        "LLVMGen: div(sym(grad(u))) expects u = TrialFunction, TestFunction, DiscreteField, StateField(CURRENT_SOLUTION_FIELD_ID), PreviousSolutionRef, or linear scalar*vector ops");
 	                                };
 	                                return divSymGradForURec(divSymGradForURec, u_idx, rows, dim);
 	                            };
@@ -15230,6 +15263,20 @@ LLVMGenResult LLVMGen::compileAndAddKernelImpl(JITEngine& engine,
                                 const auto& child_shape = term.shapes[child_idx];
                                 if (child_shape.kind == Shape::Kind::Matrix) {
                                     req.need_trial_phys_hessians = true;
+                                    // div(sym(grad(v))) of a test function reads the test basis Hessians.
+                                    const auto holdsTest = [&](auto&& self, std::size_t idx) -> bool {
+                                        const auto& o = term.ir.ops[idx];
+                                        if (o.type == FormExprType::TestFunction) return true;
+                                        for (std::size_t k = 0; k < static_cast<std::size_t>(o.child_count); ++k) {
+                                            if (self(self, term.ir.children[static_cast<std::size_t>(o.first_child) + k])) {
+                                                return true;
+                                            }
+                                        }
+                                        return false;
+                                    };
+                                    if (holdsTest(holdsTest, child_idx)) {
+                                        markTestHessianAccess(req);
+                                    }
                                     break;
                                 }
                                 if (child_op.type == FormExprType::TestFunction) {

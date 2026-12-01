@@ -3155,6 +3155,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_DiscreteEnergyIdentity.cpp
 		                Tests/Unit/TimeStepping/test_RowConsistencyHarness.cpp
 		                Tests/Unit/TimeStepping/test_DynamicSubscaleAdvectionDiffusion.cpp
+		                Tests/Unit/TimeStepping/test_DynamicSubscaleSaddlePoint.cpp
 	                Tests/Unit/TimeStepping/test_TimeLoopPerformance.cpp
 	                Tests/Unit/TimeStepping/test_StepParticipants.cpp
 		                Tests/Unit/TimeStepping/test_main.cpp
