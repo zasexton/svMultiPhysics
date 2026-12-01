@@ -496,6 +496,9 @@ void addPrescribedRateResidual(systems::FESystem& system, const backends::Backen
     // The current state and its previous value coincide at startup. Slot two
     // supplies the physical rate, independently of the generalized-alpha parameters.
     context.dt1->a = {context.dt1->coeff(0), -context.dt1->coeff(0), Real{1}};
+    if (context.dt1_carried_rate.has_value()) {
+        context.dt1_carried_rate->a = context.dt1->a;
+    }
     auto state = initial;
     state.time_integration = &context;
     std::vector<std::span<const Real>> history(initial.u_history.begin(), initial.u_history.end());

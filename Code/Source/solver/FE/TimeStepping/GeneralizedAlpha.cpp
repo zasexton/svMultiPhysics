@@ -63,6 +63,15 @@ GeneralizedAlphaFirstOrderIntegrator::buildContext(int max_time_derivative_order
     const double c = alpha_m / (gamma * dt * alpha_f);
     const double c0 = (1.0 - alpha_m) - alpha_m * (1.0 - gamma) / gamma;
 
+    // A participant that carries its own rate takes the one-step form in
+    // (x, dx/dt) in either history mode.
+    {
+        assembly::TimeDerivativeStencil carried;
+        carried.order = 1;
+        carried.a = {static_cast<Real>(c), static_cast<Real>(-c), static_cast<Real>(c0)};
+        ctx.dt1_carried_rate = std::move(carried);
+    }
+
     // Option 0: use an injected u_dot^n stored in the 2nd history slot (u^{n-1}).
     // This keeps the generalized-α method one-step in (u, u_dot) while avoiding
     // explicit u_dot storage in the Systems layer.

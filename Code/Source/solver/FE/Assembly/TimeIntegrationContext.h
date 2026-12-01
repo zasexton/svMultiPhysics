@@ -97,6 +97,13 @@ struct TimeIntegrationContext {
 
     std::optional<TimeDerivativeStencil> dt1{};
     std::optional<TimeDerivativeStencil> dt2{};
+
+    // First-derivative stencil for a participant that carries its own rate
+    // (an auxiliary state with a committed rate and no solution history):
+    //   d x / dt = a[0] x + a[1] x_n + a[2] (dx/dt)_n.
+    // Set by an integrator that is one-step in (x, dx/dt), whatever stencil it
+    // gives the fields in dt1; empty otherwise.
+    std::optional<TimeDerivativeStencil> dt1_carried_rate{};
     // Optional higher-order derivative stencils:
     // - index 0 corresponds to order 3, index 1 -> order 4, etc.
     std::vector<std::optional<TimeDerivativeStencil>> dt_extra{};

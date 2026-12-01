@@ -16,6 +16,7 @@
 #include "Auxiliary/AuxiliaryInputRegistry.h"
 #include "PostProcessing/ScalarHistory.h"
 #include "Systems/SystemCollectives.h"
+#include "TimeStepping/GeneralizedAlpha.h"
 
 #include <cmath>
 #include <array>
@@ -116,6 +117,7 @@ inline svmp::FE::assembly::TimeIntegrationContext buildGeneralizedAlphaFirstOrde
     const double c0 = (1.0 - alpha_m) - alpha_m * (1.0 - gamma) / gamma;
     stencil.a = {static_cast<Real>(c), static_cast<Real>(-c), static_cast<Real>(c0)};
     ctx.dt1 = stencil;
+    ctx.dt1_carried_rate = stencil;
     return ctx;
 }
 
@@ -2492,6 +2494,67 @@ TEST(AuxiliaryModelBuilder, EndToEnd_MonolithicAssembly_UsesGeneralizedAlphaSten
     // For dx/dt = -x, F = xdot + x and dF/dx = 1 + 18.75.
     EXPECT_NEAR(residual[0], 2.475, 1e-12);
     EXPECT_NEAR(jacobian[0], 19.75, 1e-12);
+}
+
+TEST(AuxiliaryModelBuilder, EndToEnd_MonolithicAssembly_CarriedRateFormInEveryHistoryMode)
+{
+    using namespace svmp::FE;
+
+    // The same stage as EndToEnd_MonolithicAssembly_UsesGeneralizedAlphaStencil,
+    // with the context built by the integrator.  A monolithic auxiliary state
+    // carries its own rate, so it takes the one-step form (c, -c, c0) even when
+    // the fields reconstruct their rate from history (history_rate_order 2,
+    // whose field stencil is c, -c + c0/dt, -c0/dt).
+    for (const int history_rate_order : {0, 2}) {
+        SCOPED_TRACE(history_rate_order);
+        auto model = aux_test::buildDecay(/*k_default=*/1.0);
+        systems::FESystem system(std::shared_ptr<const assembly::IMeshAccess>{});
+        system.deployAuxiliaryModel(
+            use(model)
+                .name("ga_decay")
+                .scope(AuxiliaryStateScope::Global)
+                .solveMode(AuxiliarySolveMode::Monolithic)
+                .param("k", 1.0)
+                .initialize({0.8}));
+        system.finalizeAuxiliaryLayout();
+        auto& blk = system.auxiliaryStateManagerIfPresent()->getBlock("ga_decay");
+        blk.work()[0] = 1.0;
+        system.commitTimeStep();
+        system.beginTimeStep();
+        blk.work()[0] = 1.1;
+
+        const timestepping::GeneralizedAlphaFirstOrderIntegrator integrator({
+            .alpha_m = 5.0 / 6.0,
+            .alpha_f = 2.0 / 3.0,
+            .gamma = 2.0 / 3.0,
+            .history_rate_order = history_rate_order,
+        });
+        const std::vector<Real> u(1, 0.0);
+        const std::vector<std::span<const Real>> u_history = {u, u};
+        std::array<double, 2> dt_hist{{0.1, 0.1}};
+        systems::SystemStateView build_state;
+        build_state.dt = 0.1;
+        build_state.dt_prev = 0.1;
+        build_state.u_history = u_history;
+        build_state.dt_history = dt_hist;
+        const auto ti = integrator.buildContext(/*max_time_derivative_order=*/1, build_state);
+
+        systems::SystemStateView state;
+        state.time = 0.06666666666666667;
+        state.dt = 0.1;
+        state.effective_dt = 0.06666666666666667;
+        state.dt_prev = 0.1;
+        state.dt_history = dt_hist;
+        state.time_integration = &ti;
+
+        std::vector<Real> residual;
+        std::vector<Real> jacobian;
+        system.assembleMixedAuxiliaryDense(state, /*n_field_dofs=*/0, residual, jacobian);
+        ASSERT_EQ(residual.size(), 1u);
+        ASSERT_EQ(jacobian.size(), 1u);
+        EXPECT_NEAR(residual[0], 2.475, 1e-12);
+        EXPECT_NEAR(jacobian[0], 19.75, 1e-12);
+    }
 }
 
 TEST(AuxiliaryModelBuilder, PrepareAuxiliaryForAssembly_UsesStageXDotForOutputs)

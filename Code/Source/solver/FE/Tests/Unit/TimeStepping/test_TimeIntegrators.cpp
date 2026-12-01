@@ -219,6 +219,56 @@ TEST(TimeIntegrators, GeneralizedAlphaFirstOrderBuildContextProducesExpectedSten
     EXPECT_NEAR(ctx.dt1->a[2], 0.0, 1e-12);
 }
 
+TEST(TimeIntegrators, GeneralizedAlphaFirstOrderGivesRateCarryingParticipantsTheOneStepForm)
+{
+    using svmp::FE::Real;
+    using svmp::FE::timestepping::GeneralizedAlphaFirstOrderIntegrator;
+
+    const double alpha_m = 0.7;
+    const double alpha_f = 0.6;
+    const double gamma = 0.6;
+    const double dt = 0.1;
+    const double c = alpha_m / (gamma * dt * alpha_f);
+    const double c0 = (1.0 - alpha_m) - alpha_m * (1.0 - gamma) / gamma;
+
+    const std::vector<Real> u(4, 0.0);
+    const std::vector<Real> u_prev(4, 0.0);
+    const std::vector<Real> u_prev2(4, 0.0);
+    const std::vector<std::span<const Real>> u_hist = {u_prev, u_prev2};
+    const std::vector<double> dt_hist = {dt, dt};
+    svmp::FE::systems::SystemStateView state;
+    state.dt = dt;
+    state.dt_prev = dt;
+    state.u = u;
+    state.u_prev = u_prev;
+    state.u_prev2 = u_prev2;
+    state.u_history = u_hist;
+    state.dt_history = dt_hist;
+
+    // The fields' stencil differs between the history modes; a participant that
+    // carries its own rate (auxiliary states) takes (c, -c, c0) in both.
+    for (const int history_rate_order : {0, 1, 2}) {
+        SCOPED_TRACE(history_rate_order);
+        GeneralizedAlphaFirstOrderIntegrator integ({
+            .alpha_m = alpha_m,
+            .alpha_f = alpha_f,
+            .gamma = gamma,
+            .history_rate_order = history_rate_order,
+        });
+        const auto ctx = integ.buildContext(/*max_time_derivative_order=*/1, state);
+        ASSERT_TRUE(ctx.dt1_carried_rate.has_value());
+        ASSERT_EQ(ctx.dt1_carried_rate->a.size(), 3u);
+        EXPECT_NEAR(ctx.dt1_carried_rate->a[0], c, 1e-12);
+        EXPECT_NEAR(ctx.dt1_carried_rate->a[1], -c, 1e-12);
+        EXPECT_NEAR(ctx.dt1_carried_rate->a[2], c0, 1e-12);
+        if (history_rate_order == 0) {
+            EXPECT_EQ(ctx.dt1->a, ctx.dt1_carried_rate->a);
+        } else {
+            EXPECT_NE(ctx.dt1->a[2], ctx.dt1_carried_rate->a[2]);
+        }
+    }
+}
+
 TEST(TimeIntegrators, GeneralizedAlphaFirstOrderValidatesParameters)
 {
     using svmp::FE::timestepping::GeneralizedAlphaFirstOrderIntegrator;

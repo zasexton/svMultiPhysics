@@ -6290,22 +6290,25 @@ static void zeroConstrainedDerivativeRows(std::unordered_map<GlobalIndex, Real>&
     }
 
     const auto* ti = state.time_integration ? state.time_integration->stencil(1) : nullptr;
+    // The integrator's stencil for a participant that carries its own rate.
+    const auto* carried =
+        state.time_integration != nullptr && state.time_integration->dt1_carried_rate.has_value()
+            ? &*state.time_integration->dt1_carried_rate
+            : nullptr;
     if (ti && !ti->a.empty()) {
-        if (state.time_integration != nullptr &&
-            state.time_integration->integrator_name == "GeneralizedAlpha(1stOrder)" &&
-            ti->a.size() == 3u) {
+        if (carried != nullptr && carried->a.size() == 3u) {
             if (entity_committed_rate.size() == entity_x.size()) {
-                out.dxdot_dx_coeff = ti->coeff(0);
+                out.dxdot_dx_coeff = carried->coeff(0);
                 for (std::size_t i = 0; i < entity_x.size(); ++i) {
                     out.xdot[i] =
-                        ti->coeff(0) * entity_x[i] +
-                        ti->coeff(1) * entity_committed[i] +
-                        ti->coeff(2) * entity_committed_rate[i];
+                        carried->coeff(0) * entity_x[i] +
+                        carried->coeff(1) * entity_committed[i] +
+                        carried->coeff(2) * entity_committed_rate[i];
                 }
                 return out;
             }
             if (!out.history_spans.empty()) {
-                out.dxdot_dx_coeff = ti->coeff(0);
+                out.dxdot_dx_coeff = carried->coeff(0);
                 const auto xdot_n = reconstructRateFromHistory(
                     entity_committed,
                     out.history_spans,
@@ -6314,9 +6317,9 @@ static void zeroConstrainedDerivativeRows(std::unordered_map<GlobalIndex, Real>&
                     state.dt_history);
                 for (std::size_t i = 0; i < entity_x.size(); ++i) {
                     out.xdot[i] =
-                        ti->coeff(0) * entity_x[i] +
-                        ti->coeff(1) * entity_committed[i] +
-                        ti->coeff(2) * xdot_n[i];
+                        carried->coeff(0) * entity_x[i] +
+                        carried->coeff(1) * entity_committed[i] +
+                        carried->coeff(2) * xdot_n[i];
                 }
                 return out;
             }
@@ -16474,8 +16477,9 @@ void FESystem::ensureMonolithicCommittedRates(const SystemStateView& state)
 {
     const auto* ti = state.time_integration ? state.time_integration->stencil(1) : nullptr;
     if (state.time_integration == nullptr ||
-        state.time_integration->integrator_name != "GeneralizedAlpha(1stOrder)" ||
-        ti == nullptr || ti->a.size() != 3u ||
+        !state.time_integration->dt1_carried_rate.has_value() ||
+        state.time_integration->dt1_carried_rate->a.size() != 3u ||
+        ti == nullptr ||
         !auxiliary_state_manager_) {
         return;
     }
