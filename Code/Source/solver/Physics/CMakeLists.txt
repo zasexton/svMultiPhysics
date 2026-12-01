@@ -316,6 +316,7 @@ if(PHYSICS_BUILD_TESTS)
         Tests/Unit/test_FittedFreeSurfaceALE.cpp
         Tests/Unit/test_SharpBoundaryOperatorMPI.cpp
         Tests/Unit/test_FreeSurfaceCutStability.cpp
+        Tests/Unit/test_PlanarMaterialFlow.cpp
         Tests/Unit/test_FreeSurfaceSemiImplicitSurfaceTension.cpp
         Tests/Unit/test_FreeSurfaceWettedWalls.cpp
         Tests/Unit/test_CoreUtilities.cpp
@@ -405,7 +406,7 @@ if(PHYSICS_BUILD_TESTS)
         svmp_add_gtest(Physics_Tests_MPI_2
             TARGET test_physics
             MPI_RANKS 2
-            FILTER "PoissonSquareSteadyMPI.*:PoissonModuleMPI.*:MovingDomainPhysicsMPI.*:NavierStokesLegacyBCsMPI.*:NavierStokesVMSManufacturedMPI.*"
+            FILTER "PoissonSquareSteadyMPI.*:PoissonModuleMPI.*:MovingDomainPhysicsMPI.*:NavierStokesLegacyBCsMPI.*:NavierStokesVMSManufacturedMPI.*:PlanarMaterialFlowMPI.*"
             TIMEOUT 180
             LABELS MPI physics
         )

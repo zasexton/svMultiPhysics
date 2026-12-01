@@ -290,25 +290,7 @@ void runHomogeneousCellBatches(std::span<const assembly::AssemblyContext* const>
     const IntegralTerm& term,
     const assembly::AssemblyContext& ctx) noexcept
 {
-    if (term.domain != IntegralDomain::InteriorFace) {
-        return false;
-    }
-    const int active_marker = ctx.interiorFaceMarker();
-    const bool marker_matches = term.interface_marker < 0
-                                    ? active_marker < 0
-                                    : term.interface_marker == active_marker;
-    if (!marker_matches) {
-        return false;
-    }
-    if (!term.interior_facet_side.has_value()) {
-        return ctx.interiorFaceSide() ==
-               geometry::CutIntegrationSide::Interface;
-    }
-    const auto expected_side =
-        *term.interior_facet_side == CutVolumeSide::Negative
-            ? geometry::CutIntegrationSide::Negative
-            : geometry::CutIntegrationSide::Positive;
-    return ctx.interiorFaceSide() == expected_side;
+    return term.matchesInteriorFacet(ctx.interiorFaceMarker(), ctx.interiorFaceSide());
 }
 
 [[nodiscard]] FormExpr firstScalarProbeComponent(const FormExpr& expr,
@@ -13382,6 +13364,11 @@ assembly::RequiredData FormKernel::cutDomainRequiredData(int marker, geometry::C
     return ir_.cutDomainRequiredData(marker, side);
 }
 
+assembly::RequiredData FormKernel::interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const
+{
+    return ir_.interiorFacetRequiredData(marker, side);
+}
+
 bool FormKernel::differentiatesCutDomain(FieldId field, int marker, geometry::CutIntegrationSide side) const noexcept
 {
     return differentiatesDomain(ir_, field, marker, side);
@@ -14367,6 +14354,13 @@ assembly::RequiredData LinearFormKernel::cutDomainRequiredData(int marker, geome
     return required;
 }
 
+assembly::RequiredData LinearFormKernel::interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const
+{
+    auto required = bilinear_ir_.interiorFacetRequiredData(marker, side);
+    if (linear_ir_) required |= linear_ir_->interiorFacetRequiredData(marker, side);
+    return required;
+}
+
 assembly::RequiredData LinearFormKernel::getRequiredData() const noexcept
 {
     auto req = bilinear_ir_.requiredData();
@@ -15065,6 +15059,11 @@ NonlinearFormKernel& NonlinearFormKernel::operator=(NonlinearFormKernel&&) noexc
 assembly::RequiredData NonlinearFormKernel::cutDomainRequiredData(int marker, geometry::CutIntegrationSide side) const
 {
     return residual_ir_.cutDomainRequiredData(marker, side);
+}
+
+assembly::RequiredData NonlinearFormKernel::interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const
+{
+    return residual_ir_.interiorFacetRequiredData(marker, side);
 }
 
 assembly::RequiredData NonlinearFormKernel::getRequiredData() const noexcept
@@ -16960,6 +16959,15 @@ assembly::RequiredData SymbolicNonlinearFormKernel::cutDomainRequiredData(int ma
     auto required = residual_ir_.cutDomainRequiredData(marker, side);
     if (output_ != NonlinearKernelOutput::VectorOnly && tangent_ready_ && tangent_ir_.isCompiled()) {
         required |= tangent_ir_.cutDomainRequiredData(marker, side);
+    }
+    return required;
+}
+
+assembly::RequiredData SymbolicNonlinearFormKernel::interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const
+{
+    auto required = residual_ir_.interiorFacetRequiredData(marker, side);
+    if (output_ != NonlinearKernelOutput::VectorOnly && tangent_ready_ && tangent_ir_.isCompiled()) {
+        required |= tangent_ir_.interiorFacetRequiredData(marker, side);
     }
     return required;
 }

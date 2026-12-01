@@ -372,6 +372,24 @@ void FormIR::setTerms(std::vector<IntegralTerm> terms)
     impl_->indexCutSurfaceFields();
 }
 
+bool IntegralTerm::matchesInteriorFacet(int marker, geometry::CutIntegrationSide side) const noexcept
+{
+    if (domain != IntegralDomain::InteriorFace || (interface_marker < 0 ? marker >= 0 : interface_marker != marker))
+        return false;
+    if (!interior_facet_side)
+        return side == geometry::CutIntegrationSide::Interface;
+    return side == (*interior_facet_side == CutVolumeSide::Negative ? geometry::CutIntegrationSide::Negative
+                                                                    : geometry::CutIntegrationSide::Positive);
+}
+
+assembly::RequiredData FormIR::interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const noexcept
+{
+    auto result = assembly::RequiredData::None;
+    for (const auto& term : impl_->terms)
+        if (term.matchesInteriorFacet(marker, side)) result |= term.required_data;
+    return result;
+}
+
 assembly::RequiredData FormIR::cutDomainRequiredData(int marker, geometry::CutIntegrationSide side) const noexcept
 {
     auto result = assembly::RequiredData::None;

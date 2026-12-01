@@ -342,6 +342,9 @@ struct FreeSurfaceBoundary {
     // Default ON: with the velocity ghost penalty retired, small-cut
     // aggregation is the conditioning mechanism for unfitted cut bands.
     bool small_cut_aggregation{true};
+    /// Advect the material front on a fixed Triangle3 mesh and solve for a
+    /// separate P1 field on each connected portion of a basis support.
+    bool carry_material_interface{false};
     // Bound the distance and algebraic amplification of every aggregate
     // extension row.  These defaults match the FE constraint contract;
     // keeping them boundary-local makes the effective production state

@@ -7,6 +7,7 @@
 #include "Dofs/FieldDofMap.h"
 #include "Dofs/LinearEdgeTrace.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -52,6 +53,21 @@ class CutFieldDofMaps
     [[nodiscard]] const std::map<FieldId, FieldBinding>& bindings() const noexcept
     {
         return bindings_;
+    }
+
+    /// Remove a previous field binding while preparing a replacement registry.
+    /// A handler shared with another field keeps its rule and trace selectors.
+    void removeBinding(FieldId id)
+    {
+        const auto it = bindings_.find(id);
+        if (it == bindings_.end())
+            return;
+        const auto* base = &it->second.handler->getDofMap();
+        bindings_.erase(it);
+        if (std::none_of(bindings_.begin(), bindings_.end(), [base](const auto& entry) {
+                return &entry.second.handler->getDofMap() == base;
+            }))
+            fields_.erase(base);
     }
 
     /// Changing rule identities alone can reuse the algebraic system when all

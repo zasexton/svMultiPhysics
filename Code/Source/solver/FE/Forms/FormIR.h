@@ -39,6 +39,8 @@ enum class IntegralDomain : std::uint8_t {
  * @brief A single integral term (domain + integrand)
  */
 struct IntegralTerm {
+    [[nodiscard]] bool matchesInteriorFacet(int marker, geometry::CutIntegrationSide side) const noexcept;
+
     IntegralDomain domain{IntegralDomain::Cell};
 
     // For boundary integrals: marker >= 0 restricts to that marker; marker < 0 means "all".
@@ -131,6 +133,7 @@ public:
         [[nodiscard]] bool hasCutVolumeTerms() const noexcept;
 
     [[nodiscard]] assembly::RequiredData cutDomainRequiredData(int marker, geometry::CutIntegrationSide side) const noexcept;
+    [[nodiscard]] assembly::RequiredData interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const noexcept;
 
     /** Cut-geometry sources, in kernel-table order, for exactly this marker
      *  (-1 denotes the all-marker kernel) and optional generated-side group. */

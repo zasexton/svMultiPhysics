@@ -272,12 +272,13 @@ void mixCutVolumeBasisCacheHash(std::uint64_t& h, Real value) noexcept
     mixCutVolumeBasisCacheHash(h, bits);
 }
 
+constexpr auto material_velocity_requirements = RequiredData::MeshVelocity | RequiredData::MeshVelocityGradient;
+
 // The frozen material chart supplies only these two moving-domain terminals.
 [[nodiscard]] RequiredData fittedMotionRequirements(RequiredData required, bool material_trajectory)
 {
-    constexpr auto supplied = RequiredData::MeshVelocity | RequiredData::MeshVelocityGradient;
     return material_trajectory ? static_cast<RequiredData>(
-        static_cast<std::uint64_t>(required) & ~static_cast<std::uint64_t>(supplied)) : required;
+        static_cast<std::uint64_t>(required) & ~static_cast<std::uint64_t>(material_velocity_requirements)) : required;
 }
 
 void populateMaterialVelocity(AssemblyContext& context, RequiredData required,
@@ -5244,7 +5245,10 @@ AssemblyResult StandardAssembler::assembleInteriorFaces(
         vector_view->beginAssemblyPhase();
     }
 
-    const auto required_data = kernel.getRequiredData();
+    const auto all_data = kernel.getRequiredData();
+    const auto required_data = (all_data & material_velocity_requirements) == RequiredData::None ? all_data :
+        fittedMotionRequirements(all_data, true) |
+        (kernel.interiorFacetRequiredData(interior_facet_marker, interior_facet_side) & material_velocity_requirements);
     const auto kernel_field_requirements = kernel.fieldRequirements();
     const auto field_requirements = effectiveFieldRequirements(required_data, kernel_field_requirements);
     const bool need_field_solutions = !field_requirements.empty();
@@ -11462,7 +11466,12 @@ AssemblyResult StandardAssembler::assembleCutInterfaces(
                 FEException,
                 "StandardAssembler::assembleCutInterfaces: generated cut interfaces support parent-cell fields only");
 
-    const auto required_data = kernel.getRequiredData();
+    // The same residual kernel may contain relative convection on a material
+    // volume and pure traction on its surface. Bind moving data on the
+    // surface only for terms that actually read it on that marker.
+    const auto surface_data = kernel.cutDomainRequiredData(interface_marker, geometry::CutIntegrationSide::Interface);
+    const auto required_data = fittedMotionRequirements(kernel.getRequiredData(), true) |
+                               (surface_data & material_velocity_requirements);
     const auto kernel_field_requirements = kernel.fieldRequirements();
     const auto field_requirements = effectiveFieldRequirements(required_data, kernel_field_requirements);
     const bool need_field_solutions = !field_requirements.empty();

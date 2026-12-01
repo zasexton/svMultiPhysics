@@ -146,6 +146,7 @@ public:
     [[nodiscard]] bool hasInterfaceFace() const noexcept override;
     [[nodiscard]] bool requiresTwoSidedInterfaceFace() const noexcept override;
     [[nodiscard]] assembly::RequiredData cutDomainRequiredData(int marker, geometry::CutIntegrationSide side) const override;
+    [[nodiscard]] assembly::RequiredData interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const override;
     [[nodiscard]] bool differentiatesCutDomain(FieldId field, int marker, geometry::CutIntegrationSide side) const noexcept override;
     [[nodiscard]] bool requiresTwoSidedInterfaceFaceOnMarker(int interface_marker) const noexcept override;
     [[nodiscard]] bool supportsCellBatch() const noexcept override { return true; }
@@ -228,6 +229,7 @@ public:
 
     [[nodiscard]] bool differentiatesCutDomain(FieldId field, int marker, geometry::CutIntegrationSide side) const noexcept override;
     [[nodiscard]] assembly::RequiredData cutDomainRequiredData(int marker, geometry::CutIntegrationSide side) const override;
+    [[nodiscard]] assembly::RequiredData interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const override;
     [[nodiscard]] assembly::RequiredData getRequiredData() const noexcept override;
     [[nodiscard]] std::vector<assembly::FieldRequirement> fieldRequirements() const override;
     [[nodiscard]] assembly::MaterialStateSpec materialStateSpec() const noexcept override;
@@ -329,6 +331,7 @@ public:
     NonlinearFormKernel& operator=(const NonlinearFormKernel&) = delete;
 
     [[nodiscard]] assembly::RequiredData cutDomainRequiredData(int marker, geometry::CutIntegrationSide side) const override;
+    [[nodiscard]] assembly::RequiredData interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const override;
     [[nodiscard]] assembly::RequiredData getRequiredData() const noexcept override;
     [[nodiscard]] std::vector<assembly::FieldRequirement> fieldRequirements() const override;
     [[nodiscard]] assembly::MaterialStateSpec materialStateSpec() const noexcept override;
@@ -441,6 +444,7 @@ public:
     [[nodiscard]] bool hasInterfaceFace() const noexcept override;
     [[nodiscard]] bool requiresTwoSidedInterfaceFace() const noexcept override;
     [[nodiscard]] assembly::RequiredData cutDomainRequiredData(int marker, geometry::CutIntegrationSide side) const override;
+    [[nodiscard]] assembly::RequiredData interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const override;
     [[nodiscard]] bool differentiatesCutDomain(FieldId field, int marker, geometry::CutIntegrationSide side) const noexcept override;
     [[nodiscard]] bool requiresTwoSidedInterfaceFaceOnMarker(int interface_marker) const noexcept override;
     [[nodiscard]] bool supportsCellBatch() const noexcept override { return true; }

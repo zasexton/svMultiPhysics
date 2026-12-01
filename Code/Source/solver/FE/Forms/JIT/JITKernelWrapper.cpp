@@ -596,6 +596,11 @@ assembly::RequiredData JITKernelWrapper::cutDomainRequiredData(int marker, geome
     return fallback_->cutDomainRequiredData(marker, side);
 }
 
+assembly::RequiredData JITKernelWrapper::interiorFacetRequiredData(int marker, geometry::CutIntegrationSide side) const
+{
+    return fallback_->interiorFacetRequiredData(marker, side);
+}
+
 bool JITKernelWrapper::differentiatesCutDomain(FieldId field, int marker, geometry::CutIntegrationSide side) const noexcept
 {
     return fallback_->differentiatesCutDomain(field, marker, side);

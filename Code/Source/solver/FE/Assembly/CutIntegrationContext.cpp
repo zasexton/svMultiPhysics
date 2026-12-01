@@ -10,6 +10,13 @@ namespace svmp::FE::assembly {
 std::shared_ptr<const CutIntegrationContext> CutIntegrationContext::withPlanarMaterialTrajectory(
     const interfaces::PlanarMaterialCut& cut, Real map_elapsed, Real assembly_elapsed) const
 {
+    return withPlanarMaterialTrajectory(cut, map_elapsed, assembly_elapsed, {});
+}
+
+std::shared_ptr<const CutIntegrationContext> CutIntegrationContext::withPlanarMaterialTrajectory(
+    const interfaces::PlanarMaterialCut& cut, Real map_elapsed, Real assembly_elapsed,
+    std::shared_ptr<const CutFieldDofMaps> fields) const
+{
     const auto& request = cut.domain.request();
     const int marker = request.interface_marker;
     assertAllLevelSetGeometrySnapshotsCurrent();
@@ -31,6 +38,8 @@ std::shared_ptr<const CutIntegrationContext> CutIntegrationContext::withPlanarMa
         remaining.emplace(volume_rules_.at(index).provenance.source_stable_id, index);
 
     auto candidate = std::make_shared<CutIntegrationContext>(*this);
+    if (fields)
+        candidate->setFieldDofMaps(std::move(fields));
     candidate->material_trajectories_.resize(volume_rules_.size());
     for (auto& [receiving, points] : rules) {
         const auto found = remaining.find(receiving.provenance.source_stable_id);

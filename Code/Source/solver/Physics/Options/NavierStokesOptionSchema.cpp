@@ -204,6 +204,8 @@ opt::OptionSchema<FreeSurfaceBoundary> makeFreeSurfaceBoundarySchema()
              ScalarValueCodec{.real = opt::RealCodec{.minimum = 0.0, .open_minimum = true}})
         .key("Kinematic_nitsche_gamma", &B::kinematic_nitsche_gamma, anyReal())
         .key("Small_cut_aggregation", &B::small_cut_aggregation, relaxedBool())
+        .key("Carry_material_interface", &B::carry_material_interface, relaxedBool(),
+             doc("transport the one-phase P1 interface and histories on a fixed triangular mesh"))
         .key("Small_cut_aggregation_maximum_root_path_length",
              opt::nestedMember(&B::small_cut_aggregation_guards, &Guards::maximum_root_path_length),
              opt::IntCodec{.minimum = 1})
@@ -1186,6 +1188,7 @@ std::string continuousInteriorPenaltyJson(
             << ",\"generated_interface_geometry\":"
             << json::quote(freeSurfaceGeneratedInterfaceGeometryName(
                    boundary.generated_interface_geometry))
+            << ",\"carry_material_interface\":" << json::boolean(boundary.carry_material_interface)
             << ",\"geometry_tangent_policy\":"
             << json::quote(levelSetGeometryTangentPolicyName(
                    boundary.geometry_tangent_policy))
@@ -1590,6 +1593,7 @@ const std::vector<std::string>& unfitted_interface_spellings()
       "Level_set_field_name",
       "Generated_interface_domain_id",
       "Generated_interface_geometry",
+      "Carry_material_interface",
       "Geometry_tangent_policy",
       "Level_set_isovalue",
   };

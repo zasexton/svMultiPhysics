@@ -404,6 +404,9 @@ public:
     /// Build an immutable assembly candidate for the negative side of this frozen cut.
     /// The caller coordinates preparation failures before collectively publishing the candidate.
     [[nodiscard]] std::shared_ptr<const CutIntegrationContext> withPlanarMaterialTrajectory(
+        const interfaces::PlanarMaterialCut& cut, Real map_elapsed, Real assembly_elapsed,
+        std::shared_ptr<const CutFieldDofMaps> fields) const;
+    [[nodiscard]] std::shared_ptr<const CutIntegrationContext> withPlanarMaterialTrajectory(
         const interfaces::PlanarMaterialCut& cut, Real map_elapsed, Real assembly_elapsed) const;
 
     [[nodiscard]] std::optional<Real> materialTrajectoryElapsed(int marker) const noexcept {

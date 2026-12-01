@@ -26,6 +26,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetRecords.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "FE/Basis/BasisTraits.h"
 #include "FE/Spaces/ProductSpace.h"
 
@@ -198,7 +199,10 @@ NavierStokesVMSIntegrands navierStokesVMSIntegrands(const NavierStokesTerms& t,
     const auto chi = s.moving_control_volume ? (div(w) * u) : zero;       // moving control volume
     // (a.grad) u, plus div(a) u for the conservative transport (div(a) taken
     // term by term, as divergences of the fields).
-    const auto div_a = [&] { return s.ale ? div(u) - div(w_mesh) : div(u); };
+    const auto div_a = [&] {
+        if (!s.convection) return s.ale ? -div(w_mesh) : FormExpr::constant(0.);
+        return s.ale ? div(u) - div(w_mesh) : div(u);
+    };
     const auto transport = [&] { return s.conservative_transport ? advect(a, u) + div_a() * u : advect(a, u); };
 
     // Strong momentum residual without and with the pressure gradient.
@@ -483,15 +487,23 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     const auto* liquid = preflight.active_boundary_index
         ? &free_surfaces[*preflight.active_boundary_index] : nullptr;
     const bool cut_liquid = liquid != nullptr;
+    const bool carried = cut_liquid && liquid->carry_material_interface;
+    if (carried) {
+        system.attachment<free_surface::PlanarMaterialFlowDomain>() = {
+            u_id, p_id, system.findFieldByName(liquid->level_set_field_name), liquid->interface_marker,
+            liquid->generated_interface_domain_id, o.density};
+    }
     if (cut_liquid && isExteriorOnePhaseBoundary(*liquid)) {
         plan.anchorGauge(o.operator_tag, Factories::freeSurfacePressureAnchor(p_id, *liquid));
     }
-    const bool liquid_constraints = cut_liquid && hasNativeMeshOrWarn(system);
+    // The carried fields already contain exactly the connected wet supports.
+    // Background dry pins and extrapolation to a neighboring root would
+    // constrain independent physical values on a detached component.
+    const bool liquid_constraints = cut_liquid && !carried && hasNativeMeshOrWarn(system);
     const bool aggregated = liquid_constraints && liquid->small_cut_aggregation;
+    if ((liquid_constraints || carried) && !system.findAttachment<FE::level_set::LevelSetRecordLabels>())
+        system.attachment<FE::level_set::LevelSetRecordLabels>() = free_surface::levelSetRecordLabels;
     if (liquid_constraints) {
-        if (!system.findAttachment<FE::level_set::LevelSetRecordLabels>()) {
-            system.attachment<FE::level_set::LevelSetRecordLabels>() = free_surface::levelSetRecordLabels;
-        }
         const auto L =
             preflight.surface_identities[*preflight.active_boundary_index].geometry.value()
                 .side(activeDomainSide(liquid->active_domain));
@@ -530,13 +542,13 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     const auto g = constantVector(o.body_force, dim);
     const NavierStokesTerms t{u, p, v, q, rho, viscosity(o, u),
                               bodyForce(o, g, dim, source_table, body_force, u), dim};
-    const bool mcv = o.enable_ale &&
+    const bool mcv = carried || (o.enable_ale &&
                      (o.ale_momentum_form == ALEMomentumForm::Conservative ||
-                      (o.ale_momentum_form == ALEMomentumForm::Legacy && o.include_moving_control_volume_transient));
-    const bool conservative = o.enable_ale && o.enable_convection &&
-                              o.ale_momentum_form == ALEMomentumForm::Conservative;
+                      (o.ale_momentum_form == ALEMomentumForm::Legacy && o.include_moving_control_volume_transient)));
+    const bool conservative = carried || (o.enable_ale && o.enable_convection &&
+                              o.ale_momentum_form == ALEMomentumForm::Conservative);
     const auto r = navierStokesVMSIntegrands(
-        t, {.convection = o.enable_convection, .ale = o.enable_ale, .moving_control_volume = mcv,
+        t, {.convection = o.enable_convection, .ale = o.enable_ale || carried, .moving_control_volume = mcv,
             .conservative_transport = conservative, .vms = preflight.enable_vms,
             .ct_m = o.ct_m, .ct_c = o.ct_c, .epsilon = o.stabilization_epsilon,
             .stabilization = o.stabilization, .continuous_interior_penalty = o.continuous_interior_penalty});

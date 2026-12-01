@@ -317,66 +317,100 @@ private:
     std::vector<GlobalIndex> owned_rows_;
 };
 
-class CellListMeshAccess final : public IMeshAccess {
+// The ghost policy changes traversal. A face and its adjacent cells keep
+// their mesh-global identities on every rank, including on ghost copies.
+class PartitionTraversalMesh : public IMeshAccess {
 public:
-    CellListMeshAccess(const IMeshAccess& base, std::span<const GlobalIndex> cell_ids)
-        : base_(&base), cell_ids_(cell_ids)
-    {
-    }
+    explicit PartitionTraversalMesh(const IMeshAccess& base) : base_(base) {}
 
-    [[nodiscard]] GlobalIndex numCells() const override { return static_cast<GlobalIndex>(cell_ids_.size()); }
-    [[nodiscard]] GlobalIndex numOwnedCells() const override { return static_cast<GlobalIndex>(cell_ids_.size()); }
-    [[nodiscard]] GlobalIndex numVertices() const override { return base_->numVertices(); }
-    [[nodiscard]] GlobalIndex numOwnedVertices() const override { return base_->numOwnedVertices(); }
-    [[nodiscard]] GlobalIndex numBoundaryFaces() const override { return base_->numBoundaryFaces(); }
-    [[nodiscard]] GlobalIndex numInteriorFaces() const override { return base_->numInteriorFaces(); }
-    [[nodiscard]] int dimension() const override { return base_->dimension(); }
-    [[nodiscard]] bool isOwnedCell(GlobalIndex cell_id) const override { return base_->isOwnedCell(cell_id); }
-    [[nodiscard]] ElementType getCellType(GlobalIndex cell_id) const override { return base_->getCellType(cell_id); }
-    [[nodiscard]] int getCellDomainId(GlobalIndex cell_id) const override { return base_->getCellDomainId(cell_id); }
+    [[nodiscard]] bool globalEntityIdsAvailable() const override { return base_.globalEntityIdsAvailable(); }
+    [[nodiscard]] GlobalIndex getCellGlobalId(GlobalIndex cell) const override { return base_.getCellGlobalId(cell); }
+    [[nodiscard]] GlobalIndex getBoundaryFaceGlobalId(GlobalIndex face) const override
+    {
+        return base_.getBoundaryFaceGlobalId(face);
+    }
+    [[nodiscard]] int parallelRank() const override { return base_.parallelRank(); }
+    [[nodiscard]] int parallelSize() const override { return base_.parallelSize(); }
+    [[nodiscard]] int getCellOwnerRank(GlobalIndex cell) const override { return base_.getCellOwnerRank(cell); }
+    [[nodiscard]] int getBoundaryFaceOwnerRank(GlobalIndex face, GlobalIndex cell) const override
+    {
+        return base_.getBoundaryFaceOwnerRank(face, cell);
+    }
+    [[nodiscard]] GlobalIndex numVertices() const override { return base_.numVertices(); }
+    [[nodiscard]] GlobalIndex numOwnedVertices() const override { return base_.numOwnedVertices(); }
+    [[nodiscard]] GlobalIndex numBoundaryFaces() const override { return base_.numBoundaryFaces(); }
+    [[nodiscard]] GlobalIndex numInteriorFaces() const override { return base_.numInteriorFaces(); }
+    [[nodiscard]] int dimension() const override { return base_.dimension(); }
+    [[nodiscard]] bool isOwnedCell(GlobalIndex cell_id) const override { return base_.isOwnedCell(cell_id); }
+    [[nodiscard]] ElementType getCellType(GlobalIndex cell_id) const override { return base_.getCellType(cell_id); }
+    [[nodiscard]] int getCellDomainId(GlobalIndex cell_id) const override { return base_.getCellDomainId(cell_id); }
 
     void getCellNodes(GlobalIndex cell_id, std::vector<GlobalIndex>& nodes) const override
     {
-        base_->getCellNodes(cell_id, nodes);
+        base_.getCellNodes(cell_id, nodes);
     }
 
     [[nodiscard]] std::array<Real, 3> getNodeCoordinates(GlobalIndex node_id) const override
     {
-        return base_->getNodeCoordinates(node_id);
+        return base_.getNodeCoordinates(node_id);
     }
 
     void getCellCoordinates(GlobalIndex cell_id, std::vector<std::array<Real, 3>>& coords) const override
     {
-        base_->getCellCoordinates(cell_id, coords);
+        base_.getCellCoordinates(cell_id, coords);
     }
 
     [[nodiscard]] bool supportsCoordinateFrame(CoordinateFrame frame) const override
     {
-        return base_->supportsCoordinateFrame(frame);
+        return base_.supportsCoordinateFrame(frame);
     }
 
     void getCellCoordinates(GlobalIndex cell_id,
                             CoordinateFrame frame,
                             std::vector<std::array<Real, 3>>& coords) const override
     {
-        base_->getCellCoordinates(cell_id, frame, coords);
+        base_.getCellCoordinates(cell_id, frame, coords);
     }
 
     [[nodiscard]] LocalIndex getLocalFaceIndex(GlobalIndex face_id, GlobalIndex cell_id) const override
     {
-        return base_->getLocalFaceIndex(face_id, cell_id);
+        return base_.getLocalFaceIndex(face_id, cell_id);
     }
 
     [[nodiscard]] int getBoundaryFaceMarker(GlobalIndex face_id) const override
     {
-        return base_->getBoundaryFaceMarker(face_id);
+        return base_.getBoundaryFaceMarker(face_id);
     }
 
     [[nodiscard]] std::pair<GlobalIndex, GlobalIndex> getInteriorFaceCells(GlobalIndex face_id) const override
     {
-        return base_->getInteriorFaceCells(face_id);
+        return base_.getInteriorFaceCells(face_id);
     }
 
+    void forEachBoundaryFace(int marker,
+                             std::function<void(GlobalIndex, GlobalIndex)> callback) const override
+    {
+        base_.forEachBoundaryFace(marker, std::move(callback));
+    }
+
+    void forEachInteriorFace(std::function<void(GlobalIndex, GlobalIndex, GlobalIndex)> callback) const override
+    {
+        base_.forEachInteriorFace(std::move(callback));
+    }
+
+protected:
+    const IMeshAccess& base_;
+};
+
+class CellListMeshAccess final : public PartitionTraversalMesh {
+public:
+    CellListMeshAccess(const IMeshAccess& base, std::span<const GlobalIndex> cell_ids)
+        : PartitionTraversalMesh(base), cell_ids_(cell_ids)
+    {
+    }
+
+    [[nodiscard]] GlobalIndex numCells() const override { return static_cast<GlobalIndex>(cell_ids_.size()); }
+    [[nodiscard]] GlobalIndex numOwnedCells() const override { return static_cast<GlobalIndex>(cell_ids_.size()); }
     void forEachCell(std::function<void(GlobalIndex)> callback) const override
     {
         for (const auto cell : cell_ids_) {
@@ -389,185 +423,51 @@ public:
         forEachCell(std::move(callback));
     }
 
-    void forEachBoundaryFace(int marker,
-                             std::function<void(GlobalIndex, GlobalIndex)> callback) const override
-    {
-        base_->forEachBoundaryFace(marker, std::move(callback));
-    }
-
-    void forEachInteriorFace(std::function<void(GlobalIndex, GlobalIndex, GlobalIndex)> callback) const override
-    {
-        base_->forEachInteriorFace(std::move(callback));
-    }
-
 private:
-    const IMeshAccess* base_{nullptr};
     std::span<const GlobalIndex> cell_ids_{};
 };
 
-class AllLocalCellsMeshAccess final : public IMeshAccess {
+class AllLocalCellsMeshAccess final : public PartitionTraversalMesh {
 public:
-    explicit AllLocalCellsMeshAccess(const IMeshAccess& base)
-        : base_(&base)
-    {
-    }
+    using PartitionTraversalMesh::PartitionTraversalMesh;
 
-    [[nodiscard]] GlobalIndex numCells() const override { return base_->numCells(); }
-    [[nodiscard]] GlobalIndex numOwnedCells() const override { return base_->numCells(); }
-    [[nodiscard]] GlobalIndex numVertices() const override { return base_->numVertices(); }
-    [[nodiscard]] GlobalIndex numOwnedVertices() const override { return base_->numVertices(); }
-    [[nodiscard]] GlobalIndex numBoundaryFaces() const override { return base_->numBoundaryFaces(); }
-    [[nodiscard]] GlobalIndex numInteriorFaces() const override { return base_->numInteriorFaces(); }
-    [[nodiscard]] int dimension() const override { return base_->dimension(); }
-    [[nodiscard]] bool isOwnedCell(GlobalIndex /*cell_id*/) const override { return true; }
-    [[nodiscard]] ElementType getCellType(GlobalIndex cell_id) const override { return base_->getCellType(cell_id); }
-    [[nodiscard]] int getCellDomainId(GlobalIndex cell_id) const override { return base_->getCellDomainId(cell_id); }
-
-    void getCellNodes(GlobalIndex cell_id, std::vector<GlobalIndex>& nodes) const override
-    {
-        base_->getCellNodes(cell_id, nodes);
-    }
-
-    [[nodiscard]] std::array<Real, 3> getNodeCoordinates(GlobalIndex node_id) const override
-    {
-        return base_->getNodeCoordinates(node_id);
-    }
-
-    void getCellCoordinates(GlobalIndex cell_id, std::vector<std::array<Real, 3>>& coords) const override
-    {
-        base_->getCellCoordinates(cell_id, coords);
-    }
-
-    [[nodiscard]] bool supportsCoordinateFrame(CoordinateFrame frame) const override
-    {
-        return base_->supportsCoordinateFrame(frame);
-    }
-
-    void getCellCoordinates(GlobalIndex cell_id,
-                            CoordinateFrame frame,
-                            std::vector<std::array<Real, 3>>& coords) const override
-    {
-        base_->getCellCoordinates(cell_id, frame, coords);
-    }
-
-    [[nodiscard]] LocalIndex getLocalFaceIndex(GlobalIndex face_id, GlobalIndex cell_id) const override
-    {
-        return base_->getLocalFaceIndex(face_id, cell_id);
-    }
-
-    [[nodiscard]] int getBoundaryFaceMarker(GlobalIndex face_id) const override
-    {
-        return base_->getBoundaryFaceMarker(face_id);
-    }
-
-    [[nodiscard]] std::pair<GlobalIndex, GlobalIndex> getInteriorFaceCells(GlobalIndex face_id) const override
-    {
-        return base_->getInteriorFaceCells(face_id);
-    }
+    [[nodiscard]] GlobalIndex numCells() const override { return base_.numCells(); }
+    [[nodiscard]] GlobalIndex numOwnedCells() const override { return base_.numCells(); }
+    [[nodiscard]] bool isOwnedCell(GlobalIndex) const override { return true; }
 
     void forEachCell(std::function<void(GlobalIndex)> callback) const override
     {
-        base_->forEachCell(std::move(callback));
+        base_.forEachCell(std::move(callback));
     }
 
     void forEachOwnedCell(std::function<void(GlobalIndex)> callback) const override
     {
-        base_->forEachCell(std::move(callback));
+        base_.forEachCell(std::move(callback));
     }
 
-    void forEachBoundaryFace(int marker,
-                             std::function<void(GlobalIndex, GlobalIndex)> callback) const override
-    {
-        base_->forEachBoundaryFace(marker, std::move(callback));
-    }
-
-    void forEachInteriorFace(std::function<void(GlobalIndex, GlobalIndex, GlobalIndex)> callback) const override
-    {
-        base_->forEachInteriorFace(std::move(callback));
-    }
-
-private:
-    const IMeshAccess* base_{nullptr};
 };
 
-class OwnedCellsMeshAccess final : public IMeshAccess {
+class OwnedCellsMeshAccess final : public PartitionTraversalMesh {
 public:
-    explicit OwnedCellsMeshAccess(const IMeshAccess& base)
-        : base_(&base)
-    {
-    }
+    using PartitionTraversalMesh::PartitionTraversalMesh;
 
-    [[nodiscard]] GlobalIndex numCells() const override { return base_->numCells(); }
-    [[nodiscard]] GlobalIndex numOwnedCells() const override { return base_->numCells(); }
-    [[nodiscard]] GlobalIndex numVertices() const override { return base_->numVertices(); }
-    [[nodiscard]] GlobalIndex numOwnedVertices() const override { return base_->numVertices(); }
-    [[nodiscard]] GlobalIndex numBoundaryFaces() const override { return base_->numBoundaryFaces(); }
-    [[nodiscard]] GlobalIndex numInteriorFaces() const override { return base_->numInteriorFaces(); }
-    [[nodiscard]] int dimension() const override { return base_->dimension(); }
-    [[nodiscard]] bool isOwnedCell(GlobalIndex cell_id) const override
-    {
-        return base_->isOwnedCell(cell_id);
-    }
-    [[nodiscard]] ElementType getCellType(GlobalIndex cell_id) const override { return base_->getCellType(cell_id); }
-    [[nodiscard]] int getCellDomainId(GlobalIndex cell_id) const override { return base_->getCellDomainId(cell_id); }
-
-    void getCellNodes(GlobalIndex cell_id, std::vector<GlobalIndex>& nodes) const override
-    {
-        base_->getCellNodes(cell_id, nodes);
-    }
-
-    [[nodiscard]] std::array<Real, 3> getNodeCoordinates(GlobalIndex node_id) const override
-    {
-        return base_->getNodeCoordinates(node_id);
-    }
-
-    void getCellCoordinates(GlobalIndex cell_id, std::vector<std::array<Real, 3>>& coords) const override
-    {
-        base_->getCellCoordinates(cell_id, coords);
-    }
-
-    [[nodiscard]] bool supportsCoordinateFrame(CoordinateFrame frame) const override
-    {
-        return base_->supportsCoordinateFrame(frame);
-    }
-
-    void getCellCoordinates(GlobalIndex cell_id,
-                            CoordinateFrame frame,
-                            std::vector<std::array<Real, 3>>& coords) const override
-    {
-        base_->getCellCoordinates(cell_id, frame, coords);
-    }
-
-    [[nodiscard]] LocalIndex getLocalFaceIndex(GlobalIndex face_id, GlobalIndex cell_id) const override
-    {
-        return base_->getLocalFaceIndex(face_id, cell_id);
-    }
-
-    [[nodiscard]] int getBoundaryFaceMarker(GlobalIndex face_id) const override
-    {
-        return base_->getBoundaryFaceMarker(face_id);
-    }
-
-    [[nodiscard]] std::pair<GlobalIndex, GlobalIndex> getInteriorFaceCells(GlobalIndex face_id) const override
-    {
-        return base_->getInteriorFaceCells(face_id);
-    }
-
+    [[nodiscard]] GlobalIndex numCells() const override { return base_.numCells(); }
+    [[nodiscard]] GlobalIndex numOwnedCells() const override { return base_.numCells(); }
     void forEachCell(std::function<void(GlobalIndex)> callback) const override
     {
-        base_->forEachOwnedCell(std::move(callback));
+        base_.forEachOwnedCell(std::move(callback));
     }
 
     void forEachOwnedCell(std::function<void(GlobalIndex)> callback) const override
     {
-        base_->forEachOwnedCell(std::move(callback));
+        base_.forEachOwnedCell(std::move(callback));
     }
 
     void forEachBoundaryFace(int marker,
                              std::function<void(GlobalIndex, GlobalIndex)> callback) const override
     {
-        base_->forEachBoundaryFace(marker, [&](GlobalIndex face_id, GlobalIndex cell_id) {
-            if (base_->isOwnedCell(cell_id)) {
+        base_.forEachBoundaryFace(marker, [&](GlobalIndex face_id, GlobalIndex cell_id) {
+            if (base_.isOwnedCell(cell_id)) {
                 callback(face_id, cell_id);
             }
         });
@@ -575,22 +475,20 @@ public:
 
     void forEachInteriorFace(std::function<void(GlobalIndex, GlobalIndex, GlobalIndex)> callback) const override
     {
-        base_->forEachInteriorFace(
+        base_.forEachInteriorFace(
             [&](GlobalIndex face_id, GlobalIndex cell_minus, GlobalIndex cell_plus) {
                 // Local face2cell orientation is not communicator-canonical:
                 // the same physical face can name the locally owned cell as
                 // `minus` on both ranks.  Expose every face adjacent to an
                 // owned cell; StandardAssembler selects one adjacent cell by
                 // a partition-invariant signature before reverse-scatter.
-                if (base_->isOwnedCell(cell_minus) ||
-                    base_->isOwnedCell(cell_plus)) {
+                if (base_.isOwnedCell(cell_minus) ||
+                    base_.isOwnedCell(cell_plus)) {
                     callback(face_id, cell_minus, cell_plus);
                 }
             });
     }
 
-private:
-    const IMeshAccess* base_{nullptr};
 };
 
 template <typename Callback>

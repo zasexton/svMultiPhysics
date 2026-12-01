@@ -1609,6 +1609,22 @@ NavierStokesPreflight preflightNavierStokes(
             }
             effective_bc.interface_marker = prepareSurfaceIdentity(system, bc, identity);
         }
+        const auto nodal_triangle = [](const FE::spaces::FunctionSpace& space) {
+            return space.space_type() == FE::spaces::SpaceType::H1 && space.value_dimension() == 1 &&
+                   space.element_type() == FE::ElementType::Triangle3 && space.polynomial_order() == 1 &&
+                   !space.is_variable_order() && space.element().basis().basis_type() == FE::BasisType::Lagrange;
+        };
+        const auto* velocity_product = dynamic_cast<const FE::spaces::ProductSpace*>(velocity_space.get());
+        if (effective_bc.carry_material_interface &&
+            (!isUnfittedLevelSet(effective_bc) || !isExteriorOnePhaseBoundary(effective_bc) ||
+             effective_bc.active_domain != FreeSurfaceActiveDomain::LevelSetNegative || options.enable_ale ||
+             effective_bc.generated_interface_geometry != FreeSurfaceGeneratedInterfaceGeometry::LinearCorner ||
+             effective_bc.geometry_tangent_policy != LevelSetGeometryTangentPolicy::RefreshedFrozenQuadrature ||
+             dim != 2 || !velocity_product || velocity_product->value_dimension() != 2 ||
+             !nodal_triangle(*velocity_product->base_space()) || !nodal_triangle(*pressure_space))) {
+            throw std::invalid_argument("Carry_material_interface requires one negative liquid with fixed Triangle3 "
+                                        "P1 velocity and pressure and a frozen linear-corner seed");
+        }
         validateFreeSurfaceBoundary(effective_bc,
                                     options,
                                     options.enable_ale,

@@ -871,6 +871,12 @@ public:
         return getRequiredData();
     }
 
+    /// Data read by the interior-facet terms selected by this marker and side.
+    [[nodiscard]] virtual RequiredData interiorFacetRequiredData(int, geometry::CutIntegrationSide) const
+    {
+        return getRequiredData();
+    }
+
 private:
     int minimum_cell_quadrature_order_{0};
     std::shared_ptr<const spaces::FunctionSpace> cell_rule_space_{};
