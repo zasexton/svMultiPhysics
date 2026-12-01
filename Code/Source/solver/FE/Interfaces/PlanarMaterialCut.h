@@ -133,6 +133,9 @@ class PlanarMaterialCut
     /// partition, including both charts and multiplicities, in any traversal order.
     void validateRegisteredOverlaps() const;
 
+    /// Does this snapshot domain retain the producer's frozen request and regions?
+    [[nodiscard]] bool matchesTrajectoryDomain(const LevelSetInterfaceDomain& frozen) const;
+
     /// Materialize explicit overlap-resolved rules on negative regions.
     /// Owned counts physical integrals once. LocallyVisible includes each halo
     /// parent's own reference coordinates for assembly restricted to owned rows.

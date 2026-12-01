@@ -112,6 +112,8 @@ struct LevelSetInterfaceSource {
     std::uint64_t layout_revision{0};
     std::uint64_t value_revision{0};
 
+    bool operator==(const LevelSetInterfaceSource&) const = default;
+
     [[nodiscard]] static LevelSetInterfaceSource fromField(
         FieldId field_id,
         std::uint64_t layout_revision = 0,
@@ -240,6 +242,8 @@ struct CutInterfaceDomainRequest {
     // interface has exactly one active parent cell.
     geometry::CutIntegrationSide aligned_zero_interface_parent_side{
         geometry::CutIntegrationSide::Interface};
+
+    bool operator==(const CutInterfaceDomainRequest&) const = default;
 
     [[nodiscard]] int resolvedInterfaceQuadratureOrder() const noexcept {
         return interface_quadrature_order >= 0 ? interface_quadrature_order

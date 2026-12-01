@@ -777,6 +777,26 @@ TEST(CutGeometry, OrdinaryRefreshInstallsCarriedMaterialAndRestoresTheAcceptedGe
     (void)G.refresh();
     EXPECT_EQ(system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0), accepted);
     EXPECT_NEAR(accepted->ledger().owned_unpruned_negative_physical_volume, .5, 1e-13);
+    // A retry has the same outer geometry and source revision as the first
+    // trial, but arrives from a different departure chart.
+    auto retry = G.service()->beginTransaction();
+    auto retry_patch = patch;
+    retry_patch.arrival = retry_patch.departure;
+    for (auto& x : retry_patch.departure)
+        x[0] -= .125;
+    const auto retry_cut = std::make_shared<interfaces::PlanarMaterialCut>(
+        interfaces::buildPlanarMaterialCut(req, system.meshAccess(), {&retry_patch, 1}));
+    G.service()->setMaterialSource("material", retry_cut);
+    (void)G.refresh();
+    const auto* retry_context = system.cutIntegrationContext();
+    EXPECT_EQ(retry_context->levelSetGeometrySnapshots().front()->revision().snapshot_revision_key,
+              snapshot->revision().snapshot_revision_key);
+    const auto bound = retry_context->withPlanarMaterialTrajectory(*retry_cut, .5, .5);
+    system.setCutIntegrationContext(bound);
+    const auto transport = forms::FormExpr::meshVelocity().component(0).dx(wet.volume());
+    EXPECT_NEAR(systems::evaluateFunctionalForms(system, {&transport, 1}, view, systems::CollectiveCommunicator{})
+                    .front().value, .0025, 1e-13);
+    retry->rollback();
     auto mismatched_trial = G.service()->beginTransaction();
     ++req.quadrature_policy_key;
     const auto mismatched = std::make_shared<interfaces::PlanarMaterialCut>(

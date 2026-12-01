@@ -2266,8 +2266,10 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
     }
     const auto snapshot_revision_key =
         geometry_snapshot->revision().snapshot_revision_key;
-    if (auto cached = sim.level_set_geometry_snapshot_cache->find(
-            snapshot_revision_key)) {
+    // A retried trajectory may have identical receiving geometry and a new
+    // departure chart. Keep the snapshot tied to its own material producer.
+    if (auto cached = sim.level_set_geometry_snapshot_cache->find(snapshot_revision_key);
+        cached && (!material || material->matchesTrajectoryDomain(cached->interfaceDomain()))) {
       geometry_snapshot = std::move(cached);
     } else {
       sim.level_set_geometry_snapshot_cache->insert(geometry_snapshot);

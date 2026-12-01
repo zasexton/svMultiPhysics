@@ -843,6 +843,7 @@ set(FE_ASSEMBLY_SOURCES
     Assembly/GlobalSystemView.cpp
     Assembly/AssemblyKernel.cpp
     Assembly/AssemblyContext.cpp
+    Assembly/CutIntegrationContext.cpp
     Assembly/BackgroundEntityMeasures.cpp
     Assembly/BatchedProjection.cpp
     Assembly/BatchedStiffness.cpp

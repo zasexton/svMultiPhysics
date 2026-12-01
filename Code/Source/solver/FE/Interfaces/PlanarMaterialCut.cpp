@@ -992,9 +992,22 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 } // namespace
 
 struct PlanarMaterialCut::Storage {
+    LevelSetInterfaceDomain registered_domain;
     RepresentedDomain cells;
     std::vector<PlanarMaterialOverlap> registered_overlaps;
 };
+
+bool PlanarMaterialCut::matchesTrajectoryDomain(const LevelSetInterfaceDomain& frozen) const
+{
+    if (!geometry_)
+        return false;
+    // Copies in the lifecycle and snapshot share the immutable region array.
+    // Distinct maps can have identical receiving coordinates and stable IDs.
+    const auto& registered = geometry_->registered_domain;
+    return frozen.request() == registered.request() && domain.request() == registered.request() &&
+           &frozen.volumeRegions() == &registered.volumeRegions() &&
+           &domain.volumeRegions() == &registered.volumeRegions();
+}
 
 void PlanarMaterialCut::validateRegisteredOverlaps() const
 {
@@ -1814,6 +1827,7 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
         appendCell(result, represented->cells[parent.local], parent, sources, candidates, *rule);
     }
+    represented->registered_domain = result.domain;
     represented->registered_overlaps = result.overlaps;
     result.evaluator.value = [represented, iso = request.isovalue](GlobalIndex cell, const Point& xi,
                                                                    const auto&) {
