@@ -9,6 +9,7 @@
 #include "Systems/PlanarMaterialTransport.h"
 
 #include "Assembly/Assembler.h"
+#include "Assembly/CutFieldDofMaps.h"
 #include "Assembly/CutGeometryMemoryReport.h"
 #include "Assembly/CutIntegrationContext.h"
 #include "Backends/Interfaces/GenericVector.h"
@@ -63,6 +64,21 @@ namespace {
 // driver's helper of the same name calls, so every rank issues the same MPI
 // calls in the same order as before the move.
 using Clock = std::chrono::steady_clock;
+
+void installActiveCutContext(systems::FESystem& system,
+                             std::shared_ptr<const assembly::CutIntegrationContext> context)
+{
+  const auto has_bound_fields = [](const assembly::CutIntegrationContext* cut) {
+    return cut && cut->fieldDofMaps() && !cut->fieldDofMaps()->bindings().empty();
+  };
+  // Publication checks the bound field IDs on all ranks. Ordinary level
+  // sets keep their existing constraint-only refresh.
+  const bool has_layout = has_bound_fields(system.cutIntegrationContext()) || has_bound_fields(context.get());
+  system.setCutIntegrationContext(std::move(context));
+  logCutGeometryMemory("after_install");
+  if (!has_layout || !system.rebindCutFieldLayout())
+    system.rebuildConstraintState();
+}
 
 double secondsSince(Clock::time_point start)
 {
@@ -2814,9 +2830,7 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
         });
   }
   report.installed_context = context;
-  sim.fe_system->setCutIntegrationContext(std::move(context));
-  logCutGeometryMemory("after_install");
-  sim.fe_system->rebuildConstraintState();
+  installActiveCutContext(*sim.fe_system, std::move(context));
   logCutGeometryMemory("after_constraint_rebuild");
   svmp::FE::logRecord(
       svmp::FE::LogRecord("LevelSetGeometryService", sim.record_labels.support_refresh_heading)
@@ -3393,8 +3407,7 @@ reinstallActiveCutContextCandidate(
       local_sync_failure,
       comm,
       "active_cut_reinstall_source_sync");
-  sim.fe_system->setCutIntegrationContext(reinstalled.context);
-  sim.fe_system->rebuildConstraintState();
+  installActiveCutContext(*sim.fe_system, reinstalled.context);
   svmp::FE::logRecord(
       svmp::FE::LogRecord("LevelSetGeometryService", sim.record_labels.support_refresh_heading)
           .diagnostic(sim.record_labels.support_refresh_diagnostic)
@@ -3503,8 +3516,7 @@ resyncInstalledActiveCutContext(
       local_sync_failure,
       comm,
       "active_cut_resync_source_sync");
-  sim.fe_system->setCutIntegrationContext(context);
-  sim.fe_system->rebuildConstraintState();
+  installActiveCutContext(*sim.fe_system, context);
   svmp::FE::logRecord(
       svmp::FE::LogRecord("LevelSetGeometryService", sim.record_labels.support_refresh_heading)
           .diagnostic(sim.record_labels.support_refresh_diagnostic)
@@ -4094,8 +4106,7 @@ reinstallRetainedActiveCutContextForRestoredState(
       local_sync_failure,
       comm,
       "restored_active_cut_source_sync_before_reinstall");
-  sim.fe_system->setCutIntegrationContext(retained.context);
-  sim.fe_system->rebuildConstraintState();
+  installActiveCutContext(*sim.fe_system, retained.context);
   const char* solution_source =
       state.u_vector != nullptr ? "state_vector_fe_ordered"
                                 : "state_span_assumed_fe_ordered";

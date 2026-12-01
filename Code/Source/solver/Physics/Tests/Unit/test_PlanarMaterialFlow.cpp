@@ -209,11 +209,68 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
         EXPECT_NEAR(endpoint.at(u_row(row, 1)), initial.at(u_row(row, 1)) + ay*dt, 1.e-9);
         EXPECT_NEAR(endpoint.at(p_row(row)), applied_pressure, 1.e-9);
     }
+
+    auto transaction = geometry.service()->beginTransaction();
+    const auto next = geometry.service()->stageMaterialDisplacement(
+        *cut, [](const auto&) { return FE::interfaces::PlanarTriangleCoordinates{}; });
+    (void)geometry.refresh();
+    const auto rebound = ns::free_surface::preparePlanarMaterialFlowStage(system, *next, dt, dt);
+    system.setCutIntegrationContext(rebound.context);
+    EXPECT_TRUE(system.rebindCutFieldLayout());
+    EXPECT_EQ(rebound.layout->numRows(), stage.layout->numRows());
+    transaction->rollback();
+    EXPECT_EQ(system.cutIntegrationContext(), stage.context.get());
+    EXPECT_TRUE(system.cutIntegrationContext()->fieldDofMaps()->contains(background.get()));
+    EXPECT_FALSE(system.rebindCutFieldLayout());
 }
 
 TEST(PlanarMaterialFlow, NativeNewtonSolvesVelocityAndAbsolutePressureInTwoIndependentDrops)
 {
     checkNativeNewton({});
+}
+
+TEST(PlanarMaterialFlow, RejectsUnboundRegionalBoundaryDataBeforeRegisteringFields)
+{
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<MeshBase>();
+    base->build_from_arrays(2, {0., 0., 1., 0., 0., 1.}, {0, 3}, {0, 1, 2}, {tri});
+    base->finalize();
+    const auto mesh = create_mesh(base);
+    const auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
+    const auto vector = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
+    for (const std::string reason : {"weak velocity", "node pressure", "one carried liquid"}) {
+        SCOPED_TRACE(reason);
+        FE::systems::FESystem system(mesh);
+        system.addField({.name="phi", .space=scalar, .source_kind=FE::systems::FieldSourceKind::PrescribedData});
+        ns::IncompressibleNavierStokesVMSOptions options;
+        ns::FreeSurfaceBoundary bc;
+        bc.implementation = ns::FreeSurfaceImplementation::UnfittedLevelSet;
+        bc.interface_marker = 27891;
+        bc.level_set_field_name = "phi";
+        bc.generated_interface_domain_id = "drops";
+        bc.active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative;
+        bc.carry_material_interface = true;
+        options.free_surface.push_back(bc);
+        if (reason == "weak velocity")
+            options.velocity_dirichlet_weak.push_back({.boundary_marker=7});
+        else if (reason == "node pressure")
+            options.node_pressure_constraints.values.push_back({.node_id=0});
+        else
+            system.attachment<ns::free_surface::PlanarMaterialFlowDomain>().domain_id = "first";
+        const auto manifest = system.constraintManifestLines();
+        const ns::IncompressibleNavierStokesVMSModule module(vector, scalar, options);
+        try {
+            module.registerOn(system);
+            ADD_FAILURE() << "accepted " << reason;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string(error.what()).find(reason), std::string::npos) << error.what();
+        }
+        EXPECT_EQ(system.findFieldByName(options.velocity_field_name), FE::INVALID_FIELD_ID);
+        EXPECT_EQ(system.findFieldByName(options.pressure_field_name), FE::INVALID_FIELD_ID);
+        EXPECT_EQ(system.constraintManifestLines(), manifest);
+        if (reason == "one carried liquid")
+            EXPECT_EQ(system.findAttachment<ns::free_surface::PlanarMaterialFlowDomain>()->domain_id, "first");
+    }
 }
 
 #if FE_HAS_MPI && defined(FE_HAS_FSILS)

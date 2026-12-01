@@ -9,6 +9,7 @@
 #include "Physics/Options/NavierStokesOptionRules.h"
 
 #include "Physics/Options/NavierStokesOptionSchema.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/Analysis/GeneratedBoundaryAggregateTraceCertificate.h"
@@ -1615,6 +1616,12 @@ NavierStokesPreflight preflightNavierStokes(
                    !space.is_variable_order() && space.element().basis().basis_type() == FE::BasisType::Lagrange;
         };
         const auto* velocity_product = dynamic_cast<const FE::spaces::ProductSpace*>(velocity_space.get());
+        if (effective_bc.carry_material_interface) {
+            if (system.findAttachment<free_surface::PlanarMaterialFlowDomain>())
+                throw std::invalid_argument("Carry_material_interface supports one carried liquid per FE system");
+            if (!options.node_pressure_constraints.values.empty())
+                throw std::invalid_argument("A background node pressure constraint cannot identify a carried liquid region");
+        }
         if (effective_bc.carry_material_interface &&
             (!isUnfittedLevelSet(effective_bc) || !isExteriorOnePhaseBoundary(effective_bc) ||
              effective_bc.active_domain != FreeSurfaceActiveDomain::LevelSetNegative || options.enable_ale ||
@@ -1867,6 +1874,9 @@ NavierStokesPreflight preflightNavierStokes(
                                    "Nitsche trace preflight"))
                     .has_value();
             });
+    if (has_generated_boundary_nitsche_route && active_boundary_index &&
+        effective_free_surfaces[*active_boundary_index].carry_material_interface)
+        throw std::invalid_argument("Carried weak velocity Dirichlet conditions require a regional Nitsche trace certificate");
 
     FE::systems::FieldBinding::requireDistinctNames(
         "IncompressibleNavierStokesVMSModule::registerOn", {
