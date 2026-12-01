@@ -12,6 +12,7 @@
 #include "NavierStokesManufacturedSolution.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
+#include "FE/Assembly/AssemblyContext.h"
 #include "FE/Assembly/FunctionalAssembler.h"
 #include "FE/Assembly/GlobalSystemView.h"
 #include "FE/Backends/Interfaces/BackendFactory.h"
@@ -466,6 +467,84 @@ TEST(NavierStokesVMSManufactured, BulkIntegrandsInferTheCellFromACompositeTestFi
                 std::sqrt(3.0 / 13.0), 1e-12);
     // An unspecified element uses the original chart metric, with G:G = 7 on both triangles.
     EXPECT_NEAR(pressure_work(FormExpr::testFunction(vector_space)), 1.0 / std::sqrt(8.0), 1e-12);
+}
+
+TEST(NavierStokesVMSManufactured, TranslatingShearHasZeroAccelerationInEachHistoryFrame)
+{
+    using Context = FE::assembly::AssemblyContext;
+    using FE::forms::FormExpr;
+    using FE::forms::FunctionalFormKernel;
+    constexpr FE::FieldId velocity_id = 0;
+    constexpr double speed = 3.0, shear = 2.0, previous_step = 0.025;
+    const auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
+    const FE::spaces::ProductSpace velocity_space(scalar, 2);
+    const auto u = FormExpr::discreteField(velocity_id, velocity_space, "u");
+    const auto zero = FormExpr::constant(0.0), one = FormExpr::constant(1.0);
+    const ns::NavierStokesTerms terms{u, zero, FormExpr::asVector({zero, one}), zero,
+                                      one, zero, FormExpr::asVector({zero, zero}), 2};
+    const auto momentum = [&](bool moving) {
+        const auto forms = ns::navierStokesVMSIntegrands(terms,
+            {.ale = moving, .moving_control_volume = moving, .conservative_transport = moving, .vms = false});
+        return FunctionalFormKernel(forms.galerkin_momentum, FunctionalFormKernel::Domain::Cell,
+                                    FE::assembly::RequiredData::None);
+    };
+    const auto eulerian = momentum(false), moving = momentum(true);
+
+    // u = (speed, shear * (x - speed*t)) has zero material acceleration.
+    // The vertical momentum residual is constant, so the triangle centroid integrates it exactly.
+    constexpr double area = 0.5, x = 1.0 / 3.0;
+    const std::array<Context::Vector3D, 1> points{{{x, x, 0.0}}};
+    const std::array weights{area};
+    // Retaining the fixed-coordinate rate with material history contributes
+    // -speed*shear*(1 - alpha_m/gamma) for the halved, unchanged and doubled steps.
+    const std::array<std::pair<double, double>, 3> rate_controls{{
+        {0.0125, 1.2}, {0.025, 1.5}, {0.05, 12.0 / 7.0}}};
+    for (const auto& [step, expected_wrong_rate] : rate_controls) {
+        SCOPED_TRACE(step);
+        const auto parameters = ts::utils::generalizedAlphaFirstOrderForStep(rho_inf, previous_step, step);
+        const ts::GeneralizedAlphaFirstOrderIntegrator integrator({.alpha_m = parameters.alpha_m,
+            .alpha_f = parameters.alpha_f, .gamma = parameters.gamma, .history_rate_order = 0});
+        const double elapsed = parameters.alpha_f * step;
+        const std::array<Context::Vector3D, 1> stage{{{speed, shear * (x - speed * elapsed), 0.0}}};
+        std::array<Context::Matrix3x3, 1> gradient{};
+        gradient[0][1][0] = shear;
+
+        // A frame moving at fraction*u has old x-coordinate x - fraction*speed*elapsed.
+        const auto acceleration = [&](double history_fraction, double rate_fraction, double convection_fraction) {
+            const std::array<Context::Vector3D, 1> old{{{speed, shear * (x - history_fraction * speed * elapsed), 0.0}}};
+            const std::array<Context::Vector3D, 1> rate{{{0.0, shear * speed * (rate_fraction - 1.0), 0.0}}};
+            const std::array<std::span<const FE::Real>, 2> history{old[0], rate[0]};
+            FE::systems::SystemStateView state;
+            state.dt = step;
+            state.dt_prev = previous_step;
+            state.u_history = history;
+            const auto time = integrator.buildContext(1, state);
+            Context context;
+            context.configure(0, *scalar, *scalar, FE::assembly::RequiredData::None);
+            context.reserve(3, 1, 2);
+            context.setQuadratureData(points, weights);
+            context.setPhysicalPoints(points);
+            context.setIntegrationWeights(weights);
+            context.setTimeIntegrationContext(&time);
+            context.setFieldSolutionVector(velocity_id, 2, stage, gradient);
+            context.setFieldPreviousSolutionVectorK(velocity_id, 1, 2, old);
+            context.setFieldPreviousSolutionVectorK(velocity_id, 2, 2, rate);
+            const std::array<Context::Vector3D, 1> map_velocity{{
+                {convection_fraction * speed, convection_fraction * stage[0][1], 0.0}}};
+            std::array<Context::Matrix3x3, 1> map_gradient{};
+            map_gradient[0][1][0] = convection_fraction * shear;
+            context.setMeshVelocities(map_velocity);
+            context.setMeshVelocityJacobians(map_gradient);
+            const auto& kernel = convection_fraction == 0.0 ? eulerian : moving;
+            return kernel.evaluateCellTotal(context) / area;
+        };
+
+        for (const double fraction : {0.0, 0.5, 1.0}) {
+            EXPECT_NEAR(acceleration(fraction, fraction, fraction), 0.0, 1e-12) << "frame fraction " << fraction;
+        }
+        EXPECT_NEAR(acceleration(1.0, 1.0, 0.0), speed * shear, 1e-12);
+        EXPECT_NEAR(acceleration(1.0, 0.0, 1.0), expected_wrong_rate, 1e-12);
+    }
 }
 
 TEST(NavierStokesVMSManufactured, QuadraticConvectionIntegratesPolynomialWork)
