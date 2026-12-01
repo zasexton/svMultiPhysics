@@ -145,7 +145,7 @@ public:
     fragments() const noexcept;
 
     void addFragment(GeneratedActiveBoundaryFragment fragment);
-    [[nodiscard]] GeneratedActiveBoundarySummary summary() const noexcept;
+    [[nodiscard]] GeneratedActiveBoundarySummary summary() const;
     [[nodiscard]] std::vector<geometry::CutQuadratureRule>
     boundaryQuadratureRules() const;
 
@@ -156,7 +156,7 @@ private:
 
 struct GeneratedActiveBoundaryPartitionSummary {
     std::size_t boundary_face_count{0};
-    std::size_t cut_boundary_face_count{0};
+    std::size_t cut_boundary_face_count{0}; ///< Number of cut faces summed over both phases.
     std::size_t source_contact_fragment_count{0};
     std::size_t referenced_contact_fragment_count{0};
     std::size_t orphan_source_reference_count{0};
@@ -176,8 +176,8 @@ struct GeneratedActiveBoundaryPartitionSummary {
 
 /**
  * Same, with the owned boundary faces constructed on `threads` geometry
- * threads (FE/Core/DeterministicParallel.h): each face's fragment is computed
- * into its own slot and the fragments are added in face visit order, so the
+ * threads (FE/Core/DeterministicParallel.h): each face's fragments are computed
+ * into its own slot and added in face visit order, so the
  * domain is identical for any thread count.  The scalar field and the mesh
  * accessors used per face must be safe to call concurrently (read-only).
  */

@@ -698,7 +698,8 @@ constexpr int kEdgeLevelSetDegree = 4;
 [[nodiscard]] std::uint64_t stableFragmentId(
     const GeneratedActiveBoundaryRequest& request,
     GlobalIndex parent_cell_identity,
-    GlobalIndex parent_face_identity) noexcept
+    GlobalIndex parent_face_identity,
+    std::optional<std::size_t> interval = std::nullopt) noexcept
 {
     std::uint64_t hash = 1469598103934665603ull;
     const auto mix = [&hash](std::uint64_t value) noexcept {
@@ -713,6 +714,10 @@ constexpr int kEdgeLevelSetDegree = 4;
     mix(request.mesh_geometry_revision);
     mix(request.mesh_topology_revision);
     mix(request.ownership_revision);
+    if (interval) {
+        mix(*interval);
+        if (hash == 0u) return 1u; // Zero requests an automatically assigned ID.
+    }
     return hash;
 }
 
@@ -1235,9 +1240,10 @@ void GeneratedActiveBoundaryDomain::addFragment(
 }
 
 GeneratedActiveBoundarySummary
-GeneratedActiveBoundaryDomain::summary() const noexcept
+GeneratedActiveBoundaryDomain::summary() const
 {
     GeneratedActiveBoundarySummary summary;
+    std::unordered_set<MeshIndex> faces;
     for (const auto& fragment : fragments_) {
         if (!fragment.active()) {
             continue;
@@ -1245,6 +1251,9 @@ GeneratedActiveBoundaryDomain::summary() const noexcept
         ++summary.fragment_count;
         summary.quadrature_point_count += fragment.quadrature_points.size();
         summary.measure += fragment.measure;
+        if (!faces.insert(fragment.parent_face).second) {
+            continue;
+        }
         summary.parent_measure += fragment.parent_measure;
         if (fragment.full_face_equivalent) {
             ++summary.full_face_count;
@@ -1340,11 +1349,11 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
             owned_faces.push_back(std::move(item));
         });
 
-    // Each face's fragment depends only on that face; faces run on the
+    // Each face's fragments depend only on that face; faces run on the
     // geometry threads (FE/Core/DeterministicParallel.h) into their own slot
     // and are added in visit order, so the domain does not depend on the
     // thread count.
-    std::vector<std::optional<GeneratedActiveBoundaryFragment>> face_fragments(
+    std::vector<std::vector<GeneratedActiveBoundaryFragment>> face_fragments(
         owned_faces.size());
     const auto build_face = [&](std::size_t item_index) {
         const auto& item = owned_faces[item_index];
@@ -1458,6 +1467,18 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                         throw std::invalid_argument(
                             "sharp active-boundary fragment and authoritative contact trace use different represented implicit backends");
                     }
+                    if (represented.backend != "LinearCorner") {
+                        // These contact points are already on this reference edge.
+                        // Link the ones on the closed interval, including tangencies.
+                        const auto direction = sub(clipped[1], clipped[0]);
+                        const auto in_interval = [&](const Point& vertex) {
+                            return dot(sub(vertex, clipped[0]), direction) >= 0 &&
+                                   dot(sub(vertex, clipped[1]), direction) <= 0;
+                        };
+                        if (std::none_of(contact->vertices.begin(), contact->vertices.end(), in_interval)) {
+                            continue;
+                        }
+                    }
                     fragment.source_contact_stable_ids.push_back(contact->stable_id);
                     fragment.source_interface_stable_ids.push_back(
                         contact->source_interface_stable_id);
@@ -1477,7 +1498,7 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                         observation);
                 }
                 fragment.construction_observation = observation.state;
-                result = std::move(fragment);
+                result.push_back(std::move(fragment));
             };
             if (represented.backend != "LinearCorner") {
                 // The level set restricted to the face: on an edge (2D) a
@@ -1553,13 +1574,9 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                 if (active.empty()) {
                     return;
                 }
-                if (active.size() > 1u) {
-                    throw std::invalid_argument(
-                        "sharp active-boundary clipping found two disjoint active parts of one boundary face");
-                }
                 const auto contacts = contactFragmentsForFace(source_index, static_cast<MeshIndex>(cell),
                                                               static_cast<MeshIndex>(face));
-                // A root end of the segment is the authoritative contact
+                // A root end of each interval is the authoritative contact
                 // vertex of that root: on the edge, nearer to it than halfway
                 // to the next break, and on the represented zero set as the
                 // snapshot requires it (|phi| <= 128 tolerance).  The backend
@@ -1581,8 +1598,10 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                                 std::abs(value_at(s)) > zero_set_tolerance) {
                                 continue;
                             }
-                            if (std::abs(s - t) < nearest_distance) {
-                                nearest_distance = std::abs(s - t);
+                            const Real distance = std::abs(s - t);
+                            if (distance < nearest_distance ||
+                                (distance == nearest_distance && nearest && vertex < *nearest)) {
+                                nearest_distance = distance;
                                 nearest = &vertex;
                             }
                         }
@@ -1593,19 +1612,20 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                     }
                     return *nearest;
                 };
-                const auto [t0, t1] = active.front();
-                const Real root_measure =
-                    polygonMeasure({interpolate(a, b, t0), interpolate(a, b, t1)}, mesh.dimension());
-                if (!(root_measure > req.tolerance * req.tolerance) || !std::isfinite(root_measure)) {
-                    observation.unresolved();
-                    return;
+                result.reserve(active.size());
+                for (const auto& [t0, t1] : active) {
+                    const Real root_measure =
+                        polygonMeasure({interpolate(a, b, t0), interpolate(a, b, t1)}, mesh.dimension());
+                    if (!(root_measure > req.tolerance * req.tolerance) || !std::isfinite(root_measure)) {
+                        observation.unresolved();
+                        continue;
+                    }
+                    const std::vector<Point> clipped{
+                        t0 == Real{0.0} ? a : contact_end(t0),
+                        t1 == Real{1.0} ? b : contact_end(t1)};
+                    const Real measure = polygonMeasure(clipped, mesh.dimension());
+                    emit_fragment(clipped, {}, contacts, normal, measure, parent_measure, observation);
                 }
-                const std::vector<Point> clipped{
-                    t0 == Real{0.0} ? a : contact_end(t0),
-                    t1 == Real{1.0} ? b : contact_end(t1)};
-                const Real measure = polygonMeasure(clipped, mesh.dimension());
-                emit_fragment(clipped, {PointOrigin::corner(0), PointOrigin::corner(1)}, contacts, normal, measure,
-                              parent_measure, observation);
                 return;
             }
             std::vector<SignedPoint> signed_face;
@@ -1751,9 +1771,18 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
     deterministicParallelFor(
         owned_faces.size(), threads,
         [&](std::size_t item_index, int) { build_face(item_index); });
-    for (auto& fragment : face_fragments) {
-        if (fragment.has_value()) {
-            domain.addFragment(std::move(*fragment));
+    for (auto& fragments : face_fragments) {
+        for (std::size_t i = 0; i < fragments.size(); ++i) {
+            auto& fragment = fragments[i];
+            if (fragments.size() > 1u) {
+                // The ordinal follows the reference edge and is independent of
+                // other faces, local numbering and the number of geometry threads.
+                fragment.full_face_equivalent = false;
+                fragment.topology_id += ":interval:" + std::to_string(i);
+                fragment.stable_id = stableFragmentId(req, fragment.parent_cell_global_id,
+                                                      fragment.parent_face_global_id, i);
+            }
+            domain.addFragment(std::move(fragment));
         }
     }
     return domain;
@@ -1931,11 +1960,11 @@ validateGeneratedActiveBoundaryPartition(
                     ? fragment.parent_face_global_id
                     : static_cast<GlobalIndex>(fragment.parent_face);
             auto& measures = face_measures[face_identity];
-            measures[side_index] += fragment.measure;
-            measures[2] = fragment.parent_measure;
-            if (!fragment.full_face_equivalent) {
+            if (measures[side_index] == Real{0.0} && !fragment.full_face_equivalent) {
                 ++summary.cut_boundary_face_count;
             }
+            measures[side_index] += fragment.measure;
+            measures[2] = fragment.parent_measure;
             for (const auto id : fragment.source_contact_stable_ids) {
                 const auto contact = contact_by_id.find(id);
                 if (contact == contact_by_id.end()) {

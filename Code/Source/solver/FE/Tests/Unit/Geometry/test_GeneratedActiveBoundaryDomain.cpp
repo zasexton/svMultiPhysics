@@ -7,6 +7,7 @@
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "Interfaces/LevelSetInterfaceBuilder.h"
+#include "LevelSet/LevelSetImplicitCutQuadratureBackend.h"
 #include "Quadrature/QuadratureFactory.h"
 #include "Spaces/H1Space.h"
 
@@ -2512,6 +2513,231 @@ TEST(FreeSurfaceGeometrySnapshot,
     }
 
     RecordProperty("parallel_tetrahedral_active_side_case_count", 6);
+}
+
+namespace {
+
+// On [-1, 1] the two negative intervals are [-1, -0.6] and [0.2, 1].
+FE::Real quadraticWallValue(FE::Real x)
+{
+    return -(x + 0.6) * (x - 0.2);
+}
+
+interfaces::LevelSetInterfaceDomain quadraticWallSource(int marker)
+{
+    const FE::spaces::H1Space space(FE::ElementType::Quad4, 2);
+    FE::dofs::DofHandler dofs;
+    dofs.setDofMap(singleCellDofMap(space.dofs_per_element()));
+    std::vector<FE::Real> coefficients;
+    for (std::size_t i = 0; i < space.dofs_per_element(); ++i) {
+        const auto xi = FE::basis::ReferenceNodeLayout::get_node_coords(FE::ElementType::Quad9, i);
+        coefficients.push_back(quadraticWallValue(xi[0]));
+    }
+    const FE::level_set::LevelSetCellEvaluator evaluator(space, dofs, coefficients);
+    FE::level_set::ImplicitCutQuadratureBackendCellInput input;
+    input.evaluator = &evaluator;
+    input.reference_min = {{-1, -1, 0}};
+    input.reference_max = {{1, 1, 0}};
+    input.linearized_input.parent_cell = 0;
+    input.linearized_input.element_type = FE::ElementType::Quad4;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto x = FE::basis::ReferenceNodeLayout::get_node_coords(FE::ElementType::Quad4, i);
+        input.linearized_input.node_coordinates.push_back({x[0], x[1], 0});
+        input.linearized_input.level_set_values.push_back(quadraticWallValue(x[0]));
+    }
+    auto request = interfaceRequest(marker);
+    request.implicit_geometry_mode = "HighOrderImplicit";
+    request.implicit_quadrature_backend = "SayeHyperrectangle";
+    request.implicit_cut_max_subdivision_depth = 3;
+    auto cut = FE::level_set::implicitCutQuadratureBackendDriver(
+        FE::level_set::ImplicitCutQuadratureBackend::SayeHyperrectangle).cut(2, request, input);
+    if (!cut.cut.supported) {
+        throw std::runtime_error(cut.cut.diagnostic);
+    }
+    interfaces::LevelSetInterfaceDomain source(request);
+    for (auto& fragment : cut.cut.fragments) source.addFragment(std::move(fragment));
+    for (auto& region : cut.cut.volume_regions) source.addVolumeRegion(std::move(region));
+    return source;
+}
+
+interfaces::GeneratedActiveBoundaryScalarField quadraticWallField(const FE::assembly::IMeshAccess& mesh)
+{
+    interfaces::GeneratedActiveBoundaryScalarField field;
+    field.value_at_node = [&mesh](FE::GlobalIndex node) {
+        const auto x = mesh.getNodeCoordinates(node)[0];
+        return quadraticWallValue(2 * std::min(x, FE::Real{1}) - 1);
+    };
+    field.value_in_cell = [](FE::MeshIndex cell, const auto& xi) {
+        return quadraticWallValue(cell == 0 ? xi[0] : 1.0);
+    };
+    return field;
+}
+
+} // namespace
+
+TEST(GeneratedActiveBoundaryDomain, QuadraticWallRestrictionRetainsDisjointIntervals)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    constexpr int marker = 175;
+    constexpr int wall = 29;
+    const SingleQuadBoundaryMesh mesh(wall);
+    const auto source = quadraticWallSource(marker);
+    const auto contacts = interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
+        contactRequest(marker, wall), source, mesh);
+    ASSERT_EQ(contacts.summary().active_fragment_count, 2u);
+    const auto field = quadraticWallField(mesh);
+    const auto negative = interfaces::buildGeneratedActiveBoundaryDomain(
+        activeRequest(marker, wall, Side::Negative), source, contacts, mesh, field);
+    const auto positive = interfaces::buildGeneratedActiveBoundaryDomain(
+        activeRequest(marker, wall, Side::Positive), source, contacts, mesh, field);
+    ASSERT_EQ(negative.fragments().size(), 2u);
+    ASSERT_EQ(positive.fragments().size(), 1u);
+    const auto& left = negative.fragments()[0];
+    const auto& right = negative.fragments()[1];
+    const auto& middle = positive.fragments()[0];
+    EXPECT_NE(left.stable_id, right.stable_id);
+    EXPECT_NE(left.topology_id, right.topology_id);
+    const auto check_interval = [](const interfaces::GeneratedActiveBoundaryFragment& fragment,
+                                   FE::Real a, FE::Real b, FE::Real length, FE::Real first_moment) {
+        constexpr FE::Real tol = 1.e-10;
+        ASSERT_EQ(fragment.vertices.size(), 2u);
+        EXPECT_NEAR(fragment.vertices[0][0], a, tol);
+        EXPECT_NEAR(fragment.vertices[1][0], b, tol);
+        FE::Real weight = 0.0, moment = 0.0;
+        for (const auto& point : fragment.quadrature_points) {
+            EXPECT_GT(point.parent_coordinate[0], a);
+            EXPECT_LT(point.parent_coordinate[0], b);
+            weight += point.weight;
+            moment += point.weight * point.parent_coordinate[0];
+        }
+        EXPECT_NEAR(weight, length, tol);
+        EXPECT_NEAR(moment, first_moment, tol);
+    };
+    check_interval(left, -1.0, -0.6, 0.4, -0.32);
+    check_interval(right, 0.2, 1.0, 0.8, 0.48);
+    check_interval(middle, -0.6, 0.2, 0.8, -0.16);
+    ASSERT_EQ(middle.source_contact_stable_ids.size(), 2u);
+    ASSERT_EQ(middle.source_interface_stable_ids.size(), 2u);
+    for (const auto& contact : contacts.fragments()) {
+        if (!contact.active()) continue;
+        ASSERT_EQ(contact.vertices.size(), 1u);
+        const auto& root = contact.vertices.front();
+        const bool is_left = root[0] < 0.0;
+        const auto& outer = is_left ? left : right;
+        EXPECT_EQ(outer.vertices[is_left ? 1 : 0], root);
+        EXPECT_EQ(middle.vertices[is_left ? 0 : 1], root);
+        EXPECT_EQ(outer.source_contact_stable_ids, std::vector<std::uint64_t>{contact.stable_id});
+        EXPECT_EQ(outer.source_interface_stable_ids, std::vector<std::uint64_t>{contact.source_interface_stable_id});
+        EXPECT_TRUE(std::binary_search(middle.source_contact_stable_ids.begin(),
+                                       middle.source_contact_stable_ids.end(), contact.stable_id));
+    }
+    EXPECT_EQ(negative.summary().fragment_count, 2u);
+    EXPECT_EQ(negative.summary().cut_face_count, 1u);
+    EXPECT_EQ(negative.summary().parent_measure, 2.0);
+    const auto partition = interfaces::validateGeneratedActiveBoundaryPartition(
+        negative, positive, source, contacts, mesh);
+    EXPECT_EQ(partition.boundary_face_count, 1u);
+    EXPECT_EQ(partition.cut_boundary_face_count, 2u);
+    EXPECT_EQ(partition.total_boundary_measure, 2.0);
+    EXPECT_NEAR(partition.max_partition_error, 0.0, 1.e-14);
+    EXPECT_EQ(partition.referenced_contact_fragment_count, 2u);
+    interfaces::LevelSetGeometryScalarEvaluator scalar;
+    scalar.value = [](FE::GlobalIndex, const auto& xi, const auto&) { return quadraticWallValue(xi[0]); };
+    scalar.reference_gradient = [](FE::GlobalIndex, const auto& xi, const auto&) {
+        return std::array<FE::Real, 3>{{-2 * xi[0] - 0.4, 0, 0}};
+    };
+    const auto snapshot = interfaces::buildLevelSetGeometrySnapshot(
+        source, {contacts}, {negative, positive}, mesh, {}, scalar, "quadratic_wall_intervals");
+    ASSERT_TRUE(snapshot);
+    std::array<FE::Real, 2> lengths{}, moments{};
+    std::array<std::size_t, 2> counts{};
+    for (const auto& rule : snapshot->rules()) {
+        using Role = interfaces::LevelSetGeometryRuleRole;
+        if (rule.role != Role::NegativeExteriorBoundary && rule.role != Role::PositiveExteriorBoundary) continue;
+        const std::size_t side = rule.role == Role::NegativeExteriorBoundary ? 0 : 1;
+        EXPECT_EQ(rule.retention, interfaces::LevelSetGeometryRetention::Retained);
+        ++counts[side];
+        const auto& provenance = rule.reference_rule.provenance;
+        const auto& fragment = side == 1 ? middle : (provenance.cut_topology_revision == left.stable_id ? left : right);
+        EXPECT_EQ(provenance.cut_topology_revision, fragment.stable_id);
+        EXPECT_EQ(rule.topology_id, fragment.topology_id);
+        auto expected_sources = fragment.source_interface_stable_ids;
+        expected_sources.insert(expected_sources.end(),
+                                fragment.source_contact_stable_ids.begin(), fragment.source_contact_stable_ids.end());
+        std::sort(expected_sources.begin(), expected_sources.end());
+        EXPECT_EQ(rule.source_fragment_stable_ids, expected_sources);
+        for (const auto& point : rule.physical_rule.points) {
+            lengths[side] += point.physical_weight;
+            moments[side] += point.physical_weight * point.physical_point[0];
+        }
+    }
+    EXPECT_EQ(counts[0], 2u);
+    EXPECT_EQ(counts[1], 1u);
+    EXPECT_NEAR(lengths[0], 0.6, 1.e-10);
+    EXPECT_NEAR(lengths[1], 0.4, 1.e-10);
+    EXPECT_NEAR(moments[0], 0.34, 1.e-10);
+    EXPECT_NEAR(moments[1], 0.16, 1.e-10);
+}
+
+TEST(GeneratedActiveBoundaryDomain, DisjointIntervalsKeepTheirIdentityAcrossFacesAndThreads)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    constexpr int marker = 176;
+    constexpr int wall = 30;
+    const SingleQuadBoundaryMesh single(wall);
+    const auto source = quadraticWallSource(marker);
+    const auto contact_request = contactRequest(marker, wall);
+    const auto contacts = interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(contact_request, source, single);
+    // The strip visits cell zero last. Its split face runs on a worker in
+    // the four-thread build and follows 81 other faces in the output.
+    constexpr FE::MeshIndex face_count = 82;
+    const QuadStripBoundaryMesh strip(face_count, wall);
+    auto strip_source = source;
+    for (FE::MeshIndex cell = 1; cell < face_count; ++cell) {
+        auto full = stripFullCellRegion(cell, Side::Negative, "None");
+        full.implicit_quadrature_backend = source.request().implicit_quadrature_backend;
+        full.min_level_set_value = full.max_level_set_value = quadraticWallValue(1.0);
+        strip_source.addVolumeRegion(std::move(full));
+    }
+    const auto strip_contacts = interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
+        contact_request, strip_source, strip);
+    for (const auto side : {Side::Negative, Side::Positive}) {
+        const auto request = activeRequest(marker, wall, side);
+        const auto isolated = interfaces::buildGeneratedActiveBoundaryDomain(
+            request, source, contacts, single, quadraticWallField(single));
+        const auto strip_field = quadraticWallField(strip);
+        const auto serial = interfaces::buildGeneratedActiveBoundaryDomain(
+            request, strip_source, strip_contacts, strip, strip_field, 1);
+        const auto parallel = interfaces::buildGeneratedActiveBoundaryDomain(
+            request, strip_source, strip_contacts, strip, strip_field, 4);
+        EXPECT_EQ(interfaces::compareGeneratedActiveBoundaryDomains(serial, parallel), "");
+        std::vector<std::uint64_t> isolated_ids, strip_ids;
+        for (const auto& f : isolated.fragments()) isolated_ids.push_back(f.stable_id);
+        for (const auto& f : parallel.fragments()) {
+            if (f.parent_cell == 0) strip_ids.push_back(f.stable_id);
+        }
+        EXPECT_EQ(strip_ids, isolated_ids);
+    }
+}
+
+TEST(GeneratedActiveBoundaryDomain, DisjointIntervalsRequireEveryAuthoritativeContact)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    constexpr int marker = 177;
+    constexpr int wall = 31;
+    const SingleQuadBoundaryMesh mesh(wall);
+    const auto source = quadraticWallSource(marker);
+    const auto contacts = interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
+        contactRequest(marker, wall), source, mesh);
+    ASSERT_EQ(contacts.summary().active_fragment_count, 2u);
+    for (const auto& contact : contacts.fragments()) {
+        if (!contact.active()) continue;
+        interfaces::GeneratedInterfaceBoundaryIntersectionDomain incomplete(contacts.request());
+        incomplete.addFragment(contact);
+        EXPECT_THROW((void)interfaces::buildGeneratedActiveBoundaryDomain(
+                         activeRequest(marker, wall, Side::Negative), source, incomplete, mesh, quadraticWallField(mesh)),
+                     std::invalid_argument);
+    }
 }
 
 TEST(GeneratedActiveBoundaryDomain,
