@@ -689,6 +689,22 @@ std::vector<forms::ExteriorBoundaryMeasure> fullBoundaries(std::span<const int> 
 
 } // namespace
 
+std::vector<BoundaryNormalFluxMoment> boundaryNormalFluxMoments(
+    const FESystem& system, FieldId field,
+    std::span<const forms::ExteriorBoundaryMeasure> boundaries)
+{
+    const auto dim = system.meshAccess().dimension();
+    std::vector<BoundaryNormalFluxMoment> moments;
+    for (const auto& c : collectContributions(system, field, boundaries, dim, true)) {
+        if (!system.meshAccess().isOwnedCell(c.local_cell)) continue;
+        for (int d = 0; d < dim; ++d) {
+            const auto axis = static_cast<std::size_t>(d);
+            moments.push_back({c.dofs[axis], c.flux_moment[axis], c.moment_scale});
+        }
+    }
+    return moments;
+}
+
 std::vector<int> regionsWithFreeNormalFlux(
     const FESystem& system, FieldId field,
     const AffineConstraints& test_constraints, std::span<const int> cell_regions)

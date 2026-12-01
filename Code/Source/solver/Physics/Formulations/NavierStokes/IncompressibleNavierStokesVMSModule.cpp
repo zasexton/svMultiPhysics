@@ -493,7 +493,7 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
             u_id, p_id, system.findFieldByName(liquid->level_set_field_name), liquid->interface_marker,
             liquid->generated_interface_domain_id, o.density};
     }
-    if (cut_liquid && isExteriorOnePhaseBoundary(*liquid)) {
+    if (cut_liquid && !carried && isExteriorOnePhaseBoundary(*liquid)) {
         plan.anchorGauge(o.operator_tag, Factories::freeSurfacePressureAnchor(p_id, *liquid));
     }
     // The carried fields already contain exactly the connected wet supports.
@@ -643,6 +643,14 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
         [&](const FormExpr& term) { C = sumOf(C, F.tag(WorkChannel::weak_boundary, term)); },
         o, preflight.prepared_weak_velocity_boundaries, U, P, t.mu,
         aggregated ? Factories::GeneratedTraceCertification::Required : Factories::GeneratedTraceCertification::None);
+    if (carried) {
+        std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls;
+        for (const auto& boundary : preflight.prepared_weak_velocity_boundaries)
+            weak_walls.push_back(boundary.target.exteriorMeasure().value_or(
+                FE::forms::ExteriorBoundaryMeasure::fullPhysical(boundary.target.marker())));
+        free_surface::requirePlanarMaterialPressureWork(system, o.operator_tag,
+            *system.findAttachment<free_surface::PlanarMaterialFlowDomain>(), std::move(weak_walls));
+    }
     work.weak_boundary_momentum = F.tagged(WorkChannel::weak_boundary, u_id);
     work.weak_boundary_continuity = F.tagged(WorkChannel::weak_boundary, p_id);
     fs::requireGeneratedBoundaryNitscheTraceBindings(

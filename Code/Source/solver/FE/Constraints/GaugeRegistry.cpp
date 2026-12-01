@@ -77,7 +77,23 @@ const char* toString(EnforcementPolicy p) noexcept {
 // GaugeRegistry — registration
 // ============================================================================
 
+void GaugeRegistry::delegateScalarConstants(FieldId field) {
+    if (std::find(delegated_scalar_constants_.begin(), delegated_scalar_constants_.end(), field) ==
+        delegated_scalar_constants_.end()) {
+        delegated_scalar_constants_.push_back(field);
+        std::erase_if(candidates_, [field](const auto& candidate) {
+            return candidate.field == field && candidate.family == NullspaceModeFamily::ScalarConstant;
+        });
+        resolved_flag_ = false;
+    }
+}
+
 void GaugeRegistry::addCandidate(GaugeCandidate candidate) {
+    if (candidate.family == NullspaceModeFamily::ScalarConstant &&
+        std::find(delegated_scalar_constants_.begin(), delegated_scalar_constants_.end(), candidate.field) !=
+            delegated_scalar_constants_.end()) {
+        return;
+    }
     // Deduplicate: if a candidate with the same field/component/family/region
     // exists, an explicit declaration overrides a weaker symbolic inference,
     // and a higher confidence overrides a lower one within the same source class.
@@ -844,6 +860,7 @@ std::string GaugeRegistry::diagnosticReport() const {
 
 void GaugeRegistry::clear() noexcept {
     candidates_.clear();
+    delegated_scalar_constants_.clear();
     anchoring_.clear();
     resolved_.clear();
     resolved_flag_ = false;

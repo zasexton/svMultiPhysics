@@ -4046,8 +4046,9 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 #endif
         for (const auto& candidate : gauge_registry_->candidates()) {
             const auto f = candidate.field;
-            if (candidate.family != gauge::NullspaceModeFamily::KernelOfSymGrad || f >= field_map_.numFields()) continue;
-            const auto dim = field_map_.numComponents(f);
+            if (candidate.family != gauge::NullspaceModeFamily::KernelOfSymGrad ||
+                !field_registry_.has(f) || !in_unknown_vector(field_registry_.get(f))) continue;
+            const auto dim = field_registry_.get(f).space->value_dimension();
             if (dim == 2 || dim == 3) rigid_dofs[f].resize(static_cast<std::size_t>(dim));
         }
         // The collective order also holds for differently ordered declarations.
@@ -4068,7 +4069,8 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                 if (components[i] >= 0) by_component[components[i]].push_back(field_dof_offsets_[f] + static_cast<GlobalIndex>(i));
             }
         }
-        auto get_field_dofs = [this, &rigid_dofs](FieldId fid, int component) -> std::vector<GlobalIndex> {
+        auto get_field_dofs = [this, &rigid_dofs, in_unknown_vector](FieldId fid, int component)
+            -> std::vector<GlobalIndex> {
             if (const auto f = rigid_dofs.find(fid); f != rigid_dofs.end()) {
                 if (component >= 0) return f->second.at(static_cast<std::size_t>(component));
                 std::vector<GlobalIndex> all;
@@ -4079,10 +4081,12 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
             if (idx >= field_dof_handlers_.size()) return {};
 
             // When component >= 0, return only DOFs for that component
-            if (component >= 0 && idx < field_map_.numFields()) {
-                const auto n_comp = field_map_.numComponents(idx);
+            const auto& field = field_registry_.get(fid);
+            if (component >= 0 && in_unknown_vector(field)) {
+                const auto block = field_map_.getFieldIndex(field.name);
+                const auto n_comp = field_map_.numComponents(block);
                 if (n_comp > 1 && static_cast<LocalIndex>(component) < n_comp) {
-                    return field_map_.getComponentDofs(idx, static_cast<LocalIndex>(component)).toVector();
+                    return field_map_.getComponentDofs(block, static_cast<LocalIndex>(component)).toVector();
                 }
             }
 
@@ -4159,16 +4163,41 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                     });
 
                     const auto* emap = dof_handler_.getEntityDofMap();
-                    if (emap && !vertex_region->empty()) {
-                        region_provider = [vertex_region, emap](GlobalIndex dof) -> int {
-                            auto ent = emap->getDofEntity(dof);
+                    struct EntityRange {
+                        GlobalIndex first, end;
+                        const dofs::EntityDofMap* entities;
+                    };
+                    std::vector<EntityRange> entity_ranges;
+                    if (!emap) {
+                        // A restricted field suppresses the combined entity map.
+                        // Ordinary fields still have their native local maps.
+                        for (const auto& rec : field_registry_.records()) {
+                            if (!in_unknown_vector(rec)) continue;
+                            const auto& handler = field_dof_handlers_[rec.id];
+                            if (const auto* entities = handler.getEntityDofMap()) {
+                                const auto offset = field_dof_offsets_[rec.id];
+                                entity_ranges.push_back({offset, offset + handler.getNumDofs(), entities});
+                            }
+                        }
+                    }
+                    if ((emap || !entity_ranges.empty()) && !vertex_region->empty()) {
+                        region_provider = [vertex_region, emap, entity_ranges = std::move(entity_ranges)](
+                            GlobalIndex dof) -> int {
+                            auto row = dof;
+                            const auto* entities = emap;
+                            if (!entities) {
+                                const auto range = std::upper_bound(entity_ranges.begin(), entity_ranges.end(), dof,
+                                    [](GlobalIndex d, const EntityRange& r) { return d < r.first; });
+                                if (range == entity_ranges.begin() || dof >= std::prev(range)->end) return 0;
+                                entities = std::prev(range)->entities;
+                                row -= std::prev(range)->first;
+                            }
+                            const auto ent = entities->getDofEntity(row);
                             if (ent && ent->kind == dofs::EntityKind::Vertex) {
                                 const auto vid = static_cast<std::size_t>(ent->id);
                                 if (vid < vertex_region->size()) {
                                     const int region = (*vertex_region)[vid];
-                                    if (region >= 0) {
-                                        return region;
-                                    }
+                                    if (region >= 0) return region;
                                 }
                             }
                             return 0;
@@ -4306,16 +4335,14 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                     }
                 };
 
-                // Multi-component field: check each component separately
-                if (idx < field_map_.numFields()) {
-                    const auto n_comp = field_map_.numComponents(idx);
-                    if (n_comp > 1) {
-                        for (LocalIndex comp = 0; comp < n_comp; ++comp) {
-                            auto comp_dofs = get_field_dofs(fid, static_cast<int>(comp));
-                            addDirichletEvidence(fid, static_cast<int>(comp), comp_dofs);
-                        }
-                        continue;
+                // Registry IDs also include prescribed fields. The field map
+                // uses only the fields that participate in the unknown vector.
+                const auto& field = field_registry_.get(fid);
+                if (in_unknown_vector(field) && field.space->value_dimension() > 1) {
+                    for (int comp = 0; comp < field.space->value_dimension(); ++comp) {
+                        addDirichletEvidence(fid, comp, get_field_dofs(fid, comp));
                     }
+                    continue;
                 }
 
                 // Scalar field: check all DOFs

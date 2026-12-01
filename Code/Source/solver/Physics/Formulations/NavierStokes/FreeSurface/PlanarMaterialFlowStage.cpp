@@ -3,11 +3,274 @@
  */
 #include "PlanarMaterialFlowStage.h"
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Constraints/GaugeRegistry.h"
+#include "FE/Constraints/NormalComponentConstraint.h"
 #include "FE/Interfaces/PlanarMaterialCut.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <set>
+#include <string_view>
+
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
+namespace {
+using FE::GlobalIndex;
+using FE::Real;
+namespace fs = FE::systems;
+using Coefficient = FE::constraints::BoundaryNormalFluxMoment;
+
+struct WetCellPressureWork {
+    std::array<GlobalIndex, 3> support;
+    std::array<std::array<Real, 2>, 3> work;
+};
+
+std::array<std::array<Real, 2>, 3> pressureWorkOnTriangle(
+    const FE::assembly::IMeshAccess& mesh, GlobalIndex cell, Real measure)
+{
+    std::vector<std::array<Real, 3>> x;
+    mesh.getCellCoordinates(cell, x);
+    if (mesh.getCellType(cell) != FE::ElementType::Triangle3 || x.size() != 3)
+        throw std::invalid_argument("carried pressure work requires an affine Triangle3");
+    const Real ax = x[1][0] - x[0][0], ay = x[1][1] - x[0][1];
+    const Real bx = x[2][0] - x[0][0], by = x[2][1] - x[0][1];
+    const Real scale = -measure / (ax * by - ay * bx);
+    // Constant pressure multiplies -div(v). Triangle3 test gradients are
+    // constant, so integrating with the assembly rule gives these six entries.
+    return {{{scale * (ay - by), scale * (bx - ax)},
+             {scale * by, -scale * bx}, {-scale * ay, scale * ax}}};
+}
+
+bool significant(Real work, Real scale)
+{
+    return std::abs(work) > 64 * std::numeric_limits<Real>::epsilon() * scale;
+}
+
+class PlanarMaterialPressureWork final : public fs::GlobalKernel {
+public:
+    PlanarMaterialPressureWork(const PlanarMaterialFlowDomain& fluid,
+                              std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls)
+        : u_(fluid.velocity), p_(fluid.pressure), marker_(fluid.marker), weak_walls_(std::move(weak_walls))
+    {}
+
+    std::string name() const override { return "PlanarMaterialPressureWork:" + std::to_string(marker_); }
+
+    void addSparsityCouplings(const fs::FESystem& system, FE::sparsity::SparsityPattern&) const override
+    {
+        validate(system, false);
+    }
+
+    FE::assembly::AssemblyResult assemble(const fs::FESystem& system, const fs::AssemblyRequest&,
+        const fs::SystemStateView&, FE::assembly::GlobalSystemView*, FE::assembly::GlobalSystemView*) override
+    {
+        validate(system, true);
+        return {};
+    }
+
+private:
+    [[noreturn]] void unavailable(GlobalIndex root, std::string_view reason) const
+    {
+        throw std::runtime_error("carried wet component at pressure support row " + std::to_string(root) +
+            " (interface marker " + std::to_string(marker_) + "): " + std::string(reason));
+    }
+
+    void validate(const fs::FESystem& system, bool assembly) const
+    {
+#if FE_HAS_MPI
+        const fs::CollectiveCommunicator comm(system.dofHandler().mpiComm());
+#else
+        const fs::CollectiveCommunicator comm;
+#endif
+        const auto* context = system.cutIntegrationContext();
+        if (!context || !context->materialTrajectoryBinding(marker_)) {
+            // The initial setup is also used to allocate the level-set seed.
+            if (assembly)
+                throw std::runtime_error("carried pressure solve requires a frozen material stage");
+            return;
+        }
+        const auto revision = system.feLayoutRevisionState().constraint_layout;
+        const auto geometry = system.meshAccess().geometryRevision();
+        if (assembly && !fs::collectiveAnyTrue(certified_revision_ != std::pair{revision, geometry}, comm))
+            return;
+        certify(system, *context, comm);
+        certified_revision_ = {revision, geometry};
+    }
+
+    void certify(const fs::FESystem& system, const FE::assembly::CutIntegrationContext& context,
+                 const fs::CollectiveCommunicator& comm) const
+    {
+        const auto& mesh = system.meshAccess();
+        const auto& pressure = system.fieldDofHandler(p_).getDofMap();
+        const auto& velocity = system.fieldDofHandler(u_).getDofMap();
+        const auto np = pressure.getNumDofs();
+        const auto u0 = system.fieldDofOffset(u_), p0 = system.fieldDofOffset(p_);
+        const auto& affine = system.constraints();
+        std::vector<WetCellPressureWork> cells;
+        std::vector<std::uint64_t> local_incidence;
+        std::exception_ptr failure;
+        try {
+            const auto* maps = context.fieldDofMaps().get();
+            if (!maps || !maps->contains(&pressure) || !maps->contains(&velocity) ||
+                velocity.getNumDofs() != 2 * np)
+                throw std::runtime_error("carried pressure solve requires matching P1 wet field maps");
+            constexpr auto side = FE::geometry::CutIntegrationSide::Negative;
+            for (const auto index : context.generatedVolumeRuleIndexSpanForMarkerAndSide(marker_, side)) {
+                const auto& rule = context.volumeRules().at(index);
+                const auto cell = rule.provenance.parent_entity;
+                if (!mesh.isOwnedCell(cell)) continue;
+                const auto* trajectory = context.materialTrajectory(index);
+                if (!trajectory)
+                    throw std::runtime_error("missing trajectory quadrature for carried pressure work");
+                const auto measure = context.physicalVolumeRuleMeasure(mesh, trajectory->rule);
+                if (!(measure > 0) || !std::isfinite(measure))
+                    throw std::runtime_error("invalid positive-area rule for carried pressure work");
+                const auto source = rule.provenance.source_stable_id;
+                const auto p = maps->select(&pressure, source)->getCellDofs(cell);
+                const auto u = maps->select(&velocity, source)->getCellDofs(cell);
+                if (p.size() != 3 || u.size() != 6)
+                    throw std::runtime_error("carried pressure work requires P1 basis rows on each wet region");
+                auto& entry = cells.emplace_back();
+                entry.work = pressureWorkOnTriangle(mesh, cell, measure);
+                for (std::size_t i = 0; i < p.size(); ++i) {
+                    if (u[i] != 2 * p[i] || u[3 + i] != 2 * p[i] + 1)
+                        throw std::runtime_error("carried pressure and velocity use different scalar supports");
+                    entry.support[i] = p[i];
+                    local_incidence.push_back(static_cast<std::uint64_t>(p[i]));
+                }
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        fs::requireCollectivePhasePreparation(failure, comm, "carried pressure support");
+
+        const auto incidence = fs::collectiveGatherWords(local_incidence, comm, "carried pressure supports");
+        if (incidence.empty())
+            throw std::runtime_error("carried pressure solve has no positive-area wet component");
+        std::vector<GlobalIndex> parents(static_cast<std::size_t>(np));
+        std::iota(parents.begin(), parents.end(), GlobalIndex{0});
+        auto root = [&](GlobalIndex row) {
+            auto i = static_cast<std::size_t>(row);
+            while (parents[i] != static_cast<GlobalIndex>(i)) {
+                parents[i] = parents[static_cast<std::size_t>(parents[i])];
+                i = static_cast<std::size_t>(parents[i]);
+            }
+            return static_cast<GlobalIndex>(i);
+        };
+        // Every positive-area region joins all three test supports. Shared
+        // rows then join its neighbors, including across distinct owners.
+        for (std::size_t i = 0; i < incidence.size(); i += 3) {
+            for (std::size_t j = 1; j < 3; ++j) {
+                const auto a = root(static_cast<GlobalIndex>(incidence[i]));
+                const auto b = root(static_cast<GlobalIndex>(incidence[i + j]));
+                parents[static_cast<std::size_t>(std::max(a, b))] = std::min(a, b);
+            }
+        }
+        std::set<GlobalIndex> components;
+        for (GlobalIndex i = 0; i < np; ++i) components.insert(root(i));
+
+        // Apply the transpose of the closed homogeneous prolongation to the
+        // pressure column, then sum contributions from every owning cell.
+        struct Moment { Real value{}, scale{}; };
+        std::map<std::pair<GlobalIndex, GlobalIndex>, Moment> moments;
+        std::vector<std::uint64_t> words;
+        std::vector<std::size_t> prescribed;
+        failure = {};
+        try {
+            const auto add = [&](const Coefficient& entry) {
+                const auto component = root((entry.row - u0) / 2);
+                const auto add_master = [&](GlobalIndex master, Real weight) {
+                    if (master < u0 || master >= u0 + 2 * np || root((master - u0) / 2) != component)
+                        unavailable(component, "a velocity constraint couples different wet supports");
+                    auto& out = moments[{component, master}];
+                    out.value += weight * entry.value;
+                    out.scale += std::abs(weight) * entry.scale;
+                };
+                if (const auto line = affine.getConstraint(entry.row)) {
+                    for (const auto& master : line->entries) add_master(master.master_dof, master.weight);
+                } else {
+                    add_master(entry.row, 1.);
+                }
+            };
+            for (const auto& cell : cells) {
+                for (std::size_t i = 0; i < cell.support.size(); ++i) {
+                    const auto row = u0 + 2 * cell.support[i];
+                    const auto& [x, y] = cell.work[i];
+                    const auto scale = std::hypot(x, y);
+                    if (!std::isfinite(scale))
+                        unavailable(root(cell.support[i]), "nonfinite volume pressure work");
+                    add({row, x, scale});
+                    add({row + 1, y, scale});
+                }
+            }
+            // PSPG and the ghost penalty differentiate pressure and vanish
+            // on this shift. The prescribed tractions are independent of p.
+            // Velocity Nitsche adds +p(v dot n) on its actual wetted walls.
+            if (!weak_walls_.empty()) {
+                for (const auto& moment : FE::constraints::boundaryNormalFluxMoments(system, u_, weak_walls_))
+                    add(moment);
+            }
+            for (const auto& [key, value] : moments) {
+                words.insert(words.end(), {static_cast<std::uint64_t>(key.first),
+                    static_cast<std::uint64_t>(key.second), std::bit_cast<std::uint64_t>(value.value),
+                    std::bit_cast<std::uint64_t>(value.scale)});
+            }
+            const auto& owned = system.dofHandler().getPartition().locallyOwned();
+            for (const auto row : affine.getConstrainedDofs()) {
+                if (row < p0 || row >= p0 + np || !owned.contains(row)) continue;
+                const auto component = root(row - p0);
+                Real change = 1., scale = 1.;
+                for (const auto& entry : affine.getConstraint(row)->entries) {
+                    const auto master = entry.master_dof;
+                    if (master < p0 || master >= p0 + np || root(master - p0) != component)
+                        unavailable(component, "a pressure constraint couples different wet supports");
+                    change -= entry.weight;
+                    scale += std::abs(entry.weight);
+                }
+                // A pressure value (or other physical affine datum) can
+                // exclude the shift directly, without adding any gauge row.
+                if (significant(change, scale)) prescribed.push_back(static_cast<std::size_t>(component));
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        fs::requireCollectivePhasePreparation(failure, comm, "carried pressure work");
+        const auto fixed = fs::collectiveIndexUnion(std::move(prescribed), np, comm, "carried pressure data");
+        for (const auto region : fixed) components.erase(static_cast<GlobalIndex>(region));
+        const auto all = fs::collectiveGatherWords(words, comm, "carried reduced pressure work");
+        moments.clear();
+        for (std::size_t i = 0; i < all.size(); i += 4) {
+            auto& m = moments[{static_cast<GlobalIndex>(all[i]), static_cast<GlobalIndex>(all[i + 1])}];
+            m.value += std::bit_cast<Real>(all[i + 2]);
+            m.scale += std::bit_cast<Real>(all[i + 3]);
+        }
+        for (const auto& [key, m] : moments) {
+            if (!std::isfinite(m.value) || !std::isfinite(m.scale))
+                unavailable(key.first, "nonfinite reduced pressure work");
+            if (significant(m.value, m.scale)) components.erase(key.first);
+        }
+        if (!components.empty())
+            unavailable(*components.begin(), "constant pressure has zero work on all admissible test directions");
+    }
+
+    FE::FieldId u_, p_;
+    int marker_;
+    std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls_;
+    mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> certified_revision_;
+};
+} // namespace
+
+void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& operator_tag,
+    const PlanarMaterialFlowDomain& fluid, std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls)
+{
+    system.gaugeRegistry().delegateScalarConstants(fluid.pressure);
+    system.addGlobalKernel(operator_tag, std::make_shared<PlanarMaterialPressureWork>(fluid, std::move(weak_walls)));
+}
+
 PlanarMaterialFlowStage preparePlanarMaterialFlowStage(const FE::systems::FESystem& system,
     const FE::interfaces::PlanarMaterialCut& cut, FE::Real map_elapsed, FE::Real assembly_elapsed)
 {

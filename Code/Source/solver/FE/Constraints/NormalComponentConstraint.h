@@ -145,6 +145,18 @@ boundaryPointNormals(const systems::FESystem& system,
                      std::span<const int> boundary_markers,
                      Real feature_angle_degrees = NormalComponentOptions{}.feature_angle_degrees);
 
+/// This rank's owned exterior-face moments of the vector test basis dot n.
+/// Rows use the monolithic numbering before essential/affine elimination.
+struct BoundaryNormalFluxMoment {
+    GlobalIndex row;
+    Real value;
+    Real scale; ///< Integral of the absolute scalar basis used to bound cancellation error.
+};
+
+[[nodiscard]] std::vector<BoundaryNormalFluxMoment>
+boundaryNormalFluxMoments(const systems::FESystem& system, FieldId field,
+                         std::span<const forms::ExteriorBoundaryMeasure> boundaries);
+
 /// Regions where some admissible vector Lagrange test function has nonzero
 /// integrated normal flux. The supplied affine rows are closed and include
 /// remote masters. An empty cell-region map represents one global region (-1).

@@ -3,13 +3,20 @@
  */
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
+#include <map>
+#include <optional>
 
 #if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Assembly/GlobalSystemView.h"
 #include "FE/Dofs/PlanarMaterialP1Layout.h"
+#include "FE/Constraints/GaugeRegistry.h"
+#include "FE/Constraints/NormalComponentConstraint.h"
+#include "FE/Constraints/StrongDirichletConstraint.h"
 #include "FE/Forms/Vocabulary.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Spaces/H1Space.h"
@@ -25,43 +32,139 @@ namespace {
 namespace ns = formulations::navier_stokes;
 namespace ts = FE::timestepping;
 
-void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
+enum class WettedWalls { None, ClampedCorner, ClampedCornerWithPressure, SingleNormal };
+
+void checkPressureShift(FE::systems::FESystem& system, std::span<const std::size_t> support,
+                        std::optional<FE::GlobalIndex> free_velocity_row, FE::Real expected_on_free_row,
+                        double dt, double exterior_pressure)
+{
+    const auto n = system.dofHandler().getNumDofs();
+    const auto pressure = system.findFieldByName("p");
+    const auto p0 = system.fieldDofOffset(pressure);
+    const auto u0 = system.fieldDofOffset(system.findFieldByName("u"));
+    std::vector<FE::Real> rest(static_cast<std::size_t>(n), 0.0);
+    std::fill(rest.begin() + p0, rest.end(), exterior_pressure);
+    FE::systems::SystemStateView state{.time=dt, .dt=dt, .u=rest, .u_prev=rest};
+    const FE::systems::BackwardDifferenceIntegrator integrator;
+    const auto time_context = integrator.buildContext(1, state);
+    state.time_integration = &time_context;
+    FE::systems::AssemblyRequest request{.op="equations", .want_vector=true,
+                                        .suppress_constraint_inhomogeneity=true};
+    FE::assembly::DenseVectorView residual(n);
+    (void)system.assemble(request, state, nullptr, &residual);
+    for (FE::GlobalIndex i = 0; i < n; ++i)
+        EXPECT_NEAR(residual.getVectorEntry(i), 0., 1.e-11);
+
+    auto shifted = rest;
+    for (const auto scalar_row : support) shifted.at(p0 + scalar_row) += 1.;
+    state.u = shifted;
+    FE::assembly::DenseVectorView shifted_residual(n);
+    FE::assembly::DenseMatrixView jacobian(n);
+    request.want_matrix = true;
+    (void)system.assemble(request, state, &jacobian, &shifted_residual);
+    for (FE::GlobalIndex i = 0; i < n; ++i) {
+        FE::Real derivative = 0.;
+        for (const auto scalar_row : support) derivative += jacobian.getMatrixEntry(i, p0 + scalar_row);
+        EXPECT_NEAR(shifted_residual.getVectorEntry(i) - residual.getVectorEntry(i), derivative, 1.e-11);
+        if (!free_velocity_row || i >= p0 ||
+            !std::binary_search(support.begin(), support.end(), (i - u0) / 2))
+            EXPECT_NEAR(derivative, 0., 1.e-11);
+    }
+    if (free_velocity_row)
+        EXPECT_NEAR(shifted_residual.getVectorEntry(*free_velocity_row), expected_on_free_row, 1.e-11);
+}
+
+void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
+                       WettedWalls walls = WettedWalls::None, bool add_ordinary_field = false)
 {
     constexpr double dt = .0125, applied_pressure = 1.75;
     const CellShape tri{CellFamily::Triangle, 3, 1};
-    const std::vector<FE::Real> coordinates{0, 0, 1, 0, 0, 1, 1, 1};
-    const std::vector<index_t> vertices{0, 1, 2, 1, 3, 2};
+    std::vector<FE::Real> coordinates{0, 0, 1, 0, 0, 1, 1, 1};
+    std::vector<index_t> vertices{0, 1, 2, 1, 3, 2};
+    std::vector<offset_t> offsets{0, 3, 6};
+    std::vector<CellShape> shapes{tri, tri};
+    if (add_ordinary_field) {
+        coordinates.insert(coordinates.end(), {2, 0, 3, 0, 2, 1});
+        vertices.insert(vertices.end(), {4, 5, 6});
+        offsets.push_back(9);
+        shapes.push_back(tri);
+    }
+    const bool single_parent = !comm.isParallel() && walls == WettedWalls::ClampedCorner;
+    if (single_parent) {
+        coordinates.resize(6);
+        vertices.resize(3);
+        offsets.resize(2);
+        shapes.resize(1);
+    }
+    // Shear the single-wall case so its normal holds u_x in terms of u_y.
+    const auto shear = [&](FE::Real x, FE::Real y) {
+        if (walls == WettedWalls::SingleNormal)
+            return std::array<FE::Real, 2>{x - .5*y, y};
+        return std::array<FE::Real, 2>{x,y};
+    };
+    const auto to_chart = [&](FE::Real x, FE::Real y) {
+        if (walls == WettedWalls::SingleNormal)
+            return std::array<FE::Real, 2>{x + .5*y, y};
+        return std::array<FE::Real, 2>{x,y};
+    };
+    for (std::size_t i = 0; i < coordinates.size(); i += 2) {
+        const auto [x, y] = shear(coordinates[i], coordinates[i+1]);
+        coordinates[i] = x;
+        coordinates[i+1] = y;
+    }
     std::shared_ptr<Mesh> mesh;
 #if FE_HAS_MPI
     if (comm.isParallel()) {
         mesh = std::make_shared<Mesh>(MeshComm(comm.native()));
-        mesh->build_from_arrays_global_and_partition(2, coordinates, {0, 3, 6}, vertices,
-            {tri, tri}, PartitionHint::Cells, 1, {{"partition_method", "block"}});
+        mesh->build_from_arrays_global_and_partition(2, coordinates, offsets, vertices,
+            shapes, PartitionHint::Cells, 1, {{"partition_method", "block"}});
     } else
 #endif
     {
         auto base = std::make_shared<MeshBase>();
-        base->build_from_arrays(2, coordinates, {0, 3, 6}, vertices, {tri, tri});
+        base->build_from_arrays(2, coordinates, offsets, vertices, shapes);
         base->finalize();
         mesh = create_mesh(base);
     }
-    constexpr int vertical_wall = 7;
+    constexpr int vertical_wall = 7, horizontal_wall = 8;
     for (index_t face = 0; face < static_cast<index_t>(mesh->n_faces()); ++face) {
         const auto [vertices, n] = mesh->face_vertices_span(face);
-        if (n == 2 && mesh->get_vertex_coords(vertices[0])[0] == 0. &&
-                      mesh->get_vertex_coords(vertices[1])[0] == 0.)
+        if (n != 2) continue;
+        const auto a = mesh->get_vertex_coords(vertices[0]);
+        const auto b = mesh->get_vertex_coords(vertices[1]);
+        const auto [ax, ay] = to_chart(a[0], a[1]);
+        const auto [bx, by] = to_chart(b[0], b[1]);
+        if (std::abs(ax) < 1.e-14 && std::abs(bx) < 1.e-14)
             mesh->set_boundary_label(face, vertical_wall);
+        if (std::abs(ay) < 1.e-14 && std::abs(by) < 1.e-14)
+            mesh->set_boundary_label(face, horizontal_wall);
     }
     FE::systems::FESystem system(mesh);
     const auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
     const auto vector = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
     const auto phi = system.addField({.name="phi", .space=scalar, .source_kind=FE::systems::FieldSourceKind::PrescribedData});
+    FE::FieldId ordinary = FE::INVALID_FIELD_ID;
+    if (add_ordinary_field) {
+        ordinary = system.addField({.name="ordinary", .space=scalar});
+        system.gaugeRegistry().addCandidate({.field=ordinary,
+            .family=FE::gauge::NullspaceModeFamily::ScalarConstant,
+            .reason="an unrelated scalar field with a constant mode"});
+        system.addSystemConstraint(std::make_unique<FE::constraints::StrongDirichletConstraint>(
+            ordinary, vertical_wall, FE::forms::FormExpr::constant(0.0)));
+    }
     constexpr int marker = 27891;
     auto geometry = FE::level_set::cutGeometry(system, *mesh, {.level_set_field_name="phi",
             .domain_id="drops", .interface_marker=marker});
     (void)geometry.side(FE::forms::CutVolumeSide::Negative);
     ns::IncompressibleNavierStokesVMSOptions physics;
-    physics.velocity_dirichlet.push_back({.boundary_marker=vertical_wall, .active_components={true,false,false}});
+    if (walls == WettedWalls::ClampedCorner || walls == WettedWalls::ClampedCornerWithPressure) {
+        physics.velocity_dirichlet.push_back({.boundary_marker=vertical_wall});
+        physics.velocity_dirichlet.push_back({.boundary_marker=horizontal_wall});
+    } else if (walls == WettedWalls::None) {
+        physics.velocity_dirichlet.push_back({.boundary_marker=vertical_wall, .active_components={true,false,false}});
+    }
+    if (walls == WettedWalls::ClampedCornerWithPressure)
+        physics.pressure_dirichlet.push_back({.boundary_marker=vertical_wall, .value=applied_pressure});
     physics.density = 1.1;
     physics.viscosity = .02;
     // A rigid rotation has zero viscous stress. With w equal to each
@@ -69,7 +172,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     // acceleration plus the rotation of the imposed velocity increment.
     constexpr double omega = .5, ax = .2, ay = -.1;
     const auto x = FE::forms::FormExpr::coordinate();
-    physics.has_body_force_spacetime = true;
+    physics.has_body_force_spacetime = walls == WettedWalls::None;
     physics.body_force_spacetime = {
         ax - omega * ay * dt - omega * omega * (FE::forms::component(x, 0) - .25),
         ay + omega * ax * dt - omega * omega * (FE::forms::component(x, 1) - .2), 0.};
@@ -86,11 +189,16 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     free_surface.carry_material_interface = true;
     physics.free_surface.push_back(free_surface);
     ns::IncompressibleNavierStokesVMSModule(vector, scalar, physics).registerOn(system);
+    if (walls == WettedWalls::SingleNormal) {
+        system.addSystemConstraint(std::make_unique<FE::constraints::NormalComponentConstraint>(
+            system.findFieldByName("u"), std::vector<int>{vertical_wall}));
+    }
     system.setup();
     std::vector<FE::Real> phi_vertices(mesh->n_vertices());
     for (std::size_t i = 0; i < phi_vertices.size(); ++i) {
         const auto x = mesh->get_vertex_coords(static_cast<index_t>(i));
-        phi_vertices[i] = x[0] + x[1] - .2;
+        const auto [ax, ay] = to_chart(x[0], x[1]);
+        phi_vertices[i] = ax + ay - .2;
     }
     std::vector<FE::Real> phi_coefficients(system.fieldDofHandler(phi).getNumDofs());
     (void)system.projectMeshVertexValuesToFieldCoefficients(phi, phi_vertices, 1, phi_coefficients);
@@ -103,12 +211,31 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
         auto& t = drops[k];
         t.source_parent_global_id = 0;
         t.source_region = 1 + k;
-        const double x = k == 0 ? .05 : .5;
-        const double y = k == 0 ? .05 : .3;
-        t.source_coordinates = t.departure = {{{x,y,0}, {x+.2,y,0}, {x,y+.2,0}}};
+        const double x = k == 0 ? .05 : (single_parent ? .45 : .5);
+        const double y = k == 0 ? .05 : (walls == WettedWalls::SingleNormal || single_parent ? .25 : .3);
+        const double edge = walls == WettedWalls::SingleNormal ? .25 : .2;
+        t.source_coordinates = t.departure = {{{x,y,0}, {x+edge,y,0}, {x,y+edge,0}}};
         t.arrival = t.departure;
         for (auto& point : t.arrival) point[0] += k * dt;
         t.interface_edges = {10 + 3*k, 11 + 3*k, 12 + 3*k};
+    }
+    if (walls != WettedWalls::None) {
+        drops[0].source_coordinates = drops[0].departure = drops[0].arrival =
+            {{{0,0,0}, {.2,0,0}, {0,.2,0}}};
+        drops[0].interface_edges = {0, 11, 0};
+        if (walls == WettedWalls::SingleNormal) {
+            drops[0].source_coordinates = drops[0].departure = drops[0].arrival =
+                {{{0,.125,0}, {.25,.125,0}, {0,.375,0}}};
+            drops[0].interface_edges[0] = 10;
+        }
+    }
+    for (auto& drop : drops) {
+        for (auto* points : {&drop.departure, &drop.arrival}) {
+            for (auto& point : *points) {
+                const auto [x, y] = shear(point[0], point[1]);
+                point = {x,y,0.};
+            }
+        }
     }
     bool owns_source = false;
     system.meshAccess().forEachOwnedCell([&](FE::GlobalIndex cell) {
@@ -134,9 +261,51 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     stage = ns::free_surface::preparePlanarMaterialFlowStage(system, *cut, dt, dt);
     EXPECT_TRUE(stage.context->fieldDofMaps()->contains(background.get()));
     system.setCutIntegrationContext(stage.context);
+    if (walls == WettedWalls::ClampedCorner) {
+        // The free edge has length sqrt(.08), but its pressure work vanishes
+        // after the two walls clamp all three velocity basis nodes.
+        FE::Real wedge_interface = 0.;
+        for (const auto& segment : cut->domain.fragments()) {
+            if (system.meshAccess().isOwnedCell(segment.parent_cell) &&
+                std::any_of(cut->overlaps.begin(), cut->overlaps.end(), [&](const auto& overlap) {
+                    return overlap.source_region == 1 && segment.volume_incidence &&
+                           overlap.target_region == segment.volume_incidence->negative;
+                }))
+                wedge_interface += segment.measure;
+        }
+        EXPECT_NEAR(FE::systems::collectiveSumDouble(wedge_interface, comm), std::sqrt(.08), 1.e-12);
+        try {
+            system.setup();
+            if (!comm.isParallel()) {
+                const auto wedge = std::find_if(cut->overlaps.begin(), cut->overlaps.end(),
+                    [](const auto& overlap) { return overlap.source_region == 1; });
+                ASSERT_NE(wedge, cut->overlaps.end());
+                const auto& rows = stage.layout->volumeRows(0, wedge->target_region);
+                const std::vector<std::size_t> support(rows.begin(), rows.end());
+                checkPressureShift(system, support, std::nullopt, 0., dt, applied_pressure);
+            }
+            ADD_FAILURE() << "the clamped wet wedge was certified by the detached drop";
+        } catch (const std::runtime_error& e) {
+            EXPECT_FALSE(system.isSetup());
+            const std::string_view diagnostic(e.what());
+            EXPECT_NE(diagnostic.find("wet component at pressure support row"), std::string_view::npos) << e.what();
+            EXPECT_NE(diagnostic.find("zero work on all admissible test directions"), std::string_view::npos) << e.what();
+        }
+        return;
+    }
     system.setup();
     ASSERT_EQ(stage.layout->numRows(), 7);
-    ASSERT_EQ(system.constraints().numConstraints(), 0u);
+    if (add_ordinary_field) {
+        ASSERT_EQ(system.dofHandler().getEntityDofMap(), nullptr);
+        std::map<int, FE::gauge::GaugeStatus> statuses;
+        for (const auto& mode : system.gaugeRegistry().resolvedModes())
+            if (mode.candidate.field == ordinary)
+                statuses.emplace(mode.candidate.region, mode.status);
+        EXPECT_EQ(statuses, (std::map<int, FE::gauge::GaugeStatus>{
+            {0, FE::gauge::GaugeStatus::Anchored}, {1, FE::gauge::GaugeStatus::ExactNullspace}}));
+        return;
+    }
+    if (walls == WettedWalls::None) ASSERT_EQ(system.constraints().numConstraints(), 0u);
     const auto u = system.findFieldByName("u"), p = system.findFieldByName("p");
     const auto u_field = system.fieldMap().getFieldIndex(system.fieldRecord(u).name);
     const auto p_field = system.fieldMap().getFieldIndex(system.fieldRecord(p).name);
@@ -182,10 +351,35 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     translating = FE::systems::collectiveIndexUnion(std::move(translating), stage.layout->numRows(),
                                                      comm, "translating droplet support");
     ASSERT_EQ(translating.size(), 4u);
+    if (!comm.isParallel() && walls == WettedWalls::SingleNormal) {
+        std::vector<std::size_t> wedge;
+        FE::GlobalIndex free_row = -1;
+        bool found_affine_normal = false;
+        for (FE::GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
+            if (std::binary_search(translating.begin(), translating.end(), row)) continue;
+            wedge.push_back(static_cast<std::size_t>(row));
+            const auto vertex = stage.layout->key(row).vertex_global_id;
+            if (vertex == 1) free_row = u_row(row, 0);
+            if (vertex == 0) {
+                const auto line = system.constraints().getConstraint(u_row(row, 0));
+                ASSERT_TRUE(line);
+                ASSERT_EQ(line->entries.size(), 1u);
+                EXPECT_EQ(line->entries.front().master_dof, u_row(row, 1));
+                EXPECT_NEAR(line->entries.front().weight, -.5, 1.e-12);
+                found_affine_normal = true;
+            }
+        }
+        ASSERT_TRUE(found_affine_normal);
+        ASSERT_GE(free_row, 0);
+        // The free x test at background vertex (1,0) has div(v) = 1
+        // on the sheared wedge of area 1/32.
+        checkPressureShift(system, wedge, free_row, -1./32., dt, applied_pressure);
+    }
     std::vector<FE::Real> initial(system.dofHandler().getNumDofs(), 0.);
     for (FE::GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
         const auto vertex = stage.layout->key(row).vertex_global_id;
         const auto translating_speed = std::binary_search(translating.begin(), translating.end(), row) ? 1. : 0.;
+        if (walls != WettedWalls::None) continue;
         initial.at(u_row(row, 0)) = translating_speed - omega * (coordinates.at(2 * vertex + 1) - .2);
         initial.at(u_row(row, 1)) = omega * (coordinates.at(2 * vertex) - .25);
     }
@@ -205,8 +399,9 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     ASSERT_EQ(report.steps_taken, 1);
     const auto endpoint = FE::systems::captureFeOrderedVectorCollectively(history.uPrev(), comm);
     for (FE::GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
-        EXPECT_NEAR(endpoint.at(u_row(row, 0)), initial.at(u_row(row, 0)) + ax*dt, 1.e-9);
-        EXPECT_NEAR(endpoint.at(u_row(row, 1)), initial.at(u_row(row, 1)) + ay*dt, 1.e-9);
+        const bool driven = walls == WettedWalls::None;
+        EXPECT_NEAR(endpoint.at(u_row(row, 0)), initial.at(u_row(row, 0)) + (driven ? ax*dt : 0.), 1.e-9);
+        EXPECT_NEAR(endpoint.at(u_row(row, 1)), initial.at(u_row(row, 1)) + (driven ? ay*dt : 0.), 1.e-9);
         EXPECT_NEAR(endpoint.at(p_row(row)), applied_pressure, 1.e-9);
     }
 }
@@ -216,6 +411,26 @@ TEST(PlanarMaterialFlow, NativeNewtonSolvesVelocityAndAbsolutePressureInTwoIndep
     checkNativeNewton({});
 }
 
+TEST(PlanarMaterialFlow, RejectsTheClampedWetWedgeDespiteTheDetachedDrop)
+{
+    checkNativeNewton({}, WettedWalls::ClampedCorner);
+}
+
+TEST(PlanarMaterialFlow, PrescribedPressureFixesTheClampedWetWedge)
+{
+    checkNativeNewton({}, WettedWalls::ClampedCornerWithPressure);
+}
+
+TEST(PlanarMaterialFlow, WallNormalConstraintLeavesFreeSurfacePressureWork)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal);
+}
+
+TEST(PlanarMaterialFlow, OrdinaryGaugeUsesPhysicalRegionsAlongsideRestrictedFields)
+{
+    checkNativeNewton({}, WettedWalls::None, true);
+}
+
 #if FE_HAS_MPI && defined(FE_HAS_FSILS)
 TEST(PlanarMaterialFlowMPI, NativeNewtonSolvesAcrossTwoWetCellOwners)
 {
@@ -223,6 +438,22 @@ TEST(PlanarMaterialFlowMPI, NativeNewtonSolvesAcrossTwoWetCellOwners)
     if (comm.size() != 2)
         GTEST_SKIP() << "requires two cell owners";
     checkNativeNewton(comm);
+}
+
+TEST(PlanarMaterialFlowMPI, WallNormalConstraintLeavesFreeSurfacePressureWork)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal);
+}
+
+TEST(PlanarMaterialFlowMPI, RejectsTheClampedWetWedgeCollectively)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::ClampedCorner);
 }
 #endif
 } // namespace

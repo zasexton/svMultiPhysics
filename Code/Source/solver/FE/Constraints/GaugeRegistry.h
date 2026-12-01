@@ -186,6 +186,10 @@ public:
     void addCandidate(GaugeCandidate candidate);
     void addAnchoring(AnchoringEvidence evidence);
 
+    /// A formulation checks this field's scalar constants on its own support.
+    /// Inference and automatic enforcement leave those modes to that check.
+    void delegateScalarConstants(FieldId field);
+
     /**
      * @brief Post-process anchoring evidence to assign regions from boundary markers.
      *
@@ -315,6 +319,7 @@ public:
 
 private:
     std::vector<GaugeCandidate> candidates_;
+    std::vector<FieldId> delegated_scalar_constants_;
     std::vector<AnchoringEvidence> anchoring_;
     std::vector<ResolvedMode> resolved_;
     bool resolved_flag_{false};
