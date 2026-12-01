@@ -799,6 +799,7 @@ set(FE_ASSEMBLY_HEADERS
     Assembly/ContactPairContext.h
     Assembly/CutDomainAssembler.h
     Assembly/CutIntegrationContext.h
+    Assembly/CutFieldDofMaps.h
     Assembly/CutVolumeEpochCache.h
     Assembly/BackgroundEntityMeasures.h
     Assembly/BatchedProjection.h
@@ -1162,6 +1163,7 @@ set(FE_SYSTEMS_HEADERS
     Systems/SystemAssembly.h
     Systems/SystemCollectives.h
     Dofs/PlanarMaterialP1Layout.h
+    Systems/PlanarMaterialP1Field.h
     Systems/SystemSetup.h
     Systems/SystemState.h
     Systems/TimeIntegrator.h
@@ -1213,6 +1215,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/SystemAssembly.cpp
     Systems/SystemCollectives.cpp
     Dofs/PlanarMaterialP1Layout.cpp
+    Systems/PlanarMaterialP1Field.cpp
     Systems/PlanarMaterialTransport.cpp
     Systems/SystemSetup.cpp
     Systems/TimeIntegrator.cpp

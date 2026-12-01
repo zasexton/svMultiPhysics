@@ -8,6 +8,7 @@
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/MeshAccess.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
+#include "Systems/PlanarMaterialP1Field.h"
 #include "Geometry/CutQuadratureMapping.h"
 #include "Interfaces/PlanarMaterialCut.h"
 #include "Mesh/Mesh.h"
@@ -134,6 +135,41 @@ TEST(PlanarMaterialP1Layout, IntegratesIndependentCoefficientsOnInteriorRegionsA
     const Real first_length = .5 + .75 + std::hypot(.5, .75);
     EXPECT_NEAR(perimeter[0], 2 * first_length, 1e-13);
     EXPECT_NEAR(perimeter[1], -3 * first_length, 1e-13);
+}
+
+TEST(PlanarMaterialP1Layout, BuildsTwoComponentAssemblyMapsAndAnEmptyDryParent)
+{
+    const auto native = meshOf({0, 0, 1, 0, 0, 1, 1, 1}, {0, 1, 2, 3, 2, 1});
+    assembly::MeshAccess mesh(*native);
+    const auto a = material(11, {{{.0625, .125, 0}, {.3125, .125, 0}, {.0625, .375, 0}}});
+    const auto b = material(12, {{{.5, .125, 0}, {.75, .125, 0}, {.5, .375, 0}}});
+    const auto cut = interfaces::buildPlanarMaterialCut(request(), mesh, std::array{a, b});
+    const auto layout = std::make_shared<PlanarMaterialP1Layout>(buildPlanarMaterialP1Layout(cut, mesh));
+    const auto field = systems::buildPlanarMaterialP1Field(layout, cut, mesh, 2);
+    assembly::CutFieldDofMaps maps;
+    field.registerMaps(maps);
+    const auto& base = field.handler->getDofMap();
+    EXPECT_EQ(field.handler->getNumDofs(), 12);
+    EXPECT_EQ(field.handler->getNumLocalDofs(), 12);
+    EXPECT_EQ(base.getCellDofs(0).size(), 12u);
+    EXPECT_TRUE(base.getCellDofs(1).empty());
+    EXPECT_TRUE(field.handler->getPartition().ghost().empty());
+    for (const auto& r : cut.domain.volumeRegions()) {
+        if (r.side != geometry::CutIntegrationSide::Negative)
+            continue;
+        const auto& rows = layout->volumeRows(r.parent_cell_global_id, r.stable_id);
+        const auto* layer = maps.select(&base, r.stable_id);
+        const auto local = layer->getCellDofs(0);
+        ASSERT_EQ(local.size(), 6u);
+        for (std::size_t c = 0; c < 2; ++c)
+            for (std::size_t j = 0; j < 3; ++j)
+                EXPECT_EQ(local[3 * c + j], 2 * rows[j] + static_cast<GlobalIndex>(c));
+        EXPECT_TRUE(layer->getCellDofs(1).empty());
+        for (const auto& f : cut.domain.fragments())
+            if (f.volume_incidence->negative == r.stable_id)
+                EXPECT_EQ(maps.select(&base, f.stable_id), layer);
+    }
+    EXPECT_THROW(systems::buildPlanarMaterialP1Field(layout, cut, mesh, 0), std::invalid_argument);
 }
 
 TEST(PlanarMaterialP1Layout, JoinsOnlyTheTwoSharedVerticesOnStrictlyOverlappingFacetIntervals)

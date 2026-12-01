@@ -7,6 +7,7 @@
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
+#include "Systems/PlanarMaterialP1Field.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
 
@@ -62,6 +63,32 @@ TEST(PlanarMaterialP1LayoutMPI, OwnersAndRemoteLookupsAgreeWithAndWithoutHaloCel
         const auto cut = systems::buildDistributedPlanarMaterialCut(request(), mesh, sources, comm);
         const auto layout = buildPlanarMaterialP1Layout(cut, mesh, comm);
         ASSERT_EQ(layout.numRows(), 4);
+        const auto shared_layout = std::make_shared<const PlanarMaterialP1Layout>(layout);
+        const auto field = systems::buildPlanarMaterialP1Field(shared_layout, cut, mesh, 2, comm);
+        const auto& base = field.handler->getDofMap();
+        const auto& partition = field.handler->getPartition();
+        EXPECT_EQ(base.getNumDofs(), 8);
+        EXPECT_EQ(partition.localOwnedSize(), field.handler->getNumLocalDofs());
+        assembly::CutFieldDofMaps maps;
+        field.registerMaps(maps);
+        for (const auto& r : cut.domain.volumeRegions()) {
+            if (r.side != geometry::CutIntegrationSide::Negative)
+                continue;
+            const auto& rows = layout.volumeRows(r.parent_cell_global_id, r.stable_id);
+            const auto local = maps.select(&base, r.stable_id)->getCellDofs(r.parent_cell);
+            ASSERT_EQ(local.size(), 6u);
+            for (std::size_t c = 0; c < 2; ++c)
+                for (std::size_t i = 0; i < 3; ++i) {
+                    const auto dof = 2 * rows[i] + static_cast<GlobalIndex>(c);
+                    EXPECT_EQ(local[3 * c + i], dof);
+                    EXPECT_EQ(base.getDofOwner(dof), layout.owner(rows[i]));
+                    EXPECT_EQ(partition.isOwned(dof), layout.owner(rows[i]) == comm.rank());
+                    EXPECT_EQ(partition.isGhost(dof), layout.owner(rows[i]) != comm.rank());
+                }
+        }
+        EXPECT_THROW(
+            (void)systems::buildPlanarMaterialP1Field(shared_layout, cut, mesh, 1 + comm.rank(), comm),
+            std::exception);
         // Exchange just the registered volume and surface IDs. In the zero-halo
         // case the other cell has never been visible here, including in the cut.
         std::uint64_t volume = 0, surface = 0;
