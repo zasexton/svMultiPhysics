@@ -3131,6 +3131,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_MasterBearingConstraintTransient.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopAcceptedState.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopEndpointPressure.cpp
+		                Tests/Unit/TimeStepping/test_CellLocalFieldTimeIntegration.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopDissipation.cpp
 	                Tests/Unit/TimeStepping/test_TimeLoopPerformance.cpp
 	                Tests/Unit/TimeStepping/test_StepParticipants.cpp

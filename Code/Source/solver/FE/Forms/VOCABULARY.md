@@ -242,6 +242,21 @@ BDM), `HCurlSpace` (Nedelec), `MixedSpace`, `ProductSpace`, `TraceSpace`,
 `MortarSpace`, `C1Space`, `CompositeSpace`, `EnrichedSpace`, `AdaptiveSpace`,
 `GenericBasisSpace`, `GlobalSpace`, and `SpaceFactory`.
 
+A cell-local (discontinuous) vector field, `Space(SpaceType::L2, element, order,
+dim)` (a `ProductSpace` of `L2Space`), is an ordinary FESystem field: its DOFs
+belong to one cell each (numbered per cell, component-blocked; in parallel the
+numbering is derived from the cells' global ids, and is independent of the rank
+count only under the `GlobalIds` and `DenseGlobalIds` numbering modes; only the
+serial layout is tested), and without face terms its operator rows couple only
+within the cell. It takes `dt()` like any field: BDF1, BDF2 with its
+Crank-Nicolson start, first-order generalized alpha (the start-up rate solve,
+the carried rate and the stage-to-endpoint map) and VSVO-BDF advance it as the
+schemes' discrete equations prescribe, and a rejected attempt restores its
+values and rates (`test_CellLocalFieldTimeIntegration.cpp`, a per-cell ODE on
+Tri3, Quad4, Tet4 and Hex8 against closed-form recurrences). Its state lives in
+the `TimeHistory` vectors with every other field; FE has no file checkpoint or
+repartition transfer of field DOFs yet.
+
 ### Geometry and Time
 
 Status: `implemented/public`, unless noted.
