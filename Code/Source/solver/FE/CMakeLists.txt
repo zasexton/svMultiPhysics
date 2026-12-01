@@ -747,6 +747,10 @@ set(FE_ANALYSIS_HEADERS
     Analysis/TopologyAnalysisContext.h
     Analysis/InterfaceTopologyContext.h
     Analysis/ConstraintAnalysisSummary.h
+    Analysis/DiscreteEnergyIdentity.h
+    Analysis/RowConsistencyHarness.h
+    Analysis/SaddlePointSchurSpectrum.h
+    Analysis/GradientVisibilityCertificate.h
 )
 
 set(FE_ANALYSIS_SOURCES
@@ -786,6 +790,10 @@ set(FE_ANALYSIS_SOURCES
     Analysis/FortinOperatorAutogeneration.cpp
     Analysis/ContributionDescriptor.cpp
     Analysis/FormContributionLowerer.cpp
+    Analysis/DiscreteEnergyIdentity.cpp
+    Analysis/RowConsistencyHarness.cpp
+    Analysis/SaddlePointSchurSpectrum.cpp
+    Analysis/GradientVisibilityCertificate.cpp
 )
 
 # Assembly sources
@@ -1373,6 +1381,8 @@ set(FE_FORMS_SOURCES
 	    TimeStepping/StepController.h
 	    TimeStepping/VSVO_BDF_Controller.h
     TimeStepping/GeneralizedAlpha.h
+    TimeStepping/DiscreteEnergyLaw.h
+    TimeStepping/StepIntegration.h
     TimeStepping/NewmarkBeta.h
     TimeStepping/TimeSteppingUtils.h
     TimeStepping/TimeLoop.h
@@ -1392,6 +1402,8 @@ set(FE_FORMS_SOURCES
 	    TimeStepping/StepController.cpp
 	    TimeStepping/VSVO_BDF_Controller.cpp
     TimeStepping/GeneralizedAlpha.cpp
+    TimeStepping/DiscreteEnergyLaw.cpp
+    TimeStepping/StepIntegration.cpp
     TimeStepping/NewmarkBeta.cpp
     TimeStepping/TimeLoop.cpp
     TimeStepping/StepParticipants.cpp
@@ -2789,6 +2801,8 @@ if(FE_BUILD_TESTS)
         Tests/Unit/Analysis/test_AnalysisEvidenceContracts.cpp
         Tests/Unit/Analysis/test_AnalysisSummaryProducer.cpp
         Tests/Unit/Analysis/test_FortinOperatorAutogeneration.cpp
+        Tests/Unit/Analysis/test_SaddlePointSchurSpectrum.cpp
+        Tests/Unit/Analysis/test_GradientVisibilityCertificate.cpp
         Tests/Unit/Analysis/test_main.cpp
     )
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/Tests/Unit/Analysis/test_main.cpp)
@@ -3131,7 +3145,10 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_MasterBearingConstraintTransient.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopAcceptedState.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopEndpointPressure.cpp
+		                Tests/Unit/TimeStepping/test_CellLocalFieldTimeIntegration.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopDissipation.cpp
+		                Tests/Unit/TimeStepping/test_DiscreteEnergyIdentity.cpp
+		                Tests/Unit/TimeStepping/test_RowConsistencyHarness.cpp
 	                Tests/Unit/TimeStepping/test_TimeLoopPerformance.cpp
 	                Tests/Unit/TimeStepping/test_StepParticipants.cpp
 		                Tests/Unit/TimeStepping/test_main.cpp

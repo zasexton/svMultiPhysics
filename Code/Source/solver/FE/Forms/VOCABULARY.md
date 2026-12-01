@@ -242,6 +242,21 @@ BDM), `HCurlSpace` (Nedelec), `MixedSpace`, `ProductSpace`, `TraceSpace`,
 `MortarSpace`, `C1Space`, `CompositeSpace`, `EnrichedSpace`, `AdaptiveSpace`,
 `GenericBasisSpace`, `GlobalSpace`, and `SpaceFactory`.
 
+A cell-local (discontinuous) vector field, `Space(SpaceType::L2, element, order,
+dim)` (a `ProductSpace` of `L2Space`), is an ordinary FESystem field: its DOFs
+belong to one cell each (numbered per cell, component-blocked; in parallel the
+numbering is derived from the cells' global ids, and is independent of the rank
+count only under the `GlobalIds` and `DenseGlobalIds` numbering modes; only the
+serial layout is tested), and without face terms its operator rows couple only
+within the cell. It takes `dt()` like any field: BDF1, BDF2 with its
+Crank-Nicolson start, first-order generalized alpha (the start-up rate solve,
+the carried rate and the stage-to-endpoint map) and VSVO-BDF advance it as the
+schemes' discrete equations prescribe, and a rejected attempt restores its
+values and rates (`test_CellLocalFieldTimeIntegration.cpp`, a per-cell ODE on
+Tri3, Quad4, Tet4 and Hex8 against closed-form recurrences). Its state lives in
+the `TimeHistory` vectors with every other field; FE has no file checkpoint or
+repartition transfer of field DOFs yet.
+
 ### Geometry and Time
 
 Status: `implemented/public`, unless noted.
@@ -1167,6 +1182,20 @@ Status: `implemented/public`.
 | `analysis::ConstraintRangeReport` (`sampled`, `range`, `constant_field_kkt`, `range_gate`, `constant_field_kkt_gate`, `initializer`), `ConstraintRangeCertificate::record(report)` | `Analysis/ConstraintRangeCertificate.h` | What the certificate records in a report, reached through the certificate |
 | `analysis::constraintRangeProbeOptions(op, analysis)`, `ConstraintRangeCertificate::probeEvidence(report, system, constant_field_is_physical, distinct_field)`, `ConstraintRangeProbeEvidence` | `Analysis/ConstraintRangeCertificate.h` | A probe of the certificate at a supplied state (one iteration, entry residual only unless it initializes), and what its consumer reads: the range certificate, the production residual and the constant-field KKT (required when the constant field is a physical mode, the space represents and the constraints preserve the unit field), each checked finite and rank-uniform, with the first failed check |
 | `analysis::FieldResidualObserver`, `RowContributionObserver(declaration)`, `fieldResidualObserverSwitchedOn()`, `rowContributionObserverSwitchedOn()` | `Analysis/RowContributionObserver.h` | The field-residual and row-contribution diagnostics as observers, switched on by their environment switches; their log lines are unchanged |
+
+### Verification Tools
+
+Status: `implemented/expert`. Generic checks a formulation runs in its tests;
+none changes a solve.
+
+| Vocabulary | Header | Notes |
+|------------|--------|-------|
+| `timestepping::DiscreteEnergyLaw` (`pairing`, `energy`, `remainder` over `EnergyLevel{State or Rate, lag}` combinations), `oneLegEnergyLaw(dt1, k)`, `endpointTrapezoidalEnergyLaw(k)`, `generalizedAlphaEnergyLaw(params, k)`, `energyLawForStep(options, step, k, k_prev)` | `TimeStepping/DiscreteEnergyLaw.h` | The algebraic energy identity sum_t w_t (M L_t, R_t) = E_{n+1} - E_n + D_n of one step as data: the G-norm law of a one-leg stencil derived from the integrator's own `dt1` (BDF1, constant-step BDF2), the endpoint-trapezoidal start of BDF2, and the carried-rate generalized-alpha law (d = alpha_f - 1/2, Y = U + k d g, D = 2 k^2 d^3 \|g^{n+1} - g^n\|^2) at a constant step. The only place these identities read scheme parameters |
+| `analysis::evaluateEnergyIdentity(law, sequence, step, mass[, work, magnitude])`, `stageWork`, `combineLevels`, `EnergyStateSequence`, `denseSymmetricOperator` | `Analysis/DiscreteEnergyIdentity.h` | Scheme-neutral evaluation of a law on a recorded sequence: E_n, E_{n+1}, D_n, the pairing from the recorded levels (identity defect) and the caller's work minus dissipation at the law's stages (balance defect), both normalized by the magnitudes of the terms |
+| `analysis::checkRowConsistency(transient, exact, step, options)`, `ExactDiscreteTrajectory`, `ConsistencyStep{step_start_time, step, previous_steps, stage_map}`, `RowConsistencyOptions{residual_operator, term_operators}`, `installTermOperators(system, prefix, fields, terms)` | `Analysis/RowConsistencyHarness.h` | Inserts an exactly representable space-time solution into the state and every history slot through the integrator (`historySlotStoresRate`, the `StageEndpointMap`, no scheme branches), assembles the residual with the integrator's stencil and reports per field max_i \|r_i\| / s_i, s_i the sum over term operators and cells of the absolute element contributions to row i plus, for each level j of the time stencil, those of the terms' time-derivative parts with only a_j kept (the round-off floor at any step length); serial; the BDF2 Crank-Nicolson start (endpoint-averaged residuals) is not representable |
+| `timestepping::stepIntegrationForStep(options, step, k, k_prev)` → `StepIntegration{integrator, stage_map}` | `TimeStepping/StepIntegration.h` | The integrator and `StageEndpointMap` of a TimeLoop step, built as the TimeLoop builds them (BackwardEuler, BDF2 from step 1, first-order generalized-alpha), so a caller outside FE/TimeStepping reads no scheme parameter |
+| `analysis::saddlePointSchurSpectrum(blocks, reference, options)`, `multiplierSchurComplement`, `multiplierSchurSpectrum`, `multiplierSchurRatio`, `SaddlePointBlocks{H, B, C}`, `MultiplierReferenceNorm{K_p, M_p, lambda_m, nu}`, `SchurSpectrumOptions{gauge, mode_count, near_null_tolerance}` | `Analysis/SaddlePointSchurSpectrum.h` | The spectrum of S = B H^{-1} B^T + C against (lambda_m K_p^{-1} + nu M_p^{-1})^{-1} on the quotient by the caller's gauge only (checked to lie in the kernels of S and K_p, so K_p is required with a gauge, at weight zero for a mass-only reference; M_p by its quotient form): every eigenvalue, the weakest modes as mass-mean-free multiplier vectors, the near-null count. Dense and backend-independent (`math::dense_symmetric_eigendecomposition`, O(n^3)): model systems up to about 2000 multipliers |
+| `analysis::certifyGradientVisibility(mapping, continuous_basis, local_space, rule)`, `CellLocalScalarSet` (`fromBasis`, `referenceMonomials(dim, degree)`, or any evaluator), `GradientVisibilityCell` | `Analysis/GradientVisibilityCertificate.h` | Per cell c_G,K = min over non-constant q of \|Pi_S grad q\|_K / \|grad q\|_K for the vector copy S_K of a cell-local scalar set, with physical gradients through J^{-T}, c^2, the rank of the gradient-moment matrix (grad q_j, s_a)_K, the minimizing q, and a quadrature-sampled estimate of the multilinear-map bound (min det J / max det J)(min sigma_min / max sigma_max) for vector Q_r copies |
 
 ### Generated-State Schedule
 

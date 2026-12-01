@@ -81,6 +81,51 @@ std::vector<Real> p1_triangle_symmetric_gradient_matrix() {
 
 } // namespace
 
+// The full eigendecomposition: ascending values, orthonormal vectors that
+// reproduce A, and eigenvalues resolved at any scale of the matrix (the
+// stopping tolerance is relative to its largest entry).
+TEST(DenseLinearAlgebra, SymmetricEigendecompositionIsSortedOrthonormalAndScaleRelative) {
+    // Path-graph Laplacian of 6 nodes: eigenvalues 2 - 2 cos(k pi / 6), k = 0..5.
+    constexpr std::size_t n = 6;
+    for (const Real scale : {Real(1), Real(1e-9), Real(1e7)}) {
+        std::vector<Real> a(n * n, Real(0));
+        for (std::size_t i = 0; i < n; ++i) {
+            const Real degree = (i == 0 || i + 1 == n) ? Real(1) : Real(2);
+            a[i * n + i] = scale * degree;
+            if (i + 1 < n) {
+                a[i * n + i + 1] = -scale;
+                a[(i + 1) * n + i] = -scale;
+            }
+        }
+        const auto e = svmp::FE::math::dense_symmetric_eigendecomposition(a, n, "path Laplacian");
+        ASSERT_TRUE(e.converged);
+        ASSERT_EQ(e.eigenvalues.size(), n);
+        const Real pi = std::acos(Real(-1));
+        for (std::size_t k = 0; k < n; ++k) {
+            const Real expected = scale * (Real(2) - Real(2) * std::cos(static_cast<Real>(k) * pi / Real(6)));
+            EXPECT_NEAR(e.eigenvalues[k], expected, Real(1e-13) * scale) << "k=" << k << " scale=" << scale;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = 0; j < n; ++j) {
+                Real vtv = Real(0);
+                Real reconstructed = Real(0);
+                for (std::size_t k = 0; k < n; ++k) {
+                    vtv += e.eigenvectors[k * n + i] * e.eigenvectors[k * n + j];
+                    reconstructed += e.eigenvectors[i * n + k] * e.eigenvalues[k] * e.eigenvectors[j * n + k];
+                }
+                EXPECT_NEAR(vtv, i == j ? Real(1) : Real(0), Real(1e-14));
+                EXPECT_NEAR(reconstructed, a[i * n + j], Real(1e-13) * scale);
+            }
+        }
+        // The kernel vector of the Laplacian is the constant.
+        for (std::size_t i = 0; i < n; ++i) {
+            EXPECT_NEAR(std::abs(e.eigenvectors[i * n + 0]), Real(1) / std::sqrt(Real(n)), Real(1e-14));
+        }
+    }
+    const std::vector<Real> skew{Real(1), Real(2), Real(0), Real(1)};
+    EXPECT_THROW((void)svmp::FE::math::dense_symmetric_eigendecomposition(skew, 2), svmp::FE::FEException);
+}
+
 TEST(DenseLinearAlgebra, InvertsScaledMatrix) {
     const std::vector<Real> A{
         Real(1.0e9), Real(2.0e6),

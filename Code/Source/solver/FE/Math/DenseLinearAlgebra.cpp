@@ -969,6 +969,54 @@ DenseMatrixDiagnostics dense_matrix_diagnostics(
 #endif
 }
 
+DenseSymmetricEigendecomposition dense_symmetric_eigendecomposition(
+    std::span<const Real> matrix,
+    std::size_t n,
+    std::string_view label) {
+    DENSE_LINALG_CHECK(matrix.size() == n * n,
+                       std::string(label) + ": eigendecomposition size mismatch");
+    DENSE_LINALG_CHECK(n > 0,
+                       std::string(label) + ": eigendecomposition requires a nonempty matrix");
+
+    const Real scale = dense_matrix_max_abs(matrix);
+    DENSE_LINALG_CHECK(std::isfinite(scale),
+                       std::string(label) + ": nonfinite entry");
+    const Real tolerance = normalized_relative_tolerance(n, Real(64)) * scale;
+    auto decomposition = diagonalize_symmetric(
+        validated_symmetric_copy(matrix, n, tolerance, label),
+        n,
+        tolerance,
+        label);
+
+    std::vector<std::size_t> order(n);
+    for (std::size_t k = 0; k < n; ++k) {
+        order[k] = k;
+    }
+    const auto& diagonal = decomposition.diagonalized;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::size_t a, std::size_t b) {
+                         return diagonal[a * n + a] < diagonal[b * n + b];
+                     });
+
+    DenseSymmetricEigendecomposition result;
+    result.dimension = n;
+    result.eigenvalues.resize(n);
+    result.eigenvectors.resize(n * n);
+    for (std::size_t k = 0; k < n; ++k) {
+        const std::size_t source = order[k];
+        result.eigenvalues[k] = diagonal[source * n + source];
+        for (std::size_t row = 0; row < n; ++row) {
+            result.eigenvectors[row * n + k] =
+                decomposition.eigenvectors[row * n + source];
+        }
+    }
+    result.maximum_off_diagonal = decomposition.maximum_off_diagonal;
+    result.tolerance = tolerance;
+    result.sweeps = decomposition.sweeps;
+    result.converged = decomposition.converged;
+    return result;
+}
+
 DenseSymmetricEigenvalueBounds dense_symmetric_eigenvalue_bounds(
     std::span<const Real> matrix,
     std::size_t n,
