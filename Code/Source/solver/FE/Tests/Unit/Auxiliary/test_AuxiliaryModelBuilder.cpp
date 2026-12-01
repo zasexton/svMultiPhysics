@@ -284,7 +284,8 @@ TEST(AuxiliaryStateIntegration, FinalizeMonolithicStageSyncsGhostedBlocks)
         hook_called = true;
     });
 
-    system.finalizeMonolithicAuxiliaryStageState(0.5, 0.1);
+    system.finalizeMonolithicAuxiliaryStageState(
+        svmp::FE::timestepping::generalizedAlphaStageEndpointMap(0.5, -1.0, -1.0), -1.0, 0.1);
     EXPECT_TRUE(hook_called);
 }
 
@@ -306,8 +307,7 @@ TEST(AuxiliaryStateIntegration, FinalizeMonolithicStageAppliesSmoothEventResetAt
     blk.work()[0] = 1.0;
 
     system.finalizeMonolithicAuxiliaryStageState(
-        /*alpha_f=*/1.0,
-        /*gamma=*/1.0,
+        svmp::FE::timestepping::generalizedAlphaStageEndpointMap(/*alpha_f=*/1.0, /*gamma=*/1.0, /*dt=*/1.0),
         /*dt=*/1.0,
         /*final_time=*/1.0);
 
@@ -332,8 +332,7 @@ TEST(AuxiliaryStateIntegration, FinalizeMonolithicStageAppliesSmoothEventResetAf
     blk.work()[0] = 0.0;
 
     system.finalizeMonolithicAuxiliaryStageState(
-        /*alpha_f=*/0.5,
-        /*gamma=*/0.5,
+        svmp::FE::timestepping::generalizedAlphaStageEndpointMap(/*alpha_f=*/0.5, /*gamma=*/0.5, /*dt=*/1.0),
         /*dt=*/1.0,
         /*final_time=*/1.0);
 
@@ -2642,7 +2641,8 @@ TEST(AuxiliaryModelBuilder, AcceptedStageRecordKeepsTheAppliedOutputsAtTheCommit
         system.beginTimeStep();
         blk.work()[0] = work;
         system.prepareAuxiliaryForAssembly(state, false);
-        system.finalizeMonolithicAuxiliaryStageState(alpha_f, alpha_f, dt, dt);
+        system.finalizeMonolithicAuxiliaryStageState(
+            svmp::FE::timestepping::generalizedAlphaStageEndpointMap(alpha_f, alpha_f, dt), dt, dt);
     };
 
     stage_step(1.1);
@@ -2720,8 +2720,8 @@ TEST(AuxiliaryModelBuilder, FinalizeMonolithicAuxiliaryStageState_OnlyTransforms
     blk.work()[0] = 1.4;
     blk.work()[1] = 5.0;
 
-    system.finalizeMonolithicAuxiliaryStageState(static_cast<Real>(2.0 / 3.0),
-                                                 static_cast<Real>(0.1));
+    system.finalizeMonolithicAuxiliaryStageState(
+        svmp::FE::timestepping::generalizedAlphaStageEndpointMap(2.0 / 3.0, -1.0, -1.0), -1.0, static_cast<Real>(0.1));
 
     EXPECT_NEAR(blk.work()[0], 1.6, 1e-12);
     EXPECT_NEAR(blk.work()[1], 5.0, 1e-12);

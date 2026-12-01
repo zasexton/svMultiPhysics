@@ -1102,6 +1102,7 @@ set(FE_AUXILIARY_SOURCES
 # Systems sources (requires FE/Assembly)
 set(FE_SYSTEMS_HEADERS
     Systems/ALEBinding.h
+    Systems/StageEndpointMap.h
     Systems/MeshDisplacementBinding.h
     Systems/ContactOperatorInvalidation.h
     Systems/CutIntegrationInvalidation.h

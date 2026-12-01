@@ -18,6 +18,7 @@
 #include "Auxiliary/AuxiliaryStateTypes.h"
 #include "Systems/FEQuantityRegistry.h"
 #include "Systems/OperatorStageMetadata.h"
+#include "Systems/StageEndpointMap.h"
 #include "Systems/BoundaryReductionService.h"
 #include "Systems/FieldRegistry.h"
 #include "Systems/GeometricNonlinearity.h"
@@ -772,21 +773,22 @@ public:
     [[nodiscard]] bool borderedGlobalRateInSecondSlot() const noexcept { return bordered_global_rate_in_second_slot_; }
     /// Whether bordered DOF @p index belongs to a global field with a time derivative.
     [[nodiscard]] bool borderedGlobalDofIsTimeDependent(GlobalIndex index) const;
-    /// First-order generalized alpha, before the stage solve: the time-dependent
-    /// bordered DOFs start from committed + alpha_f dt rate, as the field DOFs do.
-    void predictBorderedGlobalStage(Real alpha_f, Real dt);
+    /// Before the stage solve: the time-dependent bordered DOFs start from the
+    /// integrator's predictor (committed + predictor_rate_scale rate), as the
+    /// field DOFs do.
+    void predictBorderedGlobalStage(const StageEndpointMap& map);
     /**
-     * @brief First-order generalized alpha, after the stage solve
+     * @brief After the stage solve
      *
      * The time-dependent bordered DOFs go from the stage value to the
-     * endpoint, x = x_stage / alpha_f + (alpha_f - 1) / alpha_f x_n, and
-     * take the rate (x - x_n) / (gamma dt) - (1 - gamma) / gamma rate_n,
-     * which commitTimeStep() commits.  The others keep the stage value and a
-     * zero rate, as the field DOFs without a time derivative do.  The
-     * arithmetic is the time loop's for the field DOFs, operation by
-     * operation, so both lowerings give the same numbers.
+     * endpoint and take the updated rate of the integrator's map (which must
+     * update the rate), which commitTimeStep() commits.  The others keep the
+     * stage value and a zero rate, as the field DOFs without a time derivative
+     * do.  The map holds the time loop's own coefficients and the arithmetic is
+     * the time loop's for the field DOFs, operation by operation, so both
+     * lowerings give the same numbers.
      */
-    void finalizeBorderedGlobalStage(Real alpha_f, Real gamma, Real dt);
+    void finalizeBorderedGlobalStage(const StageEndpointMap& map);
     /// Takes @p rates as the rates of the step being solved (committed by commitTimeStep()).
     void setPendingBorderedGlobalRates(std::vector<Real> rates);
     /**
@@ -1755,27 +1757,20 @@ public:
     void rollbackAuxiliaryState();
 
     /**
-     * @brief Convert monolithic auxiliary stage values to end-of-step values.
+     * @brief Convert monolithic auxiliary stage values to end-of-step values
+     *        and, when the integrator's map updates the rate, the stored
+     *        committed rates.
      *
-     * Generalized-alpha stage solves store differential auxiliary variables at
-     * the stage state x_{n+alpha_f}. Before commit, these must be mapped back
-     * to x_{n+1}. Algebraic rows are left unchanged.
+     * A stage solve stores differential auxiliary variables at the stage
+     * state; before commit they are mapped to the step end with the
+     * integrator's map.  Algebraic rows are left unchanged.
      *
-     * @param alpha_f    Generalized-alpha stage weight.
+     * @param map        The integrator's stage-to-endpoint map for this step.
+     * @param dt         Full time-step size (not positive: the time since the
+     *                   previous advance).
      * @param final_time Physical time of the accepted end-of-step state.
      */
-    void finalizeMonolithicAuxiliaryStageState(Real alpha_f, Real final_time);
-
-    /**
-     * @brief Finalize monolithic auxiliary stage values and update stored
-     *        committed rates for first-order generalized-alpha.
-     *
-     * @param alpha_f    Generalized-alpha stage weight.
-     * @param gamma      Generalized-alpha gamma parameter.
-     * @param dt         Full time-step size.
-     * @param final_time Physical time of the accepted end-of-step state.
-     */
-    void finalizeMonolithicAuxiliaryStageState(Real alpha_f, Real gamma, Real dt, Real final_time);
+    void finalizeMonolithicAuxiliaryStageState(const StageEndpointMap& map, Real dt, Real final_time);
 
     /**
      * @brief Finalize auxiliary layouts during setup.
@@ -3102,10 +3097,10 @@ private:
     /// Apply smooth event/reset hooks after an accepted monolithic step.
     void applyMonolithicAcceptedStepEvents_(Real step_start_time,
                                             Real dt,
-                                            Real gamma);
+                                            bool rates_will_refresh);
 
     /// Update monolithic committed-rate buffers from accepted final states.
-    void updateMonolithicFinalRates_(Real gamma, Real dt);
+    void updateMonolithicFinalRates_(const StageEndpointMap& map);
 
     /// Ensure a flat committed-rate buffer exists for the given block.
     void ensureMonolithicCommittedRateBuffer(const DeployedAuxEntry& entry,

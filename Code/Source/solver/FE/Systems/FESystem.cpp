@@ -8360,10 +8360,10 @@ bool FESystem::borderedGlobalDofIsTimeDependent(GlobalIndex index) const
                  " belongs to no global field");
 }
 
-void FESystem::predictBorderedGlobalStage(Real alpha_f, Real dt)
+void FESystem::predictBorderedGlobalStage(const StageEndpointMap& map)
 {
     // The time loop's predictor of the field DOFs: u += alpha_dt * v.
-    const Real alpha_dt = static_cast<Real>(alpha_f * dt);
+    const Real alpha_dt = map.predictor_rate_scale;
     for (std::size_t i = 0; i < bordered_global_values_.size(); ++i) {
         if (borderedGlobalDofIsTimeDependent(static_cast<GlobalIndex>(i))) {
             bordered_global_values_[i] = bordered_global_committed_values_[i];
@@ -8372,15 +8372,15 @@ void FESystem::predictBorderedGlobalStage(Real alpha_f, Real dt)
     }
 }
 
-void FESystem::finalizeBorderedGlobalStage(Real alpha_f, Real gamma, Real dt)
+void FESystem::finalizeBorderedGlobalStage(const StageEndpointMap& map)
 {
-    FE_THROW_IF(!(alpha_f > 0.0) || !(gamma > 0.0) || !(dt > 0.0), InvalidArgumentException,
-                "FESystem::finalizeBorderedGlobalStage: alpha_f, gamma and dt must be > 0");
+    FE_THROW_IF(!map.updates_rate, InvalidArgumentException,
+                "FESystem::finalizeBorderedGlobalStage: the integrator's map must update the rate");
     // The time loop's constants and update of the field DOFs.
-    const double inv_af = 1.0 / static_cast<double>(alpha_f);
-    const double c_prev = (static_cast<double>(alpha_f) - 1.0) * inv_af;
-    const double inv_gamma_dt = 1.0 / (static_cast<double>(gamma) * static_cast<double>(dt));
-    const double c_old = (1.0 - static_cast<double>(gamma)) / static_cast<double>(gamma);
+    const Real inv_af = map.stage_scale;
+    const Real c_prev = map.previous_scale;
+    const Real inv_gamma_dt = map.increment_scale;
+    const Real c_old = map.previous_rate_scale;
     std::vector<Real> rates(bordered_global_values_.size(), Real(0.0));
     for (std::size_t i = 0; i < bordered_global_values_.size(); ++i) {
         if (!borderedGlobalDofIsTimeDependent(static_cast<GlobalIndex>(i))) {
@@ -15972,20 +15972,11 @@ void FESystem::commitTimeStep()
     }
 }
 
-void FESystem::finalizeMonolithicAuxiliaryStageState(Real alpha_f, Real final_time)
-{
-    finalizeMonolithicAuxiliaryStageState(alpha_f, Real(-1.0), Real(-1.0), final_time);
-}
-
 void FESystem::finalizeMonolithicAuxiliaryStageState(
-    Real alpha_f,
-    Real gamma,
+    const StageEndpointMap& map,
     Real dt,
     Real final_time)
 {
-    FE_THROW_IF(!(alpha_f > 0.0) || !std::isfinite(alpha_f), InvalidArgumentException,
-                "FESystem::finalizeMonolithicAuxiliaryStageState: alpha_f must be finite and > 0");
-
     const Real previous_auxiliary_time = last_auxiliary_advance_time_;
     last_auxiliary_advance_time_ = final_time;
 
@@ -16012,7 +16003,7 @@ void FESystem::finalizeMonolithicAuxiliaryStageState(
                 continue;
             }
             AuxiliaryAcceptedStageRecord record;
-            record.time = step_known ? final_time - (Real(1.0) - alpha_f) * step_dt : final_time;
+            record.time = step_known ? final_time - map.stage_lag * step_dt : final_time;
             record.states = blk.gatherEntityWork(/*entity_index=*/0);
             const auto n_outputs = static_cast<std::size_t>(std::max(0, entry.model->outputCount()));
             record.outputs.assign(entry.output_buffer.begin(),
@@ -16023,11 +16014,9 @@ void FESystem::finalizeMonolithicAuxiliaryStageState(
         }
     }
 
-    const bool transform_stage =
-        std::abs(alpha_f - Real(1.0)) > Real(1e-14);
-    if (transform_stage) {
-        const Real inv_alpha_f = Real(1.0) / alpha_f;
-        const Real c_prev = (alpha_f - Real(1.0)) * inv_alpha_f;
+    if (map.transforms_stage) {
+        const Real inv_alpha_f = map.stage_scale;
+        const Real c_prev = map.previous_scale;
 
         for (auto& entry : deployed_aux_entries_) {
             if (!entry.materialized) {
@@ -16073,25 +16062,22 @@ void FESystem::finalizeMonolithicAuxiliaryStageState(
     }
     if (event_dt > Real(0.0) &&
         std::isfinite(static_cast<double>(event_dt))) {
-        applyMonolithicAcceptedStepEvents_(final_time - event_dt, event_dt, gamma);
+        applyMonolithicAcceptedStepEvents_(final_time - event_dt, event_dt, map.updates_rate);
     }
 
-    updateMonolithicFinalRates_(gamma, dt);
+    updateMonolithicFinalRates_(map);
     auxiliary_state_manager_->syncGhosts();
 }
 
 void FESystem::applyMonolithicAcceptedStepEvents_(Real step_start_time,
                                                   Real dt,
-                                                  Real gamma)
+                                                  bool rates_will_refresh)
 {
     if (!auxiliary_state_manager_ ||
         !(dt > Real(0.0)) ||
         !std::isfinite(static_cast<double>(dt))) {
         return;
     }
-
-    const bool rates_will_refresh =
-        gamma > Real(0.0) && std::isfinite(static_cast<double>(gamma));
 
     for (auto& entry : deployed_aux_entries_) {
         if (!entry.materialized ||
@@ -16195,18 +16181,14 @@ void FESystem::applyMonolithicAcceptedStepEvents_(Real step_start_time,
     }
 }
 
-void FESystem::updateMonolithicFinalRates_(Real gamma, Real dt)
+void FESystem::updateMonolithicFinalRates_(const StageEndpointMap& map)
 {
-    if (!auxiliary_state_manager_ ||
-        !(gamma > Real(0.0)) ||
-        !(dt > Real(0.0)) ||
-        !std::isfinite(static_cast<double>(gamma)) ||
-        !std::isfinite(static_cast<double>(dt))) {
+    if (!auxiliary_state_manager_ || !map.updates_rate) {
         return;
     }
 
-    const Real inv_gamma_dt = Real(1.0) / (gamma * dt);
-    const Real c_old = (Real(1.0) - gamma) / gamma;
+    const Real inv_gamma_dt = map.increment_scale;
+    const Real c_old = map.previous_rate_scale;
 
     for (const auto& entry : deployed_aux_entries_) {
         if (!entry.materialized ||

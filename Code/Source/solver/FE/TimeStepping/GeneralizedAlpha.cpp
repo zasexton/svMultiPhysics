@@ -195,6 +195,26 @@ GeneralizedAlphaSecondOrderIntegrator::buildContext(int max_time_derivative_orde
     return ctx;
 }
 
+systems::StageEndpointMap
+generalizedAlphaStageEndpointMap(double alpha_f, double gamma, double dt)
+{
+    FE_THROW_IF(!(alpha_f > 0.0) || !std::isfinite(alpha_f), InvalidArgumentException,
+                "generalizedAlphaStageEndpointMap: alpha_f must be finite and > 0");
+    systems::StageEndpointMap map;
+    map.predictor_rate_scale = static_cast<Real>(alpha_f * dt);
+    const double inv_af = 1.0 / alpha_f;
+    map.stage_scale = static_cast<Real>(inv_af);
+    map.previous_scale = static_cast<Real>((alpha_f - 1.0) * inv_af);
+    map.transforms_stage = std::abs(alpha_f - 1.0) > 1e-14;
+    map.stage_lag = static_cast<Real>(1.0 - alpha_f);
+    if (gamma > 0.0 && std::isfinite(gamma) && dt > 0.0 && std::isfinite(dt)) {
+        map.updates_rate = true;
+        map.increment_scale = static_cast<Real>(1.0 / (gamma * dt));
+        map.previous_rate_scale = static_cast<Real>((1.0 - gamma) / gamma);
+    }
+    return map;
+}
+
 } // namespace timestepping
 } // namespace FE
 } // namespace svmp

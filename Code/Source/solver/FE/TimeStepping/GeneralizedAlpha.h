@@ -8,6 +8,7 @@
 #ifndef SVMP_FE_TIMESTEPPING_GENERALIZED_ALPHA_H
 #define SVMP_FE_TIMESTEPPING_GENERALIZED_ALPHA_H
 
+#include "Systems/StageEndpointMap.h"
 #include "Systems/TimeIntegrator.h"
 
 #include <set>
@@ -109,6 +110,18 @@ public:
 private:
     GeneralizedAlphaSecondOrderIntegratorOptions options_{};
 };
+
+/**
+ * @brief The stage-to-endpoint map of a generalized-alpha stage at @p alpha_f
+ *        for a step @p dt, in the time loop's arithmetic.
+ *
+ * x_stage = x_n + alpha_f dt rate_n predicts the stage; x_end = x_stage / alpha_f
+ * + (alpha_f - 1) / alpha_f x_n recovers the endpoint; with @p gamma > 0 (the
+ * first-order method) rate_end = (x_end - x_n) / (gamma dt) - (1 - gamma) / gamma
+ * rate_n updates the carried rate; the stage lies (1 - alpha_f) dt before the end.
+ */
+[[nodiscard]] systems::StageEndpointMap
+generalizedAlphaStageEndpointMap(double alpha_f, double gamma, double dt);
 
 } // namespace timestepping
 } // namespace FE

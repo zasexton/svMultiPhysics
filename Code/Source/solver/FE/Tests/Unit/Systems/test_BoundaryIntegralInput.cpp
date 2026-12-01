@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "TimeStepping/GeneralizedAlpha.h"
 #include "Systems/BoundaryReductionService.h"
 #include "Auxiliary/AuxiliaryInputRegistry.h"
 #include "Auxiliary/AuxiliaryBindings.h"
@@ -1826,7 +1827,8 @@ TEST(BoundaryIntegralInput, FESystem_MonolithicEventsCoverCellQpAndRegionScopes)
     region_block.scatterEntityWork(1u, std::vector<Real>{1.0});
 
     sys.finalizeMonolithicAuxiliaryStageState(
-        /*alpha_f=*/1.0, /*gamma=*/1.0, /*dt=*/1.0, /*final_time=*/1.0);
+        svmp::FE::timestepping::generalizedAlphaStageEndpointMap(/*alpha_f=*/1.0, /*gamma=*/1.0, /*dt=*/1.0),
+        /*dt=*/1.0, /*final_time=*/1.0);
 
     EXPECT_NEAR(cell_block.gatherEntityWork(0u)[0], 100.0, 1e-12);
     EXPECT_NEAR(cell_block.gatherEntityWork(1u)[0], 1.0, 1e-12);

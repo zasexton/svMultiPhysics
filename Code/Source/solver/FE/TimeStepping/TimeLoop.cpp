@@ -3365,20 +3365,23 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
                         systems::TransientSystem transient_stage(transient.system(), generalized_alpha_fo);
                         const double stage_time = t + ga1_params->alpha_f * dt;
+                        // The stage-to-endpoint map of this step, applied to the fields
+                        // here and by the system to the state it owns.
+                        const auto stage_endpoint = generalizedAlphaStageEndpointMap(
+                            ga1_params->alpha_f, ga1_params->gamma, dt);
 
                         // Predictor for the stage unknown u_{n+alpha_f}: start from u^n and extrapolate using uDot^n.
                         {
                             auto cur = history.uSpan();
                             const auto v = history.uDotSpan();
                             FE_CHECK_ARG(cur.size() == v.size(), "TimeLoop: generalized-alpha predictor size mismatch");
-                            const Real alpha_dt = static_cast<Real>(ga1_params->alpha_f * dt);
+                            const Real alpha_dt = stage_endpoint.predictor_rate_scale;
                             for (std::size_t i = 0; i < cur.size(); ++i) {
                                 cur[i] += alpha_dt * v[i];
                             }
                             constraints.updateGhostsAndDistribute(history.u());
                             if (sys.hasBorderedGlobalFields()) {
-                                sys.predictBorderedGlobalStage(static_cast<Real>(ga1_params->alpha_f),
-                                                               static_cast<Real>(dt));
+                                sys.predictBorderedGlobalStage(stage_endpoint);
                             }
                         }
 
@@ -3397,8 +3400,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                     .alpha_m = ga1_params->alpha_m,
                                     .gamma = ga1_params->gamma,
                                 });
-                            const double inv_af = 1.0 / ga1_params->alpha_f;
-                            const double c_prev = (ga1_params->alpha_f - 1.0) * inv_af;
+                            const Real inv_af = stage_endpoint.stage_scale;
+                            const Real c_prev = stage_endpoint.previous_scale;
                             if (!algebraic_dofs.stage_only.empty()) {
                                 copyVector(*scratch_vec0, history.u());
                             }
@@ -3415,9 +3418,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
                             // Update uDot_{n+1} (stored as TimeHistory::uDot) for use by later stages
 	                            // and end-of-step finalization.
-	                            const double gamma = ga1_params->gamma;
-                            const double inv_gamma_dt = 1.0 / (gamma * dt);
-                            const double c_old = (1.0 - gamma) / gamma;
+                            const Real inv_gamma_dt = stage_endpoint.increment_scale;
+                            const Real c_old = stage_endpoint.previous_rate_scale;
                             auto v = history.uDotSpan();
                             FE_CHECK_ARG(v.size() == cur.size(), "TimeLoop: generalized-alpha uDot size mismatch");
 	                            copyVector(*generalized_alpha_rate_n,
@@ -3434,9 +3436,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 	                            }
                             if (sys.hasBorderedGlobalFields()) {
                                 // The bordered global DOFs: the same endpoint and rate.
-                                sys.finalizeBorderedGlobalStage(static_cast<Real>(ga1_params->alpha_f),
-                                                                static_cast<Real>(gamma),
-                                                                static_cast<Real>(dt));
+                                sys.finalizeBorderedGlobalStage(stage_endpoint);
                             }
                             // Do NOT distribute the homogeneous constraints into uDot here.
                             // The update above already produces constraint-consistent rates:
@@ -4765,14 +4765,11 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 }
 
                 if (monolithic_aux_stage_alpha_f.has_value()) {
-                    const Real alpha_f = static_cast<Real>(*monolithic_aux_stage_alpha_f);
-                    const Real gamma =
-                        (ga1_params.has_value())
-                            ? static_cast<Real>(ga1_params->gamma)
-                            : Real(-1.0);
+                    // The second-order scheme carries no first-order rate update.
+                    const double gamma =
+                        ga1_params.has_value() ? ga1_params->gamma : -1.0;
                     transient.system().finalizeMonolithicAuxiliaryStageState(
-                        alpha_f,
-                        gamma,
+                        generalizedAlphaStageEndpointMap(*monolithic_aux_stage_alpha_f, gamma, dt),
                         static_cast<Real>(dt),
                         static_cast<Real>(t + dt));
                 }

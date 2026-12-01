@@ -269,6 +269,32 @@ TEST(TimeIntegrators, GeneralizedAlphaFirstOrderGivesRateCarryingParticipantsThe
     }
 }
 
+TEST(TimeIntegrators, GeneralizedAlphaStageEndpointMapUsesTheTimeLoopArithmetic)
+{
+    using svmp::FE::Real;
+    using svmp::FE::timestepping::generalizedAlphaStageEndpointMap;
+
+    const double alpha_f = 2.0 / 3.0;
+    const double gamma = 2.0 / 3.0;
+    const double dt = 0.013;
+    const auto map = generalizedAlphaStageEndpointMap(alpha_f, gamma, dt);
+    // Bit for bit the expressions the time loop and the system evaluated before.
+    EXPECT_EQ(map.predictor_rate_scale, static_cast<Real>(alpha_f * dt));
+    EXPECT_EQ(map.stage_scale, static_cast<Real>(1.0 / alpha_f));
+    EXPECT_EQ(map.previous_scale, static_cast<Real>((alpha_f - 1.0) * (1.0 / alpha_f)));
+    EXPECT_EQ(map.stage_lag, static_cast<Real>(1.0 - alpha_f));
+    EXPECT_TRUE(map.transforms_stage);
+    EXPECT_TRUE(map.updates_rate);
+    EXPECT_EQ(map.increment_scale, static_cast<Real>(1.0 / (gamma * dt)));
+    EXPECT_EQ(map.previous_rate_scale, static_cast<Real>((1.0 - gamma) / gamma));
+
+    // Without a first-order gamma there is no rate update; alpha_f = 1 is the identity.
+    const auto no_rate = generalizedAlphaStageEndpointMap(1.0, -1.0, dt);
+    EXPECT_FALSE(no_rate.updates_rate);
+    EXPECT_FALSE(no_rate.transforms_stage);
+    EXPECT_THROW((void)generalizedAlphaStageEndpointMap(0.0, gamma, dt), svmp::FE::InvalidArgumentException);
+}
+
 TEST(TimeIntegrators, GeneralizedAlphaFirstOrderValidatesParameters)
 {
     using svmp::FE::timestepping::GeneralizedAlphaFirstOrderIntegrator;
