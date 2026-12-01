@@ -316,5 +316,37 @@ TEST(PlanarMaterialCut, PreservesSourceCoordinatesAndAreaRatioAcrossBackgroundCe
     EXPECT_NEAR(new_area, .0625, 2e-15);
     EXPECT_NEAR(old_area, .03125, 2e-15);
 }
+
+TEST(PlanarMaterialCut, CanCarryACrossingThroughAnotherAcceptedUpdate)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    auto s = material({{{.15,.12,0}, {.45,.15,0}, {.21,.34,0}}}, 7);
+    for (auto& x : s.arrival) x[0] += .5;
+    const auto cut=I::buildPlanarMaterialCut(request(),mesh,{&s,1});
+    std::set<FE::MeshIndex> crossed;
+    for (const auto& patch:cut.overlaps) crossed.insert(patch.target_parent);
+    ASSERT_EQ(crossed.size(),2u);
+    const auto next=I::mapPlanarMaterialVertices(cut.domain,mesh,
+        [](const auto&, const Point&, Point x) { x[1]+=.013; return x; },cut.interface_edges);
+    const auto moved=I::buildPlanarMaterialCut(request(),mesh,next);
+    const auto first=I::buildLevelSetGeometrySnapshot(cut.domain,{}, {},mesh,{},cut.evaluator);
+    const auto second=I::buildLevelSetGeometrySnapshot(moved.domain,{}, {},mesh,{},moved.evaluator);
+    EXPECT_NEAR(first->ledger().owned_unpruned_negative_physical_volume,
+                second->ledger().owned_unpruned_negative_physical_volume,1e-13);
+    const auto lhs=std::set<std::uint64_t>(cut.interface_edges.begin(),cut.interface_edges.end());
+    const auto rhs=std::set<std::uint64_t>(moved.interface_edges.begin(),moved.interface_edges.end());
+    EXPECT_EQ(lhs,rhs);
+}
 #endif
+
+TEST(PlanarMaterialCut, PublishesTheBoundaryOfAFullyOccupiedParent)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto source=material({{{0,0,0},{1,0,0},{0,1,0}}},5);
+    const auto cut=I::buildPlanarMaterialCut(request(),mesh,{&source,1});
+    ASSERT_EQ(cut.domain.fragments().size(),3u);
+    const auto snapshot=I::buildLevelSetGeometrySnapshot(cut.domain,{}, {},mesh,{},cut.evaluator);
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume,.5,1e-14);
+}
 } // namespace
