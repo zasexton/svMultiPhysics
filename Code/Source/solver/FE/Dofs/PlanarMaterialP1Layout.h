@@ -11,6 +11,7 @@
 #include <compare>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace svmp::FE::assembly
@@ -37,6 +38,9 @@ class PlanarMaterialP1Layout
 {
   public:
     using Rows = std::array<GlobalIndex, 3>;
+
+    /// True for the frozen local producer from which these regional rows were built.
+    [[nodiscard]] bool matchesCut(const interfaces::PlanarMaterialCut& cut) const;
 
     /// Incident wet regions on each locally visible (global parent, local facet).
     /// Only a positive-length trace contributes to an exterior condition.
@@ -75,6 +79,7 @@ class PlanarMaterialP1Layout
     std::vector<PlanarMaterialP1Key> keys_;
     std::vector<int> owners_;
     LinearEdgeTraces edge_traces_;
+    std::weak_ptr<const void> producer_;
     friend PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut&,
                                                               const assembly::IMeshAccess&,
                                                               const systems::CollectiveCommunicator&);

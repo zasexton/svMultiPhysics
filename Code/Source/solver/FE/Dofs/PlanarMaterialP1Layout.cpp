@@ -4,7 +4,7 @@
 #include "Dofs/PlanarMaterialP1Layout.h"
 
 #include "Assembly/Assembler.h"
-#include "Interfaces/PlanarMaterialCut.h"
+#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #endif
@@ -264,6 +264,13 @@ std::map<RegionId, Vertices> permutedGhostRows(const assembly::IMeshAccess& mesh
 }
 } // namespace
 
+bool PlanarMaterialP1Layout::matchesCut(const interfaces::PlanarMaterialCut& cut) const
+{
+    const auto stored = producer_.lock();
+    return stored && stored == interfaces::detail::PlanarMaterialCutBuilder::producer(cut) &&
+           cut.matchesTrajectoryDomain(cut.domain);
+}
+
 PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut& cut,
                                                    const assembly::IMeshAccess& mesh,
                                                    const systems::CollectiveCommunicator& comm)
@@ -287,6 +294,7 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
                               ? systems::collectiveGatherWords(local, comm, "planar P1 support ownership")
                               : Words{};
     PlanarMaterialP1Layout layout;
+    layout.producer_ = interfaces::detail::PlanarMaterialCutBuilder::producer(cut);
     try {
         if (comm.isParallel())
             global = unpackOwned(gathered, comm.size());

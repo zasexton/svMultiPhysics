@@ -7,6 +7,9 @@
 
 #include "Interfaces/PlanarMaterialCut.h"
 #include <bit>
+#include <compare>
+#include <map>
+#include <string>
 
 namespace svmp::FE::interfaces::detail
 {
@@ -30,11 +33,37 @@ void forEachSourceWord(const PlanarMaterialTriangle& t, Emit emit)
         emit(word);
 }
 
+struct PlanarMaterialSourceId {
+    GlobalIndex parent;
+    std::uint64_t region;
+    LocalIndex simplex;
+    auto operator<=>(const PlanarMaterialSourceId&) const = default;
+    [[nodiscard]] std::string description() const;
+};
+
+inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
+{
+    return {t.source_parent_global_id, t.source_region, t.source_simplex};
+}
+
 struct PlanarMaterialCutBuilder {
+    using SourceSignatures = std::map<PlanarMaterialSourceId, std::uint64_t>;
+    using VertexRows = std::function<std::array<GlobalIndex, 3>(MeshIndex, GlobalIndex, std::uint64_t)>;
+    static std::shared_ptr<const void> producer(const PlanarMaterialCut& cut);
+    static const SourceSignatures& ownedSources(const PlanarMaterialCut& cut);
+    /// One record per exact original vertex incident on a positive-area owner piece.
+    /// Header words are parent, region, simplex, vertex and stencil length.
+    /// The stencil encodes just the nonzero rational weights, sorted by global row.
+    static std::vector<std::uint64_t> ownedVertexStencils(const PlanarMaterialCut& cut,
+                                                         const VertexRows& rows, std::size_t word_limit);
+    static void evaluateVertexStencil(std::span<const std::uint64_t> stencil, std::span<const Real> field,
+                                      std::span<Real> sample);
     /// Unsigned sum of per-record hashes, composable across disjoint source owners.
-    static std::uint64_t sourceDigest(std::span<const PlanarMaterialTriangle> owned);
+    static std::uint64_t sourceDigest(std::span<const PlanarMaterialTriangle> owned,
+                                      SourceSignatures* signatures = nullptr);
     static PlanarMaterialCut build(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
-                                   std::span<const PlanarMaterialTriangle> visible, std::uint64_t source_digest);
+                                   std::span<const PlanarMaterialTriangle> visible, std::uint64_t source_digest,
+                                   SourceSignatures owned_sources);
 };
 
 } // namespace svmp::FE::interfaces::detail
