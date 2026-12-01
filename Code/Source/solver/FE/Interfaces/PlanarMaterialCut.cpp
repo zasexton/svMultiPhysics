@@ -653,6 +653,12 @@ struct TrajectoryPiece {
     long double old_area, new_area;
 };
 
+// Exact inverse of an incoming source simplex in the stage parent's
+// coordinate system. Only its receiving owner emits endpoint sources.
+struct StagePullback {
+    Triangle image_in_parent, old_physical;
+};
+
 struct RepresentedCell {
     bool owned{false};
     bool clockwise_parent{false};
@@ -661,6 +667,7 @@ struct RepresentedCell {
     // Conservative transfer uses only the receiving owner's registered fan.
     std::vector<PlanarMaterialOverlap> ghost_overlaps;
     std::vector<Polygon> material;
+    std::vector<StagePullback> stage_pullbacks;
     std::vector<std::uint64_t> regions;
     std::vector<Segment> segments;
     std::map<std::uint64_t, Point> surface_normals;
@@ -924,8 +931,11 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     field.segments = exposedSegments(parent, wet, neighbors);
     const auto published = field.segments.size();
     appendNeighborTraces(field.segments, neighbors);
-    for (const auto& piece : wet)
+    for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
+        if (parent.owned)
+            field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure});
+    }
     LevelSetCellCutInput corners;
     corners.parent_cell = parent.local;
     corners.element_type = ElementType::Triangle3;
@@ -1393,7 +1403,8 @@ std::map<MeshIndex, LinearSeed> linearSeeds(const LevelSetInterfaceDomain& domai
     return cells;
 }
 
-std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const RepresentedCell* cell)
+std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const RepresentedCell* cell,
+                                        std::vector<std::size_t>* pullbacks = nullptr)
 {
     std::vector<Triangle> triangles;
     if (cell) {
@@ -1402,8 +1413,11 @@ std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const
                 continue;
             const auto& p = cell->material[k];
             for (std::size_t j = 1; j + 1 < p.size(); ++j) {
-                if (orient(p[0], p[j], p[j + 1]) != 0)
+                if (orient(p[0], p[j], p[j + 1]) != 0) {
                     triangles.push_back({p[0], p[j], p[j + 1]});
+                    if (pullbacks)
+                        pullbacks->push_back(k);
+                }
             }
         }
     } else if (r.full_cell_equivalent) {
@@ -1556,9 +1570,10 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                                                           const assembly::IMeshAccess& mesh,
                                                           const PlanarMaterialPositionMap& map,
                                                           const RepresentedDomain* represented,
-                                                          const PlanarMaterialP1Displacement& p1 = {})
+                                                          const PlanarMaterialP1Displacement& p1 = {},
+                                                          const Rational* endpoint_ratio = nullptr)
 {
-    if ((!map && !p1) || mesh.dimension() != 2 ||
+    if ((!map && !p1 && !endpoint_ratio) || mesh.dimension() != 2 ||
         accepted.request().frame != geometry::CutGeometryFrame::Reference ||
         (mesh.parallelSize() > 1 && !mesh.globalEntityIdsAvailable())) {
         throw std::invalid_argument("invalid accepted planar material geometry or position map");
@@ -1598,6 +1613,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
     }
     std::map<MeshIndex, ParentNodes> parent_nodes;
     std::map<std::uint64_t, std::vector<Triangle>> region_triangles;
+    std::map<std::uint64_t, std::vector<std::size_t>> pullbacks;
     SharedEdgeVertices face_vertices;
     for (const auto& r : accepted.volumeRegions()) {
         if (!r.active() || r.side != Side::Negative)
@@ -1613,14 +1629,15 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         }
         const auto seed = initial.find(r.parent_cell);
         auto triangles = (seed == initial.end() || r.full_cell_equivalent)
-                             ? acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr)
+                             ? acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr,
+                                                 endpoint_ratio && is_owned(r) ? &pullbacks[r.stable_id] : nullptr)
                              : seed->second.triangles;
         if (triangles.empty())
             throw std::invalid_argument("initial material has no positive-area source");
         if (p1) {
             triangles = r.full_cell_equivalent ? std::vector<Triangle>{reference}
                                                : triangulateAffineRegion(triangles);
-        } else {
+        } else if (!endpoint_ratio) {
             for (const auto& t : triangles)
                 for (const auto& v : t)
                     face_vertices.insert(parent->second, v);
@@ -1648,13 +1665,14 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             if (field[0][2] != 0)
                 throw std::invalid_argument("planar P1 displacement leaves the mesh plane");
             displacement = exactTriangle(field);
-        } else {
+        } else if (!endpoint_ratio) {
             face_vertices.append(parent_nodes.at(r.parent_cell), neighbors);
             for (const auto& t : triangles)
                 neighbors.insert(neighbors.end(), t.begin(), t.end());
         }
         std::map<std::pair<Point, Point>, Point> saved_vertices;
         LocalIndex source_simplex = 0;
+        const StagePullback* pullback = nullptr;
         const auto append = [&](const Triangle& vertices, std::array<std::uint64_t, 3> tags) {
             PlanarMaterialTriangle destination;
             destination.source_parent_global_id = mesh.getCellGlobalId(r.parent_cell);
@@ -1669,9 +1687,15 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                 x[2] = nodes[0][2];
                 destination.source_coordinates[j] = xi;
                 destination.departure[j] = x;
-                if (displacement) {
-                    const auto dx = affinePoint(*displacement, vertices[j]);
-                    exact_image[j] = {exact_departure[j].x + dx.x, exact_departure[j].y + dx.y};
+                if (displacement || pullback) {
+                    if (pullback) {
+                        const auto local = inversePoint(pullback->image_in_parent, vertices[j]);
+                        const auto old = affinePoint(pullback->old_physical, local);
+                        exact_image[j] = interpolate(old, exact_departure[j], *endpoint_ratio);
+                    } else {
+                        const auto dx = affinePoint(*displacement, vertices[j]);
+                        exact_image[j] = {exact_departure[j].x + dx.x, exact_departure[j].y + dx.y};
+                    }
                     destination.arrival[j] = rounded(exact_image[j]);
                     destination.arrival[j][2] = x[2];
                 } else {
@@ -1681,7 +1705,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                     destination.arrival[j] = it->second;
                 }
             }
-            retainChart(destination, vertices, exact_departure, displacement ? &exact_image : nullptr);
+            retainChart(destination, vertices, exact_departure, (displacement || pullback) ? &exact_image : nullptr);
             result.push_back(destination);
         };
         const auto trace = [&](const Triangle& triangle) {
@@ -1695,8 +1719,11 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                     append({center, edge.a, edge.b}, {0, edge.id, 0});
             }
         };
-        for (const auto& triangle : triangles)
-            trace(triangle);
+        for (std::size_t j = 0; j < triangles.size(); ++j) {
+            if (endpoint_ratio)
+                pullback = &cell->stage_pullbacks.at(pullbacks.at(r.stable_id).at(j));
+            trace(triangles[j]);
+        }
     }
     return result;
 }
@@ -1723,6 +1750,19 @@ PlanarMaterialCut::mapP1Displacement(const assembly::IMeshAccess& mesh,
 {
     return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, displacement);
 }
+
+std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
+    const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const
+{
+    if (!(stage_elapsed > 0) || !std::isfinite(stage_elapsed) || !std::isfinite(endpoint_elapsed) ||
+        endpoint_elapsed < stage_elapsed)
+        throw std::invalid_argument("invalid material continuation intervals");
+    if (!matchesTrajectoryDomain(domain))
+        throw std::invalid_argument("material continuation requires its frozen stage geometry");
+    const Rational ratio = Rational(endpoint_elapsed) / Rational(stage_elapsed);
+    return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &ratio);
+}
+
 
 PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                          std::span<const PlanarMaterialTriangle> trajectories)

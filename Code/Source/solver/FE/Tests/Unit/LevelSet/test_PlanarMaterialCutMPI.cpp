@@ -50,6 +50,59 @@ CutInterfaceDomainRequest materialRequest()
     return r;
 }
 
+TEST(PlanarMaterialCutMPI, ContinuedStageTransfersItsOwnChartAfterCrossingOwnersWithoutAHalo)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two parent owners";
+    for (bool reverse : {false, true}) {
+        const auto mesh = twoTriangles(reverse, 0);
+        assembly::MeshAccess access(*mesh);
+        std::vector<PlanarMaterialTriangle> owned;
+        access.forEachOwnedCell([&](GlobalIndex cell) {
+            std::vector<Point> x;
+            access.getCellCoordinates(cell, x);
+            if (std::find(x.begin(), x.end(), Point{0, 0, 0}) == x.end()) return;
+            auto& t = owned.emplace_back();
+            t.source_parent_global_id = access.getCellGlobalId(cell);
+            t.source_region = 11;
+            t.source_coordinates = t.departure = {{{.3125,.3125,0}, {.375,.3125,0}, {.3125,.375,0}}};
+            t.arrival = t.departure;
+            for (auto& point : t.arrival) {
+                point[0] += .25;
+                point[1] += .1875;
+            }
+            t.interface_edges = {91,92,93};
+        });
+        auto req = materialRequest();
+        const auto stage = systems::buildDistributedPlanarMaterialCut(req, access, owned, comm);
+        auto images = stage.continueTrajectory(access, .125, .25);
+        EXPECT_EQ(images.empty(), !owned.empty());
+        for (const auto& t : images) {
+            EXPECT_EQ(t.source_region, stage.overlaps.at(0).target_region);
+            EXPECT_EQ(t.source_parent_global_id, access.getCellGlobalId(stage.overlaps.at(0).target_parent));
+            for (int j = 0; j < 3; ++j) {
+                EXPECT_DOUBLE_EQ(t.arrival[j][0], t.departure[j][0] + .25);
+                EXPECT_DOUBLE_EQ(t.arrival[j][1], t.departure[j][1] + .1875);
+            }
+        }
+        ++req.source.value_revision;
+        const auto end = systems::buildDistributedPlanarMaterialCut(req, access, images, comm);
+        double local[3]{};
+        for (const auto& rule : end.trajectoryQuadrature(.125, .125)) {
+            for (const auto& q : rule.points) {
+                local[0] += q.new_weight;
+                local[1] += q.new_weight * q.new_position[0];
+                local[2] += q.new_weight * q.new_position[1];
+            }
+        }
+        MPI_Allreduce(MPI_IN_PLACE, local, 3, MPI_DOUBLE, MPI_SUM, comm.native());
+        EXPECT_NEAR(local[0], .0625*.0625/2, 1.e-15);
+        EXPECT_NEAR(local[1] / local[0], 1./3 + .5, 1.e-14);
+        EXPECT_NEAR(local[2] / local[0], 1./3 + .375, 1.e-14);
+    }
+}
+
 TEST(PlanarMaterialCutMPI, MovesOwnedMaterialAcrossBothOrientationsOfAPartition)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);

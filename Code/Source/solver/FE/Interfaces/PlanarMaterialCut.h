@@ -168,6 +168,12 @@ class PlanarMaterialCut
     mapP1Displacement(const assembly::IMeshAccess& mesh,
                       const PlanarMaterialP1Displacement& displacement) const;
 
+    /// Continue the same straight vertex trajectories from this operator stage
+    /// to the endpoint. Returned sources belong to the stage's connected FE
+    /// regions, so endpoint coefficients can be transferred from the solved layout.
+    [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(
+        const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const;
+
   private:
     struct Storage;
     std::shared_ptr<const Storage> geometry_;

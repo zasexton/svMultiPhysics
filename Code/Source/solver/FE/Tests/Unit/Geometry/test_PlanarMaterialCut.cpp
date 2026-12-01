@@ -465,6 +465,52 @@ TEST(PlanarMaterialCut, StandardFunctionalAssemblyGathersEachConnectedPartsOwnFi
     }
 }
 
+TEST(PlanarMaterialCut, ContinuesAStageFromItsOwnSupportWithDifferentMapsAcrossAnInternalEdge)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    // Two source triangles make one connected square. The far corner of
+    // the second triangle stretches, while the first triangle translates.
+    auto a = material({{{.125,.125,0}, {.375,.125,0}, {.125,.375,0}}}, 11);
+    auto b = material({{{.375,.125,0}, {.375,.375,0}, {.125,.375,0}}}, 12);
+    a.interface_edges[1] = b.interface_edges[2] = 0;
+    for (auto* triangle : {&a, &b})
+        for (auto& x : triangle->arrival) x[0] += .03125;
+    b.arrival[1][1] += .03125;
+    const std::array sources{a, b};
+    auto req = request();
+    const auto stage = I::buildPlanarMaterialCut(req, mesh, sources);
+    const auto stage_id = stage.overlaps.front().target_region;
+    ASSERT_TRUE(std::all_of(stage.overlaps.begin(), stage.overlaps.end(),
+                            [&](const auto& o) { return o.target_region == stage_id; }));
+    auto continuation = stage.continueTrajectory(mesh, .125, .25);
+    ASSERT_FALSE(continuation.empty());
+    for (const auto& piece : continuation) {
+        EXPECT_EQ(piece.source_parent_global_id, 0);
+        EXPECT_EQ(piece.source_region, stage_id);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& x = piece.departure[i];
+            EXPECT_EQ(piece.source_coordinates[i], x);
+            EXPECT_DOUBLE_EQ(piece.arrival[i][0], x[0] + .03125);
+            // The inverse stage chart of the stretched triangle gives
+            // y_stage - y_old = (x_stage + y_stage - 17/32) / 9.
+            EXPECT_NEAR(piece.arrival[i][1], x[1] + std::max(0., (x[0] + x[1] - .53125) / 9.), 1.e-15);
+        }
+    }
+    ++req.source.value_revision;
+    const auto endpoint = I::buildPlanarMaterialCut(req, mesh, continuation);
+    double old_area = 0., new_area = 0.;
+    for (const auto& o : endpoint.overlaps) {
+        old_area += o.source_measure;
+        new_area += o.source_measure * o.jacobian;
+    }
+    EXPECT_NEAR(old_area, .0625 + .25*.03125/2, 1.e-15);
+    EXPECT_NEAR(new_area, .0625 + .25*.0625/2, 1.e-15);
+    EXPECT_EQ((std::set<std::uint64_t>(endpoint.interface_edges.begin(), endpoint.interface_edges.end())),
+              (std::set<std::uint64_t>{33, 35, 36, 37}));
+    EXPECT_THROW((void)stage.continueTrajectory(mesh, 0., .25), std::invalid_argument);
+    EXPECT_THROW((void)stage.continueTrajectory(mesh, .125, .0625), std::invalid_argument);
+}
+
 TEST(PlanarMaterialCut, TracesTheAcceptedRegionAtEachVertexAndRetainsItsBoundaryIdentity)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
