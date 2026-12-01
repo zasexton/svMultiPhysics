@@ -1324,10 +1324,12 @@ set(FE_FORMS_HEADERS
 	    Forms/JIT/JITKernelWrapper.h
 	    Forms/JIT/JITFunctionalKernelWrapper.h
 	    Forms/Vocabulary.h
+	    Forms/DynamicSubscale.h
 		)
 
 set(FE_FORMS_SOURCES
     Forms/FormExpr.cpp
+	    Forms/DynamicSubscale.cpp
     Forms/Index.cpp
     Forms/Einsum.cpp
     Forms/Tensor/TensorIndex.cpp
@@ -3152,6 +3154,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_TimeLoopDissipation.cpp
 		                Tests/Unit/TimeStepping/test_DiscreteEnergyIdentity.cpp
 		                Tests/Unit/TimeStepping/test_RowConsistencyHarness.cpp
+		                Tests/Unit/TimeStepping/test_DynamicSubscaleAdvectionDiffusion.cpp
 	                Tests/Unit/TimeStepping/test_TimeLoopPerformance.cpp
 	                Tests/Unit/TimeStepping/test_StepParticipants.cpp
 		                Tests/Unit/TimeStepping/test_main.cpp

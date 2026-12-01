@@ -67,6 +67,7 @@ Form language (`FE/Forms`):
 |--------|------|
 | `Forms/FormExpr.h` | Core symbolic AST, low-level constructors, operators, and measures |
 | `Forms/Vocabulary.h` | High-level UFL-style helpers for normal formulation authoring |
+| `Forms/DynamicSubscale.h` | The forms of a dynamic (cell-local, time-dependent) subscale closure (`dynamicSubscaleForms`) |
 | `Forms/IntegrationDomain.h` | Typed integration domains (`VolumeDomain`, `InterfaceDomain`, `ContactLineDomain`, `BoundaryDomain`, `FacetDomain`) |
 | `Forms/BoundaryConditions.h` | Value conversion (`bc::toScalarExpr`, `bc::toVectorExpr`), strong Dirichlet declarations, and weak trace helper functions |
 | `Forms/BoundaryCondition.h` | `bc::BoundaryCondition` interface consumed by `BoundaryConditionManager` |
@@ -1182,6 +1183,14 @@ Status: `implemented/public`.
 | `analysis::ConstraintRangeReport` (`sampled`, `range`, `constant_field_kkt`, `range_gate`, `constant_field_kkt_gate`, `initializer`), `ConstraintRangeCertificate::record(report)` | `Analysis/ConstraintRangeCertificate.h` | What the certificate records in a report, reached through the certificate |
 | `analysis::constraintRangeProbeOptions(op, analysis)`, `ConstraintRangeCertificate::probeEvidence(report, system, constant_field_is_physical, distinct_field)`, `ConstraintRangeProbeEvidence` | `Analysis/ConstraintRangeCertificate.h` | A probe of the certificate at a supplied state (one iteration, entry residual only unless it initializes), and what its consumer reads: the range certificate, the production residual and the constant-field KKT (required when the constant field is a physical mode, the space represents and the constraints preserve the unit field), each checked finite and rank-uniform, with the first failed check |
 | `analysis::FieldResidualObserver`, `RowContributionObserver(declaration)`, `fieldResidualObserverSwitchedOn()`, `rowContributionObserverSwitchedOn()` | `Analysis/RowContributionObserver.h` | The field-residual and row-contribution diagnostics as observers, switched on by their environment switches; their log lines are unchanged |
+
+### Dynamic Subscale Closure
+
+Status: `implemented/public`. Header `Forms/DynamicSubscale.h`.
+
+| Vocabulary | Notes |
+|------------|-------|
+| `dynamicSubscaleForms(DynamicSubscaleInput)` → `DynamicSubscaleForms` | The forms of a residual-based closure whose subscale z is a cell-local field (e.g. `Space(SpaceType::L2, element, order, dim)`, the cell-wise copy of the resolved space) with its own rate and history (dynamic algebraic subgrid scales). Input: the resolved field u_h and its test v, the subscale z and its test w, the rate weight rho (rho `dt()` in both rows; default 1; a scalar or a matrix, which the energy law needs symmetric positive semidefinite and identical to the weight of the formulation's own Galerkin rate term), the strong residual without its rate R_s (load included, R = rho dt(u_h) + R_s), the adjoint-applied coarse test operator L* as one entry per coarse test field (e.g. `{-div(2 mu symgrad(v)), -grad(q)}`), and the damping beta. Output, each one top-level `dx()` integral: the coarse rate coupling (rho dt(z), v), the coarse correction (z, L*_c) per entry (the constraint coupling among them), and the subscale row (rho dt(u_h), w) + (rho dt(z), w) + (R_s, w) + (beta z, w); `terms()` lists them, `residual()` sums them for the formulation's Galerkin residual. Every term holding `dt()` holds only rho, the derivative and a test function, so the Crank-Nicolson start of BDF2 and the generalized-alpha start-up classify it correctly (`dt` row). Sign convention (once, in the header): the subscale row carries -R and the correction the plus sign against the formal adjoint L*, so first-order (skew) cross terms and the multiplier work cancel and eliminating z gives positive multiplier work; verify a new formulation's signs with its energy law (`analysis::evaluateEnergyIdentity`). Refuses, naming the input: `dt()`, a test function or an integral in R_s, rho or beta; the subscale in R_s or L*; an L* entry without exactly one coarse field's test function, or with the subscale's; repeated entries; mismatched field symbols. The combined rate mass (u_h + z, v + w) is singular when S_K contains the resolved space (every (v, -v)): compatible initial data are required. Tested on advection-diffusion-reaction (`test_DynamicSubscaleAdvectionDiffusion.cpp`: row consistency, energy law on TimeLoop runs, small steps against quasi-static closures, compiled kernels) |
 
 ### Verification Tools
 

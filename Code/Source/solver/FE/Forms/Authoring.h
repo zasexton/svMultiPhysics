@@ -23,6 +23,7 @@
 #include "Forms/IntegrationDomain.h"
 #include "Forms/CutCellForms.h"
 #include "Forms/FiniteDeformationForms.h"
+#include "Forms/DynamicSubscale.h"
 
 // Boundary conditions and boundary functionals.
 #include "Forms/BoundaryConditions.h"
