@@ -24,6 +24,22 @@ using FacetInterval = interfaces::PlanarMaterialFacetInterval;
 using Vertices = std::array<GlobalIndex, 3>;
 using Words = std::vector<std::uint64_t>;
 
+// The marker key encodes the raw source kind and active identifier, the
+// logical domain, and the canonical isovalue. Partition revisions are
+// checked against the local mesh in visibleRegions().
+Words cutIdentity(const interfaces::CutInterfaceDomainRequest& request)
+{
+    const interfaces::GeneratedInterfaceMarkerKey key{request.source, request.generated_domain_id,
+                                                      request.isovalue, request.interface_marker};
+    const auto logical_domain = key.stableKey();
+    Words words{static_cast<std::uint64_t>(request.interface_marker), request.source.layout_revision,
+                request.source.value_revision, request.quadrature_policy_key};
+    words.reserve(words.size() + logical_domain.size());
+    for (const char byte : logical_domain)
+        words.push_back(static_cast<unsigned char>(byte));
+    return words;
+}
+
 struct Region {
     LocalIndex ordinal;
     int owner;
@@ -250,16 +266,20 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
                                                    const systems::CollectiveCommunicator& comm)
 {
     Regions visible, global;
-    Words local;
+    Words local, identity;
     std::exception_ptr failure;
     try {
         visible = visibleRegions(cut, mesh, comm);
-        if (comm.isParallel())
+        if (comm.isParallel()) {
+            identity = cutIdentity(cut.domain.request());
             local = packOwned(visible, comm.rank());
+        }
     } catch (...) {
         failure = std::current_exception();
     }
     systems::requireCollectivePhasePreparation(failure, comm, "planar P1 support incidence");
+    if (!systems::collectiveCanonicalWordsAgree(identity, comm, "planar P1 cut identity"))
+        throw std::invalid_argument("planar P1 cut identity differs across ranks");
     const auto gathered = comm.isParallel()
                               ? systems::collectiveGatherWords(local, comm, "planar P1 support ownership")
                               : Words{};

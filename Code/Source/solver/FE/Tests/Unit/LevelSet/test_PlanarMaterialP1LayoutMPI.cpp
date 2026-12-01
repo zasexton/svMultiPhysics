@@ -35,17 +35,23 @@ interfaces::PlanarMaterialTriangle crossing()
     return t;
 }
 
+std::shared_ptr<svmp::Mesh> partitionedSquare(int halo)
+{
+    auto native = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    native->build_from_arrays_global_and_partition(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2},
+                                                   {tri, tri}, svmp::PartitionHint::Cells, halo,
+                                                   {{"partition_method", "block"}});
+    return native;
+}
+
 TEST(PlanarMaterialP1LayoutMPI, OwnersAndRemoteLookupsAgreeWithAndWithoutHaloCells)
 {
     const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
     if (comm.size() != 2)
         GTEST_SKIP() << "two cell owners";
     for (const auto halo : {0, 1}) {
-        auto native = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
-        const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
-        native->build_from_arrays_global_and_partition(
-            2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2}, {tri, tri},
-            svmp::PartitionHint::Cells, halo, {{"partition_method", "block"}});
+        auto native = partitionedSquare(halo);
         assembly::MeshAccess mesh(*native);
         EXPECT_EQ(mesh.numCells(), halo == 0 ? 1 : 2);
         GlobalIndex owned = -1;
@@ -111,6 +117,66 @@ TEST(PlanarMaterialP1LayoutMPI, OwnersAndRemoteLookupsAgreeWithAndWithoutHaloCel
             EXPECT_THROW((void)buildPlanarMaterialP1Layout(broken, mesh, comm), std::exception);
         }
     }
+}
+
+TEST(PlanarMaterialP1LayoutMPI, AZeroHaloRejectsMixedCutIdentitiesAndAllowsLocalMeshRevisions)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two cell owners";
+    auto native = partitionedSquare(0);
+    if (comm.rank() == 1) {
+        native->local_mesh().mark_reference_geometry_changed();
+        native->local_mesh().event_bus().notify(svmp::MeshEvent::TopologyChanged);
+        native->set_cell_gids(native->cell_gids());
+        native->set_ownership(0, svmp::EntityKind::Volume, svmp::Ownership::Owned, comm.rank());
+    }
+    assembly::MeshAccess mesh(*native);
+    ASSERT_EQ(mesh.numCells(), 1);
+    for (auto stamp : {mesh.geometryRevision(), mesh.topologyRevision(), mesh.ownershipRevision(),
+                       mesh.numberingRevision()}) {
+        const auto [low, high] = systems::collectiveMinMaxUint64(stamp, comm);
+        EXPECT_NE(low, high);
+    }
+    std::vector<interfaces::PlanarMaterialTriangle> sources;
+    if (mesh.getCellGlobalId(0) == 0)
+        sources.push_back(crossing());
+    auto common = request();
+    common.source = interfaces::LevelSetInterfaceSource::fromEvaluator("field:4", 1, 2);
+    const auto make_cut = [&](const auto& first, const auto& second) {
+        return systems::buildDistributedPlanarMaterialCut(comm.rank() == 0 ? first : second, mesh, sources,
+                                                          comm);
+    };
+    auto matching = common;
+    matching.isovalue = -0.;
+    matching.source.field_id = 123; // Unused for an evaluator source.
+    const auto agreed = buildPlanarMaterialP1Layout(make_cut(common, matching), mesh, comm);
+    ASSERT_EQ(agreed.numRows(), 4);
+    auto next = common;
+    ++next.source.value_revision;
+    const auto revised = buildPlanarMaterialP1Layout(make_cut(next, next), mesh, comm);
+    ASSERT_EQ(revised.numRows(), agreed.numRows());
+    for (GlobalIndex row = 0; row < agreed.numRows(); ++row)
+        EXPECT_EQ(revised.key(row), agreed.key(row));
+
+    const auto reject = [&](const char* difference, auto change) {
+        SCOPED_TRACE(difference);
+        auto other = common;
+        change(other);
+        const auto cut = make_cut(common, other);
+        EXPECT_THROW((void)buildPlanarMaterialP1Layout(cut, mesh, comm), std::invalid_argument);
+    };
+    reject("source value revision", [](auto& r) { ++r.source.value_revision; });
+    reject("source layout revision", [](auto& r) { ++r.source.layout_revision; });
+    reject("generated domain", [](auto& r) { r.generated_domain_id = "distinct-material"; });
+    reject("registered marker", [](auto& r) { ++r.interface_marker; });
+    reject("domain isovalue", [](auto& r) { r.isovalue = .5; });
+    reject("evaluator identifier", [](auto& r) { r.source.evaluator_id = "field:5"; });
+    reject("quadrature policy key", [](auto& r) { ++r.quadrature_policy_key; });
+    reject("source kind with identical display identifier",
+           [](auto& r) { r.source = interfaces::LevelSetInterfaceSource::fromField(4, 1, 2); });
+    common.source = interfaces::LevelSetInterfaceSource::fromField(4, 1, 2);
+    reject("field identifier", [](auto& r) { r.source.field_id = 5; });
 }
 
 TEST(PlanarMaterialP1LayoutMPI, OwnerChartAndCyclicallyPermutedGhostChartGatherTheirOwnTriangleOrder)
