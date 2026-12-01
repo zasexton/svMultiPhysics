@@ -2553,6 +2553,24 @@ void requireUniqueAuthoritativeSourceIds(
     }
 }
 
+// A carried interface may enclose a complete Triangle3 or divide one
+// aligned face into several traces. Check each trace against the parent
+// directly, since the three corner values can all vanish in this case.
+bool onOutwardPlanarMaterialFacet(const CutInterfaceFragment& fragment)
+{
+    if (fragment.kind != CutInterfaceFragmentKind::Segment || fragment.vertices.size() != 2 ||
+        fragment.degeneracy != CutInterfaceDegeneracy::EdgeTouch ||
+        fragment.negative_volume_fraction != Real{1} || fragment.positive_volume_fraction != Real{0}) {
+        return false;
+    }
+    const auto& a = fragment.vertices[0].parent_coordinate;
+    const auto& b = fragment.vertices[1].parent_coordinate;
+    const auto& n = fragment.normal;
+    return (a[0] == 0 && b[0] == 0 && n[0] < 0) ||
+           (a[1] == 0 && b[1] == 0 && n[1] < 0) ||
+           (a[0] + a[1] == 1 && b[0] + b[1] == 1 && n[0] + n[1] > 0);
+}
+
 void requireCompleteAuthoritativeCutFamilies(
     const LevelSetInterfaceDomain& interface_domain)
 {
@@ -2563,6 +2581,7 @@ void requireCompleteAuthoritativeCutFamilies(
         bool has_full_positive{false};
         bool has_aligned_negative_fragment{false};
         bool has_aligned_positive_fragment{false};
+        bool all_on_carried_facets{true};
         std::size_t negative_region_count{0u};
         std::size_t positive_region_count{0u};
         std::size_t fragment_count{0u};
@@ -2600,6 +2619,9 @@ void requireCompleteAuthoritativeCutFamilies(
         }
         auto& state = state_of(fragment.parent_cell);
         ++state.fragment_count;
+        state.all_on_carried_facets = state.all_on_carried_facets &&
+            interface_domain.request().implicit_quadrature_backend == "PlanarMaterial" &&
+            onOutwardPlanarMaterialFacet(fragment);
         const Real tolerance = interface_domain.request().tolerance;
         const Real coefficient_band =
             interface_domain.request()
@@ -2677,8 +2699,8 @@ void requireCompleteAuthoritativeCutFamilies(
             state.has_negative && !state.has_positive &&
             state.has_full_negative && state.negative_region_count == 1u &&
             state.positive_region_count == 0u &&
-            state.fragment_count == 1u &&
-            state.has_aligned_negative_fragment;
+            ((state.fragment_count == 1u && state.has_aligned_negative_fragment) ||
+             (state.fragment_count > 0u && state.all_on_carried_facets));
         const bool has_complete_aligned_positive_family =
             aligned_parent_side ==
                 geometry::CutIntegrationSide::Positive &&

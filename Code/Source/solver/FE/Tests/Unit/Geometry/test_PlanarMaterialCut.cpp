@@ -137,8 +137,7 @@ TEST(PlanarMaterialCut, TracesTheAcceptedRegionAtEachVertexAndRetainsItsBoundary
     const auto map = [](const I::CutInterfaceVolumeRegion&, const Point&, const Point& x) {
         return Point{x[0] + .5 * x[1], x[1], x[2]};
     };
-    const auto trajectories =
-        I::mapPlanarMaterialVertices(accepted.domain, mesh, map, accepted.interface_edges);
+    const auto trajectories = accepted.mapVertices(mesh, map);
     ASSERT_EQ(trajectories.size(), 1u);
     auto stage_request = request();
     ++stage_request.source.value_revision;
@@ -321,32 +320,36 @@ TEST(PlanarMaterialCut, CanCarryACrossingThroughAnotherAcceptedUpdate)
 {
     const auto native = square();
     FE::assembly::MeshAccess mesh(*native);
-    auto s = material({{{.15,.12,0}, {.45,.15,0}, {.21,.34,0}}}, 7);
-    for (auto& x : s.arrival) x[0] += .5;
-    const auto cut=I::buildPlanarMaterialCut(request(),mesh,{&s,1});
+    auto s = material({{{.15, .12, 0}, {.45, .15, 0}, {.21, .34, 0}}}, 7);
+    for (auto& x : s.arrival)
+        x[0] += .5;
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&s, 1});
     std::set<FE::MeshIndex> crossed;
-    for (const auto& patch:cut.overlaps) crossed.insert(patch.target_parent);
-    ASSERT_EQ(crossed.size(),2u);
-    const auto next=I::mapPlanarMaterialVertices(cut.domain,mesh,
-        [](const auto&, const Point&, Point x) { x[1]+=.013; return x; },cut.interface_edges);
-    const auto moved=I::buildPlanarMaterialCut(request(),mesh,next);
-    const auto first=I::buildLevelSetGeometrySnapshot(cut.domain,{}, {},mesh,{},cut.evaluator);
-    const auto second=I::buildLevelSetGeometrySnapshot(moved.domain,{}, {},mesh,{},moved.evaluator);
+    for (const auto& patch : cut.overlaps)
+        crossed.insert(patch.target_parent);
+    ASSERT_EQ(crossed.size(), 2u);
+    const auto next = cut.mapVertices(mesh, [](const auto&, const Point&, Point x) {
+        x[1] += .013;
+        return x;
+    });
+    const auto moved = I::buildPlanarMaterialCut(request(), mesh, next);
+    const auto first = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    const auto second = I::buildLevelSetGeometrySnapshot(moved.domain, {}, {}, mesh, {}, moved.evaluator);
     EXPECT_NEAR(first->ledger().owned_unpruned_negative_physical_volume,
-                second->ledger().owned_unpruned_negative_physical_volume,1e-13);
-    const auto lhs=std::set<std::uint64_t>(cut.interface_edges.begin(),cut.interface_edges.end());
-    const auto rhs=std::set<std::uint64_t>(moved.interface_edges.begin(),moved.interface_edges.end());
-    EXPECT_EQ(lhs,rhs);
+                second->ledger().owned_unpruned_negative_physical_volume, 1e-13);
+    const auto lhs = std::set<std::uint64_t>(cut.interface_edges.begin(), cut.interface_edges.end());
+    const auto rhs = std::set<std::uint64_t>(moved.interface_edges.begin(), moved.interface_edges.end());
+    EXPECT_EQ(lhs, rhs);
 }
 #endif
 
 TEST(PlanarMaterialCut, PublishesTheBoundaryOfAFullyOccupiedParent)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
-    const auto source=material({{{0,0,0},{1,0,0},{0,1,0}}},5);
-    const auto cut=I::buildPlanarMaterialCut(request(),mesh,{&source,1});
-    ASSERT_EQ(cut.domain.fragments().size(),3u);
-    const auto snapshot=I::buildLevelSetGeometrySnapshot(cut.domain,{}, {},mesh,{},cut.evaluator);
-    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume,.5,1e-14);
+    const auto source = material({{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}}, 5);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&source, 1});
+    ASSERT_EQ(cut.domain.fragments().size(), 3u);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume, .5, 1e-14);
 }
 } // namespace

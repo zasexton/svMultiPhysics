@@ -45,6 +45,18 @@ Point rounded(const Vertex& a)
 {
     return {Real(a.x), Real(a.y), 0};
 }
+Point referencePoint(const Vertex& a)
+{
+    auto xi = rounded(a);
+    // A rounded point on the hypotenuse must still be on the same facet in
+    // both vertex charts. Subtracting the larger barycentric weight from 1
+    // is exact in binary floating point.
+    if (a.x + a.y == 1) {
+        const std::size_t large = a.x >= a.y ? 0 : 1;
+        xi[1 - large] = 1 - xi[large];
+    }
+    return xi;
+}
 Vertex exact(const Point& a)
 {
     return {a[0], a[1]};
@@ -199,7 +211,7 @@ struct Source {
                 "invalid source identity, coordinates, or folded planar material map");
         }
         for (const auto& v : coordinates) {
-            if (v.x < 0 || v.y < 0 || v.x + v.y > 1) {
+            if (v.x < 0 || v.y < 0 || Real(v.x + v.y) > 1) {
                 throw std::invalid_argument("planar material coordinates lie outside the source triangle");
             }
         }
@@ -215,6 +227,7 @@ struct Parent {
     MeshIndex local;
     GlobalIndex global;
     int owner;
+    bool owned;
     Triangle physical;
     Real elevation;
     Bounds bounds;
@@ -285,7 +298,8 @@ struct BoundaryInterval {
     std::uint64_t id;
 };
 
-std::vector<BoundaryInterval> sourceEdges(const Triangle& triangle, const std::vector<Segment>& surface)
+std::vector<BoundaryInterval> sourceEdges(const Triangle& triangle, const std::vector<Segment>& surface,
+                                          const std::vector<Vertex>& neighbors)
 {
     std::vector<BoundaryInterval> edges;
     for (std::size_t i = 0; i < 3; ++i) {
@@ -298,7 +312,20 @@ std::vector<BoundaryInterval> sourceEdges(const Triangle& triangle, const std::v
         }
         std::sort(assigned.begin(), assigned.end(),
                   [](const auto& l, const auto& r) { return l.first.first < r.first.first; });
-        const auto append = [&](const Rational& lo, const Rational& hi, std::uint64_t id) {
+        std::set<Rational> breaks;
+        for (const auto& v : neighbors) {
+            if (orient(a, b, v) != 0)
+                continue;
+            Rational t =
+                a.x != b.x ? Rational((v.x - a.x) / (b.x - a.x)) : Rational((v.y - a.y) / (b.y - a.y));
+            if (t > 0 && t < 1)
+                breaks.insert(std::move(t));
+        }
+        const auto append = [&](Rational lo, const Rational& hi, std::uint64_t id) {
+            for (auto it = breaks.upper_bound(lo); it != breaks.end() && *it < hi; ++it) {
+                edges.push_back({interpolate(a, b, lo), interpolate(a, b, *it), id});
+                lo = *it;
+            }
             if (lo < hi)
                 edges.push_back({interpolate(a, b, lo), interpolate(a, b, hi), id});
         };
@@ -378,7 +405,9 @@ std::vector<Segment> exposedSegments(const std::vector<Piece>& wet, const std::v
 
 struct RepresentedCell {
     std::vector<Polygon> material;
+    std::vector<std::uint64_t> regions;
     std::vector<Segment> segments;
+    std::map<std::uint64_t, Point> surface_normals;
 
     bool contains(const Vertex& x) const
     {
@@ -400,6 +429,7 @@ struct RepresentedCell {
     // membership is tested against the actual material, including any holes.
     std::pair<Real, Point> distanceAndNormal(const Point& x) const
     {
+        const bool inside = contains(exact(x));
         Real distance = std::numeric_limits<Real>::infinity();
         Point normal{};
         for (const auto& segment : segments) {
@@ -412,12 +442,17 @@ struct RepresentedCell {
             const Real d = std::hypot(rx - t * tx, ry - t * ty);
             if (d < distance) {
                 distance = d;
-                normal = {ty, -tx, 0};
+                if (d > 0 && (t == 0 || t == length)) {
+                    const Real sign = inside ? -1 : 1;
+                    normal = {sign * (rx - t * tx) / d, sign * (ry - t * ty) / d, 0};
+                } else {
+                    normal = {ty, -tx, 0};
+                }
             }
         }
         if (segments.empty())
             distance = 1;
-        return {contains(exact(x)) ? -distance : distance, normal};
+        return {inside ? -distance : distance, normal};
     }
 };
 
@@ -429,7 +464,7 @@ void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, 
     CutInterfaceReferenceSimplex simplex;
     simplex.vertex_count = 3;
     for (std::size_t i = 0; i < 3; ++i)
-        simplex.vertices[i] = rounded(vertices[i]);
+        simplex.vertices[i] = referencePoint(vertices[i]);
     region.reference_subcells.push_back(simplex);
     const auto& a = simplex.vertices[0];
     const auto& b = simplex.vertices[1];
@@ -447,10 +482,12 @@ void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, 
 }
 
 void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::vector<Piece>& pieces,
-                   Side side, std::uint64_t topology, const quadrature::QuadratureRule& rule)
+                   Side side, std::uint64_t topology, const quadrature::QuadratureRule& rule,
+                   std::vector<std::uint64_t>& region_ids)
 {
     const auto& req = result.domain.request();
     LocalIndex number = 0;
+    region_ids.resize(pieces.size());
     for (const auto& group : components(pieces)) {
         CutInterfaceVolumeRegion region;
         region.side = side;
@@ -469,10 +506,16 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
         for (const auto index : group)
             area2 += doubleArea(pieces[index].polygon);
         region.full_cell_equivalent = area2 == 1;
+        if (region.full_cell_equivalent) {
+            const auto full_rule = quadrature::QuadratureFactory::create_pinned(
+                ElementType::Triangle3, std::max(1, req.resolvedVolumeQuadratureOrder()));
+            appendTriangle(region, reference, .5, *full_rule);
+        }
         region.achieved_quadrature_order = region.full_cell_equivalent
                                                ? req.resolvedVolumeQuadratureOrder()
                                                : req.resolvedClippedVolumeQuadratureOrder();
         for (const auto index : group) {
+            region_ids[index] = region.stable_id;
             const auto& piece = pieces[index];
             const auto& p = piece.polygon;
             for (std::size_t i = 1; i + 1 < p.size(); ++i) {
@@ -487,7 +530,7 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                 moment_y += det * (p[0].y + p[i].y + p[i + 1].y);
                 if (!region.full_cell_equivalent)
                     appendTriangle(region, vertices, area, rule);
-                if (!piece.source)
+                if (!piece.source || !parent.owned)
                     continue;
                 const auto& source = *piece.source;
                 PlanarMaterialOverlap overlap;
@@ -501,7 +544,7 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                     Real(det * abs(orient(parent.physical[0], parent.physical[1], parent.physical[2])) *
                          source.inverse_jacobian / 2);
                 for (std::size_t j = 0; j < 3; ++j) {
-                    overlap.target_coordinates[j] = rounded(vertices[j]);
+                    overlap.target_coordinates[j] = referencePoint(vertices[j]);
                     overlap.source_coordinates[j] = rounded(
                         affinePoint(source.coordinates, inversePoint(piece.image_in_parent, vertices[j])));
                 }
@@ -557,8 +600,9 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
         corners.level_set_values.push_back(req.isovalue + field.distanceAndNormal(x).first);
     }
     const auto topology = levelSetParentCornerTopologyKey(req, corners);
-    appendRegions(result, parent, wet, Side::Negative, topology, rule);
-    appendRegions(result, parent, dry, Side::Positive, topology, rule);
+    std::vector<std::uint64_t> dry_regions;
+    appendRegions(result, parent, wet, Side::Negative, topology, rule, field.regions);
+    appendRegions(result, parent, dry, Side::Positive, topology, rule, dry_regions);
     LocalIndex number = 0;
     for (const auto& segment : field.segments) {
         CutInterfaceFragment fragment;
@@ -580,12 +624,15 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
             req.isovalue;
         fragment.degeneracy =
             wet_fraction == 1 ? CutInterfaceDegeneracy::EdgeTouch : CutInterfaceDegeneracy::None;
-        const auto a = rounded(segment.a), b = rounded(segment.b);
+        const auto a = referencePoint(segment.a), b = referencePoint(segment.b);
         const Real dx = b[0] - a[0], dy = b[1] - a[1];
         fragment.measure = std::hypot(dx, dy);
         if (!(fragment.measure > 0))
             throw std::invalid_argument("unrepresentable planar material segment");
         fragment.normal = {dy / fragment.measure, -dx / fragment.measure, 0};
+        fragment.stable_id = cutInterfaceStableId(req.interface_marker, parent.global,
+                                                  fragment.local_fragment_index, req.source.value_revision);
+        field.surface_normals.emplace(fragment.stable_id, fragment.normal);
         fragment.vertices = {{a, a, req.isovalue}, {b, b, req.isovalue}};
         const auto midpoint = rounded(interpolate(segment.a, segment.b, Rational(1) / 2));
         fragment.quadrature_points.push_back({.point = midpoint,
@@ -600,6 +647,10 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 }
 
 } // namespace
+
+struct PlanarMaterialCut::Storage {
+    RepresentedDomain cells;
+};
 
 PlanarMaterialP1Transfer planarMaterialP1Transfer(const PlanarMaterialOverlap& overlap, int order,
                                                   const std::function<Real(const Point&)>& source_weight)
@@ -634,25 +685,41 @@ PlanarMaterialP1Transfer planarMaterialP1Transfer(const PlanarMaterialOverlap& o
     return block;
 }
 
-std::vector<PlanarMaterialTriangle> mapPlanarMaterialVertices(const LevelSetInterfaceDomain& accepted,
-                                                              const assembly::IMeshAccess& mesh,
-                                                              const PlanarMaterialPositionMap& map,
-                                                              std::span<const std::uint64_t> interface_edges)
+namespace
+{
+std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfaceDomain& accepted,
+                                                          const assembly::IMeshAccess& mesh,
+                                                          const PlanarMaterialPositionMap& map,
+                                                          const RepresentedDomain* represented)
 {
     if (!map || mesh.dimension() != 2 || accepted.request().frame != geometry::CutGeometryFrame::Reference ||
-        (mesh.parallelSize() > 1 && !mesh.globalEntityIdsAvailable()) ||
-        (!interface_edges.empty() && interface_edges.size() != accepted.fragments().size())) {
+        (mesh.parallelSize() > 1 && !mesh.globalEntityIdsAvailable())) {
         throw std::invalid_argument("invalid accepted planar material geometry or position map");
     }
+    const auto& req = accepted.request();
+    if (mesh.revisionTrackingAvailable() && (req.mesh_geometry_revision != mesh.geometryRevision() ||
+                                             req.mesh_topology_revision != mesh.topologyRevision() ||
+                                             req.ownership_revision != mesh.ownershipRevision()))
+        throw std::invalid_argument("stale accepted planar material mesh revision");
+    const auto is_owned = [&](const auto& item) {
+        if ((item.parent_cell_global_id != INVALID_GLOBAL_INDEX &&
+             item.parent_cell_global_id != mesh.getCellGlobalId(item.parent_cell)) ||
+            (item.owner_rank >= 0 && item.owner_rank != mesh.getCellOwnerRank(item.parent_cell)) ||
+            (mesh.parallelSize() > 1 &&
+             (item.parent_cell_global_id == INVALID_GLOBAL_INDEX || item.owner_rank < 0))) {
+            throw std::invalid_argument("accepted planar material has stale parent or ownership identity");
+        }
+        return mesh.isOwnedCell(item.parent_cell);
+    };
     std::map<MeshIndex, std::vector<Segment>> surfaces;
     for (std::size_t i = 0; i < accepted.fragments().size(); ++i) {
         const auto& f = accepted.fragments()[i];
-        if (!f.active() || !mesh.isOwnedCell(f.parent_cell))
+        if (!f.active() || !is_owned(f) || represented)
             continue;
         if (f.kind != CutInterfaceFragmentKind::Segment || f.vertices.size() != 2) {
             throw std::invalid_argument("planar material transport requires oriented segment sources");
         }
-        const auto id = interface_edges.empty() ? f.stable_id : interface_edges[i];
+        const auto id = f.stable_id;
         if (!id)
             throw std::invalid_argument("planar material source edge has no identity");
         surfaces[f.parent_cell].push_back(
@@ -660,7 +727,7 @@ std::vector<PlanarMaterialTriangle> mapPlanarMaterialVertices(const LevelSetInte
     }
     std::vector<PlanarMaterialTriangle> result;
     for (const auto& r : accepted.volumeRegions()) {
-        if (!r.active() || r.side != Side::Negative || !mesh.isOwnedCell(r.parent_cell))
+        if (!r.active() || r.side != Side::Negative || !is_owned(r))
             continue;
         std::vector<Point> nodes;
         mesh.getCellCoordinates(r.parent_cell, nodes);
@@ -668,7 +735,35 @@ std::vector<PlanarMaterialTriangle> mapPlanarMaterialVertices(const LevelSetInte
             throw std::invalid_argument("planar material source requires a fixed Triangle3 parent");
         }
         const auto physical = exactTriangle({nodes[0], nodes[1], nodes[2]});
-        const auto& surface = surfaces[r.parent_cell];
+        const auto* cell = represented ? &represented->at(r.parent_cell) : nullptr;
+        const auto& surface = cell ? cell->segments : surfaces[r.parent_cell];
+        std::vector<Triangle> triangles;
+        if (r.full_cell_equivalent) {
+            triangles.push_back(reference);
+        } else if (cell) {
+            for (std::size_t k = 0; k < cell->material.size(); ++k) {
+                if (cell->regions[k] != r.stable_id)
+                    continue;
+                const auto& p = cell->material[k];
+                for (std::size_t j = 1; j + 1 < p.size(); ++j) {
+                    if (orient(p[0], p[j], p[j + 1]) != 0)
+                        triangles.push_back({p[0], p[j], p[j + 1]});
+                }
+            }
+        } else {
+            for (const auto& simplex : r.reference_subcells) {
+                if (simplex.vertex_count != 3 || simplex.measure_scale != 1) {
+                    throw std::invalid_argument("planar material map requires unscaled reference triangles");
+                }
+                triangles.push_back(
+                    {exact(simplex.vertices[0]), exact(simplex.vertices[1]), exact(simplex.vertices[2])});
+            }
+        }
+        if (triangles.empty())
+            throw std::invalid_argument("planar material source region has no reference triangulation");
+        std::vector<Vertex> neighbors;
+        for (const auto& t : triangles)
+            neighbors.insert(neighbors.end(), t.begin(), t.end());
         std::map<Point, std::pair<Point, Point>> saved_vertices;
         LocalIndex source_simplex = 0;
         const auto append = [&](const Triangle& vertices, std::array<std::uint64_t, 3> tags) {
@@ -678,7 +773,7 @@ std::vector<PlanarMaterialTriangle> mapPlanarMaterialVertices(const LevelSetInte
             destination.source_simplex = source_simplex++;
             destination.interface_edges = tags;
             for (std::size_t j = 0; j < 3; ++j) {
-                const auto xi = rounded(vertices[j]);
+                const auto xi = referencePoint(vertices[j]);
                 auto [it, inserted] = saved_vertices.try_emplace(xi);
                 if (inserted) {
                     auto x = rounded(affinePoint(physical, vertices[j]));
@@ -692,7 +787,7 @@ std::vector<PlanarMaterialTriangle> mapPlanarMaterialVertices(const LevelSetInte
             result.push_back(destination);
         };
         const auto trace = [&](const Triangle& triangle) {
-            const auto edges = sourceEdges(triangle, surface);
+            const auto edges = sourceEdges(triangle, surface, neighbors);
             if (edges.size() == 3) {
                 append(triangle, {edges[0].id, edges[1].id, edges[2].id});
             } else {
@@ -702,21 +797,26 @@ std::vector<PlanarMaterialTriangle> mapPlanarMaterialVertices(const LevelSetInte
                     append({center, edge.a, edge.b}, {0, edge.id, 0});
             }
         };
-        if (r.full_cell_equivalent) {
-            trace(reference);
-        } else {
-            if (r.reference_subcells.empty()) {
-                throw std::invalid_argument("planar material source region has no reference triangulation");
-            }
-            for (const auto& simplex : r.reference_subcells) {
-                if (simplex.vertex_count != 3 || simplex.measure_scale != 1) {
-                    throw std::invalid_argument("planar material map requires unscaled reference triangles");
-                }
-                trace({exact(simplex.vertices[0]), exact(simplex.vertices[1]), exact(simplex.vertices[2])});
-            }
-        }
+        for (const auto& triangle : triangles)
+            trace(triangle);
     }
     return result;
+}
+} // namespace
+
+std::vector<PlanarMaterialTriangle> mapPlanarMaterialVertices(const LevelSetInterfaceDomain& accepted,
+                                                              const assembly::IMeshAccess& mesh,
+                                                              const PlanarMaterialPositionMap& map)
+{
+    if (accepted.request().implicit_quadrature_backend == "PlanarMaterial")
+        throw std::invalid_argument("use the carried cut to trace its exact material geometry");
+    return traceMaterialVertices(accepted, mesh, map, nullptr);
+}
+
+std::vector<PlanarMaterialTriangle> PlanarMaterialCut::mapVertices(const assembly::IMeshAccess& mesh,
+                                                                   const PlanarMaterialPositionMap& map) const
+{
+    return traceMaterialVertices(domain, mesh, map, &geometry_->cells);
 }
 
 PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
@@ -744,7 +844,7 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
         throw std::invalid_argument(
             "invalid planar material cut request, fixed background, or global identities");
     }
-    PlanarMaterialCut result{LevelSetInterfaceDomain(request), {}, {}, {}};
+    PlanarMaterialCut result(request);
     std::vector<const PlanarMaterialTriangle*> ordered;
     for (const auto& t : trajectories)
         ordered.push_back(&t);
@@ -774,7 +874,8 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
             throw std::invalid_argument("singular planar background triangle");
         }
         parents.push_back({static_cast<MeshIndex>(cell), mesh.getCellGlobalId(cell),
-                           mesh.getCellOwnerRank(cell), physical, coords[0][2], Bounds(vertices)});
+                           mesh.getCellOwnerRank(cell), mesh.isOwnedCell(cell), physical, coords[0][2],
+                           Bounds(vertices)});
     });
     std::sort(parents.begin(), parents.end(), [](const Parent& a, const Parent& b) {
         return std::tie(a.bounds.xmin, a.global) < std::tie(b.bounds.xmin, b.global);
@@ -785,7 +886,8 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
               [&](auto a, auto b) { return sources[a].bounds.xmin < sources[b].bounds.xmin; });
     const auto rule = quadrature::QuadratureFactory::create_pinned(
         ElementType::Triangle3, std::max(1, request.resolvedClippedVolumeQuadratureOrder()));
-    auto represented = std::make_shared<RepresentedDomain>();
+    auto represented = std::make_shared<PlanarMaterialCut::Storage>();
+    result.geometry_ = represented;
     std::set<std::size_t> candidates;
     std::size_t next = 0;
     for (const auto& parent : parents) {
@@ -793,14 +895,19 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
             candidates.insert(by_x[next++]);
         }
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
-        appendCell(result, (*represented)[parent.local], parent, sources, candidates, *rule);
+        appendCell(result, represented->cells[parent.local], parent, sources, candidates, *rule);
     }
     result.evaluator.value = [represented, iso = request.isovalue](GlobalIndex cell, const Point& xi,
                                                                    const auto&) {
-        return iso + represented->at(static_cast<MeshIndex>(cell)).distanceAndNormal(xi).first;
+        return iso + represented->cells.at(static_cast<MeshIndex>(cell)).distanceAndNormal(xi).first;
     };
-    result.evaluator.reference_gradient = [represented](GlobalIndex cell, const Point& xi, const auto&) {
-        return represented->at(static_cast<MeshIndex>(cell)).distanceAndNormal(xi).second;
+    result.evaluator.reference_gradient = [represented](GlobalIndex cell, const Point& xi,
+                                                        const auto& provenance) {
+        const auto& field = represented->cells.at(static_cast<MeshIndex>(cell));
+        const auto n = field.surface_normals.find(provenance.source_stable_id);
+        if (n != field.surface_normals.end())
+            return n->second;
+        return field.distanceAndNormal(xi).second;
     };
     return result;
 }

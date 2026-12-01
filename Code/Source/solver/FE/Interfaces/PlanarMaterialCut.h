@@ -60,28 +60,42 @@ struct PlanarMaterialP1Transfer {
 planarMaterialP1Transfer(const PlanarMaterialOverlap& overlap, int quadrature_order,
                          const std::function<Real(const std::array<Real, 3>&)>& source_weight = {});
 
-struct PlanarMaterialCut {
-    LevelSetInterfaceDomain domain;
-    LevelSetGeometryScalarEvaluator evaluator;
-    std::vector<PlanarMaterialOverlap> overlaps;
-    /// Material edge identity in domain.fragments() order. Multiple receiving
-    /// parents or exposed intervals may refer to the same incoming edge.
-    std::vector<std::uint64_t> interface_edges;
-};
-
 using PlanarMaterialPositionMap = std::function<std::array<Real, 3>(
     const CutInterfaceVolumeRegion&, const std::array<Real, 3>& source_coordinate,
     const std::array<Real, 3>& departure)>;
 
+class PlanarMaterialCut
+{
+  public:
+    LevelSetInterfaceDomain domain;
+    LevelSetGeometryScalarEvaluator evaluator;
+    /// Each target owner contributes its volume overlaps once to the transfer.
+    /// The domain and its evaluator also cover the locally visible ghost cells.
+    std::vector<PlanarMaterialOverlap> overlaps;
+    /// Material edge identity in domain.fragments() order. Multiple receiving
+    /// parents or exposed intervals may refer to the same incoming edge.
+    std::vector<std::uint64_t> interface_edges;
+
+    /// Trace from the retained cut, with its common physical vertices and exact face incidences.
+    [[nodiscard]] std::vector<PlanarMaterialTriangle> mapVertices(const assembly::IMeshAccess& mesh,
+                                                                  const PlanarMaterialPositionMap& map) const;
+
+  private:
+    struct Storage;
+    std::shared_ptr<const Storage> geometry_;
+    explicit PlanarMaterialCut(CutInterfaceDomainRequest r) : domain(std::move(r)) {}
+    friend PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest, const assembly::IMeshAccess&,
+                                                    std::span<const PlanarMaterialTriangle>);
+};
+
 /// Trace the vertices of each owned, accepted negative region with its own
-/// one-sided field. Supply a carried cut's interface_edges when advancing it;
-/// an initial nodal cut seeds those identities from its published fragments.
+/// one-sided field. An initial nodal cut seeds identities from its published
+/// fragments. For subsequent updates use PlanarMaterialCut::mapVertices.
 /// Each returned source simplex has a unique key across owners and contains
 /// the physical and parent data needed by a receiving rank.
 [[nodiscard]] std::vector<PlanarMaterialTriangle>
 mapPlanarMaterialVertices(const LevelSetInterfaceDomain& accepted, const assembly::IMeshAccess& mesh,
-                          const PlanarMaterialPositionMap& map,
-                          std::span<const std::uint64_t> interface_edges = {});
+                          const PlanarMaterialPositionMap& map);
 
 /// Intersect the images with each locally visible fixed Triangle3 parent,
 /// forming both phase regions and the exposed oriented interface. Input
