@@ -16,6 +16,7 @@
 #include "Core/Types.h"
 #include "Interfaces/CopyOnWriteVector.h"
 #include "Geometry/CutQuadrature.h"
+#include "Quadrature/SymmetricTriangleQuadrature.h"
 
 #include <algorithm>
 #include <array>
@@ -423,6 +424,69 @@ private:
     std::unordered_map<int, std::string> marker_to_key_{};
 };
 
+/// A triangle rule as barycentric points and weight fractions that sum to one.
+struct PlanarTriangleRule {
+    int order{0};
+    std::vector<std::array<Real, 3>> barycentric{};
+    std::vector<Real> weight_fraction{};
+};
+
+/// Highest degree of the planar polygon interface rule.
+inline constexpr int kMaximumPlanarPolygonInterfaceOrder =
+    quadrature::SymmetricTriangleQuadrature::max_order();
+
+/// The rule applied to each fan triangle of a planar polygon interface fragment
+/// for degree `order` (2 .. kMaximumPlanarPolygonInterfaceOrder): degree 2 is the
+/// three interior points (2/3, 1/6, 1/6); a higher degree is the tabulated
+/// symmetric rule of the lowest degree at or above it whose weights are all
+/// positive.  Returns nullptr when no such rule exists.
+[[nodiscard]] inline const PlanarTriangleRule* planarPolygonTriangleRule(int order)
+{
+    static const std::vector<PlanarTriangleRule> rules = [] {
+        std::vector<PlanarTriangleRule> table(
+            static_cast<std::size_t>(kMaximumPlanarPolygonInterfaceOrder) + 1u);
+        for (int degree = 2; degree <= kMaximumPlanarPolygonInterfaceOrder; ++degree) {
+            auto& rule = table[static_cast<std::size_t>(degree)];
+            if (degree == 2) {
+                rule.order = 2;
+                rule.barycentric = {
+                    {{Real{2.0} / Real{3.0}, Real{1.0} / Real{6.0}, Real{1.0} / Real{6.0}}},
+                    {{Real{1.0} / Real{6.0}, Real{2.0} / Real{3.0}, Real{1.0} / Real{6.0}}},
+                    {{Real{1.0} / Real{6.0}, Real{1.0} / Real{6.0}, Real{2.0} / Real{3.0}}},
+                };
+                rule.weight_fraction.assign(3u, Real{1.0} / Real{3.0});
+                continue;
+            }
+            for (int candidate = degree; candidate <= kMaximumPlanarPolygonInterfaceOrder; ++candidate) {
+                const quadrature::SymmetricTriangleQuadrature reference(candidate);
+                const auto& weights = reference.weights();
+                if (std::any_of(weights.begin(), weights.end(),
+                                [](Real w) { return !(w > Real{0.0}); })) {
+                    continue;
+                }
+                rule.order = reference.order();
+                Real total = Real{0.0};
+                for (const Real w : weights) {
+                    total += w;
+                }
+                for (std::size_t q = 0; q < reference.num_points(); ++q) {
+                    const auto xi = reference.point(q);
+                    rule.barycentric.push_back(
+                        {{Real{1.0} - xi[0] - xi[1], xi[0], xi[1]}});
+                    rule.weight_fraction.push_back(weights[q] / total);
+                }
+                break;
+            }
+        }
+        return table;
+    }();
+    if (order < 2 || order > kMaximumPlanarPolygonInterfaceOrder) {
+        return nullptr;
+    }
+    const auto& rule = rules[static_cast<std::size_t>(order)];
+    return rule.barycentric.empty() ? nullptr : &rule;
+}
+
 struct CutInterfaceVertex {
     std::array<Real, 3> point{{0.0, 0.0, 0.0}};
     std::array<Real, 3> parent_coordinate{{0.0, 0.0, 0.0}};
@@ -718,8 +782,9 @@ struct CutInterfaceFragment {
             return quadraturePointCount();
         }
         if (kind == CutInterfaceFragmentKind::Polygon) {
-            return quadrature_order == 2 && vertices.size() >= 3u
-                       ? 3u * (vertices.size() - 2u)
+            const auto* triangle_rule = planarPolygonTriangleRule(quadrature_order);
+            return triangle_rule != nullptr && vertices.size() >= 3u
+                       ? triangle_rule->barycentric.size() * (vertices.size() - 2u)
                        : quadraturePointCount();
         }
         return quadrature_order <= 3 ? 2u : 3u;
@@ -730,7 +795,7 @@ struct CutInterfaceFragment {
         const bool has_stored_curved_quadrature =
             kind == CutInterfaceFragmentKind::CurvedPatch &&
             !quadrature_points.empty();
-        const bool supports_quadratic_planar_polygon =
+        const bool supports_planar_polygon_rule =
             kind == CutInterfaceFragmentKind::Polygon &&
             vertices.size() >= 3u &&
             std::isfinite(measure) &&
@@ -739,16 +804,12 @@ struct CutInterfaceFragment {
             (kind == CutInterfaceFragmentKind::Segment ||
              has_stored_curved_quadrature)
                 ? 5
-                : (supports_quadratic_planar_polygon
-                       ? 2
+                : (supports_planar_polygon_rule
+                       ? kMaximumPlanarPolygonInterfaceOrder
                        : (kind == CutInterfaceFragmentKind::CurvedPatch ? 0 : 1));
         const int requested_order = request.resolvedInterfaceQuadratureOrder();
         if (requested_order < 0) {
             throw std::invalid_argument("cut-interface quadrature order must be nonnegative");
-        }
-        if (kind == CutInterfaceFragmentKind::Polygon && requested_order > 2) {
-            throw std::invalid_argument(
-                "planar polygon cut-interface quadrature supports orders through two");
         }
         int quadrature_order = requested_order;
         if (request.achieved_interface_quadrature_order >= 0) {
@@ -765,8 +826,11 @@ struct CutInterfaceFragment {
             kind == CutInterfaceFragmentKind::Polygon && quadrature_order > 1;
         const bool can_generate_segment_quadrature =
             segment_high_order && vertices.size() >= 2u && measure > Real{0.0};
+        const PlanarTriangleRule* planar_triangle_rule =
+            planar_polygon_high_order ? planarPolygonTriangleRule(quadrature_order) : nullptr;
         const bool can_generate_planar_polygon_quadrature =
-            planar_polygon_high_order && supports_quadratic_planar_polygon;
+            planar_polygon_high_order && supports_planar_polygon_rule &&
+            planar_triangle_rule != nullptr;
         const bool use_stored_segment_quadrature =
             segment_high_order &&
             quadrature_points.size() >= requested_point_count;
@@ -806,7 +870,9 @@ struct CutInterfaceFragment {
                                       : (quadrature_order == 1
                                              ? "linear-level-set-interface"
                                              : (kind == CutInterfaceFragmentKind::Polygon
-                                                    ? "quadratic-planar-polygon-level-set-interface"
+                                                    ? (quadrature_order == 2
+                                                           ? "quadratic-planar-polygon-level-set-interface"
+                                                           : "symmetric-planar-polygon-level-set-interface")
                                                     : "gauss-segment-level-set-interface")));
         // An explicitly supplied planar sample set, with no producer or vertices
         // from which to regenerate it, is independent of the scalar coefficients.
@@ -861,13 +927,12 @@ struct CutInterfaceFragment {
         rule.curved_geometry =
             kind == CutInterfaceFragmentKind::CurvedPatch ||
             use_stored_segment_quadrature;
-        if (kind == CutInterfaceFragmentKind::Polygon && quadrature_order == 2) {
-            constexpr std::array<std::array<Real, 3>, 3> barycentric{{
-                {{Real{2.0} / Real{3.0}, Real{1.0} / Real{6.0}, Real{1.0} / Real{6.0}}},
-                {{Real{1.0} / Real{6.0}, Real{2.0} / Real{3.0}, Real{1.0} / Real{6.0}}},
-                {{Real{1.0} / Real{6.0}, Real{1.0} / Real{6.0}, Real{2.0} / Real{3.0}}},
-            }};
-            const std::size_t expected_point_count = 3u * (vertices.size() - 2u);
+        if (kind == CutInterfaceFragmentKind::Polygon && planar_triangle_rule != nullptr) {
+            // Fan triangles of the planar polygon, each with the triangle rule
+            // of the requested degree.
+            const auto& barycentric = planar_triangle_rule->barycentric;
+            const std::size_t expected_point_count =
+                barycentric.size() * (vertices.size() - 2u);
             rule.points.reserve(expected_point_count);
             Real fan_measure = Real{0.0};
             for (std::size_t i = 1u; i + 1u < vertices.size(); ++i) {
@@ -891,7 +956,8 @@ struct CutInterfaceFragment {
                     continue;
                 }
                 fan_measure += triangle_measure;
-                for (const auto& lambda : barycentric) {
+                for (std::size_t q = 0u; q < barycentric.size(); ++q) {
+                    const auto& lambda = barycentric[q];
                     geometry::CutQuadraturePoint qp;
                     for (std::size_t component = 0u; component < 3u; ++component) {
                         qp.point[component] = lambda[0] * a.point[component] +
@@ -903,7 +969,10 @@ struct CutInterfaceFragment {
                             lambda[2] * c.parent_coordinate[component];
                     }
                     qp.normal = normal;
-                    qp.weight = triangle_measure / Real{3.0};
+                    // Equal thirds divide, so the degree-2 weights keep their bits.
+                    qp.weight = planar_triangle_rule->weight_fraction[q] == Real{1.0} / Real{3.0}
+                                    ? triangle_measure / Real{3.0}
+                                    : triangle_measure * planar_triangle_rule->weight_fraction[q];
                     qp.reference_measure_factor = Real{2.0} * triangle_measure;
                     rule.points.push_back(qp);
                 }

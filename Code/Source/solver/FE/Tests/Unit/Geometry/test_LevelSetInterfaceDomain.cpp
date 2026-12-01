@@ -1,5 +1,6 @@
 #include "Interfaces/LevelSetInterfaceDomain.h"
 #include "Interfaces/LevelSetInterfaceBuilder.h"
+#include "Quadrature/TriangleQuadrature.h"
 
 #include <gtest/gtest.h>
 
@@ -1032,13 +1033,126 @@ TEST(LevelSetInterfaceDomain, PlanarPolygonQuadraticRuleIntegratesTetrahedralCut
                 std::sqrt(2.0) / 4.0,
                 1.0e-14);
 
+    // The backend's achieved order limits the rule; the request is recorded.
+    CutInterfaceDomainRequest limited_order_request = quad_request;
+    limited_order_request.interface_quadrature_order = 3;
+    limited_order_request.achieved_interface_quadrature_order = 2;
+    LevelSetInterfaceDomain limited_order_domain(limited_order_request);
+    appendLinearLevelSetCellCut3D(limited_order_domain, quad_input);
+    const auto limited_order_rules = limited_order_domain.interfaceQuadratureRules();
+    ASSERT_EQ(limited_order_rules.size(), 1u);
+    EXPECT_EQ(limited_order_rules.front().exact_polynomial_order, 2);
+    EXPECT_EQ(limited_order_rules.front().provenance.requested_quadrature_order, 3);
+    EXPECT_EQ(limited_order_rules.front().provenance.achieved_quadrature_order, 2);
+
     CutInterfaceDomainRequest unsupported_order_request = quad_request;
-    unsupported_order_request.interface_quadrature_order = 3;
-    unsupported_order_request.achieved_interface_quadrature_order = 2;
+    unsupported_order_request.interface_quadrature_order =
+        interfaces::kMaximumPlanarPolygonInterfaceOrder + 1;
     LevelSetInterfaceDomain unsupported_order_domain(unsupported_order_request);
     appendLinearLevelSetCellCut3D(unsupported_order_domain, quad_input);
     EXPECT_THROW(unsupported_order_domain.interfaceQuadratureRules(),
                  std::invalid_argument);
+}
+
+TEST(LevelSetInterfaceDomain, PlanarPolygonRuleIsExactToTheRequestedDegree)
+{
+    // A convex pentagon in a tilted plane; its parent coordinates are an affine
+    // image of the points.
+    const std::array<Real, 3> origin{{0.2, -0.1, 0.3}};
+    const std::array<Real, 3> e1{{0.8, 0.0, 0.6}};
+    const std::array<Real, 3> e2{{0.0, 1.0, 0.0}};
+    const std::vector<std::array<Real, 2>> planar{
+        {{0.0, 0.0}}, {{1.0, 0.0}}, {{1.3, 0.7}}, {{0.6, 1.2}}, {{-0.2, 0.6}}};
+    const auto lift = [&](const std::array<Real, 2>& uv) {
+        std::array<Real, 3> x{};
+        for (std::size_t c = 0; c < 3u; ++c) {
+            x[c] = origin[c] + uv[0] * e1[c] + uv[1] * e2[c];
+        }
+        return x;
+    };
+
+    // Reference integrals over the same fan with a 121-point rule exact to degree 20.
+    const quadrature::TriangleQuadrature reference(20);
+    const auto referenceIntegral = [&](const std::array<int, 3>& power) {
+        Real total = 0.0;
+        for (std::size_t i = 1; i + 1 < planar.size(); ++i) {
+            const auto a = lift(planar[0]);
+            const auto b = lift(planar[i]);
+            const auto c = lift(planar[i + 1]);
+            // e1 and e2 are orthonormal, so the area is the planar area.
+            const Real area = 0.5 * std::abs((planar[i][0] - planar[0][0]) * (planar[i + 1][1] - planar[0][1]) -
+                                             (planar[i][1] - planar[0][1]) * (planar[i + 1][0] - planar[0][0]));
+            for (std::size_t q = 0; q < reference.num_points(); ++q) {
+                const auto xi = reference.point(q);
+                Real value = 1.0;
+                for (std::size_t d = 0; d < 3u; ++d) {
+                    const Real x = (1.0 - xi[0] - xi[1]) * a[d] + xi[0] * b[d] + xi[1] * c[d];
+                    value *= std::pow(x, power[d]);
+                }
+                total += 2.0 * area * reference.weight(q) * value;
+            }
+        }
+        return total;
+    };
+
+    Real polygon_area = 0.0;
+    for (std::size_t i = 0; i < planar.size(); ++i) {
+        const auto& p = planar[i];
+        const auto& q = planar[(i + 1) % planar.size()];
+        polygon_area += 0.5 * (p[0] * q[1] - q[0] * p[1]);
+    }
+
+    for (const int order : {3, 4, 6, 10}) {
+        SCOPED_TRACE(order);
+        CutInterfaceDomainRequest request;
+        request.source = LevelSetInterfaceSource::fromEvaluator("planar-polygon-degree");
+        request.interface_marker = 192;
+        request.interface_quadrature_order = order;
+
+        CutInterfaceFragment fragment;
+        fragment.kind = CutInterfaceFragmentKind::Polygon;
+        fragment.parent_cell = 4;
+        fragment.measure = polygon_area;
+        fragment.normal = {{-0.6, 0.0, 0.8}};
+        for (const auto& uv : planar) {
+            const auto x = lift(uv);
+            fragment.vertices.push_back(CutInterfaceVertex{
+                .point = x,
+                .parent_coordinate = {{2.0 * x[0] + 1.0, 2.0 * x[1], 2.0 * x[2] - 1.0}}});
+        }
+
+        LevelSetInterfaceDomain domain(request);
+        domain.addFragment(std::move(fragment));
+        const auto rules = domain.interfaceQuadratureRules();
+        ASSERT_EQ(rules.size(), 1u);
+        const auto& rule = rules.front();
+        EXPECT_EQ(rule.exact_polynomial_order, order);
+        EXPECT_NEAR(integrateWeight(rule), polygon_area, 1.0e-14);
+        for (const auto& point : rule.points) {
+            EXPECT_GT(point.weight, 0.0);
+            for (std::size_t d = 0; d < 3u; ++d) {
+                const Real expected_parent = d == 0 ? 2.0 * point.point[0] + 1.0
+                                                    : (d == 1 ? 2.0 * point.point[1]
+                                                              : 2.0 * point.point[2] - 1.0);
+                EXPECT_NEAR(point.parent_coordinate[d], expected_parent, 1.0e-13);
+            }
+        }
+
+        for (int px = 0; px <= order; ++px) {
+            for (int py = 0; px + py <= order; ++py) {
+                for (int pz = 0; px + py + pz <= order; ++pz) {
+                    Real integral = 0.0;
+                    for (const auto& point : rule.points) {
+                        integral += point.weight * std::pow(point.point[0], px) *
+                                    std::pow(point.point[1], py) * std::pow(point.point[2], pz);
+                    }
+                    const Real expected = referenceIntegral({{px, py, pz}});
+                    EXPECT_NEAR(integral, expected, 1.0e-12 * std::max<Real>(1.0, std::abs(expected)))
+                        << "x^" << px << " y^" << py << " z^" << pz;
+                }
+            }
+        }
+    }
 }
 
 TEST(LevelSetInterfaceDomain,

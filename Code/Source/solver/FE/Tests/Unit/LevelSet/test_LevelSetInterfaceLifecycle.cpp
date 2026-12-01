@@ -6043,7 +6043,8 @@ TEST(LevelSetInterfaceLifecycle, BackendCapabilityReportsMilestoneContract)
             3,
             FE::ElementType::Tetra4);
     EXPECT_TRUE(linear_tet.supports_element_type);
-    EXPECT_EQ(linear_tet.maximum_reported_interface_order, 2);
+    EXPECT_EQ(linear_tet.maximum_reported_interface_order,
+              FE::interfaces::kMaximumPlanarPolygonInterfaceOrder);
     EXPECT_EQ(linear_tet.maximum_reported_volume_order,
               FE::interfaces::kMaximumSimplexSubdivisionCutVolumeOrder);
 
@@ -6309,7 +6310,7 @@ TEST(LevelSetInterfaceLifecycle, BackendCapabilityCoversAllElementFamilies)
                       supported ? max_volume_order : -1);
             EXPECT_EQ(driver.achievedInterfaceQuadratureOrder(
                           mesh_dimension, type, request),
-                      supported ? max_interface_order : -1);
+                      supported ? std::min(max_interface_order, request.interface_quadrature_order) : -1);
             EXPECT_EQ(driver.achievedVolumeQuadratureOrder(
                           mesh_dimension, type, request),
                       supported ? std::min(max_volume_order, request.volume_quadrature_order) : -1);
@@ -6326,7 +6327,7 @@ TEST(LevelSetInterfaceLifecycle, BackendCapabilityCoversAllElementFamilies)
                       3,
                       expected.type,
                       expected.linear_3d,
-                      2,
+                      FE::interfaces::kMaximumPlanarPolygonInterfaceOrder,
                       FE::interfaces::kMaximumSimplexSubdivisionCutVolumeOrder);
         check_backend(level_set::ImplicitCutQuadratureBackend::SayeHyperrectangle,
                       2,

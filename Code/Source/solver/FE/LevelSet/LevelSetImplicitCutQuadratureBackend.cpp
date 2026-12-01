@@ -8005,8 +8005,10 @@ implicitCutQuadratureBackendCapability(ImplicitCutQuadratureBackend backend,
             capability.maximum_reported_volume_order = -1;
             return capability;
         }
+        // The linear cutters emit straight segments (2D) and planar polygons
+        // (3D); the polygon rule fans them into triangles of the requested degree.
         capability.maximum_reported_interface_order =
-            mesh_dimension == 2 ? 5 : 2;
+            mesh_dimension == 2 ? 5 : interfaces::kMaximumPlanarPolygonInterfaceOrder;
         // The linear cutters integrate their simplices with rules of the
         // requested degree.
         capability.maximum_reported_volume_order =
