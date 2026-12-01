@@ -1702,7 +1702,9 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
           request.level_set_field_name + "' domain_id='" + request.domain_id +
           "' active_side=" + activeSideName(request.active_side) +
           " isovalue=" + std::to_string(request.isovalue) +
-          " has zero retained active volume after generated cut-volume pruning.");
+          (result.domain.hasExactMaterialGeometry()
+               ? " has zero represented active material volume."
+               : " has zero retained active volume after generated cut-volume pruning."));
     }
     const auto topology_key = cutContextTopologyKey(result.domain);
     const auto& domain_request = result.domain.request();
@@ -2752,7 +2754,10 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
             .value("active_raw_volume_regions", global_raw_active_volume_regions)
             .value("active_pruned_volume_regions", global_pruned_volume_regions)
             .value("active_pruned_volume", global_pruned_volume)
-            .value("generated_volume_prune_min_fraction", svmp::FE::assembly::CutIntegrationContext:: minGeneratedCutVolumeFraction())
+            .value("generated_volume_prune_min_fraction",
+                   result.domain.hasExactMaterialGeometry()
+                       ? svmp::FE::Real{0}
+                       : snapshot_policy.minimum_retained_volume_fraction)
             .text("generated_pruned_volume_scope", "summed_rank_local_including_ghost_cells")
             .value("generated_pruned_volume_rules", global_generated_pruned_volume_rules)
             .value("generated_pruned_volume", global_generated_pruned_volume)
