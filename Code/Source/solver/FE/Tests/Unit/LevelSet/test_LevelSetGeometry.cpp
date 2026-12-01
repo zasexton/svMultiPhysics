@@ -756,10 +756,19 @@ TEST(CutGeometry, OrdinaryRefreshInstallsCarriedMaterialAndRestoresTheAcceptedGe
     const auto from = G.service()->captureMaterialSource("material");
     EXPECT_EQ(from, carried);
     for (const Real dx : {.1, -.05}) {
-        const auto stage = G.service()->stageMaterialDisplacement(*from, [&](const auto&) {
+        const auto move = [&](const auto&) {
             const std::array<Real, 3> displacement{dx, 0, 0};
             return interfaces::PlanarTriangleCoordinates{displacement, displacement, displacement};
-        });
+        };
+        const auto images = from->mapP1Displacement(system.meshAccess(), move);
+        if (dx < 0) {
+            auto foreign = images;
+            ++foreign.front().source_region;
+            EXPECT_THROW((void)G.service()->stageMaterialImages(*from, foreign), std::invalid_argument);
+            EXPECT_THROW((void)G.service()->stageMaterialImages(*from, {}), std::invalid_argument);
+        }
+        const auto stage = dx > 0 ? G.service()->stageMaterialDisplacement(*from, move)
+                                  : G.service()->stageMaterialImages(*from, images);
         (void)G.refresh();
         EXPECT_EQ(G.service()->captureMaterialSource("material"), stage);
         const auto installed = system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0);

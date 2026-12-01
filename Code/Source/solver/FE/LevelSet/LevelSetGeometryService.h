@@ -615,6 +615,12 @@ public:
   stageMaterialDisplacement(const interfaces::PlanarMaterialCut& accepted,
                             const interfaces::PlanarMaterialP1Displacement& displacement);
 
+  /// Stage locally owned affine triangles traced from this source geometry.
+  /// This also accepts a corrected trial or the continuation of a solved stage.
+  [[nodiscard]] std::shared_ptr<const interfaces::PlanarMaterialCut>
+  stageMaterialImages(const interfaces::PlanarMaterialCut& source,
+                      std::span<const interfaces::PlanarMaterialTriangle> images);
+
   /// refreshActiveCutIntegrationContextCached with the run's requests.
   ActiveCutContextRefreshReport refreshCached(
       svmp::FE::backends::GenericVector& solution,
