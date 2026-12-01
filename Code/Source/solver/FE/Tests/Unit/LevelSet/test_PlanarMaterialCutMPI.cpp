@@ -118,8 +118,8 @@ TEST(PlanarMaterialCutMPI, EvaluatesMigratingAffineTrajectoryWithoutSourceHalo)
     const auto mesh = twoTriangles(false, 0, 2.);
     assembly::MeshAccess access(*mesh);
     std::vector<PlanarMaterialTriangle> images;
+    ASSERT_FALSE(systems::collectiveAnyTrue(access.numCells() != 1, comm));
     const auto gid = access.getCellGlobalId(0);
-    EXPECT_EQ(access.numCells(), 1);
     if (gid == 0) {
         auto& t = images.emplace_back();
         t.source_parent_global_id = 0;
@@ -138,7 +138,8 @@ TEST(PlanarMaterialCutMPI, EvaluatesMigratingAffineTrajectoryWithoutSourceHalo)
     Real old_area = 0, new_area = 0;
     for (const auto& [rule, points] : rules) {
         EXPECT_EQ(rule.provenance.parent_entity_global_id, 1);
-        for (std::size_t q = 0; q < points.size(); ++q) {
+        EXPECT_EQ(rule.points.size(), points.size());
+        for (std::size_t q = 0; q < std::min(points.size(), rule.points.size()); ++q) {
             const auto& p = points[q];
             EXPECT_NEAR(p.new_weight, 2 * rule.points[q].weight, 1e-14);
             EXPECT_EQ(p.source_parent_global_id, 0);
@@ -199,12 +200,15 @@ void checkGhostTrajectory(bool reversed)
     EXPECT_EQ(owned.size(), comm.rank() == 0 ? 1u : 0u);
     EXPECT_EQ(cut.overlaps.size(), comm.rank() == 0 ? 2u : 0u);
     const auto visible = cut.trajectoryQuadrature(.5, .5, PlanarMaterialTrajectoryScope::LocallyVisible);
-    ASSERT_EQ(visible.size(), 1u);
+    ASSERT_FALSE(systems::collectiveAnyTrue(visible.size() != 1u, comm))
+        << "rank " << comm.rank() << " saw " << visible.size() << " visible rules";
     const auto& [rule, points] = visible.front();
     EXPECT_EQ(rule.provenance.owner_rank, 0);
     std::vector<Point> corners;
     access.getCellCoordinates(rule.provenance.parent_entity, corners);
-    ASSERT_EQ(corners.size(), 3u);
+    ASSERT_FALSE(systems::collectiveAnyTrue(corners.size() != 3u, comm))
+        << "rank " << comm.rank() << " saw " << corners.size() << " parent corners";
+    ASSERT_FALSE(systems::collectiveAnyTrue(rule.points.size() != points.size(), comm));
     Real area = 0, integrated_gradient = 0;
     for (std::size_t q = 0; q < points.size(); ++q) {
         const auto& xi = rule.points[q].parent_coordinate;
