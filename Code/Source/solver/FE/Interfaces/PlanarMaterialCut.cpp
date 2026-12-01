@@ -766,6 +766,11 @@ struct PlanarMaterialCut::Storage {
     RepresentedDomain cells;
 };
 
+void PlanarMaterialTriangle::validate() const
+{
+    (void)Source{*this};
+}
+
 PlanarMaterialP1Transfer planarMaterialP1Transfer(const PlanarMaterialOverlap& overlap, int order,
                                                   const std::function<Real(const Point&)>& source_weight)
 {

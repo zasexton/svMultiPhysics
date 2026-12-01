@@ -31,6 +31,9 @@ struct PlanarMaterialTriangle {
     PlanarTriangleCoordinates departure{};
     PlanarTriangleCoordinates arrival{};
     std::array<std::uint64_t, 3> interface_edges{};
+    /// Reject a non-finite, collapsed or folded chart, including a trajectory
+    /// that leaves every visible target parent.
+    void validate() const;
 };
 
 /// A positive-area piece of a source image inside one fixed background

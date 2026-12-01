@@ -1211,6 +1211,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/SurfaceContactKernel.cpp
     Systems/SystemAssembly.cpp
     Systems/SystemCollectives.cpp
+    Systems/PlanarMaterialTransport.cpp
     Systems/SystemSetup.cpp
     Systems/TimeIntegrator.cpp
     Systems/BoundaryReductionService.cpp
