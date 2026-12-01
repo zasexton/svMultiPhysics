@@ -411,8 +411,10 @@ struct PhaseVolumes {
     generated.isovalue = options.isovalue;
     generated.tolerance = options.tolerance;
     generated.coefficient_classification_policy = options.coefficient_classification_policy;
+    // The common order sets every rule that is not given its own order.
     if (options.quadrature_order.has_value()) {
         generated.quadrature_order = *options.quadrature_order;
+        generated.volume_quadrature_order = *options.quadrature_order;
     }
     if (options.interface_quadrature_order.has_value()) {
         generated.interface_quadrature_order =

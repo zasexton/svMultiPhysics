@@ -103,6 +103,8 @@ struct ActiveCutVolumeRequest {
   ActiveCutVolumeRequestOrigin origin{ActiveCutVolumeRequestOrigin::Equation};
   int requested_interface_marker{-1};
   double isovalue{0.0};
+  /// Order of every cut rule (interface and cut volume) that is not given its
+  /// own order below.
   std::optional<int> quadrature_order{};
   std::optional<int> interface_quadrature_order{};
   std::optional<int> volume_quadrature_order{};

@@ -109,8 +109,10 @@ generatedInterfaceOptionsForActiveCut(
   options.domain_id = request.domain_id;
   options.requested_interface_marker = request.requested_interface_marker;
   options.isovalue = static_cast<svmp::FE::Real>(request.isovalue);
+  // The common order sets every rule that is not given its own order.
   if (request.quadrature_order.has_value()) {
     options.quadrature_order = *request.quadrature_order;
+    options.volume_quadrature_order = *request.quadrature_order;
   }
   if (request.interface_quadrature_order.has_value()) {
     options.interface_quadrature_order =
@@ -122,7 +124,8 @@ generatedInterfaceOptionsForActiveCut(
   if (!request.interface_quadrature_order.has_value() &&
       mesh_dimension == 2 &&
       options.interface_quadrature_order < 0) {
-    options.interface_quadrature_order = options.volume_quadrature_order;
+    options.interface_quadrature_order =
+        request.quadrature_order.value_or(options.volume_quadrature_order);
   }
   projectCommonCutOptions(options, request);
   options.aligned_zero_interface_parent_side =

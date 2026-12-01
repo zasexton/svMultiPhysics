@@ -211,6 +211,47 @@ TEST(LevelSetGeometry, CutVolumeRequestPolicyKeyIgnoresProvenance)
     EXPECT_FALSE(hasHighOrderGeneratedInterfaceGeometry({a}));
 }
 
+TEST(LevelSetGeometry, CommonCutOrderSetsEveryRuleWithoutItsOwnOrder)
+{
+    // The interface order the generated domain request resolves from the options.
+    const auto interfaceOrder = [](const LevelSetGeneratedInterfaceOptions& options) {
+        interfaces::CutInterfaceDomainRequest request{};
+        request.quadrature_order = options.quadrature_order;
+        request.interface_quadrature_order = options.interface_quadrature_order;
+        request.volume_quadrature_order = options.volume_quadrature_order;
+        return request.resolvedInterfaceQuadratureOrder();
+    };
+    for (const int dimension : {2, 3}) {
+        SCOPED_TRACE(dimension);
+        ActiveCutVolumeRequest request;
+        const auto defaults = generatedInterfaceOptionsForActiveCut(request, dimension);
+        for (const int order : {2, 4, 6}) {
+            request.quadrature_order = order;
+            const auto options = generatedInterfaceOptionsForActiveCut(request, dimension);
+            EXPECT_EQ(options.volume_quadrature_order, order);
+            EXPECT_EQ(interfaceOrder(options), order);
+        }
+
+        // An order given for one rule overrides the common order for that rule only.
+        request.quadrature_order = 4;
+        request.volume_quadrature_order = 3;
+        auto options = generatedInterfaceOptionsForActiveCut(request, dimension);
+        EXPECT_EQ(options.volume_quadrature_order, 3);
+        EXPECT_EQ(interfaceOrder(options), 4);
+        request.volume_quadrature_order.reset();
+        request.interface_quadrature_order = 5;
+        options = generatedInterfaceOptionsForActiveCut(request, dimension);
+        EXPECT_EQ(options.volume_quadrature_order, 4);
+        EXPECT_EQ(interfaceOrder(options), 5);
+
+        // Without a common order the defaults stand.
+        request = ActiveCutVolumeRequest{};
+        options = generatedInterfaceOptionsForActiveCut(request, dimension);
+        EXPECT_EQ(options.volume_quadrature_order, defaults.volume_quadrature_order);
+        EXPECT_EQ(interfaceOrder(options), interfaceOrder(defaults));
+    }
+}
+
 TEST(LevelSetGeometry, ScalarLevelSetFieldIsResolvedWithTheOwnersMessages)
 {
     GeometrySystem s;

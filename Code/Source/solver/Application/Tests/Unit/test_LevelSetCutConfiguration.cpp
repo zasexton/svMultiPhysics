@@ -547,11 +547,13 @@ TEST(LevelSetCutConfiguration,
     std::array<int, 3> expected_2d;
     std::array<int, 3> expected_3d;
   };
+  // The common order sets every rule without its own order (the volume rule,
+  // and in 2D the interface rule); -1 for a rule resolves to the common order.
   const std::array<Case, 7> cases{{
       {"omitted_omitted_omitted", std::nullopt, std::nullopt,
        std::nullopt, {1, 2, 2}, {1, -1, 2}},
       {"generic_5", 5, std::nullopt, std::nullopt,
-       {5, 2, 2}, {5, -1, 2}},
+       {5, 5, 5}, {5, -1, 5}},
       {"volume_6", std::nullopt, std::nullopt, 6,
        {1, 6, 6}, {1, -1, 6}},
       {"interface_negative_1", std::nullopt, -1, std::nullopt,
@@ -559,7 +561,7 @@ TEST(LevelSetCutConfiguration,
       {"interface_0", std::nullopt, 0, std::nullopt,
        {1, 0, 2}, {1, 0, 2}},
       {"generic_5_volume_negative_1", 5, std::nullopt, -1,
-       {5, -1, -1}, {5, -1, -1}},
+       {5, 5, -1}, {5, -1, -1}},
       {"generic_negative_1_specialized_2", -1, 2, 2,
        {-1, 2, 2}, {-1, 2, 2}},
   }};
