@@ -26,6 +26,7 @@
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #if SVMP_FE_WITH_MESH
+#include "Interfaces/PlanarMaterialCut.h"
 #include "LevelSet/LevelSetGeometryService.h"
 #include "Mesh/Core/MeshBase.h"
 #include "Mesh/Fields/MeshFields.h"
@@ -696,6 +697,70 @@ TEST(CutGeometry, CutPoissonWithARobinInclusionConvergesAtSecondOrder)
         }
         EXPECT_GT(std::log2(errors[0] / errors[1]), 1.6) << errors[0] << " " << errors[1];
     }
+}
+
+TEST(CutGeometry, OrdinaryRefreshInstallsCarriedMaterialAndRestoresTheAcceptedGeometry)
+{
+    auto base = std::make_shared<svmp::MeshBase>();
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    base->build_from_arrays(2, {0, 0, 1, 0, 0, 1}, {0, 3}, {0, 1, 2}, {tri});
+    base->finalize();
+    const auto mesh = svmp::create_mesh(std::move(base));
+    systems::FESystem system(mesh);
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    const auto phi = system.addField(systems::FieldSpec{
+        .name = "phi", .space = space, .source_kind = systems::FieldSourceKind::PrescribedData});
+    (void)system.addField(systems::FieldSpec{.name = "T", .space = space});
+    auto G = cutGeometry(system, *mesh, {.level_set_field_name = "phi", .domain_id = "material"});
+    const auto wet = G.side(CutVolumeSide::Negative);
+    (void)G.side(CutVolumeSide::Positive);
+    system.setup();
+    const std::array<Real, 3> phi_values{-1, -1, -1};
+    system.setPrescribedFieldCoefficients(phi, std::vector<Real>(phi_values.begin(), phi_values.end()));
+    (void)G.refresh();
+    const auto accepted = system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0);
+    auto req = accepted->interfaceDomain().request();
+    ++req.source.value_revision;
+    interfaces::PlanarMaterialTriangle patch;
+    patch.source_region = 7;
+    patch.source_parent_global_id = system.meshAccess().getCellGlobalId(0);
+    patch.source_coordinates = patch.departure = patch.arrival = {{{.2, 0, 0}, {.4, 0, 0}, {.3, .1, 0}}};
+    patch.interface_edges = {0, 41, 42};
+    const auto carried = std::make_shared<interfaces::PlanarMaterialCut>(
+        interfaces::buildPlanarMaterialCut(req, system.meshAccess(), {&patch, 1}));
+    auto transaction = G.service()->beginTransaction();
+    G.service()->setMaterialSource("material", carried);
+    const auto report = G.refresh();
+    const auto snapshot = system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0);
+    EXPECT_EQ(report.value_revision, req.source.value_revision);
+    EXPECT_EQ(snapshot->interfaceDomain().request().implicit_geometry_mode, "PlanarMaterial");
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume, .01, 1e-13);
+    const std::vector<forms::FormExpr> integral{forms::FormExpr::constant(1.).dx(wet.volume())};
+    std::vector<Real> solution(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0);
+    systems::SystemStateView view;
+    view.u = solution;
+    EXPECT_NEAR(systems::evaluateFunctionalForms(system, integral, view, systems::CollectiveCommunicator{})
+                    .at(0)
+                    .value,
+                .01, 1e-13);
+    (void)G.refresh();
+    EXPECT_EQ(system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0), snapshot);
+    patch.arrival[2][1] = .15;
+    const auto stale = std::make_shared<interfaces::PlanarMaterialCut>(
+        interfaces::buildPlanarMaterialCut(req, system.meshAccess(), {&patch, 1}));
+    EXPECT_THROW(G.service()->setMaterialSource("material", stale), std::invalid_argument);
+    transaction->rollback();
+    (void)G.refresh();
+    EXPECT_EQ(system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0), accepted);
+    EXPECT_NEAR(accepted->ledger().owned_unpruned_negative_physical_volume, .5, 1e-13);
+    auto mismatched_trial = G.service()->beginTransaction();
+    ++req.quadrature_policy_key;
+    const auto mismatched = std::make_shared<interfaces::PlanarMaterialCut>(
+        interfaces::buildPlanarMaterialCut(req, system.meshAccess(), {&patch, 1}));
+    G.service()->setMaterialSource("material", mismatched);
+    EXPECT_ANY_THROW((void)G.refresh());
+    mismatched_trial->rollback();
+    EXPECT_EQ(system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0), accepted);
 }
 
 // The cut of the trace-multiplier test I3 (a circle of radius 1/2 in the

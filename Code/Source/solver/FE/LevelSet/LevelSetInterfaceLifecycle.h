@@ -18,6 +18,8 @@
 #include <span>
 #include <string>
 
+namespace svmp::FE::interfaces { class PlanarMaterialCut; }
+
 namespace svmp::FE::level_set {
 
 enum class GeneratedInterfaceGeometryMode {
@@ -207,6 +209,8 @@ public:
 
     [[nodiscard]] std::uint64_t valueRevision() const noexcept { return value_revision_; }
     [[nodiscard]] LevelSetGeneratedInterfaceLifecycleStorage storage() const;
+    [[nodiscard]] std::shared_ptr<const interfaces::PlanarMaterialCut>
+    materialSource(const std::string& domain_id) const;
     void restoreValueRevision(std::uint64_t value_revision) noexcept;
 
     void beginTransaction();
@@ -217,6 +221,8 @@ public:
     }
 
 private:
+    friend class LevelSetGeometryService;
+    std::shared_ptr<const interfaces::PlanarMaterialCut>& materialSourceSlot(const std::string& domain_id);
     interfaces::GeneratedInterfaceMarkerRegistry marker_registry_;
     std::uint64_t value_revision_{0};
     std::unique_ptr<Cache> cache_;

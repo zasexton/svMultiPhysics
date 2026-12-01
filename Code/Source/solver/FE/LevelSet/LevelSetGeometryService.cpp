@@ -6,6 +6,7 @@
  */
 
 #include "LevelSet/LevelSetGeometryService.h"
+#include "Interfaces/PlanarMaterialCut.h"
 
 #include "Assembly/Assembler.h"
 #include "Assembly/CutGeometryMemoryReport.h"
@@ -1464,6 +1465,36 @@ void auditGhostLayers(
           .rootOnly());
 }
 
+// A cell evaluator caches its last field coefficients. Each snapshot worker
+// gets its own evaluator while retaining the backend selected for each rule.
+interfaces::LevelSetGeometryScalarEvaluator
+nodalSnapshotEvaluator(std::shared_ptr<LevelSetCellEvaluator> field)
+{
+  const auto linear = [](const geometry::CutQuadratureProvenance& p) {
+    const auto& backend = p.selected_implicit_quadrature_backend;
+    if (backend == "LinearCorner")
+      return true;
+    if (backend == "SayeHyperrectangle" || backend == "HighOrderSubcell")
+      return false;
+    throw std::runtime_error(
+        "Authoritative level-set geometry rule has an unsupported represented implicit backend '" + backend +
+        "'.");
+  };
+  interfaces::LevelSetGeometryScalarEvaluator scalar;
+  scalar.value = [field, linear](GlobalIndex cell, const std::array<Real, 3>& xi, const auto& p) {
+    return linear(p) ? field->evaluateLinearCornerValue(cell, xi) : field->evaluate(cell, xi).value;
+  };
+  scalar.reference_gradient = [field, linear](GlobalIndex cell, const std::array<Real, 3>& xi,
+                                              const auto& p) {
+    return linear(p) ? field->evaluateLinearCorner(cell, xi).reference_gradient
+                     : field->evaluate(cell, xi).reference_gradient;
+  };
+  scalar.make_concurrent_copy = [field]() {
+    return nodalSnapshotEvaluator(std::make_shared<LevelSetCellEvaluator>(*field));
+  };
+  return scalar;
+}
+
 } // namespace
 
 ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
@@ -1564,6 +1595,7 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
         reduceOutputTiming(local_backend_seconds, comm);
     auto& options = *options_storage;
     auto& result = *result_storage;
+    const auto material = lifecycle.materialSource(request.domain_id);
     // Generated cut data beyond the kept ghost layers is withheld before any
     // consumer reads the domain (see generatedCutNeedsEveryGhostLayer).
     const int kept_ghost_cut_layers =
@@ -1815,13 +1847,11 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
     // normal; each call copies the evaluator (it caches one cell).
     std::shared_ptr<const svmp::FE::level_set::LevelSetCellEvaluator>
         boundary_cell_evaluator;
-    if (request.geometry_mode !=
-        svmp::FE::level_set::GeneratedInterfaceGeometryMode::LinearCorner) {
-      boundary_cell_evaluator =
-          std::make_shared<svmp::FE::level_set::LevelSetCellEvaluator>(
-              svmp::FE::level_set::makeLevelSetCellEvaluator(
-                  *sim.fe_system, domain_request.source.field_id,
-                  fe_solution));
+    if (!material &&
+        request.geometry_mode != svmp::FE::level_set::GeneratedInterfaceGeometryMode::LinearCorner) {
+        boundary_cell_evaluator = std::make_shared<svmp::FE::level_set::LevelSetCellEvaluator>(
+            svmp::FE::level_set::makeLevelSetCellEvaluator(*sim.fe_system, domain_request.source.field_id,
+                                                           fe_solution));
     }
     std::vector<svmp::FE::interfaces::
                     GeneratedInterfaceBoundaryIntersectionDomain>
@@ -1839,8 +1869,9 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
       intersection_request.interface_marker = result.interface_marker;
       intersection_request.boundary_marker = boundary_marker;
       intersection_request.tolerance = domain_request.tolerance;
-      intersection_request.quadrature_order =
-          domain_request.resolvedInterfaceQuadratureOrder();
+      intersection_request.coefficient_classification_policy =
+          domain_request.coefficient_classification_policy;
+      intersection_request.quadrature_order = domain_request.resolvedInterfaceQuadratureOrder();
       intersection_request.frame = domain_request.frame;
       intersection_request.mesh_geometry_revision =
           domain_request.mesh_geometry_revision;
@@ -1960,8 +1991,9 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
             active_request.boundary_marker = boundary_marker;
             active_request.side = side;
             active_request.tolerance = domain_request.tolerance;
-            active_request.quadrature_order =
-                domain_request.resolvedInterfaceQuadratureOrder();
+            active_request.coefficient_classification_policy =
+                domain_request.coefficient_classification_policy;
+            active_request.quadrature_order = domain_request.resolvedInterfaceQuadratureOrder();
             active_request.frame = domain_request.frame;
             active_request.mesh_geometry_revision =
                 domain_request.mesh_geometry_revision;
@@ -2125,85 +2157,19 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
             std::move(positive_boundary));
         snapshot_contact_domains.push_back(std::move(intersection_domain));
     }
-    if (domain_request.source.kind !=
-            svmp::FE::interfaces::CutInterfaceSourceKind::Field ||
-        domain_request.source.field_id == svmp::FE::INVALID_FIELD_ID) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Authoritative level-set geometry snapshots currently require a registered scalar level-set field source.");
+    interfaces::LevelSetGeometryScalarEvaluator snapshot_scalar_evaluator;
+    if (material) {
+      snapshot_scalar_evaluator = material->evaluator;
+    } else {
+      if (domain_request.source.kind != interfaces::CutInterfaceSourceKind::Field ||
+          domain_request.source.field_id == INVALID_FIELD_ID) {
+        throw std::runtime_error(
+            "[svMultiPhysics::Application] Authoritative level-set geometry snapshots currently require a registered scalar level-set field source.");
+      }
+      snapshot_scalar_evaluator = nodalSnapshotEvaluator(
+          std::make_shared<LevelSetCellEvaluator>(makeLevelSetCellEvaluator(
+              *sim.fe_system, domain_request.source.field_id, fe_solution)));
     }
-    auto snapshot_cell_evaluator = std::make_shared<
-        svmp::FE::level_set::LevelSetCellEvaluator>(
-        svmp::FE::level_set::makeLevelSetCellEvaluator(
-            *sim.fe_system,
-            domain_request.source.field_id,
-            fe_solution));
-    // The snapshot's level-set evaluator; the cell evaluator caches the last
-    // cell's coefficients, so each snapshot thread gets its own copy.
-    const auto make_snapshot_scalar_evaluator =
-        [](std::shared_ptr<svmp::FE::level_set::LevelSetCellEvaluator>
-               snapshot_cell_evaluator) {
-          svmp::FE::interfaces::LevelSetGeometryScalarEvaluator
-              snapshot_scalar_evaluator;
-          snapshot_scalar_evaluator.value =
-              [snapshot_cell_evaluator](
-                  svmp::FE::GlobalIndex cell,
-                  const std::array<svmp::FE::Real, 3>& parent_coordinate,
-                  const svmp::FE::geometry::CutQuadratureProvenance& provenance) {
-                const bool linear_corner =
-                    provenance.selected_implicit_quadrature_backend ==
-                        "LinearCorner";
-                const bool high_order_implicit =
-                    provenance.selected_implicit_quadrature_backend ==
-                        "SayeHyperrectangle" ||
-                    provenance.selected_implicit_quadrature_backend ==
-                        "HighOrderSubcell";
-                if (!linear_corner && !high_order_implicit) {
-                  throw std::runtime_error(
-                      "Authoritative level-set geometry rule has an unsupported represented implicit backend '" +
-                      provenance.selected_implicit_quadrature_backend + "'.");
-                }
-                // evaluateLinearCornerValue() is evaluateLinearCorner().value
-                // bit for bit, without the gradient.
-                return linear_corner
-                    ? snapshot_cell_evaluator->evaluateLinearCornerValue(
-                          cell, parent_coordinate)
-                    : snapshot_cell_evaluator->evaluate(cell, parent_coordinate)
-                          .value;
-              };
-          snapshot_scalar_evaluator.reference_gradient =
-              [snapshot_cell_evaluator](
-                  svmp::FE::GlobalIndex cell,
-                  const std::array<svmp::FE::Real, 3>& parent_coordinate,
-                  const svmp::FE::geometry::CutQuadratureProvenance& provenance) {
-                const bool linear_corner =
-                    provenance.selected_implicit_quadrature_backend ==
-                        "LinearCorner";
-                const bool high_order_implicit =
-                    provenance.selected_implicit_quadrature_backend ==
-                        "SayeHyperrectangle" ||
-                    provenance.selected_implicit_quadrature_backend ==
-                        "HighOrderSubcell";
-                if (!linear_corner && !high_order_implicit) {
-                  throw std::runtime_error(
-                      "Authoritative level-set geometry rule has an unsupported represented implicit backend '" +
-                      provenance.selected_implicit_quadrature_backend + "'.");
-                }
-                const auto evaluation = linear_corner
-                    ? snapshot_cell_evaluator->evaluateLinearCorner(
-                          cell, parent_coordinate)
-                    : snapshot_cell_evaluator->evaluate(cell, parent_coordinate);
-                return evaluation.reference_gradient;
-              };
-          return snapshot_scalar_evaluator;
-        };
-    auto snapshot_scalar_evaluator =
-        make_snapshot_scalar_evaluator(snapshot_cell_evaluator);
-    snapshot_scalar_evaluator.make_concurrent_copy =
-        [snapshot_cell_evaluator, make_snapshot_scalar_evaluator]() {
-          return make_snapshot_scalar_evaluator(
-              std::make_shared<svmp::FE::level_set::LevelSetCellEvaluator>(
-                  *snapshot_cell_evaluator));
-        };
     const int snapshot_threads = svmp::FE::geometryThreadCount(
         sim.fe_system->assemblyThreadCount());
     svmp::FE::interfaces::LevelSetGeometrySnapshotPolicy snapshot_policy;
@@ -2376,20 +2342,17 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
             .request = &request,
             .snapshot = geometry_snapshot.get(),
         });
-    if (request.geometry_mode !=
-        svmp::FE::level_set::GeneratedInterfaceGeometryMode::LinearCorner) {
-      std::exception_ptr local_structure_failure;
-      try {
-        cell_structure_keys.push_back(cutStructureCellKeys(
-            *sim.fe_system, result.domain, domain_request.source.field_id,
-            fe_solution));
-        topology_bindings.back().cell_structure_keys =
-            &cell_structure_keys.back();
-      } catch (...) {
-        local_structure_failure = std::current_exception();
-      }
-      requireCollectivePhasePreparation(
-          local_structure_failure, comm, "active_cut_structure_keys");
+    if (!material &&
+        request.geometry_mode != svmp::FE::level_set::GeneratedInterfaceGeometryMode::LinearCorner) {
+        std::exception_ptr local_structure_failure;
+        try {
+            cell_structure_keys.push_back(cutStructureCellKeys(*sim.fe_system, result.domain,
+                                                               domain_request.source.field_id, fe_solution));
+            topology_bindings.back().cell_structure_keys = &cell_structure_keys.back();
+        } catch (...) {
+            local_structure_failure = std::current_exception();
+        }
+        requireCollectivePhasePreparation(local_structure_failure, comm, "active_cut_structure_keys");
     }
     // The context keeps only the classification of the inactive full-cell rules
     // too when no cut-volume kernel integrates over the inactive side.
@@ -2695,9 +2658,9 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
             .value("generated_interface_boundary_intersection_skipped_fragments", global_skipped_boundary_intersection_fragments)
             .value("generated_interface_boundary_intersection_qpoints", global_boundary_intersection_qpoints)
             .value("generated_interface_boundary_intersection_measure", global_boundary_intersection_measure)
-            .value("generated_interface_geometry", svmp::FE::level_set::generatedInterfaceGeometryModeName(options.geometry_mode))
-            .value("implicit_cut_quadrature_backend", svmp::FE::level_set::implicitCutQuadratureBackendName(options.implicit_cut_quadrature_backend))
-            .value("selected_implicit_cut_quadrature_backend_counts", formatImplicitCutBackendCounts(global_selected_backend_counts))
+            .value("generated_interface_geometry", material ? "PlanarMaterial" : svmp::FE::level_set::generatedInterfaceGeometryModeName(options.geometry_mode))
+            .value("implicit_cut_quadrature_backend", material ? "PlanarMaterial" : svmp::FE::level_set::implicitCutQuadratureBackendName(options.implicit_cut_quadrature_backend))
+            .value("selected_implicit_cut_quadrature_backend_counts", material ? "PlanarMaterial:" + std::to_string(global_cell_count) : formatImplicitCutBackendCounts(global_selected_backend_counts))
             .value("implicit_cut_backend_qualification_counts", formatImplicitCutBackendQualificationCounts(global_backend_qualification_counts))
             .value("required_implicit_cut_backend_qualification", (options.require_production_qualified_implicit_cut_backend ? "ProductionQualified" : "none"))
             .value("implicit_cut_backend_seconds", backend_timing.local)
@@ -4665,6 +4628,44 @@ void LevelSetGeometryService::trackTopology()
              std::string_view provenance) {
         topology_tracker_.observe(report, provenance);
       };
+}
+
+void LevelSetGeometryService::setMaterialSource(const std::string& domain_id,
+                                                std::shared_ptr<const interfaces::PlanarMaterialCut> source)
+{
+  if (!host_.fe_system)
+    throw std::invalid_argument("carried material requires a registered FE system");
+  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  std::shared_ptr<const interfaces::PlanarMaterialCut>* slot = nullptr;
+  std::array<std::uint64_t, 3> selection{};
+  std::exception_ptr failure;
+  try {
+    const auto it = std::find_if(requests_.begin(), requests_.end(),
+                                 [&](const auto& r) { return r.domain_id == domain_id; });
+    if (it == requests_.end())
+      throw std::invalid_argument("unknown carried material domain '" + domain_id + "'");
+    selection[0] = static_cast<std::uint64_t>(it - requests_.begin());
+    if (source) {
+      const auto& req = source->domain.request();
+      if (req.generated_domain_id != domain_id || req.source.value_revision == 0 ||
+          req.implicit_quadrature_backend != "PlanarMaterial")
+        throw std::invalid_argument("invalid carried material source for '" + domain_id + "'");
+      selection[1] = static_cast<std::uint64_t>(req.interface_marker);
+      selection[2] = req.source.value_revision;
+    }
+    slot = &lifecycle_.materialSourceSlot(domain_id);
+    if (*slot && source && *slot != source && (*slot)->domain.request().source.value_revision == selection[2])
+      throw std::invalid_argument("a changed carried material cut requires a new source value revision");
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  requireCollectivePhasePreparation(failure, comm, "select carried material domain");
+  if (!systems::collectiveCanonicalWordsAgree(selection, comm, "select carried material domain"))
+    throw std::invalid_argument("ranks selected different carried material domains or revisions");
+  if (globalAnyBool(*slot != source, comm)) {
+    *slot = std::move(source);
+    refresh_cache_.invalidateGeneratedState();
+  }
 }
 
 ActiveCutContextRefreshReport LevelSetGeometryService::refreshCached(

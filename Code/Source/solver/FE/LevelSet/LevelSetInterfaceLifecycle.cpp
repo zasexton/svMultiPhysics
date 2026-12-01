@@ -1,4 +1,5 @@
 #include "LevelSet/LevelSetInterfaceLifecycle.h"
+#include "Interfaces/PlanarMaterialCut.h"
 #include "Core/DeterministicParallel.h"
 #include "Assembly/CutGeometryMemoryReport.h"
 
@@ -18,6 +19,7 @@
 #include <exception>
 #include <span>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -1484,6 +1486,7 @@ struct GeneratedInterfaceCellOutput {
 } // namespace
 
 struct LevelSetGeneratedInterfaceLifecycle::Cache {
+    std::map<std::string,std::shared_ptr<const interfaces::PlanarMaterialCut>> material_sources;
     struct Context {
         FieldId field{INVALID_FIELD_ID};
         int marker{-1};
@@ -2480,6 +2483,19 @@ LevelSetGeneratedInterfaceLifecycle::LevelSetGeneratedInterfaceLifecycle(
 LevelSetGeneratedInterfaceLifecycle::~LevelSetGeneratedInterfaceLifecycle() =
     default;
 
+std::shared_ptr<const interfaces::PlanarMaterialCut>
+LevelSetGeneratedInterfaceLifecycle::materialSource(const std::string& domain_id) const
+{
+    const auto it = cache_->material_sources.find(domain_id);
+    return it == cache_->material_sources.end() ? nullptr : it->second;
+}
+
+std::shared_ptr<const interfaces::PlanarMaterialCut>&
+LevelSetGeneratedInterfaceLifecycle::materialSourceSlot(const std::string& domain_id)
+{
+    return cache_->material_sources[domain_id];
+}
+
 LevelSetGeneratedInterfaceLifecycle::LevelSetGeneratedInterfaceLifecycle(
     LevelSetGeneratedInterfaceLifecycle&&) noexcept = default;
 
@@ -2751,13 +2767,55 @@ LevelSetGeneratedInterfaceResult LevelSetGeneratedInterfaceLifecycle::build(
     volume_quadrature_order = std::max(volume_quadrature_order, form_volume_order);
     const int clipped_volume_quadrature_order =
         form_volume_order > 0 ? mesh.dimension() * form_volume_order : -1;
+    const auto policy_key = generatedInterfaceQuadraturePolicyKey(
+        options, interface_quadrature_order, volume_quadrature_order, clipped_volume_quadrature_order);
 
+    if (const auto carried = materialSource(options.domain_id)) {
+        const auto& req = carried->domain.request();
+        if (req.interface_marker != marker || req.source.kind != interfaces::CutInterfaceSourceKind::Field ||
+            req.source.field_id != field || req.source.layout_revision != field_dofs.getDofStateRevision() ||
+            req.mesh_geometry_revision != mesh.geometryRevision() ||
+            req.mesh_topology_revision != mesh.topologyRevision() ||
+            req.ownership_revision != mesh.ownershipRevision() || req.isovalue != options.isovalue ||
+            req.tolerance != options.tolerance ||
+            req.coefficient_classification_policy != options.coefficient_classification_policy ||
+            req.quadrature_policy_key != policy_key ||
+            options.aligned_zero_interface_parent_side == geometry::CutIntegrationSide::Positive ||
+            req.resolvedInterfaceQuadratureOrder() < interface_quadrature_order ||
+            req.resolvedVolumeQuadratureOrder() < volume_quadrature_order ||
+            req.resolvedClippedVolumeQuadratureOrder() < clipped_volume_quadrature_order) {
+            throw std::invalid_argument(
+                "carried material does not match the active cut field, mesh, or quadrature request");
+        }
+        if (options.geometry_tangent_policy == GeometryTangentPolicy::DifferentiatedQuadrature ||
+            options.require_production_qualified_implicit_cut_backend)
+            throw std::invalid_argument(
+                "carried material does not supply this implicit cut qualification or shape tangent");
+        LevelSetGeneratedInterfaceResult result;
+        result.domain = carried->domain;
+        result.success = true;
+        result.interface_marker = marker;
+        result.value_revision = req.source.value_revision;
+        result.summary = result.domain.summary();
+        result.owned_summary = summarizeOwnedDomain(result.domain, mesh);
+        result.cell_count = static_cast<std::size_t>(mesh.numCells());
+        result.owned_cell_count = static_cast<std::size_t>(mesh.numOwnedCells());
+        result.max_cell_node_count = result.max_corner_node_count = 3;
+        result.achieved_interface_quadrature_order = req.resolvedInterfaceQuadratureOrder();
+        result.achieved_volume_quadrature_order = req.resolvedVolumeQuadratureOrder();
+        result.backend_interface_quadrature_point_count = result.summary.quadrature_point_count;
+        result.backend_volume_quadrature_point_count = result.summary.volume_quadrature_point_count;
+        result.owned_backend_interface_quadrature_point_count = result.owned_summary.quadrature_point_count;
+        result.owned_backend_volume_quadrature_point_count =
+            result.owned_summary.volume_quadrature_point_count;
+        result.geometry_tangent_policy = options.geometry_tangent_policy;
+        value_revision_ = std::max(value_revision_, result.value_revision);
+        return result;
+    }
     const auto revision = ++value_revision_;
     interfaces::CutInterfaceDomainRequest request{};
-    request.source = interfaces::LevelSetInterfaceSource::fromField(
-        field,
-        field_dofs.getDofStateRevision(),
-        revision);
+    request.source =
+        interfaces::LevelSetInterfaceSource::fromField(field, field_dofs.getDofStateRevision(), revision);
     request.generated_domain_id = options.domain_id;
     request.interface_marker = marker;
     request.isovalue = options.isovalue;
@@ -2771,10 +2829,7 @@ LevelSetGeneratedInterfaceResult LevelSetGeneratedInterfaceLifecycle::build(
     request.mesh_geometry_revision = mesh.geometryRevision();
     request.mesh_topology_revision = mesh.topologyRevision();
     request.ownership_revision = mesh.ownershipRevision();
-    request.quadrature_policy_key =
-        generatedInterfaceQuadraturePolicyKey(
-            options, interface_quadrature_order, volume_quadrature_order,
-            clipped_volume_quadrature_order);
+    request.quadrature_policy_key = policy_key;
     request.implicit_geometry_mode =
         generatedInterfaceGeometryModeName(options.geometry_mode);
     request.implicit_quadrature_backend =

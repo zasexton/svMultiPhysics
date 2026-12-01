@@ -596,6 +596,13 @@ public:
   /// Every refresh through the cache is observed by the attempt tracker.
   void trackTopology();
 
+  /// Stage a carried cut for ordinary refreshes of this domain. Its request
+  /// derives from the accepted snapshot with a new source value revision.
+  /// A null source selects the nodal field. Collective; geometry transactions
+  /// restore the previous source together with its installed context.
+  void setMaterialSource(const std::string& domain_id,
+      std::shared_ptr<const interfaces::PlanarMaterialCut> source);
+
   /// refreshActiveCutIntegrationContextCached with the run's requests.
   ActiveCutContextRefreshReport refreshCached(
       svmp::FE::backends::GenericVector& solution,
