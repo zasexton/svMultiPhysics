@@ -609,7 +609,7 @@ void StrongDirichletConstraint::assignValues(const FESystem& system, AffineConst
 {
     if (value_.hasTest() || value_.hasTrial())
         throw std::invalid_argument("StrongDirichletConstraint: value expression must not contain test/trial functions");
-    const auto active_rules = detail::activeBoundaryRules(system, boundary_marker_, active_boundary_marker_);
+    const auto active_rules = detail::activeBoundaryRules(system, field_, boundary_marker_, active_boundary_marker_);
     const auto& space = detail::scalarBoundarySpace(*system.fieldRecord(field_).space);
     const auto* adaptive = dynamic_cast<const spaces::AdaptiveSpace*>(&space);
     const bool has_bernstein = adaptive ? adaptive->has_basis_type(BasisType::Bernstein)
@@ -742,7 +742,7 @@ void StrongDirichletConstraint::dropYieldedPoints(const FESystem& system,
     }
     std::unordered_set<GlobalIndex> held;
     for (const auto& yield : yields_) {
-        const auto active_rules = detail::activeBoundaryRules(system, yield.boundary_marker, yield.active_boundary_marker);
+        const auto active_rules = detail::activeBoundaryRules(system, field_, yield.boundary_marker, yield.active_boundary_marker);
         for (const auto dof : boundaryDofsWithCoordsByMarker(system, field_, yield.boundary_marker, yield.component,
                                                              {}, /*require_coefficients=*/false,
                                                              active_rules ? &*active_rules : nullptr)

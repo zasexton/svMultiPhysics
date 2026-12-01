@@ -4,10 +4,12 @@
 #pragma once
 
 #include "Core/Types.h"
+#include "Geometry/CutQuadrature.h"
 
 #include <array>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -20,6 +22,13 @@ struct LinearEdgeTrace {
     std::array<long double, 2> endpoint_moments;
 };
 
-/// The facet is in this rank's local vertex order in the given global parent.
-using LinearEdgeTraces = std::map<std::pair<GlobalIndex, LocalIndex>, std::vector<LinearEdgeTrace>>;
+struct LinearEdgeTraces {
+    int interface_marker{-1};
+    geometry::CutIntegrationSide side{geometry::CutIntegrationSide::Negative};
+    /// The facet is in this rank's local vertex order in the given global parent.
+    std::map<std::pair<GlobalIndex, LocalIndex>, std::vector<LinearEdgeTrace>> incident;
+    /// Distinct pairs of material regions sharing positive edge length, in
+    /// increasing global parent order. Point contact contributes no pair.
+    std::map<std::pair<GlobalIndex, GlobalIndex>, std::set<std::array<std::uint64_t, 2>>> connections;
+};
 } // namespace svmp::FE::dofs

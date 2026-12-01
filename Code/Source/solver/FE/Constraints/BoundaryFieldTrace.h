@@ -27,7 +27,7 @@ using BoundaryRulesByFace = std::unordered_map<GlobalIndex, BoundaryRules>;
 
 /// Positive-measure rules on the requested subset, grouped by local boundary face.
 std::optional<BoundaryRulesByFace> activeBoundaryRules(
-    const systems::FESystem& system, int physical_marker, int active_marker);
+    const systems::FESystem& system, FieldId field, int physical_marker, int active_marker);
 
 template<class Visit>
 void visitBoundaryFieldTraces(const assembly::CutFieldDofMaps* maps, const dofs::DofMap& field,

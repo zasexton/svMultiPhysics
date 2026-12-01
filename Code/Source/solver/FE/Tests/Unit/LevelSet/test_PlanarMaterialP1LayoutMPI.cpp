@@ -7,8 +7,13 @@
 #if SVMP_FE_WITH_MESH
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/MeshAccess.h"
+#include "Assembly/StandardAssembler.h"
 #include "Backends/Interfaces/DofPermutation.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
+#include "Forms/CutCellForms.h"
+#include "Forms/FormCompiler.h"
+#include "Forms/FormKernels.h"
+#include "Forms/Vocabulary.h"
 #include "Mesh/Mesh.h"
 #include "Spaces/H1Space.h"
 #include "Spaces/ProductSpace.h"
@@ -149,6 +154,79 @@ TEST(PlanarMaterialP1LayoutMPI, OwnersAndRemoteLookupsAgreeWithAndWithoutHaloCel
             EXPECT_THROW((void)buildPlanarMaterialP1Layout(broken, mesh, comm), std::exception);
         }
     }
+}
+
+TEST(PlanarMaterialP1LayoutMPI, OwnedGhostPenaltyRowsSeparateDisjointWetCrossings)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two cell owners";
+    auto native = partitionedSquare(1);
+    assembly::MeshAccess mesh(*native);
+    std::vector<interfaces::PlanarMaterialTriangle> sources;
+    mesh.forEachOwnedCell([&](auto cell) {
+        if (mesh.getCellGlobalId(cell) != 0)
+            return;
+        const auto append = [&](std::uint64_t id, std::array<std::array<Real, 3>, 3> image) {
+            auto t = crossing();
+            t.source_region = id;
+            t.departure = t.arrival = image;
+            t.interface_edges = {3 * id, 3 * id + 1, 3 * id + 2};
+            sources.push_back(t);
+        };
+        append(10, {{{.125, .75, 0}, {.3125, .75, 0}, {.1875, .9375, 0}}});
+        append(20, {{{.6875, .125, 0}, {.9375, .125, 0}, {.8125, .375, 0}}});
+        append(30, {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}});
+    });
+    const auto cut = systems::buildDistributedPlanarMaterialCut(request(), mesh, sources, comm);
+    const auto layout = std::make_shared<PlanarMaterialP1Layout>(buildPlanarMaterialP1Layout(cut, mesh, comm));
+    const auto field = systems::buildPlanarMaterialP1Field(layout, cut, mesh, 1, comm);
+    const auto maps = std::make_shared<assembly::CutFieldDofMaps>();
+    field.registerMaps(*maps);
+    const auto marker = cut.domain.marker();
+    assembly::CutFacetSetHandle handle{.marker = marker, .side = geometry::CutIntegrationSide::Negative};
+    mesh.forEachInteriorFace([&](auto face, auto, auto) { handle.facets.push_back(face); });
+    assembly::CutIntegrationContext context;
+    context.addFacetSetHandle(handle);
+    context.setFieldDofMaps(maps);
+    spaces::H1Space space(ElementType::Triangle3, 1);
+    const auto trial = forms::TrialFunction(space, "p"), test = forms::TestFunction(space, "q");
+    const auto jump_product = forms::inner(forms::jump(forms::grad(trial)), forms::jump(forms::grad(test)));
+    forms::FormKernel penalty(forms::FormCompiler().compileBilinear(
+        forms::cutAdjacentFacetIntegral(jump_product, marker, forms::CutVolumeSide::Negative)));
+    assembly::AssemblyOptions options;
+    options.ghost_policy = assembly::GhostPolicy::OwnedRowsOnly;
+    assembly::StandardAssembler assembler(options);
+    assembler.setCutIntegrationContext(&context);
+    assembler.setDofMap(field.handler->getDofMap());
+    assembly::DenseSystemView out(layout->numRows());
+    ASSERT_TRUE(assembler.assembleInteriorFaces(mesh, space, space, penalty, out, nullptr, marker, handle.side).success);
+
+    ASSERT_EQ(layout->numRows(), 11);
+    const auto& crossings = layout->edgeTraces().connections.at({0, 1});
+    ASSERT_EQ(crossings.size(), 2u);
+    std::map<GlobalIndex, int> group;
+    int component = 0;
+    for (const auto& pair : crossings) {
+        ++component;
+        for (GlobalIndex parent = 0; parent < 2; ++parent)
+            for (auto row : layout->ownerVolumeRows(parent, pair[parent])) {
+                const auto [it, inserted] = group.emplace(row, component);
+                EXPECT_TRUE(inserted || it->second == component);
+            }
+    }
+    ASSERT_EQ(group.size(), 8u);
+    const auto sign = [&](GlobalIndex row) {
+        const auto v = layout->key(row).vertex_global_id;
+        return v == 0 || v == 3 ? -1 : 1;
+    };
+    for (GlobalIndex i = 0; i < layout->numRows(); ++i)
+        for (GlobalIndex j = 0; j < layout->numRows(); ++j) {
+            const bool coupled = layout->owner(i) == comm.rank() && group.contains(i) && group.contains(j) &&
+                                 group.at(i) == group.at(j);
+            const auto expected = coupled ? sign(i) * sign(j) * 2 * std::sqrt(2.) : 0.;
+            EXPECT_NEAR(out.getMatrixEntry(i, j), expected, 1.e-12) << i << ", " << j;
+        }
 }
 
 TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABackgroundUnknown)

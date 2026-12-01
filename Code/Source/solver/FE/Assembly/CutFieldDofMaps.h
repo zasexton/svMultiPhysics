@@ -110,12 +110,18 @@ class CutFieldDofMaps
     [[nodiscard]] std::optional<std::span<const dofs::LinearEdgeTrace>>
     edgeTraces(const dofs::DofMap* field, GlobalIndex global_cell, LocalIndex local_facet) const
     {
-        const auto it = fields_.find(field);
-        if (it == fields_.end() || !it->second.edge_traces)
+        const auto* topology = edgeTopology(field);
+        if (!topology)
             return std::nullopt;
-        const auto& facets = *it->second.edge_traces;
+        const auto& facets = topology->incident;
         const auto sources = facets.find({global_cell, local_facet});
         return sources == facets.end() ? std::span<const dofs::LinearEdgeTrace>{} : std::span(sources->second);
+    }
+
+    [[nodiscard]] const dofs::LinearEdgeTraces* edgeTopology(const dofs::DofMap* field) const
+    {
+        const auto it = fields_.find(field);
+        return it == fields_.end() ? nullptr : it->second.edge_traces.get();
     }
 
     [[nodiscard]] bool contains(const dofs::DofMap* field) const

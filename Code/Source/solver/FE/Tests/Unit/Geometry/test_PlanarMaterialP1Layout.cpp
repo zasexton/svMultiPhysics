@@ -7,9 +7,14 @@
 #if SVMP_FE_WITH_MESH
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/MeshAccess.h"
+#include "Assembly/StandardAssembler.h"
 #include "Constraints/NormalComponentConstraint.h"
 #include "Constraints/StrongDirichletConstraint.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
+#include "Forms/CutCellForms.h"
+#include "Forms/FormCompiler.h"
+#include "Forms/FormKernels.h"
+#include "Forms/Vocabulary.h"
 #include "Geometry/CutQuadratureMapping.h"
 #include "Interfaces/PlanarMaterialCut.h"
 #include "Mesh/Mesh.h"
@@ -318,6 +323,66 @@ TEST(PlanarMaterialP1Layout, GeneratedWallSubsetSelectsBothWetTracesAndExcludesT
     EXPECT_EQ(constrained(phi, walls[1].marker()).numConstraints(), 2u);
 }
 
+TEST(PlanarMaterialP1Layout, GhostPenaltyCouplesOnlyRegionsSharingAWetEdgeInterval)
+{
+    using namespace forms;
+    const auto native = meshOf({0, 0, 1, 0, 0, 1, 1, 1}, {0, 1, 2, 3, 2, 1});
+    assembly::MeshAccess mesh(*native);
+    const auto a = material(10, {{{.125, .75, 0}, {.3125, .75, 0}, {.1875, .9375, 0}}});
+    const auto b = material(20, {{{.6875, .125, 0}, {.9375, .125, 0}, {.8125, .375, 0}}});
+    const auto island = material(30, {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}});
+    const auto cut = interfaces::buildPlanarMaterialCut(request(), mesh, std::array{a, b, island});
+    const auto layout = std::make_shared<PlanarMaterialP1Layout>(buildPlanarMaterialP1Layout(cut, mesh));
+    const auto field = systems::buildPlanarMaterialP1Field(layout, cut, mesh, 1);
+    const auto maps = std::make_shared<assembly::CutFieldDofMaps>();
+    field.registerMaps(*maps);
+    assembly::CutIntegrationContext context;
+    const auto marker = cut.domain.marker();
+    assembly::CutFacetSetHandle handle{.marker = marker, .side = geometry::CutIntegrationSide::Negative};
+    mesh.forEachInteriorFace([&](auto face, auto, auto) { handle.facets.push_back(face); });
+    ASSERT_EQ(handle.facets.size(), 1u);
+    context.addFacetSetHandle(handle);
+    context.setFieldDofMaps(maps);
+    spaces::H1Space space(ElementType::Triangle3, 1);
+    const auto trial = TrialFunction(space, "p"), test = TestFunction(space, "q");
+    const auto integrand = inner(jump(grad(trial)), jump(grad(test)));
+    FormKernel penalty(FormCompiler().compileBilinear(cutAdjacentFacetIntegral(integrand, marker, CutVolumeSide::Negative)));
+    assembly::StandardAssembler assembler;
+    assembler.setCutIntegrationContext(&context);
+    assembler.setDofMap(field.handler->getDofMap());
+    assembly::DenseSystemView out(layout->numRows());
+    const auto result = assembler.assembleInteriorFaces(mesh, space, space, penalty, out, nullptr, marker, handle.side);
+    ASSERT_TRUE(result.success);
+    const auto& lower_a = layout->volumeRows(0, region(cut, 0, 10));
+    const auto& lower_b = layout->volumeRows(0, region(cut, 0, 20));
+    for (const auto id : {10u, 20u}) {
+        const auto& lower = layout->volumeRows(0, region(cut, 0, id));
+        const auto& upper = layout->volumeRows(1, region(cut, 1, id));
+        // Each outer vertex hat has gradient jump (-1,-1) on the sqrt(2) facet.
+        EXPECT_NEAR(out.getMatrixEntry(lower[0], lower[0]), 2 * std::sqrt(2.), 1.e-12);
+        EXPECT_NEAR(out.getMatrixEntry(lower[0], upper[0]), 2 * std::sqrt(2.), 1.e-12);
+        EXPECT_NEAR(out.getMatrixEntry(upper[0], upper[0]), 2 * std::sqrt(2.), 1.e-12);
+    }
+    for (const auto i : lower_a)
+        for (const auto j : lower_b)
+            EXPECT_DOUBLE_EQ(out.getMatrixEntry(i, j), 0.);
+    for (const auto row : layout->volumeRows(0, region(cut, 0, 30))) {
+        for (GlobalIndex j = 0; j < layout->numRows(); ++j) {
+            EXPECT_DOUBLE_EQ(out.getMatrixEntry(row, j), 0.);
+            EXPECT_DOUBLE_EQ(out.getMatrixEntry(j, row), 0.);
+        }
+    }
+    handle.side = geometry::CutIntegrationSide::Positive;
+    context.addFacetSetHandle(handle);
+    FormKernel dry_penalty(FormCompiler().compileBilinear(
+        cutAdjacentFacetIntegral(integrand, marker, CutVolumeSide::Positive)));
+    assembly::DenseSystemView dry(layout->numRows());
+    ASSERT_TRUE(assembler.assembleInteriorFaces(mesh, space, space, dry_penalty, dry, nullptr, marker, handle.side).success);
+    for (GlobalIndex i = 0; i < layout->numRows(); ++i)
+        for (GlobalIndex j = 0; j < layout->numRows(); ++j)
+            EXPECT_DOUBLE_EQ(dry.getMatrixEntry(i, j), 0.);
+}
+
 TEST(PlanarMaterialP1Layout, SystemSetupRebuildsTheRestrictedFieldAlongsideABackgroundField)
 {
     const auto native = meshOf({0, 0, 1, 0, 0, 1}, {0, 1, 2});
@@ -387,6 +452,11 @@ TEST(PlanarMaterialP1Layout, JoinsOnlyTheTwoSharedVerticesOnStrictlyOverlappingF
         const auto& lower = layout.volumeRows(85, region(cut, 0, 10));
         const auto& upper = layout.volumeRows(12, region(cut, 1, 20));
         const bool joined = start < .25;
+        EXPECT_EQ(layout.edgeTraces().connections.size(), joined ? 1u : 0u);
+        if (joined) {
+            const std::array pair{region(cut, 1, 20), region(cut, 0, 10)};
+            EXPECT_TRUE(layout.edgeTraces().connections.at({12, 85}).contains(pair));
+        }
         EXPECT_EQ(layout.numRows(), joined ? 4 : 6);
         EXPECT_EQ(lower[1] == upper[0], joined);
         EXPECT_EQ(lower[2] == upper[2], joined);

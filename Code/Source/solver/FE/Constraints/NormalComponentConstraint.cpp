@@ -228,7 +228,7 @@ std::vector<FacetContribution> collectContributions(const FESystem& system,
     std::vector<FacetContribution> out;
 
     const auto collect_marker = [&](int marker, int active_marker) {
-        const auto active_rules = detail::activeBoundaryRules(system, marker, active_marker);
+        const auto active_rules = detail::activeBoundaryRules(system, field, marker, active_marker);
         const auto* context = system.cutIntegrationContext();
         const auto* maps = context ? context->fieldDofMaps().get() : nullptr;
         mesh.forEachBoundaryFace(marker, [&](GlobalIndex face_id, GlobalIndex cell_id) {
@@ -747,8 +747,15 @@ std::vector<int> regionsWithFreeNormalFlux(
 }
 
 std::optional<detail::BoundaryRulesByFace> detail::activeBoundaryRules(
-    const FESystem& system, int physical_marker, int active_marker)
+    const FESystem& system, FieldId field, int physical_marker, int active_marker)
 {
+    const auto* context = system.cutIntegrationContext();
+    if (context && context->fieldDofMaps() && active_marker >= 0) {
+        const auto* source = context->findGeneratedActiveBoundaryProvenance(active_marker);
+        const auto* topology = context->fieldDofMaps()->edgeTopology(&system.fieldDofHandler(field).getDofMap());
+        FE_THROW_IF(source && topology && source->owner.interface_marker != topology->interface_marker,
+                    InvalidArgumentException, "a restricted field's wall subset requires its material interface");
+    }
     BoundaryRulesByFace rules;
     if (!visitActiveBoundaryRules(system, physical_marker, active_marker,
             [&](GlobalIndex face, const auto& rule) { rules[face].push_back(&rule); }))
