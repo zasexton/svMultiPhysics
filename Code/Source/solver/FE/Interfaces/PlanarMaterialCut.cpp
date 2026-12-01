@@ -99,13 +99,18 @@ Integer readInteger(std::span<const std::uint64_t>& words)
 
 // Most coordinates are representable, including background corners. Only
 // serialize coordinates whose exact value differs from their public value.
-void retainChart(PlanarMaterialTriangle& t, const Triangle& xi, const Triangle& physical)
+constexpr std::uint64_t exact_image_flag = std::uint64_t{1} << 18;
+
+void retainChart(PlanarMaterialTriangle& t, const Triangle& xi, const Triangle& physical,
+                 const Triangle* image = nullptr)
 {
     auto& words = t.source_chart_words;
-    std::uint64_t mask = 0, bit = 1;
-    for (unsigned chart = 0; chart < 2; ++chart) {
-        const auto& exact_chart = chart == 0 ? xi : physical;
-        const auto& public_chart = chart == 0 ? t.source_coordinates : t.departure;
+    std::uint64_t mask = image ? exact_image_flag : 0, bit = 1;
+    if (image)
+        words.push_back(0);
+    for (unsigned chart = 0; chart < (image ? 3u : 2u); ++chart) {
+        const auto& exact_chart = chart == 0 ? xi : (chart == 1 ? physical : *image);
+        const auto& public_chart = chart == 0 ? t.source_coordinates : (chart == 1 ? t.departure : t.arrival);
         for (std::size_t i = 0; i < 3; ++i) {
             for (std::size_t d = 0; d < 2; ++d, bit <<= 1) {
                 const auto& v = d == 0 ? exact_chart[i].x : exact_chart[i].y;
@@ -130,10 +135,13 @@ void restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& depar
         return;
     const auto mask = words.front();
     words = words.subspan(1);
-    if (!mask || mask >= 4096)
+    const bool exact_image = (mask & exact_image_flag) != 0;
+    if (!mask || mask >= (exact_image ? 2 * exact_image_flag : 4096))
         throw std::invalid_argument("invalid planar material source chart mask");
     std::uint64_t bit = 1;
-    for (Triangle* chart : {&xi, &departure})
+    for (Triangle* chart : {&xi, &departure, &arrival}) {
+        if (chart == &arrival && !exact_image)
+            break;
         for (auto& v : *chart)
             for (Rational* coordinate : {&v.x, &v.y}) {
                 if (mask & bit) {
@@ -144,6 +152,7 @@ void restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& depar
                 }
                 bit <<= 1;
             }
+    }
     if (!words.empty())
         throw std::invalid_argument("trailing planar material source chart data");
     for (std::size_t j = 0; j < 3; ++j) {
@@ -151,6 +160,12 @@ void restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& depar
         if (referencePoint(xi[j]) != t.source_coordinates[j] || rounded_departure[0] != t.departure[j][0] ||
             rounded_departure[1] != t.departure[j][1])
             throw std::invalid_argument("planar material trajectory has stale exact source coordinates");
+        if (exact_image) {
+            const auto target = rounded(arrival[j]);
+            if (target[0] != t.arrival[j][0] || target[1] != t.arrival[j][1])
+                throw std::invalid_argument("planar material trajectory has stale exact arrival coordinates");
+            continue;
+        }
         // Apply the displacement the field supplied at the represented
         // point. An identity map preserves the exact accepted material.
         arrival[j].x += departure[j].x - Rational(t.departure[j][0]);
@@ -486,7 +501,12 @@ std::vector<BoundaryInterval> sourceEdges(const Triangle& triangle, const std::v
                 edges.push_back({interpolate(a, b, lo), interpolate(a, b, hi), id});
         };
         Rational end = 0;
-        for (const auto& [interval, id] : assigned) {
+        for (std::size_t j = 0; j < assigned.size(); ++j) {
+            const auto id = assigned[j].second;
+            auto interval = assigned[j].first;
+            while (j + 1 < assigned.size() && assigned[j + 1].second == id &&
+                   assigned[j + 1].first.first == interval.last)
+                interval.last = assigned[++j].first.last;
             if (interval.first < end)
                 throw std::invalid_argument("multiple source interfaces on one material edge");
             append(end, interval.first, 0);
@@ -1073,6 +1093,102 @@ std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const
     return triangles;
 }
 
+// An H1 P1 field is affine throughout a connected part of one parent.
+// Cancel opposite directed edges in the accepted triangulation, including
+// partial matches at T junctions. The vertical sections of the remaining
+// boundary give disjoint trapezoids, including on either side of a hole.
+std::vector<Triangle> triangulateAffineRegion(const std::vector<Triangle>& pieces)
+{
+    if (pieces.size() == 1)
+        return pieces;
+    using Line = std::pair<Rational, Rational>; // y = slope * x + intercept
+    std::map<Line, std::map<Rational, int>> changes;
+    Rational conserved_area = 0;
+    for (const auto& p : pieces) {
+        conserved_area += orient(p[0], p[1], p[2]);
+        for (std::size_t k = 0; k < 3; ++k) {
+            const auto& a = p[k];
+            const auto& b = p[(k + 1) % 3];
+            if (a.x == b.x)
+                continue;
+            const Rational slope = (b.y - a.y) / (b.x - a.x);
+            auto& marks = changes[{slope, a.y - slope * a.x}];
+            ++marks[a.x];
+            --marks[b.x];
+        }
+    }
+    struct Edge {
+        Line line;
+        Rational begin, end;
+        int sign;
+    };
+    std::vector<Edge> outline;
+    std::set<Rational> cuts;
+    for (const auto& [line, marks] : changes) {
+        int sign = 0;
+        Rational start = 0;
+        for (const auto& [x, change] : marks) {
+            if (change == 0)
+                continue;
+            if (sign) {
+                outline.push_back({line, start, x, sign});
+                cuts.insert(start);
+                cuts.insert(x);
+            }
+            sign += change;
+            if (std::abs(sign) > 1)
+                throw std::invalid_argument("overlapping edges in an accepted affine material region");
+            start = x;
+        }
+        if (sign)
+            throw std::invalid_argument("unclosed affine material edge");
+    }
+    struct Crossing {
+        Rational left, right, mid_sum;
+        int sign;
+    };
+    std::vector<Triangle> triangles;
+    Rational area = 0;
+    const auto append = [&](const Vertex& a, const Vertex& b, const Vertex& c) {
+        const auto det = orient(a, b, c);
+        if (det < 0)
+            throw std::invalid_argument("crossed affine material boundary");
+        if (det > 0) {
+            triangles.push_back({a, b, c});
+            area += det;
+        }
+    };
+    for (auto it = cuts.begin(); it != cuts.end(); ++it) {
+        const auto next = std::next(it);
+        if (next == cuts.end())
+            break;
+        std::vector<Crossing> crossings;
+        for (const auto& edge : outline) {
+            if (edge.begin > *it || edge.end < *next)
+                continue;
+            const auto& [m, q] = edge.line;
+            const Rational left = m * (*it) + q, right = m * (*next) + q;
+            crossings.push_back({left, right, left + right, edge.sign});
+        }
+        std::sort(crossings.begin(), crossings.end(),
+                  [](const Crossing& a, const Crossing& b) { return a.mid_sum < b.mid_sum; });
+        if (crossings.size() % 2)
+            throw std::invalid_argument("open affine material boundary");
+        for (std::size_t k = 0; k < crossings.size(); k += 2) {
+            const auto& lo = crossings[k];
+            const auto& hi = crossings[k + 1];
+            if (lo.sign != 1 || hi.sign != -1)
+                throw std::invalid_argument("invalid affine material winding");
+            const Vertex a{*it, lo.left}, b{*next, lo.right}, c{*next, hi.right}, d{*it, hi.left};
+            append(a, b, c);
+            append(a, c, d);
+        }
+    }
+    if (triangles.empty() || area != conserved_area)
+        throw std::invalid_argument("affine material partition changed the accepted area");
+    return triangles;
+}
+
 // Use the weight of the larger-numbered endpoint to identify a point on a
 // shared edge in either parent chart. Include ghost triangulations: only an
 // owner emits a trajectory, but the neighbor can introduce a shared vertex.
@@ -1110,9 +1226,11 @@ class SharedEdgeVertices
 std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfaceDomain& accepted,
                                                           const assembly::IMeshAccess& mesh,
                                                           const PlanarMaterialPositionMap& map,
-                                                          const RepresentedDomain* represented)
+                                                          const RepresentedDomain* represented,
+                                                          const PlanarMaterialP1Displacement& p1 = {})
 {
-    if (!map || mesh.dimension() != 2 || accepted.request().frame != geometry::CutGeometryFrame::Reference ||
+    if ((!map && !p1) || mesh.dimension() != 2 ||
+        accepted.request().frame != geometry::CutGeometryFrame::Reference ||
         (mesh.parallelSize() > 1 && !mesh.globalEntityIdsAvailable())) {
         throw std::invalid_argument("invalid accepted planar material geometry or position map");
     }
@@ -1170,9 +1288,14 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                              : seed->second.triangles;
         if (triangles.empty())
             throw std::invalid_argument("initial material has no positive-area source");
-        for (const auto& t : triangles)
-            for (const auto& v : t)
-                face_vertices.insert(parent->second, v);
+        if (p1) {
+            triangles = r.full_cell_equivalent ? std::vector<Triangle>{reference}
+                                               : triangulateAffineRegion(triangles);
+        } else {
+            for (const auto& t : triangles)
+                for (const auto& v : t)
+                    face_vertices.insert(parent->second, v);
+        }
         if (!region_triangles.emplace(r.stable_id, std::move(triangles)).second)
             throw std::invalid_argument("duplicate accepted planar material region identity");
     }
@@ -1190,9 +1313,17 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         const auto& surface = cell ? cell->segments : surfaces[r.parent_cell];
         const auto& triangles = region_triangles.at(r.stable_id);
         std::vector<Vertex> neighbors;
-        face_vertices.append(parent_nodes.at(r.parent_cell), neighbors);
-        for (const auto& t : triangles)
-            neighbors.insert(neighbors.end(), t.begin(), t.end());
+        std::optional<Triangle> displacement;
+        if (p1) {
+            const auto field = p1(r);
+            if (field[0][2] != 0)
+                throw std::invalid_argument("planar P1 displacement leaves the mesh plane");
+            displacement = exactTriangle(field);
+        } else {
+            face_vertices.append(parent_nodes.at(r.parent_cell), neighbors);
+            for (const auto& t : triangles)
+                neighbors.insert(neighbors.end(), t.begin(), t.end());
+        }
         std::map<std::pair<Point, Point>, Point> saved_vertices;
         LocalIndex source_simplex = 0;
         const auto append = [&](const Triangle& vertices, std::array<std::uint64_t, 3> tags) {
@@ -1201,21 +1332,27 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             destination.source_region = r.stable_id;
             destination.source_simplex = source_simplex++;
             destination.interface_edges = tags;
-            Triangle exact_departure;
+            Triangle exact_departure, exact_image;
             for (std::size_t j = 0; j < 3; ++j) {
                 const auto xi = referencePoint(vertices[j]);
                 exact_departure[j] = affinePoint(physical, vertices[j]);
                 auto x = rounded(exact_departure[j]);
                 x[2] = nodes[0][2];
-                auto [it, inserted] = saved_vertices.try_emplace(std::pair{xi, x});
-                if (inserted) {
-                    it->second = map(r, xi, x);
-                }
                 destination.source_coordinates[j] = xi;
                 destination.departure[j] = x;
-                destination.arrival[j] = it->second;
+                if (displacement) {
+                    const auto dx = affinePoint(*displacement, vertices[j]);
+                    exact_image[j] = {exact_departure[j].x + dx.x, exact_departure[j].y + dx.y};
+                    destination.arrival[j] = rounded(exact_image[j]);
+                    destination.arrival[j][2] = x[2];
+                } else {
+                    auto [it, inserted] = saved_vertices.try_emplace(std::pair{xi, x});
+                    if (inserted)
+                        it->second = map(r, xi, x);
+                    destination.arrival[j] = it->second;
+                }
             }
-            retainChart(destination, vertices, exact_departure);
+            retainChart(destination, vertices, exact_departure, displacement ? &exact_image : nullptr);
             result.push_back(destination);
         };
         const auto trace = [&](const Triangle& triangle) {
@@ -1249,6 +1386,13 @@ std::vector<PlanarMaterialTriangle> PlanarMaterialCut::mapVertices(const assembl
                                                                    const PlanarMaterialPositionMap& map) const
 {
     return traceMaterialVertices(domain, mesh, map, &geometry_->cells);
+}
+
+std::vector<PlanarMaterialTriangle>
+PlanarMaterialCut::mapP1Displacement(const assembly::IMeshAccess& mesh,
+                                     const PlanarMaterialP1Displacement& displacement) const
+{
+    return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, displacement);
 }
 
 PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
