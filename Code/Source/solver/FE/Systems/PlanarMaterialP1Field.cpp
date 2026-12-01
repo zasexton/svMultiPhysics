@@ -118,7 +118,11 @@ void PlanarMaterialP1Field::registerMaps(assembly::CutFieldDofMaps& maps, FieldI
 {
     if (!handler)
         throw std::invalid_argument("planar material field requires a DOF handler");
-    maps.addField(std::shared_ptr<const dofs::DofMap>(handler, &handler->getDofMap()), layers);
+    if (!scalar_layout)
+        throw std::invalid_argument("planar material field requires its scalar support layout");
+    const auto facets = std::shared_ptr<const dofs::LinearEdgeTraces>(
+        scalar_layout, &scalar_layout->edgeTraces());
+    maps.addField(std::shared_ptr<const dofs::DofMap>(handler, &handler->getDofMap()), layers, facets);
     if (field != INVALID_FIELD_ID)
         maps.bindField(field, {handler, components, dofs::FieldLayout::FieldBlock, scalar_layout});
 }

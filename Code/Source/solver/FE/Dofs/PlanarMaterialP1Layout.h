@@ -4,7 +4,7 @@
 #ifndef SVMP_FE_DOFS_PLANARMATERIALP1LAYOUT_H
 #define SVMP_FE_DOFS_PLANARMATERIALP1LAYOUT_H
 
-#include "Core/Types.h"
+#include "Dofs/LinearEdgeTrace.h"
 #include "Systems/SystemCollectives.h"
 
 #include <array>
@@ -38,6 +38,10 @@ class PlanarMaterialP1Layout
   public:
     using Rows = std::array<GlobalIndex, 3>;
 
+    /// Incident wet regions on each locally visible (global parent, local facet).
+    /// Only a positive-length trace contributes to an exterior condition.
+    [[nodiscard]] const LinearEdgeTraces& edgeTraces() const noexcept { return edge_traces_; }
+
     [[nodiscard]] GlobalIndex numRows() const noexcept { return static_cast<GlobalIndex>(keys_.size()); }
     [[nodiscard]] const PlanarMaterialP1Key& key(GlobalIndex row) const
     {
@@ -70,6 +74,7 @@ class PlanarMaterialP1Layout
     std::map<RegionId, std::uint64_t> surfaces_;
     std::vector<PlanarMaterialP1Key> keys_;
     std::vector<int> owners_;
+    LinearEdgeTraces edge_traces_;
     friend PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut&,
                                                               const assembly::IMeshAccess&,
                                                               const systems::CollectiveCommunicator&);

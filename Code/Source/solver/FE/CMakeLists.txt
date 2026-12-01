@@ -1163,6 +1163,7 @@ set(FE_SYSTEMS_HEADERS
     Systems/SystemAssembly.h
     Systems/SystemCollectives.h
     Dofs/PlanarMaterialP1Layout.h
+    Dofs/LinearEdgeTrace.h
     Systems/PlanarMaterialP1Field.h
     Systems/PlanarMaterialP1Projection.h
     Systems/SystemSetup.h

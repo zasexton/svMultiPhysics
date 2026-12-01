@@ -324,6 +324,23 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
                 if (!layout.surfaces_.emplace(RegionId{id.first, surface}, id.second).second)
                     throw std::invalid_argument("ambiguous planar P1 surface incidence");
         }
+        for (const auto& [id, region] : visible) {
+            for (LocalIndex facet = 0; facet < region.facets.size(); ++facet) {
+                if (region.facets[facet].empty())
+                    continue;
+                // Interval words are oriented from the smaller to the larger
+                // global vertex. Field traces follow the local facet instead.
+                std::array<long double, 2> moments{};
+                for (const auto& interval : region.facets[facet]) {
+                    const auto part = interval.linearTraceMoments();
+                    moments[0] += part[0];
+                    moments[1] += part[1];
+                }
+                if (region.vertices[facet] > region.vertices[(facet + 1) % 3])
+                    std::swap(moments[0], moments[1]);
+                layout.edge_traces_[{id.first, facet}].push_back({id.second, moments});
+            }
+        }
         if (comm.isParallel())
             layout.permuted_ghosts_ = permutedGhostRows(mesh, visible, regions, layout.volumes_);
     } catch (...) {

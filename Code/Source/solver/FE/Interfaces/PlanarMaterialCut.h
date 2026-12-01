@@ -113,6 +113,8 @@ struct PlanarMaterialFacetInterval {
     bool operator==(const PlanarMaterialFacetInterval&) const = default;
     /// Compare intervals expressed in the same orientation of the same mesh edge.
     [[nodiscard]] bool sharesPositiveLength(const PlanarMaterialFacetInterval& other) const;
+    /// Integrals of (1-t, t) on this exact interval in the oriented unit edge.
+    [[nodiscard]] std::array<long double, 2> linearTraceMoments() const;
 };
 
 class PlanarMaterialCut

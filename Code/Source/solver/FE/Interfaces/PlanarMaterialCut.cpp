@@ -1138,23 +1138,35 @@ PlanarMaterialCut::negativeFacetIntervals(MeshIndex parent, LocalIndex facet, bo
     return result;
 }
 
+namespace
+{
+Interval decodeFacetInterval(std::span<const std::uint64_t> words)
+{
+    const auto read = [&] {
+        const auto num = readInteger(words);
+        const auto den = readInteger(words);
+        if (den <= 0)
+            throw std::invalid_argument("invalid planar material facet denominator");
+        return Rational(num, den);
+    };
+    const Interval interval{read(), read()};
+    if (!words.empty() || interval.first < 0 || interval.last > 1 || interval.first >= interval.last)
+        throw std::invalid_argument("invalid planar material facet interval");
+    return interval;
+}
+} // namespace
+
 bool PlanarMaterialFacetInterval::sharesPositiveLength(const PlanarMaterialFacetInterval& other) const
 {
-    const auto decode = [](std::span<const std::uint64_t> words) {
-        const auto read = [&] {
-            const auto num = readInteger(words);
-            const auto den = readInteger(words);
-            if (den <= 0)
-                throw std::invalid_argument("invalid planar material facet denominator");
-            return Rational(num, den);
-        };
-        const Interval interval{read(), read()};
-        if (!words.empty() || interval.first < 0 || interval.last > 1 || interval.first >= interval.last)
-            throw std::invalid_argument("invalid planar material facet interval");
-        return interval;
-    };
-    const auto a = decode(endpoint_words), b = decode(other.endpoint_words);
+    const auto a = decodeFacetInterval(endpoint_words), b = decodeFacetInterval(other.endpoint_words);
     return a.first < b.last && b.first < a.last;
+}
+
+std::array<long double, 2> PlanarMaterialFacetInterval::linearTraceMoments() const
+{
+    const auto [a, b] = decodeFacetInterval(endpoint_words);
+    const Rational length = b - a, first = length * (a + b) / 2;
+    return {static_cast<long double>(length - first), static_cast<long double>(first)};
 }
 
 std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
