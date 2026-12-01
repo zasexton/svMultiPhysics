@@ -9,6 +9,8 @@
 #include "Assembly/MeshAccess.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
 #include "Systems/PlanarMaterialP1Field.h"
+#include "Systems/FESystem.h"
+#include "Spaces/H1Space.h"
 #include "Geometry/CutQuadratureMapping.h"
 #include "Interfaces/PlanarMaterialCut.h"
 #include "Mesh/Mesh.h"
@@ -170,6 +172,60 @@ TEST(PlanarMaterialP1Layout, BuildsTwoComponentAssemblyMapsAndAnEmptyDryParent)
                 EXPECT_EQ(maps.select(&base, f.stable_id), layer);
     }
     EXPECT_THROW(systems::buildPlanarMaterialP1Field(layout, cut, mesh, 0), std::invalid_argument);
+}
+
+TEST(PlanarMaterialP1Layout, SystemSetupRebuildsTheRestrictedFieldAlongsideABackgroundField)
+{
+    const auto native = meshOf({0, 0, 1, 0, 0, 1}, {0, 1, 2});
+    systems::FESystem system(native);
+    const auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    const auto pressure = system.addField({.name = "p", .space = space, .components = 1});
+    const auto phi = system.addField({.name = "phi", .space = space, .components = 1});
+    system.addOperator("mass");
+    system.addCutVolumeKernel("mass", request().interface_marker, geometry::CutIntegrationSide::Negative,
+                              pressure, std::make_shared<assembly::MassKernel>(1.));
+    system.addCellKernel("mass", phi, std::make_shared<assembly::MassKernel>(1.));
+    system.setup();
+    const auto a = material(11, {{{.0625, .125, 0}, {.3125, .125, 0}, {.0625, .375, 0}}});
+    const auto b = material(12, {{{.5, .125, 0}, {.75, .125, 0}, {.5, .375, 0}}});
+    for (const auto& pieces : {std::vector{a, b}, std::vector{a}}) {
+        auto req = request(pieces.size());
+        const auto& mesh = system.meshAccess();
+        const auto cut = interfaces::buildPlanarMaterialCut(req, mesh, pieces);
+        const auto layout = std::make_shared<PlanarMaterialP1Layout>(buildPlanarMaterialP1Layout(cut, mesh));
+        auto field = systems::buildPlanarMaterialP1Field(layout, cut, mesh, 1);
+        auto maps = std::make_shared<assembly::CutFieldDofMaps>();
+        field.registerMaps(*maps, pressure);
+        auto context = std::make_shared<assembly::CutIntegrationContext>();
+        context->addLevelSetGeometrySnapshot(
+            interfaces::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator));
+        context->setFieldDofMaps(maps);
+        system.setCutIntegrationContext(context);
+        assembly::DenseSystemView stale(9);
+        EXPECT_THROW((void)system.assembleMass({}, stale), std::exception);
+        system.setup();
+        const auto n = layout->numRows();
+        EXPECT_EQ(system.fieldDofHandler(pressure).getNumDofs(), n);
+        EXPECT_EQ(system.fieldDofOffset(phi), n);
+        EXPECT_EQ(system.dofHandler().getNumDofs(), n + 3);
+        assembly::DenseSystemView matrix(n + 3);
+        ASSERT_TRUE(system.assembleMass({}, matrix).success);
+        std::vector<Real> expected(static_cast<std::size_t>(n * n), 0.);
+        for (const auto& o : cut.overlaps) {
+            const auto& rows = layout->volumeRows(0, o.target_region);
+            const auto block = interfaces::planarMaterialP1Transfer(o, 2);
+            for (std::size_t i = 0; i < 3; ++i)
+                for (std::size_t j = 0; j < 3; ++j)
+                    expected[static_cast<std::size_t>(rows[i] * n + rows[j])] +=
+                        block.receiving_mass[3 * i + j];
+        }
+        for (GlobalIndex i = 0; i < n; ++i)
+            for (GlobalIndex j = 0; j < n; ++j)
+                EXPECT_NEAR(matrix.matrixEntry(i, j), expected[static_cast<std::size_t>(i * n + j)], 1e-14);
+        for (GlobalIndex i = 0; i < 3; ++i)
+            for (GlobalIndex j = 0; j < 3; ++j)
+                EXPECT_NEAR(matrix.matrixEntry(n + i, n + j), i == j ? 1. / 12 : 1. / 24, 1e-14);
+    }
 }
 
 TEST(PlanarMaterialP1Layout, JoinsOnlyTheTwoSharedVerticesOnStrictlyOverlappingFacetIntervals)

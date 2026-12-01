@@ -113,11 +113,13 @@ PlanarMaterialP1Field buildField(std::shared_ptr<const dofs::PlanarMaterialP1Lay
 }
 } // namespace
 
-void PlanarMaterialP1Field::registerMaps(assembly::CutFieldDofMaps& maps) const
+void PlanarMaterialP1Field::registerMaps(assembly::CutFieldDofMaps& maps, FieldId field) const
 {
     if (!handler)
         throw std::invalid_argument("planar material field requires a DOF handler");
     maps.addField(std::shared_ptr<const dofs::DofMap>(handler, &handler->getDofMap()), layers);
+    if (field != INVALID_FIELD_ID)
+        maps.bindField(field, handler, components);
 }
 
 PlanarMaterialP1Field buildPlanarMaterialP1Field(std::shared_ptr<const dofs::PlanarMaterialP1Layout> layout,

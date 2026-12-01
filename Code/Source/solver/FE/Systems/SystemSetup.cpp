@@ -20,6 +20,7 @@
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/AssemblerSelection.h"
 #include "Assembly/CutIntegrationContext.h"
+#include "Assembly/CutFieldDofMaps.h"
 #include "Assembly/MatrixFreeAssembler.h"
 
 #include "Basis/BasisCache.h"
@@ -2961,6 +2962,10 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
     dof_handler_ = dofs::DofHandler{};
     field_dof_handlers_.clear();
     field_dof_offsets_.clear();
+    const auto cut_maps = cut_integration_context_ ? cut_integration_context_->fieldDofMaps() : nullptr;
+    const bool rebind_cut_field_layout =
+        !assembly::CutFieldDofMaps::sameFieldLayout(setup_cut_field_maps_.get(), cut_maps.get());
+    setup_cut_field_maps_ = cut_maps;
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
     if (!mesh_ && inputs.mesh) {
@@ -3109,8 +3114,52 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 #endif
     };
 
+    if (setup_cut_field_maps_ && !setup_cut_field_maps_->bindings().empty()) {
+#if FE_HAS_MPI
+        const CollectiveCommunicator comm(opts.dof_options.mpi_comm);
+#else
+        const CollectiveCommunicator comm;
+#endif
+        std::exception_ptr failure;
+        try {
+            for (const auto& [id, binding] : setup_cut_field_maps_->bindings()) {
+                const auto& rec = field_registry_.get(id);
+                const auto& handler = *binding.handler;
+                FE_THROW_IF(
+                    rec.scope != FieldScope::VolumeCell || rec.source_kind != FieldSourceKind::Unknown ||
+                        fieldMeshParticipant(id) != nullptr || rec.components != binding.components,
+                    InvalidArgumentException, "FESystem::setup: incompatible cut field '" + rec.name + "'");
+                FE_THROW_IF(handler.getDofMap().getNumCells() != meshAccess().numCells() ||
+                                handler.getDofMap().myRank() != comm.rank() ||
+                                handler.getPartition().globalSize() != handler.getNumDofs(),
+                            InvalidArgumentException,
+                            "FESystem::setup: cut field partition differs from the mesh");
+#if FE_HAS_MPI
+                if (comm.isParallel()) {
+                    int relation = MPI_UNEQUAL;
+                    MPI_Comm_compare(comm.native(), handler.mpiComm(), &relation);
+                    FE_THROW_IF(relation != MPI_IDENT && relation != MPI_CONGRUENT, InvalidArgumentException,
+                                "FESystem::setup: cut field communicator differs from the mesh");
+                }
+#endif
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        requireCollectivePhasePreparation(failure, comm, "cut field layout");
+    }
+
     auto distribute_field = [&](const FieldRecord& rec) {
         FE_CHECK_NOT_NULL(rec.space.get(), "FESystem::setup: field.space");
+
+        if (setup_cut_field_maps_) {
+            const auto& bindings = setup_cut_field_maps_->bindings();
+            if (const auto it = bindings.find(rec.id); it != bindings.end()) {
+                dofs::DofHandler dh;
+                dh.setReadOnlyAlias(*it->second.handler);
+                return dh;
+            }
+        }
 
         if (rec.scope == FieldScope::Global) {
             return makeGlobalFieldDofHandler(rec, meshAccess().numCells(), opts.dof_options);
@@ -7168,7 +7217,7 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
         validateTraceMultiplierRows();
     }
 
-    buildAssemblyPlans();
+    buildAssemblyPlans(rebind_cut_field_layout);
     constraint_structure_signature_ = computeConstraintStructureSignature(affine_constraints_);
     ++sparsity_pattern_revision_;
     constraint_rebuild_incomplete_ = false;
@@ -8113,7 +8162,7 @@ void FESystem::rebuildConstraintState()
     constraint_rebuild_incomplete_ = false;
 }
 
-void FESystem::buildAssemblyPlans()
+void FESystem::buildAssemblyPlans(bool rebind_cut_field_layout)
 {
     std::exception_ptr exterior_measure_exception;
     try {
@@ -8244,7 +8293,7 @@ void FESystem::buildAssemblyPlans()
                 auto* monolithic = dynamic_cast<forms::MonolithicCellKernel*>(term.kernel.get());
                 FE_CHECK_NOT_NULL(monolithic, "FESystem::buildAssemblyPlans: monolithic cell kernel");
 
-                if (!monolithic->isResolved()) {
+                if (rebind_cut_field_layout || !monolithic->isResolved()) {
                     for (std::size_t bi = 0; bi < monolithic->numBlocks(); ++bi) {
                         auto& bs = monolithic->mutableBlockSpec(bi);
                         const auto& b_test_field = field_registry_.get(bs.test_field);
@@ -8389,7 +8438,7 @@ void FESystem::buildAssemblyPlans()
             if (term.kernel->semanticKernelKind() == assembly::SemanticKernelKind::MixedBlockSet) {
                 auto* mixed_block = dynamic_cast<forms::MixedBlockKernelSet*>(term.kernel.get());
                 FE_CHECK_NOT_NULL(mixed_block, "FESystem::buildAssemblyPlans: mixed block kernel set");
-                if (!mixed_block->isResolved()) {
+                if (rebind_cut_field_layout || !mixed_block->isResolved()) {
                     for (std::size_t bi = 0; bi < mixed_block->numBlocks(); ++bi) {
                         auto& bs = mixed_block->mutableBlockSpec(bi);
                         const auto& b_test_field = field_registry_.get(bs.test_field);

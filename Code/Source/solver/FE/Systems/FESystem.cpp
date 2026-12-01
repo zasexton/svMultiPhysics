@@ -40,6 +40,7 @@
 
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/CutIntegrationContext.h"
+#include "Assembly/CutFieldDofMaps.h"
 #include "Assembly/GlobalSystemView.h"
 #include "Assembly/TimeIntegrationContext.h"
 
@@ -1321,6 +1322,17 @@ cutIntegrationContextPublicationSignature(
             *context,
             provenance
                 ->generated_active_boundary_marker);
+    }
+
+    if (context && context->fieldDofMaps() && !context->fieldDofMaps()->bindings().empty()) {
+        const auto& fields = context->fieldDofMaps()->bindings();
+        mix_string("cut-field-handlers");
+        mix_u64(fields.size());
+        for (const auto& [id, binding] : fields) {
+            mix_u64(id);
+            mix_signed(binding.components);
+            mix_signed(binding.handler->getNumDofs());
+        }
     }
 
     // Generated rules and mesh revision stamps are partition-local.  The
@@ -7008,6 +7020,10 @@ void FESystem::invalidateSetup() noexcept
 void FESystem::requireSetup() const
 {
     FE_THROW_IF(!is_setup_, InvalidStateException, "FESystem: setup() has not been called");
+    const auto* current = cut_integration_context_ ? cut_integration_context_->fieldDofMaps().get() : nullptr;
+    FE_THROW_IF(!assembly::CutFieldDofMaps::sameFieldLayout(setup_cut_field_maps_.get(), current),
+                InvalidStateException,
+                "FESystem: the cut field layout changed; rebuild setup before assembly");
 }
 
 gauge::GaugeRegistry& FESystem::gaugeRegistry()

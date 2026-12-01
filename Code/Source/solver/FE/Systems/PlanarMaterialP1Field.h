@@ -18,7 +18,7 @@ struct PlanarMaterialP1Field {
     LocalIndex components{};
     std::vector<assembly::CutFieldDofLayer> layers;
 
-    void registerMaps(assembly::CutFieldDofMaps& maps) const;
+    void registerMaps(assembly::CutFieldDofMaps& maps, FieldId field = INVALID_FIELD_ID) const;
 };
 
 /// Collective. Reuse the cut's scalar layout for every componentwise H1 field.
