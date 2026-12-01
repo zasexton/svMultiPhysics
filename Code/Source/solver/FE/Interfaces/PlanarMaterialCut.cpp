@@ -303,17 +303,34 @@ bool connected(const Polygon& a, const Polygon& b)
     return false;
 }
 
+using WidePoint = std::array<long double, 2>;
+using WideTriangle = std::array<WidePoint, 3>;
+using WideGradient = std::array<WidePoint, 2>;
+
+long double trajectoryValue(const Rational& v)
+{
+    const auto result = static_cast<long double>(v);
+    if (!std::isfinite(result) || (result == 0 && v != 0))
+        throw std::range_error("unrepresentable planar material trajectory geometry");
+    return result;
+}
+
+WidePoint wide(const Vertex& v)
+{
+    return {trajectoryValue(v.x), trajectoryValue(v.y)};
+}
+
 struct Source {
     const PlanarMaterialTriangle& data;
-    Triangle coordinates, arrival;
+    Triangle coordinates, departure, arrival;
+    WideGradient displacement_gradient;
     Bounds bounds;
     Rational inverse_jacobian;
     Real jacobian;
     explicit Source(const PlanarMaterialTriangle& s)
-        : data(s), coordinates(exactTriangle(s.source_coordinates)), arrival(exactTriangle(s.arrival)),
-          bounds(s.arrivalBounds())
+        : data(s), coordinates(exactTriangle(s.source_coordinates)), departure(exactTriangle(s.departure)),
+          arrival(exactTriangle(s.arrival)), bounds(s.arrivalBounds())
     {
-        auto departure = exactTriangle(s.departure);
         restoreChart(s, coordinates, departure, arrival);
         const Rational old_det = orient(departure[0], departure[1], departure[2]);
         const Rational new_det = orient(arrival[0], arrival[1], arrival[2]);
@@ -328,6 +345,16 @@ struct Source {
                 throw std::invalid_argument("planar material coordinates lie outside the source triangle");
             }
         }
+        // Differentiate the displacement on the original exact image, before
+        // triangulation or rounding of a narrow fan on a receiving parent.
+        const Vertex e1{arrival[1].x - arrival[0].x, arrival[1].y - arrival[0].y};
+        const Vertex e2{arrival[2].x - arrival[0].x, arrival[2].y - arrival[0].y};
+        const Vertex h1{e1.x - (departure[1].x - departure[0].x), e1.y - (departure[1].y - departure[0].y)};
+        const Vertex h2{e2.x - (departure[2].x - departure[0].x), e2.y - (departure[2].y - departure[0].y)};
+        const auto row = [&](const Rational& d1, const Rational& d2) {
+            return wide({(d1 * e2.y - d2 * e1.y) / new_det, (e1.x * d2 - e2.x * d1) / new_det});
+        };
+        displacement_gradient = {row(h1.x, h2.x), row(h1.y, h2.y)};
         inverse_jacobian = old_det / new_det;
         jacobian = Real(new_det / old_det);
         if (!(jacobian > 0) || !std::isfinite(jacobian)) {
@@ -616,7 +643,23 @@ void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>
     }
 }
 
+// Geometry indexed by the producer's immutable fan order. Physical vertices
+// arrive in the source record even when the receiving rank has zero halo.
+struct TrajectoryPiece {
+    std::size_t overlap_index;
+    WideTriangle old_position, new_position, displacement;
+    WideGradient displacement_gradient;
+    Real elevation, reference_area;
+    long double old_area, new_area;
+};
+
 struct RepresentedCell {
+    bool owned{false};
+    bool clockwise_parent{false};
+    std::map<std::uint64_t, std::vector<TrajectoryPiece>> trajectories;
+    // Ghost reference points are expressed in this rank's own corner order.
+    // Conservative transfer uses only the receiving owner's registered fan.
+    std::vector<PlanarMaterialOverlap> ghost_overlaps;
     std::vector<Polygon> material;
     std::vector<std::uint64_t> regions;
     std::vector<Segment> segments;
@@ -722,9 +765,26 @@ RegionOrder regionOrder(const std::vector<std::size_t>& group, const std::vector
     return least.value();
 }
 
+// Clipping the same source against cyclically permuted target corners can
+// produce a different start vertex. Anchor the overlap fan in physical space
+// so all row owners use the same internal diagonals for nonlinear integration.
+std::size_t materialFanOrigin(const Polygon& polygon, const Triangle& parent)
+{
+    std::size_t origin = 0;
+    auto first = affinePoint(parent, polygon.front());
+    for (std::size_t j = 1; j < polygon.size(); ++j) {
+        auto candidate = affinePoint(parent, polygon[j]);
+        if (std::tie(candidate.x, candidate.y) < std::tie(first.x, first.y)) {
+            first = std::move(candidate);
+            origin = j;
+        }
+    }
+    return origin;
+}
+
 void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::vector<Piece>& pieces,
                    Side side, std::uint64_t topology, const quadrature::QuadratureRule& rule,
-                   std::vector<std::uint64_t>& region_ids)
+                   std::vector<std::uint64_t>& region_ids, RepresentedCell& field)
 {
     const auto& req = result.domain.request();
     LocalIndex number = 0;
@@ -771,19 +831,20 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
             region_ids[index] = region.stable_id;
             const auto& piece = pieces[index];
             const auto& p = piece.polygon;
+            const auto origin = piece.source ? materialFanOrigin(p, parent.physical) : 0;
             for (std::size_t i = 1; i + 1 < p.size(); ++i) {
-                Triangle vertices{p[0], p[i], p[i + 1]};
+                Triangle vertices{p[origin], p[(origin + i) % p.size()], p[(origin + i + 1) % p.size()]};
                 const Rational det = orient(vertices[0], vertices[1], vertices[2]);
                 if (det == 0)
                     continue; // a redundant collinear polygon vertex
                 const Real area = Real(det / 2);
                 if (!(area > 0))
                     throw std::invalid_argument("unrepresentable planar material subcell area");
-                moment_x += det * (p[0].x + p[i].x + p[i + 1].x);
-                moment_y += det * (p[0].y + p[i].y + p[i + 1].y);
+                moment_x += det * (vertices[0].x + vertices[1].x + vertices[2].x);
+                moment_y += det * (vertices[0].y + vertices[1].y + vertices[2].y);
                 if (!region.full_cell_equivalent)
                     appendTriangle(region, vertices, area, rule);
-                if (!piece.source || !parent.owned)
+                if (!piece.source)
                     continue;
                 const auto& source = *piece.source;
                 PlanarMaterialOverlap overlap;
@@ -793,15 +854,29 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                 overlap.target_parent = parent.local;
                 overlap.target_region = region.stable_id;
                 overlap.jacobian = source.jacobian;
-                overlap.source_measure =
-                    Real(det * abs(orient(parent.physical[0], parent.physical[1], parent.physical[2])) *
-                         source.inverse_jacobian / 2);
+                const Rational new_area =
+                    det * abs(orient(parent.physical[0], parent.physical[1], parent.physical[2])) / 2;
+                const Rational old_area = new_area * source.inverse_jacobian;
+                overlap.source_measure = Real(old_area);
+                auto& partition = parent.owned ? result.overlaps : field.ghost_overlaps;
+                auto& motion = field.trajectories[region.stable_id].emplace_back();
+                motion.overlap_index = partition.size();
+                motion.reference_area = area;
+                motion.old_area = trajectoryValue(old_area);
+                motion.new_area = trajectoryValue(new_area);
+                motion.displacement_gradient = source.displacement_gradient;
+                motion.elevation = parent.elevation;
                 for (std::size_t j = 0; j < 3; ++j) {
+                    const auto local = inversePoint(piece.image_in_parent, vertices[j]);
                     overlap.target_coordinates[j] = referencePoint(vertices[j]);
-                    overlap.source_coordinates[j] = rounded(
-                        affinePoint(source.coordinates, inversePoint(piece.image_in_parent, vertices[j])));
+                    overlap.source_coordinates[j] = rounded(affinePoint(source.coordinates, local));
+                    const auto old_x = affinePoint(source.departure, local);
+                    const auto new_x = affinePoint(parent.physical, vertices[j]);
+                    motion.old_position[j] = wide(old_x);
+                    motion.new_position[j] = wide(new_x);
+                    motion.displacement[j] = wide({new_x.x - old_x.x, new_x.y - old_x.y});
                 }
-                result.overlaps.push_back(overlap);
+                partition.push_back(overlap);
             }
         }
         region.measure = Real(area2 / 2);
@@ -816,6 +891,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
                 const quadrature::QuadratureRule& rule)
 {
     const auto& req = result.domain.request();
+    field.owned = parent.owned;
+    field.clockwise_parent = orient(parent.physical[0], parent.physical[1], parent.physical[2]) < 0;
     std::vector<Piece> wet;
     std::vector<Image> neighbors;
     std::vector<Piece> dry{{Polygon(reference.begin(), reference.end())}};
@@ -859,8 +936,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     }
     const auto topology = levelSetParentCornerTopologyKey(req, corners);
     std::vector<std::uint64_t> dry_regions;
-    appendRegions(result, parent, wet, Side::Negative, topology, rule, field.regions);
-    appendRegions(result, parent, dry, Side::Positive, topology, rule, dry_regions);
+    appendRegions(result, parent, wet, Side::Negative, topology, rule, field.regions, field);
+    appendRegions(result, parent, dry, Side::Positive, topology, rule, dry_regions, field);
     std::vector<IncidentSegment> traces;
     for (std::size_t j = 0; j < published; ++j) {
         const auto parts = incidentSegments(field.segments[j], wet, field.regions, dry, dry_regions);
@@ -948,6 +1025,79 @@ void PlanarMaterialCut::validateRegisteredOverlaps() const
         *match = fan.back();
         fan.pop_back();
     }
+}
+
+std::vector<PlanarMaterialTrajectoryRule>
+PlanarMaterialCut::trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
+                                      PlanarMaterialTrajectoryScope scope) const
+{
+    if (!(map_elapsed > 0) || !std::isfinite(map_elapsed) || map_elapsed != assembly_elapsed)
+        throw std::invalid_argument("inconsistent or invalid planar material elapsed time");
+    validateRegisteredOverlaps();
+    const auto checked = [](long double value) {
+        const Real result = static_cast<Real>(value);
+        if (!std::isfinite(result) || (result == 0 && value != 0))
+            throw std::range_error("unrepresentable planar material trajectory sample");
+        return result;
+    };
+    std::vector<PlanarMaterialTrajectoryRule> rules;
+    for (const auto& region : domain.volumeRegions()) {
+        if (region.side != Side::Negative)
+            continue;
+        const auto& cell = geometry_->cells.at(region.parent_cell);
+        if (!cell.owned && scope == PlanarMaterialTrajectoryScope::Owned)
+            continue;
+        const auto& fan = cell.trajectories.at(region.stable_id);
+        const auto& partition = cell.owned ? geometry_->registered_overlaps : cell.ghost_overlaps;
+        auto& [receiving, samples] = rules.emplace_back();
+        receiving = region.toCutQuadratureRuleWithoutPoints(domain.request());
+        const auto rule = quadrature::QuadratureFactory::create_pinned(
+            ElementType::Triangle3, std::max(1, receiving.provenance.requested_quadrature_order));
+        // A full parent can contain multiple maps. Prevent the assembly path
+        // from replacing their explicitly paired points by a whole-parent rule.
+        receiving.full_cell_equivalent = false;
+        for (const auto& motion : fan) {
+            const auto& overlap = partition[motion.overlap_index];
+            std::array<std::array<Real, 2>, 2> gradient;
+            for (std::size_t i = 0; i < 2; ++i)
+                for (std::size_t j = 0; j < 2; ++j)
+                    gradient[i][j] = checked(motion.displacement_gradient[i][j] / map_elapsed);
+            for (std::size_t q = 0; q < rule->num_points(); ++q) {
+                const auto uv = rule->point(q);
+                // Integrate each triangle in physical counterclockwise order,
+                // including for a non-symmetric native quadrature rule.
+                const std::size_t b = cell.clockwise_parent ? 2u : 1u;
+                const std::size_t c = cell.clockwise_parent ? 1u : 2u;
+                const long double u = uv[0], v = uv[1], a = 1.L - u - v;
+                const auto component = [&](const auto& vertices, std::size_t d) {
+                    return a * vertices[0][d] + u * vertices[b][d] + v * vertices[c][d];
+                };
+                auto& p = samples.emplace_back();
+                Point xi{};
+                for (std::size_t d = 0; d < 2; ++d) {
+                    xi[d] = checked(component(overlap.target_coordinates, d));
+                    p.source_coordinate[d] = checked(component(overlap.source_coordinates, d));
+                    p.old_position[d] = checked(component(motion.old_position, d));
+                    p.new_position[d] = checked(component(motion.new_position, d));
+                    p.velocity[d] = checked(component(motion.displacement, d) / map_elapsed);
+                }
+                p.old_position[2] = p.new_position[2] = motion.elevation;
+                p.velocity_gradient = gradient;
+                p.source_parent_global_id = overlap.source_parent_global_id;
+                p.source_region = overlap.source_region;
+                p.source_simplex = overlap.source_simplex;
+                p.jacobian = overlap.jacobian;
+                const long double fraction = 2.L * rule->weight(q);
+                p.old_weight = checked(fraction * motion.old_area);
+                p.new_weight = checked(fraction * motion.new_area);
+                receiving.points.push_back({.point = xi, .normal = region.normal,
+                                            .weight = checked(fraction * motion.reference_area),
+                                            .parent_coordinate = xi,
+                                            .reference_measure_factor = motion.reference_area});
+            }
+        }
+    }
+    return rules;
 }
 
 std::vector<PlanarMaterialFacetInterval>

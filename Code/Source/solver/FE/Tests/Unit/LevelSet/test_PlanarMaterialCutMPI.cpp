@@ -11,6 +11,7 @@
 #include "Systems/PlanarMaterialTransport.h"
 
 #include <algorithm>
+#include <bit>
 #include <set>
 
 #include <mpi.h>
@@ -22,15 +23,15 @@ namespace
 using Point = std::array<Real, 3>;
 using systems::CollectiveCommunicator;
 
-std::shared_ptr<svmp::Mesh> twoTriangles(bool reverse)
+std::shared_ptr<svmp::Mesh> twoTriangles(bool reverse, int halo = 1, Real width = 1)
 {
     auto mesh = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
     std::vector<svmp::index_t> nodes{0, 1, 2, 1, 3, 2};
     if (reverse)
         std::rotate(nodes.begin(), nodes.begin() + 3, nodes.end());
-    mesh->build_from_arrays_global_and_partition(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, nodes, {tri, tri},
-                                                 svmp::PartitionHint::Cells, 1,
+    mesh->build_from_arrays_global_and_partition(2, {0, 0, width, 0, 0, 1, width, 1}, {0, 3, 6}, nodes, {tri, tri},
+                                                 svmp::PartitionHint::Cells, halo,
                                                  {{"partition_method", "block"}});
     return mesh;
 }
@@ -107,6 +108,159 @@ TEST(PlanarMaterialCutMPI, MovesOwnedMaterialAcrossBothOrientationsOfAPartition)
         }
     }
     EXPECT_EQ(departure_owners, (std::set<int>{0, 1}));
+}
+
+TEST(PlanarMaterialCutMPI, EvaluatesMigratingAffineTrajectoryWithoutSourceHalo)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two parent owners";
+    const auto mesh = twoTriangles(false, 0, 2.);
+    assembly::MeshAccess access(*mesh);
+    std::vector<PlanarMaterialTriangle> images;
+    const auto gid = access.getCellGlobalId(0);
+    EXPECT_EQ(access.numCells(), 1);
+    if (gid == 0) {
+        auto& t = images.emplace_back();
+        t.source_parent_global_id = 0;
+        t.source_region = 7;
+        t.source_coordinates = t.departure = {{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}};
+        t.interface_edges = {1, 2, 3};
+        for (std::size_t j = 0; j < 3; ++j) {
+            t.departure[j][0] *= 2;
+            const auto& x = t.departure[j];
+            t.arrival[j] = {1. + x[0] + .5 * x[1], .625 + .5 * x[1], 0};
+        }
+    }
+    const auto cut = systems::buildDistributedPlanarMaterialCut(materialRequest(), access, images, comm);
+    const auto rules = cut.trajectoryQuadrature(.25, .25);
+    EXPECT_EQ(rules.size(), gid == 1 ? 1u : 0u);
+    Real old_area = 0, new_area = 0;
+    for (const auto& [rule, points] : rules) {
+        EXPECT_EQ(rule.provenance.parent_entity_global_id, 1);
+        for (std::size_t q = 0; q < points.size(); ++q) {
+            const auto& p = points[q];
+            EXPECT_NEAR(p.new_weight, 2 * rule.points[q].weight, 1e-14);
+            EXPECT_EQ(p.source_parent_global_id, 0);
+            EXPECT_EQ(p.source_region, 7u);
+            EXPECT_EQ(p.old_position[0], 2 * p.source_coordinate[0]);
+            EXPECT_EQ(p.old_position[1], p.source_coordinate[1]);
+            EXPECT_NEAR(p.new_position[0], 1. + p.old_position[0] + .5 * p.old_position[1], 1e-14);
+            EXPECT_NEAR(p.new_position[1], .625 + .5 * p.old_position[1], 1e-14);
+            EXPECT_NEAR(p.velocity_gradient[0][1], 4., 1e-14);
+            EXPECT_NEAR(p.velocity_gradient[1][1], -4., 1e-14);
+            EXPECT_NEAR(p.jacobian, .5, 1e-14);
+            old_area += p.old_weight;
+            new_area += p.new_weight;
+        }
+    }
+    EXPECT_NEAR(systems::collectiveSumDouble(old_area, comm), .0625, 1e-14);
+    EXPECT_NEAR(systems::collectiveSumDouble(new_area, comm), .03125, 1e-14);
+}
+
+void checkGhostTrajectory(bool reversed)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two parent owners";
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<svmp::MeshBase>();
+    auto nodes = comm.rank() == 0 ? std::vector<svmp::index_t>{0, 1, 2, 3, 2, 1}
+                                  : std::vector<svmp::index_t>{1, 2, 0, 1, 3, 2};
+    if (reversed) {
+        const std::size_t ghost = comm.rank() == 0 ? 3u : 0u;
+        std::swap(nodes[ghost + 1], nodes[ghost + 2]);
+    }
+    base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, nodes, {tri, tri});
+    base->finalize();
+    svmp::Mesh mesh(std::move(base), svmp::MeshComm(MPI_COMM_WORLD));
+    mesh.set_vertex_gids({0, 1, 2, 3});
+    mesh.set_cell_gids({0, 1});
+    for (int i = 0; i < 2; ++i)
+        mesh.set_ownership(i, svmp::EntityKind::Volume,
+                           i == comm.rank() ? svmp::Ownership::Owned : svmp::Ownership::Ghost, i);
+    assembly::MeshAccess access(mesh);
+    std::vector<PlanarMaterialTriangle> input;
+    if (comm.rank() == 0) {
+        const Point a{}, b{1, 0, 0}, c{0, 1, 0}, old_m{.25, .75, 0}, m{.5, .5, 0};
+        const auto add = [&](std::uint64_t id, PlanarTriangleCoordinates old, PlanarTriangleCoordinates now) {
+            auto& t = input.emplace_back();
+            t.source_region = id;
+            t.source_parent_global_id = 0;
+            t.source_coordinates = t.departure = old;
+            t.arrival = now;
+            t.interface_edges = {3 * id, 3 * id + 1, 3 * id + 2};
+        };
+        add(11, {a, b, old_m}, {a, b, m});
+        add(12, {a, old_m, c}, {a, m, c});
+    }
+    const auto cut = systems::buildDistributedPlanarMaterialCut(materialRequest(), access, input, comm);
+    const auto owned = cut.trajectoryQuadrature(.5, .5);
+    EXPECT_EQ(owned.size(), comm.rank() == 0 ? 1u : 0u);
+    EXPECT_EQ(cut.overlaps.size(), comm.rank() == 0 ? 2u : 0u);
+    const auto visible = cut.trajectoryQuadrature(.5, .5, PlanarMaterialTrajectoryScope::LocallyVisible);
+    ASSERT_EQ(visible.size(), 1u);
+    const auto& [rule, points] = visible.front();
+    EXPECT_EQ(rule.provenance.owner_rank, 0);
+    std::vector<Point> corners;
+    access.getCellCoordinates(rule.provenance.parent_entity, corners);
+    ASSERT_EQ(corners.size(), 3u);
+    Real area = 0, integrated_gradient = 0;
+    for (std::size_t q = 0; q < points.size(); ++q) {
+        const auto& xi = rule.points[q].parent_coordinate;
+        const auto& p = points[q];
+        for (std::size_t d = 0; d < 2; ++d) {
+            const Real physical = corners[0][d] + xi[0] * (corners[1][d] - corners[0][d]) +
+                                                  xi[1] * (corners[2][d] - corners[0][d]);
+            EXPECT_NEAR(physical, p.new_position[d], 2e-14);
+        }
+        const bool lower = p.new_position[0] > p.new_position[1];
+        EXPECT_EQ(p.source_region, lower ? 11u : 12u);
+        EXPECT_EQ(p.old_position, p.source_coordinate); // still in source owner's chart
+        EXPECT_NEAR(p.velocity_gradient[0][0], lower ? 0. : 1., 1e-14);
+        EXPECT_NEAR(p.velocity_gradient[0][1], lower ? 1. : 0., 1e-14);
+        area += p.new_weight;
+        integrated_gradient += p.new_weight * p.velocity_gradient[0][0];
+    }
+    EXPECT_NEAR(area, .5, 1e-14);
+    EXPECT_NEAR(integrated_gradient, .25, 1e-14);
+
+    // Clipping across two cell edges gives a quadrilateral. Cyclic parent
+    // order must not change the diagonal used by nonlinear owner-row assembly.
+    input.clear();
+    if (comm.rank() == 0) {
+        auto& t = input.emplace_back();
+        t.source_region = 13;
+        t.source_parent_global_id = 0;
+        t.source_coordinates = t.departure = {{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}};
+        t.arrival = {{{-.25, .75, 0}, {1.75, -.5, 0}, {.5, 1.75, 0}}};
+        t.interface_edges = {1, 2, 3};
+    }
+    const auto clipped = systems::buildDistributedPlanarMaterialCut(materialRequest(), access, input, comm);
+    std::vector<std::array<Real, 3>> physical_points;
+    for (const auto& region : clipped.trajectoryQuadrature(.5, .5, PlanarMaterialTrajectoryScope::LocallyVisible)) {
+        if (region.receiving_rule.provenance.parent_entity_global_id != 0)
+            continue;
+        for (const auto& p : region.points)
+            physical_points.push_back({p.new_position[0], p.new_position[1], p.new_weight});
+    }
+    EXPECT_EQ(physical_points.size(), 6u);
+    std::sort(physical_points.begin(), physical_points.end());
+    std::vector<std::uint64_t> words;
+    for (const auto& sample : physical_points)
+        for (const Real component : sample)
+            words.push_back(std::bit_cast<std::uint64_t>(component));
+    EXPECT_TRUE(systems::collectiveCanonicalWordsAgree(words, comm, "physical overlap quadrature"));
+}
+
+TEST(PlanarMaterialCutMPI, LocallyVisibleTrajectoryUsesTheGhostsOwnCyclicParentChart)
+{
+    checkGhostTrajectory(false);
+}
+
+TEST(PlanarMaterialCutMPI, LocallyVisibleTrajectoryUsesTheGhostsOwnReversedParentChart)
+{
+    checkGhostTrajectory(true);
 }
 
 TEST(PlanarMaterialCutMPI, AllRanksRejectAnInvalidOrDuplicatedOutgoingMap)
