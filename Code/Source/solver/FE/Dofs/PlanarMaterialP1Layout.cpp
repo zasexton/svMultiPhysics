@@ -354,4 +354,26 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
     return layout;
 }
 
+std::vector<std::uint64_t> PlanarMaterialP1Layout::canonicalVolumeWords() const
+{
+    std::vector<std::uint64_t> words;
+    words.reserve(2 + 4 * keys_.size() + 5 * volumes_.size());
+    words.push_back(keys_.size());
+    for (std::size_t i = 0; i < keys_.size(); ++i) {
+        const auto& key = keys_[i];
+        words.push_back(static_cast<std::uint64_t>(key.vertex_global_id));
+        words.push_back(static_cast<std::uint64_t>(key.anchor_parent_global_id));
+        words.push_back(key.anchor_region_index);
+        words.push_back(static_cast<std::uint64_t>(owners_[i]));
+    }
+    words.push_back(volumes_.size());
+    for (const auto& [region, rows] : volumes_) {
+        words.push_back(static_cast<std::uint64_t>(region.first));
+        words.push_back(region.second);
+        for (const auto row : rows)
+            words.push_back(static_cast<std::uint64_t>(row));
+    }
+    return words;
+}
+
 } // namespace svmp::FE::dofs

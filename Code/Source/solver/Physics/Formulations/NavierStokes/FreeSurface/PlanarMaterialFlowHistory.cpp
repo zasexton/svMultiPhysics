@@ -9,6 +9,9 @@
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+#include "Mesh/Core/InterfaceMesh.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface
@@ -29,10 +33,10 @@ using Layout = dofs::PlanarMaterialP1Layout;
 using FlowRows = std::array<GlobalIndex, 3>;
 constexpr FlowRows invalid_rows{INVALID_GLOBAL_INDEX, INVALID_GLOBAL_INDEX, INVALID_GLOBAL_INDEX};
 
-// An unchanged volume field's row is identified by its first incident parent
-// and element basis slot. For global fields and solver-owned trailing rows,
-// the ordinal identifies the corresponding row within that block.
-using BackgroundKey = std::array<std::uint64_t, 3>;
+// Field ID, first incident entity, and local basis slot. For an interface
+// edge, also retain its ordered global vertices to validate the basis chart.
+// A global field or solver-owned trailing row uses its ordinal in the block.
+using BackgroundKey = std::array<std::uint64_t, 5>;
 using BackgroundRows = std::map<BackgroundKey, GlobalIndex>;
 constexpr auto non_volume = std::numeric_limits<std::uint64_t>::max();
 
@@ -182,24 +186,55 @@ BackgroundRows unchangedRows(const systems::FESystem& system, FieldId velocity, 
                 continue;
             const auto [first, last] = fields.getFieldDofRange(f);
             expected += last - first;
-            if (system.fieldRecord(field).scope != systems::FieldScope::VolumeCell) {
+            const auto& record = system.fieldRecord(field);
+            if (record.scope == systems::FieldScope::Global) {
                 for (auto row = first; row < last; ++row)
                     keys.at(row) = BackgroundKey{static_cast<std::uint64_t>(field), non_volume,
                                                  static_cast<std::uint64_t>(row - first)};
                 continue;
             }
+
             const auto& handler = system.fieldDofHandler(field);
-            mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            const auto recordIncidence = [&](GlobalIndex cell, std::uint64_t entity,
+                                             std::uint64_t v0 = 0, std::uint64_t v1 = 0) {
                 const auto dofs = handler.getCellDofs(cell);
-                const auto parent = static_cast<std::uint64_t>(mesh.getCellGlobalId(cell));
                 for (std::size_t i = 0; i < dofs.size(); ++i) {
                     const auto row = fields.fieldToGlobal(f, dofs[i]);
                     auto& key = keys.at(row);
-                    const BackgroundKey incident{static_cast<std::uint64_t>(field), parent, i};
+                    const BackgroundKey incident{static_cast<std::uint64_t>(field), entity, i, v0, v1};
                     if (!key || incident < *key)
                         key = incident;
                 }
-            });
+            };
+            if (record.scope == systems::FieldScope::VolumeCell) {
+                mesh.forEachOwnedCell([&](GlobalIndex cell) {
+                    recordIncidence(cell, static_cast<std::uint64_t>(mesh.getCellGlobalId(cell)));
+                });
+                continue;
+            }
+
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+            const auto& interface = system.interfaceMesh(record.interface_marker);
+            if (static_cast<GlobalIndex>(interface.n_faces()) != handler.getDofMap().getNumCells())
+                throw std::invalid_argument("unchanged interface history has an invalid face DOF map");
+            for (std::size_t face_index = 0; face_index < interface.n_faces(); ++face_index) {
+                const auto face = static_cast<svmp::index_t>(face_index);
+                const auto minus = interface.volume_cell_minus(face);
+                const auto parent = minus != svmp::INVALID_INDEX ? minus : interface.volume_cell_plus(face);
+                if (parent < 0 || parent >= mesh.numCells())
+                    throw std::invalid_argument("unchanged interface history has no incident parent");
+                if (mesh.getCellOwnerRank(parent) != comm.rank())
+                    continue;
+                const auto [vertices, count] = interface.face_vertices_span(face);
+                if (count != 2)
+                    throw std::invalid_argument("planar flow history requires a fixed edge interface");
+                recordIncidence(face, static_cast<std::uint64_t>(interface.face_gids()[face_index]),
+                                static_cast<std::uint64_t>(interface.vertex_gids().at(vertices[0])),
+                                static_cast<std::uint64_t>(interface.vertex_gids().at(vertices[1])));
+            }
+#else
+            throw std::invalid_argument("unchanged interface history requires native mesh support");
+#endif
         }
         expected += n - fields.totalDofs();
         for (auto row = fields.totalDofs(); row < n; ++row)
@@ -217,11 +252,13 @@ BackgroundRows unchangedRows(const systems::FESystem& system, FieldId velocity, 
     BackgroundRows unchanged;
     collectivelyPrepare(comm, "validate unchanged flow history rows", [&] {
         keys.assign(keys.size(), std::nullopt);
-        if (records.size() % 4u != 0)
+        constexpr auto record_size = 1 + std::tuple_size_v<BackgroundKey>;
+        if (records.size() % record_size != 0)
             throw std::invalid_argument("incomplete unchanged flow history row record");
-        for (std::size_t i = 0; i < records.size(); i += 4) {
+        for (std::size_t i = 0; i < records.size(); i += record_size) {
             auto& key = keys.at(records[i]);
-            const BackgroundKey incident{records[i + 1], records[i + 2], records[i + 3]};
+            BackgroundKey incident{};
+            std::copy_n(records.data() + i + 1, incident.size(), incident.begin());
             if (!key || incident < *key)
                 key = incident;
         }
@@ -244,6 +281,8 @@ std::vector<Real> readVector(const backends::GenericVector& vector, const system
 
 struct PlanarMaterialFlowHistory::Data {
     FieldId velocity, pressure;
+    std::string velocity_name, pressure_name;
+    std::vector<std::uint64_t> metadata, source_layout;
     int step{};
     double time{}, dt{}, dt_prev{};
     std::vector<double> dt_history;
@@ -254,6 +293,27 @@ struct PlanarMaterialFlowHistory::Data {
     bool has_rate{false};
 
     [[nodiscard]] std::size_t channels() const { return has_rate ? 5u : 3u; }
+
+    [[nodiscard]] std::vector<std::uint64_t> receivingWords() const
+    {
+        auto words = metadata;
+        words.insert(words.end(), source_layout.begin(), source_layout.end());
+        const auto append = [&](Real value) { words.push_back(std::bit_cast<std::uint64_t>(value)); };
+        words.push_back(coefficients.size());
+        for (const auto value : coefficients)
+            append(value);
+        words.push_back(unchanged.size());
+        for (const auto& [key, row] : unchanged) {
+            words.insert(words.end(), key.begin(), key.end());
+            for (const auto& slot : solutions)
+                append(slot.at(row));
+            if (has_rate) {
+                append(rate.at(row));
+                append(acceleration.at(row));
+            }
+        }
+        return words;
+    }
 
     [[nodiscard]] std::size_t velocityIndex(GlobalIndex row, LocalIndex component) const
     {
@@ -284,20 +344,30 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
 {
     const auto comm = communicator(system);
     std::shared_ptr<PlanarMaterialFlowHistory::Data> data;
-    std::vector<std::uint64_t> metadata;
+    collectivelyPrepare(comm, "validate native flow history vector sizes", [&] {
+        const auto n = system.dofHandler().getNumDofs();
+        if (history.historyDepth() < 2 || history.u().size() != n ||
+            history.hasUDotState() != history.hasUDDotState() ||
+            (history.hasUDotState() && (history.uDot().size() != n || history.uDDot().size() != n)))
+            throw std::invalid_argument("invalid native flow history vector sizes");
+        for (int k = 1; k <= history.historyDepth(); ++k)
+            if (history.uPrevK(k).size() != n)
+                throw std::invalid_argument("invalid native flow history vector sizes");
+    });
     collectivelyPrepare(comm, "capture native flow history metadata", [&] {
         const auto positive_or_unset = [](double dt) { return std::isfinite(dt) && dt >= 0; };
         const auto n = system.dofHandler().getNumDofs();
-        if (history.historyDepth() < 2 || history.u().size() != n || history.stepIndex() < 0 ||
-            !std::isfinite(history.time()) || !positive_or_unset(history.dt()) ||
+        if (history.stepIndex() < 0 || !std::isfinite(history.time()) || !positive_or_unset(history.dt()) ||
             !positive_or_unset(history.dtPrev()) || (history.stepIndex() > 0 && history.dtPrev() == 0) ||
             history.dtHistory()[0] != history.dtPrev() ||
-            !std::all_of(history.dtHistory().begin(), history.dtHistory().end(), positive_or_unset) ||
-            history.hasUDotState() != history.hasUDDotState())
-            throw std::invalid_argument("invalid planar flow TimeHistory layout or clock");
+            !std::all_of(history.dtHistory().begin(), history.dtHistory().end(), positive_or_unset))
+            throw std::invalid_argument("invalid planar flow TimeHistory clock");
         data = std::make_shared<PlanarMaterialFlowHistory::Data>();
         data->velocity = velocity;
         data->pressure = pressure;
+        data->velocity_name = system.fieldRecord(velocity).name;
+        data->pressure_name = system.fieldRecord(pressure).name;
+        data->source_layout = source_layout.canonicalVolumeWords();
         data->step = history.stepIndex();
         data->time = history.time();
         data->dt = history.dt();
@@ -305,16 +375,23 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
         data->dt_history.assign(history.dtHistory().begin(), history.dtHistory().end());
         data->has_rate = history.hasUDotState();
         data->solutions.reserve(1u + static_cast<std::size_t>(history.historyDepth()));
+        auto& metadata = data->metadata;
         metadata = {static_cast<std::uint64_t>(velocity), static_cast<std::uint64_t>(pressure),
                     static_cast<std::uint64_t>(history.historyDepth()), static_cast<std::uint64_t>(data->step),
                     static_cast<std::uint64_t>(data->has_rate), std::bit_cast<std::uint64_t>(data->time),
                     std::bit_cast<std::uint64_t>(data->dt), std::bit_cast<std::uint64_t>(data->dt_prev),
-                    static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(source_layout.numRows())};
+                    static_cast<std::uint64_t>(n), source_cut.trajectorySourceDigest()};
         for (const double dt : data->dt_history)
             metadata.push_back(std::bit_cast<std::uint64_t>(dt));
+        for (const auto* name : {&data->velocity_name, &data->pressure_name}) {
+            metadata.push_back(name->size());
+            for (const unsigned char character : *name)
+                metadata.push_back(character);
+        }
     });
-    if (!systems::collectiveCanonicalWordsAgree(metadata, comm, "native flow history"))
-        throw std::invalid_argument("native flow history fields, sizes or clocks differ across ranks");
+    if (!systems::collectiveCanonicalWordsAgree(data->metadata, comm, "capture native flow history") ||
+        !systems::collectiveCanonicalWordsAgree(data->source_layout, comm, "capture source flow layout"))
+        throw std::invalid_argument("native flow history fields, source layout or clocks differ across ranks");
 
     const auto rows = materialRows(system, velocity, pressure, source_layout, source_cut, comm, false);
     data->unchanged = unchangedRows(system, velocity, pressure, comm);
@@ -350,6 +427,22 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
     const systems::PlanarMaterialSourceDensity& density)
 {
     const auto comm = communicator(system);
+    std::vector<std::uint64_t> words;
+    collectivelyPrepare(comm, "select accepted flow history", [&] {
+        if (!captured.data_)
+            throw std::invalid_argument("receiving flow history requires a captured source");
+        const auto& source = *captured.data_;
+        if (source_layout.canonicalVolumeWords() != source.source_layout)
+            throw std::invalid_argument("source flow layout differs from the captured layout");
+        if (system.fieldRecord(source.velocity).name != source.velocity_name ||
+            system.fieldRecord(source.pressure).name != source.pressure_name)
+            throw std::invalid_argument("receiving flow history changed the registered flow fields");
+        if (comm.isParallel())
+            words = source.receivingWords();
+    });
+    if (!systems::collectiveCanonicalWordsAgree(words, comm, "restore selected flow history"))
+        throw std::invalid_argument("the selected accepted flow history differs across ranks");
+
     const auto& source = *captured.data_;
     const auto rows = materialRows(system, source.velocity, source.pressure, target_layout, arriving, comm, true);
     const auto unchanged = unchangedRows(system, source.velocity, source.pressure, comm);
@@ -391,7 +484,7 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
     const auto write = [&](backends::GenericVector& vector, const std::vector<Real>& old, bool solution, bool rate) {
         std::fill(values.begin(), values.end(), Real{0});
         for (const auto& [row, previous] : copies)
-            values[row] = old[previous];
+            values[row] = old.at(previous);
         for (std::size_t i = 0; i < rows.size(); ++i) {
             const auto first = i * source.channels();
             if (solution)

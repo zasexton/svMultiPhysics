@@ -50,8 +50,9 @@ class PlanarMaterialFlowHistory
 
 /// Collective on the receiving system's communicator. Set up the system with
 /// the arriving restricted fields before calling this function. Both systems
-/// use the same fixed background, field IDs and communicator. The receiving
-/// factory must create vectors for that layout.
+/// use the same fixed background, field IDs and communicator. All ranks must
+/// select the same accepted state and its source layout. The receiving factory
+/// must create vectors for the prepared receiving layout.
 ///
 /// The projected endpoint seeds the current iterate and the flow rows in all
 /// solution slots. First-order generalized-alpha uses slot 1 and the carried

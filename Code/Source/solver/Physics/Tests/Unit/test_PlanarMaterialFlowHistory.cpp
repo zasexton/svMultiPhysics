@@ -21,6 +21,7 @@
 #include "FE/Systems/TransientSystem.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
 #include "FE/TimeStepping/TimeLoop.h"
+#include "Mesh/Core/InterfaceMesh.h"
 #include "Mesh/Mesh.h"
 
 #include <algorithm>
@@ -37,6 +38,7 @@ namespace ts = FE::timestepping;
 using interfaces::PlanarMaterialCut;
 
 constexpr int marker = 92;
+constexpr int trace_label = 107;
 constexpr auto negative = forms::CutVolumeSide::Negative;
 
 std::shared_ptr<Mesh> square(const systems::CollectiveCommunicator& comm)
@@ -58,6 +60,9 @@ std::shared_ptr<Mesh> square(const systems::CollectiveCommunicator& comm)
     auto base = std::make_shared<MeshBase>();
     base->build_from_arrays(2, points, {0, 3, 6}, cells, {tri, tri});
     base->finalize();
+    for (index_t face = 0; face < static_cast<index_t>(base->n_faces()); ++face)
+        if (base->face_cells(face)[1] == INVALID_INDEX)
+            base->set_boundary_label(face, trace_label);
     return create_mesh(std::move(base));
 }
 
@@ -400,7 +405,117 @@ TEST(PlanarMaterialFlowHistory, PreservesUnrelatedFieldsAndAlgebraicRowsAcrossNu
                  std::exception);
 }
 
+TEST(PlanarMaterialFlowHistory, RestoresTheFixedInterfaceVectorByPhysicalBasis)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow flow(comm);
+    constexpr int trace_marker = 108;
+    flow.system.setInterfaceMeshFromBoundaryLabel(trace_marker, trace_label);
+    auto line = std::make_shared<spaces::H1Space>(ElementType::Line2, 1);
+    const auto trace = flow.system.addInterfaceField(
+        "trace", std::make_shared<spaces::ProductSpace>(line, 2), trace_marker);
+    flow.setup(dofs::DofNumberingStrategy::Block);
+    const auto& mesh = flow.system.meshAccess();
+    const auto& interface = flow.system.interfaceMesh(trace_marker);
+    ASSERT_EQ(interface.n_faces(), 4u);
+    const auto first_face = flow.system.fieldDofHandler(trace).getCellDofs(0);
+    const std::vector<GlobalIndex> old_local(first_face.begin(), first_face.end());
+    const auto old = seedCut(mesh, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    const auto arrive = moveCut(old, mesh, comm, 2, 0);
+    const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto initial = ts::TimeHistory::allocate(*factory, flow.system.dofHandler().getNumDofs(), 2, true);
+    seedNodal(flow, initial, comm);
+    const auto forTraceBasis = [&](const auto& callback) {
+        for (std::size_t face = 0; face < interface.n_faces(); ++face) {
+            const auto [vertices, n] = interface.face_vertices_span(static_cast<index_t>(face));
+            ASSERT_EQ(n, 2u);
+            for (std::size_t component = 0; component < 2; ++component)
+                for (std::size_t node = 0; node < n; ++node) {
+                    const auto gid = interface.vertex_gids().at(vertices[node]);
+                    callback(flow.row(trace, static_cast<GlobalIndex>(face), component * n + node),
+                             10 * (component + 1) + gid);
+                }
+        }
+    };
+    for (auto [vector, shift] : {std::pair{&initial.u(), 100}, {&initial.uPrev(), 0},
+                                {&initial.uPrev2(), -50}, {&initial.uDot(), 200}, {&initial.uDDot(), -100}}) {
+        auto values = read(*vector);
+        forTraceBasis([&](GlobalIndex row, Real physical) { values.at(row) = physical + shift; });
+        assign(*vector, values);
+    }
+    const auto saved = capturePlanarMaterialFlowHistory(flow.system, initial, flow.u, flow.p, source, old);
+    const auto target = flow.restrictTo(arrive, comm, dofs::DofNumberingStrategy::Interleaved);
+    const auto new_face = flow.system.fieldDofHandler(trace).getCellDofs(0);
+    EXPECT_NE(old_local, std::vector<GlobalIndex>(new_face.begin(), new_face.end()));
+    auto restored = restorePlanarMaterialFlowHistory(saved, source, *target, arrive, flow.system, *factory, 3);
+    for (auto [vector, shift] : {std::pair{&restored.u(), 100}, {&restored.uPrev(), 0},
+                                {&restored.uPrev2(), -50}, {&restored.uDot(), 200}, {&restored.uDDot(), -100}}) {
+        const auto values = read(*vector);
+        forTraceBasis([&](GlobalIndex row, Real physical) { EXPECT_DOUBLE_EQ(values.at(row), physical + shift); });
+    }
+}
+
+TEST(PlanarMaterialFlowHistory, RejectsNativeRateVectorsFromASmallerLayout)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow flow(comm);
+    flow.setup(dofs::DofNumberingStrategy::Block);
+    const auto& mesh = flow.system.meshAccess();
+    const auto old = seedCut(mesh, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    const auto n = flow.system.dofHandler().getNumDofs();
+    auto initial = ts::TimeHistory::allocate(*factory, n, 2, true);
+    seedNodal(flow, initial, comm);
+    // The old rates still cover the flow field. The missing row belongs to
+    // an unrelated field and would be read only during receiving assignment.
+    auto foreign = ts::TimeHistory::allocate(*factory, n - 1, 2, true);
+    auto snapshot = foreign.snapshotRateState(*factory);
+    initial.restoreRateState(snapshot);
+    ASSERT_EQ(initial.uDot().size(), n - 1);
+    EXPECT_THROW((void)capturePlanarMaterialFlowHistory(flow.system, initial, flow.u, flow.p, source, old),
+                 std::invalid_argument);
+    initial.restoreRateState(snapshot);
+    EXPECT_NO_THROW((void)capturePlanarMaterialFlowHistory(flow.system, initial, flow.u, flow.p, source, old));
+}
+
+TEST(PlanarMaterialFlowHistory, RejectsAReplacementSourceLayoutWithTheSameSize)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow flow(comm);
+    flow.setup(dofs::DofNumberingStrategy::Block);
+    const auto& mesh = flow.system.meshAccess();
+    const auto old = seedCut(mesh, comm);
+    const auto other = moveCut(old, mesh, comm, 2, 0);
+    const auto arrive = moveCut(other, mesh, comm, 3, 0);
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    const auto different = dofs::buildPlanarMaterialP1Layout(other, mesh, comm);
+    ASSERT_EQ(source.numRows(), different.numRows());
+    const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto initial = ts::TimeHistory::allocate(*factory, flow.system.dofHandler().getNumDofs());
+    seedNodal(flow, initial, comm);
+    const auto selected = capturePlanarMaterialFlowHistory(flow.system, initial, flow.u, flow.p, source, old);
+    const auto target = flow.restrictTo(arrive, comm);
+    EXPECT_THROW((void)restorePlanarMaterialFlowHistory(selected, different, *target, arrive, flow.system, *factory, 3),
+                 std::invalid_argument);
+}
+
 #if FE_HAS_MPI && defined(FE_HAS_FSILS)
+std::unique_ptr<backends::BackendFactory> distributedFactory(
+    const Flow& flow, const systems::CollectiveCommunicator& comm)
+{
+    backends::BackendFactory::CreateOptions options;
+    options.dof_permutation = flow.system.dofPermutation();
+    options.mpi_comm = comm.native();
+    auto factory = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+    const auto* sparsity = flow.system.distributedSparsityIfAvailable("flow");
+    if (!sparsity)
+        throw std::runtime_error("test requires distributed sparsity");
+    (void)factory->createMatrix(*sparsity);
+    return factory;
+}
+
 TEST(PlanarMaterialFlowHistoryMPI, CarriesNativeCoefficientsToAnotherCellOwnerAndRejectsInvalidData)
 {
     int initialized = 0;
@@ -417,18 +532,7 @@ TEST(PlanarMaterialFlowHistoryMPI, CarriesNativeCoefficientsToAnotherCellOwnerAn
     const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
     const auto arrive = moveCut(old, mesh, comm, 2, .5);
 
-    const auto factoryFor = [&]() {
-        backends::BackendFactory::CreateOptions options;
-        options.dof_permutation = flow.system.dofPermutation();
-        options.mpi_comm = comm.native();
-        auto factory = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
-        const auto* sparsity = flow.system.distributedSparsityIfAvailable("flow");
-        if (!sparsity)
-            throw std::runtime_error("test requires distributed sparsity");
-        (void)factory->createMatrix(*sparsity);
-        return factory;
-    };
-    const auto initial_factory = factoryFor();
+    const auto initial_factory = distributedFactory(flow, comm);
     auto initial = ts::TimeHistory::allocate(*initial_factory, flow.system.dofHandler().getNumDofs(), 2, true);
     seedNodal(flow, initial, comm);
     initial.setStepIndex(1);
@@ -457,7 +561,7 @@ TEST(PlanarMaterialFlowHistoryMPI, CarriesNativeCoefficientsToAnotherCellOwnerAn
     const auto saved = capturePlanarMaterialFlowHistory(flow.system, initial, flow.u, flow.p, source, old);
 
     const auto target = flow.restrictTo(arrive, comm);
-    const auto factory = factoryFor();
+    const auto factory = distributedFactory(flow, comm);
     ASSERT_EQ(target->numRows(), 6);
     const bool incoming = std::any_of(arrive.overlaps.begin(), arrive.overlaps.end(), [&](const auto& o) {
         return parent == 1 && o.source_parent_global_id == 0;
@@ -485,6 +589,109 @@ TEST(PlanarMaterialFlowHistoryMPI, CarriesNativeCoefficientsToAnotherCellOwnerAn
     }
     EXPECT_DOUBLE_EQ(result.dtPrev(), .125);
 }
+TEST(PlanarMaterialFlowHistoryMPI, RejectsMixedCapturesBeforeRestoringOnADryRank)
+{
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (!initialized)
+        GTEST_SKIP() << "run with two MPI ranks";
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two cell owners";
+    Flow flow(comm);
+    flow.setup(dofs::DofNumberingStrategy::Block);
+    const auto& mesh = flow.system.meshAccess();
+    const auto old = seedCut(mesh, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    const auto still = moveCut(old, mesh, comm, 2, 0);
+    const bool dry = still.overlaps.empty();
+    ASSERT_EQ(systems::collectiveSumSize(dry, comm), 1u);
+    const auto another_epoch = moveCut(old, mesh, comm, 3, 0);
+    const auto other_layout = dofs::buildPlanarMaterialP1Layout(another_epoch, mesh, comm);
+    const auto initializer = distributedFactory(flow, comm);
+    const auto n = flow.system.dofHandler().getNumDofs();
+    auto native = ts::TimeHistory::allocate(*initializer, n, 2, true);
+    seedNodal(flow, native, comm);
+    native.setTime(.125);
+    native.setPrevDt(.125);
+    native.setStepIndex(1);
+
+    // In one rank's history the rate payload has a foreign vector size.
+    const auto eigen = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto foreign = ts::TimeHistory::allocate(*eigen, n - 1, 2, true);
+    auto rates = foreign.snapshotRateState(*eigen);
+    if (dry)
+        native.restoreRateState(rates);
+    try {
+        (void)capturePlanarMaterialFlowHistory(flow.system, native, flow.u, flow.p, source, old);
+        ADD_FAILURE() << "invalid vector sizes were accepted";
+    } catch (const std::exception& error) {
+        EXPECT_NE(std::string_view(error.what()).find("flow history vector sizes"), std::string_view::npos)
+            << error.what();
+    }
+    if (dry)
+        native.restoreRateState(rates);
+
+    const auto base = capturePlanarMaterialFlowHistory(flow.system, native, flow.u, flow.p, source, old);
+    const auto different_epoch = capturePlanarMaterialFlowHistory(
+        flow.system, native, flow.u, flow.p, other_layout, another_epoch);
+    native.setTime(.25);
+    native.setPrevDt(.25);
+    const auto clock = capturePlanarMaterialFlowHistory(flow.system, native, flow.u, flow.p, source, old);
+    native.setTime(.125);
+    native.setPrevDt(.125);
+    const auto prior = read(native.uPrev2(), comm);
+    auto altered = prior;
+    altered.at(flow.system.fieldDofOffset(flow.background)) += 19;
+    assign(native.uPrev2(), altered, comm);
+    const auto background = capturePlanarMaterialFlowHistory(flow.system, native, flow.u, flow.p, source, old);
+    assign(native.uPrev2(), prior, comm);
+    auto deeper = ts::TimeHistory::allocate(*initializer, n, 3, true);
+    seedNodal(flow, deeper, comm);
+    deeper.setTime(.125);
+    deeper.setPrevDt(.125);
+    deeper.setStepIndex(1);
+    const auto depth = capturePlanarMaterialFlowHistory(flow.system, deeper, flow.u, flow.p, source, old);
+    auto without_rates = ts::TimeHistory::allocate(*initializer, n, 2);
+    seedNodal(flow, without_rates, comm);
+    without_rates.setTime(.125);
+    without_rates.setPrevDt(.125);
+    without_rates.setStepIndex(1);
+    const auto rate_absent = capturePlanarMaterialFlowHistory(flow.system, without_rates, flow.u, flow.p, source, old);
+
+    const auto target = flow.restrictTo(still, comm);
+    const auto factory = distributedFactory(flow, comm);
+    auto prior_receiving = restorePlanarMaterialFlowHistory(base, source, *target, still, flow.system, *factory, 3);
+    const auto values = read(prior_receiving.uPrev(), comm);
+    const auto rejects = [&](const PlanarMaterialFlowHistory& alternative) {
+        try {
+            (void)restorePlanarMaterialFlowHistory(dry ? alternative : base, source, *target, still, flow.system, *factory, 3);
+            return false;
+        } catch (const std::exception&) {
+            return true;
+        }
+    };
+    const bool rejects_clock = rejects(clock);
+    const bool rejects_background = rejects(background);
+    EXPECT_TRUE(rejects_clock);
+    EXPECT_TRUE(rejects_background);
+    // The first two checks complete even on the old implementation. Do
+    // not enter its unequal assignment schedules when running the red test.
+    if (systems::collectiveAnyTrue(!rejects_clock || !rejects_background, comm))
+        return;
+    EXPECT_TRUE(rejects(depth));
+    EXPECT_TRUE(rejects(rate_absent));
+    EXPECT_THROW((void)restorePlanarMaterialFlowHistory(
+        base, dry ? other_layout : source, *target, still, flow.system, *factory, 3), std::exception);
+    EXPECT_THROW((void)restorePlanarMaterialFlowHistory(
+        dry ? different_epoch : base, dry ? other_layout : source,
+        *target, still, flow.system, *factory, 3), std::exception);
+    EXPECT_EQ(read(prior_receiving.uPrev(), comm), values);
+    EXPECT_DOUBLE_EQ(prior_receiving.dtPrev(), .125);
+    auto again = restorePlanarMaterialFlowHistory(base, source, *target, still, flow.system, *factory, 3);
+    EXPECT_EQ(read(again.uPrev(), comm), values);
+}
+
 #endif
 
 } // namespace

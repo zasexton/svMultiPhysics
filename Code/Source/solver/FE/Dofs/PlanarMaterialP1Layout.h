@@ -49,6 +49,10 @@ class PlanarMaterialP1Layout
     }
     [[nodiscard]] int owner(GlobalIndex row) const { return owners_.at(static_cast<std::size_t>(row)); }
 
+    /// Exact identity of the scalar rows and their incidence in owner charts.
+    /// Every rank in the collective layout has the same words.
+    [[nodiscard]] std::vector<std::uint64_t> canonicalVolumeWords() const;
+
     /// P1 rows in the locally visible parent's vertex order, or in its
     /// owner's order for a remote parent. Unknown or inactive IDs throw.
     [[nodiscard]] const Rows& volumeRows(GlobalIndex global_parent, std::uint64_t volume_id) const
