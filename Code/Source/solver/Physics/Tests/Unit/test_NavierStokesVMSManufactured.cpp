@@ -488,7 +488,7 @@ TEST(NavierStokesVMSManufactured, TranslatingShearHasZeroAccelerationInEachHisto
         return FunctionalFormKernel(forms.galerkin_momentum, FunctionalFormKernel::Domain::Cell,
                                     FE::assembly::RequiredData::None);
     };
-    const auto eulerian = momentum(false), moving = momentum(true);
+    auto eulerian = momentum(false), moving = momentum(true);
 
     // u = (speed, shear * (x - speed*t)) has zero material acceleration.
     // The vertical momentum residual is constant, so the triangle centroid integrates it exactly.
@@ -535,7 +535,7 @@ TEST(NavierStokesVMSManufactured, TranslatingShearHasZeroAccelerationInEachHisto
             map_gradient[0][1][0] = convection_fraction * shear;
             context.setMeshVelocities(map_velocity);
             context.setMeshVelocityJacobians(map_gradient);
-            const auto& kernel = convection_fraction == 0.0 ? eulerian : moving;
+            auto& kernel = convection_fraction == 0.0 ? eulerian : moving;
             return kernel.evaluateCellTotal(context) / area;
         };
 
