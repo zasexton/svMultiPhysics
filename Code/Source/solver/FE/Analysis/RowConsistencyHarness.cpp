@@ -140,6 +140,9 @@ RowConsistencyReport checkRowConsistency(systems::TransientSystem& transient,
     FE_THROW_IF(options.residual_operator.empty(), InvalidArgumentException,
                 "checkRowConsistency: no residual operator");
     FE_THROW_IF(!system.isSetup(), InvalidArgumentException, "checkRowConsistency: the system is not set up");
+    FE_THROW_IF(system.hasMeshAccess() && system.meshAccess().parallelSize() > 1, InvalidArgumentException,
+                "checkRowConsistency: a serial tool (dense views of the full DOF range); the system is distributed "
+                "over " + std::to_string(system.meshAccess().parallelSize()) + " ranks");
 
     const auto n_dofs = system.dofHandler().getNumDofs();
     const auto n = static_cast<std::size_t>(n_dofs);
@@ -197,6 +200,10 @@ RowConsistencyReport checkRowConsistency(systems::TransientSystem& transient,
     std::vector<double> dt_history;
     double t_level = t_n;
     for (int slot = 1; slot <= slots; ++slot) {
+        FE_THROW_IF(!integrator.historySlotStoresRate(slot) && !integrator.historySlotIsSolution(slot),
+                    InvalidArgumentException,
+                    "checkRowConsistency: history slot " + std::to_string(slot) + " of integrator '" +
+                        integrator.name() + "' holds neither a solution nor a rate (scheme constants)");
         if (integrator.historySlotStoresRate(slot)) {
             history.push_back(trajectoryValue(exact.rate, t_n, n, "rate"));
         } else {
@@ -284,9 +291,9 @@ RowConsistencyReport checkRowConsistency(systems::TransientSystem& transient,
         const auto field = static_cast<FieldId>(f);
         const GlobalIndex offset = system.fieldDofOffset(field);
         const GlobalIndex rows = system.fieldDofHandler(field).getNumDofs();
-        if (offset < 0 || offset + rows > n_dofs) {
-            continue;   // a field outside the dense DOF range (e.g. bordered global DOFs)
-        }
+        FE_THROW_IF(offset < 0 || offset + rows > n_dofs, InvalidArgumentException,
+                    "checkRowConsistency: field '" + system.fieldRecord(field).name +
+                        "' lies outside the dense DOF range (e.g. bordered global DOFs); not supported");
         FieldRowConsistency entry;
         entry.field = field;
         entry.name = system.fieldRecord(field).name;

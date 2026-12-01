@@ -278,4 +278,13 @@ TEST(RowConsistencyHarness, WrongSignedTermIsFlagged)
     }
 }
 
+TEST(RowConsistencyHarness, HistorySlotsHoldingSchemeConstantsAreRefused)
+{
+    const SpaceTimePolynomial exact{};
+    auto model = buildModel(exact);
+    const auto structural = std::make_shared<GeneralizedAlphaSecondOrderIntegrator>(
+        GeneralizedAlphaSecondOrderIntegratorOptions{.alpha_m = 0.5, .alpha_f = 0.5, .beta = 0.25, .gamma = 0.5});
+    EXPECT_THROW((void)check(*model, exact, structural, {}), InvalidArgumentException);
+}
+
 } // namespace svmp::FE::timestepping::test

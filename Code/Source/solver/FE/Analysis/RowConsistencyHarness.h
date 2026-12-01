@@ -38,7 +38,9 @@
  * - history slot j (one-based) holds the rate at t_n when
  *   `TimeIntegrator::historySlotStoresRate(j)`, otherwise the solution at
  *   t_{n+1-j} (t_n, t_n - dt_n, ...; ConsistencyStep::previous_steps, the
- *   step itself when empty).
+ *   step itself when empty).  An integrator that keeps scheme constants in a
+ *   slot (neither a solution nor a rate, e.g. the second-order structural
+ *   schemes) is refused.
  *
  * Term operators: a formulation installs each additive term of its residual
  * under its own operator tag (installTermOperators, measurement installs that
@@ -48,7 +50,8 @@
  *
  * Constrained rows (system constraints) are skipped by default: they hold the
  * constraint, not the formulation's equations.  Serial (single-rank) tool:
- * assembly is into dense views of the full DOF range.
+ * assembly is into dense views of the full DOF range; a distributed system and
+ * a field outside that range (bordered global DOFs) are refused.
  *
  * Steps that no TimeIntegrator holds are not represented: the Crank-Nicolson
  * start of BDF2, which the TimeLoop assembles from endpoint residuals, has no
