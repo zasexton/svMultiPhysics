@@ -228,6 +228,8 @@ struct Parent {
     GlobalIndex global;
     int owner;
     bool owned;
+    std::array<GlobalIndex, 3> nodes;
+    std::array<bool, 3> exterior;
     Triangle physical;
     Real elevation;
     Bounds bounds;
@@ -290,6 +292,62 @@ struct Segment {
     std::uint64_t source_edge;
 };
 
+struct IncidentSegment {
+    Segment geometry;
+    CutInterfaceVolumeIncidence incidence;
+};
+
+// Split only where an adjacent region changes. A quadrature subdivision of
+// the same region on either side must leave the original trace whole.
+std::vector<IncidentSegment> incidentSegments(const Segment& segment, const std::vector<Piece>& wet,
+                                              const std::vector<std::uint64_t>& wet_ids,
+                                              const std::vector<Piece>& dry,
+                                              const std::vector<std::uint64_t>& dry_ids)
+{
+    using Hit = std::pair<Interval, std::uint64_t>;
+    std::set<Rational> endpoints{0, 1};
+    const auto collect = [&](const std::vector<Piece>& pieces, const std::vector<std::uint64_t>& ids) {
+        std::vector<Hit> hits;
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            const auto& p = pieces[i].polygon;
+            for (std::size_t j = 0; j < p.size(); ++j) {
+                if (auto span = sharedInterval(segment.a, segment.b, p[j], p[(j + 1) % p.size()])) {
+                    endpoints.insert(span->first);
+                    endpoints.insert(span->last);
+                    hits.emplace_back(*span, ids[i]);
+                }
+            }
+        }
+        return hits;
+    };
+    const auto negative = collect(wet, wet_ids), positive = collect(dry, dry_ids);
+    const auto incident = [](const std::vector<Hit>& hits, const Rational& t) {
+        std::uint64_t id = 0;
+        for (const auto& [span, region] : hits) {
+            if (span.first < t && t < span.last) {
+                if (id && id != region)
+                    throw std::invalid_argument("ambiguous planar interface incidence");
+                id = region;
+            }
+        }
+        return id;
+    };
+    std::vector<IncidentSegment> pieces;
+    for (auto it = endpoints.begin(), next = std::next(it); next != endpoints.end(); ++it, ++next) {
+        const Rational middle = (*it + *next) / 2;
+        const CutInterfaceVolumeIncidence sides{incident(negative, middle), incident(positive, middle)};
+        if (!sides.negative)
+            throw std::invalid_argument("exposed material segment lacks its source region");
+        const auto end = interpolate(segment.a, segment.b, *next);
+        if (!pieces.empty() && pieces.back().incidence.negative == sides.negative &&
+            pieces.back().incidence.positive == sides.positive)
+            pieces.back().geometry.b = end;
+        else
+            pieces.push_back({{interpolate(segment.a, segment.b, *it), end, segment.source_edge}, sides});
+    }
+    return pieces;
+}
+
 // Divide an accepted integration triangle where an exposed interface
 // starts or ends partway along one of its edges. Otherwise advecting that
 // edge would project a wall or a joined seam onto the free boundary.
@@ -345,9 +403,44 @@ std::vector<BoundaryInterval> sourceEdges(const Triangle& triangle, const std::v
 struct Image {
     const Source* source;
     Triangle vertices; // counterclockwise in the receiving chart
+    std::array<std::uint64_t, 3> edge_ids;
+    bool has_area;
 };
 
-std::vector<Segment> exposedSegments(const std::vector<Piece>& wet, const std::vector<Image>& neighbors)
+// A neighboring image can cover part of an edge while its interior is
+// wholly in the next background cell. Only opposite material covers a seam.
+std::vector<Interval> exposedIntervals(const Vertex& a, const Vertex& b, const Source* source,
+                                       const std::vector<Image>& neighbors)
+{
+    std::vector<Interval> covered;
+    for (const auto& neighbor : neighbors) {
+        if (neighbor.source == source)
+            continue;
+        const auto& q = neighbor.vertices;
+        for (std::size_t j = 0; j < 3; ++j) {
+            const auto& c = q[j];
+            const auto& d = q[(j + 1) % 3];
+            if ((b.x - a.x) * (d.x - c.x) + (b.y - a.y) * (d.y - c.y) >= 0)
+                continue;
+            if (auto span = sharedInterval(a, b, c, d))
+                covered.push_back(*span);
+        }
+    }
+    std::sort(covered.begin(), covered.end(), [](const auto& l, const auto& r) { return l.first < r.first; });
+    std::vector<Interval> result;
+    Rational end = 0;
+    for (const auto& span : covered) {
+        if (end < span.first)
+            result.push_back({end, span.first});
+        end = std::max(end, span.last);
+    }
+    if (end < 1)
+        result.push_back({end, 1});
+    return result;
+}
+
+std::vector<Segment> exposedSegments(const Parent& parent, const std::vector<Piece>& wet,
+                                     const std::vector<Image>& neighbors)
 {
     std::vector<Segment> segments;
     for (const auto& piece : wet) {
@@ -355,52 +448,54 @@ std::vector<Segment> exposedSegments(const std::vector<Piece>& wet, const std::v
         for (std::size_t i = 0; i < p.size(); ++i) {
             const auto& a = p[i];
             const auto& b = p[(i + 1) % p.size()];
-            std::uint64_t source_edge = 0;
-            bool parent_edge = false;
+            std::optional<std::uint64_t> source_edge;
+            bool exterior = false;
             for (std::size_t j = 0; j < 3; ++j) {
                 const auto next = (j + 1) % 3;
-                if (sharedInterval(a, b, piece.image_in_parent[j], piece.image_in_parent[next])) {
+                if (sharedInterval(a, b, piece.image_in_parent[j], piece.image_in_parent[next]))
                     source_edge = piece.source->data.interface_edges[j];
-                }
-                if (sharedInterval(a, b, reference[j], reference[next]))
-                    parent_edge = true;
+                if (parent.exterior[j] && sharedInterval(a, b, reference[j], reference[next]))
+                    exterior = true;
             }
-            std::vector<Interval> covered;
-            // An opposite material triangle can lie entirely in the next
-            // background cell. Its coincident edge still removes this seam.
-            for (const auto& neighbor : neighbors) {
-                if (neighbor.source == piece.source)
-                    continue;
-                const auto& q = neighbor.vertices;
-                for (std::size_t j = 0; j < q.size(); ++j) {
-                    const auto& c = q[j];
-                    const auto& d = q[(j + 1) % q.size()];
-                    if ((b.x - a.x) * (d.x - c.x) + (b.y - a.y) * (d.y - c.y) >= 0)
-                        continue;
-                    if (auto span = sharedInterval(a, b, c, d))
-                        covered.push_back(*span);
-                }
-            }
-            std::sort(covered.begin(), covered.end(),
-                      [](const Interval& l, const Interval& r) { return l.first < r.first; });
-            const auto emit = [&](const Rational& lo, const Rational& hi) {
-                if (hi <= lo)
-                    return;
-                if (source_edge) {
-                    segments.push_back({interpolate(a, b, lo), interpolate(a, b, hi), source_edge});
-                } else if (!parent_edge) {
+            if (!source_edge)
+                continue; // created by clipping, inside this source triangle
+            for (const auto& span : exposedIntervals(a, b, piece.source, neighbors)) {
+                if (*source_edge) {
+                    segments.push_back(
+                        {interpolate(a, b, span.first), interpolate(a, b, span.last), *source_edge});
+                } else if (!exterior) {
                     throw std::invalid_argument("unpaired planar material edge has no interface identity");
                 }
-            };
-            Rational end = 0;
-            for (const auto& span : covered) {
-                emit(end, span.first);
-                end = std::max(end, span.last);
             }
-            emit(end, 1);
         }
     }
     return segments;
+}
+
+// Publish an aligned segment only on the material owner. Both parents still
+// evaluate the same zero set on their common face.
+void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>& neighbors)
+{
+    for (const auto& image : neighbors) {
+        if (image.has_area)
+            continue;
+        for (std::size_t i = 0; i < 3; ++i) {
+            if (!image.edge_ids[i])
+                continue;
+            const auto& a = image.vertices[i];
+            const auto& b = image.vertices[(i + 1) % 3];
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto edge = sharedInterval(a, b, reference[j], reference[(j + 1) % 3]);
+                if (!edge)
+                    continue;
+                const auto l = interpolate(a, b, edge->first), r = interpolate(a, b, edge->last);
+                for (const auto& span : exposedIntervals(l, r, image.source, neighbors)) {
+                    traces.push_back(
+                        {interpolate(l, r, span.first), interpolate(l, r, span.last), image.edge_ids[i]});
+                }
+            }
+        }
+    }
 }
 
 struct RepresentedCell {
@@ -578,17 +673,22 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
         for (std::size_t j = 0; j < 3; ++j)
             image[j] = inversePoint(parent.physical, source.arrival[j]);
         auto ccw = image;
-        if (orient(ccw[0], ccw[1], ccw[2]) < 0)
+        auto edge_ids = source.data.interface_edges;
+        if (orient(ccw[0], ccw[1], ccw[2]) < 0) {
             std::swap(ccw[1], ccw[2]);
-        neighbors.push_back({&source, ccw});
+            std::swap(edge_ids[0], edge_ids[2]);
+        }
         auto inside = intersect(Polygon(ccw.begin(), ccw.end()), reference);
+        neighbors.push_back({&source, ccw, edge_ids, !inside.empty()});
         if (inside.empty())
             continue;
         subtractMaterial(dry, inside);
         wet_fraction += doubleArea(inside);
         wet.push_back({std::move(inside), &source, std::move(image)});
     }
-    field.segments = exposedSegments(wet, neighbors);
+    field.segments = exposedSegments(parent, wet, neighbors);
+    const auto published = field.segments.size();
+    appendNeighborTraces(field.segments, neighbors);
     for (const auto& piece : wet)
         field.material.push_back(piece.polygon);
     LevelSetCellCutInput corners;
@@ -603,9 +703,16 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     std::vector<std::uint64_t> dry_regions;
     appendRegions(result, parent, wet, Side::Negative, topology, rule, field.regions);
     appendRegions(result, parent, dry, Side::Positive, topology, rule, dry_regions);
+    std::vector<IncidentSegment> traces;
+    for (std::size_t j = 0; j < published; ++j) {
+        const auto parts = incidentSegments(field.segments[j], wet, field.regions, dry, dry_regions);
+        traces.insert(traces.end(), parts.begin(), parts.end());
+    }
     LocalIndex number = 0;
-    for (const auto& segment : field.segments) {
+    for (const auto& trace : traces) {
+        const auto& segment = trace.geometry;
         CutInterfaceFragment fragment;
+        fragment.volume_incidence = trace.incidence;
         fragment.parent_cell = parent.local;
         fragment.parent_cell_global_id = parent.global;
         fragment.owner_rank = parent.owner;
@@ -687,6 +794,72 @@ PlanarMaterialP1Transfer planarMaterialP1Transfer(const PlanarMaterialOverlap& o
 
 namespace
 {
+using EdgeNodes = std::pair<GlobalIndex, GlobalIndex>;
+using ParentNodes = std::array<GlobalIndex, 3>;
+
+std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const RepresentedCell* cell)
+{
+    std::vector<Triangle> triangles;
+    if (cell) {
+        for (std::size_t k = 0; k < cell->material.size(); ++k) {
+            if (cell->regions[k] != r.stable_id)
+                continue;
+            const auto& p = cell->material[k];
+            for (std::size_t j = 1; j + 1 < p.size(); ++j) {
+                if (orient(p[0], p[j], p[j + 1]) != 0)
+                    triangles.push_back({p[0], p[j], p[j + 1]});
+            }
+        }
+    } else if (r.full_cell_equivalent) {
+        triangles.push_back(reference);
+    } else {
+        for (const auto& simplex : r.reference_subcells) {
+            if (simplex.vertex_count != 3 || simplex.measure_scale != 1) {
+                throw std::invalid_argument("planar material map requires unscaled reference triangles");
+            }
+            triangles.push_back(
+                {exact(simplex.vertices[0]), exact(simplex.vertices[1]), exact(simplex.vertices[2])});
+        }
+    }
+    if (triangles.empty())
+        throw std::invalid_argument("planar material source region has no reference triangulation");
+    return triangles;
+}
+
+// Use the weight of the larger-numbered endpoint to identify a point on a
+// shared edge in either parent chart. Include ghost triangulations: only an
+// owner emits a trajectory, but the neighbor can introduce a shared vertex.
+class SharedEdgeVertices
+{
+  public:
+    void insert(const ParentNodes& nodes, const Vertex& v)
+    {
+        const std::array<Rational, 3> weights{1 - v.x - v.y, v.x, v.y};
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto j = (i + 1) % 3;
+            if (weights[(i + 2) % 3] == 0 && weights[i] > 0 && weights[j] > 0)
+                points_[std::minmax(nodes[i], nodes[j])].insert(nodes[i] > nodes[j] ? weights[i]
+                                                                                    : weights[j]);
+        }
+    }
+
+    void append(const ParentNodes& nodes, std::vector<Vertex>& vertices) const
+    {
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto j = (i + 1) % 3;
+            const auto edge = points_.find(std::minmax(nodes[i], nodes[j]));
+            if (edge == points_.end())
+                continue;
+            for (const auto& t : edge->second)
+                vertices.push_back(
+                    interpolate(reference[i], reference[j], nodes[i] < nodes[j] ? t : Rational(1 - t)));
+        }
+    }
+
+  private:
+    std::map<EdgeNodes, std::set<Rational>> points_;
+};
+
 std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfaceDomain& accepted,
                                                           const assembly::IMeshAccess& mesh,
                                                           const PlanarMaterialPositionMap& map,
@@ -725,6 +898,28 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         surfaces[f.parent_cell].push_back(
             {exact(f.vertices[0].parent_coordinate), exact(f.vertices[1].parent_coordinate), id});
     }
+    std::map<MeshIndex, ParentNodes> parent_nodes;
+    std::map<std::uint64_t, std::vector<Triangle>> region_triangles;
+    SharedEdgeVertices face_vertices;
+    for (const auto& r : accepted.volumeRegions()) {
+        if (!r.active() || r.side != Side::Negative)
+            continue;
+        (void)is_owned(r);
+        auto [parent, inserted] = parent_nodes.try_emplace(r.parent_cell);
+        if (inserted) {
+            std::vector<GlobalIndex> nodes;
+            mesh.getCellNodes(r.parent_cell, nodes);
+            if (mesh.getCellType(r.parent_cell) != ElementType::Triangle3 || nodes.size() != 3)
+                throw std::invalid_argument("planar material source requires a fixed Triangle3 parent");
+            std::copy(nodes.begin(), nodes.end(), parent->second.begin());
+        }
+        auto triangles = acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr);
+        for (const auto& t : triangles)
+            for (const auto& v : t)
+                face_vertices.insert(parent->second, v);
+        if (!region_triangles.emplace(r.stable_id, std::move(triangles)).second)
+            throw std::invalid_argument("duplicate accepted planar material region identity");
+    }
     std::vector<PlanarMaterialTriangle> result;
     for (const auto& r : accepted.volumeRegions()) {
         if (!r.active() || r.side != Side::Negative || !is_owned(r))
@@ -737,31 +932,9 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         const auto physical = exactTriangle({nodes[0], nodes[1], nodes[2]});
         const auto* cell = represented ? &represented->at(r.parent_cell) : nullptr;
         const auto& surface = cell ? cell->segments : surfaces[r.parent_cell];
-        std::vector<Triangle> triangles;
-        if (r.full_cell_equivalent) {
-            triangles.push_back(reference);
-        } else if (cell) {
-            for (std::size_t k = 0; k < cell->material.size(); ++k) {
-                if (cell->regions[k] != r.stable_id)
-                    continue;
-                const auto& p = cell->material[k];
-                for (std::size_t j = 1; j + 1 < p.size(); ++j) {
-                    if (orient(p[0], p[j], p[j + 1]) != 0)
-                        triangles.push_back({p[0], p[j], p[j + 1]});
-                }
-            }
-        } else {
-            for (const auto& simplex : r.reference_subcells) {
-                if (simplex.vertex_count != 3 || simplex.measure_scale != 1) {
-                    throw std::invalid_argument("planar material map requires unscaled reference triangles");
-                }
-                triangles.push_back(
-                    {exact(simplex.vertices[0]), exact(simplex.vertices[1]), exact(simplex.vertices[2])});
-            }
-        }
-        if (triangles.empty())
-            throw std::invalid_argument("planar material source region has no reference triangulation");
+        const auto& triangles = region_triangles.at(r.stable_id);
         std::vector<Vertex> neighbors;
+        face_vertices.append(parent_nodes.at(r.parent_cell), neighbors);
         for (const auto& t : triangles)
             neighbors.insert(neighbors.end(), t.begin(), t.end());
         std::map<Point, std::pair<Point, Point>> saved_vertices;
@@ -873,10 +1046,41 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
         if (orient(physical[0], physical[1], physical[2]) == 0) {
             throw std::invalid_argument("singular planar background triangle");
         }
-        parents.push_back({static_cast<MeshIndex>(cell), mesh.getCellGlobalId(cell),
-                           mesh.getCellOwnerRank(cell), mesh.isOwnedCell(cell), physical, coords[0][2],
+        std::vector<GlobalIndex> nodes;
+        mesh.getCellNodes(cell, nodes);
+        if (nodes.size() != 3)
+            throw std::invalid_argument("invalid planar background vertex count");
+        parents.push_back({static_cast<MeshIndex>(cell),
+                           mesh.getCellGlobalId(cell),
+                           mesh.getCellOwnerRank(cell),
+                           mesh.isOwnedCell(cell),
+                           {nodes[0], nodes[1], nodes[2]},
+                           {},
+                           physical,
+                           coords[0][2],
                            Bounds(vertices)});
     });
+    using Edge = std::pair<GlobalIndex, GlobalIndex>;
+    const auto edge_key = [](const Parent& p, std::size_t side) -> Edge {
+        return std::minmax(p.nodes[side], p.nodes[(side + 1) % 3]);
+    };
+    std::map<Edge, unsigned> incidences;
+    for (const auto& p : parents) {
+        for (std::size_t i = 0; i < 3; ++i)
+            ++incidences[edge_key(p, i)];
+    }
+    std::set<std::pair<GlobalIndex, LocalIndex>> physical_faces;
+    if (mesh.parallelSize() > 1) {
+        mesh.forEachBoundaryFace(-1, [&](GlobalIndex face, GlobalIndex cell) {
+            physical_faces.emplace(cell, mesh.getLocalFaceIndex(face, cell));
+        });
+    }
+    for (auto& p : parents) {
+        for (LocalIndex i = 0; i < 3; ++i) {
+            p.exterior[i] = incidences.at(edge_key(p, i)) == 1 &&
+                            (mesh.parallelSize() == 1 || !p.owned || physical_faces.contains({p.local, i}));
+        }
+    }
     std::sort(parents.begin(), parents.end(), [](const Parent& a, const Parent& b) {
         return std::tie(a.bounds.xmin, a.global) < std::tie(b.bounds.xmin, b.global);
     });

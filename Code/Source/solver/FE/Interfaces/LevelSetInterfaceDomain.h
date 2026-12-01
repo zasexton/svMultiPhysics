@@ -276,7 +276,9 @@ struct CutInterfaceDomainRequest {
                 ((implicit_geometry_mode.empty() ||
                   implicit_geometry_mode == "LinearCorner") &&
                  (implicit_quadrature_backend.empty() ||
-                  implicit_quadrature_backend == "LinearCorner"))) &&
+                  implicit_quadrature_backend == "LinearCorner")) ||
+                (implicit_geometry_mode == "PlanarMaterial" &&
+                 implicit_quadrature_backend == "PlanarMaterial")) &&
                quadrature_order >= 0 &&
                resolvedInterfaceQuadratureOrder() >= 0 &&
                resolvedVolumeQuadratureOrder() >= 0 &&
@@ -713,6 +715,13 @@ struct CutInterfaceVolumeRegion {
     }
 };
 
+/// Exact same-parent incidence of an oriented surface fragment. A zero id
+/// denotes a side outside this parent, as on a background-aligned interface.
+struct CutInterfaceVolumeIncidence {
+    std::uint64_t negative{0};
+    std::uint64_t positive{0};
+};
+
 struct CutInterfaceFragment {
     LinearCornerStrictBranch construction_observation{LinearCornerStrictBranch::Unchecked};
     int interface_marker{-1};
@@ -748,6 +757,7 @@ struct CutInterfaceFragment {
     std::vector<CutInterfaceQuadraturePoint> quadrature_points{};
     int moment_certificate_order{-1};
     std::vector<CutInterfaceQuadraturePoint> moment_certificate_points{};
+    std::optional<CutInterfaceVolumeIncidence> volume_incidence{};
 
     [[nodiscard]] bool active() const noexcept {
         return interface_marker >= 0 &&
@@ -1460,6 +1470,19 @@ public:
 
     [[nodiscard]] std::vector<GeneratedInterfaceTwoSidedBinding>
     twoSidedParentCellBindings() const {
+        return twoSidedBindings(false);
+    }
+
+    /// Use the actual incident region when the geometry producer supplies
+    /// it. Older producers retain the established parent-cell binding.
+    [[nodiscard]] std::vector<GeneratedInterfaceTwoSidedBinding>
+    twoSidedIntegrationBindings() const {
+        return twoSidedBindings(true);
+    }
+
+private:
+    [[nodiscard]] std::vector<GeneratedInterfaceTwoSidedBinding>
+    twoSidedBindings(bool use_incidence) const {
         // Active volume regions keyed by (parent cell, marker) and, within a
         // key, by region index: each fragment visits exactly the regions a
         // scan over all regions would accept, in the same order.
@@ -1518,6 +1541,12 @@ public:
                 same_parent_less);
             for (auto key = first; key != last; ++key) {
                 const auto& region = volume_regions_[key->index];
+                if (use_incidence && fragment.volume_incidence) {
+                    const auto& incidence = *fragment.volume_incidence;
+                    const auto incident = region.side == geometry::CutIntegrationSide::Negative
+                                              ? incidence.negative : incidence.positive;
+                    if (region.stable_id != incident) continue;
+                }
                 if (region.side == geometry::CutIntegrationSide::Negative) {
                     binding.negative_volume_region_stable_ids.push_back(
                         region.stable_id);
@@ -1525,6 +1554,13 @@ public:
                     binding.positive_volume_region_stable_ids.push_back(
                         region.stable_id);
                 }
+            }
+            if (use_incidence && fragment.volume_incidence &&
+                (binding.negative_volume_region_stable_ids.size() !=
+                     std::size_t(fragment.volume_incidence->negative != 0u) ||
+                 binding.positive_volume_region_stable_ids.size() !=
+                     std::size_t(fragment.volume_incidence->positive != 0u))) {
+                throw std::invalid_argument("interface fragment has inconsistent incident volume identities");
             }
             bindings.push_back(std::move(binding));
         }
@@ -1543,6 +1579,7 @@ public:
         return bindings;
     }
 
+public:
     [[nodiscard]] CutInterfaceDomainSummary summary() const noexcept {
         CutInterfaceDomainSummary s;
         s.interface_marker = request_.interface_marker;

@@ -352,4 +352,113 @@ TEST(PlanarMaterialCut, PublishesTheBoundaryOfAFullyOccupiedParent)
     const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
     EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume, .5, 1e-14);
 }
+
+TEST(PlanarMaterialCut, ResolvesInteriorMaterialVerticesBeforeANonuniformUpdate)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const Point a{.375, .125, 0}, b{.375, .375, 0}, m{.375, .25, 0}, c{.125, .25, 0}, d{.5, .25, 0};
+    const auto cut = I::buildPlanarMaterialCut(
+        request(), mesh, std::array{material({c, a, b}, 1), material({a, d, m}, 2), material({m, d, b}, 3)});
+    const auto next = cut.mapVertices(mesh, [](const auto&, const Point&, Point x) {
+        x[0] += (x[1] - .125) * (.375 - x[1]);
+        return x;
+    });
+    const auto moved = I::buildPlanarMaterialCut(request(), mesh, next);
+    EXPECT_EQ(moved.domain.fragments().size(), 4u);
+    EXPECT_EQ(moved.domain.volumeRegions().size(), 2u);
+}
+
+TEST(PlanarMaterialCut, BindsEachSurfaceTraceToItsTouchingRegion)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto a = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 11);
+    const auto b = material({{{.5, .125, 0}, {.75, .125, 0}, {.5, .375, 0}}}, 12);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, std::array{a, b});
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    FE::assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(snapshot);
+    const auto bindings = context.generatedInterfaceTwoSidedBindingsForMarker(request().interface_marker);
+    ASSERT_EQ(bindings.size(), 6u);
+    ASSERT_EQ(cut.overlaps.size(), 2u);
+    for (const auto& binding : bindings) {
+        const auto& fragments = cut.domain.fragments();
+        const auto f = std::find_if(fragments.begin(), fragments.end(), [&](const auto& x) {
+            return x.stable_id == binding.interface_stable_id;
+        });
+        ASSERT_NE(f, fragments.end());
+        const auto index = static_cast<std::size_t>(f - fragments.begin());
+        const auto expected =
+            cut.interface_edges[index] < 36 ? cut.overlaps[0].target_region : cut.overlaps[1].target_region;
+        EXPECT_EQ(binding.negative_volume_region_stable_ids, (std::vector<std::uint64_t>{expected}));
+        EXPECT_EQ(binding.positive_volume_region_stable_ids.size(), 1u);
+    }
+    for (const auto& legacy : cut.domain.twoSidedParentCellBindings())
+        EXPECT_EQ(legacy.negative_volume_region_stable_ids.size(), 2u);
+}
+
+TEST(PlanarMaterialCut, FullParentRuleIntegratesItsAdvertisedOrder)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {});
+    const auto rules = cut.domain.volumeQuadratureRules();
+    ASSERT_EQ(rules.size(), 1u);
+    double x2 = 0;
+    for (const auto& q : rules[0].points)
+        x2 += q.weight * q.point[0] * q.point[0];
+    EXPECT_NEAR(x2, 1. / 12, 2e-14);
+}
+
+#if SVMP_FE_WITH_MESH
+TEST(PlanarMaterialCut, SharesTheAlignedZeroSetAndRequiresAnInteriorSourceEdgeIdentity)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    auto a = material({{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}}, 7);
+    a.interface_edges = {0, 91, 0};
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&a, 1});
+    ASSERT_EQ(cut.domain.fragments().size(), 1u);
+    EXPECT_NEAR(cut.evaluator.value(0, {.5, .5, 0}, {}), 0, 1e-15);
+    EXPECT_NEAR(cut.evaluator.value(1, {0, .5, 0}, {}), 0, 1e-15);
+    a.interface_edges[1] = 0;
+    EXPECT_THROW(I::buildPlanarMaterialCut(request(), mesh, {&a, 1}), std::invalid_argument);
+}
+
+TEST(PlanarMaterialCut, RetracesBothParentsAtAnInteriorVertexOfTheirCommonWetEdge)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    const Point a{.75, .25, 0}, b{.25, .75, 0}, m{.5, .5, 0}, c{.25, .25, 0}, d{.75, .75, 0};
+    auto first = material({c, a, b}, 1);
+    auto second = material(first.departure, 2), third = material(first.departure, 3);
+    second.arrival = {a, d, m};
+    third.arrival = {m, d, b};
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, std::array{first, second, third});
+    std::set<FE::MeshIndex> parents_at_midpoint;
+    const auto next = cut.mapVertices(mesh, [&](const auto& r, const Point&, Point x) {
+        if (x == m) {
+            parents_at_midpoint.insert(r.parent_cell);
+            x[0] += .03125;
+        }
+        return x;
+    });
+    EXPECT_EQ(parents_at_midpoint, (std::set<FE::MeshIndex>{0, 1}));
+    const auto moved = I::buildPlanarMaterialCut(request(), mesh, next);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(moved.domain, {}, {}, mesh, {}, moved.evaluator);
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume, .25, 1e-14);
+    EXPECT_EQ(moved.domain.fragments().size(), 4u);
+}
+#endif
+
+TEST(PlanarMaterialCut, RetainsExactClassificationFromTheAcceptedLinearCornerRequest)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto req = request();
+    req.coefficient_classification_policy = I::LevelSetCoefficientClassificationPolicy::ExactRepresentedZero;
+    const auto input = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 5);
+    const auto cut = I::buildPlanarMaterialCut(req, mesh, {&input, 1});
+    EXPECT_EQ(cut.domain.request().resolvedCoefficientClassificationBand(), 0);
+    EXPECT_EQ(cut.domain.fragments().size(), 3u);
+    req.implicit_geometry_mode = "HighOrderSubcell";
+    EXPECT_FALSE(req.valid());
+}
 } // namespace

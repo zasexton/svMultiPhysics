@@ -1121,7 +1121,7 @@ public:
                 markModified();
             }
         }
-        auto two_sided_bindings = domain.twoSidedParentCellBindings();
+        auto two_sided_bindings = domain.twoSidedIntegrationBindings();
         if (!two_sided_bindings.empty()) {
             auto& stored_bindings =
                 generated_interface_two_sided_bindings_by_marker_[marker];
