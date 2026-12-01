@@ -61,6 +61,7 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
                     const assembly::IMeshAccess& mesh, std::span<const Real> accepted,
                     std::size_t channels, int order, const PlanarMaterialSourceDensity& density)
 {
+    cut.validateRegisteredOverlaps();
     const auto& request = cut.domain.request();
     if (mesh.revisionTrackingAvailable() &&
         (request.mesh_geometry_revision != mesh.geometryRevision() ||

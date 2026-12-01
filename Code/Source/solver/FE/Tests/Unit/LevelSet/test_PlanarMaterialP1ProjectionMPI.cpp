@@ -37,6 +37,69 @@ std::shared_ptr<svmp::Mesh> projectedSquare(int halo, int rank)
     return native;
 }
 
+interfaces::CutInterfaceDomainRequest projectionRequest(std::uint64_t epoch)
+{
+    interfaces::CutInterfaceDomainRequest r;
+    r.generated_domain_id = "crossing-history";
+    r.source = interfaces::LevelSetInterfaceSource::fromEvaluator("crossing-history", 1, epoch);
+    r.interface_marker = 92;
+    r.quadrature_order = 2;
+    return r;
+}
+
+TEST(PlanarMaterialP1ProjectionMPI, DryPeerRejectsAHiddenSourceMassLossOrEqualAreaSubstitution)
+{
+    using Point = std::array<Real, 3>;
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two triangle owners";
+    auto native = projectedSquare(0, comm.rank());
+    assembly::MeshAccess mesh(*native);
+    const bool receives = mesh.getCellGlobalId(0) == 0;
+    std::vector<interfaces::PlanarMaterialTriangle> seeds;
+    if (receives) {
+        const auto seed = [&](std::uint64_t id, interfaces::PlanarTriangleCoordinates vertices) {
+            auto& t = seeds.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = id;
+            t.source_coordinates = t.departure = t.arrival = vertices;
+            t.interface_edges = {3 * id, 3 * id + 1, 3 * id + 2};
+        };
+        seed(1, {{{0, 0, 0}, {.25, 0, 0}, {0, .5, 0}}});
+        seed(2, {{{.5, 0, 0}, {1, 0, 0}, {.5, .5, 0}}});
+    }
+    const auto old = buildDistributedPlanarMaterialCut(projectionRequest(1), mesh, seeds, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    std::uint64_t first_id = 0;
+    for (const auto& o : old.overlaps)
+        if (o.source_region == 1)
+            first_id = o.target_region;
+    const auto moved = old.mapVertices(mesh, [&](const auto& r, const Point&, const Point& x) -> Point {
+        return r.stable_id == first_id ? Point{2 * x[0], x[1], 0} : Point{.5 - x[1], x[0] + x[1] - .5, 0};
+    });
+    auto now = buildDistributedPlanarMaterialCut(projectionRequest(2), mesh, moved, comm);
+    const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
+    ASSERT_EQ(source.numRows(), 6);
+    ASSERT_EQ(target.numRows(), 3);
+    ASSERT_FALSE(collectiveAnyTrue(now.overlaps.size() != (receives ? 2u : 0u), comm));
+    const auto all_ids = collectiveGatherWords(std::span(&first_id, 1), comm, "test source region");
+    first_id = std::max(all_ids[0], all_ids[1]);
+    std::vector<Real> large(6);
+    for (auto row : source.ownerVolumeRows(0, first_id))
+        large[static_cast<std::size_t>(row)] = std::ldexp(1., 1023);
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, large, 1, 2, comm,
+        [&](auto, auto region, const auto&) { return region == first_id ? std::ldexp(1., -1074) : 1.; }),
+        std::exception);
+    if (receives) {
+        EXPECT_NE(now.overlaps.front().source_region, now.overlaps.back().source_region);
+        EXPECT_EQ(now.overlaps.front().target_region, now.overlaps.back().target_region);
+        now.overlaps.back() = now.overlaps.front();
+    }
+    const std::vector<Real> constants(6, 2.);
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, constants, 1, 2, comm),
+                 std::exception);
+}
+
 TEST(PlanarMaterialP1ProjectionMPI, AffineFieldsCrossFromAnOwnerIntoAnEmptyNeighbor)
 {
     using Point = std::array<Real, 3>;
@@ -46,14 +109,6 @@ TEST(PlanarMaterialP1ProjectionMPI, AffineFieldsCrossFromAnOwnerIntoAnEmptyNeigh
     for (int halo : {0, 1}) {
         auto native = projectedSquare(halo, comm.rank());
         assembly::MeshAccess mesh(*native);
-        const auto make_request = [](std::uint64_t epoch) {
-            interfaces::CutInterfaceDomainRequest r;
-            r.generated_domain_id = "crossing-history";
-            r.source = interfaces::LevelSetInterfaceSource::fromEvaluator("crossing-history", 1, epoch);
-            r.interface_marker = 92;
-            r.quadrature_order = 2;
-            return r;
-        };
         GlobalIndex owned = -1;
         mesh.forEachOwnedCell([&](GlobalIndex cell) { owned = mesh.getCellGlobalId(cell); });
         std::vector<interfaces::PlanarMaterialTriangle> seed;
@@ -65,12 +120,12 @@ TEST(PlanarMaterialP1ProjectionMPI, AffineFieldsCrossFromAnOwnerIntoAnEmptyNeigh
             t.interface_edges = {1, 2, 3};
             seed.push_back(t);
         }
-        const auto old = buildDistributedPlanarMaterialCut(make_request(1), mesh, seed, comm);
+        const auto old = buildDistributedPlanarMaterialCut(projectionRequest(1), mesh, seed, comm);
         const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
         ASSERT_EQ(source.numRows(), 3);
         const std::array<Real, 6> accepted{1, -2, 3, -1, -2, 2};
         const auto stationary = old.mapVertices(mesh, [](const auto&, const Point&, const Point& x) { return x; });
-        const auto still = buildDistributedPlanarMaterialCut(make_request(2), mesh, stationary, comm);
+        const auto still = buildDistributedPlanarMaterialCut(projectionRequest(2), mesh, stationary, comm);
         const auto same = dofs::buildPlanarMaterialP1Layout(still, mesh, comm);
         EXPECT_EQ(still.overlaps.empty(), owned == 1);
         const auto identity = projectPlanarMaterialP1(source, same, still, mesh, accepted, 2, 2, comm);
@@ -80,7 +135,7 @@ TEST(PlanarMaterialP1ProjectionMPI, AffineFieldsCrossFromAnOwnerIntoAnEmptyNeigh
         const auto moved = old.mapVertices(mesh, [](const auto&, const Point&, const Point& x) -> Point {
             return {x[0] + .125, x[1] + .125, 0};
         });
-        const auto now = buildDistributedPlanarMaterialCut(make_request(2), mesh, moved, comm);
+        const auto now = buildDistributedPlanarMaterialCut(projectionRequest(2), mesh, moved, comm);
         const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
         ASSERT_EQ(target.numRows(), 4);
         const auto projected = projectPlanarMaterialP1(source, target, now, mesh, accepted, 2, 2, comm);

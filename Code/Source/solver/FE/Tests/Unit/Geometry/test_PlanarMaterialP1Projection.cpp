@@ -142,6 +142,47 @@ TEST(PlanarMaterialP1Projection, DistinctJacobiansAndOldDensityPreserveAllMerged
     EXPECT_NEAR(incoming_mass[0] + incoming_mass[1], 35. / 96, 2e-15);
     EXPECT_NEAR(momentum, 2 * incoming_mass[0] - incoming_mass[1], 5e-14);
     EXPECT_NEAR(momentum, -7. / 48, 5e-14);
+    std::vector<Real> large(values.size());
+    for (auto row : source.volumeRows(0, id_a))
+        large[static_cast<std::size_t>(row)] = std::ldexp(1., 1023);
+    // The tiny-density patch carries 2^-55 of the field. B contributes a
+    // full-rank matrix even if the quadrature of A silently vanishes.
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, large, 1, 2, {},
+        [&](auto, auto region, const auto&) {
+            return region == id_a ? std::ldexp(1., -1074) : 1.;
+        }), std::range_error);
+
+    // Larger subnormal block entries can survive the cast with only a few
+    // reliable bits. They also cannot carry a full-precision field moment.
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, large, 1, 2, {},
+        [&](auto, auto region, const auto&) {
+            return region == id_a ? std::ldexp(1., -1042) : 1.;
+        }), std::range_error);
+
+    ASSERT_EQ(now.overlaps.size(), 2u);
+    auto duplicate = now;
+    auto& first_overlap = duplicate.overlaps.front();
+    auto& second_overlap = duplicate.overlaps.back();
+    ASSERT_DOUBLE_EQ(first_overlap.source_measure * first_overlap.jacobian,
+                     second_overlap.source_measure * second_overlap.jacobian);
+    ASSERT_EQ(first_overlap.target_region, second_overlap.target_region);
+    ASSERT_NE(first_overlap.source_region, second_overlap.source_region);
+    second_overlap = first_overlap;
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, duplicate, mesh, values, 1, 2),
+                 std::invalid_argument);
+    // The two source IDs still appear once each in this variant. Only the
+    // departure coordinates of one otherwise correctly identified piece change.
+    auto different_chart = now;
+    different_chart.overlaps.back().source_coordinates = different_chart.overlaps.front().source_coordinates;
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, different_chart, mesh, values, 1, 2),
+                 std::invalid_argument);
+    // A different traversal of precisely the registered pieces is valid.
+    std::reverse(now.overlaps.begin(), now.overlaps.end());
+    const auto reordered = projectPlanarMaterialP1(source, target, now, mesh, values, 1, 3, {},
+        [](auto, auto, const Point& x) { return 1 + 2 * x[0]; });
+    for (std::size_t row = 0; row < result.size(); ++row)
+        EXPECT_NEAR(result[row], reordered[row], 2e-12);
+
     // Dropping only one source leaves all three rows supported, so a
     // nonsingular system alone cannot certify complete material coverage.
     now.overlaps.pop_back();
