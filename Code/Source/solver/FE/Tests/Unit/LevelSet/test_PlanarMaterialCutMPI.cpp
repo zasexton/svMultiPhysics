@@ -134,6 +134,42 @@ TEST(PlanarMaterialCutMPI, AllRanksRejectAnInvalidOrDuplicatedOutgoingMap)
     EXPECT_THROW((void)systems::buildDistributedPlanarMaterialCut(materialRequest(), access, input, comm),
                  std::exception);
 }
+
+TEST(PlanarMaterialCutMPI, RetainsNonDyadicSharedFaceCoordinatesWhenRetracingAcrossRanks)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two parent owners";
+    const auto mesh = twoTriangles(false);
+    assembly::MeshAccess access(*mesh);
+    std::vector<PlanarMaterialTriangle> input;
+    if (comm.rank() == 0) {
+        auto& t = input.emplace_back();
+        access.forEachOwnedCell(
+            [&](GlobalIndex cell) { t.source_parent_global_id = access.getCellGlobalId(cell); });
+        t.source_region = 31;
+        t.source_coordinates = t.departure = {{{.15, .12, 0}, {.45, .15, 0}, {.21, .34, 0}}};
+        t.arrival = t.departure;
+        for (auto& x : t.arrival)
+            x[0] += .5;
+        t.interface_edges = {7, 8, 9};
+    }
+    const auto first = systems::buildDistributedPlanarMaterialCut(materialRequest(), access, input, comm);
+    const auto moved = first.mapVertices(access, [](const auto&, const Point&, Point x) {
+        x[1] += .013;
+        return x;
+    });
+    const auto have_chart =
+        std::any_of(moved.begin(), moved.end(), [](const auto& t) { return !t.source_chart_words.empty(); });
+    EXPECT_TRUE(systems::collectiveAnyTrue(have_chart, comm));
+    const auto second = systems::buildDistributedPlanarMaterialCut(materialRequest(), access, moved, comm);
+    Real area = 0;
+    for (const auto& piece : second.overlaps)
+        area += piece.source_measure;
+    EXPECT_NEAR(systems::collectiveSumDouble(area, comm), .5 * (.30 * .22 - .03 * .06), 1e-14);
+    const std::set<std::uint64_t> edges(second.interface_edges.begin(), second.interface_edges.end());
+    EXPECT_EQ(edges, (std::set<std::uint64_t>{7, 8, 9}));
+}
 } // namespace
 } // namespace svmp::FE::interfaces
 #endif

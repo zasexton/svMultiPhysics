@@ -66,6 +66,98 @@ Vertex exact(const Point& a)
     return {a[0], a[1]};
 }
 
+using Integer = boost::multiprecision::cpp_int;
+
+void packInteger(std::vector<std::uint64_t>& words, const Integer& n)
+{
+    if (n == 0) {
+        words.push_back(0);
+        return;
+    }
+    const Integer magnitude = n < 0 ? -n : n;
+    words.push_back((static_cast<std::uint64_t>(boost::multiprecision::msb(magnitude)) / 64 + 1) * 2 +
+                    (n < 0));
+    export_bits(magnitude, std::back_inserter(words), 64, false);
+}
+
+Integer readInteger(std::span<const std::uint64_t>& words)
+{
+    if (words.empty())
+        throw std::invalid_argument("truncated planar material source chart");
+    const auto size = words.front() / 2;
+    const bool negative = (words.front() % 2) != 0;
+    words = words.subspan(1);
+    if (size > words.size())
+        throw std::invalid_argument("invalid planar material chart integer length");
+    Integer n = 0;
+    if (size) {
+        import_bits(n, words.begin(), words.begin() + static_cast<std::ptrdiff_t>(size), 64, false);
+        words = words.subspan(static_cast<std::size_t>(size));
+    }
+    return negative ? -n : n;
+}
+
+// Most coordinates are representable, including background corners. Only
+// serialize coordinates whose exact value differs from their public value.
+void retainChart(PlanarMaterialTriangle& t, const Triangle& xi, const Triangle& physical)
+{
+    auto& words = t.source_chart_words;
+    std::uint64_t mask = 0, bit = 1;
+    for (unsigned chart = 0; chart < 2; ++chart) {
+        const auto& exact_chart = chart == 0 ? xi : physical;
+        const auto& public_chart = chart == 0 ? t.source_coordinates : t.departure;
+        for (std::size_t i = 0; i < 3; ++i) {
+            for (std::size_t d = 0; d < 2; ++d, bit <<= 1) {
+                const auto& v = d == 0 ? exact_chart[i].x : exact_chart[i].y;
+                if (v == Rational(public_chart[i][d]))
+                    continue;
+                if (!mask)
+                    words.push_back(0);
+                mask |= bit;
+                packInteger(words, numerator(v));
+                packInteger(words, denominator(v));
+            }
+        }
+    }
+    if (mask)
+        words.front() = mask;
+}
+
+void restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& departure, Triangle& arrival)
+{
+    std::span<const std::uint64_t> words = t.source_chart_words;
+    if (words.empty())
+        return;
+    const auto mask = words.front();
+    words = words.subspan(1);
+    if (!mask || mask >= 4096)
+        throw std::invalid_argument("invalid planar material source chart mask");
+    std::uint64_t bit = 1;
+    for (Triangle* chart : {&xi, &departure})
+        for (auto& v : *chart)
+            for (Rational* coordinate : {&v.x, &v.y}) {
+                if (mask & bit) {
+                    const auto n = readInteger(words), den = readInteger(words);
+                    if (den <= 0)
+                        throw std::invalid_argument("invalid planar material chart denominator");
+                    *coordinate = Rational(n, den);
+                }
+                bit <<= 1;
+            }
+    if (!words.empty())
+        throw std::invalid_argument("trailing planar material source chart data");
+    for (std::size_t j = 0; j < 3; ++j) {
+        const auto rounded_departure = rounded(departure[j]);
+        if (referencePoint(xi[j]) != t.source_coordinates[j] || rounded_departure[0] != t.departure[j][0] ||
+            rounded_departure[1] != t.departure[j][1])
+            throw std::invalid_argument("planar material trajectory has stale exact source coordinates");
+        // Apply the displacement the field supplied at the represented
+        // point. An identity map preserves the exact accepted material.
+        arrival[j].x += departure[j].x - Rational(t.departure[j][0]);
+        arrival[j].y += departure[j].y - Rational(t.departure[j][1]);
+    }
+}
+
 Triangle exactTriangle(const PlanarTriangleCoordinates& p)
 {
     for (const auto& v : p) {
@@ -105,6 +197,7 @@ struct Bounds {
           ymin(std::min({x[0][1], x[1][1], x[2][1]})), ymax(std::max({x[0][1], x[1][1], x[2][1]}))
     {
     }
+    explicit Bounds(const std::array<Real, 4>& x) : xmin(x[0]), xmax(x[2]), ymin(x[1]), ymax(x[3]) {}
     bool intersects(const Bounds& b) const
     {
         return xmin <= b.xmax && xmax >= b.xmin && ymin <= b.ymax && ymax >= b.ymin;
@@ -203,9 +296,10 @@ struct Source {
     Real jacobian;
     explicit Source(const PlanarMaterialTriangle& s)
         : data(s), coordinates(exactTriangle(s.source_coordinates)), arrival(exactTriangle(s.arrival)),
-          bounds(s.arrival)
+          bounds(s.arrivalBounds())
     {
-        const auto departure = exactTriangle(s.departure);
+        auto departure = exactTriangle(s.departure);
+        restoreChart(s, coordinates, departure, arrival);
         const Rational old_det = orient(departure[0], departure[1], departure[2]);
         const Rational new_det = orient(arrival[0], arrival[1], arrival[2]);
         if (s.source_parent_global_id < 0 || !s.source_region || old_det * new_det <= 0 ||
@@ -766,6 +860,28 @@ struct PlanarMaterialCut::Storage {
     RepresentedDomain cells;
 };
 
+std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
+{
+    constexpr auto inf = std::numeric_limits<Real>::infinity();
+    std::array<Real, 4> box{inf, inf, -inf, -inf};
+    for (std::size_t j = 0; j < 3; ++j)
+        for (std::size_t d = 0; d < 2; ++d) {
+            const auto x = arrival[j][d];
+            if (!std::isfinite(x))
+                throw std::invalid_argument("nonfinite planar material arrival");
+            Real lo = x, hi = x;
+            if (!source_chart_words.empty()) {
+                const auto origin = std::abs(departure[j][d]);
+                const auto radius = std::nextafter(origin, inf) - origin;
+                lo = std::nextafter(x - radius, -inf);
+                hi = std::nextafter(x + radius, inf);
+            }
+            box[d] = std::min(box[d], lo);
+            box[2 + d] = std::max(box[2 + d], hi);
+        }
+    return box;
+}
+
 void PlanarMaterialTriangle::validate() const
 {
     (void)Source{*this};
@@ -808,6 +924,125 @@ namespace
 {
 using EdgeNodes = std::pair<GlobalIndex, GlobalIndex>;
 using ParentNodes = std::array<GlobalIndex, 3>;
+
+struct LinearSeed {
+    const CutInterfaceFragment* fragment{};
+    std::array<std::optional<Real>, 3> values{};
+    std::array<bool, 3> wet{};
+    Segment surface{};
+    std::vector<Triangle> triangles{};
+};
+
+// LinearCorner constructs its quadrature decomposition and its surface
+// separately. Resolve each root from its declared background edge once,
+// then use that same vertex for the surface and both parent charts.
+std::map<MeshIndex, LinearSeed> linearSeeds(const LevelSetInterfaceDomain& domain,
+                                            const assembly::IMeshAccess& mesh)
+{
+    std::map<MeshIndex, LinearSeed> cells;
+    for (const auto& f : domain.fragments()) {
+        if (!f.active() || !f.linear_corner_surface || f.linear_corner_surface->count != 2 ||
+            mesh.getCellType(f.parent_cell) != ElementType::Triangle3)
+            continue;
+        if (f.vertices.size() != 2 || !cells.emplace(f.parent_cell, LinearSeed{&f}).second)
+            throw std::invalid_argument("ambiguous initial linear material segment");
+    }
+    for (const auto& r : domain.volumeRegions()) {
+        auto entry = cells.find(r.parent_cell);
+        if (entry == cells.end() || !r.active())
+            continue;
+        auto& cell = entry->second;
+        if (r.full_cell_equivalent && r.side == Side::Negative)
+            cell.wet.fill(true);
+        for (const auto& t : r.reference_subcells) {
+            for (std::size_t j = 0; j < t.vertex_count; ++j) {
+                const auto v = exact(t.vertices[j]);
+                const auto corner = std::find(reference.begin(), reference.end(), v);
+                if (corner == reference.end())
+                    continue;
+                const auto k = static_cast<std::size_t>(corner - reference.begin());
+                if (r.side == Side::Negative)
+                    cell.wet[k] = true;
+                if (t.has_represented_signed_values)
+                    cell.values[k] = t.represented_signed_values[j];
+            }
+        }
+    }
+    // Older or one-sided inputs may retain just the negative volume cells.
+    // In that case use the published surface root from the lowest global
+    // parent incident on the edge, so chart rounding still agrees across it.
+    struct EdgeRoot {
+        bool from_values;
+        GlobalIndex cell;
+        Rational t;
+    };
+    std::map<EdgeNodes, EdgeRoot> roots;
+    std::vector<GlobalIndex> nodes;
+    for (const auto& [parent, cell] : cells) {
+        mesh.getCellNodes(parent, nodes);
+        for (std::size_t j = 0; j < 2; ++j) {
+            auto [a, b] = cell.fragment->linear_corner_surface->edges[j];
+            if (a >= 3 || b >= 3 || nodes.size() != 3)
+                throw std::invalid_argument("invalid initial material edge origin");
+            if (a == b)
+                continue;
+            if (nodes[a] > nodes[b])
+                std::swap(a, b);
+            const auto v = exact(cell.fragment->vertices[j].parent_coordinate);
+            const std::array<Rational, 3> w{1 - v.x - v.y, v.x, v.y};
+            const bool have_values = cell.values[a] && cell.values[b];
+            Rational t = w[b];
+            if (have_values) {
+                const Rational left = *cell.values[a], right = *cell.values[b];
+                if (left == right)
+                    throw std::invalid_argument("constant field on a declared material crossing");
+                t = left / (left - right);
+            }
+            if (t < 0 || t > 1)
+                throw std::invalid_argument("initial material root lies outside its source edge");
+            const EdgeRoot root{have_values, mesh.getCellGlobalId(parent), t};
+            auto [it, inserted] = roots.emplace(EdgeNodes{nodes[a], nodes[b]}, root);
+            if (!inserted) {
+                if (have_values && it->second.from_values && t != it->second.t)
+                    throw std::invalid_argument(
+                        "inconsistent accepted linear field on a shared material edge");
+                if ((have_values && !it->second.from_values) ||
+                    (have_values == it->second.from_values && root.cell < it->second.cell))
+                    it->second = root;
+            }
+        }
+    }
+    for (auto& [parent, cell] : cells) {
+        mesh.getCellNodes(parent, nodes);
+        std::array<std::optional<Vertex>, 3> crossing;
+        std::array<Vertex, 2> surface;
+        for (std::size_t j = 0; j < 2; ++j) {
+            const auto [a, b] = cell.fragment->linear_corner_surface->edges[j];
+            surface[j] = reference[a];
+            if (a == b) {
+                cell.wet[a] = true;
+                continue;
+            }
+            auto t = roots.at(std::minmax(nodes[a], nodes[b])).t;
+            if (nodes[a] > nodes[b])
+                t = 1 - t;
+            surface[j] = interpolate(reference[a], reference[b], t);
+            crossing[(a + 1) % 3 == b ? a : b] = surface[j];
+        }
+        cell.surface = {surface[0], surface[1], cell.fragment->stable_id};
+        Polygon p;
+        for (std::size_t k = 0; k < 3; ++k) {
+            if (cell.wet[k])
+                p.push_back(reference[k]);
+            if (crossing[k])
+                p.push_back(*crossing[k]);
+        }
+        for (std::size_t k = 1; k + 1 < p.size(); ++k)
+            if (orient(p[0], p[k], p[k + 1]) != 0)
+                cell.triangles.push_back({p[0], p[k], p[k + 1]});
+    }
+    return cells;
+}
 
 std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const RepresentedCell* cell)
 {
@@ -896,6 +1131,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         }
         return mesh.isOwnedCell(item.parent_cell);
     };
+    const auto initial = represented ? std::map<MeshIndex, LinearSeed>{} : linearSeeds(accepted, mesh);
     std::map<MeshIndex, std::vector<Segment>> surfaces;
     for (std::size_t i = 0; i < accepted.fragments().size(); ++i) {
         const auto& f = accepted.fragments()[i];
@@ -907,8 +1143,11 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         const auto id = f.stable_id;
         if (!id)
             throw std::invalid_argument("planar material source edge has no identity");
+        const auto seed = initial.find(f.parent_cell);
         surfaces[f.parent_cell].push_back(
-            {exact(f.vertices[0].parent_coordinate), exact(f.vertices[1].parent_coordinate), id});
+            seed == initial.end()
+                ? Segment{exact(f.vertices[0].parent_coordinate), exact(f.vertices[1].parent_coordinate), id}
+                : seed->second.surface);
     }
     std::map<MeshIndex, ParentNodes> parent_nodes;
     std::map<std::uint64_t, std::vector<Triangle>> region_triangles;
@@ -925,7 +1164,12 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                 throw std::invalid_argument("planar material source requires a fixed Triangle3 parent");
             std::copy(nodes.begin(), nodes.end(), parent->second.begin());
         }
-        auto triangles = acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr);
+        const auto seed = initial.find(r.parent_cell);
+        auto triangles = (seed == initial.end() || r.full_cell_equivalent)
+                             ? acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr)
+                             : seed->second.triangles;
+        if (triangles.empty())
+            throw std::invalid_argument("initial material has no positive-area source");
         for (const auto& t : triangles)
             for (const auto& v : t)
                 face_vertices.insert(parent->second, v);
@@ -949,7 +1193,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         face_vertices.append(parent_nodes.at(r.parent_cell), neighbors);
         for (const auto& t : triangles)
             neighbors.insert(neighbors.end(), t.begin(), t.end());
-        std::map<Point, std::pair<Point, Point>> saved_vertices;
+        std::map<std::pair<Point, Point>, Point> saved_vertices;
         LocalIndex source_simplex = 0;
         const auto append = [&](const Triangle& vertices, std::array<std::uint64_t, 3> tags) {
             PlanarMaterialTriangle destination;
@@ -957,18 +1201,21 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             destination.source_region = r.stable_id;
             destination.source_simplex = source_simplex++;
             destination.interface_edges = tags;
+            Triangle exact_departure;
             for (std::size_t j = 0; j < 3; ++j) {
                 const auto xi = referencePoint(vertices[j]);
-                auto [it, inserted] = saved_vertices.try_emplace(xi);
+                exact_departure[j] = affinePoint(physical, vertices[j]);
+                auto x = rounded(exact_departure[j]);
+                x[2] = nodes[0][2];
+                auto [it, inserted] = saved_vertices.try_emplace(std::pair{xi, x});
                 if (inserted) {
-                    auto x = rounded(affinePoint(physical, vertices[j]));
-                    x[2] = nodes[0][2];
-                    it->second = {x, map(r, xi, x)};
+                    it->second = map(r, xi, x);
                 }
                 destination.source_coordinates[j] = xi;
-                destination.departure[j] = it->second.first;
-                destination.arrival[j] = it->second.second;
+                destination.departure[j] = x;
+                destination.arrival[j] = it->second;
             }
+            retainChart(destination, vertices, exact_departure);
             result.push_back(destination);
         };
         const auto trace = [&](const Triangle& triangle) {

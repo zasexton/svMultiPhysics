@@ -495,4 +495,58 @@ TEST(PlanarMaterialCut, PublishesExactParentFacetIncidenceBeforeRounding)
     }
     EXPECT_EQ(saw_interior, (std::array<bool, 2>{true, true}));
 }
+
+#if SVMP_FE_WITH_MESH
+TEST(PlanarMaterialCut, SeedsBothChartsFromTheSameNonDyadicLinearEdgeRoot)
+{
+    // Two original step-500 parents, in their source vertex order. The shared
+    // edge is the hypotenuse of the first reference chart and y=0 in the next.
+    auto base = std::make_shared<svmp::MeshBase>();
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    const double h = 1.2382500000000001 - 1.2134;
+    base->build_from_arrays(2,
+                            {0, .022857142857142857 - .03428571428571429, h, 0, 0, 0, h,
+                             .045714285714285721 - .03428571428571429},
+                            {0, 3, 6}, {0, 1, 2, 2, 1, 3}, {tri, tri});
+    base->finalize();
+    const auto native = svmp::create_mesh(std::move(base));
+    FE::assembly::MeshAccess mesh(*native);
+    auto req = request();
+    req.mesh_geometry_revision = mesh.geometryRevision();
+    req.mesh_topology_revision = mesh.topologyRevision();
+    req.ownership_revision = mesh.ownershipRevision();
+    I::LevelSetInterfaceDomain accepted(req);
+    const std::array<double, 4> phi{.15760600075572173, .11539910656719092, -.0042855019665489569,
+                                    .21239772681362248};
+    mesh.forEachCell([&](auto cell) {
+        std::vector<FE::GlobalIndex> nodes;
+        mesh.getCellNodes(cell, nodes);
+        I::LevelSetCellCutInput c;
+        c.parent_cell = cell;
+        c.element_type = FE::ElementType::Triangle3;
+        c.node_coordinates = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+        for (const auto node : nodes)
+            c.level_set_values.push_back(phi.at(static_cast<std::size_t>(node)));
+        auto pieces = I::cutLinearLevelSetCell2D(req, c);
+        for (auto& r : pieces.volume_regions)
+            accepted.addVolumeRegion(std::move(r));
+        for (auto& f : pieces.fragments)
+            accepted.addFragment(std::move(f));
+    });
+    const auto seed =
+        I::mapPlanarMaterialVertices(accepted, mesh, [](const auto&, const Point&, Point x) { return x; });
+    ASSERT_EQ(seed.size(), 2u);
+    std::array<std::set<Point>, 2> roots;
+    for (const auto& s : seed) {
+        EXPECT_NO_THROW(s.validate());
+        for (const auto& p : s.departure)
+            if (p[0] > 0 && std::abs(p[1]) < 1e-16)
+                roots.at(static_cast<std::size_t>(s.source_parent_global_id)).insert(p);
+    }
+    ASSERT_EQ(roots[0].size(), 1u);
+    EXPECT_EQ(roots[0], roots[1]);
+    const auto cut = I::buildPlanarMaterialCut(req, mesh, seed);
+    EXPECT_EQ(cut.domain.fragments().size(), 2u);
+}
+#endif
 } // namespace

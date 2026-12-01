@@ -55,7 +55,7 @@ bool intersects(const Box& a, const Box& b)
     return a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
 }
 
-constexpr int words_per_triangle = 33; // source key, 3x3x3 coordinates, three edge identities
+constexpr int fixed_words = 34; // source key, 3x3x3 coordinates, three edge ids, exact chart size
 void append(std::vector<std::uint64_t>& words, const PlanarMaterialTriangle& t)
 {
     words.push_back(static_cast<std::uint64_t>(t.source_parent_global_id));
@@ -66,9 +66,15 @@ void append(std::vector<std::uint64_t>& words, const PlanarMaterialTriangle& t)
             for (const auto x : p)
                 words.push_back(std::bit_cast<std::uint64_t>(x));
     words.insert(words.end(), t.interface_edges.begin(), t.interface_edges.end());
+    words.push_back(t.source_chart_words.size());
+    words.insert(words.end(), t.source_chart_words.begin(), t.source_chart_words.end());
 }
-PlanarMaterialTriangle unpack(const std::uint64_t* words)
+PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& record)
 {
+    if (record.size() < fixed_words || record[fixed_words - 1] > record.size() - fixed_words)
+        throw std::invalid_argument("truncated planar material trajectory");
+    const auto* words = record.data();
+    const auto size = fixed_words + static_cast<std::size_t>(record[fixed_words - 1]);
     PlanarMaterialTriangle t;
     t.source_parent_global_id = static_cast<GlobalIndex>(*words++);
     t.source_region = *words++;
@@ -78,6 +84,9 @@ PlanarMaterialTriangle unpack(const std::uint64_t* words)
             for (auto& x : p)
                 x = std::bit_cast<Real>(*words++);
     std::copy_n(words, 3, t.interface_edges.begin());
+    t.source_chart_words.assign(record.begin() + fixed_words,
+                                record.begin() + static_cast<std::ptrdiff_t>(size));
+    record = record.subspan(size);
     return t;
 }
 
@@ -89,8 +98,7 @@ struct WireBuffer {
     {
         int total = 0;
         for (std::size_t r = 0; r < counts.size(); ++r) {
-            if (counts[r] < 0 || counts[r] % words_per_triangle ||
-                counts[r] > std::numeric_limits<int>::max() - total)
+            if (counts[r] < 0 || counts[r] > std::numeric_limits<int>::max() - total)
                 throw std::length_error("planar material exchange exceeds MPI count range");
             offsets[r] = total;
             total += counts[r];
@@ -140,9 +148,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     collectivePreparation(comm, "route planar material images", [&] {
         std::vector<std::vector<std::uint64_t>> per_rank(destinations.size());
         for (const auto& t : owned) {
-            Box image = emptyBox();
-            for (const auto& x : t.arrival)
-                include(image, x);
+            const Box image = t.arrivalBounds();
             bool sent = false;
             for (std::size_t r = 0; r < destinations.size(); ++r) {
                 if (intersects(image, destinations[r])) {
@@ -169,9 +175,12 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     std::optional<interfaces::PlanarMaterialCut> result;
     collectivePreparation(comm, "intersect received planar material", [&] {
         std::vector<PlanarMaterialTriangle> visible;
-        visible.reserve(recv->words.size() / words_per_triangle);
-        for (std::size_t pos = 0; pos < recv->words.size(); pos += words_per_triangle)
-            visible.push_back(unpack(recv->words.data() + pos));
+        for (std::size_t r = 0; r < recv->counts.size(); ++r) {
+            auto records = std::span<const std::uint64_t>{recv->words}.subspan(
+                static_cast<std::size_t>(recv->offsets[r]), static_cast<std::size_t>(recv->counts[r]));
+            while (!records.empty())
+                visible.push_back(unpack(records));
+        }
         result.emplace(interfaces::buildPlanarMaterialCut(std::move(request), mesh, visible));
     });
     return std::move(*result);

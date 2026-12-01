@@ -31,6 +31,14 @@ struct PlanarMaterialTriangle {
     PlanarTriangleCoordinates departure{};
     PlanarTriangleCoordinates arrival{};
     std::array<std::uint64_t, 3> interface_edges{};
+    /// Exact source and departure coordinates retained by mapVertices when
+    /// their rounded field-evaluation coordinates lose incidence. Preserve
+    /// these words when migrating or saving a traced triangle. An external
+    /// triangle supplied in machine coordinates leaves this empty.
+    std::vector<std::uint64_t> source_chart_words{};
+    /// Conservative xmin, ymin, xmax, ymax of the material image, including
+    /// rounding of the public departure coordinates.
+    [[nodiscard]] std::array<Real, 4> arrivalBounds() const;
     /// Reject a non-finite, collapsed or folded chart, including a trajectory
     /// that leaves every visible target parent.
     void validate() const;
