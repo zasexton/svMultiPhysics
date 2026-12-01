@@ -21,7 +21,8 @@ struct PlanarMaterialFlowStep {
     std::shared_ptr<const FE::interfaces::PlanarMaterialCut> material;
     std::shared_ptr<const FE::dofs::PlanarMaterialP1Layout> layout;
     int geometry_iterations{};
-    FE::Real kinematic_defect{}; // physical length
+    FE::Real kinematic_defect{}; // dt times the maximum stage velocity mismatch
+    FE::Real stage_position_correction{}; // largest correction in physical length
 };
 
 /// Advance one attempted interval from the committed history. Each inner

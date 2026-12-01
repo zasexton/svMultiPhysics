@@ -49,6 +49,10 @@ struct PlanarMaterialTriangle {
     /// displacement per original vertex. Source charts and edge identities persist.
     [[nodiscard]] PlanarMaterialTriangle
     withVertexDisplacements(const PlanarTriangleCoordinates& displacements) const;
+    /// Follow a trajectory with velocity linear in time at each material
+    /// vertex. Both velocity arrays use the original simplex vertex order.
+    [[nodiscard]] PlanarMaterialTriangle withLinearVelocityInTime(
+        Real elapsed, const PlanarTriangleCoordinates& initial, const PlanarTriangleCoordinates& final) const;
 };
 
 /// A positive-area piece of a source image inside one fixed background
@@ -69,8 +73,8 @@ struct PlanarMaterialOverlap {
 
 /// A quadrature sample on a single affine source-to-target chart. The
 /// two weights integrate in old and new physical area, respectively. The
-/// secant velocity is (new_position - old_position) / map_elapsed, evaluated
-/// from the producer displacement before rounding the two physical positions.
+/// velocity is the instantaneous material velocity on the receiving chart,
+/// evaluated before rounding the two physical positions.
 struct PlanarMaterialTrajectoryPoint {
     GlobalIndex source_parent_global_id{INVALID_GLOBAL_INDEX};
     std::uint64_t source_region{0};
@@ -107,10 +111,11 @@ using PlanarMaterialPositionMap = std::function<std::array<Real, 3>(
     const CutInterfaceVolumeRegion&, const std::array<Real, 3>& source_coordinate,
     const std::array<Real, 3>& departure)>;
 
-/// Displacements at the three parent P1 nodes for one connected wet region,
+/// Vector coefficients at the three parent P1 nodes for one connected wet region,
 /// in the locally visible parent's basis order.
-using PlanarMaterialP1Displacement =
+using PlanarMaterialP1Coefficients =
     std::function<PlanarTriangleCoordinates(const CutInterfaceVolumeRegion&)>;
+using PlanarMaterialP1Displacement = PlanarMaterialP1Coefficients;
 
 /// A positive-length wet interval in an oriented background edge chart.
 struct PlanarMaterialFacetInterval {
@@ -158,6 +163,11 @@ class PlanarMaterialCut
     trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
                          PlanarMaterialTrajectoryScope scope = PlanarMaterialTrajectoryScope::Owned) const;
 
+    /// Maximum Euclidean mismatch between a P1 field and instantaneous
+    /// trajectory velocity over all the owner's wet overlaps.
+    [[nodiscard]] Real maximumP1TrajectoryVelocityMismatch(
+        Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity) const;
+
     /// Exact wet intervals along Triangle3 edge facet -> (facet+1)%3.
     /// Set reversed to express both incident cells in a common edge orientation.
     [[nodiscard]] std::vector<PlanarMaterialFacetInterval>
@@ -173,7 +183,7 @@ class PlanarMaterialCut
     mapP1Displacement(const assembly::IMeshAccess& mesh,
                       const PlanarMaterialP1Displacement& displacement) const;
 
-    /// Continue the same straight vertex trajectories from this operator stage
+    /// Continue the same vertex trajectories from this operator stage
     /// to the endpoint. Returned sources belong to the stage's connected FE
     /// regions, so endpoint coefficients can be transferred from the solved layout.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(

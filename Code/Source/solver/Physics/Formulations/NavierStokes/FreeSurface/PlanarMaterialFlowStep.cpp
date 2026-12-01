@@ -99,18 +99,19 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
     const auto saved = capturePlanarMaterialFlowHistory(system, committed, fluid->velocity, fluid->pressure, source_layout, *source);
     const FE::systems::PlanarMaterialSourceDensity density = [rho = fluid->density](auto, auto, const auto&) { return rho; };
     std::vector<PlanarMaterialTriangle> images;
-    std::vector<PlanarTriangleCoordinates> displacements;
+    std::vector<PlanarTriangleCoordinates> initial_velocity, trial_velocity;
     prepareCollectively(comm, "predict material motion from accepted velocity", [&] {
         images = source->mapP1Displacement(mesh, [](const auto&) { return PlanarTriangleCoordinates{}; });
-        displacements.resize(images.size());
+        initial_velocity.resize(images.size());
         for (std::size_t i = 0; i < images.size(); ++i) {
             const auto& image = images[i];
             const auto& rows = source_layout.volumeRows(image.source_parent_global_id, image.source_region);
             for (std::size_t k = 0; k < 3; ++k)
                 for (int d = 0; d < 2; ++d)
-                    displacements[i][k][d] = stage_elapsed * evaluateP1(image.source_coordinates[k],
+                    initial_velocity[i][k][d] = evaluateP1(image.source_coordinates[k],
                         [&](int j) { return saved.velocity(rows[j], d); });
         }
+        trial_velocity = initial_velocity;
     });
     auto options = requested;
     options.t0 = committed.time();
@@ -126,7 +127,7 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
         });
         return solvers;
     };
-    Real defect = 0;
+    Real defect = 0, vertex_correction = 0;
     for (int iteration = 1; iteration <= max_geometry_iterations; ++iteration) {
         auto transaction = geometry.beginTransaction();
         PlanarMaterialFlowStep result;
@@ -134,8 +135,18 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
             std::vector<PlanarMaterialTriangle> trial;
             prepareCollectively(comm, "trace corrected material vertices", [&] {
                 trial.reserve(images.size());
-                for (std::size_t i = 0; i < images.size(); ++i)
-                    trial.push_back(images[i].withVertexDisplacements(displacements[i]));
+                for (std::size_t i = 0; i < images.size(); ++i) {
+                    if (generalized_alpha) {
+                        trial.push_back(images[i].withLinearVelocityInTime(stage_elapsed, initial_velocity[i],
+                                                                           trial_velocity[i]));
+                    } else {
+                        auto displacement = trial_velocity[i];
+                        for (auto& vertex : displacement)
+                            for (Real& component : vertex)
+                                component *= stage_elapsed;
+                        trial.push_back(images[i].withVertexDisplacements(displacement));
+                    }
+                }
             });
             auto arriving = geometry.stageMaterialImages(*source, trial);
             auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
@@ -154,38 +165,34 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
             callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observed) {
                 const auto field = stageVelocity(observed, system, fluid->velocity, *stage.layout, comm);
                 const auto values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout, mesh, field, 2, comm);
-                Real local_defect = 0;
+                Real local_defect = 0, local_correction = 0;
                 prepareCollectively(comm, "measure material kinematic defect", [&] {
+                    local_defect = dt * arriving->maximumP1TrajectoryVelocityMismatch(stage_elapsed, [&](const auto& region) {
+                        const auto& rows = stage.layout->volumeRows(mesh.getCellGlobalId(region.parent_cell), region.stable_id);
+                        PlanarTriangleCoordinates coefficients{};
+                        for (std::size_t j = 0; j < 3; ++j)
+                            for (int d = 0; d < 2; ++d)
+                                coefficients[j][d] = field.at(2 * rows[j] + d);
+                        return coefficients;
+                    });
+                    // The generalized-alpha stage position integrates the two
+                    // material velocities by the trapezoid rule on [0,s].
+                    const Real position_scale = generalized_alpha ? stage_elapsed / 2 : stage_elapsed;
                     for (std::size_t i = 0; i < images.size(); ++i) {
                         for (std::size_t k = 0; k < 3; ++k) {
-                            std::array<Real, 2> difference{};
-                            for (int d = 0; d < 2; ++d) {
-                                const Real dx = stage_elapsed * values.at((3*i+k)*2+d);
-                                difference[d] = dx - displacements[i][k][d];
-                                displacements[i][k][d] = dx;
-                            }
-                            local_defect = std::max(local_defect, std::hypot(difference[0], difference[1]));
-                        }
-                    }
-                    // A receiving cell boundary can cross the interior of a
-                    // transported simplex. Check its actual affine field on
-                    // each positive overlap as well as on the original vertices.
-                    for (const auto& [rule, points] : arriving->trajectoryQuadrature(stage_elapsed, stage_elapsed)) {
-                        const auto& rows = stage.layout->volumeRows(mesh.getCellGlobalId(rule.provenance.parent_entity),
-                                                                    rule.provenance.source_stable_id);
-                        for (std::size_t k = 0; k < points.size(); ++k) {
-                            std::array<Real, 2> dv{};
-                            for (int d = 0; d < 2; ++d)
-                                dv[d] = evaluateP1(rule.points.at(k).point, [&](int j) { return field.at(2*rows[j]+d); })
-                                        - points[k].velocity[d];
-                            local_defect = std::max(local_defect, stage_elapsed * std::hypot(dv[0], dv[1]));
+                            auto& velocity = trial_velocity[i][k];
+                            const Real ux = values.at((3*i+k)*2), uy = values.at((3*i+k)*2+1);
+                            local_correction = std::max(local_correction,
+                                position_scale * std::hypot(ux - velocity[0], uy - velocity[1]));
+                            velocity = {ux, uy, 0};
                         }
                     }
                 });
                 defect = FE::systems::collectiveMaxDouble(local_defect, comm);
+                vertex_correction = FE::systems::collectiveMaxDouble(local_correction, comm);
             };
             callbacks.on_step_candidate_ready = [&](ts::TimeHistory&, const ts::NewtonReport&) -> std::optional<ts::StepRejectReason> {
-                if (defect > displacement_tolerance) return ts::StepRejectReason::ErrorTooLarge;
+                if (std::max(defect, vertex_correction) > displacement_tolerance) return ts::StepRejectReason::ErrorTooLarge;
                 return {};
             };
             callbacks.on_step_commit_ready = [&](ts::TimeHistory& pending) {
@@ -237,6 +244,7 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
             result.history = std::move(candidate);
             result.geometry_iterations = iteration;
             result.kinematic_defect = defect;
+            result.stage_position_correction = vertex_correction;
         } catch (...) {
             transaction->rollback();
             throw;

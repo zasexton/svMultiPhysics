@@ -109,6 +109,89 @@ TEST(PlanarMaterialCut, NativeFormsMeasureAnEnclosedShearedInterface)
     }
 }
 
+TEST(PlanarMaterialCut, AcceleratingAffineChartBindsItsInstantaneousVelocityGradientAndContinuesExactly)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto seed = material({{{.125,.125,0}, {.375,.125,0}, {.125,.375,0}}}, 11);
+    constexpr double stage_time = .2, end_time = .3;
+    const auto length = [](double t) { return 1. + .3*t + .4*t*t; };
+    const auto shear = [](double t) { return .2*t + .35*t*t; };
+    const auto velocity = [](double t, const Point& x) { return (.3 + .8*t)*x[0] + (.2 + .7*t)*x[1]; };
+    Triangle u0{}, us{};
+    for (std::size_t i = 0; i < 3; ++i) {
+        u0[i][0] = velocity(0., seed.departure[i]);
+        us[i][0] = velocity(stage_time, seed.departure[i]);
+    }
+    const auto traced = seed.withLinearVelocityInTime(stage_time, u0, us);
+    const auto stage = I::buildPlanarMaterialCut(request(), mesh, {&traced, 1});
+    const auto check = [&](const I::PlanarMaterialCut& cut, double t, double source_time, double interval) {
+        double area = 0., volume_rate = 0.;
+        for (const auto& [rule, points] : cut.trajectoryQuadrature(interval, interval)) {
+            for (const auto& p : points) {
+                const Point initial{(p.old_position[0] - shear(source_time)*p.old_position[1])/length(source_time),
+                                    p.old_position[1], 0.};
+                EXPECT_NEAR(p.new_position[0], length(t)*initial[0] + shear(t)*initial[1], 2.e-14);
+                EXPECT_NEAR(p.velocity[0], velocity(t, initial), 2.e-14);
+                EXPECT_DOUBLE_EQ(p.velocity[1], 0.);
+                const double grad_x = (.3 + .8*t) / length(t);
+                EXPECT_NEAR(p.velocity_gradient[0][0], grad_x, 2.e-14);
+                EXPECT_NEAR(p.velocity_gradient[0][1], .2 + .7*t - grad_x*shear(t), 2.e-14);
+                EXPECT_NEAR(p.jacobian, length(t)/length(source_time), 2.e-14);
+                area += p.new_weight;
+                volume_rate += p.new_weight * (p.velocity_gradient[0][0] + p.velocity_gradient[1][1]);
+            }
+        }
+        FE::assembly::CutIntegrationContext frozen;
+        frozen.addLevelSetGeometrySnapshot(I::buildLevelSetGeometrySnapshot(
+            cut.domain, {}, {}, mesh, {}, cut.evaluator));
+        const auto context = frozen.withPlanarMaterialTrajectory(cut, interval, interval);
+        FE::assembly::FunctionalAssembler assembler;
+        auto dofs = FE::forms::test::createSingleTriangleDofMap();
+        FE::spaces::H1Space space(FE::ElementType::Triangle3, 1);
+        assembler.setMesh(mesh);
+        assembler.setDofMap(dofs);
+        assembler.setSpace(space);
+        const auto frame = FE::forms::FormExpr::meshVelocity();
+        const auto on_material = [&](const FE::forms::FormExpr& f) {
+            return f.dCutVolume(request().interface_marker, FE::forms::CutVolumeSide::Negative);
+        };
+        const std::array forms{on_material(frame.component(0)), on_material(frame.grad().component(0, 0)),
+                               on_material(frame.grad().component(0, 1))};
+        const auto integrals = FE::systems::evaluateFunctionalForms(assembler, forms, context.get(),
+                                                                    FE::systems::CollectiveCommunicator{});
+        const double grad_x = (.3 + .8*t) / length(t);
+        EXPECT_NEAR(integrals[0].value, length(t)/32. * velocity(t, {5./24., 5./24., 0.}), 2.e-14);
+        EXPECT_NEAR(integrals[1].value, (.3 + .8*t)/32., 2.e-14);
+        EXPECT_NEAR(integrals[2].value, length(t)/32. * (.2 + .7*t - grad_x*shear(t)), 2.e-14);
+        EXPECT_NEAR(area, length(t)/32., 2.e-14);
+        EXPECT_NEAR(volume_rate, (.3 + .8*t)/32., 2.e-14);
+    };
+    check(stage, stage_time, 0., stage_time);
+    EXPECT_THROW((void)stage.trajectoryQuadrature(.1, .1), std::invalid_argument);
+    const auto continued = stage.continueTrajectory(mesh, stage_time, end_time);
+    const auto endpoint = I::buildPlanarMaterialCut(request(), mesh, continued);
+    check(endpoint, end_time, stage_time, end_time-stage_time);
+}
+
+TEST(PlanarMaterialCut, RejectsATrajectoryThatFoldsAndReopensBetweenIdenticalEndpoints)
+{
+    const auto seed = material({{{.125,.125,0}, {.375,.125,0}, {.125,.375,0}}}, 11);
+    Triangle u0{}, u1{};
+    for (const double slope : {5., 4., 3.99}) {
+        SCOPED_TRACE(slope);
+        for (std::size_t i = 0; i < 3; ++i) {
+            u0[i][0] = -slope * seed.departure[i][0];
+            u1[i][0] =  slope * seed.departure[i][0];
+        }
+        const auto motion = [&] { seed.withLinearVelocityInTime(1., u0, u1).validate(); };
+        if (slope >= 4.) {
+            EXPECT_THROW(motion(), std::invalid_argument);
+        } else {
+            EXPECT_NO_THROW(motion());
+        }
+    }
+}
+
 TEST(PlanarMaterialCut, PointContactKeepsTwoRegionsAndACommonEdgeJoinsThem)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
@@ -677,6 +760,39 @@ std::shared_ptr<svmp::Mesh> square()
     base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2}, {triangle, triangle});
     base->finalize();
     return svmp::create_mesh(std::move(base));
+}
+
+TEST(PlanarMaterialCut, MeasuresTheLargestVelocityDefectAtNewlyCutVertices)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    auto source = material({{{0., 0., 0.}, {.5, .5, 0.}, {0., .125, 0.}}}, 7);
+    for (auto& x : source.arrival) {
+        x[0] *= 2.;
+        x[1] *= 2.;
+    }
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&source, 1});
+    // The chart velocity is x/2. Add a continuous P1 tent along the shared
+    // diagonal. Its apex lies between the original three material vertices.
+    const auto coefficients = [&](const I::CutInterfaceVolumeRegion& region) {
+        std::vector<Point> nodes;
+        mesh.getCellCoordinates(region.parent_cell, nodes);
+        Triangle field{};
+        for (std::size_t j = 0; j < 3; ++j) {
+            const auto sum = nodes[j][0] + nodes[j][1];
+            field[j] = {.5 * nodes[j][0] + std::min(sum, 2. - sum), .5 * nodes[j][1], 0.};
+        }
+        return field;
+    };
+    double quadrature_max = 0.;
+    for (const auto& rule : cut.trajectoryQuadrature(1., 1.)) {
+        for (const auto& point : rule.points) {
+            const double sum = point.new_position[0] + point.new_position[1];
+            quadrature_max = std::max(quadrature_max, std::min(sum, 2. - sum));
+        }
+    }
+    EXPECT_LT(quadrature_max, .999);
+    EXPECT_DOUBLE_EQ(cut.maximumP1TrajectoryVelocityMismatch(1., coefficients), 1.);
 }
 
 TEST(PlanarMaterialCut, FrozenTrajectoryDrivesNativeAndFunctionalAssembly)

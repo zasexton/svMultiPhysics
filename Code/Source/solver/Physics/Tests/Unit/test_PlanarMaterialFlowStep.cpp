@@ -155,7 +155,7 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
         }
     }
     EXPECT_NEAR(area, .02, 1.e-13);
-    EXPECT_NEAR(moment / area, .8/3. + dt * (speed + a.alpha_f * dt * acceleration), 1.e-10);
+    EXPECT_NEAR(moment / area, .8/3. + dt * (speed + .5 * dt * acceleration), 1.e-10);
 }
 } // namespace
 } // namespace svmp::Physics::test

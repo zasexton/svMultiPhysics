@@ -103,9 +103,17 @@ Integer readInteger(std::span<const std::uint64_t>& words)
 // Most coordinates are representable, including background corners. Only
 // serialize coordinates whose exact value differs from their public value.
 constexpr std::uint64_t exact_image_flag = std::uint64_t{1} << 18;
+constexpr std::uint64_t quadratic_motion_flag = exact_image_flag << 1;
+
+// For normalized time t in [0,1], X(t) = X0 + t (X1 - X0) + t(t-1) K.
+// The velocity relative to the endpoint chart is (X1 - X0 + K) / elapsed.
+struct QuadraticMotion {
+    Triangle k;
+    Real elapsed{};
+};
 
 void retainChart(PlanarMaterialTriangle& t, const Triangle& xi, const Triangle& physical,
-                 const Triangle* image = nullptr)
+                 const Triangle* image = nullptr, const QuadraticMotion* motion = nullptr)
 {
     auto& words = t.source_chart_words;
     std::uint64_t mask = image ? exact_image_flag : 0, bit = 1;
@@ -127,19 +135,30 @@ void retainChart(PlanarMaterialTriangle& t, const Triangle& xi, const Triangle& 
             }
         }
     }
+    if (motion) {
+        mask |= quadratic_motion_flag;
+        words.push_back(std::bit_cast<std::uint64_t>(motion->elapsed));
+        for (const auto& vertex : motion->k) {
+            for (const auto* coordinate : {&vertex.x, &vertex.y}) {
+                packInteger(words, numerator(*coordinate));
+                if (*coordinate != 0) packInteger(words, denominator(*coordinate));
+            }
+        }
+    }
     if (mask)
         words.front() = mask;
 }
 
-void restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& departure, Triangle& arrival)
+std::optional<QuadraticMotion>
+restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& departure, Triangle& arrival)
 {
     std::span<const std::uint64_t> words = t.source_chart_words;
     if (words.empty())
-        return;
+        return {};
     const auto mask = words.front();
     words = words.subspan(1);
     const bool exact_image = (mask & exact_image_flag) != 0;
-    if (!mask || mask >= (exact_image ? 2 * exact_image_flag : 4096))
+    if (!mask || mask >= (exact_image ? 2 * quadratic_motion_flag : 4096))
         throw std::invalid_argument("invalid planar material source chart mask");
     std::uint64_t bit = 1;
     for (Triangle* chart : {&xi, &departure, &arrival}) {
@@ -154,6 +173,24 @@ void restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& depar
                     *coordinate = Rational(n, den);
                 }
                 bit <<= 1;
+            }
+    }
+    std::optional<QuadraticMotion> motion;
+    if (mask & quadratic_motion_flag) {
+        if (words.empty())
+            throw std::invalid_argument("missing quadratic material interval");
+        motion.emplace();
+        motion->elapsed = std::bit_cast<Real>(words.front());
+        words = words.subspan(1);
+        if (!std::isfinite(motion->elapsed) || motion->elapsed <= 0)
+            throw std::invalid_argument("invalid quadratic material interval");
+        for (auto& v : motion->k)
+            for (auto* c : {&v.x, &v.y}) {
+                const auto n = readInteger(words);
+                if (n == 0) continue;
+                const auto den = readInteger(words);
+                if (den <= 0) throw std::invalid_argument("invalid quadratic material chart denominator");
+                *c = Rational(n, den);
             }
     }
     if (!words.empty())
@@ -174,6 +211,7 @@ void restoreChart(const PlanarMaterialTriangle& t, Triangle& xi, Triangle& depar
         arrival[j].x += departure[j].x - Rational(t.departure[j][0]);
         arrival[j].y += departure[j].y - Rational(t.departure[j][1]);
     }
+    return motion;
 }
 
 Triangle exactTriangle(const PlanarTriangleCoordinates& p)
@@ -323,10 +361,64 @@ WidePoint wide(const Vertex& v)
     return {trajectoryValue(v.x), trajectoryValue(v.y)};
 }
 
+// Test the orientation over the whole quadratic motion. A change of sign
+// and a tangency to zero both fold a material element.
+bool nonsingularMotion(const Triangle& old, const Triangle& image, const Triangle& k, const Rational& old_det)
+{
+    const auto edge = [](const Triangle& t, std::size_t j) {
+        return Vertex{t[j].x - t[0].x, t[j].y - t[0].y};
+    };
+    const auto coefficients = [&](std::size_t j) {
+        const auto a = edge(old, j), b = edge(image, j), c = edge(k, j);
+        return Triangle{a, Vertex{b.x-a.x-c.x, b.y-a.y-c.y}, c};
+    };
+    const auto x = coefficients(1), y = coefficients(2);
+    std::vector<Rational> p(5);
+    for (std::size_t i = 0; i < 3; ++i)
+        for (std::size_t j = 0; j < 3; ++j)
+            p[i+j] += x[i].x*y[j].y - x[i].y*y[j].x;
+    if (old_det < 0)
+        for (auto& c : p) c = -c;
+
+    // Positive Bernstein coefficients certify the usual small motion
+    // without building a polynomial remainder sequence.
+    if (4*p[0]+p[1] > 0 && 6*p[0]+3*p[1]+p[2] > 0 && 4*p[0]+3*p[1]+2*p[2]+p[3] > 0)
+        return true; // both endpoint determinants were checked by the caller
+    const auto trim = [](auto& polynomial) {
+        while (!polynomial.empty() && polynomial.back() == 0) polynomial.pop_back();
+    };
+    trim(p);
+    std::vector<Rational> derivative;
+    for (std::size_t i = 1; i < p.size(); ++i) derivative.push_back(i*p[i]);
+    int previous[2]{}, changes[2]{};
+    // Sturm variations at the endpoints count distinct interior real roots,
+    // including even-multiplicity ones that would escape sampled checks.
+    while (!p.empty()) {
+        const std::array<Rational, 2> endpoints{p.front(), std::accumulate(p.begin(), p.end(), Rational(0))};
+        for (std::size_t i = 0; i < endpoints.size(); ++i) {
+            if (endpoints[i] == 0) continue;
+            const int sign = endpoints[i] < 0 ? -1 : 1;
+            if (previous[i] && previous[i] != sign) ++changes[i];
+            previous[i] = sign;
+        }
+        if (derivative.empty()) break;
+        while (p.size() >= derivative.size()) {
+            const std::size_t offset = p.size() - derivative.size();
+            const Rational factor = p.back() / derivative.back();
+            for (std::size_t i = 0; i < derivative.size(); ++i) p[offset+i] -= factor*derivative[i];
+            trim(p);
+        }
+        for (auto& c : p) c = -c;
+        p.swap(derivative);
+    }
+    return changes[0] == changes[1];
+}
+
 struct Source {
     const PlanarMaterialTriangle& data;
     Triangle coordinates, departure, arrival;
-    WideGradient displacement_gradient;
+    std::optional<QuadraticMotion> motion;
+    WideGradient scaled_velocity_gradient;
     Bounds bounds;
     Rational inverse_jacobian;
     Real jacobian;
@@ -334,7 +426,7 @@ struct Source {
         : data(s), coordinates(exactTriangle(s.source_coordinates)), departure(exactTriangle(s.departure)),
           arrival(exactTriangle(s.arrival)), bounds(s.arrivalBounds())
     {
-        restoreChart(s, coordinates, departure, arrival);
+        motion = restoreChart(s, coordinates, departure, arrival);
         const Rational old_det = orient(departure[0], departure[1], departure[2]);
         const Rational new_det = orient(arrival[0], arrival[1], arrival[2]);
         if (s.source_parent_global_id < 0 || !s.source_region || old_det * new_det <= 0 ||
@@ -343,6 +435,8 @@ struct Source {
             throw std::invalid_argument(
                 "invalid source identity, coordinates, or folded planar material map");
         }
+        if (motion && !nonsingularMotion(departure, arrival, motion->k, old_det))
+            throw std::invalid_argument("quadratic material trajectory folds inside the interval");
         for (const auto& v : coordinates) {
             if (v.x < 0 || v.y < 0 || Real(v.x + v.y) > 1) {
                 throw std::invalid_argument("planar material coordinates lie outside the source triangle");
@@ -352,12 +446,19 @@ struct Source {
         // triangulation or rounding of a narrow fan on a receiving parent.
         const Vertex e1{arrival[1].x - arrival[0].x, arrival[1].y - arrival[0].y};
         const Vertex e2{arrival[2].x - arrival[0].x, arrival[2].y - arrival[0].y};
-        const Vertex h1{e1.x - (departure[1].x - departure[0].x), e1.y - (departure[1].y - departure[0].y)};
-        const Vertex h2{e2.x - (departure[2].x - departure[0].x), e2.y - (departure[2].y - departure[0].y)};
+        const auto rate_difference = [&](std::size_t j, const Vertex& edge) {
+            Vertex h{edge.x - (departure[j].x - departure[0].x), edge.y - (departure[j].y - departure[0].y)};
+            if (motion) {
+                h.x += motion->k[j].x - motion->k[0].x;
+                h.y += motion->k[j].y - motion->k[0].y;
+            }
+            return h;
+        };
+        const auto h1 = rate_difference(1, e1), h2 = rate_difference(2, e2);
         const auto row = [&](const Rational& d1, const Rational& d2) {
             return wide({(d1 * e2.y - d2 * e1.y) / new_det, (e1.x * d2 - e2.x * d1) / new_det});
         };
-        displacement_gradient = {row(h1.x, h2.x), row(h1.y, h2.y)};
+        scaled_velocity_gradient = {row(h1.x, h2.x), row(h1.y, h2.y)};
         inverse_jacobian = old_det / new_det;
         jacobian = Real(new_det / old_det);
         if (!(jacobian > 0) || !std::isfinite(jacobian)) {
@@ -650,8 +751,9 @@ void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>
 // arrive in the source record even when the receiving rank has zero halo.
 struct TrajectoryPiece {
     std::size_t overlap_index;
-    WideTriangle old_position, new_position, displacement;
-    WideGradient displacement_gradient;
+    WideTriangle old_position, new_position, scaled_velocity;
+    WideGradient scaled_velocity_gradient;
+    Real timed_interval{};
     Real elevation, reference_area;
     long double old_area, new_area;
 };
@@ -660,6 +762,7 @@ struct TrajectoryPiece {
 // coordinate system. Only its receiving owner emits endpoint sources.
 struct StagePullback {
     Triangle image_in_parent, old_physical;
+    std::optional<QuadraticMotion> motion;
 };
 
 constexpr unsigned all_chart_vertices = 7u;
@@ -972,7 +1075,8 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                 motion.reference_area = area;
                 motion.old_area = trajectoryValue(old_area);
                 motion.new_area = trajectoryValue(new_area);
-                motion.displacement_gradient = source.displacement_gradient;
+                motion.scaled_velocity_gradient = source.scaled_velocity_gradient;
+                motion.timed_interval = source.motion ? source.motion->elapsed : 0;
                 motion.elevation = parent.elevation;
                 for (std::size_t j = 0; j < 3; ++j) {
                     const auto local = inversePoint(piece.image_in_parent, vertices[j]);
@@ -982,7 +1086,13 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                     const auto new_x = affinePoint(parent.physical, vertices[j]);
                     motion.old_position[j] = wide(old_x);
                     motion.new_position[j] = wide(new_x);
-                    motion.displacement[j] = wide({new_x.x - old_x.x, new_x.y - old_x.y});
+                    Vertex rate{new_x.x - old_x.x, new_x.y - old_x.y};
+                    if (source.motion) {
+                        const auto k = affinePoint(source.motion->k, local);
+                        rate.x += k.x;
+                        rate.y += k.y;
+                    }
+                    motion.scaled_velocity[j] = wide(rate);
                 }
                 partition.push_back(overlap);
             }
@@ -1035,7 +1145,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
         if (parent.owned)
-            field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure});
+            field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure, piece.source->motion});
     }
     LevelSetCellCutInput corners;
     corners.parent_cell = parent.local;
@@ -1355,10 +1465,12 @@ PlanarMaterialCut::trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
         receiving.full_cell_equivalent = false;
         for (const auto& motion : fan) {
             const auto& overlap = partition[motion.overlap_index];
+            if (motion.timed_interval > 0 && map_elapsed != motion.timed_interval)
+                throw std::invalid_argument("material stage velocity belongs to a different time interval");
             std::array<std::array<Real, 2>, 2> gradient;
             for (std::size_t i = 0; i < 2; ++i)
                 for (std::size_t j = 0; j < 2; ++j)
-                    gradient[i][j] = checked(motion.displacement_gradient[i][j] / map_elapsed);
+                    gradient[i][j] = checked(motion.scaled_velocity_gradient[i][j] / map_elapsed);
             for (std::size_t q = 0; q < rule->num_points(); ++q) {
                 const auto uv = rule->point(q);
                 // Integrate each triangle in physical counterclockwise order,
@@ -1376,7 +1488,7 @@ PlanarMaterialCut::trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
                     p.source_coordinate[d] = checked(component(overlap.source_coordinates, d));
                     p.old_position[d] = checked(component(motion.old_position, d));
                     p.new_position[d] = checked(component(motion.new_position, d));
-                    p.velocity[d] = checked(component(motion.displacement, d) / map_elapsed);
+                    p.velocity[d] = checked(component(motion.scaled_velocity, d) / map_elapsed);
                 }
                 p.old_position[2] = p.new_position[2] = motion.elevation;
                 p.velocity_gradient = gradient;
@@ -1395,6 +1507,48 @@ PlanarMaterialCut::trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
         }
     }
     return rules;
+}
+
+Real PlanarMaterialCut::maximumP1TrajectoryVelocityMismatch(
+    Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity) const
+{
+    if (!(elapsed > 0) || !std::isfinite(elapsed) || !receiving_velocity)
+        throw std::invalid_argument("invalid planar material velocity comparison");
+    long double maximum = 0;
+    for (const auto& region : domain.volumeRegions()) {
+        if (region.side != Side::Negative)
+            continue;
+        const auto& cell = geometry_->cells.at(region.parent_cell);
+        if (!cell.owned)
+            continue;
+        const auto field = receiving_velocity(region);
+        for (const auto& u : field)
+            if (!std::isfinite(u[0]) || !std::isfinite(u[1]) || u[2] != 0)
+                throw std::invalid_argument("invalid receiving planar P1 velocity");
+
+        for (const auto& motion : cell.trajectories.at(region.stable_id)) {
+            if (motion.timed_interval > 0 && motion.timed_interval != elapsed)
+                throw std::invalid_argument("material stage velocity belongs to a different time interval");
+            const auto& overlap = geometry_->registered_overlaps.at(motion.overlap_index);
+            // On each overlap both fields are affine. The norm of their
+            // difference is convex and attains its maximum at a vertex.
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto& xi = overlap.target_coordinates[k];
+                WidePoint difference{};
+                for (std::size_t d = 0; d < 2; ++d) {
+                    const long double base = field[0][d];
+                    const auto velocity = base + xi[0] * (field[1][d] - base)
+                                               + xi[1] * (field[2][d] - base);
+                    difference[d] = velocity - motion.scaled_velocity[k][d] / elapsed;
+                }
+                maximum = std::max(maximum, std::hypot(difference[0], difference[1]));
+            }
+        }
+    }
+    const Real result = static_cast<Real>(maximum);
+    if (!std::isfinite(result))
+        throw std::range_error("unrepresentable planar material velocity mismatch");
+    return result;
 }
 
 std::vector<PlanarMaterialFacetInterval>
@@ -1491,6 +1645,29 @@ std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
 void PlanarMaterialTriangle::validate() const
 {
     (void)Source{*this};
+}
+
+PlanarMaterialTriangle PlanarMaterialTriangle::withLinearVelocityInTime(
+    Real elapsed, const PlanarTriangleCoordinates& initial, const PlanarTriangleCoordinates& final) const
+{
+    if (!std::isfinite(elapsed) || elapsed <= 0 || initial[0][2] != 0 || final[0][2] != 0)
+        throw std::invalid_argument("invalid planar material trajectory interval or transverse velocity");
+    const Source source(*this);
+    const auto a = exactTriangle(initial), b = exactTriangle(final);
+    const Rational half = Rational(elapsed) / 2;
+    auto next = *this;
+    next.source_chart_words.clear();
+    Triangle image;
+    QuadraticMotion motion{{}, elapsed};
+    for (std::size_t j = 0; j < 3; ++j) {
+        image[j] = {source.departure[j].x + half*(a[j].x+b[j].x),
+                    source.departure[j].y + half*(a[j].y+b[j].y)};
+        motion.k[j] = {half*(b[j].x-a[j].x), half*(b[j].y-a[j].y)};
+        next.arrival[j] = rounded(image[j]);
+        next.arrival[j][2] = departure[j][2];
+    }
+    retainChart(next, source.coordinates, source.departure, &image, &motion);
+    return next;
 }
 
 PlanarMaterialTriangle PlanarMaterialTriangle::withVertexDisplacements(const PlanarTriangleCoordinates& dx) const
@@ -1853,14 +2030,19 @@ class SharedEdgeVertices
     std::map<EdgeNodes, std::set<Rational>> points_;
 };
 
+struct ContinuationInterval {
+    Real stage, tail;
+    Rational ratio;
+};
+
 std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfaceDomain& accepted,
                                                           const assembly::IMeshAccess& mesh,
                                                           const PlanarMaterialPositionMap& map,
                                                           const RepresentedDomain* represented,
                                                           const PlanarMaterialP1Displacement& p1 = {},
-                                                          const Rational* endpoint_ratio = nullptr)
+                                                          const ContinuationInterval* continuation = nullptr)
 {
-    if ((!map && !p1 && !endpoint_ratio) || mesh.dimension() != 2 ||
+    if ((!map && !p1 && !continuation) || mesh.dimension() != 2 ||
         accepted.request().frame != geometry::CutGeometryFrame::Reference ||
         (mesh.parallelSize() > 1 && !mesh.globalEntityIdsAvailable())) {
         throw std::invalid_argument("invalid accepted planar material geometry or position map");
@@ -1917,14 +2099,14 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
         const auto seed = initial.find(r.parent_cell);
         auto triangles = (seed == initial.end() || r.full_cell_equivalent)
                              ? acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr,
-                                                 endpoint_ratio && is_owned(r) ? &pullbacks[r.stable_id] : nullptr)
+                                                 continuation && is_owned(r) ? &pullbacks[r.stable_id] : nullptr)
                              : seed->second.triangles;
         if (triangles.empty())
             throw std::invalid_argument("initial material has no positive-area source");
         if (p1) {
             triangles = r.full_cell_equivalent ? std::vector<Triangle>{reference}
                                                : triangulateAffineRegion(triangles);
-        } else if (!endpoint_ratio) {
+        } else if (!continuation) {
             for (const auto& t : triangles)
                 for (const auto& v : t)
                     face_vertices.insert(parent->second, v);
@@ -1952,7 +2134,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             if (field[0][2] != 0)
                 throw std::invalid_argument("planar P1 displacement leaves the mesh plane");
             displacement = exactTriangle(field);
-        } else if (!endpoint_ratio) {
+        } else if (!continuation) {
             face_vertices.append(parent_nodes.at(r.parent_cell), neighbors);
             for (const auto& t : triangles)
                 neighbors.insert(neighbors.end(), t.begin(), t.end());
@@ -1967,6 +2149,12 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             destination.source_simplex = source_simplex++;
             destination.interface_edges = tags;
             Triangle exact_departure, exact_image;
+            std::optional<QuadraticMotion> tail;
+            if (pullback && pullback->motion) {
+                if (continuation->stage != pullback->motion->elapsed)
+                    throw std::invalid_argument("material continuation does not match the velocity stage");
+                if (continuation->tail > 0) tail = QuadraticMotion{{}, continuation->tail};
+            }
             for (std::size_t j = 0; j < 3; ++j) {
                 const auto xi = referencePoint(vertices[j]);
                 exact_departure[j] = affinePoint(physical, vertices[j]);
@@ -1978,7 +2166,15 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                     if (pullback) {
                         const auto local = inversePoint(pullback->image_in_parent, vertices[j]);
                         const auto old = affinePoint(pullback->old_physical, local);
-                        exact_image[j] = interpolate(old, exact_departure[j], *endpoint_ratio);
+                        const auto& ratio = continuation->ratio;
+                        exact_image[j] = interpolate(old, exact_departure[j], ratio);
+                        if (tail) {
+                            const auto k = affinePoint(pullback->motion->k, local);
+                            const Rational rest = ratio - 1;
+                            exact_image[j].x += ratio * rest * k.x;
+                            exact_image[j].y += ratio * rest * k.y;
+                            tail->k[j] = {rest * rest * k.x, rest * rest * k.y};
+                        }
                     } else {
                         const auto dx = affinePoint(*displacement, vertices[j]);
                         exact_image[j] = {exact_departure[j].x + dx.x, exact_departure[j].y + dx.y};
@@ -1992,7 +2188,8 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                     destination.arrival[j] = it->second;
                 }
             }
-            retainChart(destination, vertices, exact_departure, (displacement || pullback) ? &exact_image : nullptr);
+            retainChart(destination, vertices, exact_departure, (displacement || pullback) ? &exact_image : nullptr,
+                        tail ? &*tail : nullptr);
             result.push_back(destination);
         };
         const auto trace = [&](const Triangle& triangle) {
@@ -2007,7 +2204,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             }
         };
         for (std::size_t j = 0; j < triangles.size(); ++j) {
-            if (endpoint_ratio)
+            if (continuation)
                 pullback = &cell->stage_pullbacks.at(pullbacks.at(r.stable_id).at(j));
             trace(triangles[j]);
         }
@@ -2046,8 +2243,9 @@ std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
         throw std::invalid_argument("invalid material continuation intervals");
     if (!matchesTrajectoryDomain(domain))
         throw std::invalid_argument("material continuation requires its frozen stage geometry");
-    const Rational ratio = Rational(endpoint_elapsed) / Rational(stage_elapsed);
-    return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &ratio);
+    const ContinuationInterval interval{stage_elapsed, endpoint_elapsed - stage_elapsed,
+                                        Rational(endpoint_elapsed) / Rational(stage_elapsed)};
+    return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &interval);
 }
 
 
