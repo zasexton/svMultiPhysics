@@ -33,6 +33,8 @@ struct RegionBlock {
     long double covered_area{};
     std::array<long double, 9> mass{};
     std::vector<long double> rhs;
+    std::vector<Real> datum;
+    std::vector<long double> relative_rhs;
 };
 
 long double parentJacobian(const assembly::IMeshAccess& mesh, MeshIndex parent)
@@ -70,7 +72,7 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
         throw std::invalid_argument("stale material projection mesh revision");
     // One packed mass and RHS block per owned active region, independently of
     // the number of contributing source pieces.
-    const auto stride = 12 + 3 * channels;
+    const auto stride = 12 + 7 * channels;
     std::map<std::pair<MeshIndex, std::uint64_t>, RegionBlock> blocks;
     for (const auto& r : cut.domain.volumeRegions()) {
         if (r.side != geometry::CutIntegrationSide::Negative || !r.active())
@@ -84,7 +86,12 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
         if (blocks.size() >= word_limit / stride)
             throw std::length_error("replicated material projection exceeds owner record limit");
         const auto rows = target.volumeRows(r.parent_cell_global_id, r.stable_id);
-        RegionBlock block{rows, r.measure * parentJacobian(mesh, r.parent_cell), 0, {},
+        RegionBlock block{rows,
+                          r.measure * parentJacobian(mesh, r.parent_cell),
+                          0,
+                          {},
+                          std::vector<long double>(3 * channels),
+                          {},
                           std::vector<long double>(3 * channels)};
         if (!blocks.emplace(std::pair{r.parent_cell, r.stable_id}, std::move(block)).second)
             throw std::invalid_argument("duplicate material projection target region");
@@ -92,6 +99,10 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
     for (const auto& o : cut.overlaps) {
         auto& b = blocks.at({o.target_parent, o.target_region});
         const auto& old_rows = source.ownerVolumeRows(o.source_parent_global_id, o.source_region);
+        if (b.datum.empty()) {
+            const auto sample = accepted.subspan(static_cast<std::size_t>(old_rows[0]) * channels, channels);
+            b.datum.assign(sample.begin(), sample.end());
+        }
         if (!std::isfinite(o.jacobian) || o.jacobian <= 0)
             throw std::invalid_argument("invalid material projection Jacobian");
         checkChart(o.source_coordinates);
@@ -105,8 +116,11 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
                 b.mass[3 * i + j] += transfer.receiving_mass[3 * i + j];
                 const long double coupling = transfer.source_coupling[3 * i + j];
                 const auto start = static_cast<std::size_t>(old_rows[j]) * channels;
-                for (std::size_t k = 0; k < channels; ++k)
+                for (std::size_t k = 0; k < channels; ++k) {
                     b.rhs[i * channels + k] += coupling * accepted[start + k];
+                    const long double difference = static_cast<long double>(accepted[start + k]) - b.datum[k];
+                    b.relative_rhs[i * channels + k] += coupling * difference;
+                }
             }
     }
     Words words;
@@ -128,6 +142,10 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
             append_value(v);
         for (const auto v : b.rhs)
             append_value(v);
+        for (const auto v : b.datum)
+            append_value(v);
+        for (const auto v : b.relative_rhs)
+            append_value(v);
     }
     return words;
 }
@@ -138,9 +156,28 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
         return {};
     using Matrix = Eigen::SparseMatrix<Real>;
     using Fields = Eigen::Matrix<Real, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-    Fields rhs = Fields::Zero(rows, channels);
+    Fields rhs = Fields::Zero(rows, channels), relative_rhs = Fields::Zero(rows, channels);
+    Fields datum = Fields::Zero(rows, channels);
+    std::vector<bool> assigned(static_cast<std::size_t>(rows), false);
     std::vector<Eigen::Triplet<Real>> entries;
-    const auto stride = static_cast<std::size_t>(12 + 3 * channels);
+    const auto count = static_cast<std::size_t>(channels);
+    const auto datum_offset = 12 + 3 * count, relative_offset = datum_offset + count;
+    const auto stride = relative_offset + 3 * count;
+    // Choose a receiving FE field as the origin of the solve. Every row in
+    // a uniformly translating part then has the same origin, even across
+    // owners. Partition of unity gives an exactly zero correction there.
+    for (std::size_t offset = 0; offset < records.size(); offset += stride) {
+        const auto b = records.subspan(offset, stride);
+        for (const auto word : b.first(3)) {
+            const auto row = static_cast<std::size_t>(word);
+            if (!assigned[row]) {
+                for (std::size_t k = 0; k < count; ++k)
+                    datum(static_cast<int>(row), static_cast<int>(k)) =
+                        std::bit_cast<Real>(b[datum_offset + k]);
+                assigned[row] = true;
+            }
+        }
+    }
     entries.reserve(9 * (records.size() / stride));
     for (std::size_t offset = 0; offset < records.size(); offset += stride) {
         const auto b = records.subspan(offset, stride);
@@ -148,9 +185,16 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
             const auto row = static_cast<int>(b[i]);
             for (std::size_t j = 0; j < 3; ++j)
                 entries.emplace_back(row, static_cast<int>(b[j]), std::bit_cast<Real>(b[3 + 3 * i + j]));
-            for (int k = 0; k < channels; ++k)
-                rhs(row, k) += std::bit_cast<Real>(b[12 + i * static_cast<std::size_t>(channels) +
-                                                     static_cast<std::size_t>(k)]);
+            for (std::size_t k = 0; k < count; ++k) {
+                const auto channel = static_cast<int>(k);
+                rhs(row, channel) += std::bit_cast<Real>(b[12 + i * count + k]);
+                const long double local_datum = std::bit_cast<Real>(b[datum_offset + k]);
+                long double increment = std::bit_cast<Real>(b[relative_offset + i * count + k]);
+                for (std::size_t j = 0; j < 3; ++j)
+                    increment += std::bit_cast<Real>(b[3 + 3 * i + j]) *
+                                 (local_datum - datum(static_cast<int>(b[j]), channel));
+                relative_rhs(row, channel) += static_cast<Real>(increment);
+            }
         }
     }
     Matrix mass(rows, rows);
@@ -164,17 +208,19 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
             it.valueRef() = static_cast<Real>(normalized);
         }
         rhs.row(col) /= scale[col];
+        relative_rhs.row(col) /= scale[col];
     }
     Eigen::SimplicialLDLT<Matrix> factor;
     factor.compute(mass);
     if (factor.info() != Eigen::Success || !factor.vectorD().allFinite() ||
         factor.vectorD().minCoeff() <= 64 * std::numeric_limits<Real>::epsilon())
         throw std::runtime_error("material projection has a numerically singular equilibrated mass matrix");
-    Fields result = factor.solve(rhs);
+    Fields result = factor.solve(relative_rhs);
     if (!result.allFinite() || !rhs.allFinite())
         throw std::runtime_error("nonfinite material projection solution");
     for (int row = 0; row < rows; ++row)
         result.row(row) /= scale[row];
+    result += datum;
     if (!result.allFinite())
         throw std::runtime_error("material projection coefficients exceed representable range");
     // Check the returned coefficients in the scaled equations. Componentwise

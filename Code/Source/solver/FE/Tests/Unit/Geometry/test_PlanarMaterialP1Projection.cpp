@@ -75,7 +75,8 @@ TEST(PlanarMaterialP1Projection, SeparateRegionsRetainAllChannelsIncludingAStati
     for (const auto& o : now.overlaps)
         for (auto row : target.volumeRows(0, o.target_region))
             for (std::size_t k = 0; k < 5; ++k)
-                EXPECT_NEAR(projected[5 * static_cast<std::size_t>(row) + k], (o.source_region == first ? moving : stationary)[k], 2e-11);
+                EXPECT_EQ(projected[5 * static_cast<std::size_t>(row) + k],
+                          (o.source_region == first ? moving : stationary)[k]);
     now.overlaps.pop_back();
     EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, accepted, 5, 2), std::exception);
 }
