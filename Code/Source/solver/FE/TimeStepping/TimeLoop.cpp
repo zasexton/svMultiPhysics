@@ -20,6 +20,7 @@
 #include "TimeStepping/CollocationMethods.h"
 #include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/NewmarkBeta.h"
+#include "TimeStepping/OverlappingFieldInitialization.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 #include "TimeStepping/VSVO_BDF_Controller.h"
 #include "Core/Logger.h"
@@ -788,6 +789,20 @@ std::vector<GlobalIndex> collectOwnedExactZeroMassRows(
     return zero_rows;
 }
 
+/// A declared overlap (a cell-local field whose space contains another
+/// differential field's, rate rows on their sum) puts every (v, -E v) in the
+/// kernel of the mass: the rate rows hold an algebraic split equation and the
+/// mass-only start-up rate solve cannot give a consistent rate.
+[[noreturn]] void refuseMassOnlyStartUpRate(const systems::FESystem& system, const OverlappingFields& overlap)
+{
+    FE_THROW(systems::InvalidStateException,
+             "TimeLoop: field '" + system.fieldRecord(overlap.covering).name + "' overlaps field '" +
+                 system.fieldRecord(overlap.covered).name + "' on operator '" + overlap.residual_operator +
+                 "': their combined mass has the kernel (v, -E v), so the first-order generalized-alpha start-up "
+                 "rate cannot come from the mass rows. Initialize the state, the multiplier and the carried rate "
+                 "with timestepping::initializeOverlappingFields before the first step.");
+}
+
 void logFirstOrderRateInitializationResult(
     const backends::SolverReport& report,
     bool accepted,
@@ -1393,6 +1408,19 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         }
     }
     setLinearDirichletDofs(linear, transient.system().constraints());
+
+    // The first-order generalized-alpha start-up rate solve refuses a declared
+    // overlap on its residual operator.  Refused here, before the step loop, so
+    // that a retrying step controller does not turn it into a failed attempt.
+    if (options_.scheme == SchemeKind::GeneralizedAlpha && options_.initialize_first_order_rate_from_pde &&
+        !history.hasUDotState()) {
+        if (const auto* overlap = findOverlappingFields(transient.system());
+            overlap != nullptr && overlap->residual_operator == options_.newton.residual_op &&
+            transient.system().temporalOrder() <= 1 &&
+            !transient.system().timeDerivativeFields(options_.newton.residual_op).empty()) {
+            refuseMassOnlyStartUpRate(transient.system(), *overlap);
+        }
+    }
 
     auto scratch_vec0 = factory.createVector(n_dofs);
     auto scratch_vec1 = factory.createVector(n_dofs);
@@ -3035,6 +3063,13 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                     /*overwrite_u_ddot=*/false);
                                 initializeBorderedRatesFromHistory(sys, history);
                             } else if (!dt_fields.empty()) {
+                                // The same refusal as before the step loop, for
+                                // a rate state released inside the run.
+                                if (const auto* overlap = findOverlappingFields(sys);
+                                    overlap != nullptr &&
+                                    overlap->residual_operator == options_.newton.residual_op) {
+                                    refuseMassOnlyStartUpRate(sys, *overlap);
+                                }
                                 // Initial consistency is an equation for
                                 // uDot_n at the accepted state u_n. Explicit
                                 // forcing and time-dependent constraints must

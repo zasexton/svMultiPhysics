@@ -1387,6 +1387,7 @@ set(FE_FORMS_SOURCES
     TimeStepping/GeneralizedAlpha.h
     TimeStepping/DiscreteEnergyLaw.h
     TimeStepping/StepIntegration.h
+    TimeStepping/OverlappingFieldInitialization.h
     TimeStepping/NewmarkBeta.h
     TimeStepping/TimeSteppingUtils.h
     TimeStepping/TimeLoop.h
@@ -1408,6 +1409,7 @@ set(FE_FORMS_SOURCES
     TimeStepping/GeneralizedAlpha.cpp
     TimeStepping/DiscreteEnergyLaw.cpp
     TimeStepping/StepIntegration.cpp
+    TimeStepping/OverlappingFieldInitialization.cpp
     TimeStepping/NewmarkBeta.cpp
     TimeStepping/TimeLoop.cpp
     TimeStepping/StepParticipants.cpp
@@ -3151,6 +3153,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_TimeLoopAcceptedState.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopEndpointPressure.cpp
 		                Tests/Unit/TimeStepping/test_CellLocalFieldTimeIntegration.cpp
+		                Tests/Unit/TimeStepping/test_OverlappingFieldInitialization.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopDissipation.cpp
 		                Tests/Unit/TimeStepping/test_DiscreteEnergyIdentity.cpp
 		                Tests/Unit/TimeStepping/test_RowConsistencyHarness.cpp

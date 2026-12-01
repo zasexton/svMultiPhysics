@@ -258,6 +258,47 @@ Tri3, Quad4, Tet4 and Hex8 against closed-form recurrences). Its state lives in
 the `TimeHistory` vectors with every other field; FE has no file checkpoint or
 repartition transfer of field DOFs yet.
 
+A cell-local field z that copies the space of another differential field u
+(the covering field: on every cell its space contains that of u, the covered
+field) with rate rows on the sum, `(dt(u), v) + (dt(z), v)` and
+`(dt(u), w) + (dt(z), w)` each its own integral, leaves every (v, -E v) in the
+kernel of the combined mass (E: the coefficients of u in the copy); the rate
+rows then hold an algebraic split equation, the rows tested with (v, -E v).
+`timestepping::declareOverlappingFields(system, op, u, z, options)`
+(`TimeStepping/OverlappingFieldInitialization.h`; before setup, after the
+residual of `op` is installed) declares the pair (`findOverlappingFields`)
+and derives two operators from each installed residual by substitution:
+`<op>.overlap_split`, R_u + R_z with the test function of z replaced by minus
+that of u (the split rows), and `<op>.overlap_rows`, R_z with the
+differential fields frozen outside `dt()` (its Jacobian is the multiplier
+coupling) plus the rows of every other field. Before the first step, for every
+scheme, `timestepping::initializeOverlappingFields(system, factory, linear,
+history, {time})` projects the given sum onto the constraint set with u held
+(M_z (y - y~) + K_za phi = 0, C(y) = 0; one step for a constraint linear in
+the state), solves the split rows with the sum held, takes the total rate and
+the multiplier from the rate rows of z and the differentiated constraint,
+splits the total rate between u and z by the split rows differentiated on the
+solved branch (individually compatible rates: the stage residuals see only the
+total, but the generalized-alpha predictor, the candidate-stage observers and
+`uDot` read each field's rate), and writes the state into `history.u()` and
+every history slot and the rates into `uDot` only when they meet every row of
+the installed operator (`OverlapInitializationReport`: the structure checks,
+among them the derived rows against the installed ones at the given state, and
+the defects of the given and the returned data). Installs on the operator after
+the declaration are detected and refused at initialization. The first-order
+generalized-alpha start-up rate solve of the time loop refuses, before the step
+loop, a pair declared on its residual operator whose rate is not initialized.
+Scope: one pair; no other differential field; constraint rows without
+multiplier terms; constraint and split rows without explicit time dependence;
+no natural (open) boundary of u, whose traces would make the constraint and
+split rows see the split (strong values and periodic boundaries are
+supported); time-independent strong values (the derivation's boundary rates
+are open); field-bound test functions; no face terms in the rows of the copy;
+no bordered global fields
+(`test_OverlappingFieldInitialization.cpp`: Tri3, Quad4, Tet4 and Hex8
+against a dense total-variable reference, a nonlinear model against a
+finite-difference reference, the start-up multiplier across steps).
+
 ### Geometry and Time
 
 Status: `implemented/public`, unless noted.
