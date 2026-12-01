@@ -2,7 +2,7 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 
-#include "Interfaces/PlanarMaterialCut.h"
+#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 
 #include "Assembly/Assembler.h"
 #include "Interfaces/LevelSetInterfaceBuilder.h"
@@ -992,9 +992,28 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 } // namespace
 
 struct PlanarMaterialCut::Storage {
+    std::uint64_t source_digest{};
+    LevelSetInterfaceDomain registered_domain;
     RepresentedDomain cells;
     std::vector<PlanarMaterialOverlap> registered_overlaps;
 };
+
+std::uint64_t PlanarMaterialCut::trajectorySourceDigest() const
+{
+    return geometry_->source_digest;
+}
+
+bool PlanarMaterialCut::matchesTrajectoryDomain(const LevelSetInterfaceDomain& frozen) const
+{
+    if (!geometry_)
+        return false;
+    // Copies in the lifecycle and snapshot share the immutable region array.
+    // Distinct maps can have identical receiving coordinates and stable IDs.
+    const auto& registered = geometry_->registered_domain;
+    return frozen.request() == registered.request() && domain.request() == registered.request() &&
+           &frozen.volumeRegions() == &registered.volumeRegions() &&
+           &domain.volumeRegions() == &registered.volumeRegions();
+}
 
 void PlanarMaterialCut::validateRegisteredOverlaps() const
 {
@@ -1708,6 +1727,36 @@ PlanarMaterialCut::mapP1Displacement(const assembly::IMeshAccess& mesh,
 PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                          std::span<const PlanarMaterialTriangle> trajectories)
 {
+    return detail::PlanarMaterialCutBuilder::build(std::move(request), mesh, trajectories,
+                                                   detail::PlanarMaterialCutBuilder::sourceDigest(trajectories));
+}
+
+std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const PlanarMaterialTriangle> owned)
+{
+    std::uint64_t sum = 0;
+    for (const auto& t : owned) {
+        // FNV-1a in low-byte-first order, followed by the MurmurHash3 64-bit finalizer.
+        std::uint64_t h = 14695981039346656037ull;
+        forEachSourceWord(t, [&](std::uint64_t word) {
+            for (unsigned i = 0; i < 8; ++i) {
+                h ^= word & 0xffu;
+                h *= 1099511628211ull;
+                word >>= 8;
+            }
+        });
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53ull;
+        sum += h ^ (h >> 33);
+    }
+    return sum;
+}
+
+PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
+    CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
+    std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest)
+{
     request.implicit_geometry_mode = "PlanarMaterial";
     request.implicit_quadrature_backend = "PlanarMaterial";
     if (mesh.revisionTrackingAvailable()) {
@@ -1814,6 +1863,8 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
         appendCell(result, represented->cells[parent.local], parent, sources, candidates, *rule);
     }
+    represented->source_digest = source_digest;
+    represented->registered_domain = result.domain;
     represented->registered_overlaps = result.overlaps;
     result.evaluator.value = [represented, iso = request.isovalue](GlobalIndex cell, const Point& xi,
                                                                    const auto&) {

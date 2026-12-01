@@ -46,6 +46,9 @@
 
 namespace svmp {
 namespace FE {
+namespace interfaces {
+class PlanarMaterialCut;
+}
 namespace assembly {
 class CutFieldDofMaps;
 
@@ -384,8 +387,39 @@ struct CutFacetSetHandle {
     }
 };
 
+/// Fixed-parent receiving rule and material-frame data in the same quadrature order.
+struct CutVolumeMaterialTrajectory {
+    geometry::CutQuadratureRule rule;
+    std::vector<std::array<Real, 3>> velocities;
+    std::vector<std::array<std::array<Real, 3>, 3>> velocity_gradients;
+};
+
+struct CutMaterialTrajectoryBinding {
+    Real elapsed{};
+    std::uint64_t source_digest{};
+};
+
 class CutIntegrationContext {
 public:
+    /// Build an immutable assembly candidate for the negative side of this frozen cut.
+    /// The caller coordinates preparation failures before collectively publishing the candidate.
+    [[nodiscard]] std::shared_ptr<const CutIntegrationContext> withPlanarMaterialTrajectory(
+        const interfaces::PlanarMaterialCut& cut, Real map_elapsed, Real assembly_elapsed) const;
+
+    [[nodiscard]] std::optional<Real> materialTrajectoryElapsed(int marker) const noexcept {
+        const auto* binding = materialTrajectoryBinding(marker);
+        return binding ? std::optional{binding->elapsed} : std::nullopt;
+    }
+
+    [[nodiscard]] const CutMaterialTrajectoryBinding* materialTrajectoryBinding(int marker) const noexcept {
+        const auto it = material_trajectory_bindings_.find(marker);
+        return it == material_trajectory_bindings_.end() ? nullptr : &it->second;
+    }
+
+    [[nodiscard]] const CutVolumeMaterialTrajectory* materialTrajectory(std::size_t index) const noexcept {
+        return index < material_trajectories_.size() ? material_trajectories_[index].get() : nullptr;
+    }
+
   /// Install field maps for the rules in this frozen integration context.
   void setFieldDofMaps(std::shared_ptr<const CutFieldDofMaps> maps)
   {
@@ -422,6 +456,8 @@ public:
     }
 
     void clear() {
+        material_trajectory_bindings_.clear();
+        material_trajectories_.clear();
         field_dof_maps_.reset();
         metadata_.clear();
         volume_rules_.clear();
@@ -3905,6 +3941,8 @@ private:
     std::uint64_t snapshot_validation_epoch_{1u};
     SnapshotCurrencyMemo snapshot_currency_memo_{};
     std::shared_ptr<const CutFieldDofMaps> field_dof_maps_;
+    std::unordered_map<int, CutMaterialTrajectoryBinding> material_trajectory_bindings_;
+    std::vector<std::shared_ptr<const CutVolumeMaterialTrajectory>> material_trajectories_;
 };
 
 } // namespace assembly

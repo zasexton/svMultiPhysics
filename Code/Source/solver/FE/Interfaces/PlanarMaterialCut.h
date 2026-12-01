@@ -16,6 +16,8 @@
 namespace svmp::FE::interfaces
 {
 
+namespace detail { struct PlanarMaterialCutBuilder; }
+
 using PlanarTriangleCoordinates = std::array<std::array<Real, 3>, 3>;
 
 /// One affine trajectory of a material triangle. The three arrays use the
@@ -133,6 +135,13 @@ class PlanarMaterialCut
     /// partition, including both charts and multiplicities, in any traversal order.
     void validateRegisteredOverlaps() const;
 
+    /// Content signature of all original owner trajectories before destination clipping.
+    /// Distributed production gives every receiver the same partition-independent value.
+    [[nodiscard]] std::uint64_t trajectorySourceDigest() const;
+
+    /// Does this snapshot domain retain the producer's frozen request and regions?
+    [[nodiscard]] bool matchesTrajectoryDomain(const LevelSetInterfaceDomain& frozen) const;
+
     /// Materialize explicit overlap-resolved rules on negative regions.
     /// Owned counts physical integrals once. LocallyVisible includes each halo
     /// parent's own reference coordinates for assembly restricted to owned rows.
@@ -163,8 +172,7 @@ class PlanarMaterialCut
     struct Storage;
     std::shared_ptr<const Storage> geometry_;
     explicit PlanarMaterialCut(CutInterfaceDomainRequest r) : domain(std::move(r)) {}
-    friend PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest, const assembly::IMeshAccess&,
-                                                    std::span<const PlanarMaterialTriangle>);
+    friend struct detail::PlanarMaterialCutBuilder;
 };
 
 /// Trace the vertices of each owned, accepted negative region with its own

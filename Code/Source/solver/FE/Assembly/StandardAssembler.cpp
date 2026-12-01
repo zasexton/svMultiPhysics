@@ -272,6 +272,25 @@ void mixCutVolumeBasisCacheHash(std::uint64_t& h, Real value) noexcept
     mixCutVolumeBasisCacheHash(h, bits);
 }
 
+// The frozen material chart supplies only these two moving-domain terminals.
+[[nodiscard]] RequiredData fittedMotionRequirements(RequiredData required, bool material_trajectory)
+{
+    constexpr auto supplied = RequiredData::MeshVelocity | RequiredData::MeshVelocityGradient;
+    return material_trajectory ? static_cast<RequiredData>(
+        static_cast<std::uint64_t>(required) & ~static_cast<std::uint64_t>(supplied)) : required;
+}
+
+void populateMaterialVelocity(AssemblyContext& context, RequiredData required,
+                              const CutVolumeMaterialTrajectory* trajectory)
+{
+    if (trajectory) {
+        if (hasFlag(required, RequiredData::MeshVelocity))
+            context.setMeshVelocities(trajectory->velocities);
+        if (hasFlag(required, RequiredData::MeshVelocityGradient))
+            context.setMeshVelocityJacobians(trajectory->velocity_gradients);
+    }
+}
+
 [[nodiscard]] std::uint64_t cutVolumeBasisContextSignature(
     const CutIntegrationContext& cut_context)
 {
@@ -285,7 +304,16 @@ void mixCutVolumeBasisCacheHash(std::uint64_t& h, Real value) noexcept
         static_cast<std::uint64_t>(cut_context.generatedPrunedVolumeRuleCount()));
     mixCutVolumeBasisCacheHash(h, cut_context.generatedPrunedVolumeMeasure());
     for (std::size_t i = 0; i < rules.size(); ++i) {
-        const auto& rule = rules[i];
+        const auto* trajectory = cut_context.materialTrajectory(i);
+        const auto& rule = trajectory ? trajectory->rule : rules[i];
+        // Material fan points can move without changing the outer wet region.
+        if (trajectory) {
+            for (const auto& p : rule.points) {
+                for (const auto x : p.parent_coordinate)
+                    mixCutVolumeBasisCacheHash(h, x);
+                mixCutVolumeBasisCacheHash(h, p.weight);
+            }
+        }
         mixCutVolumeBasisCacheHash(h, static_cast<std::uint64_t>(i));
         mixCutVolumeBasisCacheHash(h, static_cast<std::uint64_t>(rule.kind));
         mixCutVolumeBasisCacheHash(h, static_cast<std::uint64_t>(rule.side));
@@ -494,11 +522,12 @@ void requireCutVolumeRuleOrder(const quadrature::QuadratureRule& active_rule,
 }
 
 [[nodiscard]] LocalIndex selectedVolumeRuleReserveCount(
-    const std::vector<geometry::CutQuadratureRule>& rules,
+    const CutIntegrationContext& context,
     std::span<const std::size_t> indexed_rule_indices,
     int interface_marker,
     geometry::CutIntegrationSide side)
 {
+    const auto& rules = context.volumeRules();
     std::size_t max_qpts = 1u;
     const auto include_rule = [&](const geometry::CutQuadratureRule& rule) {
         if (rule.kind != geometry::CutQuadratureKind::Volume ||
@@ -512,7 +541,8 @@ void requireCutVolumeRuleOrder(const quadrature::QuadratureRule& active_rule,
     if (!indexed_rule_indices.empty()) {
         for (const auto rule_index : indexed_rule_indices) {
             if (rule_index < rules.size()) {
-                include_rule(rules[rule_index]);
+                const auto* trajectory = context.materialTrajectory(rule_index);
+                include_rule(trajectory ? trajectory->rule : rules[rule_index]);
             }
         }
     } else {
@@ -9979,7 +10009,10 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         hasFlag(kernel.cutDomainRequiredData(interface_marker, side), RequiredData::CutFractionDerivative);
     const CutPhaseRuleIndex phase_rules(cut_context, interface_marker, need_fraction_derivative);
     const auto kernel_field_requirements = kernel.fieldRequirements();
-    const auto field_requirements = effectiveFieldRequirements(required_data, kernel_field_requirements);
+    const bool material_trajectory = side == geometry::CutIntegrationSide::Negative &&
+        cut_context.materialTrajectoryElapsed(interface_marker).has_value();
+    const auto fitted_data = fittedMotionRequirements(required_data, material_trajectory);
+    const auto field_requirements = effectiveFieldRequirements(fitted_data, kernel_field_requirements);
     const bool need_field_solutions = !field_requirements.empty();
     const bool need_solution =
         hasFlag(required_data, RequiredData::SolutionCoefficients) ||
@@ -10030,7 +10063,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
     const bool use_indexed_rules = !indexed_rule_indices.empty();
     context_.reserve(max_dofs,
                      selectedVolumeRuleReserveCount(
-                         rules, indexed_rule_indices, interface_marker, side),
+                         cut_context, indexed_rule_indices, interface_marker, side),
                      mesh.dimension());
 
     const bool owned_rows_only = requiresOwnedRowFiltering(options_, mesh);
@@ -10086,7 +10119,8 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
             cut_filter_time += cut_now() - stage_start;
             continue;
         }
-        const auto& rule = rules[rule_index];
+        const auto* trajectory = cut_context.materialTrajectory(rule_index);
+        const auto& rule = trajectory ? trajectory->rule : rules[rule_index];
         ++cut_rules_considered;
         if (!use_indexed_rules &&
             (rule.kind != geometry::CutQuadratureKind::Volume ||
@@ -10128,8 +10162,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         const CutVolumeBasisCacheEntry* cut_volume_basis_cache_entry = nullptr;
         const CutVolumeGeometryCacheEntry* cut_volume_geometry_cache_entry = nullptr;
         bool active_rule_is_partial_cut = false;
-        // A wholly active side is integrated with the cell's own rule on every
-        // path, snapshot-bound or not: its region rule describes the same cell.
+        // A material partition retains its explicit points even in a wholly wet parent.
         if (isFullSideVolumeRule(rule)) {
             full_cell_rule = resolveQuadratureRule(kernel.cellRuleSpaceOr(test_space), cell_id, cell_type,
                                                    kernel.minimumCellQuadratureOrder());
@@ -10308,7 +10341,8 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
             cut_field_time += cut_now() - stage_start;
         }
         stage_start = cut_now();
-        populateMovingDomainFieldData(context_, required_data,
+        populateMaterialVelocity(context_, required_data, trajectory);
+        populateMovingDomainFieldData(context_, fitted_data,
                                       "StandardAssembler::assembleCutVolumes");
         cut_field_time += cut_now() - stage_start;
 
@@ -10335,7 +10369,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
                                    assemble_vector);
         std::optional<forms::cut_surface::Binding> fraction_binding;
         if (need_fraction_derivative) {
-            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rule,
+            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rules[rule_index],
                 phase_rules.get(rule.provenance.marker, cell_id).surface, trial_space);
             fraction_binding.emplace(context_, field, std::move(derivative));
         }
@@ -10638,6 +10672,8 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
     using TermData = CutVolumeFusedLoop::TermData;
     std::vector<TermData> term_data(terms.size());
     LocalIndex max_dofs = 0;
+    const bool material_trajectory = side == geometry::CutIntegrationSide::Negative &&
+        cut_context.materialTrajectoryElapsed(interface_marker).has_value();
     bool any_has_cell = false;
     for (std::size_t ti = 0; ti < terms.size(); ++ti) {
         const auto& t = terms[ti];
@@ -10652,7 +10688,8 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         td.need_fraction_derivative = t.assemble_matrix && hasFlag(td.required_data, RequiredData::CutFractionDerivative) &&
             hasFlag(t.kernel->cutDomainRequiredData(interface_marker, side), RequiredData::CutFractionDerivative);
         td.field_requirements =
-            effectiveFieldRequirements(td.required_data, t.kernel->fieldRequirements());
+            effectiveFieldRequirements(fittedMotionRequirements(td.required_data, material_trajectory),
+                                       t.kernel->fieldRequirements());
         td.need_field_solutions = !td.field_requirements.empty();
         td.need_solution =
             hasFlag(td.required_data, RequiredData::SolutionCoefficients) ||
@@ -10683,7 +10720,7 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
     const bool use_indexed_rules = !indexed_rule_indices.empty();
     context_.reserve(max_dofs,
                      selectedVolumeRuleReserveCount(
-                         rules, indexed_rule_indices, interface_marker, side),
+                         cut_context, indexed_rule_indices, interface_marker, side),
                      mesh.dimension());
 
     const bool owned_rows_only = requiresOwnedRowFiltering(options_, mesh);
@@ -10817,7 +10854,7 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         prepareThreadWorkers(n_threads);
         thread_states.resize(static_cast<std::size_t>(n_threads));
         const auto reserve_qpts =
-            selectedVolumeRuleReserveCount(rules, indexed_rule_indices, interface_marker, side);
+            selectedVolumeRuleReserveCount(cut_context, indexed_rule_indices, interface_marker, side);
         for (int t = 0; t < n_threads; ++t) {
             auto& worker = *thread_workers_[static_cast<std::size_t>(t)];
             const bool worker_epoch =
@@ -11006,7 +11043,8 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
         cut_filter_time += cut_now() - stage_start;
         return;
     }
-    const auto& rule = rules[rule_index];
+    const auto* trajectory = cut_context.materialTrajectory(rule_index);
+    const auto& rule = trajectory ? trajectory->rule : rules[rule_index];
     ++cut_rules_considered;
     if (!use_indexed_rules &&
         (rule.kind != geometry::CutQuadratureKind::Volume ||
@@ -11041,8 +11079,7 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
     std::unique_ptr<const quadrature::QuadratureRule> uncached_epoch_rule;
     const quadrature::QuadratureRule* active_rule = nullptr;
     const CutVolumeGeometryCacheEntry* cut_volume_geometry_cache_entry = nullptr;
-    // A wholly active side is integrated with the cell's own rule on every
-    // path, snapshot-bound or not: its region rule describes the same cell.
+    // A material partition retains its explicit points even in a wholly wet parent.
     const bool active_rule_is_full_side = isFullSideVolumeRule(rule);
     bool active_rule_is_partial_cut = false;
     if (active_rule_is_full_side) {
@@ -11272,7 +11309,8 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
             cut_field_time += cut_now() - stage_start;
         }
         stage_start = cut_now();
-        populateMovingDomainFieldData(context_, td.required_data,
+        populateMaterialVelocity(context_, td.required_data, trajectory);
+        populateMovingDomainFieldData(context_, fittedMotionRequirements(td.required_data, trajectory != nullptr),
                                       "StandardAssembler::assembleCutVolumesFused");
         cut_field_time += cut_now() - stage_start;
 
@@ -11302,7 +11340,7 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
                                    want_vector);
         std::optional<forms::cut_surface::Binding> fraction_binding;
         if (td.need_fraction_derivative) {
-            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rule,
+            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rules[rule_index],
                 loop.phase_rules.get(rule.provenance.marker, cell_id).surface, *t.trial_space);
             fraction_binding.emplace(context_, field, std::move(derivative));
         }
