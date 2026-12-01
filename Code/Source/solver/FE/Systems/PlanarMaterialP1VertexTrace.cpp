@@ -1,0 +1,190 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+#include "Systems/PlanarMaterialP1VertexTrace.h"
+
+#include "Assembly/Assembler.h"
+#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <map>
+
+namespace svmp::FE::systems
+{
+namespace
+{
+using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+using SourceId = interfaces::detail::PlanarMaterialSourceId;
+using Triangle = interfaces::PlanarMaterialTriangle;
+using Words = std::vector<std::uint64_t>;
+constexpr std::size_t field_limit = 1u << 22;
+constexpr std::size_t word_limit = 1u << 23;
+
+struct SourceResult {
+    std::size_t position;
+    std::array<std::span<const std::uint64_t>, 3> stencils{};
+};
+
+// A dry peer also receives the offending simplex and vertex on failure.
+template<class F>
+void collectively(const CollectiveCommunicator& comm, F&& prepare)
+{
+    std::exception_ptr failure;
+    try {
+        prepare();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (!comm.isParallel()) {
+        if (failure)
+            std::rethrow_exception(failure);
+        return;
+    }
+    if (!collectiveAnyTrue(failure != nullptr, comm))
+        return;
+    const auto reporter = static_cast<std::uint64_t>(failure ? comm.rank() : comm.size());
+    const auto first = collectiveMinMaxUint64(reporter, comm).first;
+    std::array<std::uint64_t, 384> message;
+    std::size_t count = 0;
+    if (first == static_cast<std::uint64_t>(comm.rank())) {
+        try {
+            std::rethrow_exception(failure);
+        } catch (const std::exception& e) {
+            for (const char* p = e.what(); *p && count < message.size(); ++p)
+                message[count++] = static_cast<unsigned char>(*p);
+        } catch (...) {
+        }
+    }
+    const auto words = collectiveGatherWords(std::span(message).first(count), comm, "material vertex error");
+    throw std::runtime_error("material vertex trace on rank " + std::to_string(first) + ": " +
+                             std::string(words.begin(), words.end()));
+}
+
+void checkCoefficients(std::span<const Real> field, const CollectiveCommunicator& comm)
+{
+    if (!comm.isParallel())
+        return;
+    // The field shape has already been agreed. Compare all coefficient bits,
+    // including signed zeros, using bounded scratch independent of the mesh.
+    std::array<std::uint64_t, 4096> bits;
+    while (!field.empty()) {
+        const auto count = std::min(field.size(), bits.size());
+        std::ranges::transform(field.first(count), bits.begin(),
+                       [](Real x) { return std::bit_cast<std::uint64_t>(x); });
+        if (!collectiveCanonicalWordsAgree(std::span(bits).first(count), comm, "receiving material field"))
+            throw std::invalid_argument("replicated material vertex coefficients differ between ranks");
+        field = field.subspan(count);
+    }
+}
+
+void collectStencils(std::span<const std::uint64_t> records, std::map<SourceId, SourceResult>& sources)
+{
+    while (!records.empty()) {
+        if (records.size() < 5 || records[3] >= 3 || !records[4] || records[4] > records.size() - 5)
+            throw std::invalid_argument("invalid receiving material vertex record");
+        const SourceId id{static_cast<GlobalIndex>(records[0]), records[1], static_cast<LocalIndex>(records[2])};
+        const auto vertex = records[3];
+        const auto stencil = records.subspan(5, records[4]);
+        const auto source = sources.find(id);
+        if (source != sources.end()) {
+            auto& stored = source->second.stencils[vertex];
+            if (stored.empty())
+                stored = stencil;
+            else if (!std::ranges::equal(stored, stencil))
+                throw std::invalid_argument("ambiguous receiving traces for " + id.description() +
+                                            ", vertex " + std::to_string(vertex));
+        }
+        records = records.subspan(5 + stencil.size());
+    }
+}
+} // namespace
+
+std::vector<Real> samplePlanarMaterialP1Vertices(
+    std::span<const Triangle> owned, const interfaces::PlanarMaterialCut& cut,
+    const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, std::size_t channels, const CollectiveCommunicator& comm)
+{
+    Words identity, local;
+    std::map<SourceId, SourceResult> sources;
+    collectively(comm, [&] {
+        if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
+            throw std::invalid_argument("material vertex trace mesh and communicator disagree");
+        if (!target.matchesCut(cut))
+            throw std::invalid_argument("material vertex layout belongs to a different frozen cut");
+        const auto& r = cut.domain.request();
+        if (mesh.revisionTrackingAvailable() &&
+            (r.mesh_geometry_revision != mesh.geometryRevision() ||
+             r.mesh_topology_revision != mesh.topologyRevision() || r.ownership_revision != mesh.ownershipRevision()))
+            throw std::invalid_argument("stale material vertex trace mesh revision");
+        if (!channels || channels > field_limit)
+            throw std::invalid_argument("invalid material vertex trace channel count");
+        const auto rows = static_cast<std::size_t>(target.numRows());
+        if (rows > field_limit / channels || owned.size() > field_limit / channels / 3)
+            throw std::length_error("replicated material vertex trace exceeds its field size limit");
+        if (coefficients.size() != rows * channels ||
+            !std::ranges::all_of(coefficients, [](Real c) { return std::isfinite(c); }))
+            throw std::invalid_argument("invalid replicated receiving material coefficients");
+        const auto& registered = Builder::ownedSources(cut);
+        for (std::size_t i = 0; i < owned.size(); ++i) {
+            const auto id = interfaces::detail::sourceId(owned[i]);
+            const auto entry = registered.find(id);
+            if (entry == registered.end() || entry->second != Builder::sourceDigest(owned.subspan(i, 1)))
+                throw std::invalid_argument("unregistered or stale " + id.description());
+            if (!sources.emplace(id, SourceResult{i}).second)
+                throw std::invalid_argument("duplicate " + id.description());
+        }
+        if (sources.size() != registered.size())
+            for (const auto& entry : registered)
+                if (!sources.contains(entry.first))
+                    throw std::invalid_argument("missing " + entry.first.description());
+        Builder::validateVertexCharts(cut, mesh, [&](GlobalIndex parent, std::uint64_t region) {
+            const auto& basis = target.ownerVolumeRows(parent, region);
+            return std::array{target.key(basis[0]).vertex_global_id, target.key(basis[1]).vertex_global_id,
+                              target.key(basis[2]).vertex_global_id};
+        });
+        if (comm.isParallel()) {
+            const interfaces::GeneratedInterfaceMarkerKey key{r.source, r.generated_domain_id, r.isovalue,
+                                                              r.interface_marker};
+            const auto domain = key.stableKey();
+            identity = {rows, channels, cut.trajectorySourceDigest(), target.receivingChartDigest(),
+                        r.source.layout_revision, r.source.value_revision,
+                        r.quadrature_policy_key, static_cast<std::uint64_t>(r.interface_marker),
+                        static_cast<std::uint64_t>(r.resolvedInterfaceQuadratureOrder()),
+                        static_cast<std::uint64_t>(r.resolvedVolumeQuadratureOrder()),
+                        static_cast<std::uint64_t>(r.resolvedClippedVolumeQuadratureOrder())};
+            identity.insert(identity.end(), domain.begin(), domain.end());
+        }
+    });
+    if (!collectiveCanonicalWordsAgree(identity, comm, "material vertex trace epoch and shape"))
+        throw std::invalid_argument("receiving material vertex trace epoch or field shape differs between ranks");
+    if (collectiveSumSize(owned.size() * 3, comm) > field_limit / channels)
+        throw std::length_error("material vertex trace exceeds its global result size limit");
+    checkCoefficients(coefficients, comm);
+    collectively(comm, [&] {
+        const auto rows = [&](GlobalIndex parent, std::uint64_t region) {
+            return target.ownerVolumeRows(parent, region);
+        };
+        local = Builder::ownedVertexStencils(cut, rows, word_limit);
+    });
+    if (collectiveSumSize(local.size(), comm) > word_limit)
+        throw std::length_error("replicated material vertex trace exceeds its global stencil limit");
+    const auto records = comm.isParallel() ? collectiveGatherWords(local, comm, "material vertex stencils")
+                                           : std::move(local);
+    std::vector<Real> result;
+    collectively(comm, [&] {
+        collectStencils(records, sources);
+        result.resize(owned.size() * 3 * channels);
+        for (const auto& [id, source] : sources)
+            for (std::size_t v = 0; v < 3; ++v) {
+                if (source.stencils[v].empty())
+                    throw std::invalid_argument("no positive-area receiving trace for " + id.description() +
+                                                ", vertex " + std::to_string(v));
+                Builder::evaluateVertexStencil(source.stencils[v], coefficients,
+                    std::span(result).subspan((3 * source.position + v) * channels, channels));
+            }
+    });
+    return result;
+}
+} // namespace svmp::FE::systems

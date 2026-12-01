@@ -44,6 +44,11 @@ struct PlanarMaterialTriangle {
     /// Reject a non-finite, collapsed or folded chart, including a trajectory
     /// that leaves every visible target parent.
     void validate() const;
+
+    /// Recompute the image from the same exact departure with one physical xy
+    /// displacement per original vertex. Source charts and edge identities persist.
+    [[nodiscard]] PlanarMaterialTriangle
+    withVertexDisplacements(const PlanarTriangleCoordinates& displacements) const;
 };
 
 /// A positive-area piece of a source image inside one fixed background
@@ -195,6 +200,7 @@ mapPlanarMaterialVertices(const LevelSetInterfaceDomain& accepted, const assembl
 /// trajectories include every source whose image reaches a local parent
 /// (including arrivals from other owners). Collectives belong to the caller.
 /// Negative regions connect only across a common interval of positive length.
+/// Clipping also supports distributed wet parents with only local vertex numbering.
 [[nodiscard]] PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request,
                                                        const assembly::IMeshAccess& mesh,
                                                        std::span<const PlanarMaterialTriangle> trajectories);

@@ -4,7 +4,7 @@
 #include "Dofs/PlanarMaterialP1Layout.h"
 
 #include "Assembly/Assembler.h"
-#include "Interfaces/PlanarMaterialCut.h"
+#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #endif
@@ -120,13 +120,13 @@ Regions visibleRegions(const interfaces::PlanarMaterialCut& cut, const assembly:
 // Each rank contributes only its owner records. A length prefix on each
 // variable-size list preserves exact endpoint words across partitions with
 // or without a local halo of the opposite parent.
-Words packOwned(const Regions& visible, int rank)
+Words packOwned(const Regions& visible, int rank, std::uint64_t chart_digest)
 {
-    Words words{0};
+    Words words{chart_digest, 0};
     for (const auto& [id, region] : visible) {
         if (region.owner != rank)
             continue;
-        ++words.front();
+        ++words[1];
         words.insert(words.end(), {static_cast<std::uint64_t>(id.first), id.second, region.ordinal});
         for (auto vertex : region.vertices)
             words.push_back(static_cast<std::uint64_t>(vertex));
@@ -158,6 +158,7 @@ Regions unpackOwned(std::span<const std::uint64_t> words, int size)
     const auto word = [&] { return take(words, 1).front(); };
     std::map<GlobalIndex, int> owners;
     for (int rank = 0; rank < size; ++rank) {
+        (void)word(); // chart digest also binds the replicated receiving layout
         for (auto n = word(); n > 0; --n) {
             const RegionId id{static_cast<GlobalIndex>(word()), word()};
             auto [owner, first] = owners.emplace(id.first, rank);
@@ -264,6 +265,13 @@ std::map<RegionId, Vertices> permutedGhostRows(const assembly::IMeshAccess& mesh
 }
 } // namespace
 
+bool PlanarMaterialP1Layout::matchesCut(const interfaces::PlanarMaterialCut& cut) const
+{
+    const auto stored = producer_.lock();
+    return stored && stored == interfaces::detail::PlanarMaterialCutBuilder::producer(cut) &&
+           cut.matchesTrajectoryDomain(cut.domain);
+}
+
 PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut& cut,
                                                    const assembly::IMeshAccess& mesh,
                                                    const systems::CollectiveCommunicator& comm)
@@ -272,10 +280,11 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
     Words local, identity;
     std::exception_ptr failure;
     try {
+        const auto chart_digest = interfaces::detail::PlanarMaterialCutBuilder::validateLayoutCharts(cut, mesh);
         visible = visibleRegions(cut, mesh, comm);
         if (comm.isParallel()) {
             identity = cutIdentity(cut.domain.request());
-            local = packOwned(visible, comm.rank());
+            local = packOwned(visible, comm.rank(), chart_digest);
         }
     } catch (...) {
         failure = std::current_exception();
@@ -287,9 +296,15 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
                               ? systems::collectiveGatherWords(local, comm, "planar P1 support ownership")
                               : Words{};
     PlanarMaterialP1Layout layout;
+    layout.producer_ = interfaces::detail::PlanarMaterialCutBuilder::producer(cut);
     try {
-        if (comm.isParallel())
+        if (comm.isParallel()) {
             global = unpackOwned(gathered, comm.size());
+            interfaces::detail::PlanarMaterialWordDigest digest;
+            for (const auto word : gathered)
+                digest.append(word);
+            layout.receiving_chart_digest_ = digest.value();
+        }
         const auto& regions = comm.isParallel() ? global : visible;
         layout.edge_traces_.interface_marker = cut.domain.marker();
         auto components = connectedSupports(regions, layout.edge_traces_);
