@@ -1,0 +1,459 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ *
+ * All Rights Reserved.
+ *
+ * See Copyright-SimVascular.txt for additional details.
+ */
+
+// The discrete energy identities of the time integrators (BDF1, BDF2 with its
+// endpoint-trapezoidal start, carried-rate generalized-alpha) checked on the
+// sequences the TimeLoop produces for a linear system M u' + K u = F(t): a Q1
+// mass, a diffusion-reaction stiffness and a time-dependent load on a 3 x 3
+// grid.  The right side of each identity is the work minus dissipation
+// k [(F, U_*) - (K U_*, U_*)] at the law's stages, from independently
+// assembled K and F.
+
+#include <gtest/gtest.h>
+
+#include "Analysis/DiscreteEnergyIdentity.h"
+#include "Assembly/GlobalSystemView.h"
+#include "Forms/FormExpr.h"
+#include "Forms/Forms.h"
+#include "Forms/Vocabulary.h"
+#include "Math/DenseLinearAlgebra.h"
+#include "Spaces/H1Space.h"
+#include "Systems/FESystem.h"
+#include "Systems/FormsInstaller.h"
+#include "Systems/TimeIntegrator.h"
+#include "Systems/TransientSystem.h"
+#include "Tests/Unit/TimeStepping/QuadGridTestMesh.h"
+#include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
+#include "TimeStepping/DiscreteEnergyLaw.h"
+#include "TimeStepping/GeneralizedAlpha.h"
+#include "TimeStepping/StepIntegration.h"
+#include "TimeStepping/TimeHistory.h"
+#include "TimeStepping/TimeLoop.h"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <vector>
+
+namespace svmp::FE::timestepping::test {
+
+namespace {
+
+namespace forms = svmp::FE::forms;
+namespace systems = svmp::FE::systems;
+namespace analysis = svmp::FE::analysis;
+
+constexpr Real kDiffusion = 0.3;
+constexpr Real kReaction = 0.7;
+
+/// The model system and its independently assembled M, K and F(t).
+struct LinearModel {
+    std::shared_ptr<QuadGridMeshAccess> mesh;
+    std::shared_ptr<spaces::H1Space> space;
+    std::unique_ptr<systems::FESystem> system;
+    FieldId u_id{INVALID_FIELD_ID};
+    std::size_t n{0};
+    std::vector<Real> mass;        // dense n x n
+    std::vector<Real> stiffness;   // dense n x n
+
+    [[nodiscard]] std::vector<Real> load(double time) const
+    {
+        systems::AssemblyRequest req;
+        req.op = "spatial";
+        req.want_vector = true;
+        const std::vector<Real> zero(n, 0.0);
+        systems::SystemStateView state;
+        state.time = time;
+        state.u = zero;
+        assembly::DenseVectorView out(static_cast<GlobalIndex>(n));
+        out.zero();
+        (void)system->assemble(req, state, nullptr, &out);
+        std::vector<Real> f(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            f[i] = -out.data()[i];   // spatial residual at u = 0 is -F
+        }
+        return f;
+    }
+
+    /// M^{-1} (F(t) - K U): the rate that satisfies the balance at (t, U).
+    [[nodiscard]] std::vector<Real> balanceRate(double time, const std::vector<Real>& u) const
+    {
+        auto rhs = load(time);
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = 0; j < n; ++j) {
+                rhs[i] -= stiffness[i * n + j] * u[j];
+            }
+        }
+        const auto lu = math::factor_dense_matrix(mass, n, "mass");
+        lu.solve_in_place(rhs);
+        return rhs;
+    }
+
+    /// (F(t), U) - (K U, U)
+    [[nodiscard]] Real work(double time, std::span<const Real> u) const
+    {
+        const auto f = load(time);
+        long double w = 0.0L;
+        for (std::size_t i = 0; i < n; ++i) {
+            long double ku = 0.0L;
+            for (std::size_t j = 0; j < n; ++j) {
+                ku += static_cast<long double>(stiffness[i * n + j]) * u[j];
+            }
+            w += (static_cast<long double>(f[i]) - ku) * u[i];
+        }
+        return static_cast<Real>(w);
+    }
+};
+
+[[nodiscard]] std::unique_ptr<LinearModel> buildModel()
+{
+    auto model = std::make_unique<LinearModel>();
+    model->mesh = std::make_shared<QuadGridMeshAccess>(3, 1);
+    model->space = std::make_shared<spaces::H1Space>(ElementType::Quad4, 1);
+    model->system = std::make_unique<systems::FESystem>(model->mesh);
+    auto& sys = *model->system;
+    model->u_id = sys.addField(systems::FieldSpec{.name = "u", .space = model->space, .components = 1});
+    const auto u = forms::FormExpr::stateField(model->u_id, *model->space, "u");
+    const auto v = forms::FormExpr::testFunction(model->u_id, *model->space, "v");
+    const auto x = forms::x();
+    const auto f = (1.0 + forms::component(x, 0) * forms::component(x, 1)) * forms::exp(-forms::t()) + 0.5;
+    const auto spatial = (kDiffusion * forms::inner(forms::grad(u), forms::grad(v)) + kReaction * u * v).dx() -
+                         (f * v).dx();
+    sys.addOperator("op");
+    sys.addOperator("mass");
+    sys.addOperator("spatial");
+    // Every dt() term is its own top-level integral (VOCABULARY.md, dt row).
+    (void)systems::installFormulation(sys, "op", {model->u_id}, (forms::dt(u) * v).dx() + spatial);
+    (void)systems::installFormulation(sys, "mass", {model->u_id}, (u * v).dx());
+    (void)systems::installFormulation(sys, "spatial", {model->u_id}, spatial);
+    systems::SetupInputs inputs;
+    inputs.topology_override = model->mesh->topology();
+    const systems::SetupOptions setup_options{};
+    sys.setup(setup_options, inputs);
+
+    model->n = static_cast<std::size_t>(sys.dofHandler().getNumDofs());
+    const auto n = model->n;
+    auto denseMatrix = [&](const char* op) {
+        systems::AssemblyRequest req;
+        req.op = op;
+        req.want_matrix = true;
+        const std::vector<Real> zero(n, 0.0);
+        systems::SystemStateView state;
+        state.u = zero;
+        assembly::DenseSystemView out(static_cast<GlobalIndex>(n));
+        out.zero();
+        (void)sys.assemble(req, state, &out, nullptr);
+        std::vector<Real> a(n * n);
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t j = 0; j < n; ++j) {
+                a[i * n + j] = out.getMatrixEntry(static_cast<GlobalIndex>(i), static_cast<GlobalIndex>(j));
+            }
+        }
+        return a;
+    };
+    model->mass = denseMatrix("mass");
+    model->stiffness = denseMatrix("spatial");
+    return model;
+}
+
+struct RecordedRun {
+    analysis::EnergyStateSequence sequence;
+    std::vector<std::vector<Real>> stage_states;
+    std::vector<std::vector<Real>> stage_rates;
+    TimeLoopOptions options;
+};
+
+[[nodiscard]] RecordedRun runModel(const LinearModel& model, SchemeKind scheme, double dt, int steps,
+                                   double rho_inf = 0.5)
+{
+    auto& sys = *model.system;
+    const auto n = model.n;
+    const auto coords = q1DofCoordinates(sys, model.u_id, *model.mesh);
+    std::vector<Real> u0(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const Real x = coords[i][0];
+        const Real y = coords[i][1];
+        u0[i] = 1.0 + x - 0.5 * y * y + 0.3 * x * y;
+    }
+
+    auto factory = createTestFactory();
+    auto linear = factory->createLinearSolver(directSolve());
+    TimeLoopOptions scheme_options;
+    scheme_options.scheme = scheme;
+    scheme_options.generalized_alpha_rho_inf = rho_inf;
+    // The scheme carries a rate when its (later-step) law reads rate levels.
+    const bool carried_rate = energyLawForStep(scheme_options, 1, dt, dt).deepestLag(EnergyLevelKind::Rate) >= 0;
+    auto history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(n), 2, carried_rate);
+    setVectorByDof(history.uPrev(), u0);
+    setVectorByDof(history.uPrev2(), u0);
+    const auto g0 = model.balanceRate(0.0, u0);
+    if (carried_rate) {
+        setVectorByDof(history.uDot(), g0);
+    }
+    history.resetCurrentToPrevious();
+    history.setPrevDt(dt);
+
+    RecordedRun run;
+    run.sequence.states.push_back(u0);
+    if (carried_rate) {
+        run.sequence.rates.push_back(g0);
+    }
+    run.options.t0 = 0.0;
+    run.options.dt = dt;
+    run.options.t_end = dt * steps;
+    run.options.max_steps = steps + 2;
+    run.options.scheme = scheme;
+    run.options.generalized_alpha_rho_inf = rho_inf;
+    run.options.newton.residual_op = "op";
+    run.options.newton.jacobian_op = "op";
+    run.options.newton.max_iterations = 4;
+    run.options.newton.abs_tolerance = 1e-14;
+    run.options.newton.rel_tolerance = 1e-15;
+
+    TimeLoopCallbacks callbacks;
+    callbacks.on_step_accepted = [&](TimeHistory& h) {
+        const auto s = h.uPrevSpan();
+        run.sequence.states.emplace_back(s.begin(), s.end());
+        if (carried_rate) {
+            const auto g = h.uDotSpan();
+            run.sequence.rates.emplace_back(g.begin(), g.end());
+        }
+    };
+    if (carried_rate) {
+        callbacks.on_candidate_stage = [&](const CandidateStageObservation& obs) {
+            const auto s = obs.state_vector->localSpan();
+            const auto r = obs.rate_vector->localSpan();
+            run.stage_states.emplace_back(s.begin(), s.end());
+            run.stage_rates.emplace_back(r.begin(), r.end());
+        };
+    }
+    auto integrator = std::make_shared<systems::BackwardDifferenceIntegrator>();
+    systems::TransientSystem transient(sys, integrator);
+    TimeLoop loop(run.options);
+    const auto report = loop.run(transient, *factory, *linear, history, callbacks);
+    EXPECT_TRUE(report.success);
+    EXPECT_EQ(static_cast<int>(run.sequence.states.size()), steps + 1);
+    if (!carried_rate) {
+        // Endpoint rates from the instantaneous balance (read by the trapezoidal start law).
+        for (std::size_t j = 0; j < run.sequence.states.size(); ++j) {
+            run.sequence.rates.push_back(model.balanceRate(dt * static_cast<double>(j), run.sequence.states[j]));
+        }
+    }
+    return run;
+}
+
+/// Evaluate every step of @p run with @p law_for_step; returns the report.
+template <class LawForStep>
+[[nodiscard]] analysis::EnergyIdentityReport evaluateRun(const LinearModel& model, const RecordedRun& run,
+                                                         LawForStep law_for_step)
+{
+    const auto mass = analysis::denseSymmetricOperator(model.mass, model.n);
+    analysis::EnergyIdentityReport report;
+    const int steps = static_cast<int>(run.sequence.states.size()) - 1;
+    for (int step = 0; step < steps; ++step) {
+        const timestepping::DiscreteEnergyLaw law = law_for_step(step);
+        Real magnitude = 0.0;
+        const Real work = analysis::stageWork(
+            law, run.sequence, step, run.options.dt * step,
+            [&](double time, std::span<const Real> state) { return model.work(time, state); }, &magnitude);
+        analysis::appendEnergyIdentityStep(
+            report, analysis::evaluateEnergyIdentity(law, run.sequence, step, mass, work, magnitude));
+    }
+    return report;
+}
+
+void printReport(const char* label, const analysis::EnergyIdentityReport& report)
+{
+    for (const auto& s : report.steps) {
+        std::printf("[energy] %s step %d E_n=%.6e E_n+1=%.6e D=%.3e lhs=%.6e rhs=%.6e identity=%.2e balance=%.2e\n",
+                    label, s.step, s.energy_before, s.energy_after, s.algorithmic_remainder, s.left_side,
+                    s.right_side.value_or(0.0), s.identity_defect, s.balance_defect.value_or(-1.0));
+    }
+}
+
+} // namespace
+
+TEST(DiscreteEnergyIdentity, OneLegLawOfTheBdf2StencilIsTheReportGNorm)
+{
+    // Constant-step BDF2: E = 1/4(|U1|^2 + |2U1 - U0|^2), D = 1/4|U1 - 2U0 + U_-1|^2 (report identity (7)).
+    const double k = 0.25;
+    systems::SystemStateView view;
+    view.dt = k;
+    view.dt_prev = k;
+    const auto ctx = systems::BDF2Integrator{}.buildContext(1, view);
+    const auto law = oneLegEnergyLaw(*ctx.dt1, k);
+    const std::vector<Real> x0{1.5}, x1{-0.25}, x2{0.75};
+    analysis::EnergyStateSequence seq;
+    seq.states = {x2, x1, x0};
+    const auto mass = analysis::denseSymmetricOperator({2.0}, 1);
+    const auto step = analysis::evaluateEnergyIdentity(law, seq, 1, mass);
+    const auto sq = [](Real a) { return 2.0 * a * a; };
+    EXPECT_NEAR(step.energy_after, 0.25 * (sq(x0[0]) + sq(2 * x0[0] - x1[0])), 1e-14);
+    EXPECT_NEAR(step.energy_before, 0.25 * (sq(x1[0]) + sq(2 * x1[0] - x2[0])), 1e-14);
+    EXPECT_NEAR(step.algorithmic_remainder, 0.25 * sq(x0[0] - 2 * x1[0] + x2[0]), 1e-14);
+    EXPECT_LE(step.identity_defect, 1e-15);
+
+    // BDF1: E = 1/2 |U|^2, D = 1/2 |U1 - U0|^2.
+    assembly::TimeDerivativeStencil be;
+    be.order = 1;
+    be.a = {1.0 / k, -1.0 / k};
+    const auto law1 = oneLegEnergyLaw(be, k);
+    EXPECT_EQ(law1.deepestLag(EnergyLevelKind::State), 1);
+    const auto step1 = analysis::evaluateEnergyIdentity(law1, seq, 1, mass);
+    EXPECT_NEAR(step1.energy_after, 0.5 * sq(x0[0]), 1e-14);
+    EXPECT_NEAR(step1.algorithmic_remainder, 0.5 * sq(x0[0] - x1[0]), 1e-14);
+
+    // Variable-step BDF2 with a step ratio above one has no G-norm law of this form.
+    view.dt_prev = 0.5 * k;
+    const auto growing = systems::BDF2Integrator{}.buildContext(1, view);
+    EXPECT_THROW((void)oneLegEnergyLaw(*growing.dt1, k), InvalidArgumentException);
+}
+
+TEST(DiscreteEnergyIdentity, Bdf2WithTrapezoidalStartHoldsOnTheTimeLoopSequence)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    const auto model = buildModel();
+    for (const double dt : {0.05, 1.0}) {
+        const auto run = runModel(*model, SchemeKind::BDF2, dt, 6);
+        const auto report = evaluateRun(*model, run, [&](int step) {
+            return energyLawForStep(run.options, step, dt, dt);
+        });
+        printReport(dt < 0.5 ? "bdf2 dt=0.05" : "bdf2 dt=1", report);
+        ASSERT_EQ(report.steps.size(), 6u);
+        EXPECT_LE(report.max_identity_defect, 1e-12);
+        ASSERT_TRUE(report.max_balance_defect.has_value());
+        EXPECT_LE(*report.max_balance_defect, 1e-12) << "dt=" << dt;
+
+        // Negative control: the G-norm law of a BDF2 stencil with one weight
+        // moved (and the first weight compensating) is a valid identity of the
+        // levels but not the energy balance of this run.
+        systems::SystemStateView view;
+        view.dt = dt;
+        view.dt_prev = dt;
+        auto stencil = *systems::BDF2Integrator{}.buildContext(1, view).dt1;
+        const Real shift = 1e-3 * std::abs(stencil.a[1]);
+        stencil.a[0] += shift;
+        stencil.a[1] -= shift;
+        const auto wrong = evaluateRun(*model, run, [&](int step) {
+            return step == 0 ? endpointTrapezoidalEnergyLaw(dt) : oneLegEnergyLaw(stencil, dt);
+        });
+        EXPECT_LE(wrong.max_identity_defect, 1e-12);
+        EXPECT_GE(*wrong.max_balance_defect, 1e-7) << "dt=" << dt;
+        std::printf("[energy] bdf2 dt=%g wrong-weight balance defect %.3e\n", dt, *wrong.max_balance_defect);
+    }
+}
+
+TEST(DiscreteEnergyIdentity, BackwardEulerHoldsOnTheTimeLoopSequence)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    const auto model = buildModel();
+    const double dt = 0.1;
+    const auto run = runModel(*model, SchemeKind::BackwardEuler, dt, 5);
+    const auto report = evaluateRun(*model, run, [&](int step) { return energyLawForStep(run.options, step, dt, dt); });
+    printReport("bdf1 dt=0.1", report);
+    EXPECT_LE(report.max_identity_defect, 1e-12);
+    EXPECT_LE(*report.max_balance_defect, 1e-12);
+}
+
+TEST(DiscreteEnergyIdentity, CarriedRateGeneralizedAlphaHoldsOnTheTimeLoopSequence)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    const auto model = buildModel();
+    for (const double rho_inf : {0.5, 0.0, 1.0}) {
+        for (const double dt : {0.05, 1.0}) {
+            const auto run = runModel(*model, SchemeKind::GeneralizedAlpha, dt, 6, rho_inf);
+            const auto report = evaluateRun(*model, run, [&](int step) {
+                return energyLawForStep(run.options, step, dt, dt);
+            });
+            char label[64];
+            std::snprintf(label, sizeof(label), "ga rho=%.1f dt=%g", rho_inf, dt);
+            printReport(label, report);
+            ASSERT_EQ(report.steps.size(), 6u);
+            EXPECT_LE(report.max_identity_defect, 1e-12) << label;
+            EXPECT_LE(*report.max_balance_defect, 1e-12) << label;
+
+            // The law's stage state and rate are the integrator's own.
+            ASSERT_EQ(run.stage_states.size(), 6u);
+            for (int step = 0; step < 6; ++step) {
+                const auto at = static_cast<std::size_t>(step);
+                const auto law = energyLawForStep(run.options, step, dt, dt);
+                const auto u_star = analysis::combineLevels(law.pairing[0].state, run.sequence, step);
+                const auto a_star = analysis::combineLevels(law.pairing[0].rate, run.sequence, step);
+                Real du = 0.0, nu = 0.0, da = 0.0, na = 0.0;
+                for (std::size_t i = 0; i < model->n; ++i) {
+                    du = std::max(du, std::abs(u_star[i] - run.stage_states[at][i]));
+                    nu = std::max(nu, std::abs(run.stage_states[at][i]));
+                    da = std::max(da, std::abs(a_star[i] - run.stage_rates[at][i]));
+                    na = std::max(na, std::abs(run.stage_rates[at][i]));
+                }
+                EXPECT_LE(du, 1e-12 * nu) << label << " step " << step;
+                EXPECT_LE(da, 1e-12 * na) << label << " step " << step;
+            }
+
+            // The step integration helper reproduces the TimeLoop's step: its
+            // stage map takes the observed stage to the accepted endpoint and
+            // carried rate, and its integrator's stencil gives the observed
+            // stage rate.
+            for (int step = 0; step < 6; ++step) {
+                const auto at = static_cast<std::size_t>(step);
+                const auto loop_step = stepIntegrationForStep(run.options, step, dt, dt);
+                const auto& map = loop_step.stage_map;
+                ASSERT_TRUE(map.updates_rate);   // (an identity stage map at rho_inf = 0: alpha_f = 1)
+                const auto& u_n = run.sequence.states[at];
+                const auto& u_end = run.sequence.states[at + 1];
+                const auto& g_n = run.sequence.rates[at];
+                const auto& g_end = run.sequence.rates[at + 1];
+                const auto& stage = run.stage_states[at];
+                const std::vector<Real> zeros(model->n, 0.0);
+                const std::array<std::span<const Real>, 2> slots{std::span<const Real>(zeros),
+                                                                 std::span<const Real>(zeros)};
+                systems::SystemStateView view;
+                view.dt = dt;
+                view.dt_prev = dt;
+                view.u_history = slots;
+                const auto dt1 = *loop_step.integrator->buildContext(1, view).dt1;
+                ASSERT_TRUE(loop_step.integrator->historySlotStoresRate(2));
+                Real e_end = 0.0, e_rate = 0.0, e_stage_rate = 0.0, n_end = 0.0, n_rate = 0.0, n_stage_rate = 0.0;
+                for (std::size_t i = 0; i < model->n; ++i) {
+                    const Real end = map.stage_scale * stage[i] + map.previous_scale * u_n[i];
+                    const Real rate = map.increment_scale * (u_end[i] - u_n[i]) - map.previous_rate_scale * g_n[i];
+                    const Real stage_rate = dt1.coeff(0) * stage[i] + dt1.coeff(1) * u_n[i] + dt1.coeff(2) * g_n[i];
+                    e_end = std::max(e_end, std::abs(end - u_end[i]));
+                    e_rate = std::max(e_rate, std::abs(rate - g_end[i]));
+                    e_stage_rate = std::max(e_stage_rate, std::abs(stage_rate - run.stage_rates[at][i]));
+                    n_end = std::max(n_end, std::abs(u_end[i]));
+                    n_rate = std::max(n_rate, std::abs(g_end[i]));
+                    n_stage_rate = std::max(n_stage_rate, std::abs(run.stage_rates[at][i]));
+                }
+                EXPECT_LE(e_end, 1e-12 * n_end) << label << " step " << step;
+                EXPECT_LE(e_rate, 1e-12 * n_rate) << label << " step " << step;
+                EXPECT_LE(e_stage_rate, 1e-12 * n_stage_rate) << label << " step " << step;
+            }
+
+            // Negative control: a law with d = alpha_f - 1/2 shifted by 1e-3
+            // (the other parameters of the family moved with it).
+            const auto params = utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
+            utils::GeneralizedAlphaFirstOrderParams shifted{
+                .alpha_m = 2.0 * (params.alpha_f + 1e-3) - 0.5, .alpha_f = params.alpha_f + 1e-3,
+                .gamma = params.alpha_f + 1e-3};
+            const auto wrong = evaluateRun(*model, run, [&](int) { return generalizedAlphaEnergyLaw(shifted, dt); });
+            EXPECT_GE(std::max(wrong.max_identity_defect, *wrong.max_balance_defect), 1e-7) << label;
+            std::printf("[energy] %s shifted-d identity %.3e balance %.3e\n", label, wrong.max_identity_defect,
+                        *wrong.max_balance_defect);
+        }
+    }
+}
+
+} // namespace svmp::FE::timestepping::test
