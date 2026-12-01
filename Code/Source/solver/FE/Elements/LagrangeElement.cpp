@@ -59,6 +59,13 @@ LagrangeElement::LagrangeElement(ElementType element_type,
 
     num_dofs_ = basis_->size(); // scalar field: one DOF per basis function
 
+    // A second-order cell type carries its full node basis even when a lower
+    // order is requested (Triangle6 with order 1 builds the quadratic basis), so
+    // the element declares the degree of the basis it actually carries.  Every
+    // consumer of the declared order (cell rules, quadrature raises, penalty
+    // terms, DOF layout) then sees the same degree as the basis.
+    info_.order = basis_->order();
+
     // Choose a quadrature order suitable for stiffness matrices by default
     const int quad_order = QuadratureFactory::recommended_order(info_.order, /*is_mass_matrix=*/false);
     quad_ = QuadratureFactory::create(element_type, quad_order);

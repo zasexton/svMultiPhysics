@@ -5,6 +5,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
+#include <utility>
+#include <vector>
+
 #include "FE/Basis/LagrangeBasis.h"
 #include "FE/Elements/LagrangeElement.h"
 #include "FE/Elements/DiscontinuousElement.h"
@@ -297,6 +302,69 @@ TEST(LagrangeElement, StiffnessMatchesDirectAssemblyQuad9Order2) {
         EXPECT_NEAR(static_cast<double>(K_direct[i]),
                     static_cast<double>(K_elem[i]),
                     1e-10);
+    }
+}
+
+namespace {
+
+/// Numerical rank of a symmetric matrix by Gaussian elimination with full pivoting.
+std::size_t numericalRank(std::vector<Real> a, std::size_t n, Real relative_tolerance) {
+    Real scale = 0;
+    for (const Real v : a) scale = std::max(scale, std::abs(v));
+    std::size_t rank = 0;
+    std::vector<bool> used_row(n, false), used_col(n, false);
+    for (std::size_t step = 0; step < n; ++step) {
+        Real best = 0;
+        std::size_t br = n, bc = n;
+        for (std::size_t r = 0; r < n; ++r) {
+            if (used_row[r]) continue;
+            for (std::size_t c = 0; c < n; ++c) {
+                if (used_col[c]) continue;
+                if (std::abs(a[r * n + c]) > best) { best = std::abs(a[r * n + c]); br = r; bc = c; }
+            }
+        }
+        if (br == n || best <= relative_tolerance * scale) break;
+        used_row[br] = used_col[bc] = true;
+        ++rank;
+        for (std::size_t r = 0; r < n; ++r) {
+            if (used_row[r]) continue;
+            const Real f = a[r * n + bc] / a[br * n + bc];
+            for (std::size_t c = 0; c < n; ++c) a[r * n + c] -= f * a[br * n + c];
+        }
+    }
+    return rank;
+}
+
+} // namespace
+
+TEST(LagrangeElement, DeclaredOrderIsTheDegreeOfTheBasisOnSecondOrderCells) {
+    // An order-1 request on a second-order cell type carries the full quadratic node
+    // basis; the element must declare that degree, so its own rule integrates the
+    // basis mass matrix to full rank.
+    const std::vector<std::pair<ElementType, std::size_t>> cells{
+        {ElementType::Triangle6, 6u}, {ElementType::Quad9, 9u}, {ElementType::Tetra10, 10u}};
+    for (const auto& [type, nodes] : cells) {
+        SCOPED_TRACE(static_cast<int>(type));
+        LagrangeElement requested_linear(type, 1);
+        LagrangeElement requested_quadratic(type, 2);
+        ASSERT_EQ(requested_linear.num_dofs(), nodes);
+        EXPECT_EQ(requested_linear.polynomial_order(), 2);
+        EXPECT_EQ(requested_linear.quadrature()->num_points(),
+                  requested_quadratic.quadrature()->num_points());
+
+        const auto& basis = requested_linear.basis();
+        const auto& quad = *requested_linear.quadrature();
+        std::vector<Real> mass(nodes * nodes, Real(0));
+        std::vector<Real> values;
+        for (std::size_t q = 0; q < quad.num_points(); ++q) {
+            basis.evaluate_values(quad.point(q), values);
+            for (std::size_t i = 0; i < nodes; ++i) {
+                for (std::size_t j = 0; j < nodes; ++j) {
+                    mass[i * nodes + j] += quad.weight(q) * values[i] * values[j];
+                }
+            }
+        }
+        EXPECT_EQ(numericalRank(mass, nodes, Real(1e-12)), nodes);
     }
 }
 
