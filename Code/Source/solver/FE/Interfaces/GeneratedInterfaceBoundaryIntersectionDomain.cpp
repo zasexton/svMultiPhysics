@@ -522,7 +522,7 @@ struct FragmentCorner {
 };
 
 [[nodiscard]] std::vector<FragmentCorner> fragmentCorners(
-    const assembly::IMeshAccess& mesh, const CutInterfaceFragment& fragment, Real tolerance)
+    const assembly::IMeshAccess& mesh, const CutInterfaceFragment& fragment, Real tolerance, bool planar_material)
 {
     const auto type = mesh.getCellType(fragment.parent_cell);
     std::vector<GlobalIndex> nodes;
@@ -531,7 +531,11 @@ struct FragmentCorner {
         const auto ref = basis::ReferenceNodeLayout::get_node_coords(type, c);
         const Point xi{ref[0], ref[1], ref[2]};
         for (std::size_t i = 0; i < fragment.vertices.size(); ++i) {
-            if (samePoint(fragment.vertices[i].parent_coordinate, xi, tolerance)) {
+            const auto& vertex = fragment.vertices[i];
+            const bool at_corner = planar_material
+                ? std::popcount(vertex.parent_facet_mask) == 2 && vertex.parent_coordinate == xi
+                : samePoint(vertex.parent_coordinate, xi, tolerance);
+            if (at_corner) {
                 if (nodes.empty()) mesh.getCellNodes(fragment.parent_cell, nodes);
                 corners.push_back({nodes.at(c), i, xi});
             }
@@ -584,7 +588,8 @@ std::vector<T> gatherVertexRecords(const std::vector<T>& local,
     try {
         for (const auto& fragment : surface.fragments()) {
             if (!fragment.active() || !mesh.isOwnedCell(fragment.parent_cell)) continue;
-            const auto corners = fragmentCorners(mesh, fragment, tolerance);
+            const auto corners = fragmentCorners(mesh, fragment, tolerance,
+                surface.request().implicit_quadrature_backend == "PlanarMaterial");
             if (corners.empty()) continue;
             const auto mapping = geometry::makeCutCellGeometryMapping(mesh, fragment.parent_cell);
             for (const auto& [local, index, xi] : corners) {
@@ -692,12 +697,12 @@ std::vector<T> gatherVertexRecords(const std::vector<T>& local,
 [[nodiscard]] std::vector<BoundaryFaceInfo> contactFacesAtVertices(
     const VertexTopology* topology, const GeneratedInterfaceBoundaryIntersectionRequest& req,
     const assembly::IMeshAccess& mesh, const CutInterfaceFragment& fragment,
-    const std::vector<const BoundaryFaceInfo*>& direct_faces)
+    const std::vector<const BoundaryFaceInfo*>& direct_faces, bool planar_material)
 {
     std::vector<BoundaryFaceInfo> out;
     if (!topology || topology->contacts.empty() ||
         !mesh.isOwnedCell(fragment.parent_cell)) return out;
-    for (const auto& corner : fragmentCorners(mesh, fragment, req.tolerance)) {
+    for (const auto& corner : fragmentCorners(mesh, fragment, req.tolerance, planar_material)) {
         const auto it = std::lower_bound(topology->contacts.begin(), topology->contacts.end(), corner.id,
                                          [](const auto& c, GlobalIndex id) { return c.local_vertex < id; });
         if (it == topology->contacts.end() || it->local_vertex != corner.id ||
@@ -1039,6 +1044,7 @@ GeneratedInterfaceBoundaryIntersectionDomain buildIntersections(
             "generated interface-boundary intersection request is invalid");
     }
     const auto& interface_request = interface_domain.request();
+    const bool planar_material = interface_request.implicit_quadrature_backend == "PlanarMaterial";
     if (request.coefficient_classification_policy !=
             interface_request.coefficient_classification_policy ||
         request.resolvedCoefficientClassificationBand() !=
@@ -1088,7 +1094,7 @@ GeneratedInterfaceBoundaryIntersectionDomain buildIntersections(
         if (faces_it != faces_by_cell.end()) {
             for (const auto& face : faces_it->second) candidate_faces.push_back(&face);
         }
-        const auto vertex_faces = contactFacesAtVertices(topology.get(), req, mesh, fragment, candidate_faces);
+        const auto vertex_faces = contactFacesAtVertices(topology.get(), req, mesh, fragment, candidate_faces, planar_material);
         for (const auto& face : vertex_faces) candidate_faces.push_back(&face);
         for (const auto* candidate : candidate_faces) {
             const auto& face = *candidate;
@@ -1115,6 +1121,7 @@ GeneratedInterfaceBoundaryIntersectionDomain buildIntersections(
             }
 
             std::vector<std::array<Real, 3>> points_on_face;
+            bool material_corner = false;
             if (face.contact_vertex) {
                 points_on_face.push_back(*face.contact_vertex);
             } else if (mesh.dimension() == 2) {
@@ -1123,7 +1130,12 @@ GeneratedInterfaceBoundaryIntersectionDomain buildIntersections(
                 const auto& b =
                     face.cell_reference_points[face.face_corners[1]];
                 for (const auto& vertex : fragment.vertices) {
-                    if (pointOnSegment(vertex.parent_coordinate,
+                    if (planar_material) {
+                        if (vertex.parent_facet_mask & (1u << face.local_face)) {
+                            points_on_face.push_back(vertex.parent_coordinate);
+                            material_corner |= std::popcount(vertex.parent_facet_mask) == 2;
+                        }
+                    } else if (pointOnSegment(vertex.parent_coordinate,
                                        a,
                                        b,
                                        req.tolerance)) {
@@ -1150,9 +1162,10 @@ GeneratedInterfaceBoundaryIntersectionDomain buildIntersections(
                 continue;
             }
             if (mesh.dimension() == 2 && !face.contact_vertex && points_on_face.size() == 1u &&
-                std::any_of(face.face_corners.begin(), face.face_corners.end(), [&](auto c) {
+                (planar_material ? material_corner :
+                 std::any_of(face.face_corners.begin(), face.face_corners.end(), [&](auto c) {
                     return samePoint(points_on_face.front(), face.cell_reference_points[c], req.tolerance);
-                })) {
+                }))) {
                 continue; // The entire wall/fragment star makes this decision once.
             }
 

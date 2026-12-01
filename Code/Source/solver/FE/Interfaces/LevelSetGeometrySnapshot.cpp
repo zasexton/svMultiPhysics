@@ -778,6 +778,7 @@ void validateCompleteContactTrace(
     for (const auto& fragment : domain.fragments()) {
         if (fragment.stable_id == stable_id) {
             auto ids = fragment.source_interface_stable_ids;
+            if (fragment.source_volume_region_stable_id) ids.push_back(fragment.source_volume_region_stable_id);
             ids.insert(ids.end(),
                        fragment.source_contact_stable_ids.begin(),
                        fragment.source_contact_stable_ids.end());
@@ -808,8 +809,9 @@ void validateCompleteContactTrace(
 {
     for (const auto& fragment : domain.fragments()) {
         if (fragment.stable_id == stable_id) {
-            return stableComponentId(
-                fragment.source_interface_stable_ids, stable_id);
+            if (fragment.source_volume_region_stable_id)
+                return stableComponentId({}, fragment.source_volume_region_stable_id);
+            return stableComponentId(fragment.source_interface_stable_ids, stable_id);
         }
     }
     return stableComponentId({}, stable_id);
@@ -5015,8 +5017,17 @@ buildLevelSetGeometrySnapshot(
                     : LevelSetGeometryRuleRole::PositiveVolume;
             const auto parent_cell_global_id =
                 rule.provenance.parent_entity_global_id;
-            const bool has_retained_parent_volume =
-                has_retained_record(volume_role, parent_cell_global_id);
+            bool has_retained_parent_volume;
+            if (fragment->source_volume_region_stable_id) {
+                const auto* region = findSourceByStableId(region_by_stable_id, fragment->source_volume_region_stable_id);
+                if (!region || region->parent_cell != fragment->parent_cell || region->side != fragment->side) {
+                    throw std::invalid_argument("active boundary references a different parent or phase volume region");
+                }
+                has_retained_parent_volume =
+                    retention_for(region->parent_cell, region->side) == LevelSetGeometryRetention::Retained;
+            } else {
+                has_retained_parent_volume = has_retained_record(volume_role, parent_cell_global_id);
+            }
             const auto stable_id = rule.provenance.cut_topology_revision;
             auto source_ids = sourceIdsForActiveRule(active, stable_id);
             auto moment_certificate =

@@ -793,12 +793,18 @@ struct CellSourceIndex {
     CellIndexLists fragments;
     CellIndexLists regions;
     std::map<std::pair<MeshIndex, MeshIndex>, ContactList> contacts;
+    std::unordered_map<std::uint64_t, const CutInterfaceFragment*> material_surfaces;
 
     CellSourceIndex(
         const LevelSetInterfaceDomain& domain,
         const GeneratedInterfaceBoundaryIntersectionDomain& contact_domain)
         : fragments(domain.fragments()), regions(domain.volumeRegions())
     {
+        if (domain.request().implicit_quadrature_backend == "PlanarMaterial") {
+            for (const auto& surface : domain.fragments()) {
+                if (surface.active()) material_surfaces.emplace(surface.stable_id, &surface);
+            }
+        }
         for (const auto& fragment : contact_domain.fragments()) {
             if (fragment.active()) {
                 contacts[{fragment.parent_cell, fragment.parent_face}]
@@ -828,34 +834,23 @@ contactFragmentsForFace(
     return found->second;
 }
 
-// PlanarMaterial publishes the negative phase as clipped reference triangles.
-using WallInterval = std::array<Point, 2>;
+struct MaterialWallInterval {
+    Point start{}, end{};
+    std::uint64_t region{0};
+};
 
-[[nodiscard]] std::vector<WallInterval> planarMaterialWallIntervals(
+[[nodiscard]] std::vector<MaterialWallInterval> planarMaterialWallIntervals(
     const LevelSetInterfaceDomain& domain, const CellSourceIndex& index, MeshIndex cell,
     LocalIndex local_face, const Point& a, const Point& b, geometry::CutIntegrationSide side)
 {
-    const auto on_wall = [local_face](const Point& p) {
-        switch (local_face) {
-        case 0: return p[1] == 0;
-        case 1: return p[0] + p[1] == 1;
-        case 2: return p[0] == 0;
-        default: throw std::invalid_argument("planar material requires a Triangle3 boundary edge");
-        }
-    };
+    const auto facet = 1u << local_face;
     const Point direction = sub(b, a);
     const auto precedes = [&](const Point& p, const Point& q) { return dot(sub(p, q), direction) < 0; };
-    std::vector<WallInterval> edges;
-    bool has_negative_region = false;
+    std::vector<MaterialWallInterval> edges;
     for (const auto i : CellSourceIndex::of(index.regions, cell)) {
         const auto& region = domain.volumeRegions()[i];
-        if (!region.active()) continue;
-        if (region.full_cell_equivalent) {
-            if (region.side == side) return {{a, b}};
-            return {};
-        }
-        if (region.side != geometry::CutIntegrationSide::Negative) continue;
-        has_negative_region = true;
+        if (!region.active() || region.side != side) continue;
+        if (region.full_cell_equivalent) return {{a, b, region.stable_id}};
         if (region.reference_subcells.empty()) {
             throw std::invalid_argument("a cut planar material region requires its reference triangles");
         }
@@ -864,36 +859,27 @@ using WallInterval = std::array<Point, 2>;
                 throw std::invalid_argument("planar material wall clipping requires reference triangles");
             }
             for (std::size_t j = 0; j < 3; ++j) {
-                const auto& p = triangle.vertices[j];
-                const auto& q = triangle.vertices[(j + 1) % 3];
-                if (on_wall(p) && on_wall(q) && p != q) {
-                    edges.push_back(precedes(p, q) ? WallInterval{p, q} : WallInterval{q, p});
-                }
+                const auto k = (j + 1) % 3;
+                if (!(triangle.parent_facet_masks[j] & triangle.parent_facet_masks[k] & facet)) continue;
+                auto p = triangle.vertices[j], q = triangle.vertices[k];
+                if (p == q) continue;
+                if (precedes(q, p)) std::swap(p, q);
+                edges.push_back({p, q, region.stable_id});
             }
         }
     }
-    if (!has_negative_region) {
-        throw std::invalid_argument("a mixed planar material parent requires negative reference regions");
-    }
-    // A triangulation can split a single wetted interval at interior material seams.
-    std::sort(edges.begin(), edges.end(), [&](const auto& l, const auto& r) { return precedes(l[0], r[0]); });
-    std::vector<WallInterval> wet;
+    // Triangulation seams within one region share its coefficients. Distinct
+    // regions can meet at a point and still require independent wall rules.
+    std::sort(edges.begin(), edges.end(), [&](const auto& l, const auto& r) { return precedes(l.start, r.start); });
+    std::vector<MaterialWallInterval> intervals;
     for (const auto& edge : edges) {
-        if (wet.empty() || precedes(wet.back()[1], edge[0])) {
-            wet.push_back(edge);
-        } else if (precedes(wet.back()[1], edge[1])) {
-            wet.back()[1] = edge[1];
+        if (intervals.empty() || intervals.back().region != edge.region || precedes(intervals.back().end, edge.start)) {
+            intervals.push_back(edge);
+        } else if (precedes(intervals.back().end, edge.end)) {
+            intervals.back().end = edge.end;
         }
     }
-    if (side == geometry::CutIntegrationSide::Negative) return wet;
-    std::vector<WallInterval> dry;
-    Point left = a;
-    for (const auto& interval : wet) {
-        if (precedes(left, interval[0])) dry.push_back({left, interval[0]});
-        left = interval[1];
-    }
-    if (precedes(left, b)) dry.push_back({left, b});
-    return dry;
+    return intervals;
 }
 
 [[nodiscard]] bool matchesAuthoritativeContactVertex(
@@ -1212,7 +1198,9 @@ GeneratedActiveBoundaryFragment::toCutQuadratureRule(
     rule.provenance.coefficient_classification_band =
         request.resolvedCoefficientClassificationBand();
     rule.provenance.source_value_revision = request.source_value_revision;
-    if (source_interface_stable_ids.size() == 1u) {
+    if (source_volume_region_stable_id) {
+        rule.provenance.source_stable_id = source_volume_region_stable_id;
+    } else if (source_interface_stable_ids.size() == 1u) {
         rule.provenance.source_stable_id = source_interface_stable_ids.front();
     }
     rule.provenance.construction = rule.policy.kind;
@@ -1480,8 +1468,10 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                     const Point& normal,
                     Real measure,
                     Real parent_measure,
-                    StrictConstructionObservation& observation) {
+                    StrictConstructionObservation& observation,
+                    std::uint64_t source_region = 0) {
                 GeneratedActiveBoundaryFragment fragment;
+                fragment.source_volume_region_stable_id = source_region;
                 fragment.parent_cell = cell;
                 fragment.parent_face = face;
                 fragment.parent_cell_global_id = global_ids
@@ -1605,23 +1595,44 @@ GeneratedActiveBoundaryDomain buildGeneratedActiveBoundaryDomain(
                     if (type != ElementType::Triangle3) {
                         throw std::invalid_argument("planar material wall clipping requires a Triangle3 parent");
                     }
-                    // Each free end and its contact are rounded from the same
-                    // material vertex. Keep the coordinates and identity of that trace.
-                    std::set<Point> ends{a, b};
+                    std::map<std::uint64_t, CellSourceIndex::ContactList> region_contacts;
                     for (const auto* contact : contacts) {
-                        ends.insert(contact->vertices.begin(), contact->vertices.end());
+                        const auto source = source_index.material_surfaces.find(contact->source_interface_stable_id);
+                        if (source == source_index.material_surfaces.end() ||
+                            source->second->parent_cell != cell || !source->second->volume_incidence) {
+                            throw std::invalid_argument("planar material contact lacks its incident surface regions");
+                        }
+                        const auto& surface = *source->second;
+                        if (contact->vertices.size() != 1 ||
+                            std::none_of(surface.vertices.begin(), surface.vertices.end(), [&](const auto& v) {
+                                return (v.parent_facet_mask & (1u << local_face)) &&
+                                       v.parent_coordinate == contact->vertices.front();
+                            })) {
+                            throw std::invalid_argument("planar material contact is not a source vertex on the marked facet");
+                        }
+                        const auto& incidence = *surface.volume_incidence;
+                        const auto region = req.side == geometry::CutIntegrationSide::Negative
+                                                ? incidence.negative : incidence.positive;
+                        if (region) region_contacts[region].push_back(contact);
                     }
                     const auto intervals = planarMaterialWallIntervals(
                         interface_domain, source_index, static_cast<MeshIndex>(cell), local_face, a, b, req.side);
                     result.reserve(intervals.size());
                     for (const auto& interval : intervals) {
-                        if (!ends.contains(interval[0]) || !ends.contains(interval[1])) {
-                            throw std::invalid_argument(
-                                "planar material wall interval lacks an authoritative contact vertex");
+                        const auto& sources = region_contacts[interval.region];
+                        const auto has_end = [&](const Point& end) {
+                            if (end == a || end == b) return true;
+                            return std::any_of(sources.begin(), sources.end(), [&](const auto* contact) {
+                                return std::find(contact->vertices.begin(), contact->vertices.end(), end) !=
+                                       contact->vertices.end();
+                            });
+                        };
+                        if (!has_end(interval.start) || !has_end(interval.end)) {
+                            throw std::invalid_argument("planar material wall interval lacks an incident contact vertex");
                         }
-                        const std::vector<Point> clipped{interval[0], interval[1]};
-                        emit_fragment(clipped, {}, contacts, normal, norm(sub(interval[1], interval[0])),
-                                      parent_measure, observation);
+                        const std::vector<Point> clipped{interval.start, interval.end};
+                        emit_fragment(clipped, {}, sources, normal, norm(sub(interval.end, interval.start)),
+                                      parent_measure, observation, interval.region);
                     }
                     return;
                 }
@@ -1904,7 +1915,7 @@ template <std::size_t N>
 
 // Every field, values bit for bit.  The size guard fails when a field is
 // added without extending the comparison.
-static_assert(sizeof(GeneratedActiveBoundaryFragment) == 368u,
+static_assert(sizeof(GeneratedActiveBoundaryFragment) == 376u,
               "compare every GeneratedActiveBoundaryFragment field");
 static_assert(sizeof(geometry::CutQuadraturePoint) == 152u,
               "compare every CutQuadraturePoint field");
@@ -1940,6 +1951,7 @@ static_assert(sizeof(geometry::CutQuadraturePoint) == 152u,
     if (a.local_fragment_index != b.local_fragment_index) return "local_fragment_index";
     if (a.stable_id != b.stable_id) return "stable_id";
     if (a.side != b.side) return "side";
+    if (a.source_volume_region_stable_id != b.source_volume_region_stable_id) return "source_volume_region_stable_id";
     if (a.source_contact_stable_ids != b.source_contact_stable_ids) return "source_contact_stable_ids";
     if (a.source_interface_stable_ids != b.source_interface_stable_ids) return "source_interface_stable_ids";
     if (a.represented_implicit_geometry_mode != b.represented_implicit_geometry_mode) return "represented_implicit_geometry_mode";

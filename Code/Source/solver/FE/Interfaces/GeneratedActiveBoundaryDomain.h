@@ -118,6 +118,9 @@ struct GeneratedActiveBoundaryFragment {
     // Original parent corners or crossing edges, in clipped-vertex order.
     std::optional<geometry::LinearCornerSurfaceSource> linear_corner_surface{};
     std::vector<geometry::CutQuadraturePoint> quadrature_points{};
+    /// The incident volume region on this fragment's side. For PlanarMaterial
+    /// it is also the quadrature rule's immediate source_stable_id.
+    std::uint64_t source_volume_region_stable_id{0};
 
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] geometry::CutQuadratureRule toCutQuadratureRule(

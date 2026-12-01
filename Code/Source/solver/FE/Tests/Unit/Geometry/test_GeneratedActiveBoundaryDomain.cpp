@@ -2782,69 +2782,112 @@ interfaces::PlanarMaterialTriangle wallMaterialTriangle(
     return material;
 }
 
-void expectCarriedWallCut(std::span<const interfaces::PlanarMaterialTriangle> material,
-                          const std::vector<FE::Real>& roots, bool first_interval_wet,
-                          FE::Real wet_length, FE::Real wet_area, FE::Real free_length,
-                          const std::vector<svmp::index_t>& cell_nodes = {0, 1, 2})
+constexpr int carried_marker = 179, carried_wall = 33;
+
+std::shared_ptr<svmp::Mesh> carriedTriangleMesh(const std::vector<svmp::index_t>& cell_nodes,
+                                               svmp::index_t opposite_node)
 {
-    using Side = FE::geometry::CutIntegrationSide;
-    constexpr int marker = 179, wall = 33;
-    constexpr FE::Real tol = 2.e-13;
     auto base = std::make_shared<svmp::MeshBase>();
     const svmp::CellShape triangle{svmp::CellFamily::Triangle, 3, 1};
     base->build_from_arrays(2, {0, 0, 1, 0, 0, 1}, {0, 3}, cell_nodes, {triangle});
     base->finalize();
     for (svmp::index_t face = 0; face < static_cast<svmp::index_t>(base->n_faces()); ++face) {
         const auto nodes = base->face_vertices(face);
-        if (std::find(nodes.begin(), nodes.end(), 2) == nodes.end()) base->set_boundary_label(face, wall);
+        if (std::find(nodes.begin(), nodes.end(), opposite_node) == nodes.end())
+            base->set_boundary_label(face, carried_wall);
     }
-    const auto native = svmp::create_mesh(std::move(base));
-    const FE::assembly::MeshAccess mesh(*native);
+    return svmp::create_mesh(std::move(base));
+}
+
+interfaces::CutInterfaceDomainRequest carriedCutRequest()
+{
+    interfaces::CutInterfaceDomainRequest request;
+    request.source = interfaces::LevelSetInterfaceSource::fromEvaluator("carried-wall", 5, 17);
+    request.generated_domain_id = "carried-wall";
+    request.interface_marker = carried_marker;
+    request.quadrature_order = 2;
+    return request;
+}
+
+template<class Request>
+Request carriedWallRequest(const interfaces::CutInterfaceDomainRequest& source)
+{
+    Request req;
+    req.generated_domain_id = source.generated_domain_id;
+    req.source = source.source;
+    req.source_value_revision = source.source.value_revision;
+    req.isovalue = source.isovalue;
+    req.tolerance = source.tolerance;
+    req.coefficient_classification_policy = source.coefficient_classification_policy;
+    req.frame = source.frame;
+    req.interface_marker = source.interface_marker;
+    req.boundary_marker = carried_wall;
+    req.mesh_geometry_revision = source.mesh_geometry_revision;
+    req.mesh_topology_revision = source.mesh_topology_revision;
+    req.ownership_revision = source.ownership_revision;
+    req.quadrature_policy_key = source.quadrature_policy_key;
+    req.quadrature_order = source.quadrature_order;
+    return req;
+}
+
+struct CarriedWallFixture {
+    using Side = FE::geometry::CutIntegrationSide;
+
+    CarriedWallFixture(std::span<const interfaces::PlanarMaterialTriangle> material,
+                       const std::vector<svmp::index_t>& cell_nodes = {0, 1, 2},
+                       svmp::index_t opposite_node = 2)
+        : native(carriedTriangleMesh(cell_nodes, opposite_node)), mesh(*native),
+          cut(interfaces::buildPlanarMaterialCut(carriedCutRequest(), mesh, material)),
+          contacts(interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
+              carriedWallRequest<interfaces::GeneratedInterfaceBoundaryIntersectionRequest>(cut.domain.request()),
+              cut.domain, mesh))
+    {
+        field.value_at_node = [value = cut.evaluator.value, cell_nodes](FE::GlobalIndex node) {
+            const auto local = std::find(cell_nodes.begin(), cell_nodes.end(), node) - cell_nodes.begin();
+            const auto xi = FE::basis::ReferenceNodeLayout::get_node_coords(
+                FE::ElementType::Triangle3, static_cast<std::size_t>(local));
+            return value(0, {xi[0], xi[1], 0}, {});
+        };
+        field.value_in_cell = [value = cut.evaluator.value](FE::MeshIndex cell, const auto& xi) {
+            return value(cell, xi, {});
+        };
+    }
+
+    interfaces::GeneratedActiveBoundaryDomain wall(Side side, int threads = 1) const
+    {
+        auto req = carriedWallRequest<interfaces::GeneratedActiveBoundaryRequest>(cut.domain.request());
+        req.side = side;
+        return interfaces::buildGeneratedActiveBoundaryDomain(req, cut.domain, contacts, mesh, field, threads);
+    }
+
+    std::shared_ptr<svmp::Mesh> native;
+    FE::assembly::MeshAccess mesh;
+    interfaces::PlanarMaterialCut cut;
+    interfaces::GeneratedInterfaceBoundaryIntersectionDomain contacts;
+    interfaces::GeneratedActiveBoundaryScalarField field;
+};
+
+void expectCarriedWallCut(std::span<const interfaces::PlanarMaterialTriangle> material,
+                          const std::vector<FE::Real>& roots, bool first_interval_wet,
+                          FE::Real wet_length, FE::Real wet_area, FE::Real free_length,
+                          const std::vector<svmp::index_t>& cell_nodes = {0, 1, 2})
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    constexpr FE::Real tol = 2.e-13;
+    CarriedWallFixture fixture(material, cell_nodes);
+    const auto& mesh = fixture.mesh;
+    const auto& cut = fixture.cut;
+    const auto& contacts = fixture.contacts;
+    auto& field = fixture.field;
+    const auto& source = cut.domain.request();
     const auto mapping = FE::geometry::makeCutCellGeometryMapping(mesh, 0);
     const auto physical_point = [&](const auto& xi) {
         return mapping->map_to_physical({xi[0], xi[1], xi[2]});
     };
-
-    interfaces::CutInterfaceDomainRequest request;
-    request.source = interfaces::LevelSetInterfaceSource::fromEvaluator("carried-wall", 5, 17);
-    request.generated_domain_id = "carried-wall";
-    request.interface_marker = marker;
-    request.quadrature_order = 2;
-    const auto cut = interfaces::buildPlanarMaterialCut(request, mesh, material);
-    const auto& source = cut.domain.request();
-    const auto wall_request = [&](auto req) {
-        req.generated_domain_id = source.generated_domain_id;
-        req.source = source.source;
-        req.source_value_revision = source.source.value_revision;
-        req.isovalue = source.isovalue;
-        req.tolerance = source.tolerance;
-        req.coefficient_classification_policy = source.coefficient_classification_policy;
-        req.frame = source.frame;
-        req.interface_marker = source.interface_marker;
-        req.boundary_marker = wall;
-        req.mesh_geometry_revision = source.mesh_geometry_revision;
-        req.mesh_topology_revision = source.mesh_topology_revision;
-        req.ownership_revision = source.ownership_revision;
-        req.quadrature_policy_key = source.quadrature_policy_key;
-        req.quadrature_order = source.quadrature_order;
-        return req;
-    };
-    // The background nodal field cannot reconstruct these patches. The published
-    // material supplies the wall geometry as well as the snapshot evaluator.
-    interfaces::GeneratedActiveBoundaryScalarField field;
-    field.value_at_node = [&](FE::GlobalIndex node) {
-        const auto local = std::find(cell_nodes.begin(), cell_nodes.end(), node) - cell_nodes.begin();
-        const auto xi = FE::basis::ReferenceNodeLayout::get_node_coords(
-            FE::ElementType::Triangle3, static_cast<std::size_t>(local));
-        return cut.evaluator.value(0, {xi[0], xi[1], 0}, {});
-    };
-    field.value_in_cell = [&](FE::MeshIndex cell, const auto& xi) { return cut.evaluator.value(cell, xi, {}); };
     if (!first_interval_wet) {
         for (FE::GlobalIndex node = 0; node < 3; ++node) EXPECT_GT(field.value_at_node(node), source.isovalue);
     }
 
-    const auto contacts = interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
-        wall_request(interfaces::GeneratedInterfaceBoundaryIntersectionRequest{}), cut.domain, mesh);
     ASSERT_EQ(contacts.fragments().size(), roots.size());
     std::vector<const interfaces::GeneratedInterfaceBoundaryIntersectionFragment*> ordered_contacts;
     for (const auto& contact : contacts.fragments()) {
@@ -2865,11 +2908,8 @@ void expectCarriedWallCut(std::span<const interfaces::PlanarMaterialTriangle> ma
         EXPECT_TRUE(contact_ids.insert(contact.stable_id).second);
     }
 
-    auto req = wall_request(interfaces::GeneratedActiveBoundaryRequest{});
-    req.side = Side::Negative;
-    const auto wet = interfaces::buildGeneratedActiveBoundaryDomain(req, cut.domain, contacts, mesh, field);
-    req.side = Side::Positive;
-    const auto dry = interfaces::buildGeneratedActiveBoundaryDomain(req, cut.domain, contacts, mesh, field);
+    const auto wet = fixture.wall(Side::Negative);
+    const auto dry = fixture.wall(Side::Positive);
     ASSERT_EQ(wet.fragments().size() + dry.fragments().size(), roots.size() + 1);
     std::size_t wet_index = 0, dry_index = 0;
     bool interval_wet = first_interval_wet;
@@ -2929,8 +2969,8 @@ void expectCarriedWallCut(std::span<const interfaces::PlanarMaterialTriangle> ma
     EXPECT_EQ(context.interfaceRulesForMarker(dry.marker()).size(), dry_index);
     EXPECT_NEAR(measure(context.interfaceRulesForMarker(wet.marker())), wet_length, tol);
     EXPECT_NEAR(measure(context.interfaceRulesForMarker(dry.marker())), 1 - wet_length, tol);
-    EXPECT_NEAR(measure(context.generatedVolumeRulesForMarkerAndSide(marker, Side::Negative)), wet_area, tol);
-    EXPECT_NEAR(measure(context.interfaceRulesForMarker(marker)), free_length, tol);
+    EXPECT_NEAR(measure(context.generatedVolumeRulesForMarkerAndSide(carried_marker, Side::Negative)), wet_area, tol);
+    EXPECT_NEAR(measure(context.interfaceRulesForMarker(carried_marker)), free_length, tol);
 }
 
 } // namespace
@@ -2958,11 +2998,219 @@ TEST(GeneratedActiveBoundaryDomain, CarriedMaterialClassifiesUncutWallsInMixedPa
     expectCarriedWallCut(std::array{left, middle, right}, {}, true, 1, .21875, .75);
 }
 
+TEST(GeneratedActiveBoundaryDomain, TouchingCarriedRegionsKeepIndependentWallIntegralsAndContacts)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    const auto left = wallMaterialTriangle(1, {{{.125, 0, 0}, {.25, 0, 0}, {.1875, .0625, 0}}}, {0, 11, 12});
+    const auto right = wallMaterialTriangle(2, {{{.25, 0, 0}, {.75, 0, 0}, {.5, .25, 0}}}, {0, 21, 22});
+    const CarriedWallFixture fixture(std::array{left, right});
+    ASSERT_EQ(fixture.contacts.fragments().size(), 4u);
+    const auto wet = fixture.wall(Side::Negative), dry = fixture.wall(Side::Positive);
+    const auto snapshot = interfaces::buildLevelSetGeometrySnapshot(
+        fixture.cut.domain, {fixture.contacts}, {wet, dry}, fixture.mesh, {}, fixture.cut.evaluator);
+    FE::assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(snapshot);
+    std::map<std::uint64_t, std::uint64_t> receiving_regions;
+    for (const auto& overlap : fixture.cut.overlaps) receiving_regions[overlap.source_region] = overlap.target_region;
+    ASSERT_EQ(receiving_regions.size(), 2u);
+    const auto rules = context.interfaceRulesForMarker(wet.marker());
+    FE::Real sampled_left = 0, bound_left = 0;
+    for (const auto* rule : rules) {
+        const auto physical = FE::geometry::mapCutQuadratureRuleToPhysical(fixture.mesh, *rule);
+        for (const auto& point : physical.points) {
+            if (point.physical_point[0] < .25) sampled_left += point.physical_weight;
+            if (rule->provenance.source_stable_id == receiving_regions.at(1)) bound_left += point.physical_weight;
+        }
+    }
+    EXPECT_NEAR(sampled_left, .125, 1.e-14);
+    EXPECT_NEAR(bound_left, .125, 1.e-14);
+    ASSERT_EQ(wet.fragments().size(), 2u);
+    ASSERT_EQ(dry.fragments().size(), 2u);
+    std::map<std::uint64_t, std::uint64_t> contact_id, surface_id;
+    for (const auto& c : fixture.contacts.fragments()) {
+        for (std::size_t i = 0; i < fixture.cut.domain.fragments().size(); ++i) {
+            if (c.source_interface_stable_id == fixture.cut.domain.fragments()[i].stable_id) {
+                const auto tag = fixture.cut.interface_edges[i];
+                contact_id[tag] = c.stable_id;
+                surface_id[tag] = c.source_interface_stable_id;
+            }
+        }
+    }
+    ASSERT_EQ(contact_id.size(), 4u);
+    const auto expect_sources = [&](const auto& fragment, std::initializer_list<std::uint64_t> tags) {
+        std::vector<std::uint64_t> contacts, surfaces;
+        for (const auto tag : tags) {
+            contacts.push_back(contact_id.at(tag));
+            surfaces.push_back(surface_id.at(tag));
+        }
+        std::sort(contacts.begin(), contacts.end());
+        std::sort(surfaces.begin(), surfaces.end());
+        EXPECT_EQ(fragment.source_contact_stable_ids, contacts);
+        EXPECT_EQ(fragment.source_interface_stable_ids, surfaces);
+    };
+    expect_sources(wet.fragments()[0], {11, 12});
+    expect_sources(wet.fragments()[1], {21, 22});
+    expect_sources(dry.fragments()[0], {12});
+    expect_sources(dry.fragments()[1], {21});
+}
+
+TEST(GeneratedActiveBoundaryDomain, CarriedWallRejectsAContactProjectedFromAnInteriorVertex)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    const auto material = wallMaterialTriangle(1, {{{.2, 0, 0}, {.4, 0, 0}, {.3, .1, 0}}}, {0, 11, 12});
+    const CarriedWallFixture fixture({&material, 1});
+    auto inconsistent = fixture.contacts;
+    ASSERT_EQ(inconsistent.fragments().size(), 2u);
+    auto spurious = inconsistent.fragments().front();
+    spurious.vertices = {{{.3, .1, 0}}};
+    spurious.quadrature_points.front().point = spurious.vertices.front();
+    spurious.quadrature_points.front().parent_coordinate = spurious.vertices.front();
+    spurious.stable_id = 0;
+    spurious.local_fragment_index = FE::INVALID_LOCAL_INDEX;
+    inconsistent.addFragment(std::move(spurious));
+    auto req = carriedWallRequest<interfaces::GeneratedActiveBoundaryRequest>(fixture.cut.domain.request());
+    req.side = Side::Negative;
+    EXPECT_THROW((void)interfaces::buildGeneratedActiveBoundaryDomain(
+                     req, fixture.cut.domain, inconsistent, fixture.mesh, fixture.field), std::invalid_argument);
+}
+
+TEST(GeneratedActiveBoundaryDomain, DryRegionsMeetingAtOneWallPointKeepTheirOwnVolumeBindings)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    const auto material = wallMaterialTriangle(1, {{{.25, 0, 0}, {.75, .25, 0}, {0, .75, 0}}}, {10, 11, 12});
+    const CarriedWallFixture fixture({&material, 1});
+    ASSERT_EQ(fixture.contacts.fragments().size(), 2u);
+    const auto wet = fixture.wall(Side::Negative), dry = fixture.wall(Side::Positive);
+    ASSERT_TRUE(wet.empty());
+    ASSERT_EQ(dry.fragments().size(), 2u);
+    std::map<std::uint64_t, std::uint64_t> dry_region_contact;
+    std::uint64_t left_region = 0;
+    for (const auto& contact : fixture.contacts.fragments()) {
+        const auto& surfaces = fixture.cut.domain.fragments();
+        const auto source = std::find_if(surfaces.begin(), surfaces.end(), [&](const auto& f) {
+            return f.stable_id == contact.source_interface_stable_id;
+        });
+        ASSERT_NE(source, surfaces.end());
+        ASSERT_TRUE(source->volume_incidence);
+        dry_region_contact[source->volume_incidence->positive] = contact.stable_id;
+        // Free edge 12 goes from the left side of the triangle to its bottom tip.
+        if (fixture.cut.interface_edges[static_cast<std::size_t>(source - surfaces.begin())] == 12)
+            left_region = source->volume_incidence->positive;
+    }
+    ASSERT_NE(left_region, 0u);
+    ASSERT_EQ(dry_region_contact.size(), 2u);
+    FE::assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(interfaces::buildLevelSetGeometrySnapshot(
+        fixture.cut.domain, {fixture.contacts}, {wet, dry}, fixture.mesh, {}, fixture.cut.evaluator));
+    FE::Real left_integral = 0;
+    for (const auto* rule : context.interfaceRulesForMarker(dry.marker())) {
+        const auto id = rule->provenance.source_stable_id;
+        ASSERT_TRUE(dry_region_contact.contains(id));
+        const auto& intervals = dry.fragments();
+        const auto interval = std::find_if(intervals.begin(), intervals.end(), [&](const auto& f) {
+            return f.stable_id == rule->provenance.cut_topology_revision;
+        });
+        ASSERT_NE(interval, intervals.end());
+        EXPECT_EQ(interval->source_contact_stable_ids, std::vector<std::uint64_t>{dry_region_contact.at(id)});
+        if (id == left_region) left_integral += FE::geometry::physicalCutQuadratureMeasure(fixture.mesh, *rule);
+    }
+    EXPECT_DOUBLE_EQ(left_integral, .25);
+}
+
+TEST(GeneratedActiveBoundaryDomain, SubtoleranceCarriedWallGapPublishesNoContacts)
+{
+    const FE::Real gap = std::ldexp(FE::Real{1}, -44);
+    const auto material = wallMaterialTriangle(1, {{{.25, gap, 0}, {.375, .125, 0}, {.125, .125, 0}}},
+                                              {10, 11, 12});
+    expectCarriedWallCut({&material, 1}, {}, false, 0, .125 * (.125 - gap),
+                         .25 + 2 * std::hypot(.125, .125 - gap));
+}
+
+TEST(GeneratedActiveBoundaryDomain, RoundedDiagonalEndpointsDoNotWetTheCarriedWall)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    const auto material = wallMaterialTriangle(1, {{{.75, std::nextafter(.25, 0.), 0},
+                                                     {.875, std::nextafter(.125, 0.), 0}, {.75, .125, 0}}},
+                                              {10, 11, 12});
+    const CarriedWallFixture fixture({&material, 1}, {0, 1, 2}, 0);
+    EXPECT_EQ(fixture.contacts.summary().active_fragment_count, 0u);
+    const auto wet = fixture.wall(Side::Negative), dry = fixture.wall(Side::Positive);
+    EXPECT_TRUE(wet.empty());
+    ASSERT_EQ(dry.fragments().size(), 1u);
+    EXPECT_TRUE(dry.fragments().front().source_contact_stable_ids.empty());
+    const auto snapshot = interfaces::buildLevelSetGeometrySnapshot(
+        fixture.cut.domain, {fixture.contacts}, {wet, dry}, fixture.mesh, {}, fixture.cut.evaluator);
+    FE::assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(snapshot);
+    EXPECT_TRUE(context.interfaceRulesForMarker(wet.marker()).empty());
+    const auto rules = context.interfaceRulesForMarker(dry.marker());
+    ASSERT_EQ(rules.size(), 1u);
+    EXPECT_NEAR(FE::geometry::physicalCutQuadratureMeasure(fixture.mesh, *rules[0]), std::sqrt(2.), 1.e-14);
+}
+
 TEST(GeneratedActiveBoundaryDomain, CarriedFullParentClassifiesTheEntireWall)
 {
     expectCarriedWallCut({}, {}, false, 0, 0, 0);
     const auto full = wallMaterialTriangle(1, {{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}}, {0, 0, 0});
     expectCarriedWallCut({&full, 1}, {}, true, 1, .5, 0);
+}
+
+TEST(GeneratedActiveBoundaryDomain, CarriedWallRegionsAndContactsAreIndependentOfTheWorkerCount)
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    constexpr svmp::index_t cells = 80;
+    auto base = std::make_shared<svmp::MeshBase>();
+    std::vector<svmp::real_t> coordinates;
+    std::vector<svmp::index_t> nodes;
+    std::vector<svmp::offset_t> offsets{0};
+    std::vector<interfaces::PlanarMaterialTriangle> material;
+    const auto gap = std::ldexp(FE::Real{1}, -44);
+    for (svmp::index_t cell = 0; cell < cells; ++cell) {
+        const auto x = FE::Real{2} * cell;
+        coordinates.insert(coordinates.end(), {x, 0, x + 1, 0, x, 1});
+        nodes.insert(nodes.end(), {3 * cell, 3 * cell + 1, 3 * cell + 2});
+        offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
+        const auto add = [&](interfaces::PlanarMaterialTriangle triangle) {
+            triangle.source_parent_global_id = cell;
+            for (auto& p : triangle.departure) p[0] += x;
+            triangle.arrival = triangle.departure;
+            material.push_back(std::move(triangle));
+        };
+        if (cell % 2 == 0) {
+            add(wallMaterialTriangle(1, {{{.125, 0, 0}, {.25, 0, 0}, {.1875, .0625, 0}}}, {0, 11, 12}));
+            add(wallMaterialTriangle(2, {{{.25, 0, 0}, {.75, 0, 0}, {.5, .25, 0}}}, {0, 21, 22}));
+        } else {
+            add(wallMaterialTriangle(1, {{{.25, gap, 0}, {.375, .125, 0}, {.125, .125, 0}}}, {10, 11, 12}));
+        }
+    }
+    base->build_from_arrays(2, coordinates, offsets, nodes,
+                            std::vector<svmp::CellShape>(cells, {svmp::CellFamily::Triangle, 3, 1}));
+    base->finalize();
+    for (svmp::index_t f = 0; f < static_cast<svmp::index_t>(base->n_faces()); ++f) {
+        const auto v = base->face_vertices(f);
+        if (v[0] % 3 != 2 && v[1] % 3 != 2) base->set_boundary_label(f, carried_wall);
+    }
+    const auto native = svmp::create_mesh(std::move(base));
+    const FE::assembly::MeshAccess mesh(*native);
+    const auto cut = interfaces::buildPlanarMaterialCut(carriedCutRequest(), mesh, material);
+    const auto contacts = interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
+        carriedWallRequest<interfaces::GeneratedInterfaceBoundaryIntersectionRequest>(cut.domain.request()),
+        cut.domain, mesh);
+    ASSERT_EQ(contacts.summary().active_fragment_count, 160u);
+    interfaces::GeneratedActiveBoundaryScalarField field;
+    field.value_at_node = [&](FE::GlobalIndex node) {
+        const auto xi = FE::basis::ReferenceNodeLayout::get_node_coords(
+            FE::ElementType::Triangle3, static_cast<std::size_t>(node % 3));
+        return cut.evaluator.value(node / 3, {xi[0], xi[1], 0}, {});
+    };
+    auto req = carriedWallRequest<interfaces::GeneratedActiveBoundaryRequest>(cut.domain.request());
+    for (auto side : {Side::Negative, Side::Positive}) {
+        req.side = side;
+        const auto serial = interfaces::buildGeneratedActiveBoundaryDomain(req, cut.domain, contacts, mesh, field, 1);
+        const auto parallel = interfaces::buildGeneratedActiveBoundaryDomain(req, cut.domain, contacts, mesh, field, 4);
+        EXPECT_EQ(interfaces::compareGeneratedActiveBoundaryDomains(serial, parallel), "");
+        EXPECT_EQ(parallel.fragments().size(), side == Side::Negative ? 80u : 120u);
+    }
 }
 
 TEST(GeneratedActiveBoundaryDomain, CarriedTriangleWallTraceIsIndependentOfTheLocalEdge)
