@@ -252,6 +252,24 @@ TEST(LevelSetGeometry, CommonCutOrderSetsEveryRuleWithoutItsOwnOrder)
     }
 }
 
+TEST(LevelSetGeometry, InterfaceRuleTakesTheVolumeOrderInEveryDimension)
+{
+    // The default 3D interface rule was the one-point (degree 1) polygon rule,
+    // which under-integrates the degree-2 coupling terms of P1 fields; both
+    // dimensions now default the interface to the volume order.
+    ActiveCutVolumeRequest request;
+    const auto options_2d = generatedInterfaceOptionsForActiveCut(request, 2);
+    const auto options_3d = generatedInterfaceOptionsForActiveCut(request, 3);
+    EXPECT_GE(options_3d.volume_quadrature_order, 2);
+    EXPECT_EQ(options_3d.interface_quadrature_order, options_3d.volume_quadrature_order);
+    EXPECT_EQ(options_3d.interface_quadrature_order, options_2d.interface_quadrature_order);
+
+    request.volume_quadrature_order = 4;
+    EXPECT_EQ(generatedInterfaceOptionsForActiveCut(request, 3).interface_quadrature_order, 4);
+    request.interface_quadrature_order = 1;
+    EXPECT_EQ(generatedInterfaceOptionsForActiveCut(request, 3).interface_quadrature_order, 1);
+}
+
 TEST(LevelSetGeometry, ScalarLevelSetFieldIsResolvedWithTheOwnersMessages)
 {
     GeometrySystem s;

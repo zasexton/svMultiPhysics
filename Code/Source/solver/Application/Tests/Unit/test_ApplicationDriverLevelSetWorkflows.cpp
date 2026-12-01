@@ -5177,8 +5177,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
         std::nullopt, true}, 2, 2},
       {{"explicit_interface_negative_1_2d", 2, std::nullopt, -1,
         std::nullopt, std::nullopt, true}, 1, 2},
+      // The interface takes the volume order in 3D as in 2D.
       {{"omitted_3d", 3, std::nullopt, std::nullopt, std::nullopt,
-        std::nullopt, true}, 1, 2},
+        std::nullopt, true}, 2, 2},
       {{"volume_6_2d", 2, std::nullopt, std::nullopt, 6,
         std::nullopt, true}, 6, 6},
   }};

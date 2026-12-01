@@ -432,7 +432,7 @@ TEST(LevelSetCutConfiguration,
           ActiveSide::Negative),
       3,
       expectedDefaultGeneratedOptions(
-          "cut_option_3d_default_negative", -1, CutSide::Negative)});
+          "cut_option_3d_default_negative", 2, CutSide::Negative)});
   cases.push_back({
       "3d_default_positive",
       makeCutOptionRequest(
@@ -440,7 +440,7 @@ TEST(LevelSetCutConfiguration,
           ActiveSide::Positive),
       3,
       expectedDefaultGeneratedOptions(
-          "cut_option_3d_default_positive", -1, CutSide::Positive)});
+          "cut_option_3d_default_positive", 2, CutSide::Positive)});
 
   const auto complete_negative = makeCompleteCutOptionRequest(
       "phi_cut_reference", "water_air",
@@ -547,21 +547,22 @@ TEST(LevelSetCutConfiguration,
     std::array<int, 3> expected_2d;
     std::array<int, 3> expected_3d;
   };
-  // The common order sets every rule without its own order (the volume rule,
-  // and in 2D the interface rule); -1 for a rule resolves to the common order.
+  // The common order sets every rule without its own order; an interface
+  // without its own order takes the volume order in 2D and 3D alike; -1 for a
+  // rule resolves to the common order.
   const std::array<Case, 7> cases{{
       {"omitted_omitted_omitted", std::nullopt, std::nullopt,
-       std::nullopt, {1, 2, 2}, {1, -1, 2}},
+       std::nullopt, {1, 2, 2}, {1, 2, 2}},
       {"generic_5", 5, std::nullopt, std::nullopt,
-       {5, 5, 5}, {5, -1, 5}},
+       {5, 5, 5}, {5, 5, 5}},
       {"volume_6", std::nullopt, std::nullopt, 6,
-       {1, 6, 6}, {1, -1, 6}},
+       {1, 6, 6}, {1, 6, 6}},
       {"interface_negative_1", std::nullopt, -1, std::nullopt,
        {1, -1, 2}, {1, -1, 2}},
       {"interface_0", std::nullopt, 0, std::nullopt,
        {1, 0, 2}, {1, 0, 2}},
       {"generic_5_volume_negative_1", 5, std::nullopt, -1,
-       {5, 5, -1}, {5, -1, -1}},
+       {5, 5, -1}, {5, 5, -1}},
       {"generic_negative_1_specialized_2", -1, 2, 2,
        {-1, 2, 2}, {-1, 2, 2}},
   }};

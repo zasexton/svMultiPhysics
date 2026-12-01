@@ -102,7 +102,7 @@ void projectCommonCutOptions(
 
 svmp::FE::level_set::LevelSetGeneratedInterfaceOptions
 generatedInterfaceOptionsForActiveCut(
-    const ActiveCutVolumeRequest& request, int mesh_dimension)
+    const ActiveCutVolumeRequest& request, [[maybe_unused]] int mesh_dimension)
 {
   svmp::FE::level_set::LevelSetGeneratedInterfaceOptions options{};
   options.level_set_field_name = request.level_set_field_name;
@@ -121,8 +121,9 @@ generatedInterfaceOptionsForActiveCut(
   if (request.volume_quadrature_order.has_value()) {
     options.volume_quadrature_order = *request.volume_quadrature_order;
   }
+  // Without its own order the interface rule takes the volume order in every
+  // dimension: 2D segments and 3D planar polygons both integrate to it.
   if (!request.interface_quadrature_order.has_value() &&
-      mesh_dimension == 2 &&
       options.interface_quadrature_order < 0) {
     options.interface_quadrature_order =
         request.quadrature_order.value_or(options.volume_quadrature_order);
