@@ -140,6 +140,7 @@ struct LevelSetGeometryRuleRecord {
 
 struct LevelSetGeometrySnapshotPolicy {
     Real tolerance{1.0e-12};
+    // Nodal cut phase threshold. Exact carried material retains every represented region.
     Real minimum_retained_volume_fraction{1.0e-8};
     int minimum_achieved_quadrature_order{0};
     bool require_complete_exterior_boundary_partition{true};

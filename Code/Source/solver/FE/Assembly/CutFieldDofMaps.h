@@ -3,9 +3,11 @@
  */
 #pragma once
 
-#include "Dofs/DofMap.h"
+#include "Dofs/DofHandler.h"
+#include "Dofs/FieldDofMap.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -26,6 +28,40 @@ struct CutFieldDofLayer {
 class CutFieldDofMaps
 {
   public:
+    struct FieldBinding {
+        std::shared_ptr<const dofs::DofHandler> handler;
+        LocalIndex components;
+        std::optional<dofs::FieldLayout> component_layout;
+        /// Fields built on this same scalar support can share backend nodes.
+        std::shared_ptr<const void> scalar_support;
+        bool operator==(const FieldBinding&) const = default;
+    };
+
+    /// Bind a registered FE field to its already prepared cell and rule maps.
+    void bindField(FieldId id, FieldBinding binding)
+    {
+        if (id == INVALID_FIELD_ID || binding.components == 0 || !binding.handler ||
+            !binding.handler->isFinalized() || !contains(&binding.handler->getDofMap()))
+            throw std::invalid_argument("cut field binding requires its registered, finalized handler");
+        if (!bindings_.emplace(id, std::move(binding)).second)
+            throw std::invalid_argument("cut field ID already bound");
+    }
+
+    [[nodiscard]] const std::map<FieldId, FieldBinding>& bindings() const noexcept
+    {
+        return bindings_;
+    }
+
+    /// Changing rule identities alone can reuse the algebraic system when all
+    /// field handlers still own the same canonical maps and partitions.
+    [[nodiscard]] static bool sameFieldLayout(const CutFieldDofMaps* a, const CutFieldDofMaps* b) noexcept
+    {
+        if (a == b)
+            return true;
+        if (!a || !b)
+            return (a ? a : b)->bindings_.empty();
+        return a->bindings_ == b->bindings_;
+    }
     void addField(std::shared_ptr<const dofs::DofMap> field, std::vector<CutFieldDofLayer> layers)
     {
         if (!field || !field->isFinalized())
@@ -77,5 +113,6 @@ class CutFieldDofMaps
         std::unordered_map<std::uint64_t, const dofs::DofMap*> sources;
     };
     std::unordered_map<const dofs::DofMap*, Field> fields_;
+    std::map<FieldId, FieldBinding> bindings_;
 };
 } // namespace svmp::FE::assembly

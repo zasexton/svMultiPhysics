@@ -160,6 +160,12 @@ void FieldDofMap::finalize() {
     finalized_ = true;
 }
 
+void FieldDofMap::setComponentLayout(std::size_t field, FieldLayout layout)
+{
+    checkNotFinalized();
+    fields_.at(field).component_layout = layout;
+}
+
 // =============================================================================
 // Field Queries
 // =============================================================================
@@ -277,7 +283,7 @@ IndexSet FieldDofMap::getComponentDofs(std::size_t field_idx, LocalIndex compone
     std::vector<GlobalIndex> dofs;
     GlobalIndex n_per_component = field.n_dofs / field.n_components;
 
-    switch (layout_) {
+    switch (field.component_layout.value_or(layout_)) {
         case FieldLayout::Interleaved: {
             // DOFs are interleaved across all fields at each node
             // For interleaved: stride by total_components_, start at field_offset + component
@@ -340,7 +346,7 @@ FieldDofMap::getComponentOfDof(GlobalIndex dof_id) const {
             GlobalIndex local = dof_id - start;
 
             LocalIndex component = 0;
-            switch (layout_) {
+            switch (field.component_layout.value_or(layout_)) {
                 case FieldLayout::Interleaved:
                 case FieldLayout::FieldBlock:
                     component = static_cast<LocalIndex>(local % field.n_components);
@@ -475,7 +481,7 @@ GlobalIndex FieldDofMap::componentToGlobal(std::size_t field_idx, LocalIndex com
 
     GlobalIndex field_start = field_offsets_[field_idx];
 
-    switch (layout_) {
+    switch (field.component_layout.value_or(layout_)) {
         case FieldLayout::Interleaved:
         case FieldLayout::FieldBlock:
             return field_start + local_dof * field.n_components + component;

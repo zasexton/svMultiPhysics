@@ -787,6 +787,236 @@ TEST(CutGeometry, OrdinaryRefreshInstallsCarriedMaterialAndRestoresTheAcceptedGe
     EXPECT_EQ(system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0), accepted);
 }
 
+TEST(CutGeometry, OrdinaryRefreshRetainsSmallCarriedRegionsAndTheirTraces)
+{
+    auto base = std::make_shared<svmp::MeshBase>();
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    const svmp::CellShape line{svmp::CellFamily::Line, 2, 1};
+    base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 2, 0, 3, 0, 2, 1, 4, 0, 5, 0, 4, 1},
+                            {0, 3, 6, 9}, {0, 1, 2, 3, 4, 5, 6, 7, 8}, {tri, tri, tri});
+    constexpr int wall = test_trace_multiplier::kBottom;
+    constexpr int exterior = test_trace_multiplier::kWholeBoundary;
+    test_trace_multiplier::FaceArrays faces;
+    faces.add(line, {0, 1}, 0, wall);
+    faces.add(line, {1, 2}, 0, exterior);
+    faces.add(line, {2, 0}, 0, exterior);
+    faces.add(line, {3, 4}, 1, wall);
+    faces.add(line, {4, 5}, 1, exterior);
+    faces.add(line, {5, 3}, 1, exterior);
+    faces.add(line, {6, 7}, 2, wall);
+    faces.add(line, {7, 8}, 2, exterior);
+    faces.add(line, {8, 6}, 2, exterior);
+    const auto mesh = faces.finish(std::move(base));
+    systems::FESystem system(mesh);
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    const auto phi = system.addField(systems::FieldSpec{
+        .name = "phi", .space = space, .source_kind = systems::FieldSourceKind::PrescribedData});
+    const auto temperature = system.addField(systems::FieldSpec{.name = "T", .space = space});
+    auto G = cutGeometry(system, *mesh, {.level_set_field_name = "phi", .domain_id = "material"});
+    const auto wet = G.side(CutVolumeSide::Negative);
+    const auto dry = G.side(CutVolumeSide::Positive);
+    const auto wet_wall = wet.boundary(wall);
+    const auto dry_wall = dry.boundary(wall);
+    const auto contacts = G.geometry().contactLine(wall);
+    const int wet_marker = wet_wall.generatedActiveBoundaryMarker();
+    const int dry_marker = dry_wall.generatedActiveBoundaryMarker();
+    for (const int marker : {wet_marker, dry_marker, contacts.marker()}) {
+        system.registerGeneratedEmbeddedInterfaceMarker(marker);
+    }
+    // Declare the dry volume consumer before refresh so full dry cells keep their points.
+    system.addOperator("dry");
+    const auto T = forms::StateField(temperature, *space, "T");
+    const auto v = forms::TestField(temperature, *space, "v");
+    (void)systems::installFormulation(system, "dry", {temperature}, (T * v).dx(dry.volume()));
+    system.setup();
+    constexpr Real h = 0x1p-20;
+    constexpr Real tiny_area = 0x1p-41;
+    constexpr Real large_width = .25;
+    constexpr Real large_area = .03125;
+    using Side = geometry::CutIntegrationSide;
+    const std::vector<Real> nodal_values{-1, -1, -1, -h, 1, 1, 1, 1, 1};
+    std::vector<Real> coefficients(static_cast<std::size_t>(system.fieldDofHandler(phi).getNumDofs()));
+    (void)system.projectMeshVertexValuesToFieldCoefficients(phi, nodal_values, 1u, coefficients);
+    system.setPrescribedFieldCoefficients(phi, std::move(coefficients));
+    (void)G.refresh();
+    const auto nodal = system.cutIntegrationContext();
+    EXPECT_EQ(nodal->generatedPrunedVolumeRuleCount(), 1u);
+    EXPECT_NEAR(nodal->generatedPrunedVolumeMeasure(), tiny_area / ((1 + h) * (1 + h)), tiny_area * 1e-8);
+    const auto marker = G.geometry().interfaceMarker();
+    ASSERT_EQ(nodal->generatedVolumeRulesForMarkerAndSide(marker, Side::Negative).size(), 1u);
+    const auto seed = G.service()->captureMaterialSource("material");
+    ASSERT_TRUE(seed);
+
+    auto request = seed->domain.request();
+    ++request.source.value_revision;
+    const auto& access = system.meshAccess();
+    const auto patch = [&](std::uint64_t id, MeshIndex parent, Real x, Real width) {
+        interfaces::PlanarMaterialTriangle triangle;
+        triangle.source_region = id;
+        triangle.source_parent_global_id = access.getCellGlobalId(parent);
+        triangle.departure = triangle.arrival = {{{x, 0, 0}, {x + width, 0, 0}, {x, width, 0}}};
+        triangle.source_coordinates = triangle.departure;
+        for (auto& point : triangle.source_coordinates) point[0] -= 2 * static_cast<Real>(parent);
+        triangle.interface_edges = {0, 2 * id, 2 * id + 1};
+        return triangle;
+    };
+    // Parent 0 has two disconnected regions, parent 1 has only the small
+    // region, and parent 2 has exactly zero negative area and wall length.
+    const std::array patches{patch(1, 0, .25, large_width), patch(2, 0, .75, h), patch(3, 1, 2.25, h)};
+    const auto carried = std::make_shared<interfaces::PlanarMaterialCut>(
+        interfaces::buildPlanarMaterialCut(request, access, patches));
+    G.service()->setMaterialSource("material", carried);
+    const auto report = G.refresh();
+    EXPECT_EQ(report.active_volume_regions, 3u);
+
+    const auto context = system.cutIntegrationContext();
+    const auto snapshot = context->levelSetGeometrySnapshots().at(0);
+    const auto wet_rules = context->generatedVolumeRulesForMarkerAndSide(marker, Side::Negative);
+    const auto dry_rules = context->generatedVolumeRulesForMarkerAndSide(marker, Side::Positive);
+    const auto& regions = snapshot->interfaceDomain().volumeRegions();
+    const auto per_parent = [&](const auto& rules) {
+        std::array<Real, 3> measures{};
+        for (const auto* rule : rules) {
+            measures.at(static_cast<std::size_t>(rule->provenance.parent_entity)) +=
+                geometry::physicalCutQuadratureMeasure(access, *rule);
+        }
+        return measures;
+    };
+    EXPECT_EQ(snapshot->retainedRules(interfaces::LevelSetGeometryRuleRole::NegativeVolume).size(), 3u);
+    EXPECT_NEAR(snapshot->ledger().owned_retained_negative_physical_volume, large_area + 2 * tiny_area, 1e-16);
+    EXPECT_EQ(wet_rules.size(), 3u);
+    EXPECT_EQ(context->generatedPrunedVolumeRuleCount(), 0u);
+    const auto wet_areas = per_parent(wet_rules);
+    EXPECT_NEAR(wet_areas[0], large_area + tiny_area, 1e-16);
+    EXPECT_NEAR(wet_areas[1], tiny_area, tiny_area * 1e-10);
+    EXPECT_EQ(wet_areas[2], 0.0);
+    const auto dry_areas = per_parent(dry_rules);
+    EXPECT_NEAR(dry_areas[0], .5 - large_area - tiny_area, 1e-15);
+    EXPECT_NEAR(dry_areas[1], .5 - tiny_area, 1e-15);
+    EXPECT_NEAR(dry_areas[2], .5, 1e-15);
+
+    const auto free_rules = context->interfaceRulesForMarker(marker);
+    const auto wet_wall_rules = context->interfaceRulesForMarker(wet_marker);
+    const auto free_lengths = per_parent(free_rules);
+    const auto wet_lengths = per_parent(wet_wall_rules);
+    const auto dry_lengths = per_parent(context->interfaceRulesForMarker(dry_marker));
+    const auto contact_rules = context->interfaceRulesForMarker(contacts.marker());
+    const auto point_measures = per_parent(contact_rules);
+    EXPECT_NEAR(free_lengths[0], (large_width + h) * (1 + std::sqrt(2.)), 1e-14);
+    EXPECT_NEAR(free_lengths[1], h * (1 + std::sqrt(2.)), 1e-14);
+    EXPECT_EQ(free_lengths[2], 0.0);
+    EXPECT_NEAR(wet_lengths[0], large_width + h, 1e-15);
+    EXPECT_NEAR(wet_lengths[1], h, 1e-15);
+    EXPECT_EQ(wet_lengths[2], 0.0);
+    EXPECT_NEAR(dry_lengths[0], 1 - large_width - h, 1e-15);
+    EXPECT_NEAR(dry_lengths[1], 1 - h, 1e-15);
+    EXPECT_NEAR(dry_lengths[2], 1, 1e-15);
+    EXPECT_EQ(point_measures, (std::array<Real, 3>{4, 2, 0}));
+
+    // Each trace binds the local region it actually touches, including the
+    // small component beside a much larger region in parent 0.
+    const auto expect_wet_incidence = [&](const auto& rule, std::uint64_t region_id) {
+        const auto region = std::find_if(regions.begin(), regions.end(), [&](const auto& candidate) {
+            return candidate.stable_id == region_id;
+        });
+        ASSERT_NE(region, regions.end());
+        EXPECT_EQ(region->side, Side::Negative);
+        EXPECT_EQ(region->parent_cell, rule.provenance.parent_entity);
+        EXPECT_TRUE(std::any_of(wet_rules.begin(), wet_rules.end(), [&](const auto* volume_rule) {
+            return volume_rule->provenance.source_stable_id == region_id;
+        }));
+        const auto x = geometry::mapCutQuadratureRuleToPhysical(access, rule).points.front().physical_point[0];
+        const bool large = region->parent_cell == 0 && x < .625;
+        EXPECT_NEAR(region->measure, large ? large_area : tiny_area, 1e-18);
+    };
+    for (const auto* rule : free_rules) {
+        const auto* binding = context->twoSidedBindingForInterfaceRule(*rule);
+        ASSERT_NE(binding, nullptr);
+        ASSERT_EQ(binding->negative_volume_region_stable_ids.size(), 1u);
+        ASSERT_EQ(binding->positive_volume_region_stable_ids.size(), 1u);
+        EXPECT_TRUE(std::any_of(dry_rules.begin(), dry_rules.end(), [&](const auto* volume_rule) {
+            return volume_rule->provenance.source_stable_id == binding->positive_volume_region_stable_ids.front();
+        }));
+        expect_wet_incidence(*rule, binding->negative_volume_region_stable_ids.front());
+    }
+    for (const auto* rule : wet_wall_rules) {
+        expect_wet_incidence(*rule, rule->provenance.source_stable_id);
+    }
+    for (const auto* rule : contact_rules) {
+        const auto source = std::find_if(free_rules.begin(), free_rules.end(), [&](const auto* free_rule) {
+            return free_rule->provenance.cut_topology_revision == rule->provenance.source_stable_id;
+        });
+        ASSERT_NE(source, free_rules.end());
+        const auto* binding = context->twoSidedBindingForInterfaceRule(**source);
+        expect_wet_incidence(*rule, binding->negative_volume_region_stable_ids.front());
+    }
+
+    const auto one = FormExpr::constant(1.0);
+    const std::vector<FormExpr> integrals{one.dx(wet.volume()), one.dx(dry.volume()), one.dI(G.interface()),
+                                         one.ds(wet_wall), one.ds(dry_wall), one.dL(contacts)};
+    const std::vector<Real> zero(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
+    systems::SystemStateView view;
+    view.u = zero;
+    const auto totals = systems::evaluateFunctionalForms(system, integrals, view, systems::CollectiveCommunicator{});
+    EXPECT_NEAR(totals.at(0).value, large_area + 2 * tiny_area, 1e-16);
+    EXPECT_NEAR(totals.at(1).value, 1.5 - large_area - 2 * tiny_area, 1e-14);
+    EXPECT_NEAR(totals.at(2).value, (large_width + 2 * h) * (1 + std::sqrt(2.)), 1e-14);
+    EXPECT_NEAR(totals.at(3).value, large_width + 2 * h, 1e-14);
+    EXPECT_NEAR(totals.at(4).value, 3 - large_width - 2 * h, 1e-14);
+    EXPECT_EQ(totals.at(5).value, 6.0);
+}
+
+TEST(CutGeometry, OrdinaryRefreshRetainsASingleSmallCarriedRegionWithOneSidedTraces)
+{
+    const auto mesh = test_trace_multiplier::buildTriangleGrid(1);
+    systems::FESystem system(mesh);
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    const auto phi = system.addField(systems::FieldSpec{
+        .name = "phi", .space = space, .source_kind = systems::FieldSourceKind::PrescribedData});
+    (void)system.addField(systems::FieldSpec{.name = "T", .space = space});
+    auto G = cutGeometry(system, *mesh, {.level_set_field_name = "phi", .domain_id = "material"});
+    const auto wet = G.side(CutVolumeSide::Negative);
+    const auto wet_wall = wet.boundary(test_trace_multiplier::kBottom);
+    const auto contacts = wet.contactLine(test_trace_multiplier::kBottom);
+    system.registerGeneratedEmbeddedInterfaceMarker(wet_wall.generatedActiveBoundaryMarker());
+    system.registerGeneratedEmbeddedInterfaceMarker(contacts.marker());
+    system.setup();
+    system.setPrescribedFieldCoefficients(phi, std::vector<Real>(4, -1.0));
+    (void)G.refresh();
+    const auto seed = G.service()->captureMaterialSource("material");
+    ASSERT_TRUE(seed);
+
+    // On the lower triangle, the exact parent chart is (x - y, y).
+    constexpr Real h = 0x1p-20;
+    constexpr Real area = 0x1p-41;
+    interfaces::PlanarMaterialTriangle patch;
+    patch.source_region = 1;
+    patch.source_parent_global_id = system.meshAccess().getCellGlobalId(0);
+    patch.departure = patch.arrival = {{{.25, 0, 0}, {.25 + h, 0, 0}, {.25, h, 0}}};
+    patch.source_coordinates = {{{.25, 0, 0}, {.25 + h, 0, 0}, {.25 - h, h, 0}}};
+    patch.interface_edges = {0, 2, 3};
+    auto request = seed->domain.request();
+    ++request.source.value_revision;
+    G.service()->setMaterialSource("material", std::make_shared<interfaces::PlanarMaterialCut>(
+        interfaces::buildPlanarMaterialCut(request, system.meshAccess(), {&patch, 1})));
+    ASSERT_NO_THROW((void)G.refresh());
+    const auto context = system.cutIntegrationContext();
+    const auto snapshot = context->levelSetGeometrySnapshots().at(0);
+    EXPECT_EQ(snapshot->policy().interface_retention_side, geometry::CutIntegrationSide::Negative);
+    EXPECT_EQ(snapshot->ledger().pruned_rule_count, 0u);
+
+    const auto one = FormExpr::constant(1.0);
+    const std::vector<FormExpr> integrals{one.dx(wet.volume()), one.dI(G.interface()), one.ds(wet_wall), one.dL(contacts)};
+    const std::vector<Real> zero(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
+    systems::SystemStateView view;
+    view.u = zero;
+    const auto totals = systems::evaluateFunctionalForms(system, integrals, view, systems::CollectiveCommunicator{});
+    EXPECT_NEAR(totals.at(0).value, area, area * 1e-10);
+    EXPECT_NEAR(totals.at(1).value, h * (1 + std::sqrt(2.)), 1e-14);
+    EXPECT_NEAR(totals.at(2).value, h, 1e-15);
+    EXPECT_EQ(totals.at(3).value, 2.0);
+}
+
 // The cut of the trace-multiplier test I3 (a circle of radius 1/2 in the
 // 2 x 2 square of Quad4 cells, quadrature order 4) made by cutGeometry
 // assembles the matrix of the context the test builds cell by cell with the

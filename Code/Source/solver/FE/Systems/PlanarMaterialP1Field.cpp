@@ -55,7 +55,8 @@ PlanarMaterialP1Field buildField(std::shared_ptr<const dofs::PlanarMaterialP1Lay
             continue;
         if (r.parent_cell < 0 || r.parent_cell >= mesh.numCells() ||
             r.parent_cell_global_id != mesh.getCellGlobalId(r.parent_cell) ||
-            r.owner_rank != mesh.getCellOwnerRank(r.parent_cell) || r.local_region_index < 0 ||
+            r.owner_rank != mesh.getCellOwnerRank(r.parent_cell) ||
+            r.local_region_index == INVALID_LOCAL_INDEX ||
             !by_cell.at(static_cast<std::size_t>(r.parent_cell)).emplace(r.local_region_index, &r).second ||
             !region_layers.emplace(r.stable_id, r.local_region_index).second)
             throw std::invalid_argument("invalid planar material field region incidence");
@@ -104,7 +105,7 @@ PlanarMaterialP1Field buildField(std::shared_ptr<const dofs::PlanarMaterialP1Lay
     partition.setGlobalSize(n);
     handler->setPartition(std::move(partition));
     handler->finalize();
-    PlanarMaterialP1Field field{handler, components, {}};
+    PlanarMaterialP1Field field{handler, components, {}, layout};
     for (auto& [k, layer] : layers) {
         layer.map->finalize();
         field.layers.push_back({std::move(layer.map), std::move(layer.sources)});
@@ -113,11 +114,13 @@ PlanarMaterialP1Field buildField(std::shared_ptr<const dofs::PlanarMaterialP1Lay
 }
 } // namespace
 
-void PlanarMaterialP1Field::registerMaps(assembly::CutFieldDofMaps& maps) const
+void PlanarMaterialP1Field::registerMaps(assembly::CutFieldDofMaps& maps, FieldId field) const
 {
     if (!handler)
         throw std::invalid_argument("planar material field requires a DOF handler");
     maps.addField(std::shared_ptr<const dofs::DofMap>(handler, &handler->getDofMap()), layers);
+    if (field != INVALID_FIELD_ID)
+        maps.bindField(field, {handler, components, dofs::FieldLayout::FieldBlock, scalar_layout});
 }
 
 PlanarMaterialP1Field buildPlanarMaterialP1Field(std::shared_ptr<const dofs::PlanarMaterialP1Layout> layout,

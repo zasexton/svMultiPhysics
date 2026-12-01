@@ -5,10 +5,15 @@
 #include <gtest/gtest.h>
 
 #if SVMP_FE_WITH_MESH
+#include "Assembly/CutIntegrationContext.h"
 #include "Assembly/MeshAccess.h"
+#include "Backends/Interfaces/DofPermutation.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
-#include "Systems/PlanarMaterialP1Field.h"
 #include "Mesh/Mesh.h"
+#include "Spaces/H1Space.h"
+#include "Spaces/ProductSpace.h"
+#include "Systems/FESystem.h"
+#include "Systems/PlanarMaterialP1Field.h"
 #include "Systems/PlanarMaterialTransport.h"
 
 namespace svmp::FE::dofs
@@ -142,6 +147,84 @@ TEST(PlanarMaterialP1LayoutMPI, OwnersAndRemoteLookupsAgreeWithAndWithoutHaloCel
                 broken = interfaces::buildPlanarMaterialCut(request(), mesh, {&displaced, 1});
             }
             EXPECT_THROW((void)buildPlanarMaterialP1Layout(broken, mesh, comm), std::exception);
+        }
+    }
+}
+
+TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABackgroundUnknown)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two cell owners";
+    for (bool background : {false, true}) {
+        auto native = partitionedSquare(1);
+        systems::FESystem system(native);
+        auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+        const auto u = system.addField(
+            {.name = "u", .space = std::make_shared<spaces::ProductSpace>(space, 2), .components = 2});
+        const auto p = system.addField({.name = "p", .space = space, .components = 1});
+        if (background)
+            system.addField({.name = "phi", .space = space, .components = 1});
+        system.addOperator("mass");
+        system.addCutVolumeKernel("mass", request().interface_marker, geometry::CutIntegrationSide::Negative,
+                                  p, std::make_shared<assembly::MassKernel>(1.));
+        systems::SetupOptions opts;
+        opts.dof_options.numbering = DofNumberingStrategy::Block;
+        opts.use_backend_row_ownership_for_assembly = true;
+        system.setup(opts);
+        auto& mesh = system.meshAccess();
+        auto req = request();
+        req.mesh_geometry_revision = mesh.geometryRevision();
+        req.mesh_topology_revision = mesh.topologyRevision();
+        req.ownership_revision = mesh.ownershipRevision();
+        std::vector<interfaces::PlanarMaterialTriangle> sources;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            if (mesh.getCellGlobalId(cell) != 0)
+                return;
+            sources.push_back(crossing());
+            auto island = crossing();
+            island.departure = island.arrival =
+                island.source_coordinates = {{{.0625, .0625, 0}, {.125, .0625, 0}, {.0625, .125, 0}}};
+            island.source_region = 37;
+            island.interface_edges = {50, 51, 52};
+            sources.push_back(island);
+        });
+        auto cut = systems::buildDistributedPlanarMaterialCut(req, mesh, sources, comm);
+        auto layout =
+            std::make_shared<const PlanarMaterialP1Layout>(buildPlanarMaterialP1Layout(cut, mesh, comm));
+        ASSERT_EQ(layout->numRows(), 7);
+        auto maps = std::make_shared<assembly::CutFieldDofMaps>();
+        systems::buildPlanarMaterialP1Field(layout, cut, mesh, 2, comm).registerMaps(*maps, u);
+        systems::buildPlanarMaterialP1Field(layout, cut, mesh, 1, comm).registerMaps(*maps, p);
+        auto context = std::make_shared<assembly::CutIntegrationContext>();
+        context->addLevelSetGeometrySnapshot(interfaces::buildLevelSetGeometrySnapshot(
+            cut.domain, {}, {}, mesh, {}, cut.evaluator, req.generated_domain_id,
+            systems::ownershipCollective(comm)));
+        context->setFieldDofMaps(maps);
+        system.setCutIntegrationContext(context);
+        system.setup(opts);
+        const auto n = layout->numRows();
+        const auto total = 3 * n + (background ? 4 : 0);
+        EXPECT_EQ(system.dofHandler().getNumDofs(), total);
+        auto perm = system.dofPermutation();
+        ASSERT_TRUE(perm);
+        ASSERT_EQ(perm->inverse.size(), static_cast<std::size_t>(total));
+        ASSERT_NE(system.distributedSparsityIfAvailable("mass"), nullptr);
+        for (GlobalIndex row = 0; row < n; ++row) {
+            for (LocalIndex c = 0; c < 2; ++c)
+                EXPECT_EQ(system.fieldMap().componentToGlobal(0, c, row), 2 * row + c);
+            const auto b = perm->forward[static_cast<std::size_t>(2 * row)];
+            if (!background) {
+                EXPECT_EQ(b % 3, 0);
+                EXPECT_EQ(perm->forward[static_cast<std::size_t>(2 * row + 1)], b + 1);
+                EXPECT_EQ(perm->forward[static_cast<std::size_t>(2 * n + row)], b + 2);
+            }
+        }
+        for (GlobalIndex fe = 0; fe < total; ++fe) {
+            const auto be = static_cast<std::size_t>(perm->forward[static_cast<std::size_t>(fe)]);
+            ASSERT_LT(be, perm->inverse.size());
+            EXPECT_EQ(perm->inverse[be], fe);
+            EXPECT_EQ(perm->owner_rank[be], system.dofHandler().getDofMap().getDofOwner(fe));
         }
     }
 }

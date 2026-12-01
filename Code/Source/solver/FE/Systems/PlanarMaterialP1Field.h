@@ -17,8 +17,9 @@ struct PlanarMaterialP1Field {
     std::shared_ptr<const dofs::DofHandler> handler;
     LocalIndex components{};
     std::vector<assembly::CutFieldDofLayer> layers;
+    std::shared_ptr<const dofs::PlanarMaterialP1Layout> scalar_layout;
 
-    void registerMaps(assembly::CutFieldDofMaps& maps) const;
+    void registerMaps(assembly::CutFieldDofMaps& maps, FieldId field = INVALID_FIELD_ID) const;
 };
 
 /// Collective. Reuse the cut's scalar layout for every componentwise H1 field.

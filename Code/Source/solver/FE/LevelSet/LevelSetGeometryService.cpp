@@ -447,7 +447,10 @@ ActiveSideRegionSummary summarizeActiveSideRegions(
   ActiveSideRegionSummary summary;
   const auto n_cells = static_cast<std::size_t>(
       std::max<svmp::FE::GlobalIndex>(0, mesh.numCells()));
-  std::vector<double> active_fraction(n_cells, 0.0);
+  const bool exact_material = domain.hasExactMaterialGeometry();
+  enum class CellCoverage : unsigned char { Dry, Cut, Full };
+  std::vector<CellCoverage> material_coverage(exact_material ? n_cells : 0u, CellCoverage::Dry);
+  std::vector<double> active_fraction(exact_material ? 0u : n_cells, 0.0);
   const auto side = cutIntegrationSide(active_side);
   for (const auto& region : domain.volumeRegions()) {
     const auto parent_cell =
@@ -456,7 +459,7 @@ ActiveSideRegionSummary summarizeActiveSideRegions(
         parent_cell >= mesh.numCells() || !mesh.isOwnedCell(parent_cell)) {
       continue;
     }
-    if (!region.full_cell_equivalent &&
+    if (!exact_material && !region.full_cell_equivalent &&
         std::isfinite(region.volume_fraction) &&
         region.volume_fraction > svmp::FE::Real{0.0} &&
         region.volume_fraction <
@@ -489,25 +492,27 @@ ActiveSideRegionSummary summarizeActiveSideRegions(
       summary.max_volume_fraction =
           std::max(summary.max_volume_fraction, region.volume_fraction);
     }
-    const auto cell = region.parent_cell;
-    if (cell >= 0 && static_cast<std::size_t>(cell) < active_fraction.size()) {
-      active_fraction[static_cast<std::size_t>(cell)] = std::clamp(
-          active_fraction[static_cast<std::size_t>(cell)] +
-              static_cast<double>(region.volume_fraction),
-          0.0,
-          1.0);
+    const auto cell = static_cast<std::size_t>(parent_cell);
+    if (exact_material) {
+      material_coverage[cell] = region.full_cell_equivalent ? CellCoverage::Full : CellCoverage::Cut;
+    } else {
+      active_fraction[cell] = std::clamp(
+          active_fraction[cell] + static_cast<double>(region.volume_fraction), 0.0, 1.0);
     }
   }
 
   constexpr double fraction_tol = 1.0e-12;
-  for (std::size_t cell = 0; cell < active_fraction.size(); ++cell) {
+  for (std::size_t cell = 0; cell < n_cells; ++cell) {
     if (!mesh.isOwnedCell(static_cast<svmp::FE::GlobalIndex>(cell))) {
       continue;
     }
-    const auto fraction = active_fraction[cell];
-    if (fraction <= fraction_tol) {
+    const bool dry = exact_material ? material_coverage[cell] == CellCoverage::Dry
+                                    : active_fraction[cell] <= fraction_tol;
+    const bool full = exact_material ? material_coverage[cell] == CellCoverage::Full
+                                     : active_fraction[cell] >= 1.0 - fraction_tol;
+    if (dry) {
       ++summary.inactive_cell_count;
-    } else if (fraction >= 1.0 - fraction_tol) {
+    } else if (full) {
       ++summary.full_active_cell_count;
       ++summary.nonempty_active_cells;
     } else {
@@ -1697,7 +1702,9 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
           request.level_set_field_name + "' domain_id='" + request.domain_id +
           "' active_side=" + activeSideName(request.active_side) +
           " isovalue=" + std::to_string(request.isovalue) +
-          " has zero retained active volume after generated cut-volume pruning.");
+          (result.domain.hasExactMaterialGeometry()
+               ? " has zero represented active material volume."
+               : " has zero retained active volume after generated cut-volume pruning."));
     }
     const auto topology_key = cutContextTopologyKey(result.domain);
     const auto& domain_request = result.domain.request();
@@ -2747,7 +2754,10 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
             .value("active_raw_volume_regions", global_raw_active_volume_regions)
             .value("active_pruned_volume_regions", global_pruned_volume_regions)
             .value("active_pruned_volume", global_pruned_volume)
-            .value("generated_volume_prune_min_fraction", svmp::FE::assembly::CutIntegrationContext:: minGeneratedCutVolumeFraction())
+            .value("generated_volume_prune_min_fraction",
+                   result.domain.hasExactMaterialGeometry()
+                       ? svmp::FE::Real{0}
+                       : snapshot_policy.minimum_retained_volume_fraction)
             .text("generated_pruned_volume_scope", "summed_rank_local_including_ghost_cells")
             .value("generated_pruned_volume_rules", global_generated_pruned_volume_rules)
             .value("generated_pruned_volume", global_generated_pruned_volume)

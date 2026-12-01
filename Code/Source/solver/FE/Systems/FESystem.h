@@ -111,6 +111,7 @@ class IMatrixFreeKernel;
 class MatrixFreeOperator;
 class FunctionalKernel;
 class CutIntegrationContext;
+class CutFieldDofMaps;
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 class CompositeMeshAccess;
 #endif
@@ -2708,7 +2709,7 @@ private:
     /// Under the bordered lowering, refuses a multiplier whose row is the only anchoring of a constant mode.
     void refuseGaugeTypeMultipliersUnderBorderedLowering() const;
     void validateTraceMultiplierRows() const;
-    void buildAssemblyPlans();
+    void buildAssemblyPlans(bool rebind_cut_field_layout);
     void bumpSpaceRevision() noexcept { ++fe_layout_revisions_.space; }
     void bumpDofLayoutRevision() noexcept { ++fe_layout_revisions_.dof_layout; }
     void bumpConstraintLayoutRevision() noexcept { ++fe_layout_revisions_.constraint_layout; }
@@ -3343,6 +3344,10 @@ private:
         next_generated_boundary_nitsche_trace_policy_id_{1u};
     bool generated_boundary_nitsche_trace_policy_shape_validated_{false};
     std::uint64_t generated_boundary_nitsche_trace_policy_signature_{0u};
+
+    // Keep externally prepared field handlers alive while the system aliases
+    // them, including between publishing a new cut and rebuilding its layout.
+    std::shared_ptr<const assembly::CutFieldDofMaps> setup_cut_field_maps_{};
 
     // Attachments (attachment()), keyed by type.  Declared last, so they are
     // destroyed before every other member.
