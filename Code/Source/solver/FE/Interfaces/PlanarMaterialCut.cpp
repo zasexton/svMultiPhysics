@@ -696,6 +696,32 @@ void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, 
     }
 }
 
+// Order disconnected portions geometrically so their within-parent ordinals do
+// not follow incoming simplex IDs, which include the accepted value revision.
+// At the leftmost x, compare the lowest y and the lower boundary slope just
+// to its right. Components with the same extreme point have disjoint wedges.
+using RegionOrder = std::tuple<Rational, Rational, Rational>;
+RegionOrder regionOrder(const std::vector<std::size_t>& group, const std::vector<Piece>& pieces,
+                        const Triangle& physical)
+{
+    std::optional<RegionOrder> least;
+    for (auto piece : group) {
+        const auto& polygon = pieces[piece].polygon;
+        for (std::size_t i = 0; i < polygon.size(); ++i) {
+            auto a = affinePoint(physical, polygon[i]);
+            auto b = affinePoint(physical, polygon[(i + 1) % polygon.size()]);
+            if (a.x == b.x)
+                continue;
+            if (b.x < a.x)
+                std::swap(a, b);
+            RegionOrder candidate{a.x, a.y, (b.y - a.y) / (b.x - a.x)};
+            if (!least || candidate < *least)
+                least = std::move(candidate);
+        }
+    }
+    return least.value();
+}
+
 void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::vector<Piece>& pieces,
                    Side side, std::uint64_t topology, const quadrature::QuadratureRule& rule,
                    std::vector<std::uint64_t>& region_ids)
@@ -703,7 +729,19 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
     const auto& req = result.domain.request();
     LocalIndex number = 0;
     region_ids.resize(pieces.size());
-    for (const auto& group : components(pieces)) {
+    auto groups = components(pieces);
+    if (side == Side::Negative && groups.size() > 1) {
+        std::map<RegionOrder, std::vector<std::size_t>> sorted;
+        for (auto& group : groups) {
+            auto key = regionOrder(group, pieces, parent.physical);
+            if (!sorted.emplace(std::move(key), std::move(group)).second)
+                throw std::logic_error("ambiguous planar material region boundary");
+        }
+        groups.clear();
+        for (auto& entry : sorted)
+            groups.push_back(std::move(entry.second));
+    }
+    for (const auto& group : groups) {
         CutInterfaceVolumeRegion region;
         region.side = side;
         region.interface_marker = req.interface_marker;
@@ -878,7 +916,96 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 
 struct PlanarMaterialCut::Storage {
     RepresentedDomain cells;
+    std::vector<PlanarMaterialOverlap> registered_overlaps;
 };
+
+void PlanarMaterialCut::validateRegisteredOverlaps() const
+{
+    if (!geometry_ || overlaps.size() != geometry_->registered_overlaps.size())
+        throw std::invalid_argument("material projection overlap count differs from the registered partition");
+    const auto& registered = geometry_->registered_overlaps;
+    if (overlaps == registered)
+        return;
+    // A source Triangle3 intersects a target Triangle3 in a convex polygon
+    // with at most six vertices. Search only its fan, and consume each piece
+    // once. All geometric and source fields must match a producer record.
+    const auto key = [](const PlanarMaterialOverlap& o) {
+        return std::tuple{o.source_parent_global_id, o.source_region, o.source_simplex,
+                          o.target_parent, o.target_region};
+    };
+    using FanKey = decltype(key(PlanarMaterialOverlap{}));
+    std::map<FanKey, std::vector<const PlanarMaterialOverlap*>> remaining;
+    for (const auto& o : registered)
+        remaining[key(o)].push_back(&o);
+    for (const auto& o : overlaps) {
+        const auto group = remaining.find(key(o));
+        if (group == remaining.end())
+            throw std::invalid_argument("material projection overlap has an unregistered source or target");
+        auto& fan = group->second;
+        const auto match = std::find_if(fan.begin(), fan.end(), [&](const auto* piece) { return *piece == o; });
+        if (match == fan.end())
+            throw std::invalid_argument("material projection overlaps differ from the registered partition");
+        *match = fan.back();
+        fan.pop_back();
+    }
+}
+
+std::vector<PlanarMaterialFacetInterval>
+PlanarMaterialCut::negativeFacetIntervals(MeshIndex parent, LocalIndex facet, bool reversed) const
+{
+    if (facet >= 3)
+        throw std::out_of_range("invalid planar material triangle facet");
+    const auto& cell = geometry_->cells.at(parent);
+    const auto& a = reference[reversed ? (facet + 1) % 3 : facet];
+    const auto& b = reference[reversed ? facet : (facet + 1) % 3];
+    std::map<std::uint64_t, std::vector<Interval>> intervals;
+    for (std::size_t j = 0; j < cell.material.size(); ++j) {
+        const auto& p = cell.material[j];
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            const auto& c = p[i];
+            const auto& d = p[(i + 1) % p.size()];
+            if ((parentFacetMask(c) & parentFacetMask(d) & (1u << facet)) == 0)
+                continue;
+            if (auto overlap = sharedInterval(a, b, c, d))
+                intervals[cell.regions[j]].push_back(std::move(*overlap));
+        }
+    }
+    std::vector<PlanarMaterialFacetInterval> result;
+    for (auto& [region, parts] : intervals) {
+        std::sort(parts.begin(), parts.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        for (std::size_t i = 0; i < parts.size();) {
+            auto merged = parts[i++];
+            while (i < parts.size() && parts[i].first <= merged.last)
+                merged.last = std::max(merged.last, parts[i++].last);
+            auto& interval = result.emplace_back();
+            interval.volume_region = region;
+            for (const auto& x : {merged.first, merged.last}) {
+                packInteger(interval.endpoint_words, numerator(x));
+                packInteger(interval.endpoint_words, denominator(x));
+            }
+        }
+    }
+    return result;
+}
+
+bool PlanarMaterialFacetInterval::sharesPositiveLength(const PlanarMaterialFacetInterval& other) const
+{
+    const auto decode = [](std::span<const std::uint64_t> words) {
+        const auto read = [&] {
+            const auto num = readInteger(words);
+            const auto den = readInteger(words);
+            if (den <= 0)
+                throw std::invalid_argument("invalid planar material facet denominator");
+            return Rational(num, den);
+        };
+        const Interval interval{read(), read()};
+        if (!words.empty() || interval.first < 0 || interval.last > 1 || interval.first >= interval.last)
+            throw std::invalid_argument("invalid planar material facet interval");
+        return interval;
+    };
+    const auto a = decode(endpoint_words), b = decode(other.endpoint_words);
+    return a.first < b.last && b.first < a.last;
+}
 
 std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
 {
@@ -916,7 +1043,16 @@ PlanarMaterialP1Transfer planarMaterialP1Transfer(const PlanarMaterialOverlap& o
             "material P1 projection requires positive source area and degree at least two");
     }
     const auto rule = quadrature::QuadratureFactory::create_pinned(ElementType::Triangle3, order);
-    PlanarMaterialP1Transfer block;
+    std::array<long double, 9> receiving_mass{}, source_coupling{};
+    // A very small density can carry a finite field moment after multiplication
+    // by an accepted coefficient. An overlap block must preserve its moments
+    // or report that its Real interface cannot represent them.
+    const auto multiply = [](long double a, long double b) {
+        const long double v = a * b;
+        if (!std::isfinite(v) || (a != 0 && b != 0 && std::abs(v) < std::numeric_limits<long double>::min()))
+            throw std::range_error("material P1 quadrature product exceeds representable range");
+        return v;
+    };
     for (std::size_t q = 0; q < rule->num_points(); ++q) {
         const auto uv = rule->point(q);
         const auto in_parent = [&](const PlanarTriangleCoordinates& p) {
@@ -929,14 +1065,26 @@ PlanarMaterialP1Transfer planarMaterialP1Transfer(const PlanarMaterialOverlap& o
         const Real density = source_weight ? source_weight({source[1], source[2], 0}) : 1;
         if (density < 0 || !std::isfinite(density))
             throw std::invalid_argument("invalid material projection weight");
-        const Real weight = 2 * overlap.source_measure * rule->weight(q) * density;
+        const long double weight = multiply(multiply(2.L * rule->weight(q), overlap.source_measure), density);
         for (std::size_t i = 0; i < 3; ++i) {
+            const long double tested_weight = multiply(weight, target[i]);
             for (std::size_t j = 0; j < 3; ++j) {
-                block.receiving_mass[3 * i + j] += weight * target[i] * target[j];
-                block.source_coupling[3 * i + j] += weight * target[i] * source[j];
+                receiving_mass[3 * i + j] += multiply(tested_weight, target[j]);
+                source_coupling[3 * i + j] += multiply(tested_weight, source[j]);
             }
         }
     }
+    const auto narrow = [](long double value) {
+        const Real v = static_cast<Real>(value);
+        if (!std::isfinite(v) ||
+            (std::abs(v) < std::numeric_limits<Real>::min() && value != 0 &&
+             std::abs((static_cast<long double>(v) - value) / value) > std::numeric_limits<Real>::epsilon()))
+            throw std::range_error("material P1 overlap moment exceeds representable range");
+        return v;
+    };
+    PlanarMaterialP1Transfer block;
+    std::transform(receiving_mass.begin(), receiving_mass.end(), block.receiving_mass.begin(), narrow);
+    std::transform(source_coupling.begin(), source_coupling.end(), block.source_coupling.begin(), narrow);
     return block;
 }
 
@@ -1504,6 +1652,7 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
         appendCell(result, represented->cells[parent.local], parent, sources, candidates, *rule);
     }
+    represented->registered_overlaps = result.overlaps;
     result.evaluator.value = [represented, iso = request.isovalue](GlobalIndex cell, const Point& xi,
                                                                    const auto&) {
         return iso + represented->cells.at(static_cast<MeshIndex>(cell)).distanceAndNormal(xi).first;

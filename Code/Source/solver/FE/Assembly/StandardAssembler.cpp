@@ -15,6 +15,7 @@
 #include "Assembly/BackgroundEntityMeasures.h"
 #include "Assembly/ConcurrentCompute.h"
 #include "Assembly/CutIntegrationContext.h"
+#include "Assembly/CutFieldDofMaps.h"
 #include "Spaces/FunctionSpace.h"
 #include "Elements/Element.h"
 #include "Elements/ElementTransform.h"
@@ -2152,6 +2153,27 @@ private:
 
 } // namespace
 
+namespace
+{
+class ScopedCutFieldSource
+{
+  public:
+    ScopedCutFieldSource(std::optional<std::uint64_t>& current, std::uint64_t source)
+        : current_(current), saved_(std::exchange(current, source))
+    {
+    }
+    ~ScopedCutFieldSource()
+    {
+        current_ = saved_;
+    }
+    ScopedCutFieldSource(const ScopedCutFieldSource&) = delete;
+
+  private:
+    std::optional<std::uint64_t>& current_;
+    std::optional<std::uint64_t> saved_;
+};
+} // namespace
+
 class StandardAssembler::InsertSink {
 public:
     explicit InsertSink(StandardAssembler& target) noexcept : target_(&target) {}
@@ -3651,7 +3673,7 @@ std::span<const GlobalIndex> StandardAssembler::getCellDofsCached(
     const dofs::DofMap* dof_map,
     GlobalIndex dof_offset)
 {
-    const auto& table = getCellDofTable(mesh, dof_map, dof_offset);
+    const auto& table = getCellDofTable(mesh, selectedCutFieldMap(dof_map), dof_offset);
     FE_THROW_IF(cell_id < 0 || cell_id >= tableOwner().cached_cell_dof_count_, FEException,
                 "StandardAssembler::getCellDofsCached: cell_id out of range");
     const auto begin = static_cast<std::size_t>(table.cell_offsets[static_cast<std::size_t>(cell_id)]);
@@ -3668,6 +3690,63 @@ std::span<const GlobalIndex> StandardAssembler::getCellDofsFromTable(
     const auto begin = static_cast<std::size_t>(table.cell_offsets[static_cast<std::size_t>(cell_id)]);
     const auto end = static_cast<std::size_t>(table.cell_offsets[static_cast<std::size_t>(cell_id) + 1u]);
     return std::span<const GlobalIndex>(table.dofs.data() + begin, end - begin);
+}
+
+const dofs::DofMap* StandardAssembler::selectedCutFieldMap(const dofs::DofMap* field) const
+{
+    const auto& maps = tableOwner().cut_field_maps_;
+    return active_cut_field_source_ && maps ? maps->select(field, *active_cut_field_source_) : field;
+}
+
+std::span<const GlobalIndex> StandardAssembler::fieldDofsForRule(const IMeshAccess& mesh,
+                                                                 const CellDofTable& table, GlobalIndex cell)
+{
+    const auto* selected = selectedCutFieldMap(table.dof_map);
+    if (selected == table.dof_map)
+        return getCellDofsFromTable(table, cell);
+    return getCellDofsFromTable(getCellDofTable(mesh, selected, table.dof_offset), cell);
+}
+
+void StandardAssembler::prepareCutFieldMaps(const IMeshAccess& mesh, const CutIntegrationContext& context)
+{
+    if (cut_field_maps_ != context.fieldDofMaps()) {
+        // Cell and backend insertion tables retain raw field-map pointers.
+        // Invalidate them while the preceding cut's maps are still alive.
+        cached_cell_dof_mesh_ = nullptr;
+        ensureCellDofTables(mesh);
+        cut_field_maps_ = context.fieldDofMaps();
+    }
+}
+
+bool StandardAssembler::hasCutFieldMaps(const dofs::DofMap* row, const dofs::DofMap* col) const
+{
+    const auto& maps = tableOwner().cut_field_maps_;
+    return maps && (maps->contains(row) || maps->contains(col));
+}
+
+void StandardAssembler::prepareCutFieldTables(const IMeshAccess& mesh, const dofs::DofMap* field,
+                                              GlobalIndex offset)
+{
+    (void)getCellDofTable(mesh, field, offset);
+    if (cut_field_maps_)
+        for (const auto& layer : cut_field_maps_->layers(field))
+            (void)getCellDofTable(mesh, layer.get(), offset);
+}
+
+void StandardAssembler::insertCutRule(InsertSink& sink, GlobalIndex cell, const dofs::DofMap* row_map,
+                                      GlobalIndex row_offset, const dofs::DofMap* col_map,
+                                      GlobalIndex col_offset, const KernelOutput& output,
+                                      std::span<const GlobalIndex> rows, std::span<const GlobalIndex> cols,
+                                      GlobalSystemView* matrix, GlobalSystemView* vector)
+{
+    if (selectedCutFieldMap(row_map) == row_map && selectedCutFieldMap(col_map) == col_map) {
+        sink.forCell(cell, row_map, row_offset, col_map, col_offset, output, rows, cols, matrix, vector);
+    } else if (options_.use_constraints && hasConstraintDistributorForInsert() && constraints_ &&
+               (constraints_->hasConstrainedDofs(rows) || constraints_->hasConstrainedDofs(cols))) {
+        sink.constrained(output, rows, cols, matrix, vector);
+    } else {
+        sink.local(output, rows, cols, matrix, vector);
+    }
 }
 
 void StandardAssembler::ensureResolvedVectorTable(
@@ -4097,6 +4176,7 @@ void StandardAssembler::gatherCellVectorCoefficients(
     const char* error_prefix,
     bool validate_negative_dofs)
 {
+    dof_map = selectedCutFieldMap(dof_map);
     auto resolved = getResolvedCellVectorEntries(cell_id, dof_map, dof_offset, view);
     if (table_owner_ != nullptr && resolved.empty() && view != nullptr) {
         // Worker: an unresolved read may mutate backend caches (FSILS).
@@ -9819,6 +9899,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         initialize();
     }
     ensureCellDofTables(mesh);
+    prepareCutFieldMaps(mesh, cut_context);
 
     if (matrix_view && assemble_matrix && matrix_view->getPhase() == AssemblyPhase::NotStarted) {
         matrix_view->beginAssemblyPhase();
@@ -9864,17 +9945,17 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         col_dof_offset_ = row_dof_offset_;
         col_dof_scope_ = row_dof_scope_;
     }
-    (void)getCellDofTable(mesh, row_dof_map_, row_dof_offset_);
-    (void)getCellDofTable(mesh, col_dof_map_, col_dof_offset_);
+    prepareCutFieldTables(mesh, row_dof_map_, row_dof_offset_);
+    prepareCutFieldTables(mesh, col_dof_map_, col_dof_offset_);
     for (const auto& access : field_solution_access_) {
         if (access.dof_map != nullptr &&
             access.dof_map->getNumCells() == mesh.numCells()) {
-            (void)getCellDofTable(mesh, access.dof_map, access.dof_offset);
+            prepareCutFieldTables(mesh, access.dof_map, access.dof_offset);
         }
     }
     ensureFieldAccessPlans(mesh);
     ensureResolvedVectorTables(mesh);
-    if (assemble_matrix && matrix_view &&
+    if (!hasCutFieldMaps(row_dof_map_, col_dof_map_) && assemble_matrix && matrix_view &&
         matrix_view->insertionCapabilities().resolved_matrix_entries) {
         ensureResolvedMatrixTable(mesh, row_dof_map_, row_dof_offset_,
                                   col_dof_map_, col_dof_offset_, matrix_view);
@@ -9973,6 +10054,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         }
 
         stage_start = cut_now();
+        const ScopedCutFieldSource field_source(active_cut_field_source_, rule.provenance.source_stable_id);
         row_dofs = getCellDofsCached(mesh, cell_id, row_dof_map_, row_dof_offset_);
         col_dofs = getCellDofsCached(mesh, cell_id, col_dof_map_, col_dof_offset_);
         cut_dof_time += cut_now() - stage_start;
@@ -10208,11 +10290,10 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         }
 
         stage_start = cut_now();
-        insertLocalForCell(cell_id, row_dof_map_, row_dof_offset_,
-                           col_dof_map_, col_dof_offset_,
-                           kernel_output_, row_dofs, col_dofs,
-                           assemble_matrix ? insert_matrix_view : nullptr,
-                           assemble_vector ? insert_vector_view : nullptr);
+        InsertSink sink(*this);
+        insertCutRule(sink, cell_id, row_dof_map_, row_dof_offset_, col_dof_map_, col_dof_offset_,
+                      kernel_output_, row_dofs, col_dofs, assemble_matrix ? insert_matrix_view : nullptr,
+                      assemble_vector ? insert_vector_view : nullptr);
         cut_insert_time += cut_now() - stage_start;
 
         result.elements_assembled++;
@@ -10452,6 +10533,7 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         initialize();
     }
     ensureCellDofTables(mesh);
+    prepareCutFieldMaps(mesh, cut_context);
 
     for (const auto& t : terms) {
         FE_CHECK_NOT_NULL(t.kernel, "StandardAssembler::assembleCutVolumesFused: kernel");
@@ -10473,19 +10555,19 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         if (!t.kernel->hasCell()) {
             continue;
         }
-        (void)getCellDofTable(mesh, t.row_dof_map, t.row_dof_offset);
-        (void)getCellDofTable(mesh, t.col_dof_map, t.col_dof_offset);
+        prepareCutFieldTables(mesh, t.row_dof_map, t.row_dof_offset);
+        prepareCutFieldTables(mesh, t.col_dof_map, t.col_dof_offset);
     }
     for (const auto& access : field_solution_access_) {
         if (access.dof_map != nullptr &&
             access.dof_map->getNumCells() == mesh.numCells()) {
-            (void)getCellDofTable(mesh, access.dof_map, access.dof_offset);
+            prepareCutFieldTables(mesh, access.dof_map, access.dof_offset);
         }
     }
     ensureFieldAccessPlans(mesh);
     ensureResolvedVectorTables(mesh);
     for (const auto& t : terms) {
-        if (t.assemble_matrix && t.matrix_view &&
+        if (!hasCutFieldMaps(t.row_dof_map, t.col_dof_map) && t.assemble_matrix && t.matrix_view &&
             t.matrix_view->insertionCapabilities().resolved_matrix_entries) {
             ensureResolvedMatrixTable(mesh, t.row_dof_map, t.row_dof_offset,
                                       t.col_dof_map, t.col_dof_offset,
@@ -10666,6 +10748,8 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
             if (!t.kernel->hasCell() || (!t.assemble_matrix && !t.assemble_vector)) {
                 continue;
             }
+            if (hasCutFieldMaps(t.row_dof_map, t.col_dof_map))
+                continue;
             prepareThreadedInsertTables(
                 mesh, t.row_dof_map, t.row_dof_offset, t.col_dof_map, t.col_dof_offset,
                 t.assemble_matrix ? term_scratch[ti].insert_matrix : nullptr,
@@ -10890,6 +10974,7 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
     }
 
     stage_start = cut_now();
+    const ScopedCutFieldSource field_source(active_cut_field_source_, rule.provenance.source_stable_id);
     const auto cell_type = mesh.getCellType(cell_id);
     std::shared_ptr<const quadrature::QuadratureRule> full_cell_rule;
     std::optional<CutVolumeQuadratureRule> cut_rule;
@@ -11174,11 +11259,9 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
         }
 
         stage_start = cut_now();
-        sink.forCell(cell_id, t.row_dof_map, t.row_dof_offset,
-                           t.col_dof_map, t.col_dof_offset,
-                           kernel_output_, ts.row_dofs, ts.col_dofs,
-                           want_matrix ? ts.insert_matrix : nullptr,
-                           want_vector ? ts.insert_vector : nullptr);
+        insertCutRule(sink, cell_id, t.row_dof_map, t.row_dof_offset, t.col_dof_map, t.col_dof_offset,
+                      kernel_output_, ts.row_dofs, ts.col_dofs, want_matrix ? ts.insert_matrix : nullptr,
+                      want_vector ? ts.insert_vector : nullptr);
         cut_insert_time += cut_now() - stage_start;
 
         assembled_rule = true;
@@ -11255,6 +11338,7 @@ AssemblyResult StandardAssembler::assembleCutInterfaces(
         initialize();
     }
     ensureCellDofTables(mesh);
+    prepareCutFieldMaps(mesh, cut_context);
 
     if (matrix_view && assemble_matrix && matrix_view->getPhase() == AssemblyPhase::NotStarted) {
         matrix_view->beginAssemblyPhase();
@@ -11315,17 +11399,17 @@ AssemblyResult StandardAssembler::assembleCutInterfaces(
         col_dof_offset_ = row_dof_offset_;
         col_dof_scope_ = row_dof_scope_;
     }
-    (void)getCellDofTable(mesh, row_dof_map_, row_dof_offset_);
-    (void)getCellDofTable(mesh, col_dof_map_, col_dof_offset_);
+    prepareCutFieldTables(mesh, row_dof_map_, row_dof_offset_);
+    prepareCutFieldTables(mesh, col_dof_map_, col_dof_offset_);
     for (const auto& access : field_solution_access_) {
         if (access.dof_map != nullptr &&
             access.dof_map->getNumCells() == mesh.numCells()) {
-            (void)getCellDofTable(mesh, access.dof_map, access.dof_offset);
+            prepareCutFieldTables(mesh, access.dof_map, access.dof_offset);
         }
     }
     ensureFieldAccessPlans(mesh);
     ensureResolvedVectorTables(mesh);
-    if (assemble_matrix && matrix_view &&
+    if (!hasCutFieldMaps(row_dof_map_, col_dof_map_) && assemble_matrix && matrix_view &&
         matrix_view->insertionCapabilities().resolved_matrix_entries) {
         ensureResolvedMatrixTable(mesh, row_dof_map_, row_dof_offset_,
                                   col_dof_map_, col_dof_offset_, matrix_view);
@@ -11440,9 +11524,10 @@ AssemblyResult StandardAssembler::assembleCutInterfaces(
     }
     if (threaded) {
         ensureThreadedGatherTables(mesh);
-        prepareThreadedInsertTables(mesh, row_dof_map_, row_dof_offset_, col_dof_map_, col_dof_offset_,
-                                    assemble_matrix ? insert_matrix_view : nullptr,
-                                    assemble_vector ? insert_vector_view : nullptr);
+        if (!hasCutFieldMaps(row_dof_map_, col_dof_map_))
+            prepareThreadedInsertTables(mesh, row_dof_map_, row_dof_offset_, col_dof_map_, col_dof_offset_,
+                                        assemble_matrix ? insert_matrix_view : nullptr,
+                                        assemble_vector ? insert_vector_view : nullptr);
         prepareThreadWorkers(n_threads);
         thread_states.resize(static_cast<std::size_t>(n_threads));
         for (int t = 0; t < n_threads; ++t) {
@@ -11548,6 +11633,7 @@ void StandardAssembler::assembleCutInterfaceItem(const CutInterfaceLoop& loop,
         return;
     }
 
+    const ScopedCutFieldSource field_source(active_cut_field_source_, rule.provenance.source_stable_id);
     row_dofs = getCellDofsCached(mesh, cell_id, row_dof_map_, row_dof_offset_);
     col_dofs = getCellDofsCached(mesh, cell_id, col_dof_map_, col_dof_offset_);
 
@@ -11892,17 +11978,13 @@ void StandardAssembler::assembleCutInterfaceItem(const CutInterfaceLoop& loop,
         }
     }
 
-    sink.forCell(cell_id, row_dof_map_, row_dof_offset_,
-                 col_dof_map_, col_dof_offset_,
-                 kernel_output_, row_dofs, col_dofs,
-                       assemble_matrix ? insert_matrix_view : nullptr,
-                       assemble_vector ? insert_vector_view : nullptr);
+    insertCutRule(sink, cell_id, row_dof_map_, row_dof_offset_, col_dof_map_, col_dof_offset_, kernel_output_,
+                  row_dofs, col_dofs, assemble_matrix ? insert_matrix_view : nullptr,
+                  assemble_vector ? insert_vector_view : nullptr);
     if (use_two_sided_kernel && (output_plus.has_matrix || output_plus.has_vector)) {
-        sink.forCell(cell_id, row_dof_map_, row_dof_offset_,
-                     col_dof_map_, col_dof_offset_,
-                     output_plus, row_dofs, col_dofs,
-                           assemble_matrix ? insert_matrix_view : nullptr,
-                           assemble_vector ? insert_vector_view : nullptr);
+        insertCutRule(sink, cell_id, row_dof_map_, row_dof_offset_, col_dof_map_, col_dof_offset_,
+                      output_plus, row_dofs, col_dofs, assemble_matrix ? insert_matrix_view : nullptr,
+                      assemble_vector ? insert_vector_view : nullptr);
     }
     if (use_two_sided_kernel && coupling_mp.has_matrix &&
         assemble_matrix && insert_matrix_view != nullptr) {
@@ -19091,19 +19173,20 @@ void StandardAssembler::populateFieldSolutionData(
         const bool exact_hessians = !mapping_curvature.empty();
         const bool need_gradients = want_gradients || exact_hessians;
 
-	        const auto cell_dofs = getCellDofsFromTable(*access->dof_table, cell_id);
-	        FE_THROW_IF(cell_dofs.size() != static_cast<std::size_t>(n_dofs), FEException,
-	                    "StandardAssembler::populateFieldSolutionData: field DOF count does not match its space DOFs");
+        const auto cell_dofs = fieldDofsForRule(mesh, *access->dof_table, cell_id);
+        FE_THROW_IF(
+            cell_dofs.size() != static_cast<std::size_t>(n_dofs), FEException,
+            "StandardAssembler::populateFieldSolutionData: field DOF count does not match its space DOFs");
 
-	        local_coeffs.resize(cell_dofs.size());
-            if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::PrescribedData) {
-                FE_THROW_IF(access->prescribed_coefficients.empty(), FEException,
-                            "StandardAssembler::populateFieldSolutionData: prescribed coefficients are not populated for field " +
-                                std::to_string(req.field));
-                gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset,
-                                             cell_dofs, nullptr,
-                                             access->prescribed_coefficients, local_coeffs,
-                                             "StandardAssembler::populateFieldSolutionData", false);
+        local_coeffs.resize(cell_dofs.size());
+        if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::PrescribedData) {
+            FE_THROW_IF(access->prescribed_coefficients.empty(), FEException,
+                        "StandardAssembler::populateFieldSolutionData: prescribed coefficients are not "
+                        "populated for field " +
+                            std::to_string(req.field));
+            gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset, cell_dofs, nullptr,
+                                         access->prescribed_coefficients, local_coeffs,
+                                         "StandardAssembler::populateFieldSolutionData", false);
             } else if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::DerivedFromUnknown) {
                 CellCoefficientCache derived_cache;
                 const auto coeffs =
@@ -20145,19 +20228,20 @@ void StandardAssembler::populateFieldSolutionData(
         const bool exact_hessians = !mapping_curvature.empty();
         const bool need_gradients = want_gradients || exact_hessians;
 
-	        const auto cell_dofs = getCellDofsFromTable(*access->dof_table, cell_id);
-	        FE_THROW_IF(cell_dofs.size() != static_cast<std::size_t>(n_dofs), FEException,
-	                    "StandardAssembler::populateFieldSolutionData: field DOF count does not match its space DOFs");
+        const auto cell_dofs = fieldDofsForRule(mesh, *access->dof_table, cell_id);
+        FE_THROW_IF(
+            cell_dofs.size() != static_cast<std::size_t>(n_dofs), FEException,
+            "StandardAssembler::populateFieldSolutionData: field DOF count does not match its space DOFs");
 
-	        local_coeffs.resize(cell_dofs.size());
-            if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::PrescribedData) {
-                FE_THROW_IF(access->prescribed_coefficients.empty(), FEException,
-                            "StandardAssembler::populateFieldSolutionData: prescribed coefficients are not populated for field " +
-                                std::to_string(req.field));
-                gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset,
-                                             cell_dofs, nullptr,
-                                             access->prescribed_coefficients, local_coeffs,
-                                             "StandardAssembler::populateFieldSolutionData", false);
+        local_coeffs.resize(cell_dofs.size());
+        if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::PrescribedData) {
+            FE_THROW_IF(access->prescribed_coefficients.empty(), FEException,
+                        "StandardAssembler::populateFieldSolutionData: prescribed coefficients are not "
+                        "populated for field " +
+                            std::to_string(req.field));
+            gatherCellVectorCoefficients(cell_id, access->dof_map, access->dof_offset, cell_dofs, nullptr,
+                                         access->prescribed_coefficients, local_coeffs,
+                                         "StandardAssembler::populateFieldSolutionData", false);
             } else if (access->coefficient_source == FieldSolutionAccess::CoefficientSource::DerivedFromUnknown) {
                 CellCoefficientCache derived_cache;
                 const auto coeffs =
@@ -21547,7 +21631,7 @@ void StandardAssembler::populateFieldSolutionDataFast(
         const auto n_scalar = recipe.n_scalar_dofs;
 
         // Gather DOF coefficients (direct, no virtual dispatch)
-        const auto cell_dofs = getCellDofsFromTable(*recipe.access->dof_table, cell_id);
+        const auto cell_dofs = fieldDofsForRule(mesh, *recipe.access->dof_table, cell_id);
         const auto local_coeffs =
             (coefficient_cache != nullptr)
                 ? gatherCachedCellFieldCoefficients(
@@ -21847,8 +21931,7 @@ void StandardAssembler::populateFieldSolutionDataFast(
                     }
 
                     const auto n_scalar = recipe.n_scalar_dofs;
-                    const auto cell_dofs = getCellDofsFromTable(
-                        *recipe.access->dof_table, cell_id);
+                    const auto cell_dofs = fieldDofsForRule(mesh, *recipe.access->dof_table, cell_id);
                     const auto prev_coeff_span =
                         (coefficient_cache != nullptr)
                             ? gatherCachedCellVectorCoefficients(

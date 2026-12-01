@@ -799,6 +799,7 @@ set(FE_ASSEMBLY_HEADERS
     Assembly/ContactPairContext.h
     Assembly/CutDomainAssembler.h
     Assembly/CutIntegrationContext.h
+    Assembly/CutFieldDofMaps.h
     Assembly/CutVolumeEpochCache.h
     Assembly/BackgroundEntityMeasures.h
     Assembly/BatchedProjection.h
@@ -1161,6 +1162,9 @@ set(FE_SYSTEMS_HEADERS
     Systems/SurfaceContactKernel.h
     Systems/SystemAssembly.h
     Systems/SystemCollectives.h
+    Dofs/PlanarMaterialP1Layout.h
+    Systems/PlanarMaterialP1Field.h
+    Systems/PlanarMaterialP1Projection.h
     Systems/SystemSetup.h
     Systems/SystemState.h
     Systems/TimeIntegrator.h
@@ -1211,7 +1215,10 @@ set(FE_SYSTEMS_SOURCES
     Systems/SurfaceContactKernel.cpp
     Systems/SystemAssembly.cpp
     Systems/SystemCollectives.cpp
+    Dofs/PlanarMaterialP1Layout.cpp
+    Systems/PlanarMaterialP1Field.cpp
     Systems/PlanarMaterialTransport.cpp
+    Systems/PlanarMaterialP1Projection.cpp
     Systems/SystemSetup.cpp
     Systems/TimeIntegrator.cpp
     Systems/BoundaryReductionService.cpp
@@ -2509,7 +2516,6 @@ if(FE_BUILD_TESTS)
         Tests/Unit/Geometry/test_GeneratedActiveBoundaryDomain.cpp
         Tests/Unit/Geometry/test_GeneratedInterfaceBoundaryIntersectionDomain.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceBuilder.cpp
-        Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDiagnostics.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDomain.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceGeometryWriter.cpp
@@ -2527,6 +2533,13 @@ if(FE_BUILD_TESTS)
         Tests/Unit/Geometry/test_NearestPointIndex.cpp
         Tests/Unit/Geometry/test_main.cpp
     )
+    if(FE_ENABLE_ASSEMBLY)
+        list(APPEND FE_GEOMETRY_TEST_SOURCES
+            Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
+            Tests/Unit/Geometry/test_PlanarMaterialP1Layout.cpp
+            Tests/Unit/Geometry/test_PlanarMaterialP1Projection.cpp
+        )
+    endif()
     add_executable(test_fe_geometry ${FE_GEOMETRY_TEST_SOURCES})
     _svmp_fe_target_enable_warnings(test_fe_geometry)
     target_link_libraries(test_fe_geometry
@@ -3261,6 +3274,10 @@ if(FE_BUILD_TESTS)
         file(GLOB FE_LEVELSET_MPI_TEST_SOURCES
             Tests/Unit/LevelSet/test_*MPI*.cpp
         )
+        if(NOT FE_ENABLE_ASSEMBLY)
+            list(FILTER FE_LEVELSET_MPI_TEST_SOURCES EXCLUDE
+                REGEX "test_PlanarMaterial(Cut|P1Layout|P1Projection)MPI\\.cpp$")
+        endif()
         if(NOT FE_WITH_MESH)
             list(FILTER FE_LEVELSET_MPI_TEST_SOURCES EXCLUDE
                 REGEX "test_LevelSetPdeVelocityExtensionMPI\\.cpp$")

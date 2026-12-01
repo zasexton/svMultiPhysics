@@ -47,6 +47,7 @@
 namespace svmp {
 namespace FE {
 namespace assembly {
+class CutFieldDofMaps;
 
 struct CutCellAssemblyMetadata {
     MeshIndex cell = static_cast<MeshIndex>(-1);
@@ -385,6 +386,16 @@ struct CutFacetSetHandle {
 
 class CutIntegrationContext {
 public:
+  /// Install field maps for the rules in this frozen integration context.
+  void setFieldDofMaps(std::shared_ptr<const CutFieldDofMaps> maps)
+  {
+      field_dof_maps_ = std::move(maps);
+      markModified();
+  }
+  [[nodiscard]] const std::shared_ptr<const CutFieldDofMaps>& fieldDofMaps() const noexcept
+  {
+      return field_dof_maps_;
+  }
     [[nodiscard]] static constexpr Real maxCutCellStabilizationScale() noexcept {
         return Real{1.0e3};
     }
@@ -411,6 +422,7 @@ public:
     }
 
     void clear() {
+        field_dof_maps_.reset();
         metadata_.clear();
         volume_rules_.clear();
         interface_rules_.clear();
@@ -3892,6 +3904,7 @@ private:
     std::uint64_t content_revision_{0u};
     std::uint64_t snapshot_validation_epoch_{1u};
     SnapshotCurrencyMemo snapshot_currency_memo_{};
+    std::shared_ptr<const CutFieldDofMaps> field_dof_maps_;
 };
 
 } // namespace assembly

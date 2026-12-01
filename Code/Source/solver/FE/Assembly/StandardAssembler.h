@@ -116,6 +116,7 @@ namespace quadrature {
 }
 
 namespace assembly {
+class CutFieldDofMaps;
 
 /**
  * @brief Traditional element-by-element assembler
@@ -1958,6 +1959,18 @@ private:
 
     // populateFieldSolutionDataFast() scratch (serial callers only).
     std::vector<const CachedFieldRecipe*> scratch_matched_field_recipes_;
+    std::shared_ptr<const CutFieldDofMaps> cut_field_maps_;
+    std::optional<std::uint64_t> active_cut_field_source_;
+    [[nodiscard]] bool hasCutFieldMaps(const dofs::DofMap* row, const dofs::DofMap* col) const;
+    void prepareCutFieldMaps(const IMeshAccess& mesh, const CutIntegrationContext& context);
+    void prepareCutFieldTables(const IMeshAccess& mesh, const dofs::DofMap* field, GlobalIndex offset);
+    [[nodiscard]] const dofs::DofMap* selectedCutFieldMap(const dofs::DofMap* field) const;
+    [[nodiscard]] std::span<const GlobalIndex> fieldDofsForRule(const IMeshAccess& mesh,
+                                                                const CellDofTable& table, GlobalIndex cell);
+    void insertCutRule(InsertSink& sink, GlobalIndex cell, const dofs::DofMap* row_map,
+                       GlobalIndex row_offset, const dofs::DofMap* col_map, GlobalIndex col_offset,
+                       const KernelOutput& output, std::span<const GlobalIndex> rows,
+                       std::span<const GlobalIndex> cols, GlobalSystemView* matrix, GlobalSystemView* vector);
 };
 
 // ============================================================================

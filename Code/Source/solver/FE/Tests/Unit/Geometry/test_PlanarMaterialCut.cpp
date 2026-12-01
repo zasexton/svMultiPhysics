@@ -5,7 +5,10 @@
 #include <gtest/gtest.h>
 
 #include "Assembly/CutIntegrationContext.h"
+#include "Assembly/CutFieldDofMaps.h"
 #include "Assembly/FunctionalAssembler.h"
+#include "Assembly/StandardAssembler.h"
+#include "Assembly/TimeIntegrationContext.h"
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #include "Mesh/Mesh.h"
@@ -127,6 +130,153 @@ TEST(PlanarMaterialCut, PointContactKeepsTwoRegionsAndACommonEdgeJoinsThem)
     ASSERT_EQ(joined.overlaps.size(), 2u);
     EXPECT_EQ(joined.overlaps[0].target_region, joined.overlaps[1].target_region);
     EXPECT_NE(joined.overlaps[0].source_region, joined.overlaps[1].source_region);
+}
+
+TEST(PlanarMaterialCut, StandardFunctionalAssemblyGathersEachConnectedPartsOwnField)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto moving = material({{{.0625, .125, 0}, {.3125, .125, 0}, {.0625, .375, 0}}}, 11);
+    const auto resting = material({{{.5, .125, 0}, {.75, .125, 0}, {.5, .375, 0}}}, 12);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, std::array{moving, resting});
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    FE::assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(snapshot);
+    auto base_storage = std::make_shared<FE::dofs::DofMap>(1, 6, 3);
+    auto& base = *base_storage;
+    base.setCellDofs(0, std::array<FE::GlobalIndex, 3>{0, 1, 2});
+    base.finalize();
+    std::vector<FE::assembly::CutFieldDofLayer> layers;
+    for (const auto& region : cut.domain.volumeRegions()) {
+        if (region.side != Side::Negative)
+            continue;
+        auto map = std::make_shared<FE::dofs::DofMap>(1, 6, 3);
+        const FE::GlobalIndex first = region.centroid[0] < .4 ? 0 : 3;
+        map->setCellDofs(0, std::array<FE::GlobalIndex, 3>{first, first + 1, first + 2});
+        map->finalize();
+        auto& layer = layers.emplace_back(FE::assembly::CutFieldDofLayer{map, {region.stable_id}});
+        for (const auto& face : cut.domain.fragments())
+            if (face.volume_incidence->negative == region.stable_id)
+                layer.rule_sources.push_back(face.stable_id);
+    }
+    auto maps = std::make_shared<FE::assembly::CutFieldDofMaps>();
+    maps->addField(base_storage, std::move(layers));
+    context.setFieldDofMaps(maps);
+    FE::spaces::H1Space space(FE::ElementType::Triangle3, 1);
+    FE::assembly::FunctionalAssembler assembler;
+    assembler.setMesh(mesh);
+    assembler.setSpace(space);
+    assembler.setDofMap(base);
+    assembler.setPrimaryField(0);
+    assembler.registerFieldBinding({.field = 0, .space = &space, .dof_map = &base});
+    assembler.setSolution(std::array<FE::Real, 6>{3, 3, 3, 0, 0, 0});
+    const auto field = FE::forms::FormExpr::discreteField(0, space, "T");
+    const auto marker = request().interface_marker;
+    const std::vector<FE::forms::FormExpr> forms{field.dCutVolume(marker, FE::forms::CutVolumeSide::Negative),
+                                                 field.dI(marker)};
+    const auto values = FE::systems::evaluateFunctionalForms(assembler, forms, &context,
+                                                             FE::systems::CollectiveCommunicator{});
+    ASSERT_EQ(values.size(), 2u);
+    EXPECT_NEAR(values[0].value, 3. / 32, 1e-14);
+    EXPECT_NEAR(values[1].value, 3 * (.5 + std::sqrt(.125)), 1e-14);
+    class Mass final : public FE::assembly::AssemblyKernel
+    {
+      public:
+        FE::assembly::RequiredData getRequiredData() const override
+        {
+            return FE::assembly::RequiredData::Standard | FE::assembly::RequiredData::SolutionValues;
+        }
+        void computeCell(const FE::assembly::AssemblyContext& ctx, FE::assembly::KernelOutput& out) override
+        {
+            for (FE::LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q)
+                for (FE::LocalIndex i = 0; i < 3; ++i) {
+                    const double w = ctx.integrationWeight(q) * ctx.basisValue(i, q);
+                    out.local_vector[i] += w * (ctx.solutionValue(q) - ctx.previousSolutionValue(q));
+                    for (FE::LocalIndex j = 0; j < 3; ++j)
+                        out.local_matrix[3 * i + j] += w * ctx.trialBasisValue(j, q);
+                }
+        }
+    } mass;
+    constexpr FE::GlobalIndex row_offset = 1, col_offset = 7, n = 13;
+    std::vector<FE::Real> coefficients(n, 0.), history(n, 0.), expected_matrix(n * n, 0.),
+        expected_vector(n, 0.);
+    std::fill_n(coefficients.begin() + col_offset, 3, 3.);
+    std::fill_n(history.begin() + col_offset, 3, 1.);
+    std::fill_n(history.begin() + col_offset + 3, 3, -2.);
+    history[col_offset + 5] = -5.;
+    for (const auto& overlap : cut.overlaps) {
+        const auto block = I::planarMaterialP1Transfer(overlap, 2);
+        const std::size_t first = overlap.source_region == moving.source_region ? 0u : 3u;
+        for (std::size_t i = 0; i < 3; ++i)
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto row = row_offset + first + i, col = col_offset + first + j;
+                expected_matrix[row * n + col] += block.receiving_mass[3 * i + j];
+                expected_vector[row] += block.receiving_mass[3 * i + j] * (coefficients[col] - history[col]);
+            }
+    }
+    // Split each integration rule into equal pieces to exercise ordered threaded insertion.
+    FE::assembly::CutIntegrationContext many_rules;
+    many_rules.setFieldDofMaps(maps);
+    constexpr int subdivisions = 40;
+    for (auto rule : cut.domain.volumeQuadratureRules()) {
+        if (rule.side != Side::Negative)
+            continue;
+        for (auto& point : rule.points)
+            point.weight /= subdivisions;
+        FE::assembly::CutCellAssemblyMetadata metadata;
+        metadata.parent_entity = rule.provenance.parent_entity;
+        for (int j = 0; j < subdivisions; ++j)
+            many_rules.addVolumeRule(metadata, rule);
+    }
+    class FieldView final : public FE::assembly::DenseSystemView
+    {
+      public:
+        using DenseSystemView::DenseSystemView;
+        const void* vectorLayoutHandle() const noexcept override
+        {
+            return this;
+        }
+    };
+    FieldView current_view(n), history_view(n);
+    std::copy(coefficients.begin(), coefficients.end(), current_view.vectorDataMutable().begin());
+    std::copy(history.begin(), history.end(), history_view.vectorDataMutable().begin());
+    FE::assembly::TimeIntegrationContext time;
+    time.dt1 = FE::assembly::TimeDerivativeStencil{1, {1., -1.}};
+    for (int mode : {0, 1, 2}) {
+        const bool fused = mode != 0;
+        const bool threaded = mode == 2;
+        SCOPED_TRACE(fused);
+        SCOPED_TRACE(threaded);
+        FE::assembly::AssemblyOptions options;
+        options.num_threads = threaded ? 2 : 1;
+        FE::assembly::StandardAssembler native(options);
+        native.setRowDofMap(base, row_offset);
+        native.setColDofMap(base, col_offset);
+        native.setTimeIntegrationContext(&time);
+        native.setCurrentSolutionView(&current_view);
+        native.setPreviousSolutionView(&history_view);
+        FE::assembly::DenseSystemView out(n);
+        out.zero();
+        const FE::assembly::FusedCellTerm term{.test_space = &space,
+                                               .trial_space = &space,
+                                               .kernel = &mass,
+                                               .row_dof_map = &base,
+                                               .col_dof_map = &base,
+                                               .row_dof_offset = row_offset,
+                                               .col_dof_offset = col_offset,
+                                               .matrix_view = &out,
+                                               .vector_view = &out,
+                                               .assemble_matrix = true,
+                                               .assemble_vector = true};
+        const auto assembled = fused ? native.assembleCutVolumesFused(mesh, threaded ? many_rules : context,
+                                                                      marker, Side::Negative, {&term, 1})
+                                     : native.assembleCutVolumes(mesh, context, marker, Side::Negative, space,
+                                                                 space, mass, &out, &out, true, true);
+        ASSERT_TRUE(assembled.success) << assembled.error_message;
+        for (std::size_t i = 0; i < expected_matrix.size(); ++i)
+            EXPECT_NEAR(out.matrixData()[i], expected_matrix[i], 1e-14);
+        for (std::size_t i = 0; i < expected_vector.size(); ++i)
+            EXPECT_NEAR(out.vectorData()[i], expected_vector[i], 1e-14);
+    }
 }
 
 TEST(PlanarMaterialCut, TracesTheAcceptedRegionAtEachVertexAndRetainsItsBoundaryIdentity)
