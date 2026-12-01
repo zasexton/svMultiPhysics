@@ -1161,6 +1161,7 @@ set(FE_SYSTEMS_HEADERS
     Systems/SurfaceContactKernel.h
     Systems/SystemAssembly.h
     Systems/SystemCollectives.h
+    Dofs/PlanarMaterialP1Layout.h
     Systems/SystemSetup.h
     Systems/SystemState.h
     Systems/TimeIntegrator.h
@@ -1211,6 +1212,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/SurfaceContactKernel.cpp
     Systems/SystemAssembly.cpp
     Systems/SystemCollectives.cpp
+    Dofs/PlanarMaterialP1Layout.cpp
     Systems/PlanarMaterialTransport.cpp
     Systems/SystemSetup.cpp
     Systems/TimeIntegrator.cpp
@@ -2510,6 +2512,7 @@ if(FE_BUILD_TESTS)
         Tests/Unit/Geometry/test_GeneratedInterfaceBoundaryIntersectionDomain.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceBuilder.cpp
         Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
+        Tests/Unit/Geometry/test_PlanarMaterialP1Layout.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDiagnostics.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDomain.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceGeometryWriter.cpp

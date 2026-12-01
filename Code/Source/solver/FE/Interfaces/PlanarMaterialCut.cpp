@@ -696,6 +696,32 @@ void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, 
     }
 }
 
+// Order disconnected portions geometrically so their within-parent ordinals do
+// not follow incoming simplex IDs, which include the accepted value revision.
+// At the leftmost x, compare the lowest y and the lower boundary slope just
+// to its right. Components with the same extreme point have disjoint wedges.
+using RegionOrder = std::tuple<Rational, Rational, Rational>;
+RegionOrder regionOrder(const std::vector<std::size_t>& group, const std::vector<Piece>& pieces,
+                        const Triangle& physical)
+{
+    std::optional<RegionOrder> least;
+    for (auto piece : group) {
+        const auto& polygon = pieces[piece].polygon;
+        for (std::size_t i = 0; i < polygon.size(); ++i) {
+            auto a = affinePoint(physical, polygon[i]);
+            auto b = affinePoint(physical, polygon[(i + 1) % polygon.size()]);
+            if (a.x == b.x)
+                continue;
+            if (b.x < a.x)
+                std::swap(a, b);
+            RegionOrder candidate{a.x, a.y, (b.y - a.y) / (b.x - a.x)};
+            if (!least || candidate < *least)
+                least = std::move(candidate);
+        }
+    }
+    return least.value();
+}
+
 void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::vector<Piece>& pieces,
                    Side side, std::uint64_t topology, const quadrature::QuadratureRule& rule,
                    std::vector<std::uint64_t>& region_ids)
@@ -703,7 +729,19 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
     const auto& req = result.domain.request();
     LocalIndex number = 0;
     region_ids.resize(pieces.size());
-    for (const auto& group : components(pieces)) {
+    auto groups = components(pieces);
+    if (side == Side::Negative && groups.size() > 1) {
+        std::map<RegionOrder, std::vector<std::size_t>> sorted;
+        for (auto& group : groups) {
+            auto key = regionOrder(group, pieces, parent.physical);
+            if (!sorted.emplace(std::move(key), std::move(group)).second)
+                throw std::logic_error("ambiguous planar material region boundary");
+        }
+        groups.clear();
+        for (auto& entry : sorted)
+            groups.push_back(std::move(entry.second));
+    }
+    for (const auto& group : groups) {
         CutInterfaceVolumeRegion region;
         region.side = side;
         region.interface_marker = req.interface_marker;
@@ -879,6 +917,63 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 struct PlanarMaterialCut::Storage {
     RepresentedDomain cells;
 };
+
+std::vector<PlanarMaterialFacetInterval>
+PlanarMaterialCut::negativeFacetIntervals(MeshIndex parent, LocalIndex facet, bool reversed) const
+{
+    if (facet >= 3)
+        throw std::out_of_range("invalid planar material triangle facet");
+    const auto& cell = geometry_->cells.at(parent);
+    const auto& a = reference[reversed ? (facet + 1) % 3 : facet];
+    const auto& b = reference[reversed ? facet : (facet + 1) % 3];
+    std::map<std::uint64_t, std::vector<Interval>> intervals;
+    for (std::size_t j = 0; j < cell.material.size(); ++j) {
+        const auto& p = cell.material[j];
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            const auto& c = p[i];
+            const auto& d = p[(i + 1) % p.size()];
+            if ((parentFacetMask(c) & parentFacetMask(d) & (1u << facet)) == 0)
+                continue;
+            if (auto overlap = sharedInterval(a, b, c, d))
+                intervals[cell.regions[j]].push_back(std::move(*overlap));
+        }
+    }
+    std::vector<PlanarMaterialFacetInterval> result;
+    for (auto& [region, parts] : intervals) {
+        std::sort(parts.begin(), parts.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        for (std::size_t i = 0; i < parts.size();) {
+            auto merged = parts[i++];
+            while (i < parts.size() && parts[i].first <= merged.last)
+                merged.last = std::max(merged.last, parts[i++].last);
+            auto& interval = result.emplace_back();
+            interval.volume_region = region;
+            for (const auto& x : {merged.first, merged.last}) {
+                packInteger(interval.endpoint_words, numerator(x));
+                packInteger(interval.endpoint_words, denominator(x));
+            }
+        }
+    }
+    return result;
+}
+
+bool PlanarMaterialFacetInterval::sharesPositiveLength(const PlanarMaterialFacetInterval& other) const
+{
+    const auto decode = [](std::span<const std::uint64_t> words) {
+        const auto read = [&] {
+            const auto num = readInteger(words);
+            const auto den = readInteger(words);
+            if (den <= 0)
+                throw std::invalid_argument("invalid planar material facet denominator");
+            return Rational(num, den);
+        };
+        const Interval interval{read(), read()};
+        if (!words.empty() || interval.first < 0 || interval.last > 1 || interval.first >= interval.last)
+            throw std::invalid_argument("invalid planar material facet interval");
+        return interval;
+    };
+    const auto a = decode(endpoint_words), b = decode(other.endpoint_words);
+    return a.first < b.last && b.first < a.last;
+}
 
 std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
 {

@@ -80,6 +80,16 @@ using PlanarMaterialPositionMap = std::function<std::array<Real, 3>(
 using PlanarMaterialP1Displacement =
     std::function<PlanarTriangleCoordinates(const CutInterfaceVolumeRegion&)>;
 
+/// A positive-length wet interval in an oriented background edge chart.
+struct PlanarMaterialFacetInterval {
+    std::uint64_t volume_region{0};
+    /// Lossless endpoint representation for exchanging incidences between owners.
+    std::vector<std::uint64_t> endpoint_words;
+    bool operator==(const PlanarMaterialFacetInterval&) const = default;
+    /// Compare intervals expressed in the same orientation of the same mesh edge.
+    [[nodiscard]] bool sharesPositiveLength(const PlanarMaterialFacetInterval& other) const;
+};
+
 class PlanarMaterialCut
 {
   public:
@@ -91,6 +101,11 @@ class PlanarMaterialCut
     /// Material edge identity in domain.fragments() order. Multiple receiving
     /// parents or exposed intervals may refer to the same incoming edge.
     std::vector<std::uint64_t> interface_edges;
+
+    /// Exact wet intervals along Triangle3 edge facet -> (facet+1)%3.
+    /// Set reversed to express both incident cells in a common edge orientation.
+    [[nodiscard]] std::vector<PlanarMaterialFacetInterval>
+    negativeFacetIntervals(MeshIndex parent, LocalIndex facet, bool reversed) const;
 
     /// Trace from the retained cut, with its common physical vertices and exact face incidences.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> mapVertices(const assembly::IMeshAccess& mesh,
