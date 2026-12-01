@@ -21,6 +21,7 @@
 #include "Assembly/AssemblerSelection.h"
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/CutFieldDofMaps.h"
+#include "Constraints/BoundaryFieldTrace.h"
 #include "Assembly/MatrixFreeAssembler.h"
 
 #include "Basis/BasisCache.h"
@@ -1224,6 +1225,33 @@ void hashConsistencySpan(std::uint64_t& hash, std::span<const T> values)
     std::vector<int> result(markers.begin(), markers.end());
     std::sort(result.begin(), result.end());
     return result;
+}
+
+// Each positive wet interval has its own P1 field trace. A dry facet
+// contributes no natural-boundary evidence, even if its parent is wet.
+[[nodiscard]] std::vector<GlobalIndex> materialBoundaryDofs(
+    const assembly::IMeshAccess& mesh, const assembly::CutFieldDofMaps& maps,
+    const dofs::DofMap& field, const spaces::FunctionSpace& space, int marker)
+{
+    const auto& scalar = constraints::detail::scalarBoundarySpace(space);
+    constraints::detail::BoundaryFieldTraces restrictions;
+    std::vector<GlobalIndex> rows;
+    mesh.forEachBoundaryFace(marker, [&](GlobalIndex face, GlobalIndex cell) {
+        const auto facet = mesh.getLocalFaceIndex(face, cell);
+        const auto& restriction = restrictions.get(scalar, mesh.getCellType(cell));
+        const auto indices = restriction.face_dofs(facet);
+        constraints::detail::visitBoundaryFieldTraces(&maps, field, mesh.getCellGlobalId(cell), facet, nullptr,
+            [&](const dofs::DofMap& layer, const dofs::LinearEdgeTrace*, const constraints::detail::BoundaryRules*) {
+                const auto dofs = layer.getCellDofs(cell);
+                const auto n = scalar.dofs_per_element();
+                if (dofs.size() != space.value_dimension() * n)
+                    throw std::invalid_argument("natural-boundary evidence has an invalid material P1 trace");
+                for (int c = 0; c < space.value_dimension(); ++c)
+                    for (const auto node : indices)
+                        rows.push_back(dofs[c * n + node]);
+            });
+    });
+    return rows;
 }
 
 [[nodiscard]] std::vector<GlobalIndex> boundaryDofsByMarkerFromMeshAccess(
@@ -4525,29 +4553,35 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                             continue;
                         }
                         const GlobalIndex v_offset = field_dof_offsets_[v_idx];
-                        const GlobalIndex v_end    = v_offset + field_dof_handlers_[v_idx].getNumDofs();
 
                         for (const int marker : all_markers) {
-                            // Get all DOFs on this marker (combined DOF numbering).
+                            // A material field has no volume entity map. Its positive
+                            // edge traces supply the rows; regular combined fields
+                            // keep the original entity associations and numbering.
+                            const bool combined = dof_handler_.getEntityDofMap() != nullptr;
+                            const auto& handler = combined ? dof_handler_ : field_dof_handlers_[v_idx];
                             std::vector<GlobalIndex> marker_dofs;
+                            if (!combined && cut_maps && cut_maps->edgeTopology(&handler.getDofMap())) {
+                                marker_dofs = materialBoundaryDofs(meshAccess(), *cut_maps, handler.getDofMap(),
+                                                                 space, marker);
+                            } else {
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
-                            if (mesh_) {
-                                marker_dofs =
-                                    constraints::boundaryDofsByMarker(*mesh_, dof_handler_, marker);
-                            } else
+                                if (mesh_) {
+                                    marker_dofs = constraints::boundaryDofsByMarker(*mesh_, handler, marker);
+                                } else
 #endif
-                            {
-                                marker_dofs = boundaryDofsByMarkerFromMeshAccess(
-                                    meshAccess(), dof_handler_, marker);
+                                {
+                                    marker_dofs = boundaryDofsByMarkerFromMeshAccess(meshAccess(), handler, marker);
+                                }
                             }
-
-                            // Filter to DOFs belonging to field V.
+                            const auto end = v_offset + field_dof_handlers_[v_idx].getNumDofs();
                             bool has_unconstrained_v_dof = false;
                             bool has_any_v_dof = false;
-                            for (const auto d : marker_dofs) {
-                                if (d >= v_offset && d < v_end) {
+                            for (const auto local : marker_dofs) {
+                                const auto row = combined ? local : v_offset + local;
+                                if (row >= v_offset && row < end) {
                                     has_any_v_dof = true;
-                                    if (!affine_constraints_.isConstrained(d)) {
+                                    if (!affine_constraints_.isConstrained(row)) {
                                         has_unconstrained_v_dof = true;
                                         break;
                                     }

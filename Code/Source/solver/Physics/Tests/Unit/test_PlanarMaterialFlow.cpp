@@ -45,6 +45,13 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
         base->finalize();
         mesh = create_mesh(base);
     }
+    constexpr int vertical_wall = 7;
+    for (index_t face = 0; face < static_cast<index_t>(mesh->n_faces()); ++face) {
+        const auto [vertices, n] = mesh->face_vertices_span(face);
+        if (n == 2 && mesh->get_vertex_coords(vertices[0])[0] == 0. &&
+                      mesh->get_vertex_coords(vertices[1])[0] == 0.)
+            mesh->set_boundary_label(face, vertical_wall);
+    }
     FE::systems::FESystem system(mesh);
     const auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
     const auto vector = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
@@ -54,6 +61,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
             .domain_id="drops", .interface_marker=marker});
     (void)geometry.side(FE::forms::CutVolumeSide::Negative);
     ns::IncompressibleNavierStokesVMSOptions physics;
+    physics.velocity_dirichlet.push_back({.boundary_marker=vertical_wall, .active_components={true,false,false}});
     physics.density = 1.1;
     physics.viscosity = .02;
     // A rigid rotation has zero viscous stress. With w equal to each
