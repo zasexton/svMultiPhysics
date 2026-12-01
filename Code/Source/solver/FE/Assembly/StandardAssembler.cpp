@@ -272,6 +272,25 @@ void mixCutVolumeBasisCacheHash(std::uint64_t& h, Real value) noexcept
     mixCutVolumeBasisCacheHash(h, bits);
 }
 
+// The frozen material chart supplies only these two moving-domain terminals.
+[[nodiscard]] RequiredData fittedMotionRequirements(RequiredData required, bool material_trajectory)
+{
+    constexpr auto supplied = RequiredData::MeshVelocity | RequiredData::MeshVelocityGradient;
+    return material_trajectory ? static_cast<RequiredData>(
+        static_cast<std::uint64_t>(required) & ~static_cast<std::uint64_t>(supplied)) : required;
+}
+
+void populateMaterialVelocity(AssemblyContext& context, RequiredData required,
+                              const CutVolumeMaterialTrajectory* trajectory)
+{
+    if (trajectory) {
+        if (hasFlag(required, RequiredData::MeshVelocity))
+            context.setMeshVelocities(trajectory->velocities);
+        if (hasFlag(required, RequiredData::MeshVelocityGradient))
+            context.setMeshVelocityJacobians(trajectory->velocity_gradients);
+    }
+}
+
 [[nodiscard]] std::uint64_t cutVolumeBasisContextSignature(
     const CutIntegrationContext& cut_context)
 {
@@ -285,7 +304,16 @@ void mixCutVolumeBasisCacheHash(std::uint64_t& h, Real value) noexcept
         static_cast<std::uint64_t>(cut_context.generatedPrunedVolumeRuleCount()));
     mixCutVolumeBasisCacheHash(h, cut_context.generatedPrunedVolumeMeasure());
     for (std::size_t i = 0; i < rules.size(); ++i) {
-        const auto& rule = rules[i];
+        const auto* trajectory = cut_context.materialTrajectory(i);
+        const auto& rule = trajectory ? trajectory->rule : rules[i];
+        // Material fan points can move without changing the outer wet region.
+        if (trajectory) {
+            for (const auto& p : rule.points) {
+                for (const auto x : p.parent_coordinate)
+                    mixCutVolumeBasisCacheHash(h, x);
+                mixCutVolumeBasisCacheHash(h, p.weight);
+            }
+        }
         mixCutVolumeBasisCacheHash(h, static_cast<std::uint64_t>(i));
         mixCutVolumeBasisCacheHash(h, static_cast<std::uint64_t>(rule.kind));
         mixCutVolumeBasisCacheHash(h, static_cast<std::uint64_t>(rule.side));
@@ -494,11 +522,12 @@ void requireCutVolumeRuleOrder(const quadrature::QuadratureRule& active_rule,
 }
 
 [[nodiscard]] LocalIndex selectedVolumeRuleReserveCount(
-    const std::vector<geometry::CutQuadratureRule>& rules,
+    const CutIntegrationContext& context,
     std::span<const std::size_t> indexed_rule_indices,
     int interface_marker,
     geometry::CutIntegrationSide side)
 {
+    const auto& rules = context.volumeRules();
     std::size_t max_qpts = 1u;
     const auto include_rule = [&](const geometry::CutQuadratureRule& rule) {
         if (rule.kind != geometry::CutQuadratureKind::Volume ||
@@ -512,7 +541,8 @@ void requireCutVolumeRuleOrder(const quadrature::QuadratureRule& active_rule,
     if (!indexed_rule_indices.empty()) {
         for (const auto rule_index : indexed_rule_indices) {
             if (rule_index < rules.size()) {
-                include_rule(rules[rule_index]);
+                const auto* trajectory = context.materialTrajectory(rule_index);
+                include_rule(trajectory ? trajectory->rule : rules[rule_index]);
             }
         }
     } else {
@@ -2153,13 +2183,25 @@ private:
 
 } // namespace
 
+// A cut volume or surface selects one region. An interior face can select
+// a different region in each of its two parent cells.
+struct CutFieldSources {
+    std::uint64_t first{};
+    GlobalIndex second_cell{INVALID_GLOBAL_INDEX};
+    std::uint64_t second{};
+};
+
 namespace
 {
 class ScopedCutFieldSource
 {
   public:
-    ScopedCutFieldSource(std::optional<std::uint64_t>& current, std::uint64_t source)
-        : current_(current), saved_(std::exchange(current, source))
+    ScopedCutFieldSource(const CutFieldSources*& current, std::uint64_t source)
+        : single_{source}, current_(current), saved_(std::exchange(current, &single_))
+    {
+    }
+    ScopedCutFieldSource(const CutFieldSources*& current, const CutFieldSources* sources)
+        : current_(current), saved_(std::exchange(current, sources))
     {
     }
     ~ScopedCutFieldSource()
@@ -2169,8 +2211,9 @@ class ScopedCutFieldSource
     ScopedCutFieldSource(const ScopedCutFieldSource&) = delete;
 
   private:
-    std::optional<std::uint64_t>& current_;
-    std::optional<std::uint64_t> saved_;
+    CutFieldSources single_;
+    const CutFieldSources*& current_;
+    const CutFieldSources* saved_;
 };
 } // namespace
 
@@ -3673,7 +3716,7 @@ std::span<const GlobalIndex> StandardAssembler::getCellDofsCached(
     const dofs::DofMap* dof_map,
     GlobalIndex dof_offset)
 {
-    const auto& table = getCellDofTable(mesh, selectedCutFieldMap(dof_map), dof_offset);
+    const auto& table = getCellDofTable(mesh, selectedCutFieldMap(dof_map, cell_id), dof_offset);
     FE_THROW_IF(cell_id < 0 || cell_id >= tableOwner().cached_cell_dof_count_, FEException,
                 "StandardAssembler::getCellDofsCached: cell_id out of range");
     const auto begin = static_cast<std::size_t>(table.cell_offsets[static_cast<std::size_t>(cell_id)]);
@@ -3692,29 +3735,33 @@ std::span<const GlobalIndex> StandardAssembler::getCellDofsFromTable(
     return std::span<const GlobalIndex>(table.dofs.data() + begin, end - begin);
 }
 
-const dofs::DofMap* StandardAssembler::selectedCutFieldMap(const dofs::DofMap* field) const
+const dofs::DofMap* StandardAssembler::selectedCutFieldMap(const dofs::DofMap* field, GlobalIndex cell) const
 {
     const auto& maps = tableOwner().cut_field_maps_;
-    return active_cut_field_source_ && maps ? maps->select(field, *active_cut_field_source_) : field;
+    if (!active_cut_field_source_ || !maps)
+        return field;
+    const auto& sources = *active_cut_field_source_;
+    return maps->select(field, cell == sources.second_cell ? sources.second : sources.first);
 }
 
 std::span<const GlobalIndex> StandardAssembler::fieldDofsForRule(const IMeshAccess& mesh,
                                                                  const CellDofTable& table, GlobalIndex cell)
 {
-    const auto* selected = selectedCutFieldMap(table.dof_map);
+    const auto* selected = selectedCutFieldMap(table.dof_map, cell);
     if (selected == table.dof_map)
         return getCellDofsFromTable(table, cell);
     return getCellDofsFromTable(getCellDofTable(mesh, selected, table.dof_offset), cell);
 }
 
-void StandardAssembler::prepareCutFieldMaps(const IMeshAccess& mesh, const CutIntegrationContext& context)
+void StandardAssembler::prepareCutFieldMaps(const IMeshAccess& mesh, const CutIntegrationContext* context)
 {
-    if (cut_field_maps_ != context.fieldDofMaps()) {
+    const auto maps = context ? context->fieldDofMaps() : nullptr;
+    if (cut_field_maps_ != maps) {
         // Cell and backend insertion tables retain raw field-map pointers.
         // Invalidate them while the preceding cut's maps are still alive.
         cached_cell_dof_mesh_ = nullptr;
         ensureCellDofTables(mesh);
-        cut_field_maps_ = context.fieldDofMaps();
+        cut_field_maps_ = maps;
     }
 }
 
@@ -3739,7 +3786,7 @@ void StandardAssembler::insertCutRule(InsertSink& sink, GlobalIndex cell, const 
                                       std::span<const GlobalIndex> rows, std::span<const GlobalIndex> cols,
                                       GlobalSystemView* matrix, GlobalSystemView* vector)
 {
-    if (selectedCutFieldMap(row_map) == row_map && selectedCutFieldMap(col_map) == col_map) {
+    if (selectedCutFieldMap(row_map, cell) == row_map && selectedCutFieldMap(col_map, cell) == col_map) {
         sink.forCell(cell, row_map, row_offset, col_map, col_offset, output, rows, cols, matrix, vector);
     } else if (options_.use_constraints && hasConstraintDistributorForInsert() && constraints_ &&
                (constraints_->hasConstrainedDofs(rows) || constraints_->hasConstrainedDofs(cols))) {
@@ -4176,7 +4223,7 @@ void StandardAssembler::gatherCellVectorCoefficients(
     const char* error_prefix,
     bool validate_negative_dofs)
 {
-    dof_map = selectedCutFieldMap(dof_map);
+    dof_map = selectedCutFieldMap(dof_map, cell_id);
     auto resolved = getResolvedCellVectorEntries(cell_id, dof_map, dof_offset, view);
     if (table_owner_ != nullptr && resolved.empty() && view != nullptr) {
         // Worker: an unresolved read may mutate backend caches (FSILS).
@@ -5040,6 +5087,7 @@ struct StandardAssembler::InteriorFaceLoop {
         GlobalIndex face_id{-1};
         GlobalIndex cell_minus{-1};
         GlobalIndex cell_plus{-1};
+        std::optional<CutFieldSources> sources;
         LocalIndex local_face_minus{0};
         LocalIndex local_face_plus{0};
         bool local_faces_known{false};
@@ -5169,6 +5217,7 @@ AssemblyResult StandardAssembler::assembleInteriorFaces(
     if (!kernel.hasInteriorFace()) {
         return result;
     }
+    prepareCutFieldMaps(mesh, cut_integration_context_);
 
     const CutFacetSetHandle* facet_set_handle = nullptr;
     if (interior_facet_marker >= 0) {
@@ -5222,12 +5271,12 @@ AssemblyResult StandardAssembler::assembleInteriorFaces(
         col_dof_offset_ = row_dof_offset_;
         col_dof_scope_ = row_dof_scope_;
     }
-    (void)getCellDofTable(mesh, row_dof_map_, row_dof_offset_);
-    (void)getCellDofTable(mesh, col_dof_map_, col_dof_offset_);
+    prepareCutFieldTables(mesh, row_dof_map_, row_dof_offset_);
+    prepareCutFieldTables(mesh, col_dof_map_, col_dof_offset_);
     for (const auto& access : field_solution_access_) {
         if (access.dof_map != nullptr &&
             access.dof_map->getNumCells() == mesh.numCells()) {
-            (void)getCellDofTable(mesh, access.dof_map, access.dof_offset);
+            prepareCutFieldTables(mesh, access.dof_map, access.dof_offset);
         }
     }
     ensureFieldAccessPlans(mesh);
@@ -5259,6 +5308,26 @@ AssemblyResult StandardAssembler::assembleInteriorFaces(
     const auto cut_stabilization_cell_scales =
         buildCutStabilizationCellScales(mesh, cut_integration_context_);
 
+    const dofs::LinearEdgeTraces* topology = nullptr;
+    if (cut_integration_context_ && cut_field_maps_) {
+        const auto use_field = [&](const dofs::DofMap* field) {
+            const auto* candidate = cut_field_maps_->edgeTopology(field);
+            if (!candidate || candidate == topology)
+                return;
+            FE_THROW_IF(topology && (topology->interface_marker != candidate->interface_marker ||
+                                     topology->side != candidate->side ||
+                                     topology->connections != candidate->connections), FEException,
+                        "interior-face fields require a common material edge topology");
+            topology = candidate;
+        };
+        use_field(row_dof_map_);
+        use_field(col_dof_map_);
+        for (const auto& req : field_requirements) {
+            const auto* access = findFieldAccessPlan(req.field);
+            if (access)
+                use_field(access->dof_map);
+        }
+    }
     std::vector<InteriorFaceLoop::FaceItem> faces;
     mesh.forEachInteriorFace(
         [&](GlobalIndex face_id, GlobalIndex cell_minus, GlobalIndex cell_plus) {
@@ -5266,7 +5335,26 @@ AssemblyResult StandardAssembler::assembleInteriorFaces(
             face_item.face_id = face_id;
             face_item.cell_minus = cell_minus;
             face_item.cell_plus = cell_plus;
-            faces.push_back(face_item);
+            if (!topology) {
+                faces.push_back(face_item);
+                return;
+            }
+            if (facet_set_handle && !facet_set_handle->containsFacet(static_cast<MeshIndex>(face_id)))
+                return;
+            if (interior_facet_marker == topology->interface_marker &&
+                interior_facet_side != geometry::CutIntegrationSide::Interface && interior_facet_side != topology->side)
+                return;
+            const auto minus = mesh.getCellGlobalId(cell_minus), plus = mesh.getCellGlobalId(cell_plus);
+            const auto connected = topology->connections.find(std::minmax(minus, plus));
+            if (connected == topology->connections.end())
+                return;
+            FE_THROW_IF(need_material_state && connected->second.size() > 1, FEException,
+                        "multiple material traces on a face require separate constitutive state storage");
+            for (const auto& [first, second] : connected->second) {
+                face_item.sources = minus < plus ? CutFieldSources{first, cell_plus, second}
+                                                 : CutFieldSources{second, cell_plus, first};
+                faces.push_back(face_item);
+            }
         });
     face_setup_time = face_now() - face_start;
 
@@ -5576,7 +5664,7 @@ void StandardAssembler::assembleInteriorFaceItem(const InteriorFaceLoop& loop,
                                       ResolvedVectorGatherCache* cache) {
         if (table_owner_ != nullptr && view != nullptr) {
             const auto resolved =
-                getResolvedCellVectorEntries(cell, col_dof_map_, col_dof_offset_, view);
+                getResolvedCellVectorEntries(cell, selectedCutFieldMap(col_dof_map_, cell), col_dof_offset_, view);
             if (resolved.empty()) {
                 requireSerial("interior-face solution gather without a resolved table");
                 FE_THROW(FEException,
@@ -5591,6 +5679,7 @@ void StandardAssembler::assembleInteriorFaceItem(const InteriorFaceLoop& loop,
     };
 
     const auto& face_item = loop.faces[item];
+    const ScopedCutFieldSource field_source(active_cut_field_source_, face_item.sources ? &*face_item.sources : nullptr);
     const GlobalIndex face_id = face_item.face_id;
     const GlobalIndex cell_minus = face_item.cell_minus;
     const GlobalIndex cell_plus = face_item.cell_plus;
@@ -9899,7 +9988,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         initialize();
     }
     ensureCellDofTables(mesh);
-    prepareCutFieldMaps(mesh, cut_context);
+    prepareCutFieldMaps(mesh, &cut_context);
 
     if (matrix_view && assemble_matrix && matrix_view->getPhase() == AssemblyPhase::NotStarted) {
         matrix_view->beginAssemblyPhase();
@@ -9920,7 +10009,10 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         hasFlag(kernel.cutDomainRequiredData(interface_marker, side), RequiredData::CutFractionDerivative);
     const CutPhaseRuleIndex phase_rules(cut_context, interface_marker, need_fraction_derivative);
     const auto kernel_field_requirements = kernel.fieldRequirements();
-    const auto field_requirements = effectiveFieldRequirements(required_data, kernel_field_requirements);
+    const bool material_trajectory = side == geometry::CutIntegrationSide::Negative &&
+        cut_context.materialTrajectoryElapsed(interface_marker).has_value();
+    const auto fitted_data = fittedMotionRequirements(required_data, material_trajectory);
+    const auto field_requirements = effectiveFieldRequirements(fitted_data, kernel_field_requirements);
     const bool need_field_solutions = !field_requirements.empty();
     const bool need_solution =
         hasFlag(required_data, RequiredData::SolutionCoefficients) ||
@@ -9971,7 +10063,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
     const bool use_indexed_rules = !indexed_rule_indices.empty();
     context_.reserve(max_dofs,
                      selectedVolumeRuleReserveCount(
-                         rules, indexed_rule_indices, interface_marker, side),
+                         cut_context, indexed_rule_indices, interface_marker, side),
                      mesh.dimension());
 
     const bool owned_rows_only = requiresOwnedRowFiltering(options_, mesh);
@@ -10027,7 +10119,8 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
             cut_filter_time += cut_now() - stage_start;
             continue;
         }
-        const auto& rule = rules[rule_index];
+        const auto* trajectory = cut_context.materialTrajectory(rule_index);
+        const auto& rule = trajectory ? trajectory->rule : rules[rule_index];
         ++cut_rules_considered;
         if (!use_indexed_rules &&
             (rule.kind != geometry::CutQuadratureKind::Volume ||
@@ -10069,8 +10162,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
         const CutVolumeBasisCacheEntry* cut_volume_basis_cache_entry = nullptr;
         const CutVolumeGeometryCacheEntry* cut_volume_geometry_cache_entry = nullptr;
         bool active_rule_is_partial_cut = false;
-        // A wholly active side is integrated with the cell's own rule on every
-        // path, snapshot-bound or not: its region rule describes the same cell.
+        // A material partition retains its explicit points even in a wholly wet parent.
         if (isFullSideVolumeRule(rule)) {
             full_cell_rule = resolveQuadratureRule(kernel.cellRuleSpaceOr(test_space), cell_id, cell_type,
                                                    kernel.minimumCellQuadratureOrder());
@@ -10249,7 +10341,8 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
             cut_field_time += cut_now() - stage_start;
         }
         stage_start = cut_now();
-        populateMovingDomainFieldData(context_, required_data,
+        populateMaterialVelocity(context_, required_data, trajectory);
+        populateMovingDomainFieldData(context_, fitted_data,
                                       "StandardAssembler::assembleCutVolumes");
         cut_field_time += cut_now() - stage_start;
 
@@ -10276,7 +10369,7 @@ AssemblyResult StandardAssembler::assembleCutVolumes(
                                    assemble_vector);
         std::optional<forms::cut_surface::Binding> fraction_binding;
         if (need_fraction_derivative) {
-            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rule,
+            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rules[rule_index],
                 phase_rules.get(rule.provenance.marker, cell_id).surface, trial_space);
             fraction_binding.emplace(context_, field, std::move(derivative));
         }
@@ -10533,7 +10626,7 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         initialize();
     }
     ensureCellDofTables(mesh);
-    prepareCutFieldMaps(mesh, cut_context);
+    prepareCutFieldMaps(mesh, &cut_context);
 
     for (const auto& t : terms) {
         FE_CHECK_NOT_NULL(t.kernel, "StandardAssembler::assembleCutVolumesFused: kernel");
@@ -10579,6 +10672,8 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
     using TermData = CutVolumeFusedLoop::TermData;
     std::vector<TermData> term_data(terms.size());
     LocalIndex max_dofs = 0;
+    const bool material_trajectory = side == geometry::CutIntegrationSide::Negative &&
+        cut_context.materialTrajectoryElapsed(interface_marker).has_value();
     bool any_has_cell = false;
     for (std::size_t ti = 0; ti < terms.size(); ++ti) {
         const auto& t = terms[ti];
@@ -10593,7 +10688,8 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         td.need_fraction_derivative = t.assemble_matrix && hasFlag(td.required_data, RequiredData::CutFractionDerivative) &&
             hasFlag(t.kernel->cutDomainRequiredData(interface_marker, side), RequiredData::CutFractionDerivative);
         td.field_requirements =
-            effectiveFieldRequirements(td.required_data, t.kernel->fieldRequirements());
+            effectiveFieldRequirements(fittedMotionRequirements(td.required_data, material_trajectory),
+                                       t.kernel->fieldRequirements());
         td.need_field_solutions = !td.field_requirements.empty();
         td.need_solution =
             hasFlag(td.required_data, RequiredData::SolutionCoefficients) ||
@@ -10624,7 +10720,7 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
     const bool use_indexed_rules = !indexed_rule_indices.empty();
     context_.reserve(max_dofs,
                      selectedVolumeRuleReserveCount(
-                         rules, indexed_rule_indices, interface_marker, side),
+                         cut_context, indexed_rule_indices, interface_marker, side),
                      mesh.dimension());
 
     const bool owned_rows_only = requiresOwnedRowFiltering(options_, mesh);
@@ -10758,7 +10854,7 @@ AssemblyResult StandardAssembler::assembleCutVolumesFused(
         prepareThreadWorkers(n_threads);
         thread_states.resize(static_cast<std::size_t>(n_threads));
         const auto reserve_qpts =
-            selectedVolumeRuleReserveCount(rules, indexed_rule_indices, interface_marker, side);
+            selectedVolumeRuleReserveCount(cut_context, indexed_rule_indices, interface_marker, side);
         for (int t = 0; t < n_threads; ++t) {
             auto& worker = *thread_workers_[static_cast<std::size_t>(t)];
             const bool worker_epoch =
@@ -10947,7 +11043,8 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
         cut_filter_time += cut_now() - stage_start;
         return;
     }
-    const auto& rule = rules[rule_index];
+    const auto* trajectory = cut_context.materialTrajectory(rule_index);
+    const auto& rule = trajectory ? trajectory->rule : rules[rule_index];
     ++cut_rules_considered;
     if (!use_indexed_rules &&
         (rule.kind != geometry::CutQuadratureKind::Volume ||
@@ -10982,8 +11079,7 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
     std::unique_ptr<const quadrature::QuadratureRule> uncached_epoch_rule;
     const quadrature::QuadratureRule* active_rule = nullptr;
     const CutVolumeGeometryCacheEntry* cut_volume_geometry_cache_entry = nullptr;
-    // A wholly active side is integrated with the cell's own rule on every
-    // path, snapshot-bound or not: its region rule describes the same cell.
+    // A material partition retains its explicit points even in a wholly wet parent.
     const bool active_rule_is_full_side = isFullSideVolumeRule(rule);
     bool active_rule_is_partial_cut = false;
     if (active_rule_is_full_side) {
@@ -11213,7 +11309,8 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
             cut_field_time += cut_now() - stage_start;
         }
         stage_start = cut_now();
-        populateMovingDomainFieldData(context_, td.required_data,
+        populateMaterialVelocity(context_, td.required_data, trajectory);
+        populateMovingDomainFieldData(context_, fittedMotionRequirements(td.required_data, trajectory != nullptr),
                                       "StandardAssembler::assembleCutVolumesFused");
         cut_field_time += cut_now() - stage_start;
 
@@ -11243,7 +11340,7 @@ void StandardAssembler::assembleCutVolumeFusedRule(const CutVolumeFusedLoop& loo
                                    want_vector);
         std::optional<forms::cut_surface::Binding> fraction_binding;
         if (td.need_fraction_derivative) {
-            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rule,
+            auto [field, derivative] = cutFractionDerivative(mesh, cell_id, rules[rule_index],
                 loop.phase_rules.get(rule.provenance.marker, cell_id).surface, *t.trial_space);
             fraction_binding.emplace(context_, field, std::move(derivative));
         }
@@ -11338,7 +11435,7 @@ AssemblyResult StandardAssembler::assembleCutInterfaces(
         initialize();
     }
     ensureCellDofTables(mesh);
-    prepareCutFieldMaps(mesh, cut_context);
+    prepareCutFieldMaps(mesh, &cut_context);
 
     if (matrix_view && assemble_matrix && matrix_view->getPhase() == AssemblyPhase::NotStarted) {
         matrix_view->beginAssemblyPhase();

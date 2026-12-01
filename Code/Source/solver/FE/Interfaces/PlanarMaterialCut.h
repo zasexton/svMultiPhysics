@@ -16,6 +16,8 @@
 namespace svmp::FE::interfaces
 {
 
+namespace detail { struct PlanarMaterialCutBuilder; }
+
 using PlanarTriangleCoordinates = std::array<std::array<Real, 3>, 3>;
 
 /// One affine trajectory of a material triangle. The three arrays use the
@@ -60,6 +62,28 @@ struct PlanarMaterialOverlap {
     bool operator==(const PlanarMaterialOverlap&) const = default;
 };
 
+/// A quadrature sample on a single affine source-to-target chart. The
+/// two weights integrate in old and new physical area, respectively. The
+/// secant velocity is (new_position - old_position) / map_elapsed, evaluated
+/// from the producer displacement before rounding the two physical positions.
+struct PlanarMaterialTrajectoryPoint {
+    GlobalIndex source_parent_global_id{INVALID_GLOBAL_INDEX};
+    std::uint64_t source_region{0};
+    LocalIndex source_simplex{0};
+    std::array<Real, 3> source_coordinate{}; // accepted parent reference coordinates
+    std::array<Real, 3> old_position{}, new_position{}, velocity{}; // physical
+    std::array<std::array<Real, 2>, 2> velocity_gradient{}; // dw_i/dx_new_j
+    Real jacobian{0}; // new physical area / old physical area
+    Real old_weight{0}, new_weight{0};
+};
+
+enum class PlanarMaterialTrajectoryScope { Owned, LocallyVisible };
+
+struct PlanarMaterialTrajectoryRule {
+    geometry::CutQuadratureRule receiving_rule; // target parent reference points and weights
+    std::vector<PlanarMaterialTrajectoryPoint> points; // in receiving_rule.points order
+};
+
 struct PlanarMaterialP1Transfer {
     std::array<Real, 9> receiving_mass{};  // row-major, receiving test/trial
     std::array<Real, 9> source_coupling{}; // receiving test, source trial
@@ -91,6 +115,8 @@ struct PlanarMaterialFacetInterval {
     bool operator==(const PlanarMaterialFacetInterval&) const = default;
     /// Compare intervals expressed in the same orientation of the same mesh edge.
     [[nodiscard]] bool sharesPositiveLength(const PlanarMaterialFacetInterval& other) const;
+    /// Integrals of (1-t, t) on this exact interval in the oriented unit edge.
+    [[nodiscard]] std::array<long double, 2> linearTraceMoments() const;
 };
 
 class PlanarMaterialCut
@@ -108,6 +134,24 @@ class PlanarMaterialCut
     /// Verify that the owned overlap records match the producer's registered
     /// partition, including both charts and multiplicities, in any traversal order.
     void validateRegisteredOverlaps() const;
+
+    /// Content signature of all original owner trajectories before destination clipping.
+    /// Distributed production gives every receiver the same partition-independent value.
+    [[nodiscard]] std::uint64_t trajectorySourceDigest() const;
+
+    /// Does this snapshot domain retain the producer's frozen request and regions?
+    [[nodiscard]] bool matchesTrajectoryDomain(const LevelSetInterfaceDomain& frozen) const;
+
+    /// Materialize explicit overlap-resolved rules on negative regions.
+    /// Owned counts physical integrals once. LocallyVisible includes each halo
+    /// parent's own reference coordinates for assembly restricted to owned rows.
+    /// The map duration and the time operator's duration must be the same
+    /// positive finite interval (for a stage map, both are the stage interval).
+    /// Each rule uses the frozen region's requested volume order; a filled
+    /// parent retains all its material charts. No source mesh access is needed.
+    [[nodiscard]] std::vector<PlanarMaterialTrajectoryRule>
+    trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
+                         PlanarMaterialTrajectoryScope scope = PlanarMaterialTrajectoryScope::Owned) const;
 
     /// Exact wet intervals along Triangle3 edge facet -> (facet+1)%3.
     /// Set reversed to express both incident cells in a common edge orientation.
@@ -128,8 +172,7 @@ class PlanarMaterialCut
     struct Storage;
     std::shared_ptr<const Storage> geometry_;
     explicit PlanarMaterialCut(CutInterfaceDomainRequest r) : domain(std::move(r)) {}
-    friend PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest, const assembly::IMeshAccess&,
-                                                    std::span<const PlanarMaterialTriangle>);
+    friend struct detail::PlanarMaterialCutBuilder;
 };
 
 /// Trace the vertices of each owned, accepted negative region with its own

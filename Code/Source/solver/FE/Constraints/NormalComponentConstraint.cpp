@@ -8,6 +8,7 @@
 #include "Constraints/NormalComponentConstraint.h"
 
 #include "Assembly/CutIntegrationContext.h"
+#include "Constraints/BoundaryFieldTrace.h"
 #include "Elements/ElementTransform.h"
 #include "Elements/LagrangeElement.h"
 #include "Elements/ReferenceElement.h"
@@ -116,8 +117,6 @@ struct FacetContribution {
                                     std::to_string(corners.size()) + " corners");
     }
 }
-
-using CutRulesByFace = std::unordered_map<GlobalIndex, std::vector<const geometry::CutQuadratureRule*>>;
 
 template<class Visit>
 bool visitActiveBoundaryRules(const FESystem& system, int boundary_marker, int active_boundary_marker, Visit visit)
@@ -229,11 +228,11 @@ std::vector<FacetContribution> collectContributions(const FESystem& system,
     std::vector<FacetContribution> out;
 
     const auto collect_marker = [&](int marker, int active_marker) {
-        CutRulesByFace active_rules;
-        const bool restricted = visitActiveBoundaryRules(system, marker, active_marker,
-            [&](GlobalIndex face, const auto& rule) { active_rules[face].push_back(&rule); });
+        const auto active_rules = detail::activeBoundaryRules(system, field, marker, active_marker);
+        const auto* context = system.cutIntegrationContext();
+        const auto* maps = context ? context->fieldDofMaps().get() : nullptr;
         mesh.forEachBoundaryFace(marker, [&](GlobalIndex face_id, GlobalIndex cell_id) {
-            if (restricted && !active_rules.contains(face_id)) {
+            if (active_rules && !active_rules->contains(face_id)) {
                 return;
             }
             const ElementType cell_type = mesh.getCellType(cell_id);
@@ -251,12 +250,6 @@ std::vector<FacetContribution> collectContributions(const FESystem& system,
             }
             const auto& restriction = it->second;
             const auto face_local = static_cast<int>(mesh.getLocalFaceIndex(face_id, cell_id));
-
-            const auto cell_dofs = dof_map.getCellDofs(cell_id);
-            const auto per_component = cell_dofs.size() / static_cast<std::size_t>(components);
-            FE_THROW_IF(per_component == 0 || per_component * static_cast<std::size_t>(components) != cell_dofs.size(),
-                        InvalidStateException,
-                        "NormalComponentConstraint: cell DOF list size is not divisible by field components");
 
             mesh.getCellCoordinates(cell_id, cell_coords);
             geom_nodes.resize(cell_coords.size());
@@ -284,44 +277,68 @@ std::vector<FacetContribution> collectContributions(const FESystem& system,
             const auto local_dofs = restriction.face_dofs(face_local);
             const ElementType face_type = n_corners == 2 ? ElementType::Line2
                                         : n_corners == 3 ? ElementType::Triangle3 : ElementType::Quad4;
-            const bool linear_simplex = !restricted && element->polynomial_order() == 1 &&
-                dynamic_cast<const geometry::LinearMapping*>(mapping.get()) &&
-                dynamic_cast<const elements::LagrangeElement*>(element);
-            const auto moments = normal_flux && !linear_simplex
-                ? normalFluxMoments(*mapping, cell_type, face_local, face_type, request.geometry_order,
-                                    *element, local_dofs, restricted ? &active_rules.at(face_id) : nullptr)
-                : std::vector<NormalMoment>{};
-            for (std::size_t a = 0; a < local_dofs.size(); ++a) {
-                const int ldof = local_dofs[a];
-                const auto local = static_cast<std::size_t>(ldof);
-                FE_THROW_IF(ldof < 0 || local >= per_component || local >= dof_nodes.size(), InvalidStateException,
-                            "NormalComponentConstraint: local DOF index out of range");
-                FacetContribution c;
-                c.facet = facet;
-                c.local_cell = cell_id;
-                c.measure = measure;
+            const auto collect_trace = [&](const dofs::DofMap& trace_map, const dofs::LinearEdgeTrace* trace,
+                                           const detail::BoundaryRules* rules) {
+                const auto cell_dofs = trace_map.getCellDofs(cell_id);
+                const auto per_component = cell_dofs.size() / static_cast<std::size_t>(components);
+                FE_THROW_IF(!per_component || per_component * components != cell_dofs.size(), InvalidStateException,
+                            "NormalComponentConstraint: cell DOF list does not match field components");
+                const bool affine_edge = trace && !rules;
+                FE_THROW_IF(trace && (local_dofs.size() != 2 || n_corners != 2 || request.geometry_order != 1 ||
+                                      element->polynomial_order() != 1), InvalidStateException,
+                            "NormalComponentConstraint: field supplies P1 edge moments for a different trace");
+                const bool linear_simplex = !trace && !rules && element->polynomial_order() == 1 &&
+                    dynamic_cast<const geometry::LinearMapping*>(mapping.get()) &&
+                    dynamic_cast<const elements::LagrangeElement*>(element);
+                const auto moments = ((normal_flux && !linear_simplex && !affine_edge) || (trace && rules))
+                    ? normalFluxMoments(*mapping, cell_type, face_local, face_type, request.geometry_order,
+                                        *element, local_dofs, rules)
+                    : std::vector<NormalMoment>{};
+                Real wet_measure = measure;
+                if (trace)
+                    wet_measure = affine_edge
+                        ? static_cast<Real>(measure * (trace->endpoint_moments[0] + trace->endpoint_moments[1]))
+                        : moments[0].scale + moments[1].scale;
+                for (std::size_t a = 0; a < local_dofs.size(); ++a) {
+                    const int ldof = local_dofs[a];
+                    const auto local = static_cast<std::size_t>(ldof);
+                    FE_THROW_IF(ldof < 0 || local >= per_component || local >= dof_nodes.size(), InvalidStateException,
+                                "NormalComponentConstraint: local DOF index out of range");
+                    FacetContribution c;
+                    c.facet = facet;
+                    c.local_cell = cell_id;
+                    c.measure = wet_measure;
 
-                for (int d = 0; d < components; ++d) {
-                    c.dofs[static_cast<std::size_t>(d)] =
-                        cell_dofs[static_cast<std::size_t>(d) * per_component + local] + offset;
-                }
-                const auto frame = elements::ElementTransform::compute_facet_frame(*mapping, dof_nodes[local],
-                                                                                   face_local, cell_type);
-                c.normal = {frame.normal[0], frame.normal[1], frame.normal[2]};
-                if (normal_flux) {
-                    if (linear_simplex) {
-                        // On an affine simplex, each P1 trace has the same integral.
-                        c.moment_scale = measure / static_cast<Real>(local_dofs.size());
-                        for (std::size_t d = 0; d < 3; ++d) c.flux_moment[d] = c.moment_scale * c.normal[d];
-                    } else {
-                        c.flux_moment = moments[a].vector;
-                        c.moment_scale = moments[a].scale;
+                    for (int d = 0; d < components; ++d) {
+                        c.dofs[static_cast<std::size_t>(d)] =
+                            cell_dofs[static_cast<std::size_t>(d) * per_component + local] + offset;
                     }
+                    const auto frame = elements::ElementTransform::compute_facet_frame(*mapping, dof_nodes[local],
+                                                                                       face_local, cell_type);
+                    c.normal = {frame.normal[0], frame.normal[1], frame.normal[2]};
+                    if (normal_flux) {
+                        if (affine_edge) {
+                            const std::size_t endpoint = local == face_nodes[0] ? 0 : 1;
+                            FE_THROW_IF(local != face_nodes[endpoint], InvalidStateException,
+                                        "NormalComponentConstraint: edge moments do not match the trace basis");
+                            c.moment_scale = static_cast<Real>(measure * trace->endpoint_moments[endpoint]);
+                            for (std::size_t d = 0; d < 3; ++d) c.flux_moment[d] = c.moment_scale * c.normal[d];
+                        } else if (linear_simplex) {
+                            // On an affine simplex, each P1 trace has the same integral.
+                            c.moment_scale = measure / static_cast<Real>(local_dofs.size());
+                            for (std::size_t d = 0; d < 3; ++d) c.flux_moment[d] = c.moment_scale * c.normal[d];
+                        } else {
+                            c.flux_moment = moments[a].vector;
+                            c.moment_scale = moments[a].scale;
+                        }
+                    }
+                    const auto x = mapping->map_to_physical(dof_nodes[local]);
+                    c.x = {x[0], x[1], x[2]};
+                    out.push_back(c);
                 }
-                const auto x = mapping->map_to_physical(dof_nodes[local]);
-                c.x = {x[0], x[1], x[2]};
-                out.push_back(c);
-            }
+            };
+            detail::visitBoundaryFieldTraces(maps, dof_map, mesh.getCellGlobalId(cell_id), face_local,
+                                            active_rules ? &active_rules->at(face_id) : nullptr, collect_trace);
         });
     };
     if (boundaries) {
@@ -727,6 +744,23 @@ std::vector<int> regionsWithFreeNormalFlux(
             (regions.empty() || regions.back() != key.first)) regions.push_back(key.first);
     }
     return regions;
+}
+
+std::optional<detail::BoundaryRulesByFace> detail::activeBoundaryRules(
+    const FESystem& system, FieldId field, int physical_marker, int active_marker)
+{
+    const auto* context = system.cutIntegrationContext();
+    if (context && context->fieldDofMaps() && active_marker >= 0) {
+        const auto* source = context->findGeneratedActiveBoundaryProvenance(active_marker);
+        const auto* topology = context->fieldDofMaps()->edgeTopology(&system.fieldDofHandler(field).getDofMap());
+        FE_THROW_IF(source && topology && source->owner.interface_marker != topology->interface_marker,
+                    InvalidArgumentException, "a restricted field's wall subset requires its material interface");
+    }
+    BoundaryRulesByFace rules;
+    if (!visitActiveBoundaryRules(system, physical_marker, active_marker,
+            [&](GlobalIndex face, const auto& rule) { rules[face].push_back(&rule); }))
+        return std::nullopt;
+    return rules;
 }
 
 std::optional<std::unordered_set<GlobalIndex>>

@@ -191,7 +191,7 @@ struct FacetTrace {
 
 // Union only copies of the same vertex at opposite sides of a common wet
 // edge. A path through a cell outside that vertex's star cannot join them.
-boost::disjoint_sets_with_storage<> connectedSupports(const Regions& regions)
+boost::disjoint_sets_with_storage<> connectedSupports(const Regions& regions, LinearEdgeTraces& topology)
 {
     using Edge = std::pair<GlobalIndex, GlobalIndex>;
     std::map<Edge, std::vector<FacetTrace>> traces;
@@ -210,6 +210,9 @@ boost::disjoint_sets_with_storage<> connectedSupports(const Regions& regions)
                     if (peer.parent != id.first && span.sharesPositiveLength(*peer.interval)) {
                         sets.union_set(base + lo, peer.basis[0]);
                         sets.union_set(base + hi, peer.basis[1]);
+                        // Regions are visited in global parent order.
+                        topology.connections[{peer.parent, id.first}].insert(
+                            {peer.interval->volume_region, span.volume_region});
                     }
                 }
                 edge.push_back({id.first, {base + lo, base + hi}, &span});
@@ -288,7 +291,8 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
         if (comm.isParallel())
             global = unpackOwned(gathered, comm.size());
         const auto& regions = comm.isParallel() ? global : visible;
-        auto components = connectedSupports(regions);
+        layout.edge_traces_.interface_marker = cut.domain.marker();
+        auto components = connectedSupports(regions, layout.edge_traces_);
         struct Anchor {
             PlanarMaterialP1Key key;
             int owner;
@@ -323,6 +327,23 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
             for (auto surface : region.surfaces)
                 if (!layout.surfaces_.emplace(RegionId{id.first, surface}, id.second).second)
                     throw std::invalid_argument("ambiguous planar P1 surface incidence");
+        }
+        for (const auto& [id, region] : visible) {
+            for (LocalIndex facet = 0; facet < region.facets.size(); ++facet) {
+                if (region.facets[facet].empty())
+                    continue;
+                // Interval words are oriented from the smaller to the larger
+                // global vertex. Field traces follow the local facet instead.
+                std::array<long double, 2> moments{};
+                for (const auto& interval : region.facets[facet]) {
+                    const auto part = interval.linearTraceMoments();
+                    moments[0] += part[0];
+                    moments[1] += part[1];
+                }
+                if (region.vertices[facet] > region.vertices[(facet + 1) % 3])
+                    std::swap(moments[0], moments[1]);
+                layout.edge_traces_.incident[{id.first, facet}].push_back({id.second, moments});
+            }
         }
         if (comm.isParallel())
             layout.permuted_ghosts_ = permutedGhostRows(mesh, visible, regions, layout.volumes_);

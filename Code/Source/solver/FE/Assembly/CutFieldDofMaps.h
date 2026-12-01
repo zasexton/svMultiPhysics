@@ -5,10 +5,12 @@
 
 #include "Dofs/DofHandler.h"
 #include "Dofs/FieldDofMap.h"
+#include "Dofs/LinearEdgeTrace.h"
 
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
@@ -62,7 +64,8 @@ class CutFieldDofMaps
             return (a ? a : b)->bindings_.empty();
         return a->bindings_ == b->bindings_;
     }
-    void addField(std::shared_ptr<const dofs::DofMap> field, std::vector<CutFieldDofLayer> layers)
+    void addField(std::shared_ptr<const dofs::DofMap> field, std::vector<CutFieldDofLayer> layers,
+                  std::shared_ptr<const dofs::LinearEdgeTraces> edge_traces = {})
     {
         if (!field || !field->isFinalized())
             throw std::invalid_argument("cut assembly requires a finalized field map");
@@ -79,6 +82,7 @@ class CutFieldDofMaps
             entry.maps.push_back(std::move(layer.dofs));
         }
         entry.base = field;
+        entry.edge_traces = std::move(edge_traces);
         if (!fields_.emplace(field.get(), std::move(entry)).second)
             throw std::invalid_argument("cut field map already registered");
     }
@@ -101,6 +105,25 @@ class CutFieldDofMaps
             throw std::invalid_argument("no field support for the selected cut rule source");
         return rule->second;
     }
+    /// An empty list has zero trace. A field without a facet restriction
+    /// uses its regular cell map.
+    [[nodiscard]] std::optional<std::span<const dofs::LinearEdgeTrace>>
+    edgeTraces(const dofs::DofMap* field, GlobalIndex global_cell, LocalIndex local_facet) const
+    {
+        const auto* topology = edgeTopology(field);
+        if (!topology)
+            return std::nullopt;
+        const auto& facets = topology->incident;
+        const auto sources = facets.find({global_cell, local_facet});
+        return sources == facets.end() ? std::span<const dofs::LinearEdgeTrace>{} : std::span(sources->second);
+    }
+
+    [[nodiscard]] const dofs::LinearEdgeTraces* edgeTopology(const dofs::DofMap* field) const
+    {
+        const auto it = fields_.find(field);
+        return it == fields_.end() ? nullptr : it->second.edge_traces.get();
+    }
+
     [[nodiscard]] bool contains(const dofs::DofMap* field) const
     {
         return fields_.contains(field);
@@ -111,6 +134,7 @@ class CutFieldDofMaps
         std::shared_ptr<const dofs::DofMap> base;
         std::vector<std::shared_ptr<const dofs::DofMap>> maps;
         std::unordered_map<std::uint64_t, const dofs::DofMap*> sources;
+        std::shared_ptr<const dofs::LinearEdgeTraces> edge_traces;
     };
     std::unordered_map<const dofs::DofMap*, Field> fields_;
     std::map<FieldId, FieldBinding> bindings_;

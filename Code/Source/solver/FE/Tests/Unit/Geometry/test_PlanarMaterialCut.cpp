@@ -132,6 +132,189 @@ TEST(PlanarMaterialCut, PointContactKeepsTwoRegionsAndACommonEdgeJoinsThem)
     EXPECT_NE(joined.overlaps[0].source_region, joined.overlaps[1].source_region);
 }
 
+// The receiving triangle has a kink from (0,0) to (.5,.5).
+// The source split ends at (.25,.75). Both charts are positive and conforming.
+TEST(PlanarMaterialCut, TrajectoryQuadratureResolvesBothAffineMapsOfAFullWetParent)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const Point a{}, b{1, 0, 0}, c{0, 1, 0}, old_split{.25, .75, 0}, split{.5, .5, 0};
+    std::array sources{material({a, b, old_split}, 11), material({a, old_split, c}, 12)};
+    sources[0].arrival[2] = sources[1].arrival[1] = split;
+    auto cut = I::buildPlanarMaterialCut(request(), mesh, sources);
+    std::reverse(sources.begin(), sources.end());
+    EXPECT_EQ(cut.trajectorySourceDigest(), I::buildPlanarMaterialCut(request(), mesh, sources).trajectorySourceDigest());
+    ASSERT_EQ(cut.overlaps.size(), 2u);
+    ASSERT_EQ(cut.overlaps[0].target_region, cut.overlaps[1].target_region);
+    std::reverse(cut.overlaps.begin(), cut.overlaps.end());
+    constexpr double dt = .5;
+    const auto material_rules = cut.trajectoryQuadrature(dt, dt);
+    ASSERT_EQ(material_rules.size(), 1u);
+    const auto& [rule, points] = material_rules.front();
+    EXPECT_FALSE(rule.full_cell_equivalent);
+    EXPECT_EQ(rule.provenance.source_stable_id, cut.overlaps.front().target_region);
+    ASSERT_EQ(rule.points.size(), points.size());
+    std::array<std::array<double, 6>, 2> integrals{};
+    double gradient_integral = 0;
+    for (std::size_t q = 0; q < points.size(); ++q) {
+        const auto& p = points[q];
+        const auto x = rule.points[q].parent_coordinate[0], y = rule.points[q].parent_coordinate[1];
+        EXPECT_EQ(p.new_position, rule.points[q].parent_coordinate);
+        EXPECT_EQ(p.source_parent_global_id, 0);
+        EXPECT_EQ(p.source_simplex, 0);
+        const bool lower = p.source_region == 11;
+        ASSERT_TRUE(lower || p.source_region == 12);
+        const Point old = lower ? Point{x - .5 * y, 1.5 * y, 0} : Point{.5 * x, y + .5 * x, 0};
+        const Point expected_dx = lower ? Point{0, 1, 0} : Point{1, 0, 0};
+        for (std::size_t d = 0; d < 2; ++d) {
+            EXPECT_NEAR(p.old_position[d], old[d], 1e-14);
+            EXPECT_NEAR(p.source_coordinate[d], old[d], 1e-14);
+            EXPECT_NEAR(p.velocity[d], (p.new_position[d] - old[d]) / dt, 1e-14);
+            EXPECT_NEAR(p.velocity_gradient[0][d], expected_dx[d], 1e-14);
+            EXPECT_NEAR(p.velocity_gradient[1][d], -expected_dx[d], 1e-14);
+        }
+        const auto scalar = [](double t, const Point& r) { return 2 * t + 3 * r[0] - 4 * r[1]; };
+        const Point fluid{.2 + x, .3 - y, 0};
+        const double rate = (scalar(dt, p.new_position) - scalar(0, old)) / dt +
+                            3 * (fluid[0] - p.velocity[0]) - 4 * (fluid[1] - p.velocity[1]);
+        EXPECT_NEAR(rate, 2 + 3 * fluid[0] - 4 * fluid[1], 2e-14);
+        EXPECT_NEAR(p.jacobian, lower ? 2. / 3 : 2., 1e-14);
+        EXPECT_NEAR(p.new_weight, rule.points[q].weight, 1e-14);
+        auto& m = integrals[lower ? 0 : 1];
+        m[0] += p.old_weight;
+        m[1] += p.old_weight * p.old_position[0];
+        m[2] += p.old_weight * p.old_position[1];
+        m[3] += p.new_weight;
+        m[4] += p.new_weight * x;
+        m[5] += p.new_weight * y;
+        gradient_integral += p.new_weight * p.velocity_gradient[0][0];
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        const double old_area = i ? .125 : .375;
+        const std::array expected{old_area, old_area * (i ? .25 : 1.25) / 3,
+            old_area * (i ? 1.75 : .75) / 3, .25, .25 * (i ? .5 : 1.5) / 3,
+            .25 * (i ? 1.5 : .5) / 3};
+        for (std::size_t j = 0; j < expected.size(); ++j)
+            EXPECT_NEAR(integrals[i][j], expected[j], 1e-14);
+    }
+    EXPECT_NEAR(gradient_integral, .25, 1e-14);
+    // A single trace extended across the whole parent yields either 0 or .5.
+    EXPECT_NEAR(std::abs(gradient_integral - .5 * points.front().velocity_gradient[0][0]), .25, 1e-14);
+    EXPECT_THROW((void)cut.trajectoryQuadrature(dt, 2 * dt), std::invalid_argument);
+    EXPECT_THROW((void)cut.trajectoryQuadrature(0., 0.), std::invalid_argument);
+    EXPECT_THROW((void)cut.trajectoryQuadrature(dt, std::numeric_limits<double>::infinity()),
+                 std::invalid_argument);
+    cut.overlaps.back() = cut.overlaps.front();
+    EXPECT_THROW((void)cut.trajectoryQuadrature(dt, dt), std::invalid_argument);
+}
+
+TEST(PlanarMaterialCut, TrajectoryQuadratureUsesTheExactImageWhenItsRoundedChartIsSingular)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto seed = material({{{.125, .125, 0}, {.375, .1875, 0}, {.125, .375, 0}}}, 11);
+    const auto accepted = I::buildPlanarMaterialCut(request(), mesh, {&seed, 1});
+    // x_new = .5 + 2^-54 x_old. The original y coordinates are distinct,
+    // so all three boundary segments still have a representable length.
+    const auto moved = accepted.mapP1Displacement(mesh, [](const auto&) {
+        return Triangle{{{.5, 0, 0}, {std::nextafter(-.5, 0.), 0, 0}, {.5, 0, 0}}};
+    });
+    ASSERT_EQ(moved.size(), 1u);
+    for (const auto& x : moved.front().arrival)
+        EXPECT_EQ(x[0], .5);
+    ASSERT_FALSE(moved.front().source_chart_words.empty());
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, moved);
+    const auto wider = accepted.mapP1Displacement(mesh, [](const auto&) {
+        return Triangle{{{.5, 0, 0}, {std::nextafter(std::nextafter(-.5, 0.), 0.), 0, 0}, {.5, 0, 0}}};
+    });
+    ASSERT_EQ(wider.size(), 1u);
+    EXPECT_EQ(wider.front().arrival, moved.front().arrival);
+    EXPECT_EQ(wider.front().departure, moved.front().departure);
+    EXPECT_EQ(wider.front().source_coordinates, moved.front().source_coordinates);
+    EXPECT_NE(wider.front().source_chart_words, moved.front().source_chart_words);
+    EXPECT_NE(cut.trajectorySourceDigest(), I::buildPlanarMaterialCut(request(), mesh, wider).trajectorySourceDigest());
+    const auto rules = cut.trajectoryQuadrature(1., 1.);
+    ASSERT_EQ(rules.size(), 1u);
+    double old_measure = 0, new_measure = 0;
+    const double scale = std::ldexp(1., -54);
+    for (const auto& p : rules.front().points) {
+        EXPECT_DOUBLE_EQ(p.jacobian, scale);
+        EXPECT_DOUBLE_EQ(p.velocity_gradient[0][0], 1. - 1. / scale);
+        EXPECT_DOUBLE_EQ(p.velocity_gradient[0][1], 0.);
+        EXPECT_NEAR(p.velocity[0], .5 - p.old_position[0], 1e-15);
+        old_measure += p.old_weight;
+        new_measure += p.new_weight;
+    }
+    EXPECT_NEAR(old_measure, .03125, 1e-15);
+    EXPECT_NEAR(new_measure / scale, .03125, 1e-15);
+    auto unresolved = moved;
+    unresolved.front().source_chart_words.clear();
+    EXPECT_THROW((void)I::buildPlanarMaterialCut(request(), mesh, unresolved), std::invalid_argument);
+}
+
+TEST(PlanarMaterialCut, ZeroAreaContactCarriesNoVolumeTrajectory)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto t = material({{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}}, 11);
+    for (auto& x : t.arrival)
+        x[0] += 1.;
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&t, 1});
+    EXPECT_TRUE(cut.trajectoryQuadrature(.25, .25).empty());
+    t.arrival[1][0] = std::numeric_limits<double>::infinity();
+    EXPECT_THROW((void)I::buildPlanarMaterialCut(request(), mesh, {&t, 1}), std::invalid_argument);
+}
+
+TEST(PlanarMaterialCut, FrozenTrajectoryValidatesTheSourceAndOnlySuppliesItsOwnMarker)
+{
+    namespace A = FE::assembly;
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto seed = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 1);
+    auto translated = seed;
+    for (auto& x : translated.arrival)
+        x[0] += .125;
+    const auto moving = I::buildPlanarMaterialCut(request(), mesh, {&translated, 1});
+    auto second = request();
+    ++second.interface_marker;
+    second.generated_domain_id = "stationary";
+    const auto stationary = I::buildPlanarMaterialCut(second, mesh, {&seed, 1});
+    A::CutIntegrationContext frozen;
+    for (const auto* cut : {&stationary, &moving})
+        frozen.addLevelSetGeometrySnapshot(I::buildLevelSetGeometrySnapshot(
+            cut->domain, {}, {}, mesh, {}, cut->evaluator));
+    const auto stage = frozen.withPlanarMaterialTrajectory(moving, .5, .5);
+    FE::spaces::H1Space space(FE::ElementType::Triangle3, 1);
+    auto dofs = FE::forms::test::createSingleTriangleDofMap();
+    A::FunctionalAssembler assembler;
+    assembler.setMesh(mesh);
+    assembler.setDofMap(dofs);
+    assembler.setSpace(space);
+    const auto integral = [&](const auto& context, int marker, const FE::forms::FormExpr& expr) {
+        const auto form = expr.dCutVolume(marker, FE::forms::CutVolumeSide::Negative);
+        return FE::systems::evaluateFunctionalForms(assembler, {&form, 1}, &context,
+                                                    FE::systems::CollectiveCommunicator{}).front().value;
+    };
+    const auto wx = FE::forms::FormExpr::meshVelocity().component(0);
+    const auto marker = moving.domain.marker();
+    EXPECT_THROW(integral(*stage, second.interface_marker, wx), FE::FEException);
+    EXPECT_THROW(integral(*stage, marker, FE::forms::FormExpr::meshAcceleration().component(0)), FE::FEException);
+    auto both = stage->withPlanarMaterialTrajectory(stationary, .5, .5);
+    EXPECT_NEAR(integral(*both, marker, wx), 1. / 128, 1e-14);
+    EXPECT_DOUBLE_EQ(integral(*both, second.interface_marker, wx), 0.);
+    auto wrong_source = moving;
+    wrong_source.domain.mutableRequest().source.evaluator_id = "another-source";
+    EXPECT_THROW((void)both->withPlanarMaterialTrajectory(wrong_source, .5, .5), std::invalid_argument);
+    auto changed_map = translated;
+    changed_map.departure = changed_map.arrival;
+    auto wrong_chart = I::buildPlanarMaterialCut(request(), mesh, {&changed_map, 1});
+    // Mixing the public wet domain with a separately built, stationary chart
+    // preserves the receiving geometry and all its public region / epoch IDs.
+    wrong_chart.domain = moving.domain;
+    EXPECT_THROW((void)both->withPlanarMaterialTrajectory(wrong_chart, .5, .5), std::invalid_argument);
+    auto stale = *both;
+    stale.setExpectedGeneratedSourceValueRevision(marker, 123);
+    EXPECT_THROW((void)stale.withPlanarMaterialTrajectory(moving, .5, .5), std::invalid_argument);
+    EXPECT_THROW(integral(stale, marker, wx), std::exception);
+    EXPECT_NEAR(integral(*both, marker, wx), 1. / 128, 1e-14);
+}
+
 TEST(PlanarMaterialCut, StandardFunctionalAssemblyGathersEachConnectedPartsOwnField)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
@@ -173,11 +356,14 @@ TEST(PlanarMaterialCut, StandardFunctionalAssemblyGathersEachConnectedPartsOwnFi
     const auto marker = request().interface_marker;
     const std::vector<FE::forms::FormExpr> forms{field.dCutVolume(marker, FE::forms::CutVolumeSide::Negative),
                                                  field.dI(marker)};
-    const auto values = FE::systems::evaluateFunctionalForms(assembler, forms, &context,
-                                                             FE::systems::CollectiveCommunicator{});
-    ASSERT_EQ(values.size(), 2u);
-    EXPECT_NEAR(values[0].value, 3. / 32, 1e-14);
-    EXPECT_NEAR(values[1].value, 3 * (.5 + std::sqrt(.125)), 1e-14);
+    const auto stage = context.withPlanarMaterialTrajectory(cut, .5, .5);
+    for (const auto* active : std::array<const FE::assembly::CutIntegrationContext*, 2>{&context, stage.get()}) {
+        const auto values = FE::systems::evaluateFunctionalForms(assembler, forms, active,
+                                                                 FE::systems::CollectiveCommunicator{});
+        ASSERT_EQ(values.size(), 2u);
+        EXPECT_NEAR(values[0].value, 3. / 32, 1e-14);
+        EXPECT_NEAR(values[1].value, 3 * (.5 + std::sqrt(.125)), 1e-14);
+    }
     class Mass final : public FE::assembly::AssemblyKernel
     {
       public:
@@ -445,6 +631,128 @@ std::shared_ptr<svmp::Mesh> square()
     base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2}, {triangle, triangle});
     base->finalize();
     return svmp::create_mesh(std::move(base));
+}
+
+TEST(PlanarMaterialCut, FrozenTrajectoryDrivesNativeAndFunctionalAssembly)
+{
+    namespace A = FE::assembly;
+    // Sixty-four distinct wet parents enter the fused worker loop. The fixed
+    // parent determinant is two, so a reference-area weight gives half the answer.
+    constexpr int cells = 64;
+    std::vector<svmp::real_t> vertices;
+    std::vector<svmp::offset_t> offsets{0};
+    std::vector<svmp::index_t> nodes;
+    std::vector<svmp::CellShape> shapes(cells, {svmp::CellFamily::Triangle, 3, 1});
+    std::vector<I::PlanarMaterialTriangle> sources;
+    FE::dofs::DofMap dofs(cells, 3 * cells, 3);
+    for (int k = 0; k < cells; ++k) {
+        const double x = 3. * k;
+        const Point a{x, 0, 0}, b{x + 2, 0, 0}, c{x, 1, 0}, split{x + 1, .5, 0}, old_split{x + .5, .75, 0};
+        vertices.insert(vertices.end(), {x, 0., x + 2, 0., x, 1.});
+        nodes.insert(nodes.end(), {3 * k, 3 * k + 1, 3 * k + 2});
+        offsets.push_back(3 * (k + 1));
+        dofs.setCellDofs(k, std::array<FE::GlobalIndex, 3>{3 * k, 3 * k + 1, 3 * k + 2});
+        const auto first_region = 2 * static_cast<std::uint64_t>(k) + 1;
+        if (k % 2 == 0) {
+            auto lower = material({a, b, old_split}, first_region);
+            auto upper = material({a, old_split, c}, first_region + 1);
+            lower.source_coordinates = {{{0, 0, 0}, {1, 0, 0}, {.25, .75, 0}}};
+            upper.source_coordinates = {{{0, 0, 0}, {.25, .75, 0}, {0, 1, 0}}};
+            lower.source_parent_global_id = upper.source_parent_global_id = k;
+            lower.arrival[2] = upper.arrival[1] = split;
+            sources.push_back(lower);
+            sources.push_back(upper);
+        } else {
+            auto translated = material({a, b, c}, first_region);
+            translated.source_coordinates = {{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}};
+            translated.source_parent_global_id = k;
+            for (auto& p : translated.departure)
+                p[0] -= .125;
+            sources.push_back(translated);
+        }
+    }
+    dofs.finalize();
+    auto mesh_base = std::make_shared<svmp::MeshBase>();
+    mesh_base->build_from_arrays(2, vertices, offsets, nodes, shapes);
+    mesh_base->finalize();
+    const auto grid = svmp::create_mesh(std::move(mesh_base));
+    A::MeshAccess mesh(*grid);
+    auto cut = I::buildPlanarMaterialCut(request(), mesh, sources);
+    auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    A::CutIntegrationContext frozen;
+    frozen.addLevelSetGeometrySnapshot(snapshot);
+    const auto stage = frozen.withPlanarMaterialTrajectory(cut, .5, .5);
+    const int marker = cut.domain.marker();
+    FE::spaces::H1Space space(FE::ElementType::Triangle3, 1);
+    class Moments final : public A::AssemblyKernel {
+      public:
+        A::RequiredData getRequiredData() const override {
+            return A::RequiredData::Standard | A::RequiredData::MeshVelocity | A::RequiredData::MeshVelocityGradient;
+        }
+        void computeCell(const A::AssemblyContext& ctx, A::KernelOutput& out) override {
+            for (FE::LocalIndex q = 0; q < ctx.numQuadraturePoints(); ++q) {
+                const double w = ctx.integrationWeight(q), grad = ctx.meshVelocityJacobian(q)[0][0];
+                out.local_vector[0] += w * ctx.meshVelocity(q)[0];
+                out.local_vector[1] += w * grad;
+                out.local_vector[2] += w * grad * ctx.basisValue(1, q);
+            }
+        }
+    } moments;
+    for (int mode : {0, 1, 2, 3}) {
+        SCOPED_TRACE(mode);
+        A::AssemblyOptions options;
+        options.num_threads = mode == 2 ? 2 : 1;
+        options.cut_volume_basis_cache_max_entries = mode == 3 ? 256 : 0;
+        options.cut_volume_epoch_cache_max_bytes = 1u << 20;
+        A::StandardAssembler assembler(options);
+        assembler.setRowDofMap(dofs, 0);
+        for (double dt : {.5, .25}) {
+            SCOPED_TRACE(dt);
+            auto context = dt == .5 ? stage : stage->withPlanarMaterialTrajectory(cut, dt, dt);
+            A::DenseSystemView out(3 * cells);
+            out.zero();
+            const A::FusedCellTerm term{.test_space = &space,
+                                        .trial_space = &space,
+                                        .kernel = &moments,
+                                        .row_dof_map = &dofs,
+                                        .col_dof_map = &dofs,
+                                        .vector_view = &out,
+                                        .assemble_vector = true};
+            auto result = mode ? assembler.assembleCutVolumesFused(mesh, *context, marker, Side::Negative, {&term, 1})
+                               : assembler.assembleCutVolumes(mesh, *context, marker, Side::Negative,
+                                                              space, space, moments, nullptr, &out, false, true);
+            ASSERT_TRUE(result.success) << result.error_message;
+            for (int k = 0; k < cells; ++k) {
+                SCOPED_TRACE(k);
+                const auto v = out.vectorData().subspan(3 * static_cast<std::size_t>(k), 3);
+                // On an even cell w_x = 2 min(x_ref, y_ref) at dt=.5.
+                // A single affine chart across the parent gives d(w_x) / dx = 0 or 1.
+                EXPECT_NEAR(v[0], (.5 / dt) * (k % 2 ? .25 : 1. / 3), 1e-12);
+                EXPECT_NEAR(v[1], (.5 / dt) * (k % 2 ? 0. : .5), 1e-12);
+                EXPECT_NEAR(v[2], (.5 / dt) * (k % 2 ? 0. : 1. / 12), 1e-12);
+            }
+        }
+        EXPECT_THROW(assembler.assembleCutVolumes(mesh, frozen, marker, Side::Negative, space,
+                                                   space, moments, nullptr, nullptr, false, false), FE::FEException);
+        EXPECT_THROW(assembler.assembleCutVolumes(mesh, *stage, marker, Side::Positive, space,
+                                                   space, moments, nullptr, nullptr, false, false), FE::FEException);
+    }
+    A::FunctionalAssembler assembler;
+    assembler.setMesh(mesh);
+    assembler.setDofMap(dofs);
+    assembler.setSpace(space);
+    const auto w = FE::forms::FormExpr::meshVelocity();
+    const auto form = (w.component(0) + w.grad().component(0, 0))
+                          .dCutVolume(marker, FE::forms::CutVolumeSide::Negative);
+    const auto integrate = [&]() {
+        return FE::systems::evaluateFunctionalForms(assembler, {&form, 1}, stage.get(),
+                                                    FE::systems::CollectiveCommunicator{}).front().value;
+    };
+    EXPECT_NEAR(integrate(), (cells / 2) * (.25 + 1. / 3 + .5), 1e-11);
+    EXPECT_THROW((void)stage->withPlanarMaterialTrajectory(cut, .5, 1.), std::invalid_argument);
+    cut.overlaps.pop_back();
+    EXPECT_THROW((void)stage->withPlanarMaterialTrajectory(cut, .5, .5), std::invalid_argument);
+    EXPECT_NEAR(integrate(), (cells / 2) * (.25 + 1. / 3 + .5), 1e-11);
 }
 
 TEST(PlanarMaterialCut, RemovesInteriorContactOnABackgroundFace)

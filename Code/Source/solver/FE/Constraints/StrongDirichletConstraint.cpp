@@ -7,6 +7,7 @@
 
 #include "Constraints/StrongDirichletConstraint.h"
 
+#include "Assembly/CutIntegrationContext.h"
 #include "Constraints/BoundaryDofOwnerCompletion.h"
 #include "Constraints/NormalComponentConstraint.h"
 
@@ -275,7 +276,7 @@ void completeOwnedDofsWithCoords(const FESystem& system,
     int component,
     std::span<const FieldId> sampled_field_ids = {},
     bool require_coefficients = true,
-    const std::unordered_set<GlobalIndex>* active_faces = nullptr,
+    const detail::BoundaryRulesByFace* active_rules = nullptr,
     bool interpolate_bernstein = false)
 {
     BoundaryDofsWithCoords out;
@@ -345,19 +346,18 @@ void completeOwnedDofsWithCoords(const FESystem& system,
     detail::BoundaryFieldTraces traces;
     std::map<std::pair<const spaces::FunctionSpace*, ElementType>, std::shared_ptr<elements::Element>> mixed_sources;
     const auto& scalar = detail::scalarBoundarySpace(*rec.space);
-    const auto collect_face = [&](GlobalIndex face_id, GlobalIndex cell_id) {
-        if (active_faces != nullptr && !active_faces->contains(face_id)) {
-            return;
-        }
+    const auto* cut_context = system.cutIntegrationContext();
+    const auto* maps = cut_context ? cut_context->fieldDofMaps().get() : nullptr;
+    const auto collect_trace = [&](GlobalIndex cell_id, int face_local,
+                                   const dofs::DofMap& trace_map, std::optional<std::uint64_t> region) {
         const ElementType cell_type = mesh.getCellType(cell_id);
 
         const auto& space = scalar.element_space(cell_id);
         const auto& basis = space.element().basis();
         const auto& restriction = traces.get(space, cell_type);
-        const auto face_local = static_cast<int>(mesh.getLocalFaceIndex(face_id, cell_id));
         const auto local_face_dofs = restriction.face_dofs(face_local);
 
-        const auto cell_dofs = dof_map.getCellDofs(cell_id);
+        const auto cell_dofs = trace_map.getCellDofs(cell_id);
         FE_THROW_IF(cell_dofs.empty(), InvalidStateException,
                     "StrongDirichletConstraint: empty cell DOF list");
 
@@ -441,7 +441,8 @@ void completeOwnedDofsWithCoords(const FESystem& system,
                 auto& values = samples_by_dof[dof];
                 values.reserve(n_samples);
                 for (const auto& f : sampled) {
-                    const auto sampled_dofs = f.dof_map->getCellDofs(cell_id);
+                    const auto* sample_map = region ? maps->select(f.dof_map, *region) : f.dof_map;
+                    const auto sampled_dofs = sample_map->getCellDofs(cell_id);
                     const auto sampled_per_component =
                         sampled_dofs.size() / static_cast<std::size_t>(f.components);
                     FE_THROW_IF(sampled_per_component != dofs_per_component, InvalidStateException,
@@ -485,7 +486,17 @@ void completeOwnedDofsWithCoords(const FESystem& system,
         }
     };
     prepareTrace(system, interpolate_bernstein, "boundary trace interpolation geometry", [&] {
-        mesh.forEachBoundaryFace(boundary_marker, collect_face);
+        mesh.forEachBoundaryFace(boundary_marker, [&](GlobalIndex face, GlobalIndex cell) {
+            if (active_rules && !active_rules->contains(face))
+                return;
+            const auto facet = mesh.getLocalFaceIndex(face, cell);
+            detail::visitBoundaryFieldTraces(maps, dof_map, mesh.getCellGlobalId(cell), facet,
+                active_rules ? &active_rules->at(face) : nullptr,
+                [&](const dofs::DofMap& map, const dofs::LinearEdgeTrace* trace, const auto*) {
+                    collect_trace(cell, static_cast<int>(facet), map,
+                                  trace ? std::optional(trace->region) : std::nullopt);
+                });
+        });
     });
 
     out.dofs.reserve(coord_by_dof.size());
@@ -598,14 +609,14 @@ void StrongDirichletConstraint::assignValues(const FESystem& system, AffineConst
 {
     if (value_.hasTest() || value_.hasTrial())
         throw std::invalid_argument("StrongDirichletConstraint: value expression must not contain test/trial functions");
-    const auto active_faces = activeBoundaryFaces(system, boundary_marker_, active_boundary_marker_);
+    const auto active_rules = detail::activeBoundaryRules(system, field_, boundary_marker_, active_boundary_marker_);
     const auto& space = detail::scalarBoundarySpace(*system.fieldRecord(field_).space);
     const auto* adaptive = dynamic_cast<const spaces::AdaptiveSpace*>(&space);
     const bool has_bernstein = adaptive ? adaptive->has_basis_type(BasisType::Bernstein)
                                         : space.element().basis().basis_type() == BasisType::Bernstein;
     const bool bernstein = has_bernstein && !point_value_.node()->constantValue().has_value();
     auto extracted = boundaryDofsWithCoordsByMarker(system, field_, boundary_marker_, component_, sampled_fields_,
-                                                    updating, active_faces ? &*active_faces : nullptr, bernstein);
+                                                    updating, active_rules ? &*active_rules : nullptr, bernstein);
     if (!bernstein) dropYieldedPoints(system, extracted.dofs, extracted.coords, extracted.samples);
     const auto& owned = system.dofHandler().getPartition().locallyOwned();
     const auto parameters = parameterValues(system, time);
@@ -731,10 +742,10 @@ void StrongDirichletConstraint::dropYieldedPoints(const FESystem& system,
     }
     std::unordered_set<GlobalIndex> held;
     for (const auto& yield : yields_) {
-        const auto active_faces = activeBoundaryFaces(system, yield.boundary_marker, yield.active_boundary_marker);
+        const auto active_rules = detail::activeBoundaryRules(system, field_, yield.boundary_marker, yield.active_boundary_marker);
         for (const auto dof : boundaryDofsWithCoordsByMarker(system, field_, yield.boundary_marker, yield.component,
                                                              {}, /*require_coefficients=*/false,
-                                                             active_faces ? &*active_faces : nullptr)
+                                                             active_rules ? &*active_rules : nullptr)
                                   .dofs) {
             held.insert(dof);
         }
