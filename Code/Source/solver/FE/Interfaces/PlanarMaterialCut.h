@@ -31,8 +31,8 @@ struct PlanarMaterialTriangle {
     PlanarTriangleCoordinates departure{};
     PlanarTriangleCoordinates arrival{};
     std::array<std::uint64_t, 3> interface_edges{};
-    /// Exact source and departure coordinates retained by mapVertices when
-    /// their rounded field-evaluation coordinates lose incidence. Preserve
+    /// Exact chart coordinates retained when their rounded field-evaluation
+    /// coordinates lose incidence. An affine field also supplies its exact image. Preserve
     /// these words when migrating or saving a traced triangle. An external
     /// triangle supplied in machine coordinates leaves this empty.
     std::vector<std::uint64_t> source_chart_words{};
@@ -75,6 +75,11 @@ using PlanarMaterialPositionMap = std::function<std::array<Real, 3>(
     const CutInterfaceVolumeRegion&, const std::array<Real, 3>& source_coordinate,
     const std::array<Real, 3>& departure)>;
 
+/// Displacements at the three parent P1 nodes for one connected wet region,
+/// in the locally visible parent's basis order.
+using PlanarMaterialP1Displacement =
+    std::function<PlanarTriangleCoordinates(const CutInterfaceVolumeRegion&)>;
+
 class PlanarMaterialCut
 {
   public:
@@ -90,6 +95,12 @@ class PlanarMaterialCut
     /// Trace from the retained cut, with its common physical vertices and exact face incidences.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> mapVertices(const assembly::IMeshAccess& mesh,
                                                                   const PlanarMaterialPositionMap& map) const;
+
+    /// Apply the region's affine displacement on its exact accepted chart.
+    /// Interior quadrature subdivisions do not enter the new material partition.
+    [[nodiscard]] std::vector<PlanarMaterialTriangle>
+    mapP1Displacement(const assembly::IMeshAccess& mesh,
+                      const PlanarMaterialP1Displacement& displacement) const;
 
   private:
     struct Storage;

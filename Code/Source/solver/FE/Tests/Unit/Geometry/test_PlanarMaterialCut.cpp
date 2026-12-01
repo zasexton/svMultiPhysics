@@ -153,6 +153,28 @@ TEST(PlanarMaterialCut, TracesTheAcceptedRegionAtEachVertexAndRetainsItsBoundary
     }
 }
 
+TEST(PlanarMaterialCut, AffineRegionalMotionDropsOnlyObsoleteInteriorIntegrationEdges)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const Point a{.125, .125, 0}, b{.625, .125, 0}, c{.125, .625, 0}, center{.25, .25, 0};
+    std::array pieces{material({a, b, center}, 1), material({b, c, center}, 2), material({c, a, center}, 3)};
+    for (std::size_t i = 0; i < pieces.size(); ++i)
+        pieces[i].interface_edges = {i + 1, 0, 0};
+    auto cut = I::buildPlanarMaterialCut(request(), mesh, pieces);
+    const auto traced = cut.mapP1Displacement(
+        mesh, [](const auto&) { return Triangle{{{0, 0, 0}, {0, 0, 0}, {.125, 0, 0}}}; });
+    ASSERT_EQ(traced.size(), 1u);
+    auto next = request();
+    ++next.source.value_revision;
+    const auto moved = I::buildPlanarMaterialCut(next, mesh, traced);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(moved.domain, {}, {}, mesh, {}, moved.evaluator);
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume, .125, 1e-14);
+    EXPECT_EQ((std::set<std::uint64_t>(moved.interface_edges.begin(), moved.interface_edges.end())),
+              (std::set<std::uint64_t>{1, 2, 3}));
+    ASSERT_EQ(moved.overlaps.size(), 1u);
+    EXPECT_DOUBLE_EQ(moved.overlaps[0].jacobian, 1.);
+}
+
 TEST(PlanarMaterialCut, SeedsOnlyTheFreeEdgeFromAnAcceptedNodalCutAtAWall)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
@@ -214,6 +236,19 @@ TEST(PlanarMaterialCut, KeepsADryPocketInTheComplementOfAConnectedRegion)
     EXPECT_EQ(dry, (std::vector<double>{.015625, .4375}));
     const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
     EXPECT_DOUBLE_EQ(snapshot->ledger().owned_unpruned_negative_physical_volume, .046875);
+    const auto image = cut.mapP1Displacement(mesh, [](const auto&) { return Triangle{}; });
+    const auto recut = I::buildPlanarMaterialCut(request(), mesh, image);
+    std::vector<double> still_dry;
+    for (const auto& r : recut.domain.volumeRegions()) {
+        if (r.side == Side::Positive)
+            still_dry.push_back(r.measure);
+        else
+            EXPECT_DOUBLE_EQ(r.measure, .046875);
+    }
+    std::sort(still_dry.begin(), still_dry.end());
+    EXPECT_EQ(still_dry, dry);
+    EXPECT_EQ((std::set<std::uint64_t>(recut.interface_edges.begin(), recut.interface_edges.end())),
+              (std::set<std::uint64_t>(cut.interface_edges.begin(), cut.interface_edges.end())));
 }
 
 TEST(PlanarMaterialCut, ProjectsAffineHistoryWithArrivingMassOnIndependentParentRegions)
@@ -340,6 +375,34 @@ TEST(PlanarMaterialCut, CanCarryACrossingThroughAnotherAcceptedUpdate)
     const auto lhs = std::set<std::uint64_t>(cut.interface_edges.begin(), cut.interface_edges.end());
     const auto rhs = std::set<std::uint64_t>(moved.interface_edges.begin(), moved.interface_edges.end());
     EXPECT_EQ(lhs, rhs);
+}
+
+TEST(PlanarMaterialCut, RepeatedAffineTransportAcrossAParentEdgeRetainsMassAndSourceEdges)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    auto seed = material({{{.175, .1, 0}, {.4875, .1, 0}, {.175, .35, 0}}}, 7);
+    for (auto& x : seed.arrival)
+        x[0] += .4;
+    auto req = request();
+    auto cut = I::buildPlanarMaterialCut(req, mesh, {&seed, 1});
+    const auto initial = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    for (int step = 0; step < 6; ++step) {
+        const auto image = cut.mapP1Displacement(mesh, [&](const auto&) {
+            const Point dx{step % 2 == 0 ? .0625 : -.0625, .000375, 0};
+            return Triangle{dx, dx, dx};
+        });
+        EXPECT_LT(image.size(), 16u);
+        ++req.source.value_revision;
+        cut = I::buildPlanarMaterialCut(req, mesh, image);
+        const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+        EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume,
+                    initial->ledger().owned_unpruned_negative_physical_volume, 1e-14);
+        for (const auto& overlap : cut.overlaps)
+            EXPECT_DOUBLE_EQ(overlap.jacobian, 1.);
+        EXPECT_EQ((std::set<std::uint64_t>(cut.interface_edges.begin(), cut.interface_edges.end())),
+                  (std::set<std::uint64_t>{21, 22, 23}));
+    }
 }
 #endif
 

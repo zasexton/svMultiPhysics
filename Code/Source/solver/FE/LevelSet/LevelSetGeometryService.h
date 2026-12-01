@@ -38,6 +38,7 @@
  */
 
 #include "LevelSet/LevelSetRecordLabels.h"
+#include "Interfaces/PlanarMaterialCut.h"
 #include "Core/Types.h"
 #include "LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "LevelSet/LevelSetCutTopology.h"
@@ -595,6 +596,24 @@ public:
 
   /// Every refresh through the cache is observed by the attempt tracker.
   void trackTopology();
+
+  /// Stage a carried cut for ordinary refreshes of this domain. Its request
+  /// derives from the accepted snapshot with a new source value revision.
+  /// A null source selects the nodal field. Collective; geometry transactions
+  /// restore the previous source together with its installed context.
+  void setMaterialSource(const std::string& domain_id,
+      std::shared_ptr<const interfaces::PlanarMaterialCut> source);
+
+  /// Capture the refreshed material at the start of an attempt. A nodal
+  /// source is seeded from its published interface and active subregions.
+  [[nodiscard]] std::shared_ptr<const interfaces::PlanarMaterialCut>
+  captureMaterialSource(const std::string& domain_id) const;
+
+  /// Build the next trial directly from that accepted material on its mesh.
+  /// Multiple trials can use the same source before committing the step.
+  [[nodiscard]] std::shared_ptr<const interfaces::PlanarMaterialCut>
+  stageMaterialDisplacement(const interfaces::PlanarMaterialCut& accepted,
+                            const interfaces::PlanarMaterialP1Displacement& displacement);
 
   /// refreshActiveCutIntegrationContextCached with the run's requests.
   ActiveCutContextRefreshReport refreshCached(
