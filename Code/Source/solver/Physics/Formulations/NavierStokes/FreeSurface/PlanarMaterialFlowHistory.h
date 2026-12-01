@@ -1,0 +1,67 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+#pragma once
+
+#include "FE/Systems/PlanarMaterialP1Projection.h"
+#include "FE/TimeStepping/TimeHistory.h"
+
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace svmp::Physics::formulations::navier_stokes::free_surface
+{
+
+/// Committed first-order flow state on the material support and the native
+/// history of the unrelated FE fields.
+class PlanarMaterialFlowHistory
+{
+  public:
+    [[nodiscard]] FE::Real velocity(FE::GlobalIndex row, FE::LocalIndex component) const;
+    [[nodiscard]] std::optional<FE::Real>
+    velocityRate(FE::GlobalIndex row, FE::LocalIndex component) const;
+
+  private:
+    struct Data;
+    explicit PlanarMaterialFlowHistory(std::shared_ptr<const Data> data) : data_(std::move(data)) {}
+
+    std::shared_ptr<const Data> data_;
+
+    friend PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
+        const FE::systems::FESystem&, const FE::timestepping::TimeHistory&, FE::FieldId, FE::FieldId,
+        const FE::dofs::PlanarMaterialP1Layout&, const FE::interfaces::PlanarMaterialCut&);
+
+    friend FE::timestepping::TimeHistory restorePlanarMaterialFlowHistory(
+        const PlanarMaterialFlowHistory&, const FE::dofs::PlanarMaterialP1Layout&,
+        const FE::dofs::PlanarMaterialP1Layout&, const FE::interfaces::PlanarMaterialCut&,
+        const FE::systems::FESystem&, const FE::backends::BackendFactory&, int,
+        const FE::systems::PlanarMaterialSourceDensity&);
+};
+
+/// Collective on the system's communicator. Capture before replacing its DOF
+/// layout. The source can have ordinary nodal P1 or material-restricted P1
+/// coefficients. Provide at least the two solution slots used by the native
+/// generalized-alpha loop. Slot 1 holds the accepted endpoint, including pressure.
+[[nodiscard]] PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
+    const FE::systems::FESystem& system, const FE::timestepping::TimeHistory& history,
+    FE::FieldId velocity, FE::FieldId pressure, const FE::dofs::PlanarMaterialP1Layout& source_layout,
+    const FE::interfaces::PlanarMaterialCut& source_cut);
+
+/// Collective on the receiving system's communicator. Set up the system with
+/// the arriving restricted fields before calling this function. Both systems
+/// use the same fixed background, field IDs and communicator. The receiving
+/// factory must create vectors for that layout.
+///
+/// The projected endpoint seeds the current iterate and the flow rows in all
+/// solution slots. First-order generalized-alpha uses slot 1 and the carried
+/// rate when present. All native slots of unrelated fields retain their own
+/// values. Bordered fields remain in the system. Density is evaluated in the
+/// source chart, and dtPrev is the full previous accepted interval.
+[[nodiscard]] FE::timestepping::TimeHistory restorePlanarMaterialFlowHistory(
+    const PlanarMaterialFlowHistory& captured, const FE::dofs::PlanarMaterialP1Layout& source_layout,
+    const FE::dofs::PlanarMaterialP1Layout& target_layout, const FE::interfaces::PlanarMaterialCut& arriving,
+    const FE::systems::FESystem& receiving_system, const FE::backends::BackendFactory& receiving_factory,
+    int quadrature_order, const FE::systems::PlanarMaterialSourceDensity& density = {});
+
+} // namespace svmp::Physics::formulations::navier_stokes::free_surface
