@@ -461,4 +461,38 @@ TEST(PlanarMaterialCut, RetainsExactClassificationFromTheAcceptedLinearCornerReq
     req.implicit_geometry_mode = "HighOrderSubcell";
     EXPECT_FALSE(req.valid());
 }
+
+TEST(PlanarMaterialCut, PublishesExactParentFacetIncidenceBeforeRounding)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const Point interior{.75, std::nextafter(.25, 0.), 0}, on_face{.625, .375, 0}, corner{0, 1, 0};
+    const auto s = material({interior, on_face, corner}, 8);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&s, 1});
+    ASSERT_DOUBLE_EQ(interior[0] + interior[1], 1.);
+    const auto mask = [&](const Point& p) -> unsigned {
+        if (p == interior)
+            return 0;
+        if (p == on_face)
+            return 2;
+        if (p == corner)
+            return 6;
+        return 255;
+    };
+    for (const auto& f : cut.domain.fragments())
+        for (const auto& v : f.vertices)
+            EXPECT_EQ(v.parent_facet_mask, mask(v.parent_coordinate));
+    std::array<bool, 2> saw_interior{};
+    for (const auto& region : cut.domain.volumeRegions()) {
+        for (const auto& t : region.reference_subcells) {
+            for (std::size_t i = 0; i < t.vertex_count; ++i) {
+                const auto expected = mask(t.vertices[i]);
+                if (expected != 255)
+                    EXPECT_EQ(t.parent_facet_masks[i], expected);
+                if (t.vertices[i] == interior)
+                    saw_interior[region.side == Side::Positive] = true;
+            }
+        }
+    }
+    EXPECT_EQ(saw_interior, (std::array<bool, 2>{true, true}));
+}
 } // namespace

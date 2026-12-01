@@ -494,6 +494,9 @@ struct CutInterfaceVertex {
     std::array<Real, 3> parent_coordinate{{0.0, 0.0, 0.0}};
     Real level_set_value{0.0};
     std::uint64_t stable_id{0};
+    /// PlanarMaterial publishes exact Triangle3 facet incidence before
+    /// rounding the parent coordinates. Bit i denotes local facet i.
+    std::uint8_t parent_facet_mask{0};
 };
 
 struct CutInterfaceQuadraturePoint {
@@ -523,6 +526,8 @@ struct CutInterfaceReferenceSimplex {
     bool has_represented_signed_values{false};
     std::array<Real, 4> represented_signed_values{};
     Real measure_scale{1.0};
+    /// Same exact incidence as CutInterfaceVertex, for each live vertex.
+    std::array<std::uint8_t, 4> parent_facet_masks{};
 };
 
 // Producer observation, not derivative availability. Stage one never emits

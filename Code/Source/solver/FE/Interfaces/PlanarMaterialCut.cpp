@@ -45,6 +45,10 @@ Point rounded(const Vertex& a)
 {
     return {Real(a.x), Real(a.y), 0};
 }
+std::uint8_t parentFacetMask(const Vertex& v)
+{
+    return (v.y == 0 ? 1u : 0u) | (v.x + v.y == 1 ? 2u : 0u) | (v.x == 0 ? 4u : 0u);
+}
 Point referencePoint(const Vertex& a)
 {
     auto xi = rounded(a);
@@ -558,8 +562,10 @@ void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, 
 {
     CutInterfaceReferenceSimplex simplex;
     simplex.vertex_count = 3;
-    for (std::size_t i = 0; i < 3; ++i)
+    for (std::size_t i = 0; i < 3; ++i) {
         simplex.vertices[i] = referencePoint(vertices[i]);
+        simplex.parent_facet_masks[i] = parentFacetMask(vertices[i]);
+    }
     region.reference_subcells.push_back(simplex);
     const auto& a = simplex.vertices[0];
     const auto& b = simplex.vertices[1];
@@ -740,7 +746,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
         fragment.stable_id = cutInterfaceStableId(req.interface_marker, parent.global,
                                                   fragment.local_fragment_index, req.source.value_revision);
         field.surface_normals.emplace(fragment.stable_id, fragment.normal);
-        fragment.vertices = {{a, a, req.isovalue}, {b, b, req.isovalue}};
+        fragment.vertices = {{a, a, req.isovalue, 0, parentFacetMask(segment.a)},
+                             {b, b, req.isovalue, 0, parentFacetMask(segment.b)}};
         const auto midpoint = rounded(interpolate(segment.a, segment.b, Rational(1) / 2));
         fragment.quadrature_points.push_back({.point = midpoint,
                                               .parent_coordinate = midpoint,
