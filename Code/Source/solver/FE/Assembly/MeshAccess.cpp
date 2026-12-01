@@ -404,7 +404,7 @@ bool MeshAccess::globalEntityIdsAvailable() const {
     return available;
 }
 
-GlobalIndex MeshAccess::vertexGlobalId(GlobalIndex vertex) const {
+std::optional<GlobalIndex> MeshAccess::assignedVertexGlobalId(GlobalIndex vertex) const {
     if (vertex < 0 || vertex >= numVertices()) {
         throw std::out_of_range("MeshAccess vertex is out of range");
     }
@@ -413,6 +413,11 @@ GlobalIndex MeshAccess::vertexGlobalId(GlobalIndex vertex) const {
         ids[static_cast<std::size_t>(vertex)] != svmp::INVALID_GID) {
         return static_cast<GlobalIndex>(ids[static_cast<std::size_t>(vertex)]);
     }
+    return std::nullopt;
+}
+
+GlobalIndex MeshAccess::vertexGlobalId(GlobalIndex vertex) const {
+    if (const auto id = assignedVertexGlobalId(vertex)) return *id;
     if (parallelSize() == 1) return vertex;
     throw std::invalid_argument("distributed contact geometry requires global vertex identifiers");
 }

@@ -73,19 +73,20 @@ inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
 
 struct PlanarMaterialCutBuilder {
     using SourceSignatures = std::map<PlanarMaterialSourceId, std::uint64_t>;
-    using VertexRows = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
+    using RegionalIndices = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
     /// Verify the mesh charts used to build this layout and return the signature
     /// of the wet owner charts for the existing layout ownership exchange.
     static std::uint64_t validateLayoutCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh);
     /// Check only charts with retained owner vertex incidences during sampling.
-    static void validateVertexCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh);
+    static void validateVertexCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
+                                     const RegionalIndices& layout_vertices);
     static std::shared_ptr<const void> producer(const PlanarMaterialCut& cut);
     static const SourceSignatures& ownedSources(const PlanarMaterialCut& cut);
     /// One record per exact original vertex incident on a positive-area owner piece.
     /// Header words are parent, region, simplex, vertex and stencil length.
     /// The stencil encodes just the nonzero rational weights, sorted by global row.
     static std::vector<std::uint64_t> ownedVertexStencils(const PlanarMaterialCut& cut,
-                                                         const VertexRows& rows, std::size_t word_limit);
+                                                         const RegionalIndices& rows, std::size_t word_limit);
     static void evaluateVertexStencil(std::span<const std::uint64_t> stencil, std::span<const Real> field,
                                       std::span<Real> sample);
     /// Unsigned sum of per-record hashes, composable across disjoint source owners.

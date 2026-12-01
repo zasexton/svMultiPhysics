@@ -194,6 +194,7 @@ mapPlanarMaterialVertices(const LevelSetInterfaceDomain& accepted, const assembl
 /// trajectories include every source whose image reaches a local parent
 /// (including arrivals from other owners). Collectives belong to the caller.
 /// Negative regions connect only across a common interval of positive length.
+/// Clipping also supports distributed wet parents with only local vertex numbering.
 [[nodiscard]] PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request,
                                                        const assembly::IMeshAccess& mesh,
                                                        std::span<const PlanarMaterialTriangle> trajectories);

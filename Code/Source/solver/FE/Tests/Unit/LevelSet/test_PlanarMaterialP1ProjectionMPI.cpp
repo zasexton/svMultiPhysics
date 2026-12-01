@@ -182,6 +182,73 @@ TEST(PlanarMaterialP1ProjectionMPI, AffineFieldsCrossFromAnOwnerIntoAnEmptyNeigh
 }
 #endif
 
+TEST(PlanarMaterialCutMPI, MigratesGeometryUsingCellAndFaceIdsWithoutVertexIds)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two triangle owners";
+    for (const bool partial : {false, true}) {
+        auto native = projectedSquare(0, comm.rank());
+        const auto all_vertex_ids = native->vertex_gids();
+        ASSERT_FALSE(collectiveAnyTrue(all_vertex_ids.size() != 3, comm));
+        auto incomplete = all_vertex_ids;
+        if (partial)
+            incomplete.front() = svmp::INVALID_GID;
+        else
+            incomplete.clear();
+        native->set_vertex_gids(incomplete);
+        assembly::MeshAccess mesh(*native);
+        ASSERT_FALSE(collectiveAnyTrue(!mesh.globalEntityIdsAvailable() || mesh.numCells() != 1, comm));
+        EXPECT_THROW((void)mesh.vertexGlobalId(0), std::invalid_argument);
+        const bool publishes = mesh.getCellGlobalId(0) == 0;
+        std::vector<interfaces::PlanarMaterialTriangle> owned;
+        if (publishes) {
+            auto& t = owned.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = 71;
+            t.source_coordinates = t.departure = {{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}};
+            t.arrival = {{{.625, .625, 0}, {.875, .625, 0}, {.625, .875, 0}}};
+            t.interface_edges = {31, 32, 33};
+        }
+        const auto cut = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh, owned, comm);
+        ASSERT_FALSE(collectiveAnyTrue(cut.overlaps.size() != (publishes ? 0u : 1u), comm));
+        Real area = 0;
+        for (const auto& rule : cut.trajectoryQuadrature(1., 1.))
+            for (const auto& pt : rule.points)
+                area += pt.new_weight;
+        EXPECT_NEAR(collectiveSumDouble(area, comm), 1. / 32, 2e-15);
+        EXPECT_THROW((void)dofs::buildPlanarMaterialP1Layout(cut, mesh, comm), std::exception);
+
+        native->set_vertex_gids(all_vertex_ids);
+        const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
+        const auto numbered = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh, owned, comm);
+        const auto numbered_layout = dofs::buildPlanarMaterialP1Layout(numbered, mesh, comm);
+        EXPECT_EQ(layout.receivingChartDigest(), numbered_layout.receivingChartDigest());
+        std::vector<Real> x;
+        for (GlobalIndex row = 0; row < layout.numRows(); ++row) {
+            const auto gid = layout.key(row).vertex_global_id;
+            x.push_back(gid == 1 || gid == 3);
+        }
+        const auto values = samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1, comm);
+        if (publishes) {
+            EXPECT_EQ(values, (std::vector<Real>{.625, .875, .625}));
+        } else {
+            EXPECT_TRUE(values.empty());
+        }
+        native->set_vertex_gids(incomplete);
+        EXPECT_THROW((void)samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1, comm), std::exception);
+        auto relabeled = all_vertex_ids;
+        std::swap(relabeled[0], relabeled[1]);
+        native->set_vertex_gids(relabeled);
+        try {
+            (void)samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1, comm);
+            ADD_FAILURE() << "the receiving layout acquired different vertex identities";
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("on parent 1"), std::string::npos) << e.what();
+        }
+    }
+}
+
 TEST(PlanarMaterialP1VertexTraceMPI, RejectsMixedReceivingChartsWithTheSameSourcesAndRowCount)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);

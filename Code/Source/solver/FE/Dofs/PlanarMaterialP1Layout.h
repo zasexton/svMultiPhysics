@@ -92,7 +92,8 @@ class PlanarMaterialP1Layout
 /// Collective on the mesh communicator. Ranks agree on the registered cut's
 /// logical identity and source revisions before publishing owned active regions.
 /// All ranks see the same global row numbering and anchor-cell owners.
-/// Components of a vector field use the same scalar support rows.
+/// Components of a vector field use the same scalar support rows. A distributed
+/// wet parent needs authoritative global vertex IDs when this layout is built.
 [[nodiscard]] PlanarMaterialP1Layout
 buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
                             const systems::CollectiveCommunicator& comm = {});

@@ -139,7 +139,11 @@ std::vector<Real> samplePlanarMaterialP1Vertices(
             for (const auto& entry : registered)
                 if (!sources.contains(entry.first))
                     throw std::invalid_argument("missing " + entry.first.description());
-        Builder::validateVertexCharts(cut, mesh);
+        Builder::validateVertexCharts(cut, mesh, [&](GlobalIndex parent, std::uint64_t region) {
+            const auto& basis = target.ownerVolumeRows(parent, region);
+            return std::array{target.key(basis[0]).vertex_global_id, target.key(basis[1]).vertex_global_id,
+                              target.key(basis[2]).vertex_global_id};
+        });
         if (comm.isParallel()) {
             const interfaces::GeneratedInterfaceMarkerKey key{r.source, r.generated_domain_id, r.isovalue,
                                                               r.interface_marker};

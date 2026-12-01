@@ -656,10 +656,18 @@ struct TrajectoryPiece {
     long double old_area, new_area;
 };
 
+constexpr unsigned all_chart_vertices = 7u;
+
+struct ChartVertices {
+    std::array<GlobalIndex, 3> ids;
+    unsigned global_mask{};
+    bool operator==(const ChartVertices&) const = default;
+};
+
 struct ParentChart {
     GlobalIndex global;
     int owner;
-    std::array<GlobalIndex, 3> vertices;
+    ChartVertices vertices;
     PlanarTriangleCoordinates coordinates;
     bool operator==(const ParentChart&) const = default;
 
@@ -668,8 +676,10 @@ struct ParentChart {
         detail::PlanarMaterialWordDigest content;
         content.append(static_cast<std::uint64_t>(global));
         content.append(static_cast<std::uint64_t>(owner));
+        if (vertices.global_mask != all_chart_vertices)
+            content.append(vertices.global_mask);
         for (std::size_t j = 0; j < 3; ++j) {
-            content.append(static_cast<std::uint64_t>(vertices[j]));
+            content.append(static_cast<std::uint64_t>(vertices.ids[j]));
             for (const auto x : coordinates[j])
                 content.append(std::bit_cast<std::uint64_t>(x == 0 ? Real{0} : x));
         }
@@ -677,16 +687,21 @@ struct ParentChart {
     }
 };
 
-std::array<GlobalIndex, 3> chartVertices(const assembly::IMeshAccess& mesh, std::array<GlobalIndex, 3> nodes)
+ChartVertices chartVertices(const assembly::IMeshAccess& mesh, const std::array<GlobalIndex, 3>& nodes)
 {
+    ChartVertices vertices{nodes};
 #if SVMP_FE_WITH_MESH
-    if (const auto* native = dynamic_cast<const assembly::MeshAccess*>(&mesh))
-        for (auto& node : nodes)
-            node = native->vertexGlobalId(node);
+    if (const auto* native = dynamic_cast<const assembly::MeshAccess*>(&mesh)) {
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+            if (const auto id = native->assignedVertexGlobalId(nodes[i])) {
+                vertices.ids[i] = *id;
+                vertices.global_mask |= 1u << i;
+            }
+    }
 #else
     (void)mesh;
 #endif
-    return nodes;
+    return vertices;
 }
 
 ParentChart producerChart(const Parent& parent, const assembly::IMeshAccess& mesh)
@@ -699,7 +714,8 @@ ParentChart producerChart(const Parent& parent, const assembly::IMeshAccess& mes
     return chart;
 }
 
-ParentChart currentChart(const assembly::IMeshAccess& mesh, MeshIndex cell)
+ParentChart currentChart(const assembly::IMeshAccess& mesh, MeshIndex cell, unsigned frozen_mask,
+                         ChartVertices& current_vertices)
 {
     std::vector<GlobalIndex> nodes;
     std::vector<Point> coordinates;
@@ -707,8 +723,15 @@ ParentChart currentChart(const assembly::IMeshAccess& mesh, MeshIndex cell)
     mesh.getCellCoordinates(cell, coordinates);
     if (mesh.getCellType(cell) != ElementType::Triangle3 || nodes.size() != 3 || coordinates.size() != 3)
         throw std::invalid_argument("invalid planar receiving parent chart");
-    return {mesh.getCellGlobalId(cell), mesh.getCellOwnerRank(cell),
-            chartVertices(mesh, {nodes[0], nodes[1], nodes[2]}),
+    current_vertices = chartVertices(mesh, {nodes[0], nodes[1], nodes[2]});
+    auto vertices = current_vertices;
+    // A later layout may have acquired explicit vertex IDs. Verify the producer
+    // in the numbering actually available when each corner was frozen.
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+        if (!(frozen_mask & (1u << i)))
+            vertices.ids[i] = nodes[i];
+    vertices.global_mask &= frozen_mask;
+    return {mesh.getCellGlobalId(cell), mesh.getCellOwnerRank(cell), vertices,
             {coordinates[0], coordinates[1], coordinates[2]}};
 }
 
@@ -723,6 +746,7 @@ struct OriginalVertex {
 struct RepresentedCell {
     bool owned{false};
     bool clockwise_parent{false};
+    unsigned chart_vertex_mask{};
     std::map<std::uint64_t, std::vector<TrajectoryPiece>> trajectories;
     // Ghost reference points are expressed in this rank's own corner order.
     // Conservative transfer uses only the receiving owner's registered fan.
@@ -1110,14 +1134,23 @@ std::uint64_t detail::PlanarMaterialCutBuilder::validateLayoutCharts(const Plana
         const auto it = geometry.cells.find(local);
         if (it == geometry.cells.end() || it->second.regions.empty())
             return;
-        const auto chart = currentChart(mesh, local);
+        ChartVertices current;
+        auto chart = currentChart(mesh, local, it->second.chart_vertex_mask, current);
         const auto retained = geometry.owned_vertex_charts.find(local);
         if (retained != geometry.owned_vertex_charts.end() && retained->second != chart)
             throw std::invalid_argument("stale receiving material chart on parent " + std::to_string(chart.global));
         const auto signature = chart.digest();
         visible += signature;
-        if (it->second.owned)
-            owned += signature;
+        if (it->second.owned) {
+            if (current.global_mask == chart.vertices.global_mask) {
+                owned += signature;
+            } else {
+                // The P1 owner record binds the global IDs used by the current
+                // layout even if only local numbering existed during clipping.
+                chart.vertices = current;
+                owned += chart.digest();
+            }
+        }
         ++count;
     });
     if (count != geometry.visible_wet_parents || visible != geometry.visible_chart_digest)
@@ -1126,12 +1159,21 @@ std::uint64_t detail::PlanarMaterialCutBuilder::validateLayoutCharts(const Plana
 }
 
 void detail::PlanarMaterialCutBuilder::validateVertexCharts(const PlanarMaterialCut& cut,
-                                                            const assembly::IMeshAccess& mesh)
+                                                            const assembly::IMeshAccess& mesh,
+                                                            const RegionalIndices& layout_vertices)
 {
     const auto& charts = cut.geometry_->owned_vertex_charts;
     const auto check = [&](MeshIndex local, const ParentChart& expected) {
-        if (!mesh.isOwnedCell(local) || currentChart(mesh, local) != expected)
+        ChartVertices current;
+        if (!mesh.isOwnedCell(local) || currentChart(mesh, local, expected.vertices.global_mask, current) != expected)
             throw std::invalid_argument("stale receiving material chart on parent " + std::to_string(expected.global));
+        if (expected.vertices.global_mask != all_chart_vertices) {
+            const auto region = cut.geometry_->cells.at(local).regions.front();
+            if ((mesh.parallelSize() > 1 && current.global_mask != all_chart_vertices) ||
+                current.ids != layout_vertices(expected.global, region))
+                throw std::invalid_argument("stale regional P1 vertex identities on parent " +
+                                            std::to_string(expected.global));
+        }
     };
     if (mesh.cellIdsAreDense()) {
         for (const auto& [local, chart] : charts) {
@@ -1155,7 +1197,7 @@ void detail::PlanarMaterialCutBuilder::validateVertexCharts(const PlanarMaterial
 }
 
 std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedVertexStencils(
-    const PlanarMaterialCut& cut, const VertexRows& rows, std::size_t word_limit)
+    const PlanarMaterialCut& cut, const RegionalIndices& rows, std::size_t word_limit)
 {
     const auto& geometry = *cut.geometry_;
     std::vector<std::uint64_t> words;
@@ -2106,6 +2148,7 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices);
         if (!cell.regions.empty()) {
             const auto chart = producerChart(parent, mesh);
+            cell.chart_vertex_mask = chart.vertices.global_mask;
             represented->visible_chart_digest += chart.digest();
             ++represented->visible_wet_parents;
             if (represented->original_vertices.size() != prior_hits)
