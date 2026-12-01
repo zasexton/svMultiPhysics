@@ -1,0 +1,97 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+
+#ifndef SVMP_FE_INTERFACES_PLANARMATERIALCUT_H
+#define SVMP_FE_INTERFACES_PLANARMATERIALCUT_H
+
+#include "Interfaces/LevelSetGeometrySnapshot.h"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <vector>
+
+namespace svmp::FE::interfaces
+{
+
+using PlanarTriangleCoordinates = std::array<std::array<Real, 3>, 3>;
+
+/// One affine trajectory of a material triangle. The three arrays use the
+/// same vertex order. Departure and arrival are physical positions; the
+/// source coordinates refer to the accepted background parent. A positive
+/// interface_edges[i] identifies the transported interface on edge i -> i+1.
+/// Edges inside the material or on a physical wall have identity zero.
+struct PlanarMaterialTriangle {
+    GlobalIndex source_parent_global_id{INVALID_GLOBAL_INDEX};
+    std::uint64_t source_region{0};
+    LocalIndex source_simplex{0};
+    PlanarTriangleCoordinates source_coordinates{};
+    PlanarTriangleCoordinates departure{};
+    PlanarTriangleCoordinates arrival{};
+    std::array<std::uint64_t, 3> interface_edges{};
+};
+
+/// A positive-area piece of a source image inside one fixed background
+/// triangle. Corresponding vertices give the affine pullback for fields at
+/// any receiving quadrature point. jacobian is new physical area / old area.
+struct PlanarMaterialOverlap {
+    GlobalIndex source_parent_global_id{INVALID_GLOBAL_INDEX};
+    std::uint64_t source_region{0};
+    LocalIndex source_simplex{0};
+    MeshIndex target_parent{-1};
+    std::uint64_t target_region{0};
+    PlanarTriangleCoordinates source_coordinates{};
+    PlanarTriangleCoordinates target_coordinates{};
+    Real jacobian{0};
+    Real source_measure{0}; // physical area of this piece before transport
+};
+
+struct PlanarMaterialP1Transfer {
+    std::array<Real, 9> receiving_mass{};  // row-major, receiving test/trial
+    std::array<Real, 9> source_coupling{}; // receiving test, source trial
+};
+
+/// Integrate N_new N_new and N_new N_old with the same old physical
+/// measure on an overlap. Scatter by the target/source region and parent
+/// of that overlap. The optional weight is evaluated in old parent coordinates.
+[[nodiscard]] PlanarMaterialP1Transfer
+planarMaterialP1Transfer(const PlanarMaterialOverlap& overlap, int quadrature_order,
+                         const std::function<Real(const std::array<Real, 3>&)>& source_weight = {});
+
+struct PlanarMaterialCut {
+    LevelSetInterfaceDomain domain;
+    LevelSetGeometryScalarEvaluator evaluator;
+    std::vector<PlanarMaterialOverlap> overlaps;
+    /// Material edge identity in domain.fragments() order. Multiple receiving
+    /// parents or exposed intervals may refer to the same incoming edge.
+    std::vector<std::uint64_t> interface_edges;
+};
+
+using PlanarMaterialPositionMap = std::function<std::array<Real, 3>(
+    const CutInterfaceVolumeRegion&, const std::array<Real, 3>& source_coordinate,
+    const std::array<Real, 3>& departure)>;
+
+/// Trace the vertices of each owned, accepted negative region with its own
+/// one-sided field. Supply a carried cut's interface_edges when advancing it;
+/// an initial nodal cut seeds those identities from its published fragments.
+/// Each returned source simplex has a unique key across owners and contains
+/// the physical and parent data needed by a receiving rank.
+[[nodiscard]] std::vector<PlanarMaterialTriangle>
+mapPlanarMaterialVertices(const LevelSetInterfaceDomain& accepted, const assembly::IMeshAccess& mesh,
+                          const PlanarMaterialPositionMap& map,
+                          std::span<const std::uint64_t> interface_edges = {});
+
+/// Intersect the images with each locally visible fixed Triangle3 parent,
+/// forming both phase regions and the exposed oriented interface. Input
+/// trajectories include every source whose image reaches a local parent
+/// (including arrivals from other owners). Collectives belong to the caller.
+/// Negative regions connect only across a common interval of positive length.
+[[nodiscard]] PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request,
+                                                       const assembly::IMeshAccess& mesh,
+                                                       std::span<const PlanarMaterialTriangle> trajectories);
+
+} // namespace svmp::FE::interfaces
+
+#endif

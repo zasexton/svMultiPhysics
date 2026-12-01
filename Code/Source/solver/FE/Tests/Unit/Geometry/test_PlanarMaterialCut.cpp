@@ -1,0 +1,320 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+
+#include <gtest/gtest.h>
+
+#include "Assembly/CutIntegrationContext.h"
+#include "Assembly/FunctionalAssembler.h"
+#if SVMP_FE_WITH_MESH
+#include "Assembly/MeshAccess.h"
+#include "Mesh/Mesh.h"
+#endif
+#include "Forms/FormExpr.h"
+#include "Interfaces/LevelSetInterfaceBuilder.h"
+#include "Interfaces/PlanarMaterialCut.h"
+#include "Math/DenseLinearAlgebra.h"
+#include "Spaces/H1Space.h"
+#include "Systems/FunctionalFormEvaluator.h"
+#include "Systems/SystemCollectives.h"
+#include "Tests/Unit/Forms/FormsTestHelpers.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <set>
+#include <vector>
+
+namespace
+{
+namespace FE = svmp::FE;
+namespace I = FE::interfaces;
+using Side = FE::geometry::CutIntegrationSide;
+using Point = std::array<FE::Real, 3>;
+using Triangle = std::array<Point, 3>;
+
+I::PlanarMaterialTriangle material(Triangle triangle, std::uint64_t region)
+{
+    I::PlanarMaterialTriangle source;
+    source.source_parent_global_id = 0;
+    source.source_region = region;
+    source.source_coordinates = triangle;
+    source.departure = triangle;
+    source.arrival = triangle;
+    source.interface_edges = {region * 3, region * 3 + 1, region * 3 + 2};
+    return source;
+}
+
+I::CutInterfaceDomainRequest request()
+{
+    I::CutInterfaceDomainRequest r;
+    r.generated_domain_id = "carried-region";
+    r.source = I::LevelSetInterfaceSource::fromEvaluator("carried-region", 1, 2);
+    r.interface_marker = 92;
+    r.quadrature_order = 2;
+    return r;
+}
+
+TEST(PlanarMaterialCut, NativeFormsMeasureAnEnclosedShearedInterface)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto source = material({{{.2, .2, 0}, {.4, .2, 0}, {.2, .4, 0}}}, 11);
+    for (auto& x : source.arrival)
+        x[0] += x[1] / 2;
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&source, 1});
+    const auto snapshot =
+        I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator, "carried-region");
+    FE::assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(snapshot);
+    FE::assembly::FunctionalAssembler assembler;
+    auto dofs = FE::forms::test::createSingleTriangleDofMap();
+    FE::spaces::H1Space space(FE::ElementType::Triangle3, 1);
+    assembler.setMesh(mesh);
+    assembler.setDofMap(dofs);
+    assembler.setSpace(space);
+    const auto one = FE::forms::FormExpr::constant(1);
+    const auto position = FE::forms::FormExpr::coordinate();
+    const auto x = position.component(0);
+    const auto y = position.component(1);
+    const auto nx = FE::forms::FormExpr::normal().component(0);
+    const auto negative = FE::forms::CutVolumeSide::Negative;
+    const auto positive = FE::forms::CutVolumeSide::Positive;
+    const auto marker = request().interface_marker;
+    std::vector<FE::forms::FormExpr> forms{one.dCutVolume(marker, negative),
+                                           one.dCutVolume(marker, positive),
+                                           x.dCutVolume(marker, negative),
+                                           y.dCutVolume(marker, negative),
+                                           one.dI(marker),
+                                           (x * nx).dI(marker)};
+    const auto values = FE::systems::evaluateFunctionalForms(assembler, forms, &context,
+                                                             FE::systems::CollectiveCommunicator{});
+    ASSERT_EQ(values.size(), 6u);
+    EXPECT_NEAR(values[0].value, .02, 2e-13);
+    EXPECT_NEAR(values[1].value, .48, 2e-13);
+    EXPECT_NEAR(values[2].value, .02 * .4, 2e-13);
+    EXPECT_NEAR(values[3].value, .02 * 4 / 15, 2e-13);
+    EXPECT_NEAR(values[4].value, (1 + std::sqrt(5.)) / 5, 2e-13);
+    EXPECT_NEAR(values[5].value, .02, 2e-13);
+    ASSERT_EQ(cut.overlaps.size(), 1u);
+    const auto& patch = cut.overlaps.front();
+    EXPECT_EQ(patch.source_region, 11u);
+    EXPECT_DOUBLE_EQ(patch.jacobian, 1);
+    for (std::size_t i = 0; i < 3; ++i) {
+        EXPECT_NEAR(patch.target_coordinates[i][0],
+                    patch.source_coordinates[i][0] + patch.source_coordinates[i][1] / 2, 1e-14);
+        EXPECT_DOUBLE_EQ(patch.target_coordinates[i][1], patch.source_coordinates[i][1]);
+    }
+}
+
+TEST(PlanarMaterialCut, PointContactKeepsTwoRegionsAndACommonEdgeJoinsThem)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto a = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 11);
+    auto point = material({{{.375, .125, 0}, {.625, .125, 0}, {.375, .375, 0}}}, 12);
+    std::array sources{a, point};
+    const auto count = [](const auto& cut) {
+        return std::count_if(cut.domain.volumeRegions().begin(), cut.domain.volumeRegions().end(),
+                             [](const auto& r) { return r.side == Side::Negative; });
+    };
+    const auto at_point = I::buildPlanarMaterialCut(request(), mesh, sources);
+    EXPECT_EQ(count(at_point), 2);
+    ASSERT_EQ(at_point.overlaps.size(), 2u);
+    EXPECT_NE(at_point.overlaps[0].target_region, at_point.overlaps[1].target_region);
+    sources[1] = material({{{.375, .125, 0}, {.375, .375, 0}, {.125, .375, 0}}}, 12);
+    const auto joined = I::buildPlanarMaterialCut(request(), mesh, sources);
+    EXPECT_EQ(count(joined), 1);
+    EXPECT_EQ(joined.domain.fragments().size(), 4u);
+    ASSERT_EQ(joined.overlaps.size(), 2u);
+    EXPECT_EQ(joined.overlaps[0].target_region, joined.overlaps[1].target_region);
+    EXPECT_NE(joined.overlaps[0].source_region, joined.overlaps[1].source_region);
+}
+
+TEST(PlanarMaterialCut, TracesTheAcceptedRegionAtEachVertexAndRetainsItsBoundaryIdentity)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto source = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 9);
+    const auto accepted = I::buildPlanarMaterialCut(request(), mesh, {&source, 1});
+    const auto map = [](const I::CutInterfaceVolumeRegion&, const Point&, const Point& x) {
+        return Point{x[0] + .5 * x[1], x[1], x[2]};
+    };
+    const auto trajectories =
+        I::mapPlanarMaterialVertices(accepted.domain, mesh, map, accepted.interface_edges);
+    ASSERT_EQ(trajectories.size(), 1u);
+    auto stage_request = request();
+    ++stage_request.source.value_revision;
+    const auto trial = I::buildPlanarMaterialCut(stage_request, mesh, trajectories);
+    const std::set<std::uint64_t> edges(trial.interface_edges.begin(), trial.interface_edges.end());
+    EXPECT_EQ(edges, (std::set<std::uint64_t>{27, 28, 29}));
+    ASSERT_EQ(trial.overlaps.size(), 1u);
+    EXPECT_EQ(trial.overlaps.front().source_region, accepted.overlaps.front().target_region);
+    EXPECT_NE(trial.overlaps.front().target_region, accepted.overlaps.front().target_region);
+    for (const auto& fragment : accepted.domain.fragments()) {
+        for (const auto& v : fragment.vertices)
+            EXPECT_TRUE(v.point[0] == .125 || v.point[0] == .375);
+    }
+}
+
+TEST(PlanarMaterialCut, SeedsOnlyTheFreeEdgeFromAnAcceptedNodalCutAtAWall)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto req = request();
+    I::LevelSetCellCutInput cell;
+    cell.parent_cell = 0;
+    cell.element_type = FE::ElementType::Triangle3;
+    mesh.getCellCoordinates(0, cell.node_coordinates);
+    cell.level_set_values = {-.5, .5, .5};
+    auto initial = I::cutLinearLevelSetCell2D(req, cell);
+    I::LevelSetInterfaceDomain accepted(req);
+    for (auto& piece : initial.volume_regions)
+        accepted.addVolumeRegion(std::move(piece));
+    for (auto& edge : initial.fragments)
+        accepted.addFragment(std::move(edge));
+    const auto trajectories = I::mapPlanarMaterialVertices(
+        accepted, mesh, [](const auto&, const Point&, const Point& x) { return x; });
+    const auto carried = I::buildPlanarMaterialCut(req, mesh, trajectories);
+    ASSERT_EQ(carried.domain.fragments().size(), 1u);
+    EXPECT_NEAR(carried.domain.fragments().front().measure, std::sqrt(.5), 2e-14);
+    const auto snapshot =
+        I::buildLevelSetGeometrySnapshot(carried.domain, {}, {}, mesh, {}, carried.evaluator);
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume, .125, 2e-14);
+}
+
+TEST(PlanarMaterialCut, RejectsFoldedMapsAndOverlappingMaterial)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto a = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 11);
+    auto folded = a;
+    std::swap(folded.arrival[1], folded.arrival[2]);
+    EXPECT_THROW(I::buildPlanarMaterialCut(request(), mesh, {&folded, 1}), std::invalid_argument);
+    a.source_region = 12;
+    EXPECT_THROW(I::buildPlanarMaterialCut(request(), mesh, std::array{a, material(a.departure, 11)}),
+                 std::invalid_argument);
+}
+
+TEST(PlanarMaterialCut, KeepsADryPocketInTheComplementOfAConnectedRegion)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    std::vector<I::PlanarMaterialTriangle> sources;
+    const auto rectangle = [&](double x0, double y0, double x1, double y1) {
+        sources.push_back(material({{{x0, y0, 0}, {x1, y0, 0}, {x1, y1, 0}}}, sources.size() + 1));
+        sources.push_back(material({{{x0, y0, 0}, {x1, y1, 0}, {x0, y1, 0}}}, sources.size() + 1));
+    };
+    rectangle(.125, .125, .375, .1875);
+    rectangle(.125, .3125, .375, .375);
+    rectangle(.125, .1875, .1875, .3125);
+    rectangle(.3125, .1875, .375, .3125);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, sources);
+    std::vector<double> dry;
+    for (const auto& r : cut.domain.volumeRegions()) {
+        if (r.side == Side::Positive)
+            dry.push_back(r.measure);
+        else
+            EXPECT_DOUBLE_EQ(r.measure, .046875);
+    }
+    std::sort(dry.begin(), dry.end());
+    EXPECT_EQ(dry, (std::vector<double>{.015625, .4375}));
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    EXPECT_DOUBLE_EQ(snapshot->ledger().owned_unpruned_negative_physical_volume, .046875);
+}
+
+TEST(PlanarMaterialCut, ProjectsAffineHistoryWithArrivingMassOnIndependentParentRegions)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto moving = material({{{.0625, .125, 0}, {.1875, .125, 0}, {.0625, .25, 0}}}, 11);
+    const auto resting = material({{{.625, .125, 0}, {.75, .125, 0}, {.625, .25, 0}}}, 12);
+    for (auto& x : moving.arrival)
+        x[0] = 2 * x[0] + .0625;
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, std::array{moving, resting});
+    ASSERT_EQ(cut.overlaps.size(), 2u);
+    EXPECT_NE(cut.overlaps[0].target_region, cut.overlaps[1].target_region);
+    for (const auto& patch : cut.overlaps) {
+        const auto transfer = I::planarMaterialP1Transfer(patch, 3, [](const Point& x) { return 2 + x[0]; });
+        // u_old=3+x+y on the moving component, zero on the resting one.
+        const bool moves = patch.source_region == 11;
+        const std::array<double, 3> old = moves ? std::array<double, 3>{3, 4, 4} : std::array<double, 3>{};
+        std::array<double, 3> rhs{};
+        for (std::size_t i = 0; i < 3; ++i)
+            for (std::size_t j = 0; j < 3; ++j)
+                rhs[i] += transfer.source_coupling[i * 3 + j] * old[j];
+        const auto values =
+            FE::math::factor_dense_matrix({transfer.receiving_mass.begin(), transfer.receiving_mass.end()}, 3,
+                                          "material projection")
+                .solve(rhs);
+        // x_old=(x_new-.0625)/2 on the moving component.
+        const std::array<double, 3> expected =
+            moves ? std::array<double, 3>{2.96875, 3.46875, 3.96875} : std::array<double, 3>{};
+        for (std::size_t j = 0; j < 3; ++j)
+            EXPECT_NEAR(values[j], expected[j], 4e-12);
+        double integrated_mass = 0;
+        for (auto value : transfer.receiving_mass)
+            integrated_mass += value;
+        const auto old_cx = moves ? (.0625 + .1875 + .0625) / 3 : (.625 + .75 + .625) / 3;
+        EXPECT_NEAR(integrated_mass, .0078125 * (2 + old_cx), 2e-15);
+    }
+}
+
+#if SVMP_FE_WITH_MESH
+std::shared_ptr<svmp::Mesh> square()
+{
+    auto base = std::make_shared<svmp::MeshBase>();
+    const svmp::CellShape triangle{svmp::CellFamily::Triangle, 3, 1};
+    base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2}, {triangle, triangle});
+    base->finalize();
+    return svmp::create_mesh(std::move(base));
+}
+
+TEST(PlanarMaterialCut, RemovesInteriorContactOnABackgroundFace)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    const auto a = material({{{.5, .25, 0}, {.75, .25, 0}, {.25, .75, 0}}}, 11);
+    auto b = material({{{.25, .25, 0}, {.5, .25, 0}, {.25, .5, 0}}}, 12);
+    b.arrival = {{{.75, .25, 0}, {.75, .5, 0}, {.25, .75, 0}}};
+    const auto joined = I::buildPlanarMaterialCut(request(), mesh, std::array{a, b});
+    EXPECT_EQ(joined.domain.fragments().size(), 4u);
+    EXPECT_EQ(std::count(joined.interface_edges.begin(), joined.interface_edges.end(), a.interface_edges[1]),
+              0);
+    EXPECT_EQ(std::count(joined.interface_edges.begin(), joined.interface_edges.end(), b.interface_edges[2]),
+              0);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(joined.domain, {}, {}, mesh, {}, joined.evaluator);
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume, 0.125, 1e-13);
+}
+
+TEST(PlanarMaterialCut, PreservesSourceCoordinatesAndAreaRatioAcrossBackgroundCells)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    auto source = material({{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}}, 7);
+    // The affine map doubles area, and its image straddles x+y=1.
+    for (auto& x : source.arrival) {
+        x[0] = 2 * x[0] + .125;
+        x[1] += .125;
+    }
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&source, 1});
+    std::set<FE::MeshIndex> parents;
+    double old_area = 0, new_area = 0;
+    for (const auto& patch : cut.overlaps) {
+        parents.insert(patch.target_parent);
+        EXPECT_DOUBLE_EQ(patch.jacobian, 2);
+        std::vector<Point> x;
+        mesh.getCellCoordinates(patch.target_parent, x);
+        Triangle image;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& xi = patch.target_coordinates[i];
+            for (std::size_t k = 0; k < 3; ++k) {
+                image[i][k] = x[0][k] + xi[0] * (x[1][k] - x[0][k]) + xi[1] * (x[2][k] - x[0][k]);
+            }
+            EXPECT_NEAR(image[i][0], 2 * patch.source_coordinates[i][0] + .125, 2e-15);
+            EXPECT_NEAR(image[i][1], patch.source_coordinates[i][1] + .125, 2e-15);
+        }
+        const auto area = .5 * std::abs((image[1][0] - image[0][0]) * (image[2][1] - image[0][1]) -
+                                        (image[2][0] - image[0][0]) * (image[1][1] - image[0][1]));
+        new_area += area;
+        old_area += area / patch.jacobian;
+    }
+    EXPECT_EQ(parents.size(), 2u);
+    EXPECT_NEAR(new_area, .0625, 2e-15);
+    EXPECT_NEAR(old_area, .03125, 2e-15);
+}
+#endif
+} // namespace

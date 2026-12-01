@@ -900,6 +900,7 @@ set(FE_GEOMETRY_HEADERS
     Interfaces/LevelSetInterfaceDiagnostics.h
     Interfaces/LevelSetInterfaceGeometryWriter.h
     Interfaces/LevelSetInterfaceBuilder.h
+    Interfaces/PlanarMaterialCut.h
     Interfaces/LevelSetInterfaceDomain.h
     Interfaces/detail/ProducerArithmeticAssessment.h
     Geometry/FrameAwareTransform.h
@@ -936,6 +937,7 @@ set(FE_GEOMETRY_SOURCES
     Interfaces/LevelSetInterfaceDiagnostics.cpp
     Interfaces/LevelSetInterfaceGeometryWriter.cpp
     Interfaces/LevelSetInterfaceBuilder.cpp
+    Interfaces/PlanarMaterialCut.cpp
     Interfaces/detail/ProducerArithmeticAssessment.cpp
     Geometry/FrameAwareTransform.cpp
     Geometry/MovingFrame.cpp
@@ -2506,6 +2508,7 @@ if(FE_BUILD_TESTS)
         Tests/Unit/Geometry/test_GeneratedActiveBoundaryDomain.cpp
         Tests/Unit/Geometry/test_GeneratedInterfaceBoundaryIntersectionDomain.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceBuilder.cpp
+        Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDiagnostics.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceDomain.cpp
         Tests/Unit/Geometry/test_LevelSetInterfaceGeometryWriter.cpp
