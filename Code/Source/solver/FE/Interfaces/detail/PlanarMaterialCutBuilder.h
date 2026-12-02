@@ -77,6 +77,12 @@ struct PlanarMaterialCutBuilder {
     /// Verify the mesh charts used to build this layout and return the signature
     /// of the wet owner charts for the existing layout ownership exchange.
     static std::uint64_t validateLayoutCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh);
+    /// A pair of endpoints per owned, registered exposed fragment. Each endpoint is
+    /// the caller's tag (local parent and exact facet mask) followed by its exact
+    /// physical xy point. readBoundaryPoint consumes that point after exchange.
+    static std::vector<std::uint64_t> ownedBoundaryEndpointWords(
+        const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
+        const std::function<std::uint64_t(MeshIndex, std::uint8_t)>& endpoint_tag);
     /// Check only charts with retained owner vertex incidences during sampling.
     static void validateVertexCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
                                      const RegionalIndices& layout_vertices);

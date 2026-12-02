@@ -187,7 +187,114 @@ TEST(PlanarMaterialSignedDistance, ReportsTheOccupiedPhaseWhenDistanceIsUndefine
     }
 }
 
+PlanarMaterialTriangle tinyWedgeAt(Real origin)
+{
+    const auto source =
+        patch(0, {{{origin, origin, 0}, {origin + .125, origin, 0}, {origin, origin + .125, 0}}}, {0, 11, 0});
+    const Real d = std::ldexp(1., -55);
+    return source.withVertexDisplacements({{{0, 0, 0}, {d - .125, 0, 0}, {0, d - .125, 0}}});
+}
+
+TEST(PlanarMaterialSignedDistance, TranslationPreservesSubUlpWallEndpointsAndDistance)
+{
+    const Real d = std::ldexp(1., -55);
+    for (Real origin : {0., 1.}) {
+        const auto native = meshOf({origin, origin, origin + 1, origin, origin, origin + 1}, {0, 1, 2});
+        assembly::MeshAccess mesh(*native);
+        const auto field = scalarP1(*native);
+        const auto source = tinyWedgeAt(origin);
+        auto req = request();
+        req.isovalue = 0;
+        const auto cut = interfaces::buildPlanarMaterialCut(req, mesh, {&source, 1});
+        const auto result = derivePlanarMaterialSignedDistance(cut, mesh, field);
+        EXPECT_EQ(result.interface_segments, 1u);
+        EXPECT_EQ(result.open_ends, 2u);
+        const auto row = [&](GlobalIndex node) {
+            return static_cast<std::size_t>(field.getEntityDofMap()->getVertexDofs(node).front());
+        };
+        EXPECT_NEAR(result.coefficients.at(row(0)), -d / std::sqrt(2.), 1e-13 * d);
+        EXPECT_NEAR(result.coefficients.at(row(1)), (1 - d) / std::sqrt(2.), 1e-14);
+        EXPECT_NEAR(result.coefficients.at(row(2)), (1 - d) / std::sqrt(2.), 1e-14);
+    }
+}
+
+TEST(PlanarMaterialSignedDistance, RejectsAnAppendedUnregisteredExposedFragment)
+{
+    const auto native = meshOf({0, 0, 1, 0, 0, 1}, {0, 1, 2});
+    assembly::MeshAccess mesh(*native);
+    const auto field = scalarP1(*native);
+    const auto source = patch(0, {{{.125, .125, 0}, {.5, .125, 0}, {.125, .5, 0}}}, {11, 12, 13});
+    const auto cut = interfaces::buildPlanarMaterialCut(request(), mesh, {&source, 1});
+    auto changed = cut;
+    auto fake = changed.domain.fragments().front();
+    fake.vertices[0].parent_coordinate = {0, 0, 0};
+    fake.vertices[0].parent_facet_mask = 5;
+    fake.vertices[1].parent_coordinate = {1, 0, 0};
+    fake.vertices[1].parent_facet_mask = 3;
+    fake.local_fragment_index = 3;
+    fake.stable_id = 0;
+    changed.domain.addFragment(fake);
+    ASSERT_EQ(&cut.domain.volumeRegions(), &changed.domain.volumeRegions());
+    EXPECT_THROW((void)derivePlanarMaterialSignedDistance(changed, mesh, field), std::invalid_argument);
+}
+
+TEST(PlanarMaterialSignedDistance, ReportsWhenTheShiftedCoefficientCannotRepresentThePhase)
+{
+    const auto native = meshOf({0, 0, 1, 0, 0, 1}, {0, 1, 2});
+    assembly::MeshAccess mesh(*native);
+    const auto field = scalarP1(*native);
+    const auto source = patch(0, {{{0, 0, 0}, {.5, 0, 0}, {0, .5, 0}}}, {0, 11, 0});
+    auto req = request();
+    req.isovalue = 1e16;
+    const auto cut = interfaces::buildPlanarMaterialCut(req, mesh, {&source, 1});
+    EXPECT_THROW((void)derivePlanarMaterialSignedDistance(cut, mesh, field), std::range_error);
+}
+
 #if FE_HAS_MPI && defined(MESH_HAS_MPI)
+TEST(PlanarMaterialSignedDistanceMPI, SubUlpOpenEndsReachADryOwnerAndFailedShiftsAreCollective)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two native owners";
+    auto native = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
+    native->build_from_arrays_global_and_partition(2, {1, 1, 2, 1, 1, 2, 2, 2}, {0, 3, 6}, {0, 1, 2, 1, 3, 2},
+                                                   {tri, tri}, svmp::PartitionHint::Cells, 0,
+                                                   {{"partition_method", "block"}});
+    assembly::MeshAccess mesh(*native);
+    ASSERT_EQ(mesh.numCells(), 1);
+    const auto field = scalarP1(*native);
+    std::vector<Point> corners;
+    mesh.getCellCoordinates(0, corners);
+    std::vector<PlanarMaterialTriangle> owned;
+    if (std::ranges::find(corners, Point{1, 1, 0}) != corners.end()) {
+        owned.push_back(tinyWedgeAt(1));
+        owned.front().source_parent_global_id = mesh.getCellGlobalId(0);
+    }
+    auto req = request();
+    req.isovalue = 0;
+    const auto cut = systems::buildDistributedPlanarMaterialCut(req, mesh, owned, comm);
+    const auto result = derivePlanarMaterialSignedDistance(cut, mesh, field);
+    EXPECT_EQ(result.open_ends, 2u);
+    for (GlobalIndex v = 0; v < mesh.numVertices(); ++v) {
+        const auto x = mesh.getNodeCoordinates(v);
+        const Real expected = ((x[0] - 1) + (x[1] - 1) - std::ldexp(1., -55)) / std::sqrt(2.);
+        const auto row = static_cast<std::size_t>(field.getEntityDofMap()->getVertexDofs(v).front());
+        EXPECT_NEAR(result.coefficients.at(row), expected, 1e-13 * std::abs(expected));
+    }
+    auto altered = cut;
+    if (!owned.empty()) {
+        auto duplicate = altered.domain.fragments().front();
+        duplicate.local_fragment_index = 1;
+        duplicate.stable_id = 0;
+        altered.domain.addFragment(duplicate);
+    }
+    EXPECT_THROW((void)derivePlanarMaterialSignedDistance(altered, mesh, field), std::exception);
+
+    req.isovalue = 1;
+    const auto shifted = systems::buildDistributedPlanarMaterialCut(req, mesh, owned, comm);
+    EXPECT_THROW((void)derivePlanarMaterialSignedDistance(shifted, mesh, field), std::range_error);
+}
+
 TEST(PlanarMaterialSignedDistanceMPI, RemoteSegmentsReachAFullyDryParentWithZeroHalo)
 {
     const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);

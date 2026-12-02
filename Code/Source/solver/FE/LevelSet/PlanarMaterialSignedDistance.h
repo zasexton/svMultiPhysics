@@ -39,6 +39,8 @@ struct PlanarMaterialSignedDistance {
 /// background P1 field order for FESystem::setPrescribedFieldCoefficients. With no
 /// exposed segment the distance is undefined: coefficients are empty and the two
 /// phase flags identify the represented volumes, allowing the caller to choose its policy.
+/// A nonzero distance that cannot retain its sign relative to the isovalue in a Real
+/// coefficient raises a collective error.
 [[nodiscard]] PlanarMaterialSignedDistance
 derivePlanarMaterialSignedDistance(const interfaces::PlanarMaterialCut& cut, const assembly::MeshAccess& mesh,
                                    const dofs::DofHandler& field);

@@ -5,6 +5,7 @@
 
 #include "Core/Types.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -19,10 +20,33 @@ struct Ray {
     Point2 direction{};
 };
 
-// For a carried boundary, boundary_ends has one physical-wall flag per segment
-// endpoint. A nodal zero polygon infers its open ends from segment incidence.
-[[nodiscard]] std::vector<Ray> openEnds(const std::vector<Real>& segments,
-                                        std::span<const std::uint8_t> boundary_ends = {});
+// A nondegenerate segment end is open when it is the sole incidence at its
+// position and lies on a physical boundary. Query point identity in the
+// producer's representation, which can be exact even when nodal output is Real.
+template <class Position, class Mark>
+void forEachOpenSegmentEnd(std::size_t segment_count, Position position,
+                           std::span<const std::uint8_t> boundary_ends, Mark mark)
+{
+    std::vector<std::size_t> ends;
+    ends.reserve(2 * segment_count);
+    for (std::size_t i = 0; i < 2 * segment_count; i += 2) {
+        if (position(i) != position(i + 1)) {
+            ends.push_back(i);
+            ends.push_back(i + 1);
+        }
+    }
+    std::sort(ends.begin(), ends.end(), [&](auto a, auto b) { return position(a) < position(b); });
+    for (std::size_t i = 0; i < ends.size();) {
+        std::size_t j = i + 1;
+        while (j < ends.size() && position(ends[j]) == position(ends[i]))
+            ++j;
+        if (j == i + 1 && (boundary_ends.empty() || boundary_ends[ends[i]]))
+            mark(ends[i]);
+        i = j;
+    }
+}
+
+[[nodiscard]] std::vector<Ray> openEnds(const std::vector<Real>& segments);
 [[nodiscard]] Real distanceToSegments(const Point2& x, const std::vector<Real>& segments,
                                       const std::vector<Ray>& rays);
 } // namespace svmp::FE::level_set::detail

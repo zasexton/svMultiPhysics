@@ -275,56 +275,18 @@ namespace detail {
 // End points that belong to a single segment, continued away from it.  A
 // cell touched by the zero set at one vertex reports a segment of zero
 // length there; it has no direction and ends nothing.
-std::vector<Ray> openEnds(const std::vector<Real>& segments,
-                          std::span<const std::uint8_t> boundary_ends)
+std::vector<Ray> openEnds(const std::vector<Real>& segments)
 {
-    struct End {
-        Point2 p{};
-        Point2 other{};
-        bool boundary{};
+    const auto point = [&](std::size_t i) {
+        return Point2{segments[2 * i], segments[2 * i + 1]};
     };
-    const std::size_t count = segments.size() / 4u;
-    std::vector<End> ends;
-    ends.reserve(2u * count);
-    for (std::size_t s = 0; s < count; ++s) {
-        const Point2 p0{segments[4u * s], segments[4u * s + 1u]};
-        const Point2 p1{segments[4u * s + 2u], segments[4u * s + 3u]};
-        if (p0 == p1) {
-            continue;
-        }
-        ends.push_back({p0, p1, boundary_ends.empty() || boundary_ends[2u * s] != 0});
-        ends.push_back({p1, p0, boundary_ends.empty() || boundary_ends[2u * s + 1u] != 0});
-    }
-    std::sort(ends.begin(), ends.end(), [](const End& a, const End& b) {
-        if (a.p[0] != b.p[0]) {
-            return a.p[0] < b.p[0];
-        }
-        if (a.p[1] != b.p[1]) {
-            return a.p[1] < b.p[1];
-        }
-        if (a.other[0] != b.other[0]) {
-            return a.other[0] < b.other[0];
-        }
-        return a.other[1] < b.other[1];
-    });
     std::vector<Ray> rays;
-    for (std::size_t i = 0; i < ends.size();) {
-        std::size_t j = i + 1u;
-        while (j < ends.size() && ends[j].p == ends[i].p) {
-            ++j;
-        }
-        if (j - i == 1u && ends[i].boundary) {
-            const Real dx = ends[i].p[0] - ends[i].other[0];
-            const Real dy = ends[i].p[1] - ends[i].other[1];
-            const Real length = std::hypot(dx, dy);
-            if (length > Real{0.0}) {
-                rays.push_back({ends[i].p, {dx / length, dy / length}});
-            } else {
-                rays.push_back({ends[i].p, {Real{0.0}, Real{0.0}}});
-            }
-        }
-        i = j;
-    }
+    forEachOpenSegmentEnd(segments.size() / 4, point, {}, [&](std::size_t i) {
+        const auto p = point(i), other = point(i ^ 1u);
+        const Real dx = p[0] - other[0], dy = p[1] - other[1];
+        const Real length = std::hypot(dx, dy);
+        rays.push_back({p, {dx / length, dy / length}});
+    });
     return rays;
 }
 

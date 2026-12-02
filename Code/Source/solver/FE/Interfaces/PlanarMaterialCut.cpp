@@ -3,6 +3,7 @@
  */
 
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
+#include "Interfaces/detail/PlanarMaterialBoundaryPoint.h"
 
 #include "Assembly/Assembler.h"
 #if SVMP_FE_WITH_MESH
@@ -1106,9 +1107,19 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
     }
 }
 
+// Only the prefix of an owned parent's exact segments is published. The
+// suffix consists of neighboring traces used for local phase evaluation.
+// Keep just the additional incidence breakpoints that divide a published edge.
+struct OwnedSurfaceParent {
+    MeshIndex cell;
+    std::size_t segments;
+    std::map<std::size_t, std::vector<Vertex>> breaks;
+};
+
 void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent& parent,
                 const std::vector<Source>& sources, const std::set<std::size_t>& candidates,
-                const quadrature::QuadratureRule& rule, std::vector<OriginalVertex>& original_vertices)
+                const quadrature::QuadratureRule& rule, std::vector<OriginalVertex>& original_vertices,
+                std::vector<OwnedSurfaceParent>& owned_surface)
 {
     const auto& req = result.domain.request();
     field.owned = parent.owned;
@@ -1143,6 +1154,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     }
     field.segments = exposedSegments(parent, wet, neighbors);
     const auto published = field.segments.size();
+    if (parent.owned && published)
+        owned_surface.push_back({parent.local, published, {}});
     appendNeighborTraces(field.segments, neighbors);
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
@@ -1164,6 +1177,11 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     std::vector<IncidentSegment> traces;
     for (std::size_t j = 0; j < published; ++j) {
         const auto parts = incidentSegments(field.segments[j], wet, field.regions, dry, dry_regions);
+        if (parent.owned && parts.size() > 1) {
+            auto& breaks = owned_surface.back().breaks[j];
+            for (std::size_t i = 1; i < parts.size(); ++i)
+                breaks.push_back(parts[i].geometry.a);
+        }
         traces.insert(traces.end(), parts.begin(), parts.end());
     }
     LocalIndex number = 0;
@@ -1219,6 +1237,7 @@ struct PlanarMaterialCut::Storage {
     detail::PlanarMaterialCutBuilder::SourceSignatures owned_sources;
     LevelSetInterfaceDomain registered_domain;
     RepresentedDomain cells;
+    std::vector<OwnedSurfaceParent> owned_surface;
     std::vector<OriginalVertex> original_vertices;
     std::map<MeshIndex, ParentChart> owned_vertex_charts;
     std::uint64_t visible_chart_digest{};
@@ -1278,6 +1297,53 @@ std::uint64_t detail::PlanarMaterialCutBuilder::validateLayoutCharts(const Plana
     if (count != geometry.visible_wet_parents || visible != geometry.visible_chart_digest)
         throw std::invalid_argument("planar P1 layout mesh differs from the frozen receiving charts");
     return owned;
+}
+
+detail::ExactPlanarPoint detail::readBoundaryPoint(std::span<const std::uint64_t>& words)
+{
+    ExactPlanarPoint p;
+    for (auto& coordinate : p) {
+        const auto n = readInteger(words), d = readInteger(words);
+        if (d <= 0)
+            throw std::invalid_argument("invalid carried boundary coordinate denominator");
+        coordinate = Rational(n, d);
+    }
+    return p;
+}
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedBoundaryEndpointWords(
+    const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
+    const std::function<std::uint64_t(MeshIndex, std::uint8_t)>& endpoint_tag)
+{
+    (void)validateLayoutCharts(cut, mesh);
+    if (&cut.domain.fragments() != &cut.geometry_->registered_domain.fragments())
+        throw std::invalid_argument("carried signed distance requires the registered exposed fragments");
+    std::vector<std::uint64_t> words;
+    std::vector<Point> coordinates;
+    for (const auto& surface : cut.geometry_->owned_surface) {
+        const auto& segments = cut.geometry_->cells.at(surface.cell).segments;
+        mesh.getCellCoordinates(surface.cell, coordinates);
+        const auto physical = exactTriangle({coordinates[0], coordinates[1], coordinates[2]});
+        const auto append = [&](const Vertex& xi) {
+            words.push_back(endpoint_tag(surface.cell, parentFacetMask(xi)));
+            const auto x = affinePoint(physical, xi);
+            for (const auto* value : {&x.x, &x.y}) {
+                packInteger(words, numerator(*value));
+                packInteger(words, denominator(*value));
+            }
+        };
+        for (std::size_t i = 0; i < surface.segments; ++i) {
+            append(segments[i].a);
+            if (const auto split = surface.breaks.find(i); split != surface.breaks.end()) {
+                for (const auto& xi : split->second) {
+                    append(xi);
+                    append(xi);
+                }
+            }
+            append(segments[i].b);
+        }
+    }
+    return words;
 }
 
 void detail::PlanarMaterialCutBuilder::validateVertexCharts(const PlanarMaterialCut& cut,
@@ -2407,7 +2473,8 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
         auto& cell = represented->cells[parent.local];
         const auto prior_hits = represented->original_vertices.size();
-        appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices);
+        appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices,
+                   represented->owned_surface);
         if (!cell.regions.empty()) {
             const auto chart = producerChart(parent, mesh);
             cell.chart_vertex_mask = chart.vertices.global_mask;

@@ -6,10 +6,12 @@
 #include "Assembly/MeshAccess.h"
 #include "Dofs/DofHandler.h"
 #include "Dofs/EntityDofMap.h"
-#include "Geometry/CutQuadratureMapping.h"
+#include "Interfaces/detail/PlanarMaterialBoundaryPoint.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "LevelSet/detail/PlanarSegmentDistance.h"
 #include "Systems/SystemCollectives.h"
+
+#include <boost/multiprecision/cpp_bin_float.hpp>
 
 #include <algorithm>
 #include <array>
@@ -19,7 +21,6 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <set>
 #include <stdexcept>
 
 namespace svmp::FE::level_set
@@ -51,8 +52,8 @@ struct LocalGeometry {
     bool negative_volume{}, positive_volume{};
 };
 
-// Endpoint packet: physical x, y, and either its exact background corner DOF
-// or one of these non-corner locations. Only true wall ends may generate a ray.
+// An endpoint tag is its exact background corner DOF or a non-corner location.
+// Only true wall ends may continue beyond an exposed segment.
 constexpr auto interior_endpoint = std::numeric_limits<std::uint64_t>::max();
 constexpr auto wall_endpoint = interior_endpoint - 1;
 
@@ -62,7 +63,6 @@ LocalGeometry localGeometry(const PlanarMaterialCut& cut, const assembly::MeshAc
     const auto* entities = field.getEntityDofMap();
     if (mesh.dimension() != 2 || !field.isFinalized() || !entities)
         throw std::invalid_argument("carried signed distance requires a planar mesh and a scalar P1 field");
-    (void)interfaces::detail::PlanarMaterialCutBuilder::validateLayoutCharts(cut, mesh);
     LocalGeometry data;
     data.vertices.resize(static_cast<std::size_t>(mesh.numVertices()));
     std::vector<GlobalIndex> nodes;
@@ -83,6 +83,27 @@ LocalGeometry localGeometry(const PlanarMaterialCut& cut, const assembly::MeshAc
         }
     });
 
+    std::map<GlobalIndex, unsigned> wall_facets;
+    mesh.forEachPhysicalBoundaryFace([&](GlobalIndex face, GlobalIndex cell) {
+        const auto edge = static_cast<std::size_t>(mesh.getLocalFaceIndex(face, cell));
+        if (edge >= 3)
+            throw std::invalid_argument("invalid carried signed-distance boundary facet");
+        wall_facets[cell] |= 1u << edge;
+        mesh.getCellNodes(cell, nodes);
+        for (const auto i : {edge, (edge + 1) % 3})
+            data.wall_rows.push_back(
+                static_cast<std::size_t>(data.vertices[static_cast<std::size_t>(nodes[i])].row));
+    });
+    data.endpoints = interfaces::detail::PlanarMaterialCutBuilder::ownedBoundaryEndpointWords(
+        cut, mesh, [&](MeshIndex parent, std::uint8_t mask) {
+            if (const auto corner = parentCorner(mask)) {
+                mesh.getCellNodes(parent, nodes);
+                const auto node = static_cast<std::size_t>(nodes[*corner]);
+                return static_cast<std::uint64_t>(data.vertices[node].row);
+            }
+            const auto faces = wall_facets.find(parent);
+            return faces != wall_facets.end() && (faces->second & mask) ? wall_endpoint : interior_endpoint;
+        });
     // A parent corner is an extreme point of the triangle. Its membership in
     // a closed negative region is exactly its incidence on a retained simplex
     // vertex. The producer's facet masks retain that incidence before rounding.
@@ -105,79 +126,128 @@ LocalGeometry localGeometry(const PlanarMaterialCut& cut, const assembly::MeshAc
         }
     }
 
-    std::map<GlobalIndex, unsigned> wall_facets;
-    mesh.forEachPhysicalBoundaryFace([&](GlobalIndex face, GlobalIndex cell) {
-        const auto edge = static_cast<std::size_t>(mesh.getLocalFaceIndex(face, cell));
-        if (edge >= 3)
-            throw std::invalid_argument("invalid carried signed-distance boundary facet");
-        wall_facets[cell] |= 1u << edge;
-        mesh.getCellNodes(cell, nodes);
-        for (const auto i : {edge, (edge + 1) % 3})
-            data.wall_rows.push_back(
-                static_cast<std::size_t>(data.vertices[static_cast<std::size_t>(nodes[i])].row));
-    });
-    for (const auto& fragment : cut.domain.fragments()) {
-        if (!mesh.isOwnedCell(fragment.parent_cell))
-            continue;
-        if (fragment.vertices.size() != 2 || fragment.kind != interfaces::CutInterfaceFragmentKind::Segment)
-            throw std::invalid_argument("carried signed distance requires an exposed segment");
-        mesh.getCellNodes(fragment.parent_cell, nodes);
-        const auto mapping = geometry::makeCutCellGeometryMapping(mesh, fragment.parent_cell);
-        const auto facets = wall_facets.find(fragment.parent_cell);
-        for (const auto& vertex : fragment.vertices) {
-            const auto mask = vertex.parent_facet_mask;
-            const auto& xi = vertex.parent_coordinate;
-            const auto x = mapping->map_to_physical({xi[0], xi[1], xi[2]});
-            auto location =
-                facets != wall_facets.end() && (facets->second & mask) ? wall_endpoint : interior_endpoint;
-            if (const auto corner = parentCorner(mask)) {
-                const auto node = nodes[*corner];
-                location = static_cast<std::uint64_t>(data.vertices[static_cast<std::size_t>(node)].row);
-            }
-            data.endpoints.insert(data.endpoints.end(), {std::bit_cast<std::uint64_t>(x[0]),
-                                                         std::bit_cast<std::uint64_t>(x[1]), location});
-        }
-    }
     return data;
 }
 
-std::vector<Real> sample(const assembly::MeshAccess& mesh, const LocalGeometry& local,
-                         const std::vector<std::uint64_t>& endpoints,
-                         const std::vector<std::size_t>& wall_rows, Real isovalue, std::size_t field_size,
-                         std::size_t& open_ends)
-{
-    std::vector<Real> segments;
-    std::vector<std::uint8_t> boundary_ends;
-    std::set<std::size_t> coincident;
-    for (std::size_t i = 0; i < endpoints.size(); i += 3) {
-        segments.push_back(std::bit_cast<Real>(endpoints[i]));
-        segments.push_back(std::bit_cast<Real>(endpoints[i + 1]));
-        const auto location = endpoints[i + 2];
-        const bool corner = location < wall_endpoint;
-        if (corner)
-            coincident.insert(static_cast<std::size_t>(location));
-        boundary_ends.push_back(location == wall_endpoint ||
-                                (corner && std::binary_search(wall_rows.begin(), wall_rows.end(), location)));
+using interfaces::detail::ExactPlanarPoint;
+using Rational = ExactPlanarPoint::value_type;
+
+struct PhysicalSegment {
+    std::array<ExactPlanarPoint, 2> ends;
+    ExactPlanarPoint tangent;
+    Rational length_squared;
+    std::array<bool, 2> open{};
+    detail::Point2 lower{}, upper{};
+
+    Rational squaredDistance(const ExactPlanarPoint& x) const
+    {
+        const Rational dx = x[0] - ends[0][0], dy = x[1] - ends[0][1];
+        const Rational projection = dx * tangent[0] + dy * tangent[1];
+        if (!open[0] && projection < 0)
+            return dx * dx + dy * dy;
+        if (!open[1] && projection > length_squared) {
+            const Rational bx = x[0] - ends[1][0], by = x[1] - ends[1][1];
+            return bx * bx + by * by;
+        }
+        const Rational cross = dx * tangent[1] - dy * tangent[0];
+        return cross * cross / length_squared;
     }
-    const auto rays = detail::openEnds(segments, boundary_ends);
-    open_ends = rays.size();
-    std::vector<Real> values(field_size, std::numeric_limits<Real>::infinity());
+};
+
+std::vector<PhysicalSegment> physicalSegments(std::span<const std::uint64_t> words,
+                                              const std::vector<std::size_t>& wall_rows,
+                                              std::size_t& open_count)
+{
+    std::vector<PhysicalSegment> segments;
+    std::vector<std::uint8_t> wall;
+    const Real infinity = std::numeric_limits<Real>::infinity();
+    while (!words.empty()) {
+        auto& segment = segments.emplace_back();
+        for (auto& point : segment.ends) {
+            if (words.empty())
+                throw std::invalid_argument("missing carried segment endpoint");
+            const auto location = words.front();
+            words = words.subspan(1);
+            point = interfaces::detail::readBoundaryPoint(words);
+            wall.push_back(location == wall_endpoint ||
+                           (location < wall_endpoint &&
+                            std::binary_search(wall_rows.begin(), wall_rows.end(), location)));
+        }
+        for (std::size_t d = 0; d < 2; ++d) {
+            const auto& a = segment.ends[0][d];
+            const auto& b = segment.ends[1][d];
+            segment.tangent[d] = b - a;
+            segment.lower[d] = std::nextafter(static_cast<Real>(std::min(a, b)), -infinity);
+            segment.upper[d] = std::nextafter(static_cast<Real>(std::max(a, b)), infinity);
+        }
+        const auto& u = segment.tangent;
+        segment.length_squared = u[0] * u[0] + u[1] * u[1];
+        if (segment.length_squared == 0)
+            throw std::invalid_argument("degenerate registered carried segment");
+    }
+    const auto point = [&](std::size_t end) -> const ExactPlanarPoint& {
+        return segments[end / 2].ends[end % 2];
+    };
+    detail::forEachOpenSegmentEnd(segments.size(), point, wall, [&](std::size_t end) {
+        segments[end / 2].open[end % 2] = true;
+        ++open_count;
+    });
+    return segments;
+}
+
+Real physicalDistance(const std::array<Real, 3>& vertex, const std::vector<PhysicalSegment>& segments)
+{
+    const ExactPlanarPoint x{vertex[0], vertex[1]};
+    const Real infinity = std::numeric_limits<Real>::infinity();
+    Real distance = infinity;
+    std::optional<Rational> smallest;
+    detail::Point2 lo{-infinity, -infinity}, hi{infinity, infinity};
+    for (const auto& segment : segments) {
+        // Disjoint outward-rounded boxes cannot improve the incumbent distance.
+        // Open ends continue beyond the segment's box.
+        if (!segment.open[0] && !segment.open[1] &&
+            (lo[0] > segment.upper[0] || hi[0] < segment.lower[0] || lo[1] > segment.upper[1] ||
+             hi[1] < segment.lower[1]))
+            continue;
+        auto squared = segment.squaredDistance(x);
+        if (squared == 0)
+            return 0;
+        if (smallest && squared >= *smallest)
+            continue;
+        smallest = std::move(squared);
+        // The squared distance can exceed the Real exponent range at either end,
+        // while its square root is an ordinary representable physical distance.
+        using Wide = boost::multiprecision::cpp_bin_float_quad;
+        distance = static_cast<Real>(sqrt(static_cast<Wide>(*smallest)));
+        const Real radius = std::nextafter(distance, infinity);
+        for (std::size_t d = 0; d < 2; ++d) {
+            lo[d] = std::nextafter(vertex[d] - radius, -infinity);
+            hi[d] = std::nextafter(vertex[d] + radius, infinity);
+        }
+    }
+    if (!std::isfinite(distance) || distance == 0)
+        throw std::range_error("unrepresentable nonzero physical carried distance");
+    return distance;
+}
+
+void sample(const assembly::MeshAccess& mesh, const LocalGeometry& local,
+            const std::vector<std::uint64_t>& endpoints, const std::vector<std::size_t>& wall_rows,
+            Real isovalue, std::size_t field_size, PlanarMaterialSignedDistance& result)
+{
+    const auto segments = physicalSegments(endpoints, wall_rows, result.open_ends);
+    result.interface_segments = segments.size();
+    result.coefficients.assign(field_size, std::numeric_limits<Real>::infinity());
     for (std::size_t v = 0; v < local.vertices.size(); ++v) {
         const auto& vertex = local.vertices[v];
         if (vertex.row == INVALID_GLOBAL_INDEX)
             continue;
-        const auto row = static_cast<std::size_t>(vertex.row);
-        if (coincident.contains(row)) {
-            values[row] = isovalue;
-        } else {
-            const auto x = mesh.getNodeCoordinates(static_cast<GlobalIndex>(v));
-            const Real distance = detail::distanceToSegments({x[0], x[1]}, segments, rays);
-            values[row] = isovalue + (vertex.negative ? -distance : distance);
-        }
-        if (!std::isfinite(values[row]))
-            throw std::range_error("unrepresentable carried signed distance");
+        const auto x = mesh.getNodeCoordinates(static_cast<GlobalIndex>(v));
+        const Real distance = physicalDistance(x, segments);
+        const Real value = isovalue + (vertex.negative ? -distance : distance);
+        if (!std::isfinite(value) || (distance > 0 && value == isovalue))
+            throw std::range_error("carried signed distance shift cannot represent the phase");
+        result.coefficients[static_cast<std::size_t>(vertex.row)] = value;
     }
-    return values;
 }
 } // namespace
 
@@ -218,20 +288,26 @@ PlanarMaterialSignedDistance derivePlanarMaterialSignedDistance(const PlanarMate
     const auto endpoints =
         systems::collectiveGatherWords(local.endpoints, comm, "carried signed distance segments");
     PlanarMaterialSignedDistance result;
-    result.interface_segments = endpoints.size() / 6;
     result.has_negative_volume = systems::collectiveAnyTrue(local.negative_volume, comm);
     result.has_positive_volume = systems::collectiveAnyTrue(local.positive_volume, comm);
     if (endpoints.empty())
         return result;
     const auto wall_rows =
         systems::collectiveIndexUnion(std::move(local.wall_rows), field_size, comm, "carried wall vertices");
+    bool unrepresentable = false;
     try {
-        result.coefficients =
-            sample(mesh, local, endpoints, wall_rows, isovalue, field_size, result.open_ends);
+        sample(mesh, local, endpoints, wall_rows, isovalue, field_size, result);
+    } catch (const std::range_error&) {
+        unrepresentable = true;
     } catch (...) {
         failure = std::current_exception();
     }
-    systems::requireCollectivePhasePreparation(failure, comm, "carried signed distance sampling");
+    if (systems::collectiveAnyTrue(unrepresentable || failure, comm)) {
+        if (systems::collectiveAnyTrue(unrepresentable, comm))
+            throw std::range_error(
+                "carried signed distance or its isovalue shift is unrepresentable at a background vertex");
+        systems::requireCollectivePhasePreparation(failure, comm, "carried signed distance sampling");
+    }
 
     // Only the prescribed field buffer is indexed by every global field row.
     // Each rank supplied the vertices of its own cells. MIN selects the
