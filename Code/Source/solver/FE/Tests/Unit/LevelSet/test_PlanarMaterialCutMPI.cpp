@@ -504,6 +504,64 @@ TEST(PlanarMaterialCutMPI, RetainsNonDyadicSharedFaceCoordinatesWhenRetracingAcr
     const std::set<std::uint64_t> edges(second.interface_edges.begin(), second.interface_edges.end());
     EXPECT_EQ(edges, (std::set<std::uint64_t>{7, 8, 9}));
 }
+
+TEST(PlanarMaterialCutMPI, RestartsExactTrajectoriesAfterRepartitionIncludingAnExteriorSource)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two parent owners";
+    const auto old_mesh = twoTriangles(false, 0);
+    const auto new_mesh = twoTriangles(true, 0);
+    // The reversed input gives the same physical parents new input indices.
+    // Preserve their durable IDs while moving them to the opposite owners.
+    auto ids = new_mesh->cell_gids();
+    for (auto& id : ids) id = 1 - id;
+    new_mesh->set_cell_gids(ids);
+    assembly::MeshAccess old_access(*old_mesh), new_access(*new_mesh);
+    auto req = materialRequest();
+    req.source.value_revision = 27;
+    std::vector<PlanarMaterialTriangle> seed;
+    if (old_access.getCellGlobalId(0) == 0) {
+        auto& t = seed.emplace_back();
+        t.source_parent_global_id = 0;
+        t.source_region = 37;
+        t.source_coordinates = t.departure = {{{.15, .12, 0}, {.45, .15, 0}, {.21, .34, 0}}};
+        t.arrival = t.departure;
+        for (auto& x : t.arrival) x[0] += .5;
+        t.interface_edges = {7, 8, 9};
+    }
+    const auto first = systems::buildDistributedPlanarMaterialCut(req, old_access, seed, comm);
+    auto step = first.mapP1Displacement(old_access, [](const auto&) {
+        return PlanarTriangleCoordinates{{{.011, .013, 0}, {.011, .013, 0}, {.011, .013, 0}}};
+    });
+    // Losing a source outside every receiving box must change the restart identity.
+    if (!seed.empty()) {
+        auto t = seed.front();
+        t.source_region = 99;
+        for (auto& x : t.arrival) x[0] += 3;
+        step.push_back(std::move(t));
+    }
+    const auto during = systems::buildDistributedPlanarMaterialCut(req, old_access, step, comm);
+    const auto packet = systems::packPlanarMaterialCheckpoint(during, old_access, comm);
+    auto configured = materialRequest();
+    const auto resumed = systems::restorePlanarMaterialCheckpoint(configured, new_access, packet, comm);
+    EXPECT_EQ(resumed.domain.request().source.value_revision, 27u);
+    EXPECT_EQ(resumed.trajectorySourceDigest(), during.trajectorySourceDigest());
+    EXPECT_EQ(systems::packPlanarMaterialCheckpoint(resumed, new_access, comm), packet);
+    const auto measure = [&](const auto& cut) {
+        Real area = 0;
+        for (const auto& overlap : cut.overlaps) area += overlap.source_measure * overlap.jacobian;
+        return systems::collectiveSumDouble(area, comm);
+    };
+    EXPECT_DOUBLE_EQ(measure(resumed), measure(during));
+    EXPECT_GT(measure(resumed), 0.);
+    auto truncated = packet;
+    if (comm.rank() == 0) truncated.pop_back();
+    EXPECT_THROW((void)systems::restorePlanarMaterialCheckpoint(configured, new_access, truncated, comm),
+                 std::exception);
+    const auto different = twoTriangles(false, 0, 2);
+    EXPECT_THROW((void)systems::restorePlanarMaterialCheckpoint(configured, assembly::MeshAccess(*different), packet, comm),
+                 std::exception);
+}
 } // namespace
 } // namespace svmp::FE::interfaces
 #endif

@@ -7,6 +7,8 @@
 #include "Interfaces/PlanarMaterialCut.h"
 #include "Systems/SystemCollectives.h"
 
+namespace svmp::FE::assembly { class MeshAccess; }
+
 namespace svmp::FE::systems
 {
 /// Collectively intersect material traced by each source owner with the
@@ -16,5 +18,16 @@ namespace svmp::FE::systems
 [[nodiscard]] interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(
     interfaces::CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
     std::span<const interfaces::PlanarMaterialTriangle> owned, const CollectiveCommunicator& comm);
+
+#if SVMP_FE_WITH_MESH
+/// Versioned geometry checkpoint on the fixed native mesh. All ranks receive
+/// identical words, ordered by source identity. The current owners can differ
+/// on restore. Original charts outside the receiving mesh are retained.
+[[nodiscard]] std::vector<std::uint64_t> packPlanarMaterialCheckpoint(
+    const interfaces::PlanarMaterialCut& cut, const assembly::MeshAccess& mesh, const CollectiveCommunicator& comm);
+[[nodiscard]] interfaces::PlanarMaterialCut restorePlanarMaterialCheckpoint(
+    interfaces::CutInterfaceDomainRequest request, const assembly::MeshAccess& mesh,
+    std::span<const std::uint64_t> words, const CollectiveCommunicator& comm);
+#endif
 } // namespace svmp::FE::systems
 #endif
