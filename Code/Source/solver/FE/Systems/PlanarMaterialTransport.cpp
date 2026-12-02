@@ -5,6 +5,9 @@
 #include "Systems/PlanarMaterialTransport.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Assembly/Assembler.h"
+#if SVMP_FE_WITH_MESH
+#include "Assembly/MeshAccess.h"
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -33,6 +36,62 @@ void collectivePreparation(const CollectiveCommunicator& comm, const char* phase
 }
 
 #if FE_HAS_MPI
+// Count incidences on the owned mesh. Exchanging only each partition's rim
+// excludes interior seams and works with zero halo or omitted face tables.
+std::optional<interfaces::detail::PlanarMaterialCutBuilder::ExteriorEdges>
+physicalExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm)
+{
+#if SVMP_FE_WITH_MESH
+    using Edges = interfaces::detail::PlanarMaterialCutBuilder::ExteriorEdges;
+    const auto* native = dynamic_cast<const assembly::MeshAccess*>(&mesh);
+    bool numbered = native != nullptr;
+    std::vector<std::uint64_t> rim;
+    collectivePreparation(comm, "identify planar background edges", [&] {
+        if (!native) return;
+        std::map<Edges::value_type, unsigned> incidences;
+        std::vector<GlobalIndex> nodes;
+        mesh.forEachCell([&](GlobalIndex cell) {
+            mesh.getCellNodes(cell, nodes);
+            if (nodes.size() != 3)
+                throw std::invalid_argument("planar material requires three background vertices");
+            std::array<GlobalIndex, 3> ids;
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto id = native->assignedVertexGlobalId(nodes[i]);
+                if (!id) { numbered = false; return; }
+                ids[i] = *id;
+            }
+            if (mesh.isOwnedCell(cell))
+                for (std::size_t i = 0; i < 3; ++i)
+                    ++incidences[std::minmax(ids[i], ids[(i + 1) % 3])];
+        });
+        for (const auto& [edge, count] : incidences) {
+            if (count == 1) {
+                rim.push_back(static_cast<std::uint64_t>(edge.first));
+                rim.push_back(static_cast<std::uint64_t>(edge.second));
+            }
+        }
+    });
+    // Adapters with only local vertex numbering retain their face-based path.
+    if (collectiveAnyTrue(!numbered, comm))
+        return std::nullopt;
+    const auto all = collectiveGatherWords(rim, comm, "match planar partition edges");
+    Edges exterior;
+    collectivePreparation(comm, "resolve planar exterior edges", [&] {
+        std::map<Edges::value_type, unsigned> counts;
+        for (std::size_t i = 0; i < all.size(); i += 2)
+            ++counts[{static_cast<GlobalIndex>(all[i]), static_cast<GlobalIndex>(all[i + 1])}];
+        for (const auto& [edge, count] : counts)
+            if (count == 1)
+                exterior.insert(edge);
+    });
+    return exterior;
+#else
+    (void)mesh;
+    (void)comm;
+    return std::nullopt;
+#endif
+}
+
 // Every source uses its accepted parent's owner. Destination bounds include
 // the rank's halo so both traces of an aligned interface agree.
 using Box = std::array<Real, 4>; // xmin, ymin, xmax, ymax
@@ -169,6 +228,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     MPI_Alltoallv(send->words.data(), send->counts.data(), send->offsets.data(), MPI_UINT64_T,
                   recv->words.data(), recv->counts.data(), recv->offsets.data(), MPI_UINT64_T, comm.native());
     std::optional<interfaces::PlanarMaterialCut> result;
+    const auto exterior = physicalExterior(mesh, comm);
     collectivePreparation(comm, "intersect received planar material", [&] {
         std::vector<PlanarMaterialTriangle> visible;
         for (std::size_t r = 0; r < recv->counts.size(); ++r) {
@@ -177,7 +237,8 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
             while (!records.empty())
                 visible.push_back(unpack(records));
         }
-        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures)));
+        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures),
+                                      exterior ? &*exterior : nullptr));
     });
     return std::move(*result);
 #else

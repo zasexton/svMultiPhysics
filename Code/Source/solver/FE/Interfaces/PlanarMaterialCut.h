@@ -45,6 +45,9 @@ struct PlanarMaterialTriangle {
     /// that leaves every visible target parent.
     void validate() const;
 
+    /// Evaluate a parent's planar P1 field at the original material vertices.
+    [[nodiscard]] PlanarTriangleCoordinates sourceP1VertexValues(const PlanarTriangleCoordinates& field) const;
+
     /// Recompute the image from the same exact departure with one physical xy
     /// displacement per original vertex. Source charts and edge identities persist.
     [[nodiscard]] PlanarMaterialTriangle
@@ -172,6 +175,10 @@ class PlanarMaterialCut
     /// Set reversed to express both incident cells in a common edge orientation.
     [[nodiscard]] std::vector<PlanarMaterialFacetInterval>
     negativeFacetIntervals(MeshIndex parent, LocalIndex facet, bool reversed) const;
+
+    /// Wet regions whose closure contains each exact parent P1 vertex. Regions
+    /// touching only at the vertex retain separate identities.
+    [[nodiscard]] std::array<std::vector<std::uint64_t>, 3> negativeCornerRegions(MeshIndex parent) const;
 
     /// Trace from the retained cut, with its common physical vertices and exact face incidences.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> mapVertices(const assembly::IMeshAccess& mesh,

@@ -3,6 +3,7 @@
  */
 
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
+#include "Interfaces/detail/PlanarMaterialBoundaryPoint.h"
 
 #include "Assembly/Assembler.h"
 #if SVMP_FE_WITH_MESH
@@ -750,7 +751,7 @@ void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>
 // Geometry indexed by the producer's immutable fan order. Physical vertices
 // arrive in the source record even when the receiving rank has zero halo.
 struct TrajectoryPiece {
-    std::size_t overlap_index;
+    std::size_t overlap_index, polygon_index;
     WideTriangle old_position, new_position, scaled_velocity;
     WideGradient scaled_velocity_gradient;
     Real timed_interval{};
@@ -855,6 +856,8 @@ struct OriginalVertex {
 struct RepresentedCell {
     bool owned{false};
     bool clockwise_parent{false};
+    std::uint8_t exterior_facets{};
+    PlanarTriangleCoordinates physical_coordinates{};
     unsigned chart_vertex_mask{};
     std::map<std::uint64_t, std::vector<TrajectoryPiece>> trajectories;
     // Ghost reference points are expressed in this rank's own corner order.
@@ -1072,6 +1075,7 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                 auto& partition = parent.owned ? result.overlaps : field.ghost_overlaps;
                 auto& motion = field.trajectories[region.stable_id].emplace_back();
                 motion.overlap_index = partition.size();
+                motion.polygon_index = index;
                 motion.reference_area = area;
                 motion.old_area = trajectoryValue(old_area);
                 motion.new_area = trajectoryValue(new_area);
@@ -1104,9 +1108,19 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
     }
 }
 
+// Only the prefix of an owned parent's exact segments is published. The
+// suffix consists of neighboring traces used for local phase evaluation.
+// Keep just the additional incidence breakpoints that divide a published edge.
+struct OwnedSurfaceParent {
+    MeshIndex cell;
+    std::size_t segments;
+    std::map<std::size_t, std::vector<Vertex>> breaks;
+};
+
 void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent& parent,
                 const std::vector<Source>& sources, const std::set<std::size_t>& candidates,
-                const quadrature::QuadratureRule& rule, std::vector<OriginalVertex>& original_vertices)
+                const quadrature::QuadratureRule& rule, std::vector<OriginalVertex>& original_vertices,
+                std::vector<OwnedSurfaceParent>& owned_surface)
 {
     const auto& req = result.domain.request();
     field.owned = parent.owned;
@@ -1141,6 +1155,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     }
     field.segments = exposedSegments(parent, wet, neighbors);
     const auto published = field.segments.size();
+    if (parent.owned && published)
+        owned_surface.push_back({parent.local, published, {}});
     appendNeighborTraces(field.segments, neighbors);
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
@@ -1162,6 +1178,11 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     std::vector<IncidentSegment> traces;
     for (std::size_t j = 0; j < published; ++j) {
         const auto parts = incidentSegments(field.segments[j], wet, field.regions, dry, dry_regions);
+        if (parent.owned && parts.size() > 1) {
+            auto& breaks = owned_surface.back().breaks[j];
+            for (std::size_t i = 1; i < parts.size(); ++i)
+                breaks.push_back(parts[i].geometry.a);
+        }
         traces.insert(traces.end(), parts.begin(), parts.end());
     }
     LocalIndex number = 0;
@@ -1217,6 +1238,7 @@ struct PlanarMaterialCut::Storage {
     detail::PlanarMaterialCutBuilder::SourceSignatures owned_sources;
     LevelSetInterfaceDomain registered_domain;
     RepresentedDomain cells;
+    std::vector<OwnedSurfaceParent> owned_surface;
     std::vector<OriginalVertex> original_vertices;
     std::map<MeshIndex, ParentChart> owned_vertex_charts;
     std::uint64_t visible_chart_digest{};
@@ -1276,6 +1298,60 @@ std::uint64_t detail::PlanarMaterialCutBuilder::validateLayoutCharts(const Plana
     if (count != geometry.visible_wet_parents || visible != geometry.visible_chart_digest)
         throw std::invalid_argument("planar P1 layout mesh differs from the frozen receiving charts");
     return owned;
+}
+
+detail::ExactPlanarPoint detail::readBoundaryPoint(std::span<const std::uint64_t>& words)
+{
+    ExactPlanarPoint p;
+    for (auto& coordinate : p) {
+        const auto n = readInteger(words), d = readInteger(words);
+        if (d <= 0)
+            throw std::invalid_argument("invalid carried boundary coordinate denominator");
+        coordinate = Rational(n, d);
+    }
+    return p;
+}
+
+std::uint8_t detail::PlanarMaterialCutBuilder::exteriorFacetMask(const PlanarMaterialCut& cut, MeshIndex parent)
+{
+    if (!cut.geometry_)
+        throw std::invalid_argument("carried boundary requires a registered receiving mesh");
+    return cut.geometry_->cells.at(parent).exterior_facets;
+}
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedBoundaryEndpointWords(
+    const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
+    const std::function<std::uint64_t(MeshIndex, std::uint8_t)>& endpoint_tag)
+{
+    (void)validateLayoutCharts(cut, mesh);
+    if (&cut.domain.fragments() != &cut.geometry_->registered_domain.fragments())
+        throw std::invalid_argument("carried signed distance requires the registered exposed fragments");
+    std::vector<std::uint64_t> words;
+    std::vector<Point> coordinates;
+    for (const auto& surface : cut.geometry_->owned_surface) {
+        const auto& segments = cut.geometry_->cells.at(surface.cell).segments;
+        mesh.getCellCoordinates(surface.cell, coordinates);
+        const auto physical = exactTriangle({coordinates[0], coordinates[1], coordinates[2]});
+        const auto append = [&](const Vertex& xi) {
+            words.push_back(endpoint_tag(surface.cell, parentFacetMask(xi)));
+            const auto x = affinePoint(physical, xi);
+            for (const auto* value : {&x.x, &x.y}) {
+                packInteger(words, numerator(*value));
+                packInteger(words, denominator(*value));
+            }
+        };
+        for (std::size_t i = 0; i < surface.segments; ++i) {
+            append(segments[i].a);
+            if (const auto split = surface.breaks.find(i); split != surface.breaks.end()) {
+                for (const auto& xi : split->second) {
+                    append(xi);
+                    append(xi);
+                }
+            }
+            append(segments[i].b);
+        }
+    }
+    return words;
 }
 
 void detail::PlanarMaterialCutBuilder::validateVertexCharts(const PlanarMaterialCut& cut,
@@ -1521,33 +1597,62 @@ Real PlanarMaterialCut::maximumP1TrajectoryVelocityMismatch(
         const auto& cell = geometry_->cells.at(region.parent_cell);
         if (!cell.owned)
             continue;
-        const auto field = receiving_velocity(region);
-        for (const auto& u : field)
-            if (!std::isfinite(u[0]) || !std::isfinite(u[1]) || u[2] != 0)
-                throw std::invalid_argument("invalid receiving planar P1 velocity");
-
-        for (const auto& motion : cell.trajectories.at(region.stable_id)) {
-            if (motion.timed_interval > 0 && motion.timed_interval != elapsed)
+        const auto values = receiving_velocity(region);
+        const auto field = exactTriangle(values);
+        if (values.front()[2] != 0)
+            throw std::invalid_argument("invalid receiving planar P1 velocity");
+        const auto physical = exactTriangle(cell.physical_coordinates);
+        const Rational interval(elapsed);
+        std::optional<std::size_t> previous_polygon;
+        for (const auto& fan : cell.trajectories.at(region.stable_id)) {
+            if (previous_polygon == fan.polygon_index)
+                continue;
+            previous_polygon = fan.polygon_index;
+            const auto& pullback = cell.stage_pullbacks.at(fan.polygon_index);
+            if (pullback.motion && pullback.motion->elapsed != elapsed)
                 throw std::invalid_argument("material stage velocity belongs to a different time interval");
-            const auto& overlap = geometry_->registered_overlaps.at(motion.overlap_index);
-            // On each overlap both fields are affine. The norm of their
-            // difference is convex and attains its maximum at a vertex.
-            for (std::size_t k = 0; k < 3; ++k) {
-                const auto& xi = overlap.target_coordinates[k];
-                WidePoint difference{};
-                for (std::size_t d = 0; d < 2; ++d) {
-                    const long double base = field[0][d];
-                    const auto velocity = base + xi[0] * (field[1][d] - base)
-                                               + xi[1] * (field[2][d] - base);
-                    difference[d] = velocity - motion.scaled_velocity[k][d] / elapsed;
-                }
-                maximum = std::max(maximum, std::hypot(difference[0], difference[1]));
+
+            // The mismatch is affine in this single source simplex. Compute
+            // its vertex values on the exact charts before clipping or rounding.
+            Triangle mismatch;
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto& xi = pullback.image_in_parent[j];
+                const auto u = affinePoint(field, xi), x = affinePoint(physical, xi);
+                const auto& old = pullback.old_physical[j];
+                const auto k = pullback.motion ? pullback.motion->k[j] : Vertex{};
+                mismatch[j] = {u.x - (x.x - old.x + k.x) / interval,
+                               u.y - (x.y - old.y + k.y) / interval};
+            }
+            // A norm of an affine field attains its maximum on a polygon
+            // vertex. Even vertices that round to the same Real stay distinct.
+            for (const auto& xi : cell.material.at(fan.polygon_index)) {
+                const auto difference = affinePoint(mismatch, inversePoint(pullback.image_in_parent, xi));
+                maximum = std::max(maximum, std::hypot(trajectoryValue(difference.x), trajectoryValue(difference.y)));
             }
         }
     }
     const Real result = static_cast<Real>(maximum);
-    if (!std::isfinite(result))
+    if (!std::isfinite(result) || (result == 0 && maximum != 0))
         throw std::range_error("unrepresentable planar material velocity mismatch");
+    return result;
+}
+
+std::array<std::vector<std::uint64_t>, 3> PlanarMaterialCut::negativeCornerRegions(MeshIndex parent) const
+{
+    std::array<std::vector<std::uint64_t>, 3> result;
+    const auto& cell = geometry_->cells.at(parent);
+    for (std::size_t i = 0; i < cell.material.size(); ++i) {
+        const auto& polygon = cell.material[i];
+        // A parent corner is an extreme point. A clipped polygon contains it
+        // exactly when one of its vertices coincides with that corner.
+        for (std::size_t k = 0; k < 3; ++k)
+            if (std::find(polygon.begin(), polygon.end(), reference[k]) != polygon.end())
+                result[k].push_back(cell.regions[i]);
+    }
+    for (auto& regions : result) {
+        std::sort(regions.begin(), regions.end());
+        regions.erase(std::unique(regions.begin(), regions.end()), regions.end());
+    }
     return result;
 }
 
@@ -1645,6 +1750,18 @@ std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
 void PlanarMaterialTriangle::validate() const
 {
     (void)Source{*this};
+}
+
+PlanarTriangleCoordinates PlanarMaterialTriangle::sourceP1VertexValues(const PlanarTriangleCoordinates& field) const
+{
+    const Source source(*this);
+    const auto values = exactTriangle(field);
+    if (field.front()[2] != 0)
+        throw std::invalid_argument("transverse material velocity on a planar mesh");
+    PlanarTriangleCoordinates result{};
+    for (std::size_t j = 0; j < 3; ++j)
+        result[j] = rounded(affinePoint(values, source.coordinates[j]));
+    return result;
 }
 
 PlanarMaterialTriangle PlanarMaterialTriangle::withLinearVelocityInTime(
@@ -2275,7 +2392,8 @@ std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const Pla
 
 PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
-    std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest, SourceSignatures owned_sources)
+    std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest,
+    SourceSignatures owned_sources, const ExteriorEdges* exterior)
 {
     request.implicit_geometry_mode = "PlanarMaterial";
     request.implicit_quadrature_backend = "PlanarMaterial";
@@ -2347,17 +2465,26 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         return std::minmax(p.nodes[side], p.nodes[(side + 1) % 3]);
     };
     std::map<Edge, unsigned> incidences;
-    for (const auto& p : parents) {
-        for (std::size_t i = 0; i < 3; ++i)
-            ++incidences[edge_key(p, i)];
-    }
     std::set<std::pair<GlobalIndex, LocalIndex>> physical_faces;
-    if (mesh.parallelSize() > 1) {
-        mesh.forEachBoundaryFace(-1, [&](GlobalIndex face, GlobalIndex cell) {
-            physical_faces.emplace(cell, mesh.getLocalFaceIndex(face, cell));
-        });
+    if (!exterior) {
+        for (const auto& p : parents)
+            for (std::size_t i = 0; i < 3; ++i)
+                ++incidences[edge_key(p, i)];
+        if (mesh.parallelSize() > 1) {
+            mesh.forEachBoundaryFace(-1, [&](GlobalIndex face, GlobalIndex cell) {
+                physical_faces.emplace(cell, mesh.getLocalFaceIndex(face, cell));
+            });
+        }
     }
     for (auto& p : parents) {
+        if (exterior) {
+            const auto vertices = chartVertices(mesh, p.nodes);
+            if (vertices.global_mask != all_chart_vertices)
+                throw std::invalid_argument("missing planar background edge identifiers");
+            for (std::size_t i = 0; i < 3; ++i)
+                p.exterior[i] = exterior->contains(std::minmax(vertices.ids[i], vertices.ids[(i + 1) % 3]));
+            continue;
+        }
         for (LocalIndex i = 0; i < 3; ++i) {
             p.exterior[i] = incidences.at(edge_key(p, i)) == 1 &&
                             (mesh.parallelSize() == 1 || !p.owned || physical_faces.contains({p.local, i}));
@@ -2382,11 +2509,17 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         }
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
         auto& cell = represented->cells[parent.local];
+        for (unsigned i = 0; i < 3; ++i)
+            if (parent.exterior[i])
+                cell.exterior_facets |= static_cast<std::uint8_t>(1u << i);
         const auto prior_hits = represented->original_vertices.size();
-        appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices);
+        appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices,
+                   represented->owned_surface);
         if (!cell.regions.empty()) {
             const auto chart = producerChart(parent, mesh);
             cell.chart_vertex_mask = chart.vertices.global_mask;
+            if (parent.owned)
+                cell.physical_coordinates = chart.coordinates;
             represented->visible_chart_digest += chart.digest();
             ++represented->visible_wet_parents;
             if (represented->original_vertices.size() != prior_hits)
