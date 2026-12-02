@@ -60,6 +60,11 @@ class PlanarMaterialP1Layout
     /// Every rank in the collective layout has the same words.
     [[nodiscard]] std::vector<std::uint64_t> canonicalVolumeWords() const;
 
+    /// Whole wet components. Each indexed scalar row maps to the smallest row
+    /// in its component after joining the three P1 supports of every region.
+    /// Identical on every rank, including owners without halo cells.
+    [[nodiscard]] std::vector<GlobalIndex> componentRows() const;
+
     /// P1 rows in the locally visible parent's vertex order, or in its
     /// owner's order for a remote parent. Unknown or inactive IDs throw.
     [[nodiscard]] const Rows& volumeRows(GlobalIndex global_parent, std::uint64_t volume_id) const

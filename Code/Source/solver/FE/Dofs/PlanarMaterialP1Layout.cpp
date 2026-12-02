@@ -369,6 +369,23 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
     return layout;
 }
 
+std::vector<GlobalIndex> PlanarMaterialP1Layout::componentRows() const
+{
+    boost::disjoint_sets_with_storage<> sets(keys_.size());
+    for (const auto& [id, rows] : volumes_) {
+        sets.union_set(rows[0], rows[1]);
+        sets.union_set(rows[0], rows[2]);
+    }
+    std::vector<GlobalIndex> smallest(keys_.size(), numRows()), result(keys_.size());
+    for (std::size_t row = 0; row < keys_.size(); ++row) {
+        auto& anchor = smallest[sets.find_set(row)];
+        anchor = std::min(anchor, static_cast<GlobalIndex>(row));
+    }
+    for (std::size_t row = 0; row < keys_.size(); ++row)
+        result[row] = smallest[sets.find_set(row)];
+    return result;
+}
+
 std::vector<std::uint64_t> PlanarMaterialP1Layout::canonicalVolumeWords() const
 {
     std::vector<std::uint64_t> words;
