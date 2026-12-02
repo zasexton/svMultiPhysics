@@ -1,5 +1,7 @@
 #include "Auxiliary/AuxiliaryInputRegistry.h"
 
+#include "Forms/FormExpr.h"
+
 #include <algorithm>
 #include <limits>
 #include <queue>
@@ -12,6 +14,20 @@ namespace FE {
 namespace systems {
 
 namespace {
+
+// Keep provenance on the registered producer itself. Clearing or replacing
+// a registration also removes its expression.
+template<class Callback>
+struct FormInputProducer {
+    forms::FormExpr expression;
+    Callback evaluate;
+
+    template<class... Args>
+    void operator()(Args&&... args) const
+    {
+        evaluate(std::forward<Args>(args)...);
+    }
+};
 
 void validateCollectiveRoute(const AuxiliaryInputSpec& spec,
                              std::string_view operation)
@@ -226,6 +242,18 @@ std::size_t AuxiliaryInputRegistry::registerInput(
     return slot;
 }
 
+void AuxiliaryInputRegistry::registerFormInput(
+    const AuxiliaryInputSpec& spec, forms::FormExpr expression, AuxiliaryInputCallback callback)
+{
+    registerInput(spec, FormInputProducer<AuxiliaryInputCallback>{std::move(expression), std::move(callback)});
+}
+
+void AuxiliaryInputRegistry::registerFormInput(
+    const AuxiliaryInputSpec& spec, forms::FormExpr expression, AuxiliaryEntityInputCallback callback)
+{
+    registerEntityInput(spec, FormInputProducer<AuxiliaryEntityInputCallback>{std::move(expression), std::move(callback)});
+}
+
 std::size_t AuxiliaryInputRegistry::registerEntityInput(
     const AuxiliaryInputSpec& spec,
     AuxiliaryEntityInputCallback callback)
@@ -329,6 +357,31 @@ std::span<const Real> AuxiliaryInputRegistry::valuesOf(
                     std::to_string(e.spec.entity_count));
     const auto offset = e.slot + entity_index * static_cast<std::size_t>(e.spec.size);
     return {values_.data() + offset, static_cast<std::size_t>(e.spec.size)};
+}
+
+std::optional<std::string_view> AuxiliaryInputRegistry::inputNameAtSlot(std::size_t slot) const noexcept
+{
+    if (slot >= values_.size()) return std::nullopt;
+    const auto next = std::upper_bound(entries_.begin(), entries_.end(), slot,
+        [](std::size_t flat_slot, const InputEntry& entry) { return flat_slot < entry.slot; });
+    if (next == entries_.begin()) return std::nullopt;
+    return (next - 1)->spec.name;
+}
+
+const forms::FormExpr* AuxiliaryInputRegistry::producerExpression(std::string_view name) const
+{
+    const auto& entry = entries_[entryIndex(name)];
+    if (const auto* producer = entry.callback.target<FormInputProducer<AuxiliaryInputCallback>>())
+        return &producer->expression;
+    if (const auto* producer = entry.entity_callback.target<FormInputProducer<AuxiliaryEntityInputCallback>>())
+        return &producer->expression;
+    return nullptr;
+}
+
+bool AuxiliaryInputRegistry::isDirectUserData(std::string_view name) const
+{
+    const auto& entry = entries_[entryIndex(name)];
+    return entry.spec.producer == AuxiliaryInputProducer::DirectUserData && !entry.callback && !entry.entity_callback;
 }
 
 bool AuxiliaryInputRegistry::isEntityLocal(std::string_view name) const

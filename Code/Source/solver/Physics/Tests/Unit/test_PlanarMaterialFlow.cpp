@@ -36,7 +36,8 @@ namespace ts = FE::timestepping;
 enum class WettedWalls { None, ClampedCorner, ClampedCornerWithPressure, ClampedCornerWithAffinePressure, SingleNormal };
 enum class ExteriorLoad {
     Constant, Pressure, PressureAndVelocity, Velocity, SpaceTimeLaw, CapturedFrozenPressure, PressureBodyForce,
-    PressureNaturalTraction, PressureRobinTraction, PressureViscosity
+    PressureNaturalTraction, PressureRobinTraction, PressureViscosity,
+    PressureReduction, DerivedPressureReduction, VelocityReduction, MissingAuxiliaryDependency, CyclicAuxiliaryDependency
 };
 
 class CandidateConstraint final : public FE::constraints::ISystemConstraint {
@@ -121,7 +122,8 @@ void checkConstraintRollback(FE::systems::FESystem& system, const FE::backends::
 
 void checkPressureShift(FE::systems::FESystem& system, std::span<const std::size_t> support,
                         std::optional<FE::GlobalIndex> free_velocity_row, FE::Real expected_on_free_row,
-                        double dt, double exterior_pressure, bool frozen_exterior = false)
+                        double dt, double exterior_pressure, bool frozen_exterior = false,
+                        bool refresh_auxiliary = false)
 {
     const auto n = system.dofHandler().getNumDofs();
     const auto pressure = system.findFieldByName("p");
@@ -134,7 +136,8 @@ void checkPressureShift(FE::systems::FESystem& system, std::span<const std::size
     const auto time_context = integrator.buildContext(1, state);
     state.time_integration = &time_context;
     FE::systems::AssemblyRequest request{.op="equations", .want_vector=true,
-                                        .suppress_constraint_inhomogeneity=true};
+                                        .suppress_constraint_inhomogeneity=true,
+                                        .is_nonlinear_iteration=refresh_auxiliary};
     FE::assembly::DenseVectorView residual(n);
     (void)system.assemble(request, state, nullptr, &residual);
     for (FE::GlobalIndex i = 0; i < n; ++i)
@@ -288,8 +291,16 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     const bool pressure_natural_traction = load == ExteriorLoad::PressureNaturalTraction;
     const bool pressure_robin_traction = load == ExteriorLoad::PressureRobinTraction;
     const bool pressure_viscosity = load == ExteriorLoad::PressureViscosity;
+    const bool derived_pressure_reduction = load == ExteriorLoad::DerivedPressureReduction;
+    const bool pressure_reduction = load == ExteriorLoad::PressureReduction || derived_pressure_reduction;
+    const bool velocity_reduction = load == ExteriorLoad::VelocityReduction;
+    const bool uses_reduction = pressure_reduction || velocity_reduction;
+    const bool single_wedge = uses_reduction && !comm.isParallel();
+    const bool separate_parent_drop = uses_reduction && comm.isParallel();
+    const bool missing_dependency = load == ExteriorLoad::MissingAuxiliaryDependency;
+    const bool cyclic_dependency = load == ExteriorLoad::CyclicAuxiliaryDependency;
     const bool cancels_pressure_work = load == ExteriorLoad::Pressure || load == ExteriorLoad::PressureAndVelocity ||
-                                       frozen_exterior || pressure_body_force;
+                                       frozen_exterior || pressure_body_force || pressure_reduction;
     const bool pressure_dependent_load = cancels_pressure_work || pressure_natural_traction ||
                                          pressure_robin_traction || pressure_viscosity;
     if (load != ExteriorLoad::Constant) {
@@ -300,6 +311,40 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         if (load == ExteriorLoad::Pressure) free_surface.external_pressure = pressure;
         if (load == ExteriorLoad::PressureAndVelocity) free_surface.external_pressure = pressure + ux;
         if (load == ExteriorLoad::Velocity) free_surface.external_pressure = applied_pressure + ux;
+        if (uses_reduction || missing_dependency || cyclic_dependency) {
+            using FE::forms::FormExpr;
+            constexpr auto refresh = FE::systems::AuxiliaryInputUpdateSchedule::EachNonlinearIteration;
+            if (uses_reduction) {
+                // Use the same interpreted kernels as the flow operator.
+                FE::forms::SymbolicOptions reduction_options;
+                reduction_options.jit.enable = false;
+                system.boundaryReductionService(p).setCompilerOptions(reduction_options);
+                system.boundaryReductionService(u).setCompilerOptions(reduction_options);
+                // The velocity-only coefficient never reads the pressure producer.
+                system.registerBoundaryIntegralInput("wet_wall_pressure", FE::forms::frozen(pressure),
+                    vertical_wall, FE::forms::BoundaryFunctional::Reduction::Average, refresh);
+                if (derived_pressure_reduction) {
+                    const auto slot = system.auxiliaryInputRegistry().slotOf("wet_wall_pressure");
+                    (void)system.derivedInput("pressure_ambient", FormExpr::auxiliaryInputRef(static_cast<std::uint32_t>(slot)),
+                                              refresh);
+                    system.auxiliaryInputRegistry().addDependency("pressure_ambient", "wet_wall_pressure");
+                    free_surface.external_pressure = FormExpr::auxiliaryInput("pressure_ambient");
+                } else if (pressure_reduction) {
+                    free_surface.external_pressure = FormExpr::auxiliaryInput("wet_wall_pressure");
+                } else {
+                    system.registerBoundaryIntegralInput("wet_wall_velocity", FE::forms::frozen(ux),
+                        vertical_wall, FE::forms::BoundaryFunctional::Reduction::Average, refresh);
+                    (void)system.derivedInput("velocity_ambient_pressure",
+                        applied_pressure + FormExpr::auxiliaryInput("wet_wall_velocity"), refresh);
+                    free_surface.external_pressure = FormExpr::auxiliaryInput("velocity_ambient_pressure");
+                }
+            } else {
+                (void)system.derivedInput("exterior_datum", FormExpr::auxiliaryInput("wall_datum"), refresh);
+                if (cyclic_dependency)
+                    (void)system.derivedInput("wall_datum", FormExpr::auxiliaryInput("exterior_datum"), refresh);
+                free_surface.external_pressure = FormExpr::auxiliaryInput("exterior_datum");
+            }
+        }
         if (frozen_exterior || load == ExteriorLoad::SpaceTimeLaw) {
             const auto body = frozen_exterior
                 ? FE::forms::frozen(pressure)
@@ -337,6 +382,12 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     try {
         ns::IncompressibleNavierStokesVMSModule(vector, scalar, physics).registerOn(system);
     } catch (const std::invalid_argument& error) {
+        if (missing_dependency || cyclic_dependency) {
+            EXPECT_NE(std::string_view(error.what()).find(missing_dependency ? "unresolved auxiliary input" :
+                                                                             "cyclic auxiliary input"),
+                      std::string_view::npos) << error.what();
+            return;
+        }
         ASSERT_TRUE(pressure_dependent_load) << error.what();
         if (!pressure_viscosity) EXPECT_FALSE(system.hasOperator("equations"));
         std::string_view subject = "exterior pressure";
@@ -346,6 +397,10 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         if (pressure_viscosity) subject = "residual coefficient";
         const auto reason = std::string(subject) + " reads the current liquid pressure";
         EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos) << error.what();
+        return;
+    }
+    if (missing_dependency || cyclic_dependency) {
+        ADD_FAILURE() << "the exterior pressure certificate accepted an unresolved auxiliary dependency graph";
         return;
     }
     if (walls == WettedWalls::SingleNormal) {
@@ -392,7 +447,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     (void)geometry.refresh();
     auto request = system.cutIntegrationContext()->levelSetGeometrySnapshots().front()->interfaceDomain().request();
     ++request.source.value_revision;
-    std::array<FE::interfaces::PlanarMaterialTriangle, 2> drops;
+    std::vector<FE::interfaces::PlanarMaterialTriangle> drops(single_wedge ? 1u : 2u);
     for (std::size_t k = 0; k < drops.size(); ++k) {
         auto& t = drops[k];
         t.source_parent_global_id = 0;
@@ -404,6 +459,13 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         t.arrival = t.departure;
         for (auto& point : t.arrival) point[0] += k * dt;
         t.interface_edges = {10 + 3*k, 11 + 3*k, 12 + 3*k};
+        if (separate_parent_drop && k == 1) {
+            // Give each rank a liquid component and a single trace per
+            // parent. The physical boundary reduction integrates cell 0.
+            t.source_parent_global_id = 1;
+            t.departure = t.arrival = {{{.625,.625,0}, {.875,.625,0}, {.625,.875,0}}};
+            t.source_coordinates = {{{.25,.375,0}, {.5,.125,0}, {.5,.375,0}}};
+        }
     }
     if (walls != WettedWalls::None) {
         drops[0].source_coordinates = drops[0].departure = drops[0].arrival =
@@ -423,11 +485,12 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
             }
         }
     }
-    bool owns_source = false;
+    std::vector<FE::interfaces::PlanarMaterialTriangle> owned_drops;
     system.meshAccess().forEachOwnedCell([&](FE::GlobalIndex cell) {
-        owns_source |= system.meshAccess().getCellGlobalId(cell) == 0;
+        const auto parent = system.meshAccess().getCellGlobalId(cell);
+        for (const auto& drop : drops)
+            if (drop.source_parent_global_id == parent) owned_drops.push_back(drop);
     });
-    const auto owned_drops = std::span(drops).first(owns_source ? drops.size() : 0);
     const auto cut = std::make_shared<FE::interfaces::PlanarMaterialCut>(
         FE::systems::buildDistributedPlanarMaterialCut(request, system.meshAccess(), owned_drops, comm));
     geometry.service()->setMaterialSource("drops", cut);
@@ -491,10 +554,15 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         return;
     }
     system.setup();
-    ASSERT_EQ(stage.layout->numRows(), 7);
+    ASSERT_EQ(stage.layout->numRows(), single_wedge ? 3 : (separate_parent_drop ? 6 : 7));
+    if (uses_reduction) {
+        EXPECT_FALSE(system.hasBorderedGlobalFields());
+        EXPECT_EQ(system.fieldMap().totalDofs(), system.dofHandler().getNumDofs());
+    }
     if (pressure_dependent_load) {
         if (!comm.isParallel() && cancels_pressure_work)
-            checkPressureShift(system, wedge_rows, std::nullopt, 0., dt, applied_pressure, frozen_exterior);
+            checkPressureShift(system, wedge_rows, std::nullopt, 0., dt, applied_pressure,
+                               frozen_exterior || pressure_reduction, pressure_reduction);
         ADD_FAILURE() << "a pressure-dependent residual coefficient was certified";
         return;
     }
@@ -557,7 +625,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     }
     translating = FE::systems::collectiveIndexUnion(std::move(translating), stage.layout->numRows(),
                                                      comm, "translating droplet support");
-    ASSERT_EQ(translating.size(), 4u);
+    ASSERT_EQ(translating.size(), single_wedge ? 0u : (separate_parent_drop ? 3u : 4u));
     if (!comm.isParallel() && walls == WettedWalls::SingleNormal) {
         std::vector<std::size_t> wedge;
         FE::GlobalIndex free_row = -1;
@@ -580,7 +648,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         ASSERT_GE(free_row, 0);
         // The free x test at background vertex (1,0) has div(v) = 1
         // on the sheared wedge of area 1/32.
-        checkPressureShift(system, wedge, free_row, -1./32., dt, applied_pressure);
+        checkPressureShift(system, wedge, free_row, -1./32., dt, applied_pressure, false, velocity_reduction);
     }
     std::vector<FE::Real> initial(system.dofHandler().getNumDofs(), 0.);
     for (FE::GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
@@ -647,6 +715,23 @@ TEST(PlanarMaterialFlow, VelocityDependentExteriorLoadRetainsAbsolutePressure)
 TEST(PlanarMaterialFlow, RejectsFrozenPressureCapturedByExteriorScalarLaw)
 {
     checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::CapturedFrozenPressure);
+}
+
+TEST(PlanarMaterialFlow, RejectsExteriorPressureFromCurrentWallPressureReduction)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureReduction);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::DerivedPressureReduction);
+}
+
+TEST(PlanarMaterialFlow, DerivedVelocityReductionRetainsAbsolutePressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityReduction);
+}
+
+TEST(PlanarMaterialFlow, RejectsUnresolvedExteriorPressureAuxiliaryDependencies)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::MissingAuxiliaryDependency);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::CyclicAuxiliaryDependency);
 }
 
 TEST(PlanarMaterialFlow, RejectsBodyForceThatCancelsPressureWork)
@@ -724,6 +809,14 @@ TEST(PlanarMaterialFlowMPI, RejectsPressureDependentScalarLawAndBodyForce)
     checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::CapturedFrozenPressure);
     checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::PressureBodyForce);
     checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::SpaceTimeLaw);
+}
+
+TEST(PlanarMaterialFlowMPI, ResolvesExteriorPressureAuxiliaryDependenciesOnBothRanks)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two parent owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::PressureReduction);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityReduction);
 }
 
 TEST(PlanarMaterialFlowMPI, RetriedConstraintLayoutRechecksPressureWork)

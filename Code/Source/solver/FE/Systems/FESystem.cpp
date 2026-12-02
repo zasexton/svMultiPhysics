@@ -17406,7 +17406,7 @@ AuxiliaryInputHandle FESystem::derivedInput(
     auto resolved_expr = std::make_shared<forms::FormExpr>(std::move(expr));
     auto* reg_ptr = &reg;
 
-    reg.registerInput(spec,
+    reg.registerFormInput(spec, *resolved_expr,
         [reg_ptr, resolved_expr](Real time, Real dt, std::span<Real> out) {
             forms::PointEvalContext pctx;
             pctx.time = time;
@@ -17589,7 +17589,7 @@ AuxiliaryInputHandle FESystem::domainIntegral(
     svc.addBoundaryFunctional(domain_func);
     bindSecondaryFields(svc, captured_fid, refs);
 
-    reg.registerInput(spec,
+    reg.registerFormInput(spec, svc.functionalDef(func_name).integrand,
         [this, func_name, captured_fid]
         (Real time, Real dt, std::span<Real> out) {
             SystemStateView state;
@@ -17660,7 +17660,8 @@ AuxiliaryInputHandle FESystem::domainAverage(
     const auto int_name = integral_name;
     const auto meas_name = measure_name;
 
-    reg.registerInput(spec,
+    reg.registerFormInput(spec,
+        forms::FormExpr::auxiliaryInput(int_name) / forms::FormExpr::auxiliaryInput(meas_name),
         [reg_ptr, int_name, meas_name](Real, Real, std::span<Real> out) {
             const Real integral = reg_ptr->get(int_name);
             const Real measure = reg_ptr->get(meas_name);
@@ -17735,7 +17736,7 @@ AuxiliaryInputHandle FESystem::regionIntegral(
     const auto captured_fid = primary_fid;
     const std::string func_name = input_name;
 
-    reg.registerEntityInput(spec,
+    reg.registerFormInput(spec, svc.functionalDef(func_name).integrand,
         [this, func_name, captured_fid]
         (Real time, Real dt, std::size_t entity_index, std::span<Real> out) {
             SystemStateView state;
@@ -17828,7 +17829,7 @@ AuxiliaryInputHandle FESystem::regionIntegral(
     const auto captured_fid = primary_fid;
     const std::string func_name = input_name;
 
-    reg.registerInput(spec,
+    reg.registerFormInput(spec, svc.functionalDef(func_name).integrand,
         [this, func_name, captured_fid]
         (Real time, Real dt, std::span<Real> out) {
             SystemStateView state;
@@ -17894,7 +17895,8 @@ AuxiliaryInputHandle FESystem::regionAverage(
     const auto int_name = integral_name;
     const auto meas_name = measure_name;
 
-    reg.registerEntityInput(spec,
+    reg.registerFormInput(spec,
+        forms::FormExpr::auxiliaryInput(int_name) / forms::FormExpr::auxiliaryInput(meas_name),
         [reg_ptr, int_name, meas_name]
         (Real, Real, std::size_t entity_index, std::span<Real> out) {
             const auto integral = reg_ptr->valuesOf(int_name, entity_index);
@@ -17951,7 +17953,8 @@ AuxiliaryInputHandle FESystem::regionAverage(
     const auto int_name = integral_name;
     const auto meas_name = measure_name;
 
-    reg.registerInput(spec,
+    reg.registerFormInput(spec,
+        forms::FormExpr::auxiliaryInput(int_name) / forms::FormExpr::auxiliaryInput(meas_name),
         [reg_ptr, int_name, meas_name](Real, Real, std::span<Real> out) {
             const Real integral = reg_ptr->get(int_name);
             const Real measure = reg_ptr->get(meas_name);
@@ -18027,7 +18030,7 @@ AuxiliaryInputHandle FESystem::feExpression(
         const auto captured_fid = primary_fid;
         const std::string func_name = input_name;
 
-        reg.registerInput(spec,
+        reg.registerFormInput(spec, svc.functionalDef(func_name).integrand,
             [this, func_name, captured_fid]
             (Real time, Real dt, std::span<Real> out) {
                 SystemStateView state;
@@ -18058,7 +18061,7 @@ AuxiliaryInputHandle FESystem::feExpression(
 
         auto captured_expr = std::move(expression);
 
-        reg.registerInput(spec,
+        reg.registerFormInput(spec, captured_expr,
             [this, captured_expr](Real time, Real dt, std::span<Real> out) {
                 forms::PointEvalContext pctx;
                 pctx.time = time;
@@ -19109,7 +19112,7 @@ void FESystem::registerSampledFieldInput(
 
     const auto field_idx = static_cast<std::size_t>(fid);
     const auto cap_comp = components;
-    reg.registerEntityInput(spec,
+    reg.registerFormInput(spec, forms::FormExpr::discreteField(fid, *field_registry_.get(fid).space, field_name),
         [this, field_idx, cap_comp]
         (Real /*t*/, Real /*dt*/, std::size_t entity_id, std::span<Real> out) {
             // Use per-field DOF handler and field-specific offset, matching
@@ -19181,7 +19184,7 @@ void FESystem::registerBoundaryNodalSumInput(
 
     const auto field_idx = static_cast<std::size_t>(fid);
     const auto cap_marker = boundary_marker;
-    reg.registerInput(spec,
+    reg.registerFormInput(spec, forms::FormExpr::discreteField(fid, *field_registry_.get(fid).space, field_name),
         [this, field_idx, cap_marker]
         (Real /*t*/, Real /*dt*/, std::span<Real> out) {
             // Boundary-face nodal reduction: sum all field DOF components
@@ -19390,7 +19393,7 @@ void FESystem::registerBoundaryIntegralInput(
     const auto func_name = functional.name;
     const auto captured_fid = primary_fid;
 
-    reg.registerInput(spec,
+    reg.registerFormInput(spec, svc.functionalDef(func_name).integrand,
         [this, func_name, captured_fid]
         (Real time, Real dt, std::span<Real> out) {
             // Build a SystemStateView from the full cached system state.

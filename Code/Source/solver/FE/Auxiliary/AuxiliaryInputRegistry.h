@@ -104,6 +104,7 @@
 
 namespace svmp {
 namespace FE {
+namespace forms { class FormExpr; }
 namespace systems {
 
 // ---------------------------------------------------------------------------
@@ -411,6 +412,15 @@ public:
     /// Get the spec for an input by name.
     [[nodiscard]] const AuxiliaryInputSpec& specOf(std::string_view name) const;
 
+    /// Name of the registered producer that owns a flat component slot.
+    [[nodiscard]] std::optional<std::string_view> inputNameAtSlot(std::size_t slot) const noexcept;
+
+    /// Native producer expression recording its data reads, if available.
+    [[nodiscard]] const forms::FormExpr* producerExpression(std::string_view name) const;
+
+    /// Whether the input holds prescribed data without an evaluation callback.
+    [[nodiscard]] bool isDirectUserData(std::string_view name) const;
+
     /// Read-only view of all values (flat, slot-indexed).
     [[nodiscard]] std::span<const Real> all() const noexcept { return values_; }
 
@@ -560,6 +570,11 @@ public:
     [[nodiscard]] std::string debugDump() const;
 
 private:
+    friend class FESystem;
+
+    void registerFormInput(const AuxiliaryInputSpec&, forms::FormExpr, AuxiliaryInputCallback);
+    void registerFormInput(const AuxiliaryInputSpec&, forms::FormExpr, AuxiliaryEntityInputCallback);
+
     struct InputEntry {
         AuxiliaryInputSpec spec{};
         AuxiliaryInputCallback callback{};

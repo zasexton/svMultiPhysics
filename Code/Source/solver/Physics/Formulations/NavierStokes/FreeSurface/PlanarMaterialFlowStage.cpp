@@ -272,25 +272,64 @@ private:
 } // namespace
 
 void requireCarriedPressureIndependent(const fs::FESystem& system, const FE::forms::FormExpr& expression,
-    FE::FieldId pressure, std::string_view subject, const FE::forms::FormExprNode* intrinsic_pressure)
+    const FE::forms::FormExpr& pressure_test, FE::FieldId pressure, std::string_view subject,
+    const FE::forms::FormExprNode* intrinsic_pressure)
 {
-    fs::forEachNodeThroughLawBodies(expression, [&](const auto& node, const auto*) {
-        using Kind = FE::forms::FormExprType;
-        if (&node == intrinsic_pressure ||
-            (node.type() != Kind::StateField && node.type() != Kind::DiscreteField)) return;
-        const auto field = node.fieldId();
-        if (!field || !system.hasField(*field)) {
-            throw std::invalid_argument(
-                "IncompressibleNavierStokesVMSModule: carried " + std::string(subject) + " requires bound FE field reads");
-        }
-        // A frozen read still uses the current coefficients in the physical
-        // residual, even though the tangent treats its value as fixed.
-        if (*field == pressure) {
-            throw std::invalid_argument(
-                "IncompressibleNavierStokesVMSModule: carried " + std::string(subject) + " reads the current liquid "
-                "pressure; absolute pressure certification requires independent coefficients");
-        }
-    });
+    using Kind = FE::forms::FormExprType;
+    using FE::forms::FormExpr;
+    const auto* inputs = system.auxiliaryInputRegistryIfPresent();
+    enum class Visit { Active, Checked };
+    std::map<std::string, Visit> input_visits;
+    const auto prefix = "IncompressibleNavierStokesVMSModule: carried " + std::string(subject);
+    const auto check = [&](const auto& self, const FormExpr& form, std::string_view source) -> void {
+        fs::forEachNodeThroughLawBodies(form, [&](const auto& node, const auto*) {
+            if (node.type() == Kind::AuxiliaryInputSymbol || node.type() == Kind::AuxiliaryInputRef) {
+                const auto slot = node.slotIndex();
+                const auto name = node.type() == Kind::AuxiliaryInputSymbol ? node.symbolName()
+                    : (slot && inputs ? inputs->inputNameAtSlot(*slot) : std::nullopt);
+                if (!name || !inputs || !inputs->hasInput(*name)) {
+                    throw std::invalid_argument(prefix + " has an unresolved auxiliary input '" +
+                                                std::string(name.value_or("<slot>")) + "'");
+                }
+                const auto [entry, added] = input_visits.try_emplace(std::string(*name), Visit::Active);
+                if (!added) {
+                    if (entry->second == Visit::Active)
+                        throw std::invalid_argument(prefix + " has a cyclic auxiliary input '" + std::string(*name) + "'");
+                    return;
+                }
+                if (const auto* producer = inputs->producerExpression(*name)) {
+                    // As in the enclosing residual, laws in scalar producers
+                    // with no space terminals need the carried dimension.
+                    self(self, *producer * pressure_test, entry->first);
+                } else if (!inputs->isDirectUserData(*name)) {
+                    throw std::invalid_argument(prefix + " cannot establish pressure independence of auxiliary input '" +
+                                                std::string(*name) + "'");
+                }
+                entry->second = Visit::Checked;
+                return;
+            }
+            if (!source.empty() && (node.type() == Kind::AuxiliaryStateSymbol ||
+                    node.type() == Kind::AuxiliaryStateRef || node.type() == Kind::AuxiliaryOutputSymbol ||
+                    node.type() == Kind::AuxiliaryOutputRef || node.type() == Kind::BoundaryFunctionalSymbol ||
+                    node.type() == Kind::BoundaryIntegralRef)) {
+                throw std::invalid_argument(prefix + " has an unresolved producer dependency in auxiliary input '" +
+                                            std::string(source) + "'");
+            }
+            if (&node == intrinsic_pressure ||
+                (node.type() != Kind::StateField && node.type() != Kind::DiscreteField)) return;
+            const auto field = node.fieldId();
+            if (!field || !system.hasField(*field))
+                throw std::invalid_argument(prefix + " requires bound FE field reads");
+            // A frozen read still uses the current coefficients in the
+            // physical residual, while the tangent holds its value fixed.
+            if (*field == pressure) {
+                const auto dependency = source.empty() ? std::string{} : " through auxiliary input '" + std::string(source) + "'";
+                throw std::invalid_argument(prefix + " reads the current liquid pressure" + dependency +
+                                            "; absolute pressure certification requires independent coefficients");
+            }
+        });
+    };
+    check(check, expression, {});
 }
 
 void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& operator_tag,

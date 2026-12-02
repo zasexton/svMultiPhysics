@@ -665,7 +665,7 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
         // Any separate current-pressure read in the finished operator changes
         // the physical work and lies outside that check's assumptions.
         free_surface::requireCarriedPressureIndependent(system, sumOf(residual, pspg_grad_p),
-                                                        p_id, "residual coefficient", p.node());
+                                                        q, p_id, "residual coefficient", p.node());
         std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls;
         for (const auto& boundary : preflight.prepared_weak_velocity_boundaries)
             weak_walls.push_back(boundary.target.exteriorMeasure().value_or(
