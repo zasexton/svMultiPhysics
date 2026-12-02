@@ -23,6 +23,8 @@
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 
+#include "TimeStepping/ConstantStepRequirement.h"
+#include "TimeStepping/StepController.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
 #include "TimeStepping/VSVO_BDF_Controller.h"
@@ -31,6 +33,7 @@
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace ts_test = svmp::FE::timestepping::test;
@@ -232,4 +235,74 @@ TEST(TimeLoopStability, StiffDecayMatchesLiteratureExpectations)
     for (std::size_t i = 0; i < ratios_ga.size(); ++i) {
         EXPECT_NEAR(ratios_ga[i], rho_values[i], 0.12) << "rho_inf=" << rho_values[i];
     }
+}
+
+// A formulation that requires constant steps (requireConstantSteps): the time
+// loop refuses a step controller and the variable-step, variable-order BDF
+// scheme before any step, and runs a fixed step.
+TEST(TimeLoopConstantStepRequirement, RefusesStepChangesBeforeAnyStep)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "Requires the Eigen backend (enable FE_ENABLE_EIGEN)";
+#else
+    namespace ts = svmp::FE::timestepping;
+    auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
+    svmp::FE::systems::FESystem sys(mesh);
+    const auto u_field = sys.addField(svmp::FE::systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    sys.addOperator("op");
+    const auto u = svmp::FE::forms::FormExpr::trialFunction(*space, "u");
+    const auto v = svmp::FE::forms::FormExpr::testFunction(*space, "v");
+    svmp::FE::forms::FormCompiler compiler;
+    auto ir = compiler.compileResidual((svmp::FE::forms::dt(u) * v + u * v).dx());
+    sys.addCellKernel("op", u_field, u_field,
+                      std::make_shared<svmp::FE::forms::NonlinearFormKernel>(std::move(ir),
+                                                                             svmp::FE::forms::ADMode::Forward));
+    ts::requireConstantSteps(sys, "the model formulation");
+    ASSERT_NE(ts::findConstantStepRequirement(sys), nullptr);
+    svmp::FE::systems::SetupInputs inputs;
+    inputs.topology_override = ts_test::singleTetraTopology();
+    sys.setup({}, inputs);
+    auto factory = ts_test::createTestFactory();
+    ASSERT_TRUE(factory);
+    auto linear = factory->createLinearSolver(ts_test::directSolve());
+
+    const auto run = [&](ts::SchemeKind scheme, std::shared_ptr<ts::StepController> controller, int& attempts) {
+        svmp::FE::systems::TransientSystem transient(sys, std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+        auto history = ts::TimeHistory::allocate(*factory, sys.dofHandler().getNumDofs(), 2, true);
+        history.setDt(0.1);
+        history.setPrevDt(0.1);
+        ts_test::setVectorByDof(history.uPrev(), {1.0, -0.5, 0.25, 2.0});
+        ts_test::setVectorByDof(history.uPrev2(), {1.0, -0.5, 0.25, 2.0});
+        history.resetCurrentToPrevious();
+        ts::TimeLoopOptions opts;
+        opts.t_end = 0.3;
+        opts.dt = 0.1;
+        opts.max_steps = 10;
+        opts.scheme = scheme;
+        opts.generalized_alpha_rho_inf = 0.5;
+        opts.step_controller = std::move(controller);
+        opts.newton.residual_op = opts.newton.jacobian_op = "op";
+        ts::TimeLoopCallbacks callbacks;
+        callbacks.on_step_start = [&](const ts::TimeHistory&) { ++attempts; };
+        try {
+            const auto report = ts::TimeLoop(opts).run(transient, *factory, *linear, history, callbacks);
+            return report.success ? std::string("ok") : report.message;
+        } catch (const std::exception& error) {
+            return std::string(error.what());
+        }
+    };
+    int attempts = 0;
+    const auto adaptive = run(ts::SchemeKind::GeneralizedAlpha,
+                              std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{}), attempts);
+    EXPECT_NE(adaptive.find("the model formulation requires constant steps"), std::string::npos) << adaptive;
+    EXPECT_NE(adaptive.find("a step controller"), std::string::npos) << adaptive;
+    EXPECT_EQ(attempts, 0);
+    const auto vsvo = run(ts::SchemeKind::VSVO_BDF, makeFixedVsvoBdfController(2, 0.1), attempts);
+    EXPECT_NE(vsvo.find("requires constant steps"), std::string::npos) << vsvo;
+    EXPECT_NE(vsvo.find("variable-step, variable-order BDF"), std::string::npos) << vsvo;
+    EXPECT_EQ(attempts, 0);
+    EXPECT_EQ(run(ts::SchemeKind::GeneralizedAlpha, {}, attempts), "ok");
+    EXPECT_EQ(attempts, 3);
+#endif
 }
