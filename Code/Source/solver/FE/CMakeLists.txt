@@ -1180,6 +1180,7 @@ set(FE_SYSTEMS_HEADERS
     Dofs/PlanarMaterialP1Layout.h
     Dofs/LinearEdgeTrace.h
     Systems/PlanarMaterialP1Field.h
+    Systems/PlanarMaterialComponentBalance.h
     Systems/PlanarMaterialP1Projection.h
     Systems/PlanarMaterialP1VertexTrace.h
     Systems/SystemSetup.h
@@ -1235,6 +1236,7 @@ set(FE_SYSTEMS_SOURCES
     Dofs/PlanarMaterialP1Layout.cpp
     Systems/PlanarMaterialP1Field.cpp
     Systems/PlanarMaterialTransport.cpp
+    Systems/PlanarMaterialComponentBalance.cpp
     Systems/PlanarMaterialP1Projection.cpp
     Systems/PlanarMaterialP1VertexTrace.cpp
     Systems/SystemSetup.cpp
@@ -2563,6 +2565,7 @@ if(FE_BUILD_TESTS)
         list(APPEND FE_GEOMETRY_TEST_SOURCES
             Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1Layout.cpp
+            Tests/Unit/Geometry/test_PlanarMaterialComponentBalance.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1Projection.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1VertexTrace.cpp
         )
@@ -3321,7 +3324,9 @@ if(FE_BUILD_TESTS)
                 REGEX "test_LevelSetPdeVelocityExtensionMPI\\.cpp$")
         endif()
         if(FE_WITH_MESH AND FE_ENABLE_ASSEMBLY)
-            list(APPEND FE_LEVELSET_MPI_TEST_SOURCES Tests/Unit/LevelSet/test_PlanarMaterialSignedDistance.cpp)
+            list(APPEND FE_LEVELSET_MPI_TEST_SOURCES
+                Tests/Unit/LevelSet/test_PlanarMaterialSignedDistance.cpp
+                Tests/Unit/Geometry/test_PlanarMaterialComponentBalance.cpp)
         endif()
         if(FE_LEVELSET_MPI_TEST_SOURCES)
             add_executable(test_fe_levelset_mpi ${FE_LEVELSET_MPI_TEST_SOURCES})

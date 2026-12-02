@@ -76,6 +76,12 @@ struct PlanarMaterialCutBuilder {
     using SourceSignatures = std::map<PlanarMaterialSourceId, std::uint64_t>;
     using ExteriorEdges = std::set<std::pair<GlobalIndex, GlobalIndex>>;
     using RegionalIndices = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
+    struct ChartMeasures {
+        std::array<Real, 3> departure, image; // area, integral x, integral y
+        Real integrated_area_change;
+    };
+    /// Measure complete owner trajectories even when their images leave all target parents.
+    static ChartMeasures chartMeasures(const PlanarMaterialTriangle& triangle, Real elapsed);
     /// Verify the mesh charts used to build this layout and return the signature
     /// of the wet owner charts for the existing layout ownership exchange.
     static std::uint64_t validateLayoutCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh);

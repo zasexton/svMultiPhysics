@@ -362,9 +362,10 @@ WidePoint wide(const Vertex& v)
     return {trajectoryValue(v.x), trajectoryValue(v.y)};
 }
 
-// Test the orientation over the whole quadratic motion. A change of sign
-// and a tangency to zero both fold a material element.
-bool nonsingularMotion(const Triangle& old, const Triangle& image, const Triangle& k, const Rational& old_det)
+// Coefficients of twice the moving area in normalized time, oriented with
+// the departure triangle. Each physical edge has degree at most two.
+std::vector<Rational> areaPolynomial(const Triangle& old, const Triangle& image, const Triangle& k,
+                                     const Rational& old_det)
 {
     const auto edge = [](const Triangle& t, std::size_t j) {
         return Vertex{t[j].x - t[0].x, t[j].y - t[0].y};
@@ -381,6 +382,14 @@ bool nonsingularMotion(const Triangle& old, const Triangle& image, const Triangl
     if (old_det < 0)
         for (auto& c : p) c = -c;
 
+    return p;
+}
+
+// Test the orientation over the whole quadratic motion. A change of sign
+// and a tangency to zero both fold a material element.
+bool nonsingularMotion(const Triangle& old, const Triangle& image, const Triangle& k, const Rational& old_det)
+{
+    auto p = areaPolynomial(old, image, k, old_det);
     // Positive Bernstein coefficients certify the usual small motion
     // without building a polynomial remainder sequence.
     if (4*p[0]+p[1] > 0 && 6*p[0]+3*p[1]+p[2] > 0 && 4*p[0]+3*p[1]+2*p[2]+p[3] > 0)
@@ -2373,6 +2382,34 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
     Builder::SourceSignatures signatures;
     const auto digest = Builder::sourceDigest(trajectories, &signatures);
     return Builder::build(std::move(request), mesh, trajectories, digest, std::move(signatures));
+}
+
+detail::PlanarMaterialCutBuilder::ChartMeasures detail::PlanarMaterialCutBuilder::chartMeasures(
+    const PlanarMaterialTriangle& triangle, Real elapsed)
+{
+    const Source source(triangle);
+    if (!(elapsed > 0) || !std::isfinite(elapsed) || (source.motion && elapsed != source.motion->elapsed))
+        throw std::invalid_argument("inconsistent planar material balance interval");
+    const auto number = [](const Rational& value) {
+        const Real result = Real(value);
+        if (!std::isfinite(result) || (result == 0 && value != 0))
+            throw std::range_error("unrepresentable planar material chart integral");
+        return result;
+    };
+    const auto moments = [&](const Triangle& p) {
+        const Rational area = abs(orient(p[0], p[1], p[2])) / 2;
+        return std::array{number(area), number(area * (p[0].x + p[1].x + p[2].x) / 3),
+                          number(area * (p[0].y + p[1].y + p[2].y) / 3)};
+    };
+    const auto& d = source.departure;
+    const auto p = areaPolynomial(d, source.arrival, source.motion ? source.motion->k : Triangle{},
+                                  orient(d[0], d[1], d[2]));
+    // Simpson integrates the cubic derivative of the retained moving-area
+    // polynomial exactly, including the acceleration along a timed trajectory.
+    const auto rate = [&](const Rational& s) -> Rational {
+        return (p[1] + s * (2 * p[2] + s * (3 * p[3] + s * 4 * p[4]))) / 2;
+    };
+    return {moments(d), moments(source.arrival), number((rate(0) + 4 * rate(Rational(1)/2) + rate(1)) / 6)};
 }
 
 std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const PlanarMaterialTriangle> owned,
