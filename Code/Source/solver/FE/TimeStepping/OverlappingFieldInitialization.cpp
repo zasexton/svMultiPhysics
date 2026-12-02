@@ -21,6 +21,7 @@
 #include <cmath>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -806,6 +807,12 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
     y->copyFrom(*y_given);
 
     OverlapInitializationReport report;
+    // The state parts of two structure checks, absolute, for the round-off
+    // floor below.
+    Real rows_probe_defect = 0.0;
+    Real rows_state_defect = 0.0;
+    Real rows_state_difference = 0.0;
+    Real split_rows_difference = 0.0;
 
     // ---- Structure checks ------------------------------------------------
     // The mass with the covered and algebraic rows replaced by identity rows:
@@ -840,7 +847,7 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
         ws.assembleMatrix(op, *y, Real{0.0}, Real{1.0}, true);
         A.mult(*probe, *t1);
         difference(*scratch, *t2, *t1);
-        Real rows_defect = ratio(norm_on(*scratch, free_covering), norm_on(*t1, free_covering));
+        rows_probe_defect = ratio(norm_on(*scratch, free_covering), norm_on(*t1, free_covering));
 
         ws.assembleMatrix(overlap.split_operator, *y, Real{0.0}, Real{1.0}, true);
         A.mult(*probe, *t2);
@@ -856,9 +863,9 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
         ws.assembleSpatialResidual(op, *y, *installed);
         ws.assembleSpatialResidual(overlap.rows_operator, *y, *t1);
         difference(*scratch, *t1, *installed);
-        rows_defect = std::max(rows_defect, ratio(norm_on(*scratch, free_rows_of_rows_operator),
-                                                  norm_on(*installed, free_rows_of_rows_operator)));
-        report.rows_operator_defect = rows_defect;
+        rows_state_difference = norm_on(*scratch, free_rows_of_rows_operator);
+        rows_state_defect = ratio(rows_state_difference, norm_on(*installed, free_rows_of_rows_operator));
+        report.rows_operator_defect = std::max(rows_probe_defect, rows_state_defect);
 
         copyOn(*b, *installed, free_covering);
         mass_solve_matrix();
@@ -869,9 +876,58 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
         ws.assembleSpatialResidual(overlap.split_operator, *y, *t2);
         difference(*scratch, *installed, *t1);  // covered rows: R_u - E^T R_z
         difference(*x, *t2, *scratch);
+        split_rows_difference = norm_on(*x, free_covered);
         report.split_rows_defect =
-            ratio(norm_on(*x, free_covered), norm_on(*installed, free_covered) + norm_on(*t1, free_covered));
+            ratio(split_rows_difference, norm_on(*installed, free_covered) + norm_on(*t1, free_covered));
     }
+
+    // ---- Round-off floors --------------------------------------------------
+    // A defect is relative to the terms that cancel in it.  At data at rest
+    // (zero rates; a zero load, or a load balanced by the algebraic fields)
+    // those terms vanish themselves, and the ratio compares round-off with
+    // round-off.  The floor of such a defect is the round-off of the operator
+    // applied to the data: eps times the gains of the installed spatial
+    // Jacobian |J| and mass |M| (at the given state, on a deterministic probe
+    // of the free rows) times the sizes of the state and the rate.  A defect
+    // whose absolute size is at most kRoundoffFactor floors passes; with a
+    // zero floor (zero data) only an exactly zero defect does.
+    const auto free_all_dofs = unite({free_covered_dofs, free_covering_dofs, free_algebraic_dofs});
+    const OwnedRows free_all(system, free_all_dofs);
+    Real jacobian_gain = 0.0;
+    Real mass_gain = 0.0;
+    {
+        setProbe(*probe, system, free_all_dofs, 0.7);
+        const Real probe_size = norm_on(*probe, free_all);
+        if (probe_size > Real{0.0}) {
+            ws.assembleMatrix(op, *y, Real{0.0}, Real{1.0}, true);
+            A.mult(*probe, *t1);
+            jacobian_gain = norm_on(*t1, free_all) / probe_size;
+            ws.assembleMatrix(op, *y, Real{1.0}, Real{0.0}, true);
+            A.mult(*probe, *t1);
+            mass_gain = norm_on(*t1, free_all) / probe_size;
+        }
+    }
+    constexpr Real kRoundoffFactor = 100.0;
+    const Real eps = std::numeric_limits<Real>::epsilon();
+    // Rows of a state with a rate: eps (|J| |y| + |M| |psi|).
+    const auto residual_floor = [&](backends::GenericVector& state, Real rate_size) {
+        return eps * (jacobian_gain * norm_on(state, free_all) + mass_gain * rate_size);
+    };
+    // Rows differentiated and applied to a rate: eps |J| (|psi| + (|J| / |M|) |y|),
+    // the rate that a round-off residual of the state carries included.
+    const auto rate_floor = [&](backends::GenericVector& state, Real rate_size) {
+        const Real frequency = mass_gain > Real{0.0} ? jacobian_gain / mass_gain : Real{0.0};
+        return eps * jacobian_gain * (rate_size + frequency * norm_on(state, free_all));
+    };
+    const auto at_roundoff = [&](Real absolute, Real floor) { return absolute <= kRoundoffFactor * floor; };
+    // The state parts of the derived-rows checks compare residuals at the
+    // given data: a difference at round-off there is no difference of the rows.
+    const Real given_floor = residual_floor(*y, Real{0.0});
+    const Real rows_operator_checked = at_roundoff(rows_state_difference, given_floor)
+                                           ? rows_probe_defect
+                                           : report.rows_operator_defect;
+    const Real split_rows_checked =
+        at_roundoff(split_rows_difference, given_floor) ? Real{0.0} : report.split_rows_defect;
     const auto refuse_structure = [&](Real defect, const std::string& what) {
         FE_THROW_IF(!(defect <= options.structure_tolerance), systems::InvalidStateException,
                     "initializeOverlappingFields: " + what + " (relative defect " + sci(defect) +
@@ -890,10 +946,10 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
                      "the constraint rows hold terms in the algebraic fields; only pure constraint rows are "
                      "supported");
     refuse_structure(report.split_multiplier_defect, "the split rows see the algebraic fields");
-    refuse_structure(report.rows_operator_defect,
+    refuse_structure(rows_operator_checked,
                      "the derived rows '" + overlap.rows_operator + "' differ from the rows of '" + op +
                          "' (a kernel outside the declared installs)");
-    refuse_structure(report.split_rows_defect,
+    refuse_structure(split_rows_checked,
                      "the derived split rows '" + overlap.split_operator + "' differ from the rows of '" + op +
                          "' tested with (v, -E v)");
 
@@ -966,7 +1022,7 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
             if (scale < 0.0) {
                 scale = terms_size(overlap.rows_operator, *y, free_algebraic);
             }
-            if (ratio(r, scale) <= options.newton_tolerance) {
+            if (ratio(r, scale) <= options.newton_tolerance || at_roundoff(r, residual_floor(*y, Real{0.0}))) {
                 break;
             }
             FE_THROW_IF(iteration >= options.max_newton_iterations, FEException,
@@ -988,13 +1044,15 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
 
     // ---- 2. Split: the split rows with the total held (M_z dy = 0). --------
     {
-        Real scale = -1.0;
+        constexpr int kMaxSplitStepCuts = 10;
+        auto split_start = ws.vector();
         for (int iteration = 0;; ++iteration) {
+            // Converged against the terms of the split rows at the current
+            // state: the scale of the returned data's check (far data start
+            // with a residual far above the terms of the solution).
+            const Real scale = terms_size(overlap.split_operator, *y, free_covered);
             const Real r = split_residual(*y, *b);
-            if (scale < 0.0) {
-                scale = std::max(r, terms_size(overlap.split_operator, *y, free_covered));
-            }
-            if (ratio(r, scale) <= options.newton_tolerance) {
+            if (ratio(r, scale) <= options.newton_tolerance || at_roundoff(r, residual_floor(*y, Real{0.0}))) {
                 break;
             }
             FE_THROW_IF(iteration >= options.max_newton_iterations, FEException,
@@ -1006,8 +1064,29 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
             identityRows(A, dofs.algebraic);
             b->scale(Real{-1.0});
             (void)solveOrThrow(linear, A, *x, *b, constraints, "split");
-            addOn(*y, *x, free_differential);
-            constraints.state(*y);
+            // Backtracking: a nonlinear split far from its solution (e.g. a
+            // field at rest inside and moving on the boundary) can make the
+            // full Newton step grow the residual.  The step is halved until
+            // the split residual decreases; when no halving does, the full
+            // step is taken.
+            split_start->copyFrom(*y);
+            bool decreased = false;
+            for (int cut = 0; cut <= kMaxSplitStepCuts; ++cut) {
+                y->copyFrom(*split_start);
+                addOn(*y, *x, free_differential);
+                constraints.state(*y);
+                if (split_residual(*y, *t1) < r) {
+                    decreased = true;
+                    break;
+                }
+                x->scale(Real{0.5});
+            }
+            if (!decreased) {
+                x->scale(std::ldexp(Real{1.0}, kMaxSplitStepCuts + 1));
+                y->copyFrom(*split_start);
+                addOn(*y, *x, free_differential);
+                constraints.state(*y);
+            }
             ++report.split_iterations;
         }
     }
@@ -1060,24 +1139,27 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
     }
 
     // ---- Verification on the installed operator, of what is written. -------
+    Real constraint_absolute = 0.0, split_absolute = 0.0, rate_absolute = 0.0, rate_constraint_absolute = 0.0,
+         rate_split_absolute = 0.0;
     report.constraint_defect = [&] {
         ws.assembleSpatialResidual(op, *y, *t1);
-        const Real defect = norm_on(*t1, free_algebraic);
-        return ratio(defect, terms_size(op, *y, free_algebraic));
+        constraint_absolute = norm_on(*t1, free_algebraic);
+        return ratio(constraint_absolute, terms_size(op, *y, free_algebraic));
     }();
-    report.split_defect = ratio(split_residual(*y, *t1), terms_size(overlap.split_operator, *y, free_covered));
+    split_absolute = split_residual(*y, *t1);
+    report.split_defect = ratio(split_absolute, terms_size(overlap.split_operator, *y, free_covered));
     {
         // The differentiated split rows at the rates, against their terms.
         ws.assembleMatrix(overlap.split_operator, *y, Real{0.0}, Real{1.0}, true);
         A.mult(*rate, *t1);
-        const Real defect = norm_on(*t1, free_covered);
+        rate_split_absolute = norm_on(*t1, free_covered);
         Real size = 0.0;
         for (const auto* field_rows : {&covered_rows, &covering_rows}) {
             copyOn(*t2, *rate, *field_rows);
             A.mult(*t2, *t1);
             size += norm_on(*t1, free_covered);
         }
-        report.rate_split_defect = ratio(defect, size);
+        report.rate_split_defect = ratio(rate_split_absolute, size);
     }
     {
         // R(y, dt y = psi, a) with the unit stencil: previous = y - psi.
@@ -1089,12 +1171,14 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
         ws.assembleResidual(op, *y, *previous, Real{1.0}, Real{1.0}, *full);
         ws.assembleResidual(op, *y, *previous, Real{1.0}, Real{0.0}, *rate_part);
         ws.assembleSpatialResidual(op, *y, *spatial_part);
-        report.rate_defect = ratio(norm_on(*full, free_differential),
+        rate_absolute = norm_on(*full, free_differential);
+        report.rate_defect = ratio(rate_absolute,
                                    norm_on(*rate_part, free_differential) + norm_on(*spatial_part, free_differential));
 
         ws.assembleMatrix(op, *y, Real{0.0}, Real{1.0}, true);
         A.mult(*rate, *t1);
         const Real hidden = norm_on(*t1, free_algebraic);
+        rate_constraint_absolute = hidden;
         A.mult(*rate_without_multiplier, *t1);
         report.multiplier_free_rate_constraint = norm_on(*t1, free_algebraic);
         difference(*t2, *rate, *rate_without_multiplier);
@@ -1104,6 +1188,9 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
     }
     difference(*t1, *y, *y_given);
     report.state_change = ratio(norm_on(*t1, free_differential), norm_on(*y_given, free_differential));
+    const Real rate_size = norm_on(*rate, free_differential);
+    report.residual_roundoff = residual_floor(*y, rate_size);
+    report.rate_roundoff = rate_floor(*y, rate_size);
 
     std::ostringstream oss;
     oss << std::setprecision(3) << "initializeOverlappingFields: diagnostic=overlap_initialization"
@@ -1116,21 +1203,25 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
         << " split=" << report.split_defect << " projection_iterations=" << report.projection_iterations
         << " split_iterations=" << report.split_iterations << " rate=" << report.rate_defect
         << " rate_constraint=" << report.rate_constraint_defect << " rate_split=" << report.rate_split_defect
-        << " state_change=" << report.state_change;
+        << " state_change=" << report.state_change << " residual_roundoff=" << report.residual_roundoff
+        << " rate_roundoff=" << report.rate_roundoff;
     FE_LOG_INFO(oss.str());
 
     // ---- Gate: the data are consistent, or nothing is written. ------------
-    const auto gate = [&](Real defect, const char* what) {
-        FE_THROW_IF(!(defect <= options.verification_tolerance), FEException,
+    // A relative defect within the tolerance passes, and so does an absolute
+    // defect at round-off of the operator applied to the data.
+    const auto gate = [&](Real defect, Real absolute, Real floor, const char* what) {
+        FE_THROW_IF(!(defect <= options.verification_tolerance) && !at_roundoff(absolute, floor), FEException,
                     std::string("initializeOverlappingFields: the returned data fail the ") + what +
                         " of '" + op + "' (relative defect " + sci(defect) + " > " +
-                        sci(options.verification_tolerance) + "); the history is unchanged");
+                        sci(options.verification_tolerance) + ", absolute " + sci(absolute) + " > " +
+                        sci(kRoundoffFactor * floor) + " round-off); the history is unchanged");
     };
-    gate(report.constraint_defect, "constraint rows");
-    gate(report.split_defect, "split rows");
-    gate(report.rate_defect, "rate rows");
-    gate(report.rate_constraint_defect, "differentiated constraint");
-    gate(report.rate_split_defect, "differentiated split rows");
+    gate(report.constraint_defect, constraint_absolute, report.residual_roundoff, "constraint rows");
+    gate(report.split_defect, split_absolute, report.residual_roundoff, "split rows");
+    gate(report.rate_defect, rate_absolute, report.residual_roundoff, "rate rows");
+    gate(report.rate_constraint_defect, rate_constraint_absolute, report.rate_roundoff, "differentiated constraint");
+    gate(report.rate_split_defect, rate_split_absolute, report.rate_roundoff, "differentiated split rows");
 
     // ---- 4. Every history level. -------------------------------------------
     history.u().copyFrom(*y);
