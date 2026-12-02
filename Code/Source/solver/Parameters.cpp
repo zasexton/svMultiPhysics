@@ -315,6 +315,7 @@ bool is_oop_boundary_extension_parameter(const std::string& name)
     "Tangential_mesh_penalty",
     "Kinematic_nitsche_gamma",
     "Enable_cut_cell_stabilization",
+    "Carry_material_interface",
     "Small_cut_aggregation",
     "Small_cut_aggregation_maximum_root_path_length",
     "Small_cut_aggregation_maximum_reference_extrapolation_distance",

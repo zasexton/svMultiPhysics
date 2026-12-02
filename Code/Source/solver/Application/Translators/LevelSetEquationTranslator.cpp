@@ -525,6 +525,30 @@ make_level_set_effective_configuration(const ls::LevelSetTransportOptions& optio
   };
 }
 
+class CarriedLevelSetInput final : public svmp::Physics::PhysicsModule {
+public:
+  explicit CarriedLevelSetInput(std::string field) : field_(std::move(field)) {}
+
+  void registerOn(svmp::FE::systems::FESystem& system) const override
+  {
+    const auto id = system.findFieldByName(field_);
+    if (id == svmp::FE::INVALID_FIELD_ID ||
+        system.fieldRecord(id).source_kind != svmp::FE::systems::FieldSourceKind::PrescribedData)
+      throw std::invalid_argument("missing prescribed carried level-set field '" + field_ + "'");
+  }
+
+  [[nodiscard]] std::optional<svmp::Physics::EffectiveConfigurationArtifact>
+  effectiveConfigurationArtifact() const override
+  {
+    return svmp::Physics::EffectiveConfigurationArtifact{
+        .component = "carried_level_set",
+        .json = "{\"field\":" + json_string(field_) +
+                ",\"initial_source\":\"mesh_vertex_field\",\"geometry\":\"carried_interface\"}"};
+  }
+private:
+  std::string field_;
+};
+
 class LevelSetTransportInputAdapter final : public svmp::Physics::PhysicsModule {
 public:
   LevelSetTransportInputAdapter(
@@ -1057,6 +1081,11 @@ create_level_set_transport_from_configuration(
     svmp::FE::systems::FESystem& system)
 {
 
+  if (configuration.carried_material_interface) {
+    auto module = std::make_unique<CarriedLevelSetInput>(configuration.options.level_set.field_name);
+    module->registerOn(system);
+    return module;
+  }
   auto module = std::make_unique<LevelSetTransportInputAdapter>(
       configuration.level_set_space,
       configuration.options,

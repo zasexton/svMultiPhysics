@@ -19,6 +19,7 @@
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/Systems/ALEBinding.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Spaces/H1Space.h"
 #include "FE/Systems/SystemManifest.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "Mesh/Mesh.h"
@@ -106,7 +107,7 @@ void preflightNavierStokesFittedSurfaceContactCapabilities(
   }
 }
 
-void preflightAndPreRegisterTwoFluidMaterialInterfaceDependencies(
+void preflightAndPreRegisterMaterialInterfaceDependencies(
     const Parameters& params,
     application::core::SimulationComponents& components)
 {
@@ -126,6 +127,8 @@ void preflightAndPreRegisterTwoFluidMaterialInterfaceDependencies(
   };
   std::vector<MaterialTransportCandidate> transports;
   std::vector<TwoFluidCandidate> owners;
+  std::optional<std::string> carried_field;
+  const svmp::MeshBase* carried_mesh = nullptr;
   const auto equation_count = static_cast<std::size_t>(std::count_if(
       params.equation_parameters.begin(), params.equation_parameters.end(),
       [](const auto* equation) { return equation != nullptr; }));
@@ -151,6 +154,12 @@ void preflightAndPreRegisterTwoFluidMaterialInterfaceDependencies(
     auto input = application::translators::EquationTranslator::buildInput(
         *equation, meshes);
     if (type == "fluid" || type == "stokes") {
+      if (auto field = navier_stokes::carriedFreeSurfaceLevelSet(input)) {
+        if (carried_field)
+          throw std::invalid_argument("multiple flows requested a carried material interface");
+        carried_field = std::move(field);
+        carried_mesh = input.mesh.get();
+      }
       if (auto dependency =
               navier_stokes::incompressibleTwoFluidDependency(
                   input, system)) {
@@ -173,6 +182,34 @@ void preflightAndPreRegisterTwoFluidMaterialInterfaceDependencies(
           .configuration = std::move(configuration),
           .dependency = std::move(*dependency),
       });
+    }
+  }
+
+  if (carried_field) {
+    if (!owners.empty() || !transports.empty())
+      throw std::invalid_argument("a carried single-phase surface cannot own a two-fluid transport equation");
+    std::shared_ptr<const svmp::FE::spaces::FunctionSpace> space;
+    for (auto& equation : components.resolved_level_set_equations_by_input_index) {
+      if (!equation || equation->options.level_set.field_name != *carried_field) continue;
+      if (space || equation->source_mesh.get() != carried_mesh || equation->options.conservative_phase.enabled)
+        throw std::invalid_argument("incompatible level-set equation for the carried surface '" + *carried_field + "'");
+      auto selected = std::make_shared<application::core::ResolvedLevelSetEquationConfiguration>(*equation);
+      selected->carried_material_interface = true;
+      space = selected->level_set_space;
+      equation = std::move(selected);
+    }
+    if (!space)
+      space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Triangle3, 1);
+    const auto existing = system.findFieldByName(*carried_field);
+    if (existing == svmp::FE::INVALID_FIELD_ID) {
+      system.addField({.name = *carried_field, .space = space,
+                       .source_kind = svmp::FE::systems::FieldSourceKind::PrescribedData});
+    } else {
+      const auto& rec = system.fieldRecord(existing);
+      if (rec.source_kind != svmp::FE::systems::FieldSourceKind::PrescribedData || rec.components != 1 ||
+          !rec.space || rec.space->element_type() != svmp::FE::ElementType::Triangle3 ||
+          rec.space->polynomial_order() != 1 || rec.space->space_type() != svmp::FE::spaces::SpaceType::H1)
+        throw std::invalid_argument("incompatible background field for the carried surface '" + *carried_field + "'");
     }
   }
 
@@ -324,7 +361,7 @@ void preRegisterFutureWetExtensionVelocity(
        ++index) {
     const auto& configuration =
         resolved_level_set_equations_by_input_index[index];
-    if (!configuration) {
+    if (!configuration || configuration->carried_material_interface) {
       continue;
     }
     const auto& source =
@@ -1163,7 +1200,7 @@ void detail::preflightAndPreRegisterPhysicsModuleDependencies(
   }
   preflightNavierStokesFittedSurfaceContactCapabilities(
       params, components.meshes);
-  preflightAndPreRegisterTwoFluidMaterialInterfaceDependencies(
+  preflightAndPreRegisterMaterialInterfaceDependencies(
       params, components);
   preRegisterFutureWetExtensionVelocity(
       params,

@@ -93,6 +93,8 @@ struct ResolvedLevelSetEquationConfiguration {
   // artifact: every key of the schema with its value and source.
   std::string resolved_input_json{};
   LevelSetEquationInputHandle input_snapshot{};
+  // The carried boundary supplies this background field after the initial seed.
+  bool carried_material_interface{false};
 };
 
 using ResolvedLevelSetEquationHandle =

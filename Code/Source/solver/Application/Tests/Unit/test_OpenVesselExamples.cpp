@@ -3,6 +3,7 @@
 #include "Application/Core/LevelSetCutConfiguration.h"
 #include "Application/Core/LevelSetEquationInputSnapshot.h"
 #include "Application/Core/ApplicationDriver.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "Application/Translators/EquationTranslator.h"
 #include "Application/Translators/LevelSetEquationTranslator.h"
@@ -1630,6 +1631,69 @@ TEST(OpenVesselExamples,
 
   std::error_code ec;
   fs::remove(xml_path, ec);
+#endif
+}
+
+TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEquationOrder)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires the native Triangle3 mesh";
+#else
+  ensure_mpi_initialized_for_open_vessel_builder();
+  for (const bool fluid_first : {false, true}) {
+    SCOPED_TRACE(fluid_first);
+    Parameters params;
+    auto level_set = equationParametersFromText(R"xml(
+      <Add_equation type="level_set"><Level_set_field_name>phi</Level_set_field_name>
+      <Level_set_source>prescribed_data</Level_set_source></Add_equation>)xml");
+    auto fluid = equationParametersFromText(R"xml(
+      <Add_equation type="fluid"><Density>1</Density><Viscosity model="Constant"><Value>.01</Value></Viscosity>
+      <Add_BC name="front"><Type>Free_surface</Type><Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name><Active_domain>LevelSetNegative</Active_domain>
+      <Generated_interface_domain_id>front</Generated_interface_domain_id>
+      <Carry_material_interface>true</Carry_material_interface></Add_BC></Add_equation>)xml");
+    params.equation_parameters = {level_set.release(), fluid.release()};
+    if (fluid_first) std::swap(params.equation_parameters[0], params.equation_parameters[1]);
+    auto mesh = makeTranslatorTriangleMesh();
+    application::core::SimulationComponents components;
+    components.primary_mesh_name = "triangle";
+    components.primary_mesh = mesh;
+    components.meshes.emplace("triangle", mesh);
+    components.fe_system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+    auto& system = *components.fe_system;
+    application::core::detail::preflightAndPreRegisterPhysicsModuleDependencies(params, components);
+    const auto phi = system.findFieldByName("phi");
+    ASSERT_NE(phi, svmp::FE::INVALID_FIELD_ID);
+    EXPECT_EQ(system.fieldRecord(phi).source_kind, svmp::FE::systems::FieldSourceKind::PrescribedData);
+    const auto& conf = components.resolved_level_set_equations_by_input_index[fluid_first ? 1 : 0];
+    ASSERT_TRUE(conf);
+    auto seed = svmp::MeshFields::attach_field(mesh->local_mesh(), svmp::EntityKind::Vertex, "phi",
+                                                svmp::FieldScalarType::Float64, 1);
+    auto* nodal = svmp::MeshFields::field_data_as<svmp::real_t>(mesh->local_mesh(), seed);
+    nodal[0] = -.25;
+    nodal[1] = nodal[2] = .75;
+    for (std::size_t i = 0; i < params.equation_parameters.size(); ++i) {
+      if (components.resolved_level_set_equations_by_input_index[i]) {
+        const auto module = application::translators::level_set::createModule(*conf, system);
+        ASSERT_TRUE(module->effectiveConfigurationArtifact());
+        EXPECT_EQ(module->effectiveConfigurationArtifact()->component, "carried_level_set");
+      } else {
+        components.physics_modules.push_back(application::translators::EquationTranslator::createModule(
+            *params.equation_parameters[i], system, components.meshes));
+      }
+    }
+    namespace flow = svmp::Physics::formulations::navier_stokes::free_surface;
+    ASSERT_TRUE(system.findAttachment<flow::PlanarMaterialFlowDomain>());
+    EXPECT_EQ(system.findAttachment<flow::PlanarMaterialFlowDomain>()->level_set, phi);
+    system.setup();
+    EXPECT_EQ(system.fieldMap().numFields(), 2u);
+    EXPECT_EQ(system.dofHandler().getNumDofs(), 9);
+    EXPECT_EQ(system.syncPrescribedVertexFieldsFromMeshFields(), 3u);
+    const auto coefficients = system.prescribedFieldCoefficients(phi);
+    ASSERT_EQ(coefficients.size(), 3u);
+    EXPECT_EQ(std::count(coefficients.begin(), coefficients.end(), -.25), 1);
+    EXPECT_EQ(std::count(coefficients.begin(), coefficients.end(), .75), 2);
+  }
 #endif
 }
 

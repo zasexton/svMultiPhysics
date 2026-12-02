@@ -2011,6 +2011,23 @@ void preflightFittedSurfaceContactCapability(
       translate_fitted_surface_contact_capability(input));
 }
 
+std::optional<std::string> carriedFreeSurfaceLevelSet(const EquationModuleInput& input)
+{
+  std::optional<std::string> field;
+  for (const auto& bc : input.boundary_conditions) {
+    const auto* type = find_param(bc.params, "Type");
+    if (!type || !is_free_surface_type(type->value)) continue;
+    const auto keys = optionInputFromParameters(bc.params);
+    const auto resolved = freeSurfaceBoundarySchema().resolve(
+        keys.selectSpellings({"Carry_material_interface", "Level_set_field_name"}));
+    if (!resolved.value.carry_material_interface) continue;
+    if (field || resolved.value.level_set_field_name.empty())
+      throw std::invalid_argument("carried free surface requires one named level-set field");
+    field = resolved.value.level_set_field_name;
+  }
+  return field;
+}
+
 std::optional<IncompressibleTwoFluidDependency>
 incompressibleTwoFluidDependency(
     const svmp::Physics::EquationModuleInput& input,

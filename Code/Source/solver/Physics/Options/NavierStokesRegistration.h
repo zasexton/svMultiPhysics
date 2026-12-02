@@ -81,6 +81,9 @@ struct IncompressibleTwoFluidDependency {
 void preflightFittedSurfaceContactCapability(
     const EquationModuleInput& input);
 
+/// Name of the background field derived from the carried free surface, when requested.
+[[nodiscard]] std::optional<std::string> carriedFreeSurfaceLevelSet(const EquationModuleInput& input);
+
 /** Return the validated two-fluid dependency, or nullopt for another model. */
 [[nodiscard]] std::optional<IncompressibleTwoFluidDependency>
 incompressibleTwoFluidDependency(
