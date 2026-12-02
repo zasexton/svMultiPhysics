@@ -103,6 +103,51 @@ TEST(PlanarMaterialCutMPI, ContinuedStageTransfersItsOwnChartAfterCrossingOwners
     }
 }
 
+TEST(PlanarMaterialCutMPI, TransportsStageRateIndependentlyOfItsSecantAcrossZeroHaloOwners)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two parent owners";
+    for (const bool reverse : {false, true}) {
+        const auto mesh = twoTriangles(reverse, 0);
+        assembly::MeshAccess access(*mesh);
+        std::uint64_t previous_digest{};
+        for (const double acceleration : {0., .5}) {
+            std::vector<PlanarMaterialTriangle> owned;
+            access.forEachOwnedCell([&](GlobalIndex cell) {
+                std::vector<Point> x;
+                access.getCellCoordinates(cell, x);
+                if (std::find(x.begin(), x.end(), Point{0, 0, 0}) == x.end()) return;
+                PlanarMaterialTriangle source;
+                source.source_parent_global_id = access.getCellGlobalId(cell);
+                source.source_region = 17;
+                source.source_coordinates = source.departure = source.arrival =
+                    {{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}};
+                source.interface_edges = {33, 34, 35};
+                PlanarTriangleCoordinates u0{}, us{};
+                u0.fill({.5 - acceleration, .5, 0.});
+                us.fill({.5 + acceleration, .5, 0.});
+                owned.push_back(source.withLinearVelocityInTime(1., u0, us));
+            });
+            const auto cut = systems::buildDistributedPlanarMaterialCut(materialRequest(), access, owned, comm);
+            if (acceleration != 0.) {
+                EXPECT_NE(cut.trajectorySourceDigest(), previous_digest);
+            }
+            previous_digest = cut.trajectorySourceDigest();
+            const auto mismatch = cut.maximumP1TrajectoryVelocityMismatch(1., [](const auto&) {
+                PlanarTriangleCoordinates secant{};
+                secant.fill({.5, .5, 0.});
+                return secant;
+            });
+            EXPECT_DOUBLE_EQ(systems::collectiveMaxDouble(mismatch, comm), acceleration);
+            for (const auto& rule : cut.trajectoryQuadrature(1., 1.)) {
+                EXPECT_TRUE(owned.empty());
+                for (const auto& q : rule.points) EXPECT_DOUBLE_EQ(q.velocity[0], .5 + acceleration);
+            }
+        }
+    }
+}
+
 TEST(PlanarMaterialCutMPI, MovesOwnedMaterialAcrossBothOrientationsOfAPartition)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);
