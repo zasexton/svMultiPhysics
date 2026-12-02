@@ -67,6 +67,7 @@ Form language (`FE/Forms`):
 |--------|------|
 | `Forms/FormExpr.h` | Core symbolic AST, low-level constructors, operators, and measures |
 | `Forms/Vocabulary.h` | High-level UFL-style helpers for normal formulation authoring |
+| `Forms/DynamicSubscale.h` | The forms of a dynamic (cell-local, time-dependent) subscale closure (`dynamicSubscaleForms`) |
 | `Forms/IntegrationDomain.h` | Typed integration domains (`VolumeDomain`, `InterfaceDomain`, `ContactLineDomain`, `BoundaryDomain`, `FacetDomain`) |
 | `Forms/BoundaryConditions.h` | Value conversion (`bc::toScalarExpr`, `bc::toVectorExpr`), strong Dirichlet declarations, and weak trace helper functions |
 | `Forms/BoundaryCondition.h` | `bc::BoundaryCondition` interface consumed by `BoundaryConditionManager` |
@@ -256,6 +257,47 @@ values and rates (`test_CellLocalFieldTimeIntegration.cpp`, a per-cell ODE on
 Tri3, Quad4, Tet4 and Hex8 against closed-form recurrences). Its state lives in
 the `TimeHistory` vectors with every other field; FE has no file checkpoint or
 repartition transfer of field DOFs yet.
+
+A cell-local field z that copies the space of another differential field u
+(the covering field: on every cell its space contains that of u, the covered
+field) with rate rows on the sum, `(dt(u), v) + (dt(z), v)` and
+`(dt(u), w) + (dt(z), w)` each its own integral, leaves every (v, -E v) in the
+kernel of the combined mass (E: the coefficients of u in the copy); the rate
+rows then hold an algebraic split equation, the rows tested with (v, -E v).
+`timestepping::declareOverlappingFields(system, op, u, z, options)`
+(`TimeStepping/OverlappingFieldInitialization.h`; before setup, after the
+residual of `op` is installed) declares the pair (`findOverlappingFields`)
+and derives two operators from each installed residual by substitution:
+`<op>.overlap_split`, R_u + R_z with the test function of z replaced by minus
+that of u (the split rows), and `<op>.overlap_rows`, R_z with the
+differential fields frozen outside `dt()` (its Jacobian is the multiplier
+coupling) plus the rows of every other field. Before the first step, for every
+scheme, `timestepping::initializeOverlappingFields(system, factory, linear,
+history, {time})` projects the given sum onto the constraint set with u held
+(M_z (y - y~) + K_za phi = 0, C(y) = 0; one step for a constraint linear in
+the state), solves the split rows with the sum held, takes the total rate and
+the multiplier from the rate rows of z and the differentiated constraint,
+splits the total rate between u and z by the split rows differentiated on the
+solved branch (individually compatible rates: the stage residuals see only the
+total, but the generalized-alpha predictor, the candidate-stage observers and
+`uDot` read each field's rate), and writes the state into `history.u()` and
+every history slot and the rates into `uDot` only when they meet every row of
+the installed operator (`OverlapInitializationReport`: the structure checks,
+among them the derived rows against the installed ones at the given state, and
+the defects of the given and the returned data). Installs on the operator after
+the declaration are detected and refused at initialization. The first-order
+generalized-alpha start-up rate solve of the time loop refuses, before the step
+loop, a pair declared on its residual operator whose rate is not initialized.
+Scope: one pair; no other differential field; constraint rows without
+multiplier terms; constraint and split rows without explicit time dependence;
+no natural (open) boundary of u, whose traces would make the constraint and
+split rows see the split (strong values and periodic boundaries are
+supported); time-independent strong values (the derivation's boundary rates
+are open); field-bound test functions; no face terms in the rows of the copy;
+no bordered global fields
+(`test_OverlappingFieldInitialization.cpp`: Tri3, Quad4, Tet4 and Hex8
+against a dense total-variable reference, a nonlinear model against a
+finite-difference reference, the start-up multiplier across steps).
 
 ### Geometry and Time
 
@@ -459,7 +501,7 @@ Status: `implemented/public`.
 | Vocabulary | Notes |
 |------------|-------|
 | `grad(u)` | Scalar-to-vector, vector-to-matrix, and supported intrinsic vector FE gradients |
-| `symgrad(u)` | Symmetric gradient of a vector field; exactly the expression tree `sym(grad(u))` |
+| `symgrad(u)` | Symmetric gradient of a vector field; exactly the expression tree `sym(grad(u))`. `div(c * symgrad(u))` with a spatially constant `c` is the strong symmetric-gradient divergence (from the field Hessians), compiled for a trial function, a state, a discrete field and a test function (`test_DynamicSubscaleSaddlePoint.cpp` compares the compiled and interpreted kernels) |
 | `advect(a, u)` | Vector advection `(a . grad) u`, direction first: exactly `grad(u) * a`, the matrix `grad(u)` of a vector field u (rows its components) times the vector a, preserving all state dependencies in both operands. For a scalar field, whose gradient is a vector, the advection is `inner(grad(u), a)` |
 | `div(u)`, `curl(u)` | Vector differential operators. In 2D `curl(u)` of a two-component field is the three-vector (0, 0, d_x u_y - d_y u_x); take `curl(u).component(2)` for the scalar curl |
 | `hessian(u)` | Spatial Hessian support for supported scalar/composite expressions and mappings; the Hessian of every field (the active unknown, other fields, earlier time levels) is the physical one, with the mapping curvature on non-affine and curved cells, in interpreted and compiled kernels |
@@ -1183,6 +1225,14 @@ Status: `implemented/public`.
 | `analysis::constraintRangeProbeOptions(op, analysis)`, `ConstraintRangeCertificate::probeEvidence(report, system, constant_field_is_physical, distinct_field)`, `ConstraintRangeProbeEvidence` | `Analysis/ConstraintRangeCertificate.h` | A probe of the certificate at a supplied state (one iteration, entry residual only unless it initializes), and what its consumer reads: the range certificate, the production residual and the constant-field KKT (required when the constant field is a physical mode, the space represents and the constraints preserve the unit field), each checked finite and rank-uniform, with the first failed check |
 | `analysis::FieldResidualObserver`, `RowContributionObserver(declaration)`, `fieldResidualObserverSwitchedOn()`, `rowContributionObserverSwitchedOn()` | `Analysis/RowContributionObserver.h` | The field-residual and row-contribution diagnostics as observers, switched on by their environment switches; their log lines are unchanged |
 
+### Dynamic Subscale Closure
+
+Status: `implemented/public`. Header `Forms/DynamicSubscale.h`.
+
+| Vocabulary | Notes |
+|------------|-------|
+| `dynamicSubscaleForms(DynamicSubscaleInput)` → `DynamicSubscaleForms` | The forms of a residual-based closure whose subscale z is a cell-local field (e.g. `Space(SpaceType::L2, element, order, dim)`, the cell-wise copy of the resolved space) with its own rate and history (dynamic algebraic subgrid scales). Input: the resolved field u_h and its test v, the subscale z and its test w, the rate weight rho (rho `dt()` in both rows; default 1; a scalar or a matrix, which the energy law needs symmetric positive semidefinite and identical to the weight of the formulation's own Galerkin rate term), the strong residual without its rate R_s (load included, R = rho dt(u_h) + R_s), the adjoint-applied coarse test operator L* as one entry per coarse test field (e.g. `{-div(2 mu symgrad(v)), -grad(q)}`), and the damping beta. Output, each one top-level `dx()` integral: the coarse rate coupling (rho dt(z), v), the coarse correction (z, L*_c) per entry (the constraint coupling among them), and the subscale row (rho dt(u_h), w) + (rho dt(z), w) + (R_s, w) + (beta z, w); `terms()` lists them, `residual()` sums them for the formulation's Galerkin residual. Every term holding `dt()` holds only rho, the derivative and a test function, so the Crank-Nicolson start of BDF2 and the generalized-alpha start-up classify it correctly (`dt` row). Sign convention (once, in the header): the subscale row carries -R and the correction the plus sign against the formal adjoint L*, so first-order (skew) cross terms and the multiplier work cancel and eliminating z gives positive multiplier work; verify a new formulation's signs with its energy law (`analysis::evaluateEnergyIdentity`). Refuses, naming the input: `dt()`, a test function or an integral in R_s, rho or beta; the subscale in R_s or L*; an L* entry without exactly one coarse field's test function, or with the subscale's; repeated entries; mismatched field symbols. The combined rate mass (u_h + z, v + w) is singular when S_K contains the resolved space (every (v, -v)): compatible initial data are required. Tested on advection-diffusion-reaction and a transient constrained field (`test_DynamicSubscaleAdvectionDiffusion.cpp`, `test_DynamicSubscaleSaddlePoint.cpp`: row consistency, energy law on TimeLoop runs, exact Q1 checkerboard Schur ratios, multiplier spectrum, gradient visibility, compiled kernels) |
+
 ### Verification Tools
 
 Status: `implemented/expert`. Generic checks a formulation runs in its tests;
@@ -1192,7 +1242,7 @@ none changes a solve.
 |------------|--------|-------|
 | `timestepping::DiscreteEnergyLaw` (`pairing`, `energy`, `remainder` over `EnergyLevel{State or Rate, lag}` combinations), `oneLegEnergyLaw(dt1, k)`, `endpointTrapezoidalEnergyLaw(k)`, `generalizedAlphaEnergyLaw(params, k)`, `energyLawForStep(options, step, k, k_prev)` | `TimeStepping/DiscreteEnergyLaw.h` | The algebraic energy identity sum_t w_t (M L_t, R_t) = E_{n+1} - E_n + D_n of one step as data: the G-norm law of a one-leg stencil derived from the integrator's own `dt1` (BDF1, constant-step BDF2), the endpoint-trapezoidal start of BDF2, and the carried-rate generalized-alpha law (d = alpha_f - 1/2, Y = U + k d g, D = 2 k^2 d^3 \|g^{n+1} - g^n\|^2) at a constant step. The only place these identities read scheme parameters |
 | `analysis::evaluateEnergyIdentity(law, sequence, step, mass[, work, magnitude])`, `stageWork`, `combineLevels`, `EnergyStateSequence`, `denseSymmetricOperator` | `Analysis/DiscreteEnergyIdentity.h` | Scheme-neutral evaluation of a law on a recorded sequence: E_n, E_{n+1}, D_n, the pairing from the recorded levels (identity defect) and the caller's work minus dissipation at the law's stages (balance defect), both normalized by the magnitudes of the terms |
-| `analysis::checkRowConsistency(transient, exact, step, options)`, `ExactDiscreteTrajectory`, `ConsistencyStep{step_start_time, step, previous_steps, stage_map}`, `RowConsistencyOptions{residual_operator, term_operators}`, `installTermOperators(system, prefix, fields, terms)` | `Analysis/RowConsistencyHarness.h` | Inserts an exactly representable space-time solution into the state and every history slot through the integrator (`historySlotStoresRate`, the `StageEndpointMap`, no scheme branches), assembles the residual with the integrator's stencil and reports per field max_i \|r_i\| / s_i, s_i the sum over term operators and cells of the absolute element contributions to row i plus, for each level j of the time stencil, those of the terms' time-derivative parts with only a_j kept (the round-off floor at any step length); serial; the BDF2 Crank-Nicolson start (endpoint-averaged residuals) is not representable |
+| `analysis::checkRowConsistency(transient, exact, step, options)`, `ExactDiscreteTrajectory`, `ConsistencyStep{step_start_time, step, previous_steps, stage_map}`, `RowConsistencyOptions{residual_operator, term_operators}`, `installTermOperators(system, prefix, [fields,] terms)` | `Analysis/RowConsistencyHarness.h` | Inserts an exactly representable space-time solution into the state and every history slot through the integrator (`historySlotStoresRate`, the `StageEndpointMap`, no scheme branches), assembles the residual with the integrator's stencil and reports per field max_i \|r_i\| / s_i, s_i the sum over term operators and cells of the absolute element contributions to row i plus, for each level j of the time stencil, those of the terms' time-derivative parts with only a_j kept (the round-off floor at any step length); serial; the BDF2 Crank-Nicolson start (endpoint-averaged residuals) is not representable. `installTermOperators` installs each term on its own fields (`systems::inferInstallFields`: the fields of its test functions, the other unknowns it holds as extra trial fields), so the terms of a several-field residual may each hold one row's test function; with `fields` given, a term holding another field's test function is refused |
 | `timestepping::stepIntegrationForStep(options, step, k, k_prev)` → `StepIntegration{integrator, stage_map}` | `TimeStepping/StepIntegration.h` | The integrator and `StageEndpointMap` of a TimeLoop step, built as the TimeLoop builds them (BackwardEuler, BDF2 from step 1, first-order generalized-alpha), so a caller outside FE/TimeStepping reads no scheme parameter |
 | `analysis::saddlePointSchurSpectrum(blocks, reference, options)`, `multiplierSchurComplement`, `multiplierSchurSpectrum`, `multiplierSchurRatio`, `SaddlePointBlocks{H, B, C}`, `MultiplierReferenceNorm{K_p, M_p, lambda_m, nu}`, `SchurSpectrumOptions{gauge, mode_count, near_null_tolerance}` | `Analysis/SaddlePointSchurSpectrum.h` | The spectrum of S = B H^{-1} B^T + C against (lambda_m K_p^{-1} + nu M_p^{-1})^{-1} on the quotient by the caller's gauge only (checked to lie in the kernels of S and K_p, so K_p is required with a gauge, at weight zero for a mass-only reference; M_p by its quotient form): every eigenvalue, the weakest modes as mass-mean-free multiplier vectors, the near-null count. Dense and backend-independent (`math::dense_symmetric_eigendecomposition`, O(n^3)): model systems up to about 2000 multipliers |
 | `analysis::certifyGradientVisibility(mapping, continuous_basis, local_space, rule)`, `CellLocalScalarSet` (`fromBasis`, `referenceMonomials(dim, degree)`, or any evaluator), `GradientVisibilityCell` | `Analysis/GradientVisibilityCertificate.h` | Per cell c_G,K = min over non-constant q of \|Pi_S grad q\|_K / \|grad q\|_K for the vector copy S_K of a cell-local scalar set, with physical gradients through J^{-T}, c^2, the rank of the gradient-moment matrix (grad q_j, s_a)_K, the minimizing q, and a quadrature-sampled estimate of the multilinear-map bound (min det J / max det J)(min sigma_min / max sigma_max) for vector Q_r copies |

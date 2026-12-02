@@ -143,12 +143,22 @@ struct RowConsistencyReport {
  * @brief Install each of @p terms as its own measurement operator
  *        `<prefix>.<index>` (before setup) and return the operator tags
  *
- * Each term is installed with `systems::installFormulation` on the trial and
- * test fields @p fields, not entering the problem analysis.
+ * Each term is installed with `systems::installFormulation`, not entering the
+ * problem analysis, on its own fields (`systems::inferInstallFields`): the
+ * fields of the test functions it holds, and as extra trial fields the other
+ * unknowns whose state it holds.  A term of one row of a several-field
+ * residual therefore installs on that row alone.  The test fields of every
+ * term must lie in @p fields; a term holding another field's test function
+ * is refused, naming it.
  */
 [[nodiscard]] std::vector<systems::OperatorTag> installTermOperators(systems::FESystem& system,
                                                                      const std::string& prefix,
                                                                      const std::vector<FieldId>& fields,
+                                                                     const std::vector<forms::FormExpr>& terms);
+
+/// installTermOperators with the fields of each term inferred, unrestricted.
+[[nodiscard]] std::vector<systems::OperatorTag> installTermOperators(systems::FESystem& system,
+                                                                     const std::string& prefix,
                                                                      const std::vector<forms::FormExpr>& terms);
 
 } // namespace analysis

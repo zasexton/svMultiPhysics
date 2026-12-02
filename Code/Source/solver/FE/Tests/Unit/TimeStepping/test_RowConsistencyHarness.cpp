@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace svmp::FE::timestepping::test {
@@ -285,6 +286,135 @@ TEST(RowConsistencyHarness, HistorySlotsHoldingSchemeConstantsAreRefused)
     const auto structural = std::make_shared<GeneralizedAlphaSecondOrderIntegrator>(
         GeneralizedAlphaSecondOrderIntegratorOptions{.alpha_m = 0.5, .alpha_f = 0.5, .beta = 0.25, .gamma = 0.5});
     EXPECT_THROW((void)check(*model, exact, structural, {}), InvalidArgumentException);
+}
+
+namespace {
+
+/// Two coupled rows on the warped grid, each term holding one row's test function:
+///   u_t - k lap(u) + c (u - y) = f_u   (exact boundary flux),
+///   y_t + c (y - u) = f_y,
+/// with u = a_u(x) + t b_u(x), y = a_y(x) + t b_y(x) affine in space.
+struct TwoRowModel {
+    std::shared_ptr<QuadGridMeshAccess> mesh;
+    std::shared_ptr<spaces::H1Space> space;
+    std::unique_ptr<systems::FESystem> system;
+    FieldId u_id{INVALID_FIELD_ID};
+    FieldId y_id{INVALID_FIELD_ID};
+    std::vector<systems::OperatorTag> terms;
+    std::vector<std::array<Real, 3>> u_coords, y_coords;
+    SpaceTimePolynomial u_exact{};
+    SpaceTimePolynomial y_exact{{0.2, 0.6, -0.9}, {-0.4, 0.7, 0.25}, {0.0, 0.0, 0.0}};
+};
+
+[[nodiscard]] std::unique_ptr<TwoRowModel> buildTwoRowModel()
+{
+    auto m = std::make_unique<TwoRowModel>();
+    m->mesh = std::make_shared<QuadGridMeshAccess>(4, kBoundary, /*warp=*/0.06);
+    m->space = std::make_shared<spaces::H1Space>(ElementType::Quad4, 1);
+    m->system = std::make_unique<systems::FESystem>(m->mesh);
+    auto& sys = *m->system;
+    m->u_id = sys.addField(systems::FieldSpec{.name = "u", .space = m->space, .components = 1});
+    m->y_id = sys.addField(systems::FieldSpec{.name = "y", .space = m->space, .components = 1});
+    const auto u = forms::FormExpr::stateField(m->u_id, *m->space, "u");
+    const auto v = forms::FormExpr::testFunction(m->u_id, *m->space, "v");
+    const auto y = forms::FormExpr::stateField(m->y_id, *m->space, "y");
+    const auto r = forms::FormExpr::testFunction(m->y_id, *m->space, "r");
+    const auto& eu = m->u_exact;
+    const auto& ey = m->y_exact;
+    const auto f_u = eu.rateExpr() + kReaction * (eu.valueExpr() - ey.valueExpr());
+    const auto f_y = ey.rateExpr() + kReaction * (ey.valueExpr() - eu.valueExpr());
+    const std::vector<forms::FormExpr> terms{
+        (forms::dt(u) * v).dx(),
+        (kDiffusion * forms::inner(forms::grad(u), forms::grad(v))).dx(),
+        (kReaction * u * v).dx(),
+        -(kReaction * y * v).dx(),
+        -(f_u * v).dx(),
+        -(kDiffusion * forms::inner(eu.gradientExpr(), forms::FormExpr::normal()) * v).ds(kBoundary),
+        (forms::dt(y) * r).dx(),
+        (kReaction * y * r).dx(),
+        -(kReaction * u * r).dx(),
+        -(f_y * r).dx(),
+    };
+    forms::FormExpr residual;
+    for (const auto& term : terms) residual = forms::sumOf(residual, term);
+    sys.addOperator("op");
+    (void)systems::installFormulation(sys, "op", {m->u_id, m->y_id}, residual);
+    m->terms = analysis::installTermOperators(sys, "term", {m->u_id, m->y_id}, terms);
+    systems::SetupInputs inputs;
+    inputs.topology_override = m->mesh->topology();
+    sys.setup(systems::SetupOptions{}, inputs);
+    m->u_coords = q1DofCoordinates(sys, m->u_id, *m->mesh);
+    m->y_coords = q1DofCoordinates(sys, m->y_id, *m->mesh);
+    return m;
+}
+
+[[nodiscard]] analysis::ExactDiscreteTrajectory twoRowTrajectory(const TwoRowModel& m)
+{
+    const auto u0 = static_cast<std::size_t>(m.system->fieldDofOffset(m.u_id));
+    const auto y0 = static_cast<std::size_t>(m.system->fieldDofOffset(m.y_id));
+    analysis::ExactDiscreteTrajectory out;
+    out.state = [&m, u0, y0](double t, std::span<Real> dofs) {
+        for (std::size_t i = 0; i < m.u_coords.size(); ++i)
+            dofs[u0 + i] = m.u_exact.value(m.u_coords[i][0], m.u_coords[i][1], static_cast<Real>(t));
+        for (std::size_t i = 0; i < m.y_coords.size(); ++i)
+            dofs[y0 + i] = m.y_exact.value(m.y_coords[i][0], m.y_coords[i][1], static_cast<Real>(t));
+    };
+    out.rate = [&m, u0, y0](double t, std::span<Real> dofs) {
+        for (std::size_t i = 0; i < m.u_coords.size(); ++i)
+            dofs[u0 + i] = m.u_exact.rate(m.u_coords[i][0], m.u_coords[i][1], static_cast<Real>(t));
+        for (std::size_t i = 0; i < m.y_coords.size(); ++i)
+            dofs[y0 + i] = m.y_exact.rate(m.y_coords[i][0], m.y_coords[i][1], static_cast<Real>(t));
+    };
+    return out;
+}
+
+} // namespace
+
+TEST(RowConsistencyHarness, TermsOfASeveralFieldResidualInstallOnTheirOwnRows)
+{
+    auto m = buildTwoRowModel();
+    ASSERT_EQ(m->terms.size(), 10u);
+    for (const auto scheme : {SchemeKind::BDF2, SchemeKind::GeneralizedAlpha}) {
+        constexpr double k = 0.125;
+        const auto integration = loopStep(scheme, k);
+        systems::TransientSystem transient(*m->system, integration.integrator);
+        analysis::ConsistencyStep step;
+        step.step_start_time = 0.35;
+        step.step = k;
+        step.previous_steps = {k, k};
+        step.stage_map = integration.stage_map;
+        analysis::RowConsistencyOptions options;
+        options.residual_operator = "op";
+        options.term_operators = m->terms;
+        const auto report = analysis::checkRowConsistency(transient, twoRowTrajectory(*m), step, options);
+        print(scheme == SchemeKind::BDF2 ? "two rows bdf2" : "two rows ga0.5", report);
+        ASSERT_EQ(report.fields.size(), 2u);
+        for (const auto& f : report.fields) {
+            EXPECT_EQ(f.checked_rows, f.rows);
+            EXPECT_EQ(f.rows_without_scale, 0);
+            EXPECT_LE(f.max_scaled_residual, kRoundOff) << f.name;
+        }
+        EXPECT_LE(report.term_sum_defect, kRoundOff);
+        EXPECT_TRUE(report.consistent);
+    }
+
+    // A term holding the test function of a field outside the list is refused
+    // before the system changes.
+    const auto mesh = std::make_shared<QuadGridMeshAccess>(2, kBoundary);
+    const auto space = std::make_shared<spaces::H1Space>(ElementType::Quad4, 1);
+    systems::FESystem sys(mesh);
+    const auto a = sys.addField(systems::FieldSpec{.name = "a", .space = space, .components = 1});
+    const auto b = sys.addField(systems::FieldSpec{.name = "b", .space = space, .components = 1});
+    const auto ua = forms::FormExpr::stateField(a, *space, "a");
+    const auto vb = forms::FormExpr::testFunction(b, *space, "w");
+    try {
+        (void)analysis::installTermOperators(sys, "term", {a}, {(ua * vb).dx()});
+        ADD_FAILURE() << "a term of another field's row was accepted";
+    } catch (const InvalidArgumentException& e) {
+        std::printf("[rows] refusal: %s\n", e.what());
+        EXPECT_NE(std::string(e.what()).find("not in the field list"), std::string::npos) << e.what();
+    }
+    EXPECT_FALSE(sys.hasOperator("term.0"));
 }
 
 } // namespace svmp::FE::timestepping::test
