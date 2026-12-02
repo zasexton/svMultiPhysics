@@ -1040,7 +1040,7 @@ std::uint64_t add_field_binary_array(AppendedArrays& arrays,
 
   const size_t components = mesh.field_components_by_name(kind, name);
   const void* src = mesh.field_data_by_name(kind, name);
-  if (components == 0 || n_tuples == 0 || !src) {
+  if (components == 0 || (n_tuples != 0 && !src)) {
     return std::numeric_limits<std::uint64_t>::max();
   }
 
@@ -1058,7 +1058,7 @@ void write_point_data_binary_xml(std::ostream& os,
                                  const MeshBase& mesh,
                                  const VTKWriter::WriteOptions& opts) {
   os << "      <PointData";
-  if (!mesh.vertex_gids().empty()) {
+  if (!mesh.vertex_gids().empty() || mesh.n_vertices() == 0) {
     os << " GlobalIds=\"GlobalVertexID\"";
   }
   os << ">\n";
@@ -1106,7 +1106,7 @@ void write_point_data_binary_xml(std::ostream& os,
     }
   }
 
-  if (!mesh.vertex_gids().empty()) {
+  if (!mesh.vertex_gids().empty() || mesh.n_vertices() == 0) {
     const std::uint64_t payload_bytes =
         checked_payload_bytes(mesh.n_vertices(), sizeof(std::int64_t), "GlobalVertexID");
     const auto offset = add_appended_array(
@@ -1127,7 +1127,7 @@ void write_cell_data_binary_xml(std::ostream& os,
                                 const MeshBase& mesh,
                                 const VTKWriter::WriteOptions& opts) {
   os << "      <CellData";
-  if (!mesh.cell_gids().empty()) {
+  if (!mesh.cell_gids().empty() || mesh.n_cells() == 0) {
     os << " GlobalIds=\"GlobalCellID\"";
   }
   os << ">\n";
@@ -1162,7 +1162,7 @@ void write_cell_data_binary_xml(std::ostream& os,
     }
   }
 
-  if (!mesh.cell_gids().empty()) {
+  if (!mesh.cell_gids().empty() || mesh.n_cells() == 0) {
     const std::uint64_t payload_bytes =
         checked_payload_bytes(mesh.n_cells(), sizeof(std::int64_t), "GlobalCellID");
     const auto offset = add_appended_array(

@@ -9,12 +9,14 @@
 namespace svmp::Physics::formulations::navier_stokes::free_surface { struct PlanarMaterialFlowDomain; }
 namespace application::core {
 struct SimulationComponents;
+enum class MaterialDistanceUse { AcceptedField, Visualization };
 
 /// Update the background scalar in FE order and its vertex output on the mesh.
 /// With no exposed boundary, the scalar records phase membership.
 svmp::FE::level_set::PlanarMaterialSignedDistance updatePlanarMaterialDistance(
     const SimulationComponents&, const svmp::FE::interfaces::PlanarMaterialCut&,
-    const svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain&);
+    const svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain&,
+    MaterialDistanceUse use = MaterialDistanceUse::AcceptedField);
 
 /// Save the owned wet triangles and their one-sided endpoint fields. Background
 /// velocity and pressure are defined only for a single wet trace at the vertex.

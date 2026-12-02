@@ -10394,9 +10394,40 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
   const auto* carried = sim.fe_system->findAttachment<
       svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>();
   std::filesystem::path material_path;
+  struct OutputDistanceRestore {
+    svmp::Mesh* mesh{};
+    svmp::FieldHandle field{};
+    std::vector<double> before;
+    ~OutputDistanceRestore() {
+      if (!mesh) return;
+      if (!field.id) {
+        mesh->remove_field(mesh->field_handle(svmp::EntityKind::Vertex, field.name));
+      } else if (!before.empty()) {
+        std::copy(before.begin(), before.end(), mesh->field_data_as<double>(field));
+      }
+    }
+  } distance_restore;
   if (material_geometry && carried) {
     const auto cut = material_geometry->captureMaterialSource(carried->domain_id);
-    if (!material_distance_current) (void)updatePlanarMaterialDistance(sim, *cut, *carried);
+    if (!material_distance_current) {
+      auto& background = *sim.primary_mesh;
+      const auto& field = sim.fe_system->fieldRecord(carried->level_set).name;
+      std::exception_ptr capture_failure;
+      try {
+        distance_restore.field = background.field_handle(svmp::EntityKind::Vertex, field);
+        if (distance_restore.field.id && background.n_vertices() > 0) {
+          if (background.field_type(distance_restore.field) != svmp::FieldScalarType::Float64)
+            throw std::invalid_argument("A prescribed material seed must use Float64 mesh values");
+          const auto* values = background.field_data_as<double>(distance_restore.field);
+          const auto count = background.field_components(distance_restore.field) * background.n_vertices();
+          distance_restore.before.assign(values, values + count);
+        }
+        distance_restore.mesh = &background;
+      } catch (...) { capture_failure = std::current_exception(); }
+      svmp::FE::systems::requireCollectivePhasePreparation(capture_failure,
+          svmp::FE::systems::activeMeshCommunicator(*sim.fe_system), "retain material output seed");
+      (void)updatePlanarMaterialDistance(sim, *cut, *carried, MaterialDistanceUse::Visualization);
+    }
     material_path = out_dir / (out_path.stem().string() + "_material" + out_path.extension().string());
     writePlanarMaterialResults(sim, *cut, *carried, {.format=mpi_parallel ? "pvtu" : "vtu",
         .path=material_path.string(), .kv={{"binary", "true"}, {"streaming", "true"}}});

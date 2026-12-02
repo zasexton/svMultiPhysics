@@ -1751,7 +1751,9 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance)
   std::ofstream("triangle.vtu") << R"xml(<?xml version="1.0"?>
 <VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>
 <Piece NumberOfPoints="4" NumberOfCells="2">
-<PointData><DataArray type="Float64" Name="phi" format="ascii">-.25 .75 .75 1.75</DataArray></PointData>
+<PointData><DataArray type="Float64" Name="phi" NumberOfComponents=")xml" << (redistance ? 1 : 2)
+    << R"xml(" format="ascii">)xml" << (redistance ? "-.25 .75 .75 1.75" : "-.25 100 .75 101 .75 102 1.75 103")
+    << R"xml(</DataArray></PointData>
 <Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">0 0 0 1 0 0 0 1 0 1 1 0</DataArray></Points>
 <Cells><DataArray type="Int32" Name="connectivity" format="ascii">0 1 2 1 3 2</DataArray>
 <DataArray type="Int32" Name="offsets" format="ascii">3 6</DataArray>
@@ -1791,17 +1793,27 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance)
   for (int rank = 0; rank < comm.size(); ++rank) {
     const auto suffix = (comm.is_parallel() ? "_p" + std::to_string(rank) : std::string{}) + ".vtu";
     const auto frame = svmp::MeshBase::load({.format="vtu", .path=(output / ("result_002" + suffix)).string()});
-    const auto* phi = frame.field_data_as<double>(frame.field_handle(svmp::EntityKind::Vertex, "phi"));
+    const auto phi_handle = frame.field_handle(svmp::EntityKind::Vertex, "phi");
+    const auto* phi = frame.field_data_as<double>(phi_handle);
     ASSERT_NE(phi, nullptr);
+    const auto components = frame.field_components(phi_handle);
+    ASSERT_EQ(components, redistance ? 1u : 2u);
     for (std::size_t i = 0; i < frame.n_vertices(); ++i) {
-      if (frame.X_ref()[i * frame.dim()] == 0. && frame.X_ref()[i * frame.dim() + 1] == 0.) {
-        EXPECT_NEAR(phi[i], -.25 / std::sqrt(2.), 1.e-13);
+      const double x = frame.X_ref()[i * frame.dim()], y = frame.X_ref()[i * frame.dim() + 1];
+      EXPECT_NEAR(phi[i * components], (x + y - .25) / std::sqrt(2.), 1.e-13);
+      if (!redistance)
+        EXPECT_DOUBLE_EQ(phi[i * components + 1], 100. + x + 2. * y);
+      if (x == 0. && y == 0.) {
         checked_distance = true;
       }
     }
     const auto piece = output / ("result_002_material" + suffix);
     ASSERT_TRUE(fs::exists(piece));
-    if (fileContains(piece, "NumberOfCells=\"0\"")) continue;
+    if (fileContains(piece, "NumberOfCells=\"0\"")) {
+      for (const auto& name : {"Velocity", "Pressure", "BackgroundCellID", "MaterialRegionID", "GlobalCellID", "GlobalVertexID"})
+        EXPECT_TRUE(fileContains(piece, std::string("Name=\"") + name + "\"")) << name;
+      continue;
+    }
     const auto material = svmp::MeshBase::load({.format="vtu", .path=piece.string()});
     wet_cells += material.n_cells();
     ASSERT_EQ(material.n_cells(), 1u);
