@@ -1631,6 +1631,27 @@ NavierStokesPreflight preflightNavierStokes(
                                     system,
                                     dim,
                                     identity);
+        if (const auto* load = std::get_if<FE::forms::FormExpr>(&effective_bc.external_pressure);
+            effective_bc.carry_material_interface && load) {
+            const auto liquid_pressure = system.findFieldByName(p_spec.name);
+            // A DiscreteField read of this unknown still uses current pressure
+            // in the residual, even when the tangent holds that read fixed.
+            FE::systems::forEachNodeThroughLawBodies(*load, [&](const auto& node, const auto*) {
+                const auto kind = node.type();
+                const auto field = node.fieldId();
+                if (kind != FE::forms::FormExprType::StateField &&
+                    kind != FE::forms::FormExprType::DiscreteField) return;
+                if (!field || !system.hasField(*field)) {
+                    throw std::invalid_argument(
+                        "IncompressibleNavierStokesVMSModule: carried exterior pressure requires bound FE field reads");
+                }
+                if (*field == liquid_pressure) {
+                    throw std::invalid_argument(
+                        "IncompressibleNavierStokesVMSModule: carried exterior pressure reads the current liquid "
+                        "pressure; absolute pressure requires an independent exterior load");
+                }
+            });
+        }
         // A validated fitted boundary has ALE with a coupled
         // mesh-displacement unknown.
         if (effective_bc.implementation ==

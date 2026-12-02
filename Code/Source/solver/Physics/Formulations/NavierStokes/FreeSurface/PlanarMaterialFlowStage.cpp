@@ -17,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <tuple>
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 namespace {
@@ -60,6 +61,8 @@ public:
 
     std::string name() const override { return "PlanarMaterialPressureWork:" + std::to_string(marker_); }
 
+    void invalidateCertificate() noexcept { certified_stage_.reset(); }
+
     void addSparsityCouplings(const fs::FESystem& system, FE::sparsity::SparsityPattern&) const override
     {
         validate(system, false);
@@ -93,12 +96,13 @@ private:
                 throw std::runtime_error("carried pressure solve requires a frozen material stage");
             return;
         }
-        const auto revision = system.feLayoutRevisionState().constraint_layout;
-        const auto geometry = system.meshAccess().geometryRevision();
-        if (assembly && !fs::collectiveAnyTrue(certified_revision_ != std::pair{revision, geometry}, comm))
+        const auto layout = system.feLayoutRevisionState();
+        const auto stage = std::tuple{context->contentRevision(), layout.dof_layout,
+                                     layout.constraint_layout, system.meshAccess().geometryRevision()};
+        if (assembly && !fs::collectiveAnyTrue(certified_stage_ != stage, comm))
             return;
         certify(system, *context, comm);
-        certified_revision_ = {revision, geometry};
+        certified_stage_ = stage;
     }
 
     void certify(const fs::FESystem& system, const FE::assembly::CutIntegrationContext& context,
@@ -220,11 +224,12 @@ private:
                     std::bit_cast<std::uint64_t>(value.scale)});
             }
             const auto& owned = system.dofHandler().getPartition().locallyOwned();
-            for (const auto row : affine.getConstrainedDofs()) {
-                if (row < p0 || row >= p0 + np || !owned.contains(row)) continue;
+            affine.forEach([&](const auto& line) {
+                const auto row = line.slave_dof;
+                if (row < p0 || row >= p0 + np || !owned.contains(row)) return;
                 const auto component = root(row - p0);
                 Real change = 1., scale = 1.;
-                for (const auto& entry : affine.getConstraint(row)->entries) {
+                for (const auto& entry : line.entries) {
                     const auto master = entry.master_dof;
                     if (master < p0 || master >= p0 + np || root(master - p0) != component)
                         unavailable(component, "a pressure constraint couples different wet supports");
@@ -234,7 +239,7 @@ private:
                 // A pressure value (or other physical affine datum) can
                 // exclude the shift directly, without adding any gauge row.
                 if (significant(change, scale)) prescribed.push_back(static_cast<std::size_t>(component));
-            }
+            });
         } catch (...) {
             failure = std::current_exception();
         }
@@ -260,7 +265,8 @@ private:
     FE::FieldId u_, p_;
     int marker_;
     std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls_;
-    mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> certified_revision_;
+    using StageRevisions = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>;
+    mutable std::optional<StageRevisions> certified_stage_;
 };
 } // namespace
 
@@ -268,7 +274,14 @@ void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& 
     const PlanarMaterialFlowDomain& fluid, std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls)
 {
     system.gaugeRegistry().delegateScalarConstants(fluid.pressure);
-    system.addGlobalKernel(operator_tag, std::make_shared<PlanarMaterialPressureWork>(fluid, std::move(weak_walls)));
+    const auto work = std::make_shared<PlanarMaterialPressureWork>(fluid, std::move(weak_walls));
+    system.addGlobalKernel(operator_tag, work);
+    // Rollback restores the old constraint revisions. A retry can reach the
+    // same numbers with different affine rows, even with the same context.
+    system.addCutIntegrationContextUpdateCallback({
+        .name = work->name(),
+        .callback = [work](const FE::assembly::CutIntegrationContext*) { work->invalidateCertificate(); }
+    });
 }
 
 PlanarMaterialFlowStage preparePlanarMaterialFlowStage(const FE::systems::FESystem& system,
