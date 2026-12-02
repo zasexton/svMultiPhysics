@@ -292,7 +292,8 @@ struct PlanarMaterialFlowHistory::Data {
     std::vector<Real> rate, acceleration;
     bool has_rate{false};
 
-    [[nodiscard]] std::size_t channels() const { return has_rate ? 5u : 3u; }
+    [[nodiscard]] std::size_t rateOffset() const { return 3 * solutions.size(); }
+    [[nodiscard]] std::size_t channels() const { return rateOffset() + (has_rate ? 2 : 0); }
 
     [[nodiscard]] std::vector<std::uint64_t> receivingWords() const
     {
@@ -334,7 +335,7 @@ std::optional<Real> PlanarMaterialFlowHistory::velocityRate(GlobalIndex row, Loc
     const auto i = data_->velocityIndex(row, component);
     if (!data_->has_rate)
         return std::nullopt;
-    return data_->coefficients[i + 3];
+    return data_->coefficients[i + data_->rateOffset()];
 }
 
 PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
@@ -413,10 +414,14 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
     }
     collectivelyPrepare(comm, "capture accepted material flow coefficients", [&] {
         data->coefficients.reserve(rows.size() * data->channels());
-        const auto& endpoint = data->solutions[level == PlanarMaterialFlowTimeLevel::CandidateEndpoint ? 0 : 1];
         for (const auto& row : rows) {
-            for (const auto coefficient : row)
-                data->coefficients.push_back(endpoint.at(coefficient));
+            for (std::size_t k = 0; k < data->solutions.size(); ++k) {
+                // The accepted source seeds a new iterate from u_n. At the
+                // reversible endpoint gate u() already holds the new value.
+                const auto slot = k == 0 && level == PlanarMaterialFlowTimeLevel::Accepted ? 1u : k;
+                for (const auto coefficient : row)
+                    data->coefficients.push_back(data->solutions[slot].at(coefficient));
+            }
             if (data->has_rate) {
                 data->coefficients.push_back(data->rate.at(row[0]));
                 data->coefficients.push_back(data->rate.at(row[1]));
@@ -490,27 +495,24 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
         receiving.setPrevDt(source.dt_prev);
     });
 
-    const auto write = [&](backends::GenericVector& vector, const std::vector<Real>& old, bool solution, bool rate) {
+    const auto write = [&](backends::GenericVector& vector, const std::vector<Real>& old,
+                           std::size_t offset, std::size_t material_channels) {
         std::fill(values.begin(), values.end(), Real{0});
         for (const auto& [row, previous] : copies)
             values[row] = old.at(previous);
         for (std::size_t i = 0; i < rows.size(); ++i) {
-            const auto first = i * source.channels();
-            if (solution)
-                for (std::size_t c = 0; c < rows[i].size(); ++c)
-                    values[rows[i][c]] = projected[first + c];
-            if (rate)
-                for (std::size_t c = 0; c < 2; ++c)
-                    values[rows[i][c]] = projected[first + 3 + c];
+            const auto first = i * source.channels() + offset;
+            for (std::size_t c = 0; c < material_channels; ++c)
+                values[rows[i][c]] = projected[first + c];
         }
         systems::assignFeOrderedVectorCollectively(vector, values, comm);
     };
-    write(receiving.u(), source.solutions[0], true, false);
+    write(receiving.u(), source.solutions[0], 0, 3);
     for (int k = 1; k <= receiving.historyDepth(); ++k)
-        write(receiving.uPrevK(k), source.solutions[k], true, false);
+        write(receiving.uPrevK(k), source.solutions[k], 3 * static_cast<std::size_t>(k), 3);
     if (source.has_rate) {
-        write(receiving.uDot(), source.rate, false, true);
-        write(receiving.uDDot(), source.acceleration, false, false);
+        write(receiving.uDot(), source.rate, source.rateOffset(), 2);
+        write(receiving.uDDot(), source.acceleration, 0, 0);
     }
     return receiving;
 }

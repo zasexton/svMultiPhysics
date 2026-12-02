@@ -139,7 +139,10 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
     EXPECT_NEAR(step.history.dtPrev(), dt, 1.e-14);
     const auto field = flow::capturePlanarMaterialFlowHistory(system, step.history, u, p, *step.layout, *step.material);
     const auto endpoint = FE::systems::captureFeOrderedVectorCollectively(step.history.uPrev(), {});
+    const auto previous = FE::systems::captureFeOrderedVectorCollectively(step.history.uPrev2(), {});
     for (FE::GlobalIndex row = 0; row < step.layout->numRows(); ++row) {
+        EXPECT_NEAR(previous[system.fieldMap().componentToGlobal(u_field, 0, row)], speed, 1.e-9);
+        EXPECT_NEAR(previous[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure + .2, 1.e-9);
         EXPECT_NEAR(field.velocity(row, 0), speed + dt * acceleration, 1.e-9);
         EXPECT_NEAR(field.velocity(row, 1), 0., 1.e-9);
         ASSERT_TRUE(field.velocityRate(row, 0));

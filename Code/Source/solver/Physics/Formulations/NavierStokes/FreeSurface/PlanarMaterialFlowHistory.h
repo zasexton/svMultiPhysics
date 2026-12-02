@@ -62,10 +62,10 @@ class PlanarMaterialFlowHistory
 /// select the same accepted state and its source layout. The receiving factory
 /// must create vectors for the prepared receiving layout.
 ///
-/// The projected endpoint seeds the current iterate and the flow rows in all
-/// solution slots. First-order generalized-alpha uses slot 1 and the carried
-/// rate when present. All native slots of unrelated fields retain their own
-/// values. Bordered fields remain in the system. Density is evaluated in the
+/// Each accepted velocity and pressure slot transfers its own time level.
+/// The accepted endpoint seeds a new iterate. A candidate endpoint transfers
+/// its reconstructed u() separately before native acceptance shifts history.
+/// Unrelated fields retain all their slots. Density is evaluated in the
 /// source chart, and dtPrev is the full previous accepted interval.
 [[nodiscard]] FE::timestepping::TimeHistory restorePlanarMaterialFlowHistory(
     const PlanarMaterialFlowHistory& captured, const FE::dofs::PlanarMaterialP1Layout& source_layout,
