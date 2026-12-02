@@ -10,6 +10,7 @@
 #include "Assembly/GlobalSystemView.h"
 #include "Core/FEException.h"
 #include "Systems/FormsInstaller.h"
+#include "Systems/FormulationBuilder.h"
 #include "Systems/TimeIntegrator.h"
 
 #include <algorithm>
@@ -336,23 +337,59 @@ RowConsistencyReport checkRowConsistency(systems::TransientSystem& transient,
     return report;
 }
 
+namespace {
+
+std::vector<systems::OperatorTag> installTerms(systems::FESystem& system,
+                                               const std::string& prefix,
+                                               const std::vector<FieldId>* fields,
+                                               const std::vector<forms::FormExpr>& terms)
+{
+    FE_THROW_IF(prefix.empty(), InvalidArgumentException, "installTermOperators: empty prefix");
+    // Infer and check every term before the system is changed.
+    std::vector<systems::InferredInstallFields> inferred;
+    inferred.reserve(terms.size());
+    for (std::size_t i = 0; i < terms.size(); ++i) {
+        inferred.push_back(systems::inferInstallFields(system, terms[i]));
+        if (fields == nullptr) {
+            continue;
+        }
+        for (const auto field : inferred.back().test_fields) {
+            FE_THROW_IF(std::find(fields->begin(), fields->end(), field) == fields->end(), InvalidArgumentException,
+                        "installTermOperators: term " + std::to_string(i) + " holds the test function of field " +
+                            std::to_string(field) + ", which is not in the field list: '" + terms[i].toString() +
+                            "'");
+        }
+    }
+    std::vector<systems::OperatorTag> tags;
+    tags.reserve(terms.size());
+    for (std::size_t i = 0; i < terms.size(); ++i) {
+        const auto tag = prefix + "." + std::to_string(i);
+        system.addOperator(tag);
+        systems::FormInstallOptions install;
+        install.contributes_to_problem_analysis = false;
+        install.extra_trial_fields = inferred[i].extra_trial_fields;
+        (void)systems::installFormulation(system, tag, std::span<const FieldId>(inferred[i].test_fields), terms[i],
+                                          install);
+        tags.push_back(tag);
+    }
+    return tags;
+}
+
+} // namespace
+
 std::vector<systems::OperatorTag> installTermOperators(systems::FESystem& system,
                                                        const std::string& prefix,
                                                        const std::vector<FieldId>& fields,
                                                        const std::vector<forms::FormExpr>& terms)
 {
-    FE_THROW_IF(prefix.empty(), InvalidArgumentException, "installTermOperators: empty prefix");
-    std::vector<systems::OperatorTag> tags;
-    tags.reserve(terms.size());
-    systems::FormInstallOptions install;
-    install.contributes_to_problem_analysis = false;
-    for (std::size_t i = 0; i < terms.size(); ++i) {
-        const auto tag = prefix + "." + std::to_string(i);
-        system.addOperator(tag);
-        (void)systems::installFormulation(system, tag, std::span<const FieldId>(fields), terms[i], install);
-        tags.push_back(tag);
-    }
-    return tags;
+    return installTerms(system, prefix, &fields, terms);
+}
+
+std::vector<systems::OperatorTag> installTermOperators(systems::FESystem& system,
+                                                       const std::string& prefix,
+                                                       const std::vector<forms::FormExpr>& terms)
+{
+    return installTerms(system, prefix, nullptr, terms);
 }
 
 } // namespace analysis

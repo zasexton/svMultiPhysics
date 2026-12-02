@@ -35,7 +35,6 @@
 #include "Spaces/SpaceFactory.h"
 #include "Systems/FESystem.h"
 #include "Systems/FieldBinding.h"
-#include "Systems/FormulationBuilder.h"
 #include "Systems/FormsInstaller.h"
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
@@ -114,26 +113,6 @@ forms::DynamicSubscaleInput constrainedInput(const Symbols& s)
     in.adjoint = {-forms::div(c(2.0) * mu * forms::symgrad(s.v)), -forms::grad(s.q)};
     in.damping = c(16.0) * mu / (forms::h() * forms::h());
     return in;
-}
-
-/// Each term as its own measurement operator on the fields of its own test
-/// functions (analysis::installTermOperators installs every term on one field
-/// list, which a term of one row of a several-field residual does not hold).
-std::vector<systems::OperatorTag> installRowTermOperators(systems::FESystem& sys, const std::string& prefix,
-                                                          const std::vector<FormExpr>& terms)
-{
-    std::vector<systems::OperatorTag> tags;
-    for (std::size_t i = 0; i < terms.size(); ++i) {
-        const auto tag = prefix + "." + std::to_string(i);
-        sys.addOperator(tag);
-        const auto inferred = systems::inferInstallFields(sys, terms[i]);
-        systems::FormInstallOptions install;
-        install.contributes_to_problem_analysis = false;
-        install.extra_trial_fields = inferred.extra_trial_fields;
-        (void)systems::installFormulation(sys, tag, std::span<const FieldId>(inferred.test_fields), terms[i], install);
-        tags.push_back(tag);
-    }
-    return tags;
 }
 
 bool holdsTimeDerivative(const forms::FormExprNode& node)
@@ -307,7 +286,7 @@ std::unique_ptr<AdrModel> buildAdr(const AdrOptions& o)
             (symmetric_strong(u) * w).dx() + (z * symmetric_strong(v)).dx(),
         install);
     (void)systems::installFormulation(sys, "load", {m->u, m->z}, (f * v).dx() + (f * w).dx(), install);
-    m->terms = installRowTermOperators(sys, "term", terms);
+    m->terms = analysis::installTermOperators(sys, "term", {m->u, m->z}, terms);
 
     systems::SetupInputs inputs;
     inputs.topology_override = m->mesh->topology();
