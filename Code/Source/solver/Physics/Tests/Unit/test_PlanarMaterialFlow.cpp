@@ -17,6 +17,7 @@
 #include "FE/Constraints/GaugeRegistry.h"
 #include "FE/Constraints/NormalComponentConstraint.h"
 #include "FE/Constraints/StrongDirichletConstraint.h"
+#include "FE/Constitutive/ExpressionLaw.h"
 #include "FE/Forms/Vocabulary.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Spaces/H1Space.h"
@@ -33,7 +34,10 @@ namespace ns = formulations::navier_stokes;
 namespace ts = FE::timestepping;
 
 enum class WettedWalls { None, ClampedCorner, ClampedCornerWithPressure, ClampedCornerWithAffinePressure, SingleNormal };
-enum class ExteriorLoad { Constant, Pressure, PressureAndVelocity, Velocity };
+enum class ExteriorLoad {
+    Constant, Pressure, PressureAndVelocity, Velocity, SpaceTimeLaw, CapturedFrozenPressure, PressureBodyForce,
+    PressureNaturalTraction, PressureRobinTraction, PressureViscosity
+};
 
 class CandidateConstraint final : public FE::constraints::ISystemConstraint {
 public:
@@ -117,7 +121,7 @@ void checkConstraintRollback(FE::systems::FESystem& system, const FE::backends::
 
 void checkPressureShift(FE::systems::FESystem& system, std::span<const std::size_t> support,
                         std::optional<FE::GlobalIndex> free_velocity_row, FE::Real expected_on_free_row,
-                        double dt, double exterior_pressure)
+                        double dt, double exterior_pressure, bool frozen_exterior = false)
 {
     const auto n = system.dofHandler().getNumDofs();
     const auto pressure = system.findFieldByName("p");
@@ -143,14 +147,23 @@ void checkPressureShift(FE::systems::FESystem& system, std::span<const std::size
     FE::assembly::DenseMatrixView jacobian(n);
     request.want_matrix = true;
     (void)system.assemble(request, state, &jacobian, &shifted_residual);
+    FE::Real max_action = 0.;
     for (FE::GlobalIndex i = 0; i < n; ++i) {
         FE::Real derivative = 0.;
         for (const auto scalar_row : support) derivative += jacobian.getMatrixEntry(i, p0 + scalar_row);
-        EXPECT_NEAR(shifted_residual.getVectorEntry(i) - residual.getVectorEntry(i), derivative, 1.e-11);
-        if (!free_velocity_row || i >= p0 ||
-            !std::binary_search(support.begin(), support.end(), (i - u0) / 2))
-            EXPECT_NEAR(derivative, 0., 1.e-11);
+        max_action = std::max(max_action, std::abs(derivative));
+        const auto shift = shifted_residual.getVectorEntry(i) - residual.getVectorEntry(i);
+        if (frozen_exterior) {
+            EXPECT_NEAR(shift, 0., 1.e-11);
+        } else {
+            EXPECT_NEAR(shift, derivative, 1.e-11);
+            if (!free_velocity_row || i >= p0 ||
+                !std::binary_search(support.begin(), support.end(), (i - u0) / 2))
+                EXPECT_NEAR(derivative, 0., 1.e-11);
+        }
     }
+    if (frozen_exterior)
+        EXPECT_NEAR(max_action, 1./32., 1.e-11);
     if (free_velocity_row)
         EXPECT_NEAR(shifted_residual.getVectorEntry(*free_velocity_row), expected_on_free_row, 1.e-11);
 }
@@ -270,7 +283,15 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     free_surface.generated_interface_domain_id = "drops";
     free_surface.active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative;
     free_surface.external_pressure = applied_pressure;
-    const bool pressure_dependent_load = load == ExteriorLoad::Pressure || load == ExteriorLoad::PressureAndVelocity;
+    const bool frozen_exterior = load == ExteriorLoad::CapturedFrozenPressure;
+    const bool pressure_body_force = load == ExteriorLoad::PressureBodyForce;
+    const bool pressure_natural_traction = load == ExteriorLoad::PressureNaturalTraction;
+    const bool pressure_robin_traction = load == ExteriorLoad::PressureRobinTraction;
+    const bool pressure_viscosity = load == ExteriorLoad::PressureViscosity;
+    const bool cancels_pressure_work = load == ExteriorLoad::Pressure || load == ExteriorLoad::PressureAndVelocity ||
+                                       frozen_exterior || pressure_body_force;
+    const bool pressure_dependent_load = cancels_pressure_work || pressure_natural_traction ||
+                                         pressure_robin_traction || pressure_viscosity;
     if (load != ExteriorLoad::Constant) {
         const auto u = system.addField({.name="u", .space=vector, .components=2});
         const auto p = system.addField({.name="p", .space=scalar});
@@ -279,6 +300,36 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         if (load == ExteriorLoad::Pressure) free_surface.external_pressure = pressure;
         if (load == ExteriorLoad::PressureAndVelocity) free_surface.external_pressure = pressure + ux;
         if (load == ExteriorLoad::Velocity) free_surface.external_pressure = applied_pressure + ux;
+        if (frozen_exterior || load == ExteriorLoad::SpaceTimeLaw) {
+            const auto body = frozen_exterior
+                ? FE::forms::frozen(pressure)
+                : applied_pressure + (FE::forms::FormExpr::time() - dt) * FE::forms::component(x, 0);
+            using Kind = FE::forms::Value<FE::Real>::Kind;
+            const auto law = FE::forms::law("carried_exterior_load", Kind::Scalar, Kind::Scalar,
+                [body](const FE::forms::FormExpr&, int) { return body; });
+            free_surface.external_pressure = law(FE::forms::FormExpr::constant(0.));
+        }
+        if (pressure_body_force) {
+            // The stationary physical triangle has centroid (-1/48, 5/24)
+            // and position covariance inverse [[384, 384], [384, 672]].
+            // This force cancels the full P1 pressure work on the wedge.
+            const auto dx = FE::forms::component(x, 0) + 1./48.;
+            const auto dy = FE::forms::component(x, 1) - 5./24.;
+            const auto scale = -(pressure - applied_pressure) / physics.density;
+            physics.enable_convection = false;
+            physics.has_body_force_spacetime = true;
+            physics.body_force_spacetime = {scale * (384.*dx + 384.*dy), scale * (384.*dx + 672.*dy), 0.};
+        }
+        if (pressure_natural_traction)
+            physics.traction_neumann.push_back({.boundary_marker=vertical_wall, .traction={0., pressure, 0.}});
+        if (pressure_robin_traction)
+            physics.traction_robin.push_back({.boundary_marker=vertical_wall, .alpha=1., .rhs={0., pressure, 0.}});
+        if (pressure_viscosity) {
+            using Kind = FE::forms::Value<FE::Real>::Kind;
+            const auto deviation = FE::forms::frozen(pressure) - applied_pressure;
+            physics.viscosity_model = FE::forms::law("pressure_viscosity", Kind::Scalar, Kind::Scalar,
+                [deviation](const FE::forms::FormExpr&, int) { return .02 + deviation * deviation; }).model();
+        }
     }
     free_surface.cut_cell_stabilization.enabled = true;
     free_surface.carry_material_interface = true;
@@ -287,9 +338,14 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         ns::IncompressibleNavierStokesVMSModule(vector, scalar, physics).registerOn(system);
     } catch (const std::invalid_argument& error) {
         ASSERT_TRUE(pressure_dependent_load) << error.what();
-        EXPECT_FALSE(system.hasOperator("equations"));
-        EXPECT_NE(std::string_view(error.what()).find("exterior pressure reads the current liquid pressure"),
-                  std::string_view::npos) << error.what();
+        if (!pressure_viscosity) EXPECT_FALSE(system.hasOperator("equations"));
+        std::string_view subject = "exterior pressure";
+        if (pressure_body_force) subject = "body force";
+        if (pressure_natural_traction) subject = "natural traction";
+        if (pressure_robin_traction) subject = "Robin traction";
+        if (pressure_viscosity) subject = "residual coefficient";
+        const auto reason = std::string(subject) + " reads the current liquid pressure";
+        EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos) << error.what();
         return;
     }
     if (walls == WettedWalls::SingleNormal) {
@@ -391,7 +447,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     stage = ns::free_surface::preparePlanarMaterialFlowStage(system, *cut, dt, dt);
     EXPECT_TRUE(stage.context->fieldDofMaps()->contains(background.get()));
     system.setCutIntegrationContext(stage.context);
-    if (retry || affine_datum || pressure_dependent_load) {
+    if (retry || affine_datum || cancels_pressure_work) {
         for (const auto& piece : cut->overlaps) {
             if (piece.source_region != 1) continue;
             const auto& rows = stage.layout->volumeRows(
@@ -437,9 +493,9 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     system.setup();
     ASSERT_EQ(stage.layout->numRows(), 7);
     if (pressure_dependent_load) {
-        if (!comm.isParallel())
-            checkPressureShift(system, wedge_rows, std::nullopt, 0., dt, applied_pressure);
-        ADD_FAILURE() << "a pressure-dependent exterior load was certified despite cancelling the pressure constant";
+        if (!comm.isParallel() && cancels_pressure_work)
+            checkPressureShift(system, wedge_rows, std::nullopt, 0., dt, applied_pressure, frozen_exterior);
+        ADD_FAILURE() << "a pressure-dependent residual coefficient was certified";
         return;
     }
     if (add_ordinary_field) {
@@ -588,6 +644,28 @@ TEST(PlanarMaterialFlow, VelocityDependentExteriorLoadRetainsAbsolutePressure)
     checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::Velocity);
 }
 
+TEST(PlanarMaterialFlow, RejectsFrozenPressureCapturedByExteriorScalarLaw)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::CapturedFrozenPressure);
+}
+
+TEST(PlanarMaterialFlow, RejectsBodyForceThatCancelsPressureWork)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureBodyForce);
+}
+
+TEST(PlanarMaterialFlow, RejectsPressureReadsInBoundaryTractionAndViscosity)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureNaturalTraction);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureRobinTraction);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureViscosity);
+}
+
+TEST(PlanarMaterialFlow, SpaceTimeExteriorScalarLawRetainsAbsolutePressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::SpaceTimeLaw);
+}
+
 TEST(PlanarMaterialFlow, AffinePressureDatumFixesTheClampedWetWedge)
 {
     checkNativeNewton({}, WettedWalls::ClampedCornerWithAffinePressure);
@@ -636,6 +714,16 @@ TEST(PlanarMaterialFlowMPI, AffinePressureDatumFixesTheClampedWetWedge)
     if (comm.size() != 2)
         GTEST_SKIP() << "requires two cell owners";
     checkNativeNewton(comm, WettedWalls::ClampedCornerWithAffinePressure);
+}
+
+TEST(PlanarMaterialFlowMPI, RejectsPressureDependentScalarLawAndBodyForce)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::CapturedFrozenPressure);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::PressureBodyForce);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::SpaceTimeLaw);
 }
 
 TEST(PlanarMaterialFlowMPI, RetriedConstraintLayoutRechecksPressureWork)

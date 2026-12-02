@@ -10,6 +10,7 @@
 
 #include "Physics/Options/NavierStokesOptionSchema.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/Analysis/GeneratedBoundaryAggregateTraceCertificate.h"
 #include "FE/Assembly/Assembler.h"
@@ -1631,26 +1632,36 @@ NavierStokesPreflight preflightNavierStokes(
                                     system,
                                     dim,
                                     identity);
-        if (const auto* load = std::get_if<FE::forms::FormExpr>(&effective_bc.external_pressure);
-            effective_bc.carry_material_interface && load) {
+        if (effective_bc.carry_material_interface) {
             const auto liquid_pressure = system.findFieldByName(p_spec.name);
-            // A DiscreteField read of this unknown still uses current pressure
-            // in the residual, even when the tangent holds that read fixed.
-            FE::systems::forEachNodeThroughLawBodies(*load, [&](const auto& node, const auto*) {
-                const auto kind = node.type();
-                const auto field = node.fieldId();
-                if (kind != FE::forms::FormExprType::StateField &&
-                    kind != FE::forms::FormExprType::DiscreteField) return;
-                if (!field || !system.hasField(*field)) {
-                    throw std::invalid_argument(
-                        "IncompressibleNavierStokesVMSModule: carried exterior pressure requires bound FE field reads");
-                }
-                if (*field == liquid_pressure) {
-                    throw std::invalid_argument(
-                        "IncompressibleNavierStokesVMSModule: carried exterior pressure reads the current liquid "
-                        "pressure; absolute pressure requires an independent exterior load");
-                }
-            });
+            // A scalar law whose inputs are literals still sees the 2D space
+            // of its enclosing residual when the FE installer expands it.
+            const auto test = FE::forms::FormExpr::testFunction(*pressure_space, "coefficient_test");
+            const auto check = [&](const auto& value, std::string_view subject) {
+                if (const auto* input = std::get_if<FE::forms::FormExpr>(&value))
+                    free_surface::requireCarriedPressureIndependent(system, *input * test, liquid_pressure, subject);
+            };
+            const auto check_vector = [&](const auto& values, std::string_view subject) {
+                for (int axis = 0; axis < dim; ++axis)
+                    check(values[static_cast<std::size_t>(axis)], subject);
+            };
+            check(effective_bc.external_pressure, "exterior pressure");
+            if (options.has_body_force_spacetime)
+                check_vector(options.body_force_spacetime, "body force");
+            for (const auto& bc : options.traction_neumann)
+                check_vector(bc.traction, "natural traction");
+            for (const auto& bc : options.traction_robin) {
+                check(bc.alpha, "Robin traction");
+                check_vector(bc.rhs, "Robin traction");
+            }
+            for (const auto& bc : options.pressure_outflow) {
+                check(bc.pressure, "outflow pressure");
+                check(bc.backflow_beta, "outflow backflow coefficient");
+            }
+            for (const auto& bc : options.coupled_outflow_rcr)
+                check(bc.backflow_beta, "RCR backflow coefficient");
+            for (const auto& bc : options.coupled_outflow_rcrcr)
+                check(bc.backflow_beta, "RCRCR backflow coefficient");
         }
         // A validated fitted boundary has ALE with a coupled
         // mesh-displacement unknown.

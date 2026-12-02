@@ -7,6 +7,7 @@
 #include "FE/Constraints/NormalComponentConstraint.h"
 #include "FE/Interfaces/PlanarMaterialCut.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 
 #include <bit>
@@ -269,6 +270,28 @@ private:
     mutable std::optional<StageRevisions> certified_stage_;
 };
 } // namespace
+
+void requireCarriedPressureIndependent(const fs::FESystem& system, const FE::forms::FormExpr& expression,
+    FE::FieldId pressure, std::string_view subject, const FE::forms::FormExprNode* intrinsic_pressure)
+{
+    fs::forEachNodeThroughLawBodies(expression, [&](const auto& node, const auto*) {
+        using Kind = FE::forms::FormExprType;
+        if (&node == intrinsic_pressure ||
+            (node.type() != Kind::StateField && node.type() != Kind::DiscreteField)) return;
+        const auto field = node.fieldId();
+        if (!field || !system.hasField(*field)) {
+            throw std::invalid_argument(
+                "IncompressibleNavierStokesVMSModule: carried " + std::string(subject) + " requires bound FE field reads");
+        }
+        // A frozen read still uses the current coefficients in the physical
+        // residual, even though the tangent treats its value as fixed.
+        if (*field == pressure) {
+            throw std::invalid_argument(
+                "IncompressibleNavierStokesVMSModule: carried " + std::string(subject) + " reads the current liquid "
+                "pressure; absolute pressure certification requires independent coefficients");
+        }
+    });
+}
 
 void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& operator_tag,
     const PlanarMaterialFlowDomain& fluid, std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls)

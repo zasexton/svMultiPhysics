@@ -6,6 +6,7 @@
 #include "FE/Forms/FormExpr.h"
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace svmp::FE::assembly { class CutIntegrationContext; }
@@ -28,6 +29,11 @@ struct PlanarMaterialFlowStage {
     std::shared_ptr<const FE::dofs::PlanarMaterialP1Layout> layout;
     std::shared_ptr<const FE::assembly::CutIntegrationContext> context;
 };
+
+/// Reject reads of current liquid pressure outside the verified pressure terms.
+/// The formulation supplies its own symbol for the verified pressure occurrences.
+void requireCarriedPressureIndependent(const FE::systems::FESystem&, const FE::forms::FormExpr& dimensioned_expression,
+    FE::FieldId pressure, std::string_view subject, const FE::forms::FormExprNode* intrinsic_pressure = nullptr);
 
 /// Check the pressure constants when a frozen P1 stage is set up.
 void requirePlanarMaterialPressureWork(FE::systems::FESystem&, const std::string& operator_tag,
