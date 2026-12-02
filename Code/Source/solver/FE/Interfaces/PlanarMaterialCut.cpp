@@ -2,7 +2,7 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 
-#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
+#include "Interfaces/detail/PlanarMaterialBalanceGeometry.h"
 #include "Interfaces/detail/PlanarMaterialBoundaryPoint.h"
 
 #include "Assembly/Assembler.h"
@@ -2384,23 +2384,116 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
     return Builder::build(std::move(request), mesh, trajectories, digest, std::move(signatures));
 }
 
-detail::PlanarMaterialCutBuilder::ChartMeasures detail::PlanarMaterialCutBuilder::chartMeasures(
-    const PlanarMaterialTriangle& triangle, Real elapsed)
+namespace
+{
+detail::ExactPlanarMoments triangleMoments(const Vertex& a, const Vertex& b, const Vertex& c)
+{
+    const Rational area = abs(orient(a, b, c)) / 2;
+    return {area, area * (a.x + b.x + c.x) / 3, area * (a.y + b.y + c.y) / 3};
+}
+
+// The centroid rule is exact for the area and both first moments of a physical
+// triangle. Keep every vertex of the clipped polygon in its retained exact chart.
+template<class Map>
+detail::ExactPlanarMoments polygonMoments(const Polygon& polygon, const Map& physical)
+{
+    detail::ExactPlanarMoments moments{};
+    const auto first = physical(polygon[0]);
+    auto previous = physical(polygon[1]);
+    for (std::size_t j = 2; j < polygon.size(); ++j) {
+        const auto next = physical(polygon[j]);
+        detail::addMoments(moments, triangleMoments(first, previous, next));
+        previous = next;
+    }
+    return moments;
+}
+} // namespace
+
+void detail::appendPlanarRational(std::vector<std::uint64_t>& words, const PlanarRational& value)
+{
+    packInteger(words, numerator(value));
+    if (value != 0) packInteger(words, denominator(value));
+}
+
+detail::PlanarRational detail::readPlanarRational(std::span<const std::uint64_t>& words)
+{
+    const auto n = readInteger(words);
+    if (n == 0) return 0;
+    const auto d = readInteger(words);
+    if (d <= 0) throw std::invalid_argument("invalid planar material balance denominator");
+    return Rational(n, d);
+}
+
+std::vector<detail::PlanarMaterialRegionMeasures> detail::PlanarMaterialCutBuilder::ownedRegionMeasures(
+    const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh)
+{
+    std::vector<PlanarMaterialRegionMeasures> measures;
+    for (const auto& [local, cell] : cut.geometry_->cells) {
+        if (!cell.owned || cell.material.empty()) continue;
+        const auto parent = exactTriangle(cell.physical_coordinates);
+        const auto physical = [&](const Vertex& xi) { return affinePoint(parent, xi); };
+        std::map<std::uint64_t, ExactPlanarMoments> regions;
+        for (std::size_t k = 0; k < cell.material.size(); ++k)
+            addMoments(regions[cell.regions[k]], polygonMoments(cell.material[k], physical));
+        for (auto& [region, sum] : regions)
+            measures.push_back({mesh.getCellGlobalId(local), region, std::move(sum)});
+    }
+    return measures;
+}
+
+std::vector<detail::PlanarMaterialOverlapMeasures> detail::PlanarMaterialCutBuilder::ownedOverlapMeasures(
+    const PlanarMaterialCut& cut)
+{
+    cut.validateRegisteredOverlaps();
+    std::vector<PlanarMaterialOverlapMeasures> measures;
+    for (const auto& r : cut.domain.volumeRegions()) {
+        if (r.side != Side::Negative || !r.active()) continue;
+        const auto& cell = cut.geometry_->cells.at(r.parent_cell);
+        if (!cell.owned) continue;
+        const auto parent = exactTriangle(cell.physical_coordinates);
+        std::optional<std::size_t> previous_polygon;
+        for (const auto& fan : cell.trajectories.at(r.stable_id)) {
+            // appendRegions emits consecutive fan triangles for each convex polygon.
+            if (previous_polygon == fan.polygon_index) continue;
+            previous_polygon = fan.polygon_index;
+            const auto& p = cell.material[fan.polygon_index];
+            const auto& pullback = cell.stage_pullbacks[fan.polygon_index];
+            const auto& overlap = cut.geometry_->registered_overlaps[fan.overlap_index];
+            measures.push_back({{overlap.source_parent_global_id, overlap.source_region, overlap.source_simplex},
+                r.parent_cell_global_id, r.stable_id,
+                polygonMoments(p, [&](const Vertex& xi) {
+                    return affinePoint(pullback.old_physical, inversePoint(pullback.image_in_parent, xi));
+                }),
+                polygonMoments(p, [&](const Vertex& xi) { return affinePoint(parent, xi); })});
+        }
+    }
+    return measures;
+}
+
+detail::PlanarMaterialChartMeasures detail::PlanarMaterialCutBuilder::chartMeasures(
+    const PlanarMaterialTriangle& triangle, Real elapsed, std::span<const Point> publisher_corners,
+    std::vector<std::uint64_t>& departure_words)
 {
     const Source source(triangle);
     if (!(elapsed > 0) || !std::isfinite(elapsed) || (source.motion && elapsed != source.motion->elapsed))
         throw std::invalid_argument("inconsistent planar material balance interval");
-    const auto number = [](const Rational& value) {
-        const Real result = Real(value);
-        if (!std::isfinite(result) || (result == 0 && value != 0))
-            throw std::range_error("unrepresentable planar material chart integral");
-        return result;
-    };
-    const auto moments = [&](const Triangle& p) {
-        const Rational area = abs(orient(p[0], p[1], p[2])) / 2;
-        return std::array{number(area), number(area * (p[0].x + p[1].x + p[2].x) / 3),
-                          number(area * (p[0].y + p[1].y + p[2].y) / 3)};
-    };
+    // The publisher and the accepted owner may be different ranks. Only that
+    // owner has the complete native geometry of the named predecessor region.
+    bool in_publisher_chart = false;
+    if (publisher_corners.size() == 3 && publisher_corners[0][2] == triangle.departure[0][2]) {
+        const auto chart = exactTriangle({publisher_corners[0], publisher_corners[1], publisher_corners[2]});
+        in_publisher_chart = std::equal(source.coordinates.begin(), source.coordinates.end(), source.departure.begin(),
+            [&](const Vertex& xi, const Vertex& x) { return affinePoint(chart, xi) == x; });
+    }
+    const auto start = departure_words.size();
+    departure_words.insert(departure_words.end(), {0, static_cast<std::uint64_t>(triangle.source_parent_global_id),
+        triangle.source_region, std::bit_cast<std::uint64_t>(triangle.departure[0][2]), in_publisher_chart});
+    for (const auto* chart : {&source.coordinates, &source.departure})
+        for (const auto& v : *chart) {
+            appendPlanarRational(departure_words, v.x);
+            appendPlanarRational(departure_words, v.y);
+        }
+    departure_words[start] = departure_words.size() - start;
     const auto& d = source.departure;
     const auto p = areaPolynomial(d, source.arrival, source.motion ? source.motion->k : Triangle{},
                                   orient(d[0], d[1], d[2]));
@@ -2409,7 +2502,63 @@ detail::PlanarMaterialCutBuilder::ChartMeasures detail::PlanarMaterialCutBuilder
     const auto rate = [&](const Rational& s) -> Rational {
         return (p[1] + s * (2 * p[2] + s * (3 * p[3] + s * 4 * p[4]))) / 2;
     };
-    return {moments(d), moments(source.arrival), number((rate(0) + 4 * rate(Rational(1)/2) + rate(1)) / 6)};
+    const auto& image = source.arrival;
+    return {triangleMoments(d[0], d[1], d[2]), triangleMoments(image[0], image[1], image[2]),
+            (rate(0) + 4 * rate(Rational(1)/2) + rate(1)) / 6};
+}
+
+void detail::PlanarMaterialCutBuilder::validateBalanceDepartures(const PlanarMaterialCut& cut,
+    const assembly::IMeshAccess& mesh, std::span<const std::uint64_t> words)
+{
+    if (words.empty()) return;
+    std::map<GlobalIndex, MeshIndex> owned;
+    mesh.forEachOwnedCell([&](GlobalIndex local) {
+        owned.emplace(mesh.getCellGlobalId(local), static_cast<MeshIndex>(local));
+    });
+    std::map<std::pair<MeshIndex, std::uint64_t>, std::vector<Polygon>> claimed;
+    while (!words.empty()) {
+        const auto size = words[0];
+        if (size < 5 || size > words.size()) throw std::invalid_argument("invalid planar departure chart length");
+        auto record = words.first(size);
+        words = words.subspan(size);
+        const auto owner = owned.find(static_cast<GlobalIndex>(record[1]));
+        if (owner == owned.end()) continue;
+        const auto& cell = cut.geometry_->cells.at(owner->second);
+        const auto region = record[2];
+        if (cell.material.empty() || std::bit_cast<Real>(record[3]) != cell.physical_coordinates[0][2])
+            throw std::invalid_argument("planar material departure lacks its accepted wet parent");
+        const bool in_publisher_chart = record[4] != 0;
+        record = record.subspan(5);
+        Triangle coordinates, physical;
+        for (auto* chart : {&coordinates, &physical})
+            for (auto& vertex : *chart)
+                vertex = {readPlanarRational(record), readPlanarRational(record)};
+        if (!record.empty()) throw std::invalid_argument("unexpected planar departure chart words");
+        const auto parent = exactTriangle(cell.physical_coordinates);
+        Triangle declared_parent;
+        Polygon departure;
+        for (std::size_t j = 0; j < 3; ++j) {
+            declared_parent[j] = affinePoint(physical, inversePoint(coordinates, reference[j]));
+            departure.push_back(inversePoint(parent, physical[j]));
+        }
+        // A repartition may reorder the publisher's parent corners. The affine
+        // source chart must still map the reference triangle to the same physical parent.
+        if (declared_parent != parent &&
+            !(in_publisher_chart && std::is_permutation(declared_parent.begin(), declared_parent.end(), parent.begin())))
+            throw std::invalid_argument("planar departure chart differs from its accepted physical parent");
+        if (doubleArea(departure) < 0) std::swap(departure[1], departure[2]);
+        Rational covered = 0;
+        for (std::size_t j = 0; j < cell.material.size(); ++j)
+            if (cell.regions[j] == region)
+                covered += doubleArea(intersect(departure, cell.material[j]));
+        if (covered != doubleArea(departure))
+            throw std::invalid_argument("planar departure chart extends outside its accepted wet region");
+        auto& previous = claimed[{owner->second, region}];
+        for (const auto& p : previous)
+            if (!intersect(departure, p).empty())
+                throw std::invalid_argument("published planar charts claim the same accepted material twice");
+        previous.push_back(std::move(departure));
+    }
 }
 
 std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const PlanarMaterialTriangle> owned,

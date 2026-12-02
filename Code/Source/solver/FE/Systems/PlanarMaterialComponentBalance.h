@@ -43,17 +43,22 @@ struct PlanarMaterialComponentBalance {
 /// Collective over the fixed planar Triangle3 mesh. Every rank receives the same ledger
 /// using its two collective cuts/layouts and the motion registered on the arriving publisher.
 /// Source and target can have different partitions of the same physical domain. Motion
-/// names the accepted parent and region, using coordinates in that source owner's chart.
+/// names the accepted parent and region. Each physical departure triangle must belong
+/// entirely to that region in its exact parent chart. Published interiors must be
+/// disjoint. The source coordinates must use the accepted owner's corner order or
+/// the publisher's actual permutation of the same physical parent.
 ///
-/// Components join across positive-length wet supports. A point contact leaves separate keys. Row keys are epoch-local. Follow transfers to carry identity
-/// across a split, merge or change in the order of components.
+/// Components join across positive-length wet supports. A point contact leaves separate
+/// keys. Row keys are epoch-local. Follow transfers across a split, merge or reordering.
 ///
 /// Source and target measures integrate complete wet regions independently of the motion.
 /// Departing and image integrate complete published charts. The differences between those
 /// and the transfer columns describe geometric clipping in old and new physical measures.
-/// Compare accepted with departing to diagnose uncovered source material. Reported differences
-/// are signed and include numerical integration error. The caller supplies the physical
-/// boundary flux, density, conservation tolerances and acceptance decision.
+/// Compare accepted with departing to diagnose unpublished source material. Affine
+/// spatial moments, area-rate integrals, sums and clipping differences use retained
+/// rational geometry. Each public result is converted to Real after summation. A
+/// nonzero result that overflows or rounds to zero fails collectively.
+/// The caller supplies physical boundary flux, density, tolerances and acceptance.
 [[nodiscard]] PlanarMaterialComponentBalance measurePlanarMaterialComponentBalance(
     const interfaces::PlanarMaterialCut& accepted, const dofs::PlanarMaterialP1Layout& source,
     const interfaces::PlanarMaterialCut& arriving, const dofs::PlanarMaterialP1Layout& target,

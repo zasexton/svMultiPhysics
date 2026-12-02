@@ -3,6 +3,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #include "Mesh/Mesh.h"
@@ -42,7 +44,7 @@ const auto small = seed(1, {{{.25, .25, 0}, {.5, .25, 0}, {.25, .5, 0}}});
 const auto left = seed(1, {{{.125, .375, 0}, {.375, .375, 0}, {.125, .625, 0}}});
 const auto right = seed(2, {{{.625, .125, 0}, {.625, .375, 0}, {.375, .375, 0}}});
 
-std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, int halo, bool reverse)
+std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, int halo, bool reverse, bool permute = false)
 {
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
     const std::array<std::array<svmp::index_t, 3>, 2> cells{{{0, 1, 2}, {1, 3, 2}}};
@@ -52,7 +54,8 @@ std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, int halo,
     for (int c = 0; c < 2; ++c) {
         if (comm.isParallel() && !halo && (c ^ reverse) != comm.rank()) continue;
         gids.push_back(c);
-        const auto& vertices = cells[static_cast<std::size_t>(c)];
+        auto vertices = cells[static_cast<std::size_t>(c)];
+        if (permute) std::swap(vertices[0], vertices[2]);
         nodes.insert(nodes.end(), vertices.begin(), vertices.end());
         offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
     }
@@ -77,11 +80,11 @@ std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, int halo,
 template<class Move>
 PlanarMaterialComponentBalance step(std::vector<Triangle> seeds, Move move,
                                      const CollectiveCommunicator& comm, int halo, bool reverse,
-                                     bool repartition = false)
+                                     bool repartition = false, Real elapsed = 1., bool permute = false)
 {
     const auto native = square(comm, halo, reverse);
     const assembly::MeshAccess mesh(*native);
-    const auto receiving_native = repartition ? square(comm, halo, !reverse) : native;
+    const auto receiving_native = repartition ? square(comm, halo, !reverse, permute) : native;
     const assembly::MeshAccess receiving(*receiving_native);
     const auto initial_on = [&](const assembly::IMeshAccess& partition, bool reversed) {
         auto published = seeds;
@@ -98,7 +101,7 @@ PlanarMaterialComponentBalance step(std::vector<Triangle> seeds, Move move,
     for (auto& t : motion) t = move(t);
     const auto now = buildDistributedPlanarMaterialCut(epoch(2), receiving, motion, comm);
     const auto target = dofs::buildPlanarMaterialP1Layout(now, receiving, comm);
-    return measurePlanarMaterialComponentBalance(old, source, now, target, motion, mesh, receiving, 1., comm);
+    return measurePlanarMaterialComponentBalance(old, source, now, target, motion, mesh, receiving, elapsed, comm);
 }
 
 template<class Move>
@@ -327,6 +330,193 @@ TEST(PlanarMaterialComponentBalance, UnpublishedSourceMaterialIsMeasuredSeparate
     EXPECT_THROW((void)measurePlanarMaterialComponentBalance(old, target, now, source, published, mesh, mesh, 1., comm),
                  std::exception);
 }
+
+TEST(PlanarMaterialComponentBalance, DistinguishesPredecessorsWithIdenticalRegionIdsAndMoments)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    const auto native = square(comm, 0, false);
+    const assembly::MeshAccess mesh(*native);
+    const auto cut = [&](const Coordinates& coordinates) {
+        std::vector<Triangle> triangles;
+        if (!comm.rank()) triangles.push_back(seed(1, coordinates));
+        return buildDistributedPlanarMaterialCut(epoch(1), mesh, triangles, comm);
+    };
+    // Both areas are 9/128 and both centroids are (1/4,1/4); only 6/128 overlaps.
+    const auto old = cut({{{.125, .125, 0}, {.5, .125, 0}, {.125, .5, 0}}});
+    const auto alternate = cut({{{.375, .125, 0}, {.375, .5, 0}, {0, .125, 0}}});
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    const auto identity = [](const auto&, const Point&, const Point& p) { return p; };
+    const auto motion = alternate.mapVertices(mesh, identity);
+    const auto now = buildDistributedPlanarMaterialCut(epoch(2), mesh, motion, comm);
+    const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
+    EXPECT_THROW((void)measurePlanarMaterialComponentBalance(old, source, now, target, motion, mesh, mesh, 1., comm),
+                 std::exception);
+    const auto correct = dofs::buildPlanarMaterialP1Layout(alternate, mesh, comm);
+    const auto retry = measurePlanarMaterialComponentBalance(alternate, correct, now, target, motion, mesh, mesh, 1., comm);
+    ASSERT_EQ(retry.transfers.size(), 1u);
+    moments(retry.transfers.begin()->second.departure, 9./128, 9./512, 9./512);
+}
+
+TEST(PlanarMaterialComponentBalance, AllowsPartialPublicationAndRejectsOverlappingOrMisplacedDepartureCharts)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    const auto native = square(comm, 0, false);
+    const assembly::MeshAccess mesh(*native);
+    std::vector<Triangle> seeds;
+    if (!comm.rank()) seeds.push_back(large);
+    const auto accepted = buildDistributedPlanarMaterialCut(epoch(1), mesh, seeds, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(accepted, mesh, comm);
+    auto partial = accepted.mapVertices(mesh, [](const auto&, const Point&, const Point& x) { return x; });
+    if (!partial.empty()) {
+        // Publish only the lower-left quarter of the accepted connected triangle.
+        auto& t = partial.front();
+        t.source_coordinates = t.departure = t.arrival = small.departure;
+        t.source_chart_words.clear();
+    }
+    const auto measure = [&](const std::vector<Triangle>& motion) {
+        const auto now = buildDistributedPlanarMaterialCut(epoch(2), mesh, motion, comm);
+        const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
+        return measurePlanarMaterialComponentBalance(accepted, source, now, target, motion, mesh, mesh, 1., comm);
+    };
+    const auto valid = measure(partial);
+    ASSERT_EQ(valid.sources.size(), 1u);
+    const auto& row = valid.sources.begin()->second;
+    EXPECT_EQ(row.accepted.area, 1./8);
+    EXPECT_EQ(row.departing.area, 1./32);
+    moments(row.outside_departure, 0, 0, 0);
+    auto wrong_reference = partial;
+    if (!wrong_reference.empty()) wrong_reference[0].source_coordinates[0][0] += .0625;
+    EXPECT_THROW((void)measure(wrong_reference), std::exception);
+    auto undeclared_permutation = partial;
+    if (!undeclared_permutation.empty())
+        for (auto& xi : undeclared_permutation.front().source_coordinates) std::swap(xi[0], xi[1]);
+    EXPECT_THROW((void)measure(undeclared_permutation), std::exception);
+    auto duplicate = partial;
+    if (!duplicate.empty()) {
+        // The two disjoint arrivals claim the same departure area.
+        auto copy = shift(.375, 0)(partial.front());
+        ++copy.source_simplex;
+        for (auto& edge : copy.interface_edges) edge += 100;
+        duplicate.push_back(std::move(copy));
+    }
+    const auto overlapping = buildDistributedPlanarMaterialCut(epoch(2), mesh, duplicate, comm);
+    const auto target = dofs::buildPlanarMaterialP1Layout(overlapping, mesh, comm);
+    EXPECT_THROW((void)measurePlanarMaterialComponentBalance(accepted, source, overlapping, target, duplicate,
+                                                             mesh, mesh, 1., comm), std::exception);
+}
+
+TEST(PlanarMaterialComponentBalance, MeasuresMembershipAcrossAnInternalSeamAndAroundADryIndentation)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    const auto native = square(comm, 0, false);
+    const assembly::MeshAccess mesh(*native);
+    const Point q{.125,.125,0}, r{.625,.125,0}, s{.625,.25,0}, t{.25,.25,0};
+    const Point u{.25,.625,0}, v{.125,.625,0}, w{.125,.25,0};
+    std::vector<Triangle> initial;
+    if (!comm.rank())
+        initial = {seed(1, {q,r,s}), seed(2, {q,s,w}), seed(3, {w,t,u}), seed(4, {w,u,v})};
+    const auto accepted = buildDistributedPlanarMaterialCut(epoch(1), mesh, initial, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(accepted, mesh, comm);
+    const auto saved = accepted.mapVertices(mesh, [](const auto&, const Point&, const Point& x) { return x; });
+    const auto balance = [&](const Coordinates& vertices) {
+        std::vector<Triangle> motion;
+        if (!saved.empty()) {
+            auto chart = seed(5, vertices);
+            chart.source_region = saved.front().source_region;
+            motion.push_back(chart);
+        }
+        const auto now = buildDistributedPlanarMaterialCut(epoch(2), mesh, motion, comm);
+        const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
+        return measurePlanarMaterialComponentBalance(accepted, source, now, target, motion, mesh, mesh, 1., comm);
+    };
+    const auto across_seam = balance({q,r,t});
+    EXPECT_EQ(across_seam.sources.begin()->second.departing.area, 1./32);
+    // All three vertices lie in the L-shaped wet region. The triangle covers its dry notch.
+    EXPECT_THROW((void)balance({q,s,u}), std::exception);
+}
+
+TEST(PlanarMaterialComponentBalance, ResolvesExteriorCapBelowAnEndpointAreaUlp)
+{
+    for (int exponent : {-20, -30, -40, -54}) {
+        const auto eps = std::ldexp(1., exponent);
+        const auto b = comparePartitions({large}, shift(.25 + eps, 0));
+        const auto& s = b.sources.begin()->second;
+        const auto cap = eps * eps / 2;
+        EXPECT_EQ(s.outside_departure.area, cap);
+        EXPECT_EQ(s.outside_image.area, cap);
+        EXPECT_DOUBLE_EQ(s.outside_departure.first[0], cap * (.75 - 2 * eps / 3));
+        EXPECT_DOUBLE_EQ(s.outside_image.first[0], cap * (1 + eps / 3));
+        EXPECT_DOUBLE_EQ(s.outside_departure.first[1], cap * (.25 + eps / 3));
+        EXPECT_DOUBLE_EQ(s.outside_image.first[1], cap * (.25 + eps / 3));
+    }
+}
+
+TEST(PlanarMaterialComponentBalance, ReportsRepresentableSubnormalLossAndRejectsNonzeroUnderflow)
+{
+    auto edge = seed(3, {{{.75, .5, 0}, {1., .5, 0}, {.75, .75, 0}}});
+    edge.source_parent_global_id = 1;
+    for (auto& xi : edge.source_coordinates) xi = {xi[0] + xi[1] - 1, 1 - xi[0], 0};
+    const auto b = comparePartitions({edge}, shift(std::ldexp(1., -536), 0));
+    const auto& cap = b.sources.begin()->second.outside_image;
+    const auto least = std::numeric_limits<Real>::denorm_min();
+    EXPECT_EQ(cap.area, 2 * least);
+    EXPECT_EQ(cap.first[0], 2 * least);
+    EXPECT_EQ(cap.first[1], least);
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() <= 2) {
+        EXPECT_THROW((void)step({edge}, shift(std::ldexp(1., -537), 0), comm, 0, false), std::exception);
+    }
+}
+
+TEST(PlanarMaterialComponentBalance, CurvedClippingIsInvariantUnderReorderedOwnerCorners)
+{
+    constexpr Real dt = .5;
+    const auto curve = [](const Triangle& t) {
+        Coordinates initial{}, final{};
+        for (std::size_t j = 0; j < 3; ++j) {
+            const auto x = t.departure[j][0];
+            initial[j] = {0, .5 * (x - .25), 0};
+            final[j] = {2 * (x + .25) / dt, -initial[j][1], 0};
+        }
+        return t.withLinearVelocityInTime(dt, initial, final);
+    };
+    const auto reference = step({large}, curve, {}, 0, false, false, dt);
+    EXPECT_EQ(step({large}, curve, {}, 0, false, true, dt, true), reference);
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() == 2) {
+        for (int halo : {0, 1})
+            for (bool reverse : {false, true})
+                for (bool permute : {false, true})
+                    EXPECT_EQ(step({large}, curve, comm, halo, reverse, true, dt, permute), reference);
+    }
+#endif
+    const auto& source = reference.sources.begin()->second;
+    moments(source.outside_departure, 9./128, 9./256, 27./1024);
+    moments(source.outside_image, 9./64, 45./256, 27./512);
+    EXPECT_EQ(source.integrated_area_change, 1./8);
+    EXPECT_EQ(reference.transfers.begin()->second.integrated_area_change, 7./128);
+}
+
 } // namespace
 } // namespace svmp::FE::systems
 #endif
