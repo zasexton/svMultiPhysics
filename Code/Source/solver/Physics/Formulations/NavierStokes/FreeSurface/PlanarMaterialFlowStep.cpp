@@ -10,6 +10,7 @@
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include <bit>
 #include <cmath>
+#include <limits>
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 namespace {
@@ -47,13 +48,79 @@ std::vector<Real> stageVelocity(const ts::CandidateStageObservation& observation
     });
     return field;
 }
-} // namespace
+// One frozen solve never retries internally. A new physical interval needs
+// new charts, projected histories and solvers from the accepted geometry.
+struct PhysicalAttempt final : ts::StepController {
+    PhysicalAttempt(const ts::TimeLoopOptions& options, int step, int attempt)
+        : options(options), step(step), attempt(attempt) {}
+    const ts::TimeLoopOptions& options;
+    int step, attempt;
+    std::optional<ts::StepRejectReason> reason;
+    ts::StepAttemptInfo info;
+    std::optional<ts::StepDecision> decision;
+    int maxRetries() const noexcept override { return 0; }
+    void record(ts::StepAttemptInfo native)
+    {
+        info = std::move(native);
+        info.t_end = options.t_end;
+        info.step_index = step;
+        info.attempt_index = attempt;
+    }
+    ts::StepDecision onRejected(const ts::StepAttemptInfo& native, ts::StepRejectReason why) override
+    {
+        record(native);
+        reason = why;
+        return {.accept=false, .retry=false};
+    }
+    ts::StepDecision onAccepted(const ts::StepAttemptInfo& native) override
+    {
+        record(native);
+        decision = options.step_controller->onAccepted(info);
+        if (!decision->accept) reason = ts::StepRejectReason::ErrorTooLarge;
+        auto stop = *decision;
+        stop.retry = false;
+        return stop;
+    }
+};
 
-PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& transient,
+struct HostLayout {
+    ts::TimeHistory& history;
+    std::unique_ptr<FE::backends::BackendFactory>& factory;
+    std::unique_ptr<FE::backends::LinearSolver>& linear;
+};
+
+struct ScopedFlowLayout {
+    HostLayout host;
+    ts::TimeHistory& incoming;
+    PlanarMaterialFlowSolvers& solvers;
+    ScopedFlowLayout(HostLayout h, ts::TimeHistory& state, PlanarMaterialFlowSolvers& backend)
+        : host(h), incoming(state), solvers(backend) { exchange(); }
+    ~ScopedFlowLayout() { exchange(); }
+    void exchange() noexcept
+    {
+        std::swap(host.history, incoming);
+        host.factory.swap(solvers.factory);
+        host.linear.swap(solvers.linear);
+    }
+};
+
+struct RunAttempt {
+    HostLayout host;
+    const ts::TimeLoopCallbacks& observers;
+    std::shared_ptr<PhysicalAttempt> policy;
+    int attempt_index;
+};
+
+struct RejectedMaterialStep : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+
+PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     FE::level_set::LevelSetGeometryService& geometry, const ts::TimeHistory& committed,
     const ts::TimeLoopOptions& requested, int max_geometry_iterations, Real displacement_tolerance,
     const std::function<PlanarMaterialFlowSolvers()>& create_solvers,
-    const std::function<void(const ts::TimeHistory&)>& refresh_geometry)
+    const std::function<void(const ts::TimeHistory&)>& refresh_geometry, RunAttempt* run)
 {
     auto& system = transient.system();
     const auto& mesh = system.meshAccess();
@@ -63,6 +130,7 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
     const CollectiveCommunicator comm;
 #endif
     const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
+    const Real start_time = committed.time();
     const Real dt = requested.dt;
     const bool generalized_alpha = requested.scheme == ts::SchemeKind::GeneralizedAlpha;
     Real stage_elapsed = dt, gamma_dt = dt;
@@ -111,7 +179,7 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
     options.t0 = committed.time();
     options.t_end = committed.time() + dt;
     options.max_steps = 1;
-    options.step_controller.reset();
+    options.step_controller = run ? run->policy : nullptr;
     const auto make_solvers = [&] {
         PlanarMaterialFlowSolvers solvers;
         prepareCollectively(comm, "prepare native solver for regional field layout", [&] {
@@ -155,7 +223,29 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
             auto candidate = restorePlanarMaterialFlowHistory(saved, source_layout, *stage.layout, *arriving,
                                                                system, *solvers.factory, 3, density);
             bool correction_requested = false;
-            ts::TimeLoopCallbacks callbacks;
+            bool endpoint_install_started = false;
+            std::optional<ts::TimeHistory> transferred;
+            const ts::TimeLoopCallbacks empty;
+            const auto& observers = run ? run->observers : empty;
+            auto callbacks = observers;
+            // Publish only after the accepted history, solver and cut have
+            // all been adopted by the host.
+            callbacks.on_step_accepted = {};
+            callbacks.on_dt_updated = {};
+            const auto restore_stage = [&] {
+                if (!endpoint_install_started) return;
+                geometry.setMaterialSource(fluid->domain_id, arriving);
+                system.setCutIntegrationContext(stage.context);
+                system.rebindCutFieldLayout();
+                endpoint_install_started = false;
+            };
+            const auto on_endpoint = [&](ts::TimeHistory& pending, const auto& observe) -> decltype(auto) {
+                if (run && transferred) {
+                    ScopedFlowLayout endpoint_host(run->host, *transferred, result.solvers);
+                    return observe(run->host.history);
+                }
+                return observe(transferred ? *transferred : pending);
+            };
             callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observed) {
                 const auto field = stageVelocity(observed, system, fluid->velocity, *stage.layout, comm);
                 const auto values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout, mesh, field, 2, comm);
@@ -184,12 +274,13 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
                 });
                 defect = FE::systems::collectiveMaxDouble(local_defect, comm);
                 vertex_correction = FE::systems::collectiveMaxDouble(local_correction, comm);
+                if (observers.on_candidate_stage) {
+                    auto stage_observation = observed;
+                    stage_observation.attempt_index = run->attempt_index;
+                    observers.on_candidate_stage(stage_observation);
+                }
             };
-            callbacks.on_step_candidate_ready = [&](ts::TimeHistory&, const ts::NewtonReport&) -> std::optional<ts::StepRejectReason> {
-                if (std::max(defect, vertex_correction) > displacement_tolerance) return ts::StepRejectReason::ErrorTooLarge;
-                return {};
-            };
-            callbacks.on_step_commit_ready = [&](ts::TimeHistory& pending) {
+            const auto prepare_endpoint = [&](ts::TimeHistory& pending) {
                 if (stage_elapsed == dt) return;
                 const auto endpoint_fields = capturePlanarMaterialFlowHistory(system, pending, fluid->velocity,
                     fluid->pressure, *stage.layout, *arriving, PlanarMaterialFlowTimeLevel::CandidateEndpoint);
@@ -200,38 +291,67 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
                     prepareCollectively(comm, "continue converged material to the endpoint", [&] {
                         continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt);
                     });
+                    endpoint_install_started = true;
                     auto cut = geometry.stageMaterialImages(*arriving, continuation);
                     auto endpoint = install(*cut, dt - stage_elapsed, pending);
-                    system.updateConstraints(committed.time() + dt, dt);
+                    system.updateConstraints(start_time + dt, dt);
                     auto backend = make_solvers();
-                    auto transferred = restorePlanarMaterialFlowHistory(endpoint_fields, *stage.layout,
+                    auto history = restorePlanarMaterialFlowHistory(endpoint_fields, *stage.layout,
                         *endpoint.layout, *cut, system, *backend.factory, 3, density);
                     if (FE::systems::collectiveAnyTrue(!system.constraints().empty(), comm))
-                        ts::distributeTransferredGeneralizedAlphaEndpoint(system, transferred, options.newton.residual_op, gamma_dt);
+                        ts::distributeTransferredGeneralizedAlphaEndpoint(system, history, options.newton.residual_op, gamma_dt);
                     result.layout = std::move(endpoint.layout);
                     result.material = std::move(cut);
                     result.solvers = std::move(backend);
-                    pending = std::move(transferred);
+                    transferred.emplace(std::move(history));
                 } catch (...) {
-                    // Native rejection restores its stage-sized rate vectors.
-                    geometry.setMaterialSource(fluid->domain_id, arriving);
-                    system.setCutIntegrationContext(stage.context);
-                    system.rebindCutFieldLayout();
+                    restore_stage();
                     throw;
                 }
             };
-            callbacks.on_step_rejected = [&](const auto&, auto reason, const auto&) {
-                correction_requested = reason == ts::StepRejectReason::ErrorTooLarge &&
-                                       std::max(defect, vertex_correction) > displacement_tolerance;
+            callbacks.on_step_candidate_ready = [&](ts::TimeHistory& pending, const ts::NewtonReport& nr)
+                -> std::optional<ts::StepRejectReason> {
+                if (std::max(defect, vertex_correction) > displacement_tolerance) {
+                    correction_requested = true;
+                    return ts::StepRejectReason::ErrorTooLarge;
+                }
+                prepare_endpoint(pending);
+                if (!observers.on_step_candidate_ready) return {};
+                return on_endpoint(pending, [&](auto& end) { return observers.on_step_candidate_ready(end, nr); });
+            };
+            callbacks.on_step_candidate_discarded = [&](ts::TimeHistory& pending) {
+                if (observers.on_step_candidate_discarded)
+                    on_endpoint(pending, [&](auto& end) { observers.on_step_candidate_discarded(end); });
+                restore_stage();
+            };
+            callbacks.on_step_commit_ready = [&](ts::TimeHistory& pending) {
+                if (observers.on_step_commit_ready)
+                    on_endpoint(pending, [&](auto& end) { observers.on_step_commit_ready(end); });
+                if (transferred) pending = std::move(*transferred);
+            };
+            callbacks.on_step_rejected = [&](const auto& h, auto reason, const auto& nr) {
+                if (observers.on_step_rejected) observers.on_step_rejected(h, reason, nr);
             };
             try {
-                const auto report = ts::TimeLoop(options).run(transient, *solvers.factory, *solvers.linear, candidate, callbacks);
-                if (!report.success || report.steps_taken != 1) throw std::runtime_error(report.message);
+                ts::TimeLoopReport report;
+                if (run) {
+                    ScopedFlowLayout active(run->host, candidate, solvers);
+                    report = ts::TimeLoop(options).run(transient, *run->host.factory, *run->host.linear,
+                                                        run->host.history, callbacks);
+                } else {
+                    report = ts::TimeLoop(options).run(transient, *solvers.factory, *solvers.linear, candidate, callbacks);
+                }
+                if (!report.success || report.steps_taken != 1)
+                    throw RejectedMaterialStep(report.message);
             } catch (...) {
                 if (!correction_requested) throw;
             }
             if (correction_requested) {
                 transaction->rollback();
+                if (run && run->policy && iteration < max_geometry_iterations) {
+                    run->policy->reason.reset();
+                    run->policy->decision.reset();
+                }
                 continue;
             }
             if (!result.material) {
@@ -250,7 +370,79 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
         transaction->commit();
         return result;
     }
-    throw std::runtime_error("material interface did not converge within " + std::to_string(max_geometry_iterations)
+    throw RejectedMaterialStep("material interface did not converge within " + std::to_string(max_geometry_iterations)
                              + " geometry iterations, displacement defect " + std::to_string(defect));
+}
+} // namespace
+
+PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& transient,
+    FE::level_set::LevelSetGeometryService& geometry, const ts::TimeHistory& committed,
+    const ts::TimeLoopOptions& options, int max_iterations, Real tolerance,
+    const std::function<PlanarMaterialFlowSolvers()>& make_solvers,
+    const std::function<void(const ts::TimeHistory&)>& refresh)
+{
+    return advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
+                           make_solvers, refresh, nullptr);
+}
+
+ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient,
+    FE::level_set::LevelSetGeometryService& geometry, ts::TimeHistory& committed,
+    std::unique_ptr<FE::backends::BackendFactory>& factory, std::unique_ptr<FE::backends::LinearSolver>& linear,
+    const ts::TimeLoopOptions& schedule, int max_iterations, Real tolerance,
+    const std::function<PlanarMaterialFlowSolvers()>& make_solvers,
+    const std::function<void(const ts::TimeHistory&)>& refresh, const ts::TimeLoopCallbacks& observers)
+{
+    const ts::TimeLoop validated(schedule);
+    const Real time_tol = 1000 * std::numeric_limits<Real>::epsilon() *
+        std::max({1., std::abs(schedule.t_end), std::abs(schedule.t0), std::abs(schedule.t_end-schedule.t0),
+                  schedule.max_steps * schedule.dt});
+    ts::TimeLoopReport report;
+    Real dt = schedule.dt;
+    while (schedule.t_end - committed.time() > time_tol && report.steps_taken < schedule.max_steps) {
+        const auto retries = schedule.step_controller ? schedule.step_controller->maxRetries() : 0;
+        for (int attempt = 0; ; ++attempt) {
+            const auto remaining = schedule.t_end - committed.time();
+            if (schedule.adjust_last_step && remaining <= dt * (1 + schedule.last_step_absorb_fraction))
+                dt = remaining;
+            auto options = schedule;
+            options.dt = dt;
+            auto policy = schedule.step_controller
+                ? std::make_shared<PhysicalAttempt>(schedule, report.steps_taken, attempt) : nullptr;
+            RunAttempt run{{committed, factory, linear}, observers, policy, attempt};
+            try {
+                auto step = advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
+                                            make_solvers, refresh, &run);
+                committed = std::move(step.history);
+                linear = std::move(step.solvers.linear);
+                factory = std::move(step.solvers.factory);
+            } catch (const RejectedMaterialStep& e) {
+                if (!policy || !policy->reason) throw;
+                const auto decision = policy->decision ? *policy->decision
+                    : schedule.step_controller->onRejected(policy->info, *policy->reason);
+                if (!decision.retry || attempt >= retries)
+                    return {false, report.steps_taken, committed.time(), decision.message.empty() ? e.what() : decision.message};
+                if (!std::isfinite(decision.next_dt) || decision.next_dt <= 0)
+                    throw std::invalid_argument("invalid physical retry interval for carried flow");
+                if (observers.on_dt_updated) observers.on_dt_updated(dt, decision.next_dt, report.steps_taken, attempt);
+                dt = decision.next_dt;
+                continue;
+            }
+            if (observers.on_step_accepted) observers.on_step_accepted(committed);
+            if (policy && policy->decision && policy->decision->next_dt > 0) {
+                const Real next = policy->decision->next_dt;
+                if (!std::isfinite(next)) throw std::invalid_argument("invalid next carried flow interval");
+                if (observers.on_dt_updated && next != dt)
+                    observers.on_dt_updated(dt, next, report.steps_taken, attempt);
+                dt = next;
+            }
+            ++report.steps_taken;
+            break;
+        }
+    }
+    report.success = committed.time() + time_tol >= schedule.t_end;
+    if (report.success && schedule.adjust_last_step) committed.setTime(schedule.t_end);
+    report.final_time = committed.time();
+    if (!report.success) report.message = "carried flow reached its step limit";
+    return report;
 }
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

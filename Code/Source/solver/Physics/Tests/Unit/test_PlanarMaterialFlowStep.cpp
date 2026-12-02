@@ -59,7 +59,7 @@ private:
     }
 };
 
-void checkAcceleratingDrop(bool constrain_endpoint)
+void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
 {
     constexpr double speed = .4, acceleration = .4, dt = .05, previous_dt = .035, pressure = 1.7;
     const CellShape tri{CellFamily::Triangle, 3, 1};
@@ -168,6 +168,42 @@ void checkAcceleratingDrop(bool constrain_endpoint)
     EXPECT_EQ(refreshes, 3);
     EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
     EXPECT_EQ(service->captureMaterialSource("drop"), source);
+    if (run_interval) {
+        // Reject the transferred endpoint once. Each retry must rebuild from
+        // t=.2, and observers must see the current layout and accepted history.
+        options.t0 = input.time();
+        options.t_end = input.time() + dt;
+        options.max_steps = 3;
+        options.step_controller = std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
+            .min_dt = dt/2, .max_dt = dt, .max_retries = 2, .decrease_factor = .5, .increase_factor = 1.});
+        int gates = 0, accepted = 0;
+        ts::TimeLoopCallbacks observers;
+        observers.on_step_candidate_ready = [&](ts::TimeHistory& pending, const ts::NewtonReport&) {
+            EXPECT_EQ(&input, &pending);
+            ++gates;
+            if (gates == 1) {
+                EXPECT_NEAR(pending.time(), .2, 1.e-14);
+                EXPECT_TRUE(system.constraints().isConstrained(0));
+                return std::optional{ts::StepRejectReason::ErrorTooLarge};
+            }
+            return std::optional<ts::StepRejectReason>{};
+        };
+        observers.on_step_accepted = [&](ts::TimeHistory& h) {
+            ++accepted;
+            EXPECT_EQ(&input, &h);
+            EXPECT_EQ(h.stepIndex(), 2 + accepted);
+            EXPECT_NEAR(h.time(), .2 + accepted*dt/2, 1.e-14);
+        };
+        const auto report = flow::runPlanarMaterialFlow(transient, *service, input, initial_solvers.factory,
+            initial_solvers.linear, options, 4, 1.e-11, make_solvers, refresh, observers);
+        EXPECT_TRUE(report.success) << report.message;
+        EXPECT_EQ(report.steps_taken, 2);
+        EXPECT_EQ(gates, 3);
+        EXPECT_EQ(accepted, 2);
+        EXPECT_EQ(input.stepIndex(), 4);
+        EXPECT_NEAR(input.dtPrev(), dt/2, 1.e-14);
+        return;
+    }
     auto step = flow::advancePlanarMaterialFlow(transient, *service, input, options, 4, 1.e-11,
                                                      make_solvers, refresh);
     EXPECT_EQ(step.geometry_iterations, 2);
@@ -211,6 +247,10 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
 TEST(PlanarMaterialFlow, ReimposesNewStrongEndpointConditionsAndReconcilesTheMaterialRate)
 {
     checkAcceleratingDrop(true);
+}
+TEST(PlanarMaterialFlow, RetriesTheProjectedEndpointAndPublishesOnlyAcceptedIntervals)
+{
+    checkAcceleratingDrop(true, true);
 }
 } // namespace
 } // namespace svmp::Physics::test

@@ -35,4 +35,16 @@ struct PlanarMaterialFlowStep {
     const std::function<PlanarMaterialFlowSolvers()>& create_solvers,
     const std::function<void(const FE::timestepping::TimeHistory&)>& refresh_geometry);
 
+/// Run the configured transient schedule. Observers see the active stage or
+/// transferred endpoint in the host's history and backend. A rejected physical
+/// interval returns to the committed geometry before the configured retry.
+[[nodiscard]] FE::timestepping::TimeLoopReport runPlanarMaterialFlow(
+    FE::systems::TransientSystem&, FE::level_set::LevelSetGeometryService&,
+    FE::timestepping::TimeHistory&, std::unique_ptr<FE::backends::BackendFactory>&,
+    std::unique_ptr<FE::backends::LinearSolver>&, const FE::timestepping::TimeLoopOptions&,
+    int max_geometry_iterations, FE::Real displacement_tolerance,
+    const std::function<PlanarMaterialFlowSolvers()>& create_solvers,
+    const std::function<void(const FE::timestepping::TimeHistory&)>& refresh_geometry,
+    const FE::timestepping::TimeLoopCallbacks& observers = {});
+
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface
