@@ -7886,6 +7886,10 @@ void FESystem::beginCutIntegrationContextTransaction()
             std::make_unique<CutIntegrationContextTransactionBackup>();
         candidate_backup->setup_options = last_setup_options_;
         candidate_backup->setup_inputs = last_setup_inputs_;
+        candidate_backup->has_constraint_clock = has_last_constraint_update_time_;
+        candidate_backup->constraint_time = last_constraint_update_time_;
+        candidate_backup->constraint_dt = last_constraint_update_dt_;
+        candidate_backup->constraint_interpolation = constraint_stage_interpolation_;
         candidate_backup->context = cut_integration_context_;
         candidate_backup->generated_active_boundary_owner_bindings =
             generated_active_boundary_owner_bindings_;
@@ -8015,6 +8019,10 @@ void FESystem::rollbackCutIntegrationContextTransaction()
                 .generated_active_boundary_owner_bindings;
         // A trial setup may already have replaced the handlers, field offsets
         // and assembly plans, even if that setup subsequently threw.
+        has_last_constraint_update_time_ = backup.has_constraint_clock;
+        last_constraint_update_time_ = backup.constraint_time;
+        last_constraint_update_dt_ = backup.constraint_dt;
+        constraint_stage_interpolation_ = backup.constraint_interpolation;
         if (backup.setup_attempted)
             setup(backup.setup_options, backup.setup_inputs);
         affine_constraints_ = backup.affine_constraints;

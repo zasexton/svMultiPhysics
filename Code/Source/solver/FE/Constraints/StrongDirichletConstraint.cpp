@@ -619,7 +619,10 @@ void StrongDirichletConstraint::assignValues(const FESystem& system, AffineConst
                                                     updating, active_rules ? &*active_rules : nullptr, bernstein);
     if (!bernstein) dropYieldedPoints(system, extracted.dofs, extracted.coords, extracted.samples);
     const auto& owned = system.dofHandler().getPartition().locallyOwned();
-    const auto parameters = parameterValues(system, time);
+    std::vector<Real> parameters;
+    prepareTrace(system, !parameter_names_.empty(), "strong boundary time functions", [&] {
+        parameters = parameterValues(system, time);
+    });
     const auto normals = pointNormals(system);
     forms::PointEvalContext pctx;
     pctx.time = time;

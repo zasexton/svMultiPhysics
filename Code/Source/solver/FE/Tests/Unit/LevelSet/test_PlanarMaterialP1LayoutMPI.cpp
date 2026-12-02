@@ -11,6 +11,8 @@
 #include "Backends/Interfaces/DofPermutation.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
 #include "Constraints/SystemConstraint.h"
+#include "Constraints/StrongDirichletConstraint.h"
+#include "Systems/TimeSeries.h"
 #include "Forms/CutCellForms.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormKernels.h"
@@ -237,10 +239,10 @@ public:
     bool fail_on_owner{false};
     int calls{};
     void apply(const systems::FESystem&, constraints::AffineConstraints&) override {}
-    bool updateValues(const systems::FESystem&, constraints::AffineConstraints&, double, double) override
+    bool updateValues(const systems::FESystem&, constraints::AffineConstraints&, double time, double) override
     {
         ++calls;
-        if (fail_on_owner) throw std::runtime_error("endpoint boundary value unavailable");
+        if (fail_on_owner && time == .25) throw std::runtime_error("endpoint boundary value unavailable");
         return false;
     }
     bool isTimeDependent() const noexcept override { return true; }
@@ -305,6 +307,7 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
         context->setFieldDofMaps(maps);
         const auto* accepted = system.cutIntegrationContext();
         const auto accepted_rows = system.dofHandler().getNumDofs();
+        ASSERT_NO_THROW(system.updateConstraints(0., .05));
         system.beginCutIntegrationContextTransaction();
         system.setCutIntegrationContext(context);
         ASSERT_TRUE(system.rebindCutFieldLayout());
@@ -312,10 +315,11 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
         boundary_value->fail_on_owner = comm.rank() == 0;
         EXPECT_THROW(system.updateConstraints(.25, .05), std::exception);
         EXPECT_EQ(next_callback->calls, later_calls);
-        boundary_value->fail_on_owner = false;
-        system.rollbackCutIntegrationContextTransaction();
+        ASSERT_NO_THROW(system.rollbackCutIntegrationContextTransaction());
+        EXPECT_EQ(system.lastConstraintUpdateTime(), 0.);
         EXPECT_EQ(system.cutIntegrationContext(), accepted);
         EXPECT_EQ(system.dofHandler().getNumDofs(), accepted_rows);
+        boundary_value->fail_on_owner = false;
         system.setCutIntegrationContext(context);
         ASSERT_TRUE(system.rebindCutFieldLayout());
         EXPECT_NO_THROW(system.updateConstraints(.25, .05));
@@ -344,6 +348,36 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
             EXPECT_EQ(perm->owner_rank[be], system.dofHandler().getDofMap().getDofOwner(fe));
         }
     }
+}
+
+TEST(PlanarMaterialP1LayoutMPI, NormalValueFailureBeforeTheBuiltInPointExchange)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two cell owners";
+    auto native = partitionedSquare(1);
+    constexpr int marker = 17;
+    for (svmp::index_t face = 0; face < static_cast<svmp::index_t>(native->n_faces()); ++face) {
+        const auto [vertices, n] = native->face_vertices_span(face);
+        if (n == 2 && native->get_vertex_coords(vertices[0])[0] == 0. &&
+                      native->get_vertex_coords(vertices[1])[0] == 0.)
+            native->set_boundary_label(face, marker);
+    }
+    systems::FESystem system(native);
+    const auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    const auto p = system.addField({.name="p", .space=space});
+    const auto f = systems::timeFunction(system, "time_normal_value", [&](Real time) {
+        if (time == .25 && comm.rank() == 0) {
+            throw std::runtime_error("time data unavailable on rank 0");
+        }
+        return time;
+    });
+    system.addSystemConstraint(std::make_unique<constraints::StrongDirichletConstraint>(
+        p, marker, f * forms::component(forms::FormExpr::normal(), 0)));
+    system.addOperator("mass");
+    system.addCellKernel("mass", p, std::make_shared<assembly::MassKernel>(1.));
+    ASSERT_NO_THROW(system.setup());
+    EXPECT_THROW(system.updateConstraints(.25, .05), std::exception);
+    EXPECT_NO_THROW(system.updateConstraints(.125, .025));
 }
 
 TEST(PlanarMaterialP1LayoutMPI, AZeroHaloRejectsMixedCutIdentitiesAndAllowsLocalMeshRevisions)

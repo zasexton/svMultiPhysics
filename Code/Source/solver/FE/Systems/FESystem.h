@@ -2801,6 +2801,9 @@ private:
                 LifecycleCheckpoint>>
             small_cut_aggregation_lifecycle_checkpoints{};
         bool constraint_rebuild_incomplete{false};
+        bool has_constraint_clock{false};
+        double constraint_time{0.0}, constraint_dt{0.0};
+        std::optional<ConstraintStageInterpolation> constraint_interpolation;
     };
     std::unique_ptr<CutIntegrationContextTransactionBackup>
         cut_integration_context_transaction_backup_{};
