@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace svmp {
@@ -67,6 +68,8 @@ public:
     [[nodiscard]] std::uint64_t coordinateConfigurationKey() const override;
     [[nodiscard]] bool cellIdsAreDense() const override { return true; }
     [[nodiscard]] bool globalEntityIdsAvailable() const override;
+    /// Explicit global ID of a valid local vertex, when the mesh carries one.
+    [[nodiscard]] std::optional<GlobalIndex> assignedVertexGlobalId(GlobalIndex vertex) const;
     [[nodiscard]] GlobalIndex vertexGlobalId(GlobalIndex vertex) const;
     [[nodiscard]] GlobalIndex getCellGlobalId(GlobalIndex cell_id) const override;
     [[nodiscard]] GlobalIndex getBoundaryFaceGlobalId(GlobalIndex face_id) const override;

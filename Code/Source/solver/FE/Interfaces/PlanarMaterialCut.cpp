@@ -5,6 +5,9 @@
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 
 #include "Assembly/Assembler.h"
+#if SVMP_FE_WITH_MESH
+#include "Assembly/MeshAccess.h"
+#endif
 #include "Interfaces/LevelSetInterfaceBuilder.h"
 #include "Quadrature/QuadratureFactory.h"
 
@@ -659,9 +662,97 @@ struct StagePullback {
     Triangle image_in_parent, old_physical;
 };
 
+constexpr unsigned all_chart_vertices = 7u;
+
+struct ChartVertices {
+    std::array<GlobalIndex, 3> ids;
+    unsigned global_mask{};
+    bool operator==(const ChartVertices&) const = default;
+};
+
+struct ParentChart {
+    GlobalIndex global;
+    int owner;
+    ChartVertices vertices;
+    PlanarTriangleCoordinates coordinates;
+    bool operator==(const ParentChart&) const = default;
+
+    std::uint64_t digest() const
+    {
+        detail::PlanarMaterialWordDigest content;
+        content.append(static_cast<std::uint64_t>(global));
+        content.append(static_cast<std::uint64_t>(owner));
+        if (vertices.global_mask != all_chart_vertices)
+            content.append(vertices.global_mask);
+        for (std::size_t j = 0; j < 3; ++j) {
+            content.append(static_cast<std::uint64_t>(vertices.ids[j]));
+            for (const auto x : coordinates[j])
+                content.append(std::bit_cast<std::uint64_t>(x == 0 ? Real{0} : x));
+        }
+        return content.value();
+    }
+};
+
+ChartVertices chartVertices(const assembly::IMeshAccess& mesh, const std::array<GlobalIndex, 3>& nodes)
+{
+    ChartVertices vertices{nodes};
+#if SVMP_FE_WITH_MESH
+    if (const auto* native = dynamic_cast<const assembly::MeshAccess*>(&mesh)) {
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+            if (const auto id = native->assignedVertexGlobalId(nodes[i])) {
+                vertices.ids[i] = *id;
+                vertices.global_mask |= 1u << i;
+            }
+    }
+#else
+    (void)mesh;
+#endif
+    return vertices;
+}
+
+ParentChart producerChart(const Parent& parent, const assembly::IMeshAccess& mesh)
+{
+    ParentChart chart{parent.global, parent.owner, chartVertices(mesh, parent.nodes), {}};
+    for (std::size_t i = 0; i < 3; ++i) {
+        chart.coordinates[i] = rounded(parent.physical[i]);
+        chart.coordinates[i][2] = parent.elevation;
+    }
+    return chart;
+}
+
+ParentChart currentChart(const assembly::IMeshAccess& mesh, MeshIndex cell, unsigned frozen_mask,
+                         ChartVertices& current_vertices)
+{
+    std::vector<GlobalIndex> nodes;
+    std::vector<Point> coordinates;
+    mesh.getCellNodes(cell, nodes);
+    mesh.getCellCoordinates(cell, coordinates);
+    if (mesh.getCellType(cell) != ElementType::Triangle3 || nodes.size() != 3 || coordinates.size() != 3)
+        throw std::invalid_argument("invalid planar receiving parent chart");
+    current_vertices = chartVertices(mesh, {nodes[0], nodes[1], nodes[2]});
+    auto vertices = current_vertices;
+    // A later layout may have acquired explicit vertex IDs. Verify the producer
+    // in the numbering actually available when each corner was frozen.
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+        if (!(frozen_mask & (1u << i)))
+            vertices.ids[i] = nodes[i];
+    vertices.global_mask &= frozen_mask;
+    return {mesh.getCellGlobalId(cell), mesh.getCellOwnerRank(cell), vertices,
+            {coordinates[0], coordinates[1], coordinates[2]}};
+}
+
+// Indices into the exact owned wet polygon already retained for region operations.
+struct OriginalVertex {
+    detail::PlanarMaterialSourceId source;
+    std::size_t vertex, polygon, corner;
+    MeshIndex parent;
+    GlobalIndex parent_global;
+};
+
 struct RepresentedCell {
     bool owned{false};
     bool clockwise_parent{false};
+    unsigned chart_vertex_mask{};
     std::map<std::uint64_t, std::vector<TrajectoryPiece>> trajectories;
     // Ghost reference points are expressed in this rank's own corner order.
     // Conservative transfer uses only the receiving owner's registered fan.
@@ -791,7 +882,8 @@ std::size_t materialFanOrigin(const Polygon& polygon, const Triangle& parent)
 
 void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::vector<Piece>& pieces,
                    Side side, std::uint64_t topology, const quadrature::QuadratureRule& rule,
-                   std::vector<std::uint64_t>& region_ids, RepresentedCell& field)
+                   std::vector<std::uint64_t>& region_ids, RepresentedCell& field,
+                   std::vector<OriginalVertex>& original_vertices)
 {
     const auto& req = result.domain.request();
     LocalIndex number = 0;
@@ -838,6 +930,15 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
             region_ids[index] = region.stable_id;
             const auto& piece = pieces[index];
             const auto& p = piece.polygon;
+            if (parent.owned && piece.source) {
+                for (std::size_t v = 0; v < 3; ++v) {
+                    const auto hit = std::find(p.begin(), p.end(), piece.image_in_parent[v]);
+                    if (hit != p.end())
+                        original_vertices.push_back({detail::sourceId(piece.source->data), v, index,
+                                                     static_cast<std::size_t>(hit - p.begin()),
+                                                     parent.local, parent.global});
+                }
+            }
             const auto origin = piece.source ? materialFanOrigin(p, parent.physical) : 0;
             for (std::size_t i = 1; i + 1 < p.size(); ++i) {
                 Triangle vertices{p[origin], p[(origin + i) % p.size()], p[(origin + i + 1) % p.size()]};
@@ -895,7 +996,7 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
 
 void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent& parent,
                 const std::vector<Source>& sources, const std::set<std::size_t>& candidates,
-                const quadrature::QuadratureRule& rule)
+                const quadrature::QuadratureRule& rule, std::vector<OriginalVertex>& original_vertices)
 {
     const auto& req = result.domain.request();
     field.owned = parent.owned;
@@ -946,8 +1047,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     }
     const auto topology = levelSetParentCornerTopologyKey(req, corners);
     std::vector<std::uint64_t> dry_regions;
-    appendRegions(result, parent, wet, Side::Negative, topology, rule, field.regions, field);
-    appendRegions(result, parent, dry, Side::Positive, topology, rule, dry_regions, field);
+    appendRegions(result, parent, wet, Side::Negative, topology, rule, field.regions, field, original_vertices);
+    appendRegions(result, parent, dry, Side::Positive, topology, rule, dry_regions, field, original_vertices);
     std::vector<IncidentSegment> traces;
     for (std::size_t j = 0; j < published; ++j) {
         const auto parts = incidentSegments(field.segments[j], wet, field.regions, dry, dry_regions);
@@ -1003,10 +1104,177 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 
 struct PlanarMaterialCut::Storage {
     std::uint64_t source_digest{};
+    detail::PlanarMaterialCutBuilder::SourceSignatures owned_sources;
     LevelSetInterfaceDomain registered_domain;
     RepresentedDomain cells;
+    std::vector<OriginalVertex> original_vertices;
+    std::map<MeshIndex, ParentChart> owned_vertex_charts;
+    std::uint64_t visible_chart_digest{};
+    std::size_t visible_wet_parents{};
     std::vector<PlanarMaterialOverlap> registered_overlaps;
 };
+
+std::string detail::PlanarMaterialSourceId::description() const
+{
+    return "source parent " + std::to_string(parent) + ", region " + std::to_string(region) +
+           ", simplex " + std::to_string(simplex);
+}
+
+std::shared_ptr<const void> detail::PlanarMaterialCutBuilder::producer(const PlanarMaterialCut& cut)
+{
+    return cut.geometry_;
+}
+
+const detail::PlanarMaterialCutBuilder::SourceSignatures&
+detail::PlanarMaterialCutBuilder::ownedSources(const PlanarMaterialCut& cut)
+{
+    return cut.geometry_->owned_sources;
+}
+
+std::uint64_t detail::PlanarMaterialCutBuilder::validateLayoutCharts(const PlanarMaterialCut& cut,
+                                                                     const assembly::IMeshAccess& mesh)
+{
+    if (!cut.matchesTrajectoryDomain(cut.domain))
+        throw std::invalid_argument("planar P1 layout requires the frozen receiving domain");
+    const auto& geometry = *cut.geometry_;
+    std::uint64_t visible = 0, owned = 0;
+    std::size_t count = 0;
+    mesh.forEachCell([&](GlobalIndex cell) {
+        const auto local = static_cast<MeshIndex>(cell);
+        const auto it = geometry.cells.find(local);
+        if (it == geometry.cells.end() || it->second.regions.empty())
+            return;
+        ChartVertices current;
+        auto chart = currentChart(mesh, local, it->second.chart_vertex_mask, current);
+        const auto retained = geometry.owned_vertex_charts.find(local);
+        if (retained != geometry.owned_vertex_charts.end() && retained->second != chart)
+            throw std::invalid_argument("stale receiving material chart on parent " + std::to_string(chart.global));
+        const auto signature = chart.digest();
+        visible += signature;
+        if (it->second.owned) {
+            if (current.global_mask == chart.vertices.global_mask) {
+                owned += signature;
+            } else {
+                // The P1 owner record binds the global IDs used by the current
+                // layout even if only local numbering existed during clipping.
+                chart.vertices = current;
+                owned += chart.digest();
+            }
+        }
+        ++count;
+    });
+    if (count != geometry.visible_wet_parents || visible != geometry.visible_chart_digest)
+        throw std::invalid_argument("planar P1 layout mesh differs from the frozen receiving charts");
+    return owned;
+}
+
+void detail::PlanarMaterialCutBuilder::validateVertexCharts(const PlanarMaterialCut& cut,
+                                                            const assembly::IMeshAccess& mesh,
+                                                            const RegionalIndices& layout_vertices)
+{
+    const auto& charts = cut.geometry_->owned_vertex_charts;
+    const auto check = [&](MeshIndex local, const ParentChart& expected) {
+        ChartVertices current;
+        if (!mesh.isOwnedCell(local) || currentChart(mesh, local, expected.vertices.global_mask, current) != expected)
+            throw std::invalid_argument("stale receiving material chart on parent " + std::to_string(expected.global));
+        if (expected.vertices.global_mask != all_chart_vertices) {
+            const auto region = cut.geometry_->cells.at(local).regions.front();
+            if ((mesh.parallelSize() > 1 && current.global_mask != all_chart_vertices) ||
+                current.ids != layout_vertices(expected.global, region))
+                throw std::invalid_argument("stale regional P1 vertex identities on parent " +
+                                            std::to_string(expected.global));
+        }
+    };
+    if (mesh.cellIdsAreDense()) {
+        for (const auto& [local, chart] : charts) {
+            if (local < 0 || local >= mesh.numCells())
+                throw std::invalid_argument("missing receiving material parent " + std::to_string(chart.global));
+            check(local, chart);
+        }
+    } else if (!charts.empty()) {
+        std::set<MeshIndex> found;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            const auto it = charts.find(static_cast<MeshIndex>(cell));
+            if (it != charts.end()) {
+                check(it->first, it->second);
+                found.insert(it->first);
+            }
+        });
+        for (const auto& [local, chart] : charts)
+            if (!found.contains(local))
+                throw std::invalid_argument("missing receiving material parent " + std::to_string(chart.global));
+    }
+}
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedVertexStencils(
+    const PlanarMaterialCut& cut, const RegionalIndices& rows, std::size_t word_limit)
+{
+    const auto& geometry = *cut.geometry_;
+    std::vector<std::uint64_t> words;
+    for (const auto& hit : geometry.original_vertices) {
+        if (word_limit - words.size() < 5)
+            throw std::length_error("material vertex trace exceeds its owner record limit");
+        words.insert(words.end(), {static_cast<std::uint64_t>(hit.source.parent), hit.source.region,
+                                   hit.source.simplex, hit.vertex, 0});
+        const auto start = words.size();
+        const auto& cell = geometry.cells.at(hit.parent);
+        const auto& x = cell.material[hit.polygon][hit.corner];
+        const std::array<Rational, 3> basis{1 - x.x - x.y, x.x, x.y};
+        const auto indices = rows(hit.parent_global, cell.regions[hit.polygon]);
+        std::array<std::size_t, 3> order{0, 1, 2};
+        std::sort(order.begin(), order.end(), [&](auto a, auto b) { return indices[a] < indices[b]; });
+        for (const auto i : order) {
+            if (basis[i] == 0)
+                continue;
+            const auto n = numerator(basis[i]), d = denominator(basis[i]);
+            // One row and two length-prefixed positive integers.
+            const auto length = 5u + std::size_t(boost::multiprecision::msb(n)) / 64 +
+                                     std::size_t(boost::multiprecision::msb(d)) / 64;
+            if (length > word_limit - words.size())
+                throw std::length_error("material vertex trace exceeds its owner record limit");
+            words.push_back(static_cast<std::uint64_t>(indices[i]));
+            packInteger(words, n);
+            packInteger(words, d);
+        }
+        words[start - 1] = words.size() - start;
+    }
+    return words;
+}
+
+void detail::PlanarMaterialCutBuilder::evaluateVertexStencil(std::span<const std::uint64_t> stencil,
+                                                              std::span<const Real> field,
+                                                              std::span<Real> sample)
+{
+    std::array<std::size_t, 3> offsets;
+    std::array<Rational, 3> basis;
+    std::size_t count = 0;
+    while (!stencil.empty()) {
+        const auto row = stencil.front();
+        if (count == basis.size() || row >= field.size() / sample.size())
+            throw std::invalid_argument("invalid receiving material vertex stencil");
+        stencil = stencil.subspan(1);
+        const auto n = readInteger(stencil), d = readInteger(stencil);
+        if (n <= 0 || d < n)
+            throw std::invalid_argument("invalid receiving material vertex weight");
+        offsets[count] = row * sample.size();
+        basis[count++] = Rational(n, d);
+    }
+    if (!count)
+        throw std::invalid_argument("empty receiving material vertex stencil");
+    for (std::size_t k = 0; k < sample.size(); ++k) {
+        const auto origin = field[offsets[0] + k];
+        bool constant = true;
+        Rational increment;
+        for (std::size_t i = 1; i < count; ++i) {
+            const auto value = field[offsets[i] + k];
+            if (value != origin) {
+                increment += basis[i] * (Rational(value) - origin);
+                constant = false;
+            }
+        }
+        sample[k] = constant ? origin : Real(increment + origin);
+    }
+}
 
 std::uint64_t PlanarMaterialCut::trajectorySourceDigest() const
 {
@@ -1223,6 +1491,25 @@ std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
 void PlanarMaterialTriangle::validate() const
 {
     (void)Source{*this};
+}
+
+PlanarMaterialTriangle PlanarMaterialTriangle::withVertexDisplacements(const PlanarTriangleCoordinates& dx) const
+{
+    const Source source(*this);
+    const auto delta = exactTriangle(dx);
+    if (dx[0][2] != 0)
+        throw std::invalid_argument("vertex displacement leaves the planar mesh");
+    auto next = *this;
+    next.source_chart_words.clear();
+    Triangle image;
+    for (std::size_t i = 0; i < 3; ++i) {
+        image[i] = {source.departure[i].x + delta[i].x, source.departure[i].y + delta[i].y};
+        next.arrival[i] = rounded(image[i]);
+        next.arrival[i][2] = departure[i][2];
+    }
+    retainChart(next, source.coordinates, source.departure, &image);
+    next.validate();
+    return next;
 }
 
 PlanarMaterialP1Transfer planarMaterialP1Transfer(const PlanarMaterialOverlap& overlap, int order,
@@ -1767,35 +2054,30 @@ std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
 PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                          std::span<const PlanarMaterialTriangle> trajectories)
 {
-    return detail::PlanarMaterialCutBuilder::build(std::move(request), mesh, trajectories,
-                                                   detail::PlanarMaterialCutBuilder::sourceDigest(trajectories));
+    using Builder = detail::PlanarMaterialCutBuilder;
+    Builder::SourceSignatures signatures;
+    const auto digest = Builder::sourceDigest(trajectories, &signatures);
+    return Builder::build(std::move(request), mesh, trajectories, digest, std::move(signatures));
 }
 
-std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const PlanarMaterialTriangle> owned)
+std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const PlanarMaterialTriangle> owned,
+                                                              SourceSignatures* signatures)
 {
     std::uint64_t sum = 0;
     for (const auto& t : owned) {
-        // FNV-1a in low-byte-first order, followed by the MurmurHash3 64-bit finalizer.
-        std::uint64_t h = 14695981039346656037ull;
-        forEachSourceWord(t, [&](std::uint64_t word) {
-            for (unsigned i = 0; i < 8; ++i) {
-                h ^= word & 0xffu;
-                h *= 1099511628211ull;
-                word >>= 8;
-            }
-        });
-        h ^= h >> 33;
-        h *= 0xff51afd7ed558ccdull;
-        h ^= h >> 33;
-        h *= 0xc4ceb9fe1a85ec53ull;
-        sum += h ^ (h >> 33);
+        PlanarMaterialWordDigest content;
+        forEachSourceWord(t, [&](std::uint64_t word) { content.append(word); });
+        const auto digest = content.value();
+        if (signatures && !signatures->emplace(sourceId(t), digest).second)
+            throw std::invalid_argument("duplicate " + sourceId(t).description());
+        sum += digest;
     }
     return sum;
 }
 
 PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
-    std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest)
+    std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest, SourceSignatures owned_sources)
 {
     request.implicit_geometry_mode = "PlanarMaterial";
     request.implicit_quadrature_backend = "PlanarMaterial";
@@ -1901,9 +2183,20 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
             candidates.insert(by_x[next++]);
         }
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
-        appendCell(result, represented->cells[parent.local], parent, sources, candidates, *rule);
+        auto& cell = represented->cells[parent.local];
+        const auto prior_hits = represented->original_vertices.size();
+        appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices);
+        if (!cell.regions.empty()) {
+            const auto chart = producerChart(parent, mesh);
+            cell.chart_vertex_mask = chart.vertices.global_mask;
+            represented->visible_chart_digest += chart.digest();
+            ++represented->visible_wet_parents;
+            if (represented->original_vertices.size() != prior_hits)
+                represented->owned_vertex_charts.emplace(parent.local, chart);
+        }
     }
     represented->source_digest = source_digest;
+    represented->owned_sources = std::move(owned_sources);
     represented->registered_domain = result.domain;
     represented->registered_overlaps = result.overlaps;
     result.evaluator.value = [represented, iso = request.isovalue](GlobalIndex cell, const Point& xi,

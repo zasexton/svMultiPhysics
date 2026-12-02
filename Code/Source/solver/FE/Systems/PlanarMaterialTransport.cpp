@@ -13,7 +13,6 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <tuple>
 
 namespace svmp::FE::systems
 {
@@ -106,26 +105,25 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
                                                                 std::span<const PlanarMaterialTriangle> owned,
                                                                 const CollectiveCommunicator& comm)
 {
-    std::set<GlobalIndex> owned_parents;
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    Builder::SourceSignatures signatures;
+    std::uint64_t owned_digest = 0;
     collectivePreparation(comm, "planar material source ownership", [&] {
         if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
             throw std::invalid_argument("planar material mesh and communicator disagree");
+        std::set<GlobalIndex> owned_parents;
         mesh.forEachOwnedCell([&](GlobalIndex cell) { owned_parents.insert(mesh.getCellGlobalId(cell)); });
-        std::set<std::tuple<GlobalIndex, std::uint64_t, LocalIndex>> identities;
         for (const auto& t : owned) {
             if (!owned_parents.contains(t.source_parent_global_id))
                 throw std::invalid_argument("planar material must be sent by its accepted parent owner");
-            if (!identities.emplace(t.source_parent_global_id, t.source_region, t.source_simplex).second)
-                throw std::invalid_argument("duplicate outgoing planar material simplex");
         }
+        owned_digest = Builder::sourceDigest(owned, &signatures);
     });
     if (!comm.isParallel())
-        return interfaces::buildPlanarMaterialCut(std::move(request), mesh, owned);
+        return Builder::build(std::move(request), mesh, owned, owned_digest, std::move(signatures));
 #if FE_HAS_MPI
-    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
     // Reduce original owned sources once, before routing can replicate them or
     // drop an image that misses a receiver. Dry receivers take the same identity.
-    const auto owned_digest = Builder::sourceDigest(owned);
     std::uint64_t source_digest = 0;
     MPI_Allreduce(&owned_digest, &source_digest, 1, MPI_UINT64_T, MPI_SUM, comm.native());
     Box local = emptyBox();
@@ -179,7 +177,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
             while (!records.empty())
                 visible.push_back(unpack(records));
         }
-        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest));
+        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures)));
     });
     return std::move(*result);
 #else

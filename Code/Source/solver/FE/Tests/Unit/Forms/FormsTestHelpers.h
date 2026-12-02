@@ -796,14 +796,11 @@ private:
 
 class SingleTriangleMeshAccess final : public assembly::IMeshAccess {
 public:
-    SingleTriangleMeshAccess()
+    explicit SingleTriangleMeshAccess(
+        GlobalIndex local_cell = 0, std::array<GlobalIndex, 3> order = {0, 1, 2},
+        std::array<std::array<Real, 3>, 3> nodes = {{{0., 0., 0.}, {1., 0., 0.}, {0., 1., 0.}}})
+        : nodes_(nodes.begin(), nodes.end()), cell_(order), local_cell_(local_cell)
     {
-        nodes_ = {
-            {0.0, 0.0, 0.0},  // 0
-            {1.0, 0.0, 0.0},  // 1
-            {0.0, 1.0, 0.0}   // 2
-        };
-        cell_ = {0, 1, 2};
     }
 
     [[nodiscard]] GlobalIndex numCells() const override { return 1; }
@@ -812,7 +809,8 @@ public:
     [[nodiscard]] GlobalIndex numInteriorFaces() const override { return 0; }
     [[nodiscard]] int dimension() const override { return 2; }
 
-    [[nodiscard]] bool isOwnedCell(GlobalIndex /*cell_id*/) const override { return true; }
+    [[nodiscard]] bool isOwnedCell(GlobalIndex cell_id) const override { return cell_id == local_cell_; }
+    [[nodiscard]] GlobalIndex getCellGlobalId(GlobalIndex) const override { return 0; }
 
     [[nodiscard]] ElementType getCellType(GlobalIndex /*cell_id*/) const override
     {
@@ -851,9 +849,9 @@ public:
         return {0, 0};
     }
 
-    void forEachCell(std::function<void(GlobalIndex)> callback) const override { callback(0); }
+    void forEachCell(std::function<void(GlobalIndex)> callback) const override { callback(local_cell_); }
 
-    void forEachOwnedCell(std::function<void(GlobalIndex)> callback) const override { callback(0); }
+    void forEachOwnedCell(std::function<void(GlobalIndex)> callback) const override { callback(local_cell_); }
 
     void forEachBoundaryFace(int /*marker*/,
                              std::function<void(GlobalIndex, GlobalIndex)> /*callback*/) const override
@@ -867,6 +865,7 @@ public:
 private:
     std::vector<std::array<Real, 3>> nodes_;
     std::array<GlobalIndex, 3> cell_{};
+    GlobalIndex local_cell_{};
 };
 
 inline dofs::DofMap createSingleTetraDofMap()

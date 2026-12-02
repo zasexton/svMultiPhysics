@@ -3,20 +3,21 @@
  */
 #include <gtest/gtest.h>
 
-#if SVMP_FE_WITH_MESH && defined(FE_HAS_EIGEN)
+#if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialP1Projection.h"
 #include "Systems/PlanarMaterialTransport.h"
+#include "Systems/PlanarMaterialP1VertexTrace.h"
 
 namespace svmp::FE::systems
 {
 namespace
 {
-std::shared_ptr<svmp::Mesh> projectedSquare(int halo, int rank)
+std::shared_ptr<svmp::Mesh> projectedSquare(int halo, int rank, Real top_right_x = 1.)
 {
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
-    const std::vector<Real> points{0, 0, 1, 0, 0, 1, 1, 1};
+    const std::vector<Real> points{0, 0, 1, 0, 0, 1, top_right_x, 1};
     if (!halo) {
         auto native = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
         native->build_from_arrays_global_and_partition(2, points, {0, 3, 6}, {0, 1, 2, 1, 3, 2},
@@ -47,6 +48,7 @@ interfaces::CutInterfaceDomainRequest projectionRequest(std::uint64_t epoch)
     return r;
 }
 
+#if defined(FE_HAS_EIGEN)
 TEST(PlanarMaterialP1ProjectionMPI, DryPeerRejectsAHiddenSourceMassLossOrEqualAreaSubstitution)
 {
     using Point = std::array<Real, 3>;
@@ -176,6 +178,201 @@ TEST(PlanarMaterialP1ProjectionMPI, AffineFieldsCrossFromAnOwnerIntoAnEmptyNeigh
             inconsistent[2] += .5;
         EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, inconsistent, 2, 2, comm),
                      std::exception);
+    }
+}
+#endif
+
+TEST(PlanarMaterialCutMPI, MigratesGeometryUsingCellAndFaceIdsWithoutVertexIds)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two triangle owners";
+    for (const bool partial : {false, true}) {
+        auto native = projectedSquare(0, comm.rank());
+        const auto all_vertex_ids = native->vertex_gids();
+        ASSERT_FALSE(collectiveAnyTrue(all_vertex_ids.size() != 3, comm));
+        auto incomplete = all_vertex_ids;
+        if (partial)
+            incomplete.front() = svmp::INVALID_GID;
+        else
+            incomplete.clear();
+        native->set_vertex_gids(incomplete);
+        assembly::MeshAccess mesh(*native);
+        ASSERT_FALSE(collectiveAnyTrue(!mesh.globalEntityIdsAvailable() || mesh.numCells() != 1, comm));
+        EXPECT_THROW((void)mesh.vertexGlobalId(0), std::invalid_argument);
+        const bool publishes = mesh.getCellGlobalId(0) == 0;
+        std::vector<interfaces::PlanarMaterialTriangle> owned;
+        if (publishes) {
+            auto& t = owned.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = 71;
+            t.source_coordinates = t.departure = {{{.125, .125, 0}, {.375, .125, 0}, {.125, .375, 0}}};
+            t.arrival = {{{.625, .625, 0}, {.875, .625, 0}, {.625, .875, 0}}};
+            t.interface_edges = {31, 32, 33};
+        }
+        const auto cut = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh, owned, comm);
+        ASSERT_FALSE(collectiveAnyTrue(cut.overlaps.size() != (publishes ? 0u : 1u), comm));
+        Real area = 0;
+        for (const auto& rule : cut.trajectoryQuadrature(1., 1.))
+            for (const auto& pt : rule.points)
+                area += pt.new_weight;
+        EXPECT_NEAR(collectiveSumDouble(area, comm), 1. / 32, 2e-15);
+        EXPECT_THROW((void)dofs::buildPlanarMaterialP1Layout(cut, mesh, comm), std::exception);
+
+        native->set_vertex_gids(all_vertex_ids);
+        const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
+        const auto numbered = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh, owned, comm);
+        const auto numbered_layout = dofs::buildPlanarMaterialP1Layout(numbered, mesh, comm);
+        EXPECT_EQ(layout.receivingChartDigest(), numbered_layout.receivingChartDigest());
+        std::vector<Real> x;
+        for (GlobalIndex row = 0; row < layout.numRows(); ++row) {
+            const auto gid = layout.key(row).vertex_global_id;
+            x.push_back(gid == 1 || gid == 3);
+        }
+        const auto values = samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1, comm);
+        if (publishes) {
+            EXPECT_EQ(values, (std::vector<Real>{.625, .875, .625}));
+        } else {
+            EXPECT_TRUE(values.empty());
+        }
+        native->set_vertex_gids(incomplete);
+        EXPECT_THROW((void)samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1, comm), std::exception);
+        auto relabeled = all_vertex_ids;
+        std::swap(relabeled[0], relabeled[1]);
+        native->set_vertex_gids(relabeled);
+        try {
+            (void)samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1, comm);
+            ADD_FAILURE() << "the receiving layout acquired different vertex identities";
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find("on parent 1"), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST(PlanarMaterialP1VertexTraceMPI, RejectsMixedReceivingChartsWithTheSameSourcesAndRowCount)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two triangle owners";
+    auto square = projectedSquare(0, comm.rank());
+    auto stretched = projectedSquare(0, comm.rank(), 2.);
+    assembly::MeshAccess mesh_a(*square), mesh_b(*stretched);
+    const bool publishes = mesh_a.getCellGlobalId(0) == 0;
+    std::vector<interfaces::PlanarMaterialTriangle> owned;
+    if (publishes) {
+        auto& t = owned.emplace_back();
+        t.source_parent_global_id = 0;
+        t.source_region = 71;
+        t.source_simplex = 17;
+        t.source_coordinates = t.departure = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .3125, 0}}};
+        t.arrival = {{{.75, .75, 0}, {.875, .75, 0}, {.75, .875, 0}}};
+        t.interface_edges = {31, 32, 33};
+    }
+    // Only the receiving parent changes shape. Both coherent distributed stages use
+    // the same source, request, field bits, row identities and dry source owner.
+    const auto a = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh_a, owned, comm);
+    const auto b = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh_b, owned, comm);
+    const auto rows_a = dofs::buildPlanarMaterialP1Layout(a, mesh_a, comm);
+    const auto rows_b = dofs::buildPlanarMaterialP1Layout(b, mesh_b, comm);
+    ASSERT_FALSE(collectiveAnyTrue(a.trajectorySourceDigest() != b.trajectorySourceDigest() ||
+                                   rows_a.numRows() != 3 || rows_b.numRows() != 3, comm));
+    const std::array<Real, 3> field{0, 0, 1};
+    const auto f_a = samplePlanarMaterialP1Vertices(owned, a, rows_a, mesh_a, field, 1, comm);
+    const auto f_b = samplePlanarMaterialP1Vertices(owned, b, rows_b, mesh_b, field, 1, comm);
+    if (publishes) {
+        EXPECT_EQ(f_a, (std::vector<Real>{.5, .625, .625}));
+        EXPECT_EQ(f_b, (std::vector<Real>{.25, .3125, .3125}));
+    }
+    EXPECT_THROW((void)samplePlanarMaterialP1Vertices(owned, publishes ? a : b, publishes ? rows_a : rows_b,
+        publishes ? mesh_a : mesh_b, field, 1, comm), std::exception);
+
+    auto order_four = projectionRequest(5);
+    order_four.volume_quadrature_order = 4;
+    const auto four = buildDistributedPlanarMaterialCut(order_four, mesh_a, owned, comm);
+    const auto rows_four = dofs::buildPlanarMaterialP1Layout(four, mesh_a, comm);
+    EXPECT_THROW((void)samplePlanarMaterialP1Vertices(owned, publishes ? a : four, publishes ? rows_a : rows_four,
+        mesh_a, field, 1, comm), std::exception);
+}
+
+TEST(PlanarMaterialP1VertexTraceMPI, ReturnsTheReceivingTraceToTheOriginalOwner)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two triangle owners";
+    for (const auto halo : {0, 1}) {
+        auto native = projectedSquare(halo, comm.rank());
+        assembly::MeshAccess mesh(*native);
+        GlobalIndex parent = -1;
+        mesh.forEachOwnedCell([&](GlobalIndex c) { parent = mesh.getCellGlobalId(c); });
+        const bool publishes = parent == 0;
+        if (halo == 0) {
+            ASSERT_FALSE(collectiveAnyTrue(mesh.numCells() != 1, comm));
+        }
+        for (const bool wholly_crossed : {true, false}) {
+            std::vector<interfaces::PlanarMaterialTriangle> owned;
+            if (publishes) {
+                auto& t = owned.emplace_back();
+                t.source_parent_global_id = 0;
+                t.source_region = 71;
+                t.source_simplex = 17;
+                t.source_coordinates = t.departure = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .3125, 0}}};
+                t.arrival = wholly_crossed
+                    ? interfaces::PlanarTriangleCoordinates{{{.625, .625, 0}, {.75, .625, 0}, {.625, .8125, 0}}}
+                    : interfaces::PlanarTriangleCoordinates{{{.5, .5, 0}, {.375, .375, 0}, {.875, .375, 0}}};
+                t.interface_edges = {31, 32, 33};
+            }
+            const auto cut = buildDistributedPlanarMaterialCut(projectionRequest(5), mesh, owned, comm);
+            const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
+            ASSERT_FALSE(collectiveAnyTrue(cut.overlaps.empty() != (wholly_crossed && publishes), comm));
+            const auto value = [](Real x, Real y) {
+                return std::array<Real, 3>{1 + 2*x - 3*y + 8*std::max(Real(0), x + y - 1),
+                                           -2 + 4*x + y, -.7};
+            };
+            std::vector<Real> field;
+            for (GlobalIndex row = 0; row < layout.numRows(); ++row) {
+                const auto vertex = layout.key(row).vertex_global_id;
+                const auto nodal = value(vertex == 1 || vertex == 3, vertex >= 2);
+                field.insert(field.end(), nodal.begin(), nodal.end());
+            }
+            const auto values = samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, field, 3, comm);
+            ASSERT_FALSE(collectiveAnyTrue(values.size() != owned.size()*9, comm));
+            if (publishes)
+                for (std::size_t v = 0; v < 3; ++v) {
+                    const auto& x = owned.front().arrival[v];
+                    const auto expected = value(x[0], x[1]);
+                    for (std::size_t k = 0; k < expected.size(); ++k)
+                        EXPECT_EQ(values[3*v+k], expected[k]);
+                }
+            auto stale = owned;
+            if (publishes)
+                ++stale.front().interface_edges[2];
+            EXPECT_THROW((void)samplePlanarMaterialP1Vertices(stale, cut, layout, mesh, field, 3, comm),
+                         std::exception);
+            EXPECT_THROW((void)samplePlanarMaterialP1Vertices({}, cut, layout, mesh, field, 3, comm),
+                         std::exception);
+            auto inconsistent = field;
+            if (publishes)
+                inconsistent.back() += 1;
+            EXPECT_THROW((void)samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, inconsistent, 3, comm),
+                         std::exception);
+            if (wholly_crossed && halo == 0) {
+                auto exterior = owned;
+                if (publishes)
+                    for (auto& x : exterior.front().arrival)
+                        x[0] += 2;
+                const auto missed = buildDistributedPlanarMaterialCut(projectionRequest(6), mesh, exterior, comm);
+                const auto empty = dofs::buildPlanarMaterialP1Layout(missed, mesh, comm);
+                ASSERT_FALSE(collectiveAnyTrue(!missed.overlaps.empty() || empty.numRows() != 0, comm));
+                try {
+                    (void)samplePlanarMaterialP1Vertices(exterior, missed, empty, mesh, {}, 3, comm);
+                    ADD_FAILURE() << "an exterior triangle acquired a receiving trace";
+                } catch (const std::exception& e) {
+                    const std::string reason = e.what();
+                    EXPECT_NE(reason.find("simplex 17"), std::string::npos) << reason;
+                    EXPECT_NE(reason.find("vertex 0"), std::string::npos) << reason;
+                }
+            }
+        }
     }
 }
 } // namespace

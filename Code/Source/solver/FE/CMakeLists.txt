@@ -1176,6 +1176,7 @@ set(FE_SYSTEMS_HEADERS
     Dofs/LinearEdgeTrace.h
     Systems/PlanarMaterialP1Field.h
     Systems/PlanarMaterialP1Projection.h
+    Systems/PlanarMaterialP1VertexTrace.h
     Systems/SystemSetup.h
     Systems/SystemState.h
     Systems/TimeIntegrator.h
@@ -1230,6 +1231,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/PlanarMaterialP1Field.cpp
     Systems/PlanarMaterialTransport.cpp
     Systems/PlanarMaterialP1Projection.cpp
+    Systems/PlanarMaterialP1VertexTrace.cpp
     Systems/SystemSetup.cpp
     Systems/TimeIntegrator.cpp
     Systems/BoundaryReductionService.cpp
@@ -2553,6 +2555,7 @@ if(FE_BUILD_TESTS)
             Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1Layout.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1Projection.cpp
+            Tests/Unit/Geometry/test_PlanarMaterialP1VertexTrace.cpp
         )
     endif()
     add_executable(test_fe_geometry ${FE_GEOMETRY_TEST_SOURCES})

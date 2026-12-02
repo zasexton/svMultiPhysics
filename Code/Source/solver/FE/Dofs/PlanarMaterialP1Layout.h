@@ -11,6 +11,7 @@
 #include <compare>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <vector>
 
 namespace svmp::FE::assembly
@@ -38,6 +39,12 @@ class PlanarMaterialP1Layout
   public:
     using Rows = std::array<GlobalIndex, 3>;
 
+    /// True for the frozen local producer from which these regional rows were built.
+    [[nodiscard]] bool matchesCut(const interfaces::PlanarMaterialCut& cut) const;
+
+    /// Distributed owner charts and connected regional numbering from the layout build.
+    [[nodiscard]] std::uint64_t receivingChartDigest() const noexcept { return receiving_chart_digest_; }
+
     /// Incident wet regions on each locally visible (global parent, local facet).
     /// Only a positive-length trace contributes to an exterior condition.
     [[nodiscard]] const LinearEdgeTraces& edgeTraces() const noexcept { return edge_traces_; }
@@ -48,6 +55,10 @@ class PlanarMaterialP1Layout
         return keys_.at(static_cast<std::size_t>(row));
     }
     [[nodiscard]] int owner(GlobalIndex row) const { return owners_.at(static_cast<std::size_t>(row)); }
+
+    /// Exact identity of the scalar rows and their incidence in owner charts.
+    /// Every rank in the collective layout has the same words.
+    [[nodiscard]] std::vector<std::uint64_t> canonicalVolumeWords() const;
 
     /// P1 rows in the locally visible parent's vertex order, or in its
     /// owner's order for a remote parent. Unknown or inactive IDs throw.
@@ -75,6 +86,8 @@ class PlanarMaterialP1Layout
     std::vector<PlanarMaterialP1Key> keys_;
     std::vector<int> owners_;
     LinearEdgeTraces edge_traces_;
+    std::weak_ptr<const void> producer_;
+    std::uint64_t receiving_chart_digest_{};
     friend PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut&,
                                                               const assembly::IMeshAccess&,
                                                               const systems::CollectiveCommunicator&);
@@ -83,7 +96,8 @@ class PlanarMaterialP1Layout
 /// Collective on the mesh communicator. Ranks agree on the registered cut's
 /// logical identity and source revisions before publishing owned active regions.
 /// All ranks see the same global row numbering and anchor-cell owners.
-/// Components of a vector field use the same scalar support rows.
+/// Components of a vector field use the same scalar support rows. A distributed
+/// wet parent needs authoritative global vertex IDs when this layout is built.
 [[nodiscard]] PlanarMaterialP1Layout
 buildPlanarMaterialP1Layout(const interfaces::PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
                             const systems::CollectiveCommunicator& comm = {});
