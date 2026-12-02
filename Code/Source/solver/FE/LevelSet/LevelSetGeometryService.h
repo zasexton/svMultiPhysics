@@ -692,6 +692,8 @@ public:
     bool reinstall_after_contact_stage_endpoint{false};
     /// Transient: the request policy key every refresh must report.
     std::uint64_t expected_request_policy_key{0u};
+    /// The host installs the trial cut before each frozen inner solve.
+    bool externally_staged{false};
   };
 
   LevelSetGeometryParticipant(std::shared_ptr<LevelSetGeometryService> service,

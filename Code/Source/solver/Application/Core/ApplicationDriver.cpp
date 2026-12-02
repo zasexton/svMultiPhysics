@@ -28,6 +28,7 @@
 #include "FE/LevelSet/LevelSetCutTopology.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "FE/LevelSet/LevelSetCellEvaluator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseOperator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseArtifact.h"
@@ -3498,7 +3499,7 @@ bool applyLevelSetMaintenance(
 }
 
 svmp::FE::systems::SystemStateView stateViewForHistory(
-    svmp::FE::timestepping::TimeHistory& history)
+    const svmp::FE::timestepping::TimeHistory& history)
 {
   svmp::FE::systems::SystemStateView state;
   state.time = history.time();
@@ -7299,6 +7300,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         "Set <Use_new_OOP_solver>false</Use_new_OOP_solver> to use the legacy solver.");
   }
 
+  namespace material_flow = svmp::Physics::formulations::navier_stokes::free_surface;
+  const auto* carried_flow = sim.fe_system->findAttachment<material_flow::PlanarMaterialFlowDomain>();
   const int num_steps = params.general_simulation_parameters.number_of_time_steps.value();
   if (num_steps < 1) {
     throw std::runtime_error("[svMultiPhysics::Application] runTransient() requires Number_of_time_steps >= 1.");
@@ -7383,8 +7386,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       generalizedAlphaPdeRateInitializationRequested(
           params.general_simulation_parameters,
           !transient_active_cut_requests.empty());
-  const auto level_set_advection_velocity =
-      levelSetAdvectionVelocityRequests(params);
+  auto level_set_advection_velocity = levelSetAdvectionVelocityRequests(params);
+  if (carried_flow) {
+    const auto& field = sim.fe_system->fieldRecord(carried_flow->level_set).name;
+    std::erase_if(level_set_advection_velocity, [&](const auto& request) { return request.level_set_field_name == field; });
+  }
   // Generated level-set active domains need line search to reject trial states
   // that temporarily erase or severely distort the retained wet side.
   opts.newton.use_line_search =
@@ -7969,7 +7975,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               .reinstall_after_contact_stage_endpoint =
                   has_dynamic_contact_stage &&
                   !parseBoolEnv("SVMP_DISABLE_CUT_CONTEXT_REINSTALL", false),
-              .expected_request_policy_key = expected_cut_request_policy_key}));
+              .expected_request_policy_key = expected_cut_request_policy_key,
+              .externally_staged = carried_flow != nullptr}));
   addLevelSetVelocityExtensionParticipant(
       *generated_state,
       sim,
@@ -7988,7 +7995,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   // The cut geometry's part of each time step (the cut-topology attempt and
   // the restore retention), composed with the callbacks below.
   svmp::FE::timestepping::StepParticipantList cut_geometry_step_participants;
-  svmp::FE::level_set::LevelSetGeometryStepParticipant::addTo(
+  if (!carried_flow) svmp::FE::level_set::LevelSetGeometryStepParticipant::addTo(
       cut_geometry_step_participants,
       cut_geometry,
       {.track_topology = track_transient_cut_topology});
@@ -10197,7 +10204,23 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   auto loop_start = std::chrono::steady_clock::now();
   svmp::FE::timestepping::TimeLoopReport rep;
   try {
-    rep = loop.run(transient, *sim.backend, *sim.linear_solver, *sim.time_history, callbacks);
+    if (carried_flow) {
+      const int max_geometry_iterations = opts.newton.external_state_fixed_point.max_iterations;
+      opts.newton.external_state_fixed_point.enabled = false;
+      const auto make_solvers = [&] {
+        auto s = createSimulationSolvers(params, *sim.fe_system, false);
+        return material_flow::PlanarMaterialFlowSolvers{std::move(s.backend), std::move(s.linear_solver)};
+      };
+      const auto refresh = [&](const svmp::FE::timestepping::TimeHistory& h) {
+        (void)cut_geometry->refreshCached(stateViewForHistory(h), "carried_material");
+      };
+      energy.recordInitialBaseline(*sim.time_history);
+      rep = material_flow::runPlanarMaterialFlow(transient, *cut_geometry, *sim.time_history, sim.backend,
+          sim.linear_solver, opts, max_geometry_iterations, carried_flow->displacement_tolerance,
+          make_solvers, refresh, callbacks);
+    } else {
+      rep = loop.run(transient, *sim.backend, *sim.linear_solver, *sim.time_history, callbacks);
+    }
   } catch (...) {
     logAcceptedRedistancingSummary(level_set_maintenance);
     throw;

@@ -1162,17 +1162,7 @@ std::size_t syncActiveLevelSetVertexFieldsFromSolution(
           "[svMultiPhysics::Application] Active level-set support refresh requires scalar FE field '" +
           rec.name + "'.");
     }
-    const auto& field_dofs = system.fieldDofHandler(field);
-
-    const auto field_offset = system.fieldDofOffset(field);
-    const auto n_field_dofs = field_dofs.getNumDofs();
-    if (field_offset < 0 ||
-        n_field_dofs < 0 ||
-        static_cast<std::size_t>(field_offset + n_field_dofs) >
-            fe_solution.size()) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Active level-set support refresh received an incompatible solution span.");
-    }
+    (void)levelSetFieldCoefficients(system, field, fe_solution);
 
     const auto handle = mesh.field_handle(
         svmp::EntityKind::Vertex, request.level_set_field_name);
@@ -3116,10 +3106,12 @@ bool activeCutLevelSetFieldLayoutIsAvailable(
     }
     const auto field_offset = system.fieldDofOffset(field);
     const auto n_field_dofs = system.fieldDofHandler(field).getNumDofs();
-    if (field_offset < 0 ||
+    const bool prescribed = system.fieldRecord(field).source_kind == systems::FieldSourceKind::PrescribedData;
+    if (prescribed && system.prescribedFieldCoefficients(field).size() != static_cast<std::size_t>(n_field_dofs)) return false;
+    if (!prescribed && (field_offset < 0 ||
         n_field_dofs < 0 ||
         static_cast<std::size_t>(field_offset + n_field_dofs) >
-            solution_size) {
+            solution_size)) {
       return false;
     }
   }
@@ -3153,17 +3145,15 @@ std::optional<std::uint64_t> hashActiveCutLevelSetFieldBytes(
     }
     const auto field_offset = system.fieldDofOffset(field);
     const auto n_field_dofs = system.fieldDofHandler(field).getNumDofs();
-    if (field_offset < 0 ||
-        n_field_dofs < 0 ||
-        static_cast<std::size_t>(field_offset + n_field_dofs) > solution_size) {
-      return std::nullopt;
-    }
-
+    const bool prescribed = system.fieldRecord(field).source_kind == systems::FieldSourceKind::PrescribedData;
+    if (n_field_dofs < 0 || (!prescribed && (field_offset < 0 ||
+        static_cast<std::size_t>(field_offset + n_field_dofs) > solution_size))) return std::nullopt;
     mixCutContextHash(h, field_name);
     mixCutContextHash(h, static_cast<std::uint64_t>(field));
     mixCutContextHash(h, static_cast<std::uint64_t>(field_offset));
     mixCutContextHash(h, static_cast<std::uint64_t>(n_field_dofs));
-    const std::span<const svmp::FE::Real> values = read(field_offset, n_field_dofs);
+    const auto values = prescribed ? system.prescribedFieldCoefficients(field) : read(field_offset, n_field_dofs);
+    if (values.size() != static_cast<std::size_t>(n_field_dofs)) return std::nullopt;
     for (const auto value : values) {
       const auto* bytes = reinterpret_cast<const unsigned char*>(&value);
       for (std::size_t i = 0; i < sizeof(value); ++i) {
@@ -3274,6 +3264,11 @@ std::optional<ActiveCutContextRefreshSignature> activeCutContextRefreshSignature
   mixCutContextHash(revision_key, static_cast<std::uint64_t>(
                                       reinterpret_cast<std::uintptr_t>(&fe_solution)));
   mixCutContextHash(revision_key, fe_solution.valueRevision());
+  for (const auto& request : requests) {
+    const auto field = sim.fe_system->findFieldByName(request.level_set_field_name);
+    if (sim.fe_system->fieldRecord(field).source_kind == systems::FieldSourceKind::PrescribedData)
+      mixCutContextHash(revision_key, sim.fe_system->prescribedFieldRevision(field));
+  }
   signature.solution_hash = revision_key;
   return signature;
 }
@@ -4887,6 +4882,7 @@ void LevelSetGeometryParticipant::prepare(
 {
   using StateSyncPoint =
       svmp::FE::timestepping::NewtonOptions::StateSynchronizationPoint;
+  if (options_.externally_staged) return;
   auto& cache = service_->refreshCache();
   if (options_.solve == svmp::FE::timestepping::GeneratedStateSolve::Steady) {
     if (sync.point == StateSyncPoint::RestoredOuterFixedPointState) {
@@ -4920,6 +4916,10 @@ void LevelSetGeometryParticipant::synchronize(
 {
   using StateSyncPoint =
       svmp::FE::timestepping::NewtonOptions::StateSynchronizationPoint;
+  if (options_.externally_staged) {
+    sync.evaluated_state_source_revisions = service_->refreshCache().evaluated_state_source_revisions;
+    return;
+  }
   const auto point = sync.point;
   const char* const point_name =
       svmp::FE::timestepping::generatedStateSyncPointName(point);

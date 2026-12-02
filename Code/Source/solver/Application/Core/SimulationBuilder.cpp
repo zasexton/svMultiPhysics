@@ -1591,6 +1591,12 @@ void SimulationBuilder::setupSystem()
   components_.fe_system->setup(setup_opts);
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
   if (components_.fe_system->hasSingleNativeMesh()) {
+    for (const auto& equation : components_.resolved_level_set_equations_by_input_index) {
+      if (!equation || !equation->carried_material_interface) continue;
+      const auto& seed = equation->options.level_set.field_name;
+      if (!components_.primary_mesh->has_field(svmp::EntityKind::Vertex, seed))
+        throw std::runtime_error("The carried free surface requires the initial mesh vertex field '" + seed + "'.");
+    }
     const auto prescribed_values_from_mesh =
         components_.fe_system->syncPrescribedVertexFieldsFromMeshFields();
     if (prescribed_values_from_mesh > 0u) {

@@ -21,6 +21,7 @@ struct PlanarMaterialFlowDomain {
     int marker{-1};
     std::string domain_id;
     FE::Real density{};
+    FE::Real displacement_tolerance{1.e-9};
 };
 struct PlanarMaterialFlowStage {
     std::shared_ptr<const FE::dofs::PlanarMaterialP1Layout> layout;

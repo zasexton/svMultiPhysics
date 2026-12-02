@@ -345,6 +345,8 @@ struct FreeSurfaceBoundary {
     /// Advect the material front on a fixed Triangle3 mesh and solve for a
     /// separate P1 field on each connected portion of a basis support.
     bool carry_material_interface{false};
+    /// Maximum stage correction and time-step-scaled velocity defect in mesh length units.
+    FE::Real material_interface_displacement_tolerance{1.e-9};
     // Bound the distance and algebraic amplification of every aggregate
     // extension row.  These defaults match the FE constraint contract;
     // keeping them boundary-local makes the effective production state

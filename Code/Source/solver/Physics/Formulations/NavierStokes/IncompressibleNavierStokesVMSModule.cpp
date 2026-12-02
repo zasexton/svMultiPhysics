@@ -491,7 +491,7 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     if (carried) {
         system.attachment<free_surface::PlanarMaterialFlowDomain>() = {
             u_id, p_id, system.findFieldByName(liquid->level_set_field_name), liquid->interface_marker,
-            liquid->generated_interface_domain_id, o.density};
+            liquid->generated_interface_domain_id, o.density, liquid->material_interface_displacement_tolerance};
     }
     if (cut_liquid && isExteriorOnePhaseBoundary(*liquid)) {
         plan.anchorGauge(o.operator_tag, Factories::freeSurfacePressureAnchor(p_id, *liquid));

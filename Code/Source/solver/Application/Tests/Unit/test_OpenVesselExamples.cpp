@@ -1,3 +1,6 @@
+#include "Application/Core/LevelSetMaintenanceConfiguration.h"
+#include "FE/Interfaces/PlanarMaterialCut.h"
+#include "FE/LevelSet/LevelSetGeometryService.h"
 #include <gtest/gtest.h>
 
 #include "Application/Core/LevelSetCutConfiguration.h"
@@ -1651,7 +1654,8 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
       <Add_BC name="front"><Type>Free_surface</Type><Implementation>UnfittedLevelSet</Implementation>
       <Level_set_field_name>phi</Level_set_field_name><Active_domain>LevelSetNegative</Active_domain>
       <Generated_interface_domain_id>front</Generated_interface_domain_id>
-      <Carry_material_interface>true</Carry_material_interface></Add_BC></Add_equation>)xml");
+      <Carry_material_interface>true</Carry_material_interface>
+      <Material_interface_displacement_tolerance>2e-9</Material_interface_displacement_tolerance></Add_BC></Add_equation>)xml");
     params.equation_parameters = {level_set.release(), fluid.release()};
     if (fluid_first) std::swap(params.equation_parameters[0], params.equation_parameters[1]);
     auto mesh = makeTranslatorTriangleMesh();
@@ -1686,6 +1690,10 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
     ASSERT_TRUE(system.findAttachment<flow::PlanarMaterialFlowDomain>());
     EXPECT_EQ(system.findAttachment<flow::PlanarMaterialFlowDomain>()->level_set, phi);
     system.setup();
+    EXPECT_DOUBLE_EQ(system.findAttachment<flow::PlanarMaterialFlowDomain>()->displacement_tolerance, 2.e-9);
+    const auto maintenance = application::core::resolveLevelSetMaintenanceConfigurations(
+        components.resolved_level_set_equations_by_input_index, {});
+    EXPECT_TRUE(maintenance.empty());
     EXPECT_EQ(system.fieldMap().numFields(), 2u);
     EXPECT_EQ(system.dofHandler().getNumDofs(), 9);
     EXPECT_EQ(system.syncPrescribedVertexFieldsFromMeshFields(), 3u);
@@ -1693,6 +1701,23 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
     ASSERT_EQ(coefficients.size(), 3u);
     EXPECT_EQ(std::count(coefficients.begin(), coefficients.end(), -.25), 1);
     EXPECT_EQ(std::count(coefficients.begin(), coefficients.end(), .75), 2);
+    // The state has zero velocity and pressure. Its zero entries would
+    // erase the seeded cut if the service confused phi with an unknown.
+    auto factory = svmp::FE::backends::BackendFactory::create(svmp::FE::backends::BackendKind::Eigen);
+    auto state = factory->createVector(system.dofHandler().getNumDofs());
+    state->zero();
+    using namespace svmp::FE::level_set;
+    const auto* material = system.findAttachment<flow::PlanarMaterialFlowDomain>();
+    LevelSetGeometryService service({.fe_system=&system, .primary_mesh=mesh.get(),
+        .level_set_geometry_snapshot_cache=components.level_set_geometry_snapshot_cache,
+        .level_set_geometry_snapshot_reuse_caches=components.level_set_geometry_snapshot_reuse_caches},
+        {{.level_set_field_name="phi", .domain_id="front", .requested_interface_marker=material->marker}});
+    (void)service.refreshCached(*state, "seed");
+    const auto cut = service.captureMaterialSource("front");
+    double wet = 0;
+    for (const auto& region : cut->domain.volumeRegions())
+        if (region.side == svmp::FE::geometry::CutIntegrationSide::Negative) wet += region.measure;
+    EXPECT_NEAR(wet, 0.03125, 1.e-13);
   }
 #endif
 }

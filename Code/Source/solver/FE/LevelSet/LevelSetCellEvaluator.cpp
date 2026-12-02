@@ -257,6 +257,22 @@ Real LevelSetCellEvaluator::evaluateLinearCornerValue(
     }
 }
 
+std::span<const Real> levelSetFieldCoefficients(
+    const systems::FESystem& system, FieldId field, std::span<const Real> solution)
+{
+    const auto count = static_cast<std::size_t>(system.fieldDofHandler(field).getNumDofs());
+    if (system.fieldRecord(field).source_kind == systems::FieldSourceKind::PrescribedData) {
+        auto values = system.prescribedFieldCoefficients(field);
+        if (values.size() != count)
+            throw std::invalid_argument("prescribed level set has incomplete coefficient storage");
+        return values;
+    }
+    const auto offset = static_cast<std::size_t>(system.fieldDofOffset(field));
+    if (offset > solution.size() || count > solution.size() - offset)
+        throw std::invalid_argument("level-set cell evaluator received an incompatible system solution span");
+    return solution.subspan(offset, count);
+}
+
 LevelSetCellEvaluator makeLevelSetCellEvaluator(
     const systems::FESystem& system,
     FieldId field,
@@ -274,17 +290,7 @@ LevelSetCellEvaluator makeLevelSetCellEvaluator(
         throw std::invalid_argument(
             "level-set cell evaluator requires a field entity DOF map for cell-local evaluation");
     }
-    const auto n_field_dofs =
-        static_cast<std::size_t>(field_dofs.getNumDofs());
-    const auto offset = static_cast<std::size_t>(system.fieldDofOffset(field));
-    if (offset + n_field_dofs > solution.size()) {
-        throw std::invalid_argument(
-            "level-set cell evaluator received an incompatible system solution span");
-    }
-    return LevelSetCellEvaluator(
-        *record.space,
-        field_dofs,
-        solution.subspan(offset, n_field_dofs));
+    return LevelSetCellEvaluator(*record.space, field_dofs, levelSetFieldCoefficients(system, field, solution));
 }
 
 } // namespace svmp::FE::level_set

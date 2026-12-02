@@ -90,6 +90,10 @@ private:
     std::shared_ptr<const basis::LagrangeBasis> linear_corner_basis_{};
 };
 
+/// The field-local coefficients used by geometry, from its declared source.
+[[nodiscard]] std::span<const Real> levelSetFieldCoefficients(
+    const systems::FESystem& system, FieldId field, std::span<const Real> solution);
+
 [[nodiscard]] LevelSetCellEvaluator makeLevelSetCellEvaluator(
     const systems::FESystem& system,
     FieldId field,

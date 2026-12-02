@@ -53,6 +53,10 @@ resolveLegacyLevelSetMaintenanceConfiguration(
         "resolved level-set equation.");
   }
 
+  // The carried boundary owns phase geometry. Its prescribed background
+  // distance uses the reconstruction against that boundary at acceptance.
+  if (installation->carried_material_interface) return std::nullopt;
+
   auto result =
       std::make_shared<ResolvedLevelSetMaintenanceCompatibilityConfiguration>();
   result->installation = std::move(installation);

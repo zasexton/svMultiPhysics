@@ -206,6 +206,9 @@ opt::OptionSchema<FreeSurfaceBoundary> makeFreeSurfaceBoundarySchema()
         .key("Small_cut_aggregation", &B::small_cut_aggregation, relaxedBool())
         .key("Carry_material_interface", &B::carry_material_interface, relaxedBool(),
              doc("transport the one-phase P1 interface and histories on a fixed triangular mesh"))
+        .key("Material_interface_displacement_tolerance", &B::material_interface_displacement_tolerance,
+             opt::RealCodec{.minimum = 0.0, .open_minimum = true},
+             doc("maximum stage position correction and time-step-scaled velocity mismatch in mesh length units"))
         .key("Small_cut_aggregation_maximum_root_path_length",
              opt::nestedMember(&B::small_cut_aggregation_guards, &Guards::maximum_root_path_length),
              opt::IntCodec{.minimum = 1})
@@ -1189,6 +1192,7 @@ std::string continuousInteriorPenaltyJson(
             << json::quote(freeSurfaceGeneratedInterfaceGeometryName(
                    boundary.generated_interface_geometry))
             << ",\"carry_material_interface\":" << json::boolean(boundary.carry_material_interface)
+            << ",\"material_interface_displacement_tolerance\":" << jsonReal(boundary.material_interface_displacement_tolerance)
             << ",\"geometry_tangent_policy\":"
             << json::quote(levelSetGeometryTangentPolicyName(
                    boundary.geometry_tangent_policy))
@@ -1594,6 +1598,7 @@ const std::vector<std::string>& unfitted_interface_spellings()
       "Generated_interface_domain_id",
       "Generated_interface_geometry",
       "Carry_material_interface",
+      "Material_interface_displacement_tolerance",
       "Geometry_tangent_policy",
       "Level_set_isovalue",
   };

@@ -2724,12 +2724,8 @@ LevelSetGeneratedInterfaceResult LevelSetGeneratedInterfaceLifecycle::build(
 
     const auto field = resolveLevelSetField(system, options);
     const auto& field_dofs = system.fieldDofHandler(field);
-    const auto n_field_dofs = static_cast<std::size_t>(field_dofs.getNumDofs());
     const auto offset = static_cast<std::size_t>(system.fieldDofOffset(field));
-    if (offset + n_field_dofs > solution.size()) {
-        throw std::invalid_argument(
-            "generated level-set interface received an incompatible system solution span");
-    }
+    const auto coefficients = levelSetFieldCoefficients(system, field, solution);
     const auto* entity_map = field_dofs.getEntityDofMap();
     if (entity_map == nullptr) {
         throw std::invalid_argument(
@@ -2862,7 +2858,6 @@ LevelSetGeneratedInterfaceResult LevelSetGeneratedInterfaceLifecycle::build(
         options.require_production_qualified_implicit_cut_backend);
 
     interfaces::LevelSetInterfaceDomain domain(request);
-    const auto coefficients = solution.subspan(offset, n_field_dofs);
     const auto evaluator = makeLevelSetCellEvaluator(system, field, solution);
     // Threads for the per-cell computation (FE/Core/DeterministicParallel.h):
     // results do not depend on their number.
@@ -2879,7 +2874,7 @@ LevelSetGeneratedInterfaceResult LevelSetGeneratedInterfaceLifecycle::build(
         cache_->cells.resize(static_cast<std::size_t>(mesh.numCells()));
         cache_->dof_to_cells =
             buildGeneratedInterfaceDofCellAdjacency(
-                mesh, field_dofs, n_field_dofs);
+                mesh, field_dofs, coefficients.size());
         // Built on first use: only an affected-cell neighborhood of at
         // least one layer reads it.
         cache_->cell_neighbors.clear();
