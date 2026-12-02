@@ -23,6 +23,7 @@ class PlanarMaterialFlowHistory
 {
   public:
     [[nodiscard]] FE::Real velocity(FE::GlobalIndex row, FE::LocalIndex component) const;
+    [[nodiscard]] FE::Real pressure(FE::GlobalIndex row) const;
     [[nodiscard]] std::optional<FE::Real>
     velocityRate(FE::GlobalIndex row, FE::LocalIndex component) const;
 

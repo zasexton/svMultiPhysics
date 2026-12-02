@@ -1,0 +1,179 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
+#include "Application/Core/PlanarMaterialResults.h"
+#include "Application/Core/ActiveDomainOutput.h"
+#include "Application/Core/SimulationBuilder.h"
+#include "FE/Assembly/MeshAccess.h"
+#include "FE/Dofs/EntityDofMap.h"
+#include "FE/Systems/FESystem.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <stdexcept>
+
+namespace application::core {
+using namespace svmp;
+using namespace svmp::FE;
+namespace flow = svmp::Physics::formulations::navier_stokes::free_surface;
+using Cut = interfaces::PlanarMaterialCut;
+using Fluid = flow::PlanarMaterialFlowDomain;
+
+namespace {
+double* nodalValues(Mesh& mesh, const std::string& name, std::size_t components)
+{
+    const auto field = prepareVtkPointField(mesh, name, components);
+    return static_cast<double*>(mesh.field_data(field));
+}
+
+std::vector<Real> phaseIndicators(const Cut& cut, const dofs::DofHandler& field,
+                                  const systems::CollectiveCommunicator& comm)
+{
+    const auto count = static_cast<std::size_t>(field.getNumDofs());
+    std::vector<std::size_t> wet, dry;
+    std::exception_ptr failure;
+    try {
+        for (const auto& region : cut.domain.volumeRegions()) {
+            if (!region.active()) continue;
+            auto& rows = region.side == geometry::CutIntegrationSide::Negative ? wet : dry;
+            const auto local = field.getCellDofs(region.parent_cell);
+            rows.insert(rows.end(), local.begin(), local.end());
+        }
+    } catch (...) { failure = std::current_exception(); }
+    systems::requireCollectivePhasePreparation(failure, comm, "material phase indicator support");
+    wet = systems::collectiveIndexUnion(std::move(wet), count, comm, "wet indicator rows");
+    dry = systems::collectiveIndexUnion(std::move(dry), count, comm, "dry indicator rows");
+    const auto iso = cut.domain.request().isovalue;
+    const auto representative = [iso](Real sign) {
+        const auto value = iso + sign;
+        return value != iso ? value : std::nextafter(iso, std::copysign(std::numeric_limits<Real>::infinity(), sign));
+    };
+    std::vector<Real> values(count, std::numeric_limits<Real>::quiet_NaN());
+    for (const auto row : wet) values[row] = representative(-1);
+    for (const auto row : dry) values[row] = std::isnan(values[row]) ? representative(1) : iso;
+    if (std::any_of(values.begin(), values.end(), [](Real v) { return !std::isfinite(v); }))
+        throw std::range_error("Carried phase membership is unrepresentable at a background vertex");
+    return values;
+}
+}
+
+level_set::PlanarMaterialSignedDistance updatePlanarMaterialDistance(
+    const SimulationComponents& sim, const Cut& cut, const Fluid& fluid)
+{
+    auto& system = *sim.fe_system;
+    auto& mesh = *sim.primary_mesh;
+    const systems::CollectiveCommunicator comm = systems::activeMeshCommunicator(system);
+    const auto& field = system.fieldDofHandler(fluid.level_set);
+    auto result = level_set::derivePlanarMaterialSignedDistance(cut, assembly::MeshAccess(mesh), field);
+    if (result.interface_segments == 0)
+        result.coefficients = phaseIndicators(cut, field, comm);
+    std::exception_ptr failure;
+    try {
+        auto* phi = nodalValues(mesh, system.fieldRecord(fluid.level_set).name, 1);
+        const auto* entities = field.getEntityDofMap();
+        if (!entities) throw std::logic_error("Carried distance requires vertex rows");
+        for (std::size_t i = 0; i < mesh.n_vertices(); ++i) {
+            const auto row = entities->getVertexDofs(static_cast<GlobalIndex>(i));
+            if (row.size() != 1) throw std::logic_error("Carried distance requires one row per vertex");
+            phi[i] = result.coefficients.at(row.front());
+        }
+        system.setPrescribedFieldCoefficients(fluid.level_set, result.coefficients);
+    } catch (...) { failure = std::current_exception(); }
+    systems::requireCollectivePhasePreparation(failure, comm, "publish accepted material distance");
+    return result;
+}
+
+void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut, const Fluid& fluid,
+                                const MeshIOOptions& options)
+{
+    auto& system = *sim.fe_system;
+    auto& background = *sim.primary_mesh;
+    const auto mesh_comm = systems::activeMeshCommunicator(system);
+    const systems::CollectiveCommunicator comm(mesh_comm);
+    const assembly::MeshAccess mesh(background);
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
+    const auto solution = flow::capturePlanarMaterialFlowHistory(system, *sim.time_history, fluid.velocity,
+                                                                 fluid.pressure, layout, cut);
+    const auto& velocity_name = system.fieldRecord(fluid.velocity).name;
+    const auto& pressure_name = system.fieldRecord(fluid.pressure).name;
+    std::vector<interfaces::PlanarMaterialTriangle> triangles;
+    std::exception_ptr failure;
+    try {
+        triangles = cut.mapP1Displacement(mesh, [](const auto&) { return interfaces::PlanarTriangleCoordinates{}; });
+        if (triangles.size() > static_cast<std::size_t>(std::numeric_limits<index_t>::max()) / 3)
+            throw std::length_error("Material visualization exceeds local mesh indices");
+    } catch (...) { failure = std::current_exception(); }
+    systems::requireCollectivePhasePreparation(failure, comm, "prepare material output triangles");
+    const std::array<std::uint64_t, 1> local_size{triangles.size()};
+    const auto counts = systems::collectiveGatherWords(local_size, comm, "material output cell counts");
+    const auto first = std::accumulate(counts.begin(), counts.begin() + comm.rank(), std::uint64_t{0});
+    Mesh output(mesh_comm);
+    try {
+        const auto count = triangles.size();
+        std::vector<real_t> points;
+        points.reserve(6 * count);
+        std::vector<index_t> nodes(3 * count);
+        std::iota(nodes.begin(), nodes.end(), index_t{0});
+        std::vector<offset_t> offsets(count + 1);
+        for (std::size_t i = 0; i < count; ++i) {
+            offsets[i + 1] = static_cast<offset_t>(3 * (i + 1));
+            for (const auto& x : triangles[i].departure) points.insert(points.end(), x.begin(), x.begin() + 2);
+        }
+        const CellShape triangle{CellFamily::Triangle, 3, 1};
+        output.base().build_from_arrays(2, std::move(points), std::move(offsets), std::move(nodes),
+                                        std::vector<CellShape>(count, triangle));
+        std::vector<svmp::gid_t> vertex_ids(3 * count), cell_ids(count);
+        std::iota(vertex_ids.begin(), vertex_ids.end(), static_cast<svmp::gid_t>(3 * first));
+        std::iota(cell_ids.begin(), cell_ids.end(), static_cast<svmp::gid_t>(first));
+        output.set_vertex_gids(std::move(vertex_ids));
+        output.set_cell_gids(std::move(cell_ids));
+        auto* velocity = nodalValues(output, velocity_name, 2);
+        auto* pressure = nodalValues(output, pressure_name, 1);
+        auto parents = output.attach_field(EntityKind::Volume, "BackgroundCellID", FieldScalarType::Int64, 1);
+        auto regions = output.attach_field(EntityKind::Volume, "MaterialRegionID", FieldScalarType::Int64, 1);
+        for (std::size_t t = 0; t < count; ++t) {
+            const auto& tri = triangles[t];
+            const auto& rows = layout.ownerVolumeRows(tri.source_parent_global_id, tri.source_region);
+            interfaces::PlanarTriangleCoordinates u{}, p{};
+            for (std::size_t i = 0; i < 3; ++i) {
+                u[i] = {solution.velocity(rows[i], 0), solution.velocity(rows[i], 1), 0};
+                p[i][0] = solution.pressure(rows[i]);
+            }
+            const auto vertex_u = tri.sourceP1VertexValues(u);
+            const auto vertex_p = tri.sourceP1VertexValues(p);
+            for (std::size_t i = 0; i < 3; ++i) {
+                std::copy_n(vertex_u[i].begin(), 2, velocity + 2 * (3 * t + i));
+                pressure[3 * t + i] = vertex_p[i][0];
+            }
+            output.base().field_data_as<std::int64_t>(parents)[t] = tri.source_parent_global_id;
+            output.base().field_data_as<std::int64_t>(regions)[t] = std::bit_cast<std::int64_t>(tri.source_region);
+        }
+        const auto phi_field = background.field_handle(EntityKind::Vertex, system.fieldRecord(fluid.level_set).name);
+        const auto* phi = background.base().field_data_as<double>(phi_field);
+        velocity = nodalValues(background, velocity_name, 2);
+        pressure = nodalValues(background, pressure_name, 1);
+        std::map<GlobalIndex, GlobalIndex> unique_rows;
+        for (GlobalIndex r = 0; r < layout.numRows(); ++r) {
+            const auto [it, fresh] = unique_rows.emplace(layout.key(r).vertex_global_id, r);
+            if (!fresh) it->second = INVALID_GLOBAL_INDEX;
+        }
+        const auto missing = std::numeric_limits<Real>::quiet_NaN();
+        for (GlobalIndex v = 0; v < mesh.numVertices(); ++v) {
+            const auto it = unique_rows.find(mesh.vertexGlobalId(v));
+            const bool wet = phi[v] <= cut.domain.request().isovalue &&
+                             it != unique_rows.end() && it->second != INVALID_GLOBAL_INDEX;
+            pressure[v] = wet ? solution.pressure(it->second) : missing;
+            for (LocalIndex d = 0; d < 2; ++d)
+                velocity[2*v+d] = wet ? solution.velocity(it->second, d) : missing;
+        }
+    } catch (...) { failure = std::current_exception(); }
+    systems::requireCollectivePhasePreparation(failure, comm, "evaluate material output fields");
+    output.save_parallel(options);
+}
+} // namespace application::core

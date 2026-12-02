@@ -22,6 +22,8 @@ class IMeshAccess;
 namespace application {
 namespace core {
 
+svmp::FieldHandle prepareVtkPointField(svmp::Mesh& mesh, const std::string& name, std::size_t components);
+
 // The owned cut-volume measures live in FE/LevelSet/LevelSetCutVolumeMeasures.h.
 using svmp::FE::level_set::CutVolumeMeasureSummary;
 using svmp::FE::level_set::collectCutVolumeMeasures;

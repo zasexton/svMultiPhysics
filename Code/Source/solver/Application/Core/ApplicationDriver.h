@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace svmp::FE::timestepping { enum class SchemeKind : std::uint8_t; }
+namespace svmp::FE::level_set { class LevelSetGeometryService; }
 
 class Parameters;
 
@@ -59,7 +60,9 @@ private:
   static void runTransient(SimulationComponents& sim, const Parameters& params, VtkTimeSeriesCollection* pvd);
   static void outputResults(const SimulationComponents& sim, const Parameters& params, int step,
                             double time, VtkTimeSeriesCollection* pvd,
-                            std::optional<svmp::FE::timestepping::SchemeKind> transient_scheme = std::nullopt);
+                            std::optional<svmp::FE::timestepping::SchemeKind> transient_scheme = std::nullopt,
+                            svmp::FE::level_set::LevelSetGeometryService* material_geometry = nullptr,
+                            bool material_distance_current = false);
 };
 
 } // namespace core

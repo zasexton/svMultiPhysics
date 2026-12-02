@@ -19,6 +19,7 @@ add_library(svapplication STATIC
   Core/LevelSetMaintenanceConfiguration.cpp
   Core/LevelSetMaintenanceTransactionConsensus.cpp
   Core/MeshCollection.cpp
+  Core/PlanarMaterialResults.cpp
   Core/SimulationBuilder.cpp
   Translators/MeshTranslator.cpp
   Translators/EquationTranslator.cpp

@@ -330,6 +330,11 @@ Real PlanarMaterialFlowHistory::velocity(GlobalIndex row, LocalIndex component) 
     return data_->coefficients[data_->velocityIndex(row, component)];
 }
 
+Real PlanarMaterialFlowHistory::pressure(GlobalIndex row) const
+{
+    return data_->coefficients[data_->velocityIndex(row, 0) + 2];
+}
+
 std::optional<Real> PlanarMaterialFlowHistory::velocityRate(GlobalIndex row, LocalIndex component) const
 {
     const auto i = data_->velocityIndex(row, component);

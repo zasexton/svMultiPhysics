@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -232,12 +233,10 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
       evaluate_free_surface_residual_work &&
       free_surface_boundary_energy_declaration.has_value();
   if (evaluate_free_surface_residual_work) {
-    free_surface_residual_work_scratch =
-        sim.backend->createVector(
-            sim.fe_system->dofHandler().getNumDofs());
-    if (!free_surface_residual_work_scratch) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Could not allocate the free-surface residual-work vector.");
+    if (!sim.fe_system->findAttachment<PlanarMaterialFlowDomain>()) {
+      free_surface_residual_work_scratch = sim.backend->createVector(sim.fe_system->dofHandler().getNumDofs());
+      if (!free_surface_residual_work_scratch)
+        throw std::runtime_error("[svMultiPhysics::Application] Could not allocate the free-surface residual-work vector.");
     }
   } else if (maximum_residual_work_declaration_count != 0u) {
     // Map entry R2.133; rank 0 prints it.
@@ -265,6 +264,14 @@ void EnergyParticipant::onCandidateStage(
 {
   const auto expected_size =
       sim.fe_system->dofHandler().getNumDofs();
+  if (sim.fe_system->findAttachment<PlanarMaterialFlowDomain>()) {
+    // The candidate owns a new permutation and partition even when the
+    // number of regional coefficients happens to match the previous step.
+    std::exception_ptr failure;
+    try { free_surface_residual_work_scratch = sim.backend->createVector(expected_size); }
+    catch (...) { failure = std::current_exception(); }
+    requireCollectivePhasePreparation(failure, active_comm, "create material stage residual vector");
+  }
   const bool local_stage_ready =
       observation.scheme ==
           svmp::FE::timestepping::SchemeKind::BackwardEuler &&

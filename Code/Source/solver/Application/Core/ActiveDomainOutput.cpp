@@ -166,6 +166,17 @@ WetVolumeMeasureSelection selectWetVolumeForDrift(
   return selection;
 }
 
+svmp::FieldHandle prepareVtkPointField(svmp::Mesh& mesh, const std::string& name, std::size_t components)
+{
+  if (mesh.has_field(svmp::EntityKind::Vertex, name)) {
+    const auto field = mesh.field_handle(svmp::EntityKind::Vertex, name);
+    if (mesh.field_type(field) == svmp::FieldScalarType::Float64 && mesh.field_components(field) == components)
+      return field;
+    mesh.remove_field(field);
+  }
+  return mesh.attach_field(svmp::EntityKind::Vertex, name, svmp::FieldScalarType::Float64, components);
+}
+
 std::size_t writeWetVolumeFractionField(
     svmp::Mesh& mesh,
     const std::string& field_name,

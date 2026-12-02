@@ -29,6 +29,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
+#include "Application/Core/PlanarMaterialResults.h"
 #include "FE/LevelSet/LevelSetCellEvaluator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseOperator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseArtifact.h"
@@ -6768,6 +6769,7 @@ struct VtkTimeSeriesCollection {
   struct Entry {
     double time{};
     std::string file{};
+    unsigned part{0};
   };
 
   std::filesystem::path pvd_path{};
@@ -6793,7 +6795,8 @@ void write_pvd_collection(const VtkTimeSeriesCollection& pvd)
 
   out << std::setprecision(16) << std::fixed;
   for (const auto& e : pvd.entries) {
-    out << "    <DataSet timestep=\"" << e.time << "\" group=\"\" part=\"0\" file=\"" << e.file << "\"/>\n";
+    out << "    <DataSet timestep=\"" << e.time << "\" group=\"\" part=\"" << e.part
+        << "\" file=\"" << e.file << "\"/>\n";
   }
 
   out << "  </Collection>\n";
@@ -7302,6 +7305,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
 
   namespace material_flow = svmp::Physics::formulations::navier_stokes::free_surface;
   const auto* carried_flow = sim.fe_system->findAttachment<material_flow::PlanarMaterialFlowDomain>();
+  const auto carried_equation = std::find_if(sim.resolved_level_set_equations_by_input_index.begin(),
+      sim.resolved_level_set_equations_by_input_index.end(),
+      [](const auto& equation) { return equation && equation->carried_material_interface; });
   const int num_steps = params.general_simulation_parameters.number_of_time_steps.value();
   if (num_steps < 1) {
     throw std::runtime_error("[svMultiPhysics::Application] runTransient() requires Number_of_time_steps >= 1.");
@@ -10095,7 +10101,20 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         h.time(),
         initial_wet_volume_by_key);
     auto vtk_start = std::chrono::steady_clock::now();
-    outputResults(sim, params, h.stepIndex(), h.time(), pvd, opts.scheme);
+    const bool redistance_carried = carried_flow && carried_equation != sim.resolved_level_set_equations_by_input_index.end() &&
+        svmp::FE::level_set::shouldApplyLevelSetInterfacePreservingRedistancing(
+            (*carried_equation)->equation_keys.transport.interface_preserving_redistancing, h.stepIndex());
+    if (redistance_carried) {
+      const auto source = cut_geometry->captureMaterialSource(carried_flow->domain_id);
+      const auto distance = updatePlanarMaterialDistance(sim, *source, *carried_flow);
+      svmp::FE::logRecord(svmp::FE::LogRecord("ApplicationDriver", "carried interface redistancing")
+          .diagnostic("carried_interface_redistancing").rootOnly().value("step", h.stepIndex())
+          .text("field", sim.fe_system->fieldRecord(carried_flow->level_set).name)
+          .value("interface_segments", distance.interface_segments).value("open_ends", distance.open_ends)
+          .value("trajectory_source_digest", source->trajectorySourceDigest()));
+    }
+    outputResults(sim, params, h.stepIndex(), h.time(), pvd, opts.scheme,
+                  carried_flow ? cut_geometry.get() : nullptr, redistance_carried);
     vtk_total_time += std::chrono::duration<double>(std::chrono::steady_clock::now() - vtk_start).count();
     if (svmp::MeshComm::world().rank() == 0) {
       for (const auto& pins : sim.fe_system->rootlessIslandPins()) {
@@ -10310,7 +10329,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
 
 void ApplicationDriver::outputResults(const SimulationComponents& sim, const Parameters& params, int step, double time,
                                       VtkTimeSeriesCollection* pvd,
-                                      std::optional<svmp::FE::timestepping::SchemeKind> transient_scheme)
+                                      std::optional<svmp::FE::timestepping::SchemeKind> transient_scheme,
+                                      svmp::FE::level_set::LevelSetGeometryService* material_geometry,
+                                      bool material_distance_current)
 {
   if (!params.general_simulation_parameters.save_results_to_vtk_format.defined() ||
       !params.general_simulation_parameters.save_results_to_vtk_format.value()) {
@@ -10370,6 +10391,16 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
   std::ostringstream fname;
   fname << prefix << "_" << std::setw(3) << std::setfill('0') << step << (mpi_parallel ? ".pvtu" : ".vtu");
   const auto out_path = out_dir / fname.str();
+  const auto* carried = sim.fe_system->findAttachment<
+      svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>();
+  std::filesystem::path material_path;
+  if (material_geometry && carried) {
+    const auto cut = material_geometry->captureMaterialSource(carried->domain_id);
+    if (!material_distance_current) (void)updatePlanarMaterialDistance(sim, *cut, *carried);
+    material_path = out_dir / (out_path.stem().string() + "_material" + out_path.extension().string());
+    writePlanarMaterialResults(sim, *cut, *carried, {.format=mpi_parallel ? "pvtu" : "vtu",
+        .path=material_path.string(), .kv={{"binary", "true"}, {"streaming", "true"}}});
+  }
   if (oopTraceEnabled() && is_root) {
     oopCout() << "[svMultiPhysics::Application] VTK output: begin step=" << step << " time=" << time
               << " file='" << out_path.string() << "'" << std::endl;
@@ -10393,14 +10424,7 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
   const auto& coords = mesh.X_ref();
 
   const auto ensure_point_field = [&](const std::string& name, std::size_t components) -> svmp::FieldHandle {
-    if (mesh.has_field(svmp::EntityKind::Vertex, name)) {
-      auto h = mesh.field_handle(svmp::EntityKind::Vertex, name);
-      if (mesh.field_type(h) == svmp::FieldScalarType::Float64 && mesh.field_components(h) == components) {
-        return h;
-      }
-      mesh.remove_field(h);
-    }
-    return mesh.attach_field(svmp::EntityKind::Vertex, name, svmp::FieldScalarType::Float64, components);
+    return prepareVtkPointField(mesh, name, components);
   };
 
   const double setup_seconds = secondsSince(setup_start);
@@ -10464,6 +10488,7 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
   };
 
   for (const auto field_id : output_fields) {
+    if (!material_path.empty() && (field_id == carried->velocity || field_id == carried->pressure)) continue;
     const auto& rec = sim.fe_system->fieldRecord(field_id);
     if (rec.scope != svmp::FE::systems::FieldScope::Global) {
       write_point_field(field_id, rec.name, state);
@@ -10607,8 +10632,12 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
         rel = out_path.filename();
       }
       const std::string rel_file = rel.generic_string();
-      if (pvd->entries.empty() || pvd->entries.back().file != rel_file) {
+      const auto material_file = (rel.parent_path() / material_path.filename()).generic_string();
+      if (pvd->entries.empty() || pvd->entries.back().file != (material_path.empty() ? rel_file : material_file)) {
         pvd->entries.push_back(VtkTimeSeriesCollection::Entry{time, rel_file});
+        if (!material_path.empty()) {
+          pvd->entries.push_back(VtkTimeSeriesCollection::Entry{time, material_file, 1});
+        }
       }
     }
   }
