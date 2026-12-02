@@ -1226,6 +1226,46 @@ TEST(NavierStokesLegacyBCs, StabilizationMethodKeySelectsTheBulkStabilization)
 #endif
 }
 
+TEST(NavierStokesLegacyBCs, StabilizationMethodKeySelectsDynamicSubgridScales)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+    GTEST_SKIP() << "Requires FE built with Mesh integration (FE_WITH_MESH=ON).";
+#else
+    // DynamicASGS selects the dynamic subgrid scales and the resolved input
+    // records the value; the refusal of other values names all three methods.
+    using svmp::Physics::formulations::navier_stokes::NavierStokesStabilization;
+    auto mesh = buildSingleTetraTwoWallMesh(76, 77, 78);
+    const auto resolve = [&](const std::string& method) {
+        svmp::Physics::EquationModuleInput input{};
+        input.equation_type = "fluid";
+        input.mesh_name = "single_tetra_stabilization";
+        input.mesh = mesh->local_mesh_ptr();
+        input.default_domain.params["Density"] = defined("1.0");
+        input.default_domain.params["Viscosity.model"] = defined("Constant");
+        input.default_domain.params["Viscosity.Value"] = defined("0.01");
+        input.equation_params["Stabilization_method"] = defined(method);
+        svmp::FE::systems::FESystem system(mesh);
+        auto resolved = svmp::Physics::options::resolveNavierStokesInput(input, system);
+        if (!resolved.one_phase.has_value()) {
+            throw std::runtime_error("Expected one-phase options");
+        }
+        return std::move(resolved.one_phase->options);
+    };
+    const auto dynamic = resolve("DynamicASGS");
+    EXPECT_EQ(dynamic.stabilization, NavierStokesStabilization::DynamicASGS);
+    EXPECT_TRUE(dynamic.enable_vms);
+    EXPECT_NE(dynamic.resolved_input_json.find("DynamicASGS"), std::string::npos);
+    try {
+        (void)resolve("DynamicSubscales");
+        ADD_FAILURE() << "an unknown stabilization method was accepted";
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        EXPECT_NE(message.find("Stabilization_method"), std::string::npos) << message;
+        EXPECT_NE(message.find("DynamicASGS"), std::string::npos) << message;
+    }
+#endif
+}
+
 TEST(NavierStokesLegacyBCs, WeakVelocityDirichletReadsPenaltyParameterAsTheNitscheGamma)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)

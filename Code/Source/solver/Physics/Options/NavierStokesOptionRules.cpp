@@ -40,6 +40,7 @@
 #include "FE/Systems/ALEBinding.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Spaces/ProductSpace.h"
+#include "FE/Spaces/SpaceFactory.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/VertexFieldInitialization.h"
@@ -1551,6 +1552,71 @@ NavierStokesPreflight preflightNavierStokes(
             "IncompressibleNavierStokesVMSModule::registerOn: stabilization_epsilon must be > 0 when VMS is enabled");
     }
 
+    // The dynamic subgrid scales: what the derivation covers (a fixed fitted
+    // mesh, one fluid, a constant viscosity, constant steps; the steps are the
+    // time loop's and refused there, the free surfaces below) and the field
+    // of the velocity subscale, a cell-wise discontinuous copy of the
+    // velocity space.
+    const auto refuseDynamicSubgridScales = [](const std::string& reason) {
+        throw std::invalid_argument(
+            "IncompressibleNavierStokesVMSModule::registerOn: the dynamic subgrid-scale stabilization "
+            "(DynamicASGS) " + reason);
+    };
+    std::optional<FE::systems::FieldSpec> subscale_spec;
+    std::optional<DynamicSubscaleDampingCoefficients> subscale_damping;
+    if (enable_vms &&
+        options.stabilization ==
+            svmp::Physics::formulations::navier_stokes::NavierStokesStabilization::DynamicASGS) {
+        if (options.enable_ale) {
+            refuseDynamicSubgridScales(
+                "is implemented on a fixed domain; ALE is refused (it needs the mesh-motion terms in both rate "
+                "rows and a geometric conservation law)");
+        }
+        if (options.viscosity_model != nullptr) {
+            refuseDynamicSubgridScales(
+                "needs a constant viscosity; a viscosity law is refused (its stress divergence and inverse "
+                "estimate are not verified)");
+        }
+        // The derivation covers strong (no-slip or prescribed) velocity values
+        // and periodic boundaries: a natural or weak velocity boundary leaves
+        // boundary traces of (v, -v) in the continuity and split rows.
+        const bool partial_strong_values =
+            std::any_of(options.velocity_dirichlet.begin(), options.velocity_dirichlet.end(), [&](const auto& bc) {
+                for (int d = 0; d < dim; ++d) {
+                    if (!bc.active_components[static_cast<std::size_t>(d)]) return true;
+                }
+                return false;
+            });
+        if (!options.traction_neumann.empty() || !options.traction_robin.empty() ||
+            !options.pressure_outflow.empty() || !options.coupled_outflow_rcr.empty() ||
+            !options.coupled_outflow_rcrcr.empty() || !options.velocity_dirichlet_weak.empty() ||
+            partial_strong_values) {
+            refuseDynamicSubgridScales(
+                "needs strong velocity values on the boundary (every component; or periodic boundaries); a "
+                "natural or weak velocity boundary (traction, outflow, resistance, weak Dirichlet, a partial "
+                "strong condition) is refused: its traces make the continuity and split rows see the subscale, "
+                "which the derivation does not cover");
+        }
+        const auto* product = dynamic_cast<const FE::spaces::ProductSpace*>(velocity_space.get());
+        const auto* base = product != nullptr ? product->base_space().get() : nullptr;
+        if (base == nullptr || base->space_type() != FE::spaces::SpaceType::H1 || base->is_variable_order() ||
+            product->value_dimension() != dim) {
+            refuseDynamicSubgridScales("needs a vector Lagrange velocity space (an H1 product space) of one degree");
+        }
+        subscale_damping = dynamicSubscaleDampingCoefficients(base->element_type(), base->polynomial_order());
+        if (!subscale_damping) {
+            refuseDynamicSubgridScales(
+                "has no derived damping constant for a velocity of degree " +
+                std::to_string(base->polynomial_order()) +
+                " on this cell (Triangle3, Quad4, Tetra4 and Hex8 cells of degree 1 or 2 are derived)");
+        }
+        FE::systems::FieldSpec z;
+        z.name = options.velocity_field_name + "_subscale";
+        z.space = FE::spaces::Space(FE::spaces::SpaceType::L2, base->element_type(), base->polynomial_order(), dim);
+        z.components = dim;
+        subscale_spec = std::move(z);
+    }
+
     FE::systems::FieldSpec u_spec;
     u_spec.name = options.velocity_field_name;
     u_spec.space = velocity_space;
@@ -1990,6 +2056,24 @@ NavierStokesPreflight preflightNavierStokes(
             "IncompressibleNavierStokesVMSModule::registerOn: the continuous interior penalty stabilization is "
             "implemented on fitted meshes; a cut active domain needs the interior facets of its active mesh");
     }
+    // The dynamic subgrid scales on fitted meshes with one fluid only.
+    if (subscale_spec) {
+        for (const auto& boundary : effective_free_surfaces) {
+            if (boundary.role == FreeSurfaceBoundaryRole::InternalMaterialInterfaceVolume) {
+                refuseDynamicSubgridScales("is implemented for one fluid; a two-fluid material interface is refused");
+            }
+        }
+        if (active_boundary_index.has_value()) {
+            refuseDynamicSubgridScales(
+                "is implemented on fitted meshes; a cut active domain is refused (slivers break the inverse "
+                "estimate of the damping and the conditioning of the subscale mass)");
+        }
+        for (const auto& boundary : effective_free_surfaces) {
+            if (isUnfittedLevelSet(boundary)) {
+                refuseDynamicSubgridScales("is implemented on fitted meshes; a cut free surface is refused");
+            }
+        }
+    }
     if (active_boundary_index.has_value()) {
         const auto index = *active_boundary_index;
         const auto& boundary = effective_free_surfaces[index];
@@ -2024,6 +2108,8 @@ NavierStokesPreflight preflightNavierStokes(
         .required_nitsche_routes = std::move(required_nitsche_routes),
         .fitted_normal_boundaries = std::move(fitted_normal_boundaries),
         .has_exterior_free_surface = has_exterior_free_surface,
+        .subscale_spec = std::move(subscale_spec),
+        .subscale_damping = subscale_damping,
     };
 }
 

@@ -11,7 +11,9 @@
 
 #include "NavierStokesManufacturedSolution.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "Physics/Materials/Fluid/CarreauYasudaViscosity.h"
 
+#include "FE/Analysis/RowConsistencyHarness.h"
 #include "FE/Assembly/AssemblyContext.h"
 #include "FE/Assembly/FunctionalAssembler.h"
 #include "FE/Assembly/GlobalSystemView.h"
@@ -21,6 +23,7 @@
 #include "FE/Forms/JIT/JITKernelWrapper.h"
 #include "FE/Forms/MixedBlockKernelSet.h"
 #include "FE/Forms/MonolithicCellKernel.h"
+#include "FE/Forms/Vocabulary.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
@@ -28,15 +31,23 @@
 #include "FE/Systems/TimeIntegrator.h"
 #include "FE/Systems/TimeSeries.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/TimeStepping/OverlappingFieldInitialization.h"
+#include "FE/TimeStepping/StepController.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/TimeLoop.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
+#include "FE/TimeStepping/VSVO_BDF_Controller.h"
 #include "Mesh/Mesh.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -44,6 +55,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -227,12 +239,80 @@ struct Result {
     ErrorNorms error;
     ns_mms::SpatialPressureCheck spatial;
     double temporal_peak, late_temporal_peak;
+    // The generalized-alpha pressure unknown is the stage value; the endpoint
+    // value is recovered from it after each accepted step.
+    double endpoint_pressure_l2{};
+    int newton_iterations{};
+    FE::timestepping::OverlapInitializationReport start{};   // when the run initialized the overlap
+    std::vector<ns_mms::Vector> nodal_velocity{};   // endpoint, by vertex
+    std::vector<double> nodal_pressure{};           // stage, by vertex
 };
 
-Result solve(int n, int steps, bool monitor_pressure = false, const Stabilization& stabilization = {})
+/// The compiled residual and tangent of every cell block of @p op (a fused
+/// kernel's blocks, a mixed block set's blocks, or a single kernel).
+void expectCompiledDispatch(const FE::systems::FESystem& system, const std::string& op)
 {
-    const double dt = final_time / steps;
-    SCOPED_TRACE(::testing::Message() << "N=" << n << ", dt=" << dt);
+    using namespace FE::forms;
+    int checked = 0;
+    const auto expect = [&](const std::shared_ptr<FE::assembly::AssemblyKernel>& kernel, bool residual,
+                            bool tangent) {
+        ASSERT_NE(kernel, nullptr);
+        const auto* wrapper = dynamic_cast<const jit::JITKernelWrapper*>(kernel.get());
+        ASSERT_NE(wrapper, nullptr) << kernel->name();
+        ++checked;
+        if (residual) {
+            EXPECT_TRUE(wrapper->hasCompiledResidualDispatch(IntegralDomain::Cell, -1))
+                << op << ": residual interpreted in " << wrapper->name();
+        }
+        if (tangent) {
+            EXPECT_TRUE(wrapper->hasCompiledTangentDispatch(IntegralDomain::Cell, -1))
+                << op << ": tangent interpreted in " << wrapper->name();
+        }
+    };
+    const auto& cells = system.operatorDefinition(op).cells;
+    ASSERT_FALSE(cells.empty()) << op;
+    for (const auto& term : cells) {
+        if (const auto* fused = dynamic_cast<const MonolithicCellKernel*>(term.kernel.get())) {
+            for (std::size_t b = 0; b < fused->numBlocks(); ++b) {
+                const auto& block = fused->blockSpec(b);
+                if (block.fallback_kernel && (block.want_vector || block.want_matrix)) {
+                    expect(block.fallback_kernel, block.want_vector, block.want_matrix);
+                }
+            }
+        } else if (const auto* mixed = dynamic_cast<const MixedBlockKernelSet*>(term.kernel.get())) {
+            for (std::size_t b = 0; b < mixed->numBlocks(); ++b) {
+                const auto& block = mixed->blockSpec(b);
+                if (block.fallback_kernel && (block.want_vector || block.want_matrix)) {
+                    expect(block.fallback_kernel, block.want_vector, block.want_matrix);
+                }
+            }
+        } else {
+            expect(term.kernel, true, true);
+        }
+    }
+    EXPECT_GT(checked, 0) << op;
+}
+
+struct ManufacturedRun {
+    int n{12};
+    int steps{25};
+    double end_time{final_time};
+    bool monitor_pressure{false};
+    Stabilization stabilization{};
+    bool initialize_overlap{true};   // when the system declares an overlap
+    bool zero_interior{false};       // data: zero inside, the wall values from the strong conditions
+    double start_time{0.0};   // the run covers [start_time, start_time + end_time]
+};
+
+Result solve(const ManufacturedRun& run)
+{
+    const int n = run.n;
+    const int steps = run.steps;
+    const double end_time = run.end_time;
+    const auto& stabilization = run.stabilization;
+    const bool monitor_pressure = run.monitor_pressure;
+    const double dt = end_time / steps;
+    SCOPED_TRACE(::testing::Message() << "N=" << n << ", dt=" << dt << ", T=" << end_time);
     const auto mesh = makeSquare(n);
     FE::systems::FESystem system(mesh);
     installFluid(system, stabilization);
@@ -248,21 +328,32 @@ Result solve(int n, int steps, bool monitor_pressure = false, const Stabilizatio
     history.ensureSecondOrderState(*factory);
     history.uDot().zero();
     history.u().zero();
-    for (std::size_t v = 0; v < dofs.size(); ++v) {
+    const double t0 = run.start_time;
+    for (std::size_t v = 0; v < dofs.size() && !run.zero_interior; ++v) {
         const auto x = mesh->get_vertex_coords(v);
-        const auto u = ns_mms::velocity(x[0], x[1], 0.0);
-        const auto rate = ns_mms::velocityRate(x[0], x[1], 0.0);
+        const auto u = ns_mms::velocity(x[0], x[1], t0);
+        const auto rate = ns_mms::velocityRate(x[0], x[1], t0);
         const auto& d = dofs[v];
         history.uSpan()[d.ux] = u[0];
         history.uSpan()[d.uy] = u[1];
-        history.uSpan()[d.p] = ns_mms::pressure(x[0], x[1], 0.0);
+        history.uSpan()[d.p] = ns_mms::pressure(x[0], x[1], t0);
         history.uDotSpan()[d.ux] = rate[0];
         history.uDotSpan()[d.uy] = rate[1];
     }
+    history.setTime(t0);
     for (int k = 1; k <= history.historyDepth(); ++k) {
         history.uPrevK(k).copyFrom(history.u());
     }
     history.primeDtHistory(dt);
+    // A subscale that copies the velocity space makes the combined mass
+    // singular: the overlapping-field initialization makes the state, the
+    // split, the multiplier and the carried rates consistent before the first
+    // step.  At t = 0 the data (u = (1, 0), z = 0, p = 0, zero rates and
+    // load) are at rest and come back unchanged.
+    ts::OverlapInitializationReport start{};
+    if (run.initialize_overlap && ts::findOverlappingFields(system) != nullptr) {
+        start = ts::initializeOverlappingFields(system, *factory, *linear, history, {.time = t0});
+    }
 
     const auto ga = ts::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
     auto integrator = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
@@ -272,7 +363,8 @@ Result solve(int n, int steps, bool monitor_pressure = false, const Stabilizatio
     ts::TimeLoopOptions options;
     options.scheme = ts::SchemeKind::GeneralizedAlpha;
     options.generalized_alpha_rho_inf = rho_inf;
-    options.t_end = final_time;
+    options.t0 = t0;
+    options.t_end = t0 + end_time;
     options.dt = dt;
     options.max_steps = steps;
     options.newton.residual_op = options.newton.jacobian_op = "equations";
@@ -290,27 +382,44 @@ Result solve(int n, int steps, bool monitor_pressure = false, const Stabilizatio
             stage_pressure[v] = state[dofs[v].p];
         }
     };
+    int newton_iterations = 0;
+    callbacks.on_nonlinear_done = [&](const ts::TimeHistory&, const ts::NewtonReport& newton) {
+        newton_iterations += newton.iterations;
+    };
     if (monitor_pressure) {
         callbacks.on_step_accepted = [&](const ts::TimeHistory&) {
-            pressure_history.observe(*mesh, stage_pressure, stage_time, final_time);
+            pressure_history.observe(*mesh, stage_pressure, stage_time, t0 + end_time);
         };
     }
     const auto report = ts::TimeLoop(options).run(transient, *factory, *linear, history, callbacks);
     if (!report.success || report.steps_taken != steps) {
         throw std::runtime_error("Incomplete manufactured solution run: " + report.message);
     }
-    EXPECT_NEAR(report.final_time, final_time, 1e-12);
-    EXPECT_NEAR(stage_time, final_time - (1.0 - ga.alpha_f) * dt, 1e-12);
+    EXPECT_NEAR(report.final_time, t0 + end_time, 1e-12);
+    EXPECT_NEAR(stage_time, t0 + end_time - (1.0 - ga.alpha_f) * dt, 1e-12);
     expectCompiled(system);
+    if (stabilization.method == ns::NavierStokesStabilization::DynamicASGS) {
+        expectCompiledDispatch(system, "equations");
+    }
 
     const auto endpoint = history.uPrevSpan();
     std::vector<ns_mms::Vector> velocity;
+    std::vector<double> endpoint_pressure;
     for (const auto& d : dofs) {
         velocity.push_back({endpoint[d.ux], endpoint[d.uy]});
+        endpoint_pressure.push_back(endpoint[d.p]);
     }
     auto error = ns_mms::measureErrors(*mesh, velocity, stage_pressure, report.final_time, stage_time);
     const auto spatial = ns_mms::checkPressure(error.nodal_pressure_error, stage_pressure, n);
-    return {std::move(error), spatial, pressure_history.peak, pressure_history.late_peak};
+    const auto endpoint_error =
+        ns_mms::measureErrors(*mesh, velocity, endpoint_pressure, report.final_time, report.final_time);
+    return {std::move(error), spatial, pressure_history.peak, pressure_history.late_peak,
+            endpoint_error.pressure_l2, newton_iterations, start, std::move(velocity), stage_pressure};
+}
+
+Result solve(int n, int steps, bool monitor_pressure = false, const Stabilization& stabilization = {})
+{
+    return solve(ManufacturedRun{.n = n, .steps = steps, .monitor_pressure = monitor_pressure, .stabilization = stabilization});
 }
 
 using FourNorms = std::array<double, 4>;
@@ -1016,6 +1125,1291 @@ TEST(NavierStokesVMSManufactured, DISABLED_ContinuousInteriorPenaltyCoefficientS
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic subgrid scales (Stabilization_method = DynamicASGS)
+// ---------------------------------------------------------------------------
+
+const Stabilization dynamic_subscales{.method = ns::NavierStokesStabilization::DynamicASGS};
+
+void printSubscaleRow(const char* kind, double dt, double end_time, const Result& result)
+{
+    std::cout << std::setprecision(10) << kind << " dt=" << dt << " T=" << end_time
+              << " velocity_L2=" << result.error.velocity_l2 << " velocity_H1=" << result.error.velocity_h1
+              << " stage_pressure_L2=" << result.error.pressure_l2
+              << " endpoint_pressure_L2=" << result.endpoint_pressure_l2
+              << " divergence_L2=" << result.error.divergence_l2 << " newton=" << result.newton_iterations << '\n';
+}
+
+// The owner's small-step gate (phase 3 (b)): the residual VMS tau_M holds
+// 4 ct_m^2/dt^2, so at fixed h its pressure control fades as dt -> 0 (spec
+// section 3: e_u 0.2035, e_p 0.3793 at dt = 1e-4).  The dynamic subscale's
+// damping holds no time step and its history keeps the pressure control: at
+// dt = 1e-4 the errors stay within twice the operator with tau free of the
+// time step (0.0083 / 0.0045), and they settle as dt -> 0 (dt = 1e-4 against
+// 1e-5 at the matched time 0.025).  The default VMS fails the same gate.
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesAccuracyDoesNotDegradeAtSmallSteps)
+{
+    constexpr int n = 12;
+    constexpr double matched_time = 0.025;
+    for (const int steps : {25, 250}) {
+        printSubscaleRow("dasgs", final_time / steps, final_time,
+                         solve(ManufacturedRun{.n = n, .steps = steps, .stabilization = dynamic_subscales}));
+    }
+    const auto small = solve(ManufacturedRun{.n = n, .steps = 2500, .stabilization = dynamic_subscales});
+    printSubscaleRow("dasgs", final_time / 2500, final_time, small);
+    EXPECT_LE(small.error.velocity_l2, 0.0166);
+    EXPECT_LE(small.error.pressure_l2, 0.0090);
+
+    const auto matched = solve(ManufacturedRun{.n = n, .steps = 250, .end_time = matched_time,
+                                               .stabilization = dynamic_subscales});
+    const auto smaller = solve(ManufacturedRun{.n = n, .steps = 2500, .end_time = matched_time,
+                                               .stabilization = dynamic_subscales});
+    printSubscaleRow("dasgs", matched_time / 250, matched_time, matched);
+    printSubscaleRow("dasgs", matched_time / 2500, matched_time, smaller);
+    EXPECT_LE(std::abs(smaller.error.velocity_l2 / matched.error.velocity_l2 - 1.0), 0.25);
+    EXPECT_LE(std::abs(smaller.error.pressure_l2 / matched.error.pressure_l2 - 1.0), 0.25);
+
+    const auto vms = solve(ManufacturedRun{.n = n, .steps = 2500});
+    printSubscaleRow("vms", final_time / 2500, final_time, vms);
+    EXPECT_TRUE(vms.error.velocity_l2 > 0.0166 || vms.error.pressure_l2 > 0.0090)
+        << "the default VMS passes the small-step gate it is known to fail";
+}
+
+/// A DynamicASGS system on the unit square (Tri3 cells of degree @p order,
+/// equal-order pressure) with the additive terms of its bulk residual
+/// installed as term operators of the row-wise consistency harness.
+struct SubscaleModel {
+    std::shared_ptr<Mesh> mesh;
+    std::unique_ptr<FE::systems::FESystem> system;
+    std::shared_ptr<FE::spaces::FunctionSpace> scalar;
+    std::shared_ptr<FE::spaces::ProductSpace> velocity;
+    FE::FieldId u{FE::INVALID_FIELD_ID}, p{FE::INVALID_FIELD_ID}, z{FE::INVALID_FIELD_ID};
+    std::vector<FE::systems::OperatorTag> terms;
+    std::size_t n{0};
+};
+
+struct SubscaleSetup {
+    int cells{4};
+    int order{1};
+    double rho{1.0};
+    double mu{0.01};
+    std::array<FE::forms::FormExpr, 2> force{};   // body acceleration
+    std::array<FE::forms::FormExpr, 2> wall{};    // strong velocity values on the boundary
+};
+
+std::unique_ptr<SubscaleModel> buildSubscaleModel(const SubscaleSetup& setup)
+{
+    using namespace FE::forms;
+    auto m = std::make_unique<SubscaleModel>();
+    m->mesh = makeSquare(setup.cells);
+    m->system = std::make_unique<FE::systems::FESystem>(m->mesh);
+    m->scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, setup.order);
+    m->velocity = std::make_shared<FE::spaces::ProductSpace>(m->scalar, 2);
+    ns::IncompressibleNavierStokesVMSOptions options;
+    options.density = setup.rho;
+    options.viscosity = setup.mu;
+    options.enable_convection = true;
+    options.enable_vms = true;
+    options.stabilization = ns::NavierStokesStabilization::DynamicASGS;
+    options.jit_policy.enable = true;
+    options.jit_policy.enable_was_explicitly_set = true;
+    options.has_body_force_spacetime = true;
+    options.body_force_spacetime = {setup.force[0], setup.force[1], 0.0};
+    options.velocity_dirichlet = {{.boundary_marker = boundary_marker, .value = {setup.wall[0], setup.wall[1], 0.0}}};
+    options.node_pressure_constraints.id_type = ns::IncompressibleNavierStokesVMSOptions::
+        NodePressureConstraintIdType::LocalVertexId;
+    options.node_pressure_constraints.values = {{.node_id = 0, .pressure = 0.0}};
+    ns::IncompressibleNavierStokesVMSModule(m->velocity, m->scalar, options).registerOn(*m->system);
+
+    auto& system = *m->system;
+    m->u = system.findFieldByName("u");
+    m->p = system.findFieldByName("p");
+    m->z = system.findFieldByName("u_subscale");
+    if (m->z == FE::INVALID_FIELD_ID) {
+        throw std::runtime_error("DynamicASGS registered no subscale field 'u_subscale'");
+    }
+    // The terms of the residual the module installed, from the same integrands.
+    const auto& z_space = *system.fieldRecord(m->z).space;
+    const auto u = StateField(m->u, *m->velocity, "u");
+    const auto v = TestField(m->u, *m->velocity, "v");
+    const auto p = StateField(m->p, *m->scalar, "p");
+    const auto q = TestField(m->p, *m->scalar, "q");
+    const auto z = StateField(m->z, z_space, "u_subscale");
+    const auto w = TestField(m->z, z_space, "w");
+    const auto rho = FormExpr::constant(setup.rho);
+    const auto mu = FormExpr::constant(setup.mu);
+    const auto f = FormExpr::asVector({setup.force[0], setup.force[1]});
+    const auto damping = ns::dynamicSubscaleDampingCoefficients(FE::ElementType::Triangle3, setup.order);
+    const auto r = ns::navierStokesVMSIntegrands(
+        {u, p, v, q, rho, mu, f, 2},
+        {.stabilization = ns::NavierStokesStabilization::DynamicASGS,
+         .dynamic_subscale = {.z = z, .w = w, .damping = damping.value()}});
+    // Additive terms, split finer than the integrands where the pieces of one
+    // integrand cancel pointwise on the exact solution: the divergence by
+    // component and the strong residual of the subscale row by operator.
+    const auto half = FormExpr::constant(0.5);
+    const auto& closure = r.dynamic_subscale.value();
+    std::vector<FormExpr> terms{
+        (rho * inner(dt(u), v)).dx(),
+        r.convection.dx(),
+        (FormExpr::constant(2.0) * mu * inner(symgrad(u), symgrad(v))).dx(),
+        r.pressure.dx(),
+        r.forcing.dx(),
+        (q * component(grad(u), 0, 0)).dx(),
+        (q * component(grad(u), 1, 1)).dx(),
+        closure.coarse_rate,
+        closure.coarse_correction.at(0),
+        closure.coarse_correction.at(1),
+        closure.subscale_resolved_rate,
+        closure.subscale_rate,
+        inner(rho * (advect(u, u) + half * div(u) * u), w).dx(),
+        inner(-div(FormExpr::constant(2.0) * mu * symgrad(u)), w).dx(),
+        inner(grad(p), w).dx(),
+        inner(-rho * f, w).dx(),
+        closure.subscale_damping};
+    m->terms = FE::analysis::installTermOperators(system, "dasgs_term", terms);
+    system.setup();
+    m->n = static_cast<std::size_t>(system.dofHandler().getNumDofs());
+    return m;
+}
+
+/// Values of exact fields at the DOFs of the velocity and pressure (by
+/// interpolation on each cell); the subscale is zero.
+using PointValue = std::function<std::array<double, 2>(double x, double y, double t)>;
+using PointScalar = std::function<double(double x, double y, double t)>;
+
+void interpolateFields(const SubscaleModel& m, double t, const PointValue& velocity, const PointScalar& pressure,
+                       std::span<FE::Real> dofs)
+{
+    std::fill(dofs.begin(), dofs.end(), 0.0);
+    using Point = FE::spaces::FunctionSpace::Value;
+    const auto& base = m.mesh->base();
+    std::vector<FE::Real> local;
+    for (index_t cell = 0; cell < static_cast<index_t>(base.n_cells()); ++cell) {
+        const auto* vertices = base.cell_vertices_span(cell).first;
+        const auto a = m.mesh->get_vertex_coords(vertices[0]);
+        const auto b = m.mesh->get_vertex_coords(vertices[1]);
+        const auto c = m.mesh->get_vertex_coords(vertices[2]);
+        const auto at = [&](const Point& xi) {
+            return std::array<double, 2>{a[0] + xi[0] * (b[0] - a[0]) + xi[1] * (c[0] - a[0]),
+                                         a[1] + xi[0] * (b[1] - a[1]) + xi[1] * (c[1] - a[1])};
+        };
+        m.velocity->interpolate([&](const Point& xi) {
+            const auto x = at(xi);
+            const auto value = velocity(x[0], x[1], t);
+            return Point{value[0], value[1], 0.0};
+        }, local);
+        auto cell_dofs = m.system->fieldDofHandler(m.u).getCellDofs(cell);
+        auto offset = m.system->fieldDofOffset(m.u);
+        for (std::size_t i = 0; i < local.size(); ++i) dofs[offset + cell_dofs[i]] = local[i];
+        m.scalar->interpolate([&](const Point& xi) {
+            const auto x = at(xi);
+            return Point{pressure(x[0], x[1], t), 0.0, 0.0};
+        }, local);
+        cell_dofs = m.system->fieldDofHandler(m.p).getCellDofs(cell);
+        offset = m.system->fieldDofOffset(m.p);
+        for (std::size_t i = 0; i < local.size(); ++i) dofs[offset + cell_dofs[i]] = local[i];
+    }
+}
+
+FE::analysis::RowConsistencyReport checkSubscaleRows(SubscaleModel& m, const FE::analysis::ExactDiscreteTrajectory& exact,
+                                                     ts::SchemeKind scheme, double k)
+{
+    ts::TimeLoopOptions loop;
+    loop.scheme = scheme;
+    loop.dt = k;
+    loop.generalized_alpha_rho_inf = rho_inf;
+    const auto step = ts::stepIntegrationForStep(loop, 1, k, k);
+    FE::systems::TransientSystem transient(*m.system, step.integrator);
+    FE::analysis::ConsistencyStep consistency;
+    consistency.step_start_time = 0.35;
+    consistency.step = k;
+    consistency.previous_steps = {k, k};
+    consistency.stage_map = step.stage_map;
+    FE::analysis::RowConsistencyOptions options;
+    options.residual_operator = "equations";
+    options.term_operators = m.terms;
+    return FE::analysis::checkRowConsistency(transient, exact, consistency, options);
+}
+
+void printRowReport(const std::string& label, const FE::analysis::RowConsistencyReport& report)
+{
+    std::cout << std::setprecision(3) << "rows " << label << " max_scaled=" << report.max_scaled_residual
+              << " term_sum_defect=" << report.term_sum_defect;
+    for (const auto& field : report.fields) {
+        std::cout << ' ' << field.name << "=" << field.max_scaled_residual << " (checked " << field.checked_rows
+                  << ", without scale " << field.rows_without_scale << ")";
+    }
+    std::cout << '\n';
+    for (const auto& field : report.fields) {
+        std::cout << "  worst " << field.name << " row " << field.worst_row << " residual " << field.worst_residual
+                  << " scale " << field.worst_scale << '\n';
+    }
+}
+
+// Phase 3 (a): u = (s0 y + e x + kappa x y + s2 y^2, b0 + b1 t - e y -
+// kappa y^2 / 2), p = (c0 + c1 t) x and z = 0 solve the equations with the
+// matching load; linear in t, they are exact for BDF2 and the carried-rate
+// generalized-alpha step.  Every row of the installed operator (velocity,
+// pressure and subscale rows) vanishes to round off, at a large and a small
+// step.  Cases: the plain shear of the gate (e = kappa = s2 = 0; its
+// continuity terms vanish one by one, so the pressure rows hold no term and
+// are reported, not scaled), a strained shear (e != 0) and a quadratic shear
+// (degree-2 velocity, D u = (2 mu s2, -mu kappa) exercises the stress
+// divergence of the subscale row; kappa makes the divergence terms vary, so
+// that they do not vanish against the zero-mean vertex functions of degree 2).
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesRowsVanishOnARepresentableSolution)
+{
+    using FE::forms::FormExpr;
+    constexpr double s0 = 0.7, b0 = 0.3, b1 = -0.4, c0 = 0.25, c1 = 0.6, rho = 1.3, mu = 0.02;
+    const auto x = FE::forms::component(FE::forms::x(), 0);
+    const auto y = FE::forms::component(FE::forms::x(), 1);
+    const auto t = FE::forms::t();
+    const auto c = [](double value) { return FormExpr::constant(value); };
+    struct Case {
+        const char* name;
+        int order;
+        double strain;
+        double bend;
+        double shear;
+    };
+    for (const Case& shape : {Case{"plain_shear", 1, 0.0, 0.0, 0.0}, Case{"strained_shear", 1, 0.45, 0.0, 0.0},
+                              Case{"quadratic_shear", 2, 0.45, 0.35, 0.5}}) {
+        const double e = shape.strain, kappa = shape.bend, s2 = shape.shear;
+        SCOPED_TRACE(shape.name);
+        SubscaleSetup setup{.order = shape.order, .rho = rho, .mu = mu};
+        const auto lateral = c(b0) + c(b1) * t - c(e) * y - c(0.5 * kappa) * y * y;
+        const auto stream = c(s0) * y + c(e) * x + c(kappa) * x * y + c(s2) * y * y;
+        setup.force = {stream * (c(e) + c(kappa) * y) + lateral * (c(s0) + c(kappa) * x + c(2.0 * s2) * y) -
+                           c(2.0 * s2 * mu / rho) + (c(c0) + c(c1) * t) / c(rho),
+                       c(b1) - (c(e) + c(kappa) * y) * lateral + c(kappa * mu / rho)};
+        setup.wall = {stream, lateral};
+        auto m = buildSubscaleModel(setup);
+        FE::analysis::ExactDiscreteTrajectory exact;
+        const auto* model = m.get();
+        exact.state = [model, e, kappa, s2](double time, std::span<FE::Real> dofs) {
+            interpolateFields(*model, time,
+                [e, kappa, s2](double px, double py, double tt) {
+                    return std::array<double, 2>{s0 * py + e * px + kappa * px * py + s2 * py * py,
+                                                 b0 + b1 * tt - e * py - 0.5 * kappa * py * py};
+                },
+                [](double px, double, double tt) { return (c0 + c1 * tt) * px; }, dofs);
+        };
+        exact.rate = [model](double time, std::span<FE::Real> dofs) {
+            interpolateFields(*model, time,
+                [](double, double, double) { return std::array<double, 2>{0.0, b1}; },
+                [](double px, double, double) { return c1 * px; }, dofs);
+        };
+        for (const auto scheme : {ts::SchemeKind::BDF2, ts::SchemeKind::GeneralizedAlpha}) {
+            for (const double k : {0.1, 1e-4}) {
+                const auto report = checkSubscaleRows(*m, exact, scheme, k);
+                const std::string label = std::string(shape.name) + ' ' +
+                                          (scheme == ts::SchemeKind::BDF2 ? "bdf2" : "ga") + " k=" +
+                                          std::to_string(k);
+                printRowReport(label, report);
+                // The row scale sums absolute element contributions.  Degree-2
+                // vertex functions have zero mean, so on those rows the terms
+                // cancel inside each element and the scale falls below the
+                // size of the pointwise products: the pressure and subscale
+                // rows of degree 2 hold 1e-12 (their round-off measured
+                // 2.8e-13; a missing D u leaves O(1)), every other row 100 eps.
+                constexpr double eps100 = 100.0 * std::numeric_limits<double>::epsilon();
+                EXPECT_LE(report.term_sum_defect, shape.order == 1 ? eps100 : 1e-12) << label;
+                ASSERT_EQ(report.fields.size(), 3u);
+                for (const auto& field : report.fields) {
+                    EXPECT_GT(field.checked_rows, 0) << label << ' ' << field.name;
+                    if (field.field == m->p && e == 0.0) {
+                        // No continuity term is nonzero: the rows are round-off sums of zeros.
+                        double worst = 0.0;
+                        for (auto row = field.first_row; row < field.first_row + field.rows; ++row) {
+                            worst = std::max(worst, std::abs(report.residual[static_cast<std::size_t>(row)]));
+                        }
+                        std::cout << "rows " << label << " p (no nonzero term) max |r| = " << worst << '\n';
+                        EXPECT_LE(worst, 1e-15) << label;
+                        continue;
+                    }
+                    const double tolerance = shape.order == 2 && field.field != m->u ? 1e-12 : eps100;
+                    EXPECT_LE(field.max_scaled_residual, tolerance) << label << ' ' << field.name;
+                }
+            }
+        }
+    }
+}
+
+// Phase 3 (e): a discrete steady state of the DynamicASGS rows with a nonzero
+// steady subscale (beta z = -Pi R_steady), inserted into every history slot
+// with zero rates, solves the time-discrete rows at every step: dt = 1e-6 to
+// 1e-2, BDF2 and generalized alpha.
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesKeepASteadyStateAtEveryStep)
+{
+    using FE::forms::FormExpr;
+    const auto x = FE::forms::component(FE::forms::x(), 0);
+    const auto y = FE::forms::component(FE::forms::x(), 1);
+    const auto c = [](double value) { return FormExpr::constant(value); };
+    // The load of the steady manufactured field of amplitude 1 and pressure amplitude 0.5.
+    const auto load = ns_mms::bodyAcceleration(x, y, c(1.0), c(0.0), c(0.5));
+    SubscaleSetup setup{.cells = 8, .order = 1, .rho = ns_mms::kDensity, .mu = ns_mms::kViscosity};
+    setup.force = {load[0], load[1]};
+    setup.wall = {c(1.0), c(0.0)};
+    auto m = buildSubscaleModel(setup);
+    auto& system = *m->system;
+
+    // The steady state: backward Euler at dt = 1e12 until the state settles.
+    using namespace FE::backends;
+    auto factory = BackendFactory::create(BackendKind::Eigen);
+    SolverOptions linear_options;
+    linear_options.method = SolverMethod::Direct;
+    auto linear = factory->createLinearSolver(linear_options);
+    auto history = ts::TimeHistory::allocate(*factory, system.dofHandler().getNumDofs());
+    interpolateFields(*m, 0.0, [](double, double, double) { return std::array<double, 2>{1.0, 0.0}; },
+                      [](double, double, double) { return 0.0; }, history.uSpan());
+    for (int k = 1; k <= history.historyDepth(); ++k) history.uPrevK(k).copyFrom(history.u());
+    constexpr double huge_step = 1e12;
+    history.primeDtHistory(huge_step);
+    FE::systems::TransientSystem transient(system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
+    ts::TimeLoopOptions options;
+    options.scheme = ts::SchemeKind::BackwardEuler;
+    options.dt = huge_step;
+    options.t_end = 4 * huge_step;
+    options.max_steps = 4;
+    options.newton.residual_op = options.newton.jacobian_op = "equations";
+    options.newton.abs_tolerance = 1e-15;
+    options.newton.rel_tolerance = 1e-14;
+    options.newton.max_iterations = 30;
+    std::vector<double> change;
+    ts::TimeLoopCallbacks callbacks;
+    callbacks.on_step_accepted = [&](const ts::TimeHistory& h) {
+        const auto now = h.uPrevKSpan(1);      // the accepted state (after the history shift)
+        const auto before = h.uPrevKSpan(2);
+        double diff = 0.0, size = 0.0;
+        for (std::size_t i = 0; i < now.size(); ++i) {
+            diff = std::max(diff, std::abs(now[i] - before[i]));
+            size = std::max(size, std::abs(now[i]));
+        }
+        change.push_back(diff / size);
+    };
+    const auto report = ts::TimeLoop(options).run(transient, *factory, *linear, history, callbacks);
+    ASSERT_TRUE(report.success) << report.message;
+    ASSERT_FALSE(change.empty());
+    std::cout << std::setprecision(3) << "steady state changes:";
+    for (const double value : change) std::cout << ' ' << value;
+    std::cout << '\n';
+    EXPECT_LE(change.back(), 1e-14);
+
+    const auto state = history.uPrevSpan();
+    std::vector<FE::Real> steady(state.begin(), state.end());
+    double z_size = 0.0, u_size = 0.0;
+    for (std::size_t i = 0; i < system.fieldDofHandler(m->z).getNumDofs(); ++i) {
+        z_size = std::max(z_size, std::abs(steady[system.fieldDofOffset(m->z) + i]));
+    }
+    for (std::size_t i = 0; i < system.fieldDofHandler(m->u).getNumDofs(); ++i) {
+        u_size = std::max(u_size, std::abs(steady[system.fieldDofOffset(m->u) + i]));
+    }
+    std::cout << "steady |z|_max / |u|_max = " << z_size / u_size << '\n';
+    EXPECT_GE(z_size / u_size, 1e-6) << "the steady subscale vanishes";
+
+    FE::analysis::ExactDiscreteTrajectory exact;
+    exact.state = [steady](double, std::span<FE::Real> dofs) { std::copy(steady.begin(), steady.end(), dofs.begin()); };
+    exact.rate = [](double, std::span<FE::Real> dofs) { std::fill(dofs.begin(), dofs.end(), 0.0); };
+    for (const auto scheme : {ts::SchemeKind::BDF2, ts::SchemeKind::GeneralizedAlpha}) {
+        for (const double k : {1e-6, 1e-5, 1e-4, 1e-3, 1e-2}) {
+            const auto rows = checkSubscaleRows(*m, exact, scheme, k);
+            const std::string label =
+                std::string(scheme == ts::SchemeKind::BDF2 ? "bdf2" : "ga") + " k=" + std::to_string(k);
+            printRowReport(label, rows);
+            // Two measures per field: each row against its own terms, over the
+            // rows whose terms reach 1e-6 of the field's largest row scale, and
+            // the largest residual against that field scale.  A row below the
+            // threshold holds no term of size (a corner pressure row where u
+            // and z vanish: its terms are 1e-20, and its residual is them).
+            for (const auto& field : rows.fields) {
+                double field_scale = 0.0;
+                for (auto row = field.first_row; row < field.first_row + field.rows; ++row) {
+                    if (!system.constraints().isConstrained(row)) {
+                        field_scale = std::max(field_scale, rows.row_scale[static_cast<std::size_t>(row)]);
+                    }
+                }
+                double row_scaled = 0.0, field_residual = 0.0;
+                int small_rows = 0;
+                for (auto row = field.first_row; row < field.first_row + field.rows; ++row) {
+                    if (system.constraints().isConstrained(row)) continue;
+                    const auto i = static_cast<std::size_t>(row);
+                    field_residual = std::max(field_residual, std::abs(rows.residual[i]));
+                    if (rows.row_scale[i] >= 1e-6 * field_scale) {
+                        row_scaled = std::max(row_scaled, std::abs(rows.residual[i]) / rows.row_scale[i]);
+                    } else {
+                        ++small_rows;
+                    }
+                }
+                std::cout << "steady " << label << ' ' << field.name << " row_scaled=" << row_scaled
+                          << " field_scaled=" << field_residual / field_scale << " rows_without_terms_of_size="
+                          << small_rows << '\n';
+                EXPECT_LE(row_scaled, 1e-11) << label << ' ' << field.name;
+                EXPECT_LE(field_residual / field_scale, 1e-11) << label << ' ' << field.name;
+            }
+        }
+    }
+}
+
+// The overlapping-field initialization on the Navier-Stokes rows: data at
+// t0 = 0.1 with the exact velocity and pressure, z = 0 and the exact velocity
+// rate violate the split equation and the total-rate constraint of the
+// subscale copy; the service makes them consistent and the run starts from
+// them.  The same data without the service are recorded for comparison.
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesStartThroughTheOverlapInitialization)
+{
+    ManufacturedRun run{.n = 12, .steps = 10, .end_time = 0.01, .stabilization = dynamic_subscales,
+                        .initialize_overlap = true, .start_time = 0.1};
+    const auto repaired = solve(run);
+    const auto& start = repaired.start;
+    std::cout << std::setprecision(3) << "start: split_before=" << start.split_defect_before
+              << " constraint_before=" << start.constraint_defect_before << " split=" << start.split_defect
+              << " constraint=" << start.constraint_defect << " rate=" << start.rate_defect
+              << " rate_constraint=" << start.rate_constraint_defect << " rate_split=" << start.rate_split_defect
+              << " state_change=" << start.state_change << " split_iterations=" << start.split_iterations << '\n';
+    EXPECT_GT(start.split_defect_before, 1e-6) << "the given data already met the split";
+    EXPECT_GT(start.state_change, 0.0);
+    EXPECT_LE(start.split_defect, 1e-10);
+    EXPECT_LE(start.constraint_defect, 1e-10);
+    EXPECT_LE(start.rate_defect, 1e-10);
+    EXPECT_LE(start.rate_split_defect, 1e-10);
+    printSubscaleRow("dasgs_repaired_start", 1e-3, 0.11, repaired);
+    run.initialize_overlap = false;
+    const auto given = solve(run);
+    printSubscaleRow("dasgs_given_start", 1e-3, 0.11, given);
+    EXPECT_TRUE(std::isfinite(repaired.error.velocity_l2) && std::isfinite(repaired.error.pressure_l2));
+    // The unrepaired data carry a start-up impulse: a larger endpoint pressure
+    // error and more Newton iterations over the same steps.
+    EXPECT_GT(given.endpoint_pressure_l2, 3.0 * repaired.endpoint_pressure_l2);
+    EXPECT_GT(given.newton_iterations, repaired.newton_iterations);
+}
+
+// A typical deck start: the fluid at rest inside (u = 0, z = 0, p = 0, zero
+// rates) and the strong wall values u = (1, 0), with the overlapping-field
+// initialization at its default options (as the driver calls it): the
+// constraint and the self-advecting split are violated (relative 0.27 and
+// 0.11); the projection and the split Newton repair them and the run starts
+// from consistent data.
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesStartFromRestWithMovingWalls)
+{
+    const auto result = solve(ManufacturedRun{.n = 12, .steps = 10, .end_time = 0.01,
+                                              .stabilization = dynamic_subscales, .zero_interior = true});
+    const auto& start = result.start;
+    std::cout << std::setprecision(3) << "rest start with moving walls: constraint_before="
+              << start.constraint_defect_before << " split_before=" << start.split_defect_before
+              << " projection_iterations=" << start.projection_iterations
+              << " split_iterations=" << start.split_iterations << " split=" << start.split_defect
+              << " constraint=" << start.constraint_defect << " rate=" << start.rate_defect
+              << " state_change=" << start.state_change << '\n';
+    printSubscaleRow("dasgs_rest_start", 1e-3, 0.01, result);
+    // The data violate the constraint and the split (projection and split Newton both act).
+    EXPECT_GE(start.projection_iterations, 1);
+    EXPECT_GT(start.split_defect_before, 1e-2);
+    EXPECT_GE(start.split_iterations, 2);
+    EXPECT_LE(start.split_defect, 1e-10);
+    EXPECT_LE(start.constraint_defect, 1e-10);
+    EXPECT_LE(start.rate_defect, 1e-10);
+    EXPECT_TRUE(std::isfinite(result.error.velocity_l2) && std::isfinite(result.error.pressure_l2));
+}
+
+std::shared_ptr<Mesh> makeDistortedQuadSquare(int n)
+{
+    std::vector<real_t> coordinates;
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            coordinates.push_back(static_cast<double>(i) / n + 0.03 * std::sin(1.0 + i * j));
+            coordinates.push_back(static_cast<double>(j) / n + 0.02 * std::cos(2.0 + i + j));
+        }
+    }
+    std::vector<index_t> vertices;
+    std::vector<offset_t> offsets{0};
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const index_t sw = j * (n + 1) + i;
+            const index_t nw = sw + n + 1;
+            vertices.insert(vertices.end(), {sw, sw + 1, nw + 1, nw});
+            offsets.push_back(offsets.back() + 4);
+        }
+    }
+    auto base = std::make_shared<MeshBase>();
+    const CellShape quad{.family = CellFamily::Quad, .num_corners = 4, .order = 1};
+    base->build_from_arrays(2, coordinates, offsets, vertices, std::vector<CellShape>(n * n, quad));
+    base->finalize();
+    return create_mesh(std::move(base));
+}
+
+/// Identity (5) of the derivation on the installed operator: for a state and
+/// history that solve nothing, the installed residual tested with the stage
+/// state, y . R(y), equals (rho A*, U*) + A(u, u) + |beta^1/2 z|^2
+/// - 2 (D u, z)_h - (rho f, U*), each piece installed from forms written from
+/// the derivation (not from the module); the defect is normalized by the sum
+/// of the magnitudes, the cancelling pairs (T_u u, z) and (p, div u) included.
+/// Returns the defect; |(D u, z)| through @p du_z.
+double energyIdentityDefect(FE::ElementType type, int order, ts::SchemeKind scheme, double k, bool convection,
+                            double& du_z)
+{
+    using namespace FE::forms;
+    const double rho_value = 1.3, mu_value = 0.02;
+    auto mesh = type == FE::ElementType::Quad4 ? makeDistortedQuadSquare(3) : makeSquare(3);
+    FE::systems::FESystem system(mesh);
+    auto scalar = std::make_shared<FE::spaces::H1Space>(type, order);
+    auto velocity = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
+    const auto X = FormExpr::coordinate();
+    const auto xx = component(X, 0), yy = component(X, 1);
+    const auto c = [](double value) { return FormExpr::constant(value); };
+    const std::array<FormExpr, 2> force{xx * yy + FE::forms::t(), xx - yy * yy + c(0.3)};
+    ns::IncompressibleNavierStokesVMSOptions options;
+    options.density = rho_value;
+    options.viscosity = mu_value;
+    options.enable_convection = convection;
+    options.enable_vms = true;
+    options.stabilization = ns::NavierStokesStabilization::DynamicASGS;
+    options.jit_policy.enable = true;
+    options.jit_policy.enable_was_explicitly_set = true;
+    options.has_body_force_spacetime = true;
+    options.body_force_spacetime = {force[0], force[1], 0.0};
+    ns::IncompressibleNavierStokesVMSModule(velocity, scalar, options).registerOn(system);
+    const auto u_id = system.findFieldByName("u");
+    const auto p_id = system.findFieldByName("p");
+    const auto z_id = system.findFieldByName("u_subscale");
+    const auto& z_space = *system.fieldRecord(z_id).space;
+    const auto u = StateField(u_id, *velocity, "u");
+    const auto v = TestField(u_id, *velocity, "v");
+    const auto q = TestField(p_id, *scalar, "q");
+    const auto z = StateField(z_id, z_space, "u_subscale");
+    const auto w = TestField(z_id, z_space, "w");
+    const auto rho = c(rho_value), mu = c(mu_value), two = c(2.0), half = c(0.5);
+    const auto damping = ns::dynamicSubscaleDampingCoefficients(type, order).value();
+    const auto h = FE::forms::h();
+    const auto viscous_rate = c(damping.viscous) * mu / (h * h);
+    const auto advective_rate = c(damping.advective) * rho / h;
+    const auto beta =
+        convection ? sqrt(viscous_rate * viscous_rate + advective_rate * advective_rate * inner(u, u)) : viscous_rate;
+    const auto f = FormExpr::asVector({force[0], force[1]});
+    const std::vector<FormExpr> pieces{
+        (rho * inner(dt(u), v)).dx() + (rho * inner(dt(z), v)).dx() + (rho * inner(dt(u), w)).dx() +
+            (rho * inner(dt(z), w)).dx(),                           // 0: (rho A, U)
+        (two * mu * inner(symgrad(u), symgrad(v))).dx(),            // 1: A(u, u)
+        inner(beta * z, w).dx(),                                    // 2: |beta^1/2 z|^2
+        inner(div(two * mu * symgrad(u)), w).dx(),                  // 3: (D u, z)
+        (rho * inner(f, v)).dx() + (rho * inner(f, w)).dx(),        // 4: (rho f, U)
+        inner(rho * (advect(u, u) + half * div(u) * u), w).dx(),    // 5: (T_u u, z), scale only
+        (q * div(u)).dx()};                                         // 6: (p, div u), scale only
+    const auto tags = FE::analysis::installTermOperators(system, "energy_piece", pieces);
+    system.setup();
+    const auto n = static_cast<std::size_t>(system.dofHandler().getNumDofs());
+    std::vector<double> y0(n), y1(n), y2(n);
+    unsigned long long seed = 12345;
+    const auto random = [&] {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<double>(seed >> 11) / 9007199254740992.0 * 2.0 - 1.0;
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        y0[i] = random();
+        y1[i] = random();
+        y2[i] = random();
+    }
+    FE::analysis::ExactDiscreteTrajectory trajectory;
+    trajectory.state = [&](double time, std::span<FE::Real> d) {
+        for (std::size_t i = 0; i < n; ++i) d[i] = y0[i] + time * y1[i] + time * time * y2[i];
+    };
+    trajectory.rate = [&](double time, std::span<FE::Real> d) {
+        for (std::size_t i = 0; i < n; ++i) d[i] = y1[i] + 2.0 * time * y2[i];
+    };
+    ts::TimeLoopOptions loop;
+    loop.scheme = scheme;
+    loop.dt = k;
+    loop.generalized_alpha_rho_inf = rho_inf;
+    const auto step = ts::stepIntegrationForStep(loop, 1, k, k);
+    FE::systems::TransientSystem transient(system, step.integrator);
+    FE::analysis::ConsistencyStep consistency;
+    consistency.step_start_time = 0.35;
+    consistency.step = k;
+    consistency.previous_steps = {k, k};
+    consistency.stage_map = step.stage_map;
+    const auto residual_of = [&](const std::string& op) {
+        FE::analysis::RowConsistencyOptions o;
+        o.residual_operator = op;
+        o.skip_constrained_rows = false;
+        return FE::analysis::checkRowConsistency(transient, trajectory, consistency, o).residual;
+    };
+    // The stage state the operator saw.
+    std::vector<double> y(n), x_n(n);
+    trajectory.state(0.35 + k, y);
+    trajectory.state(0.35, x_n);
+    if (consistency.stage_map.transforms_stage) {
+        for (std::size_t i = 0; i < n; ++i) {
+            y[i] = (y[i] - consistency.stage_map.previous_scale * x_n[i]) / consistency.stage_map.stage_scale;
+        }
+    }
+    const auto dot = [&](const std::vector<FE::Real>& r) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < n; ++i) sum += y[i] * r[i];
+        return sum;
+    };
+    const double installed = dot(residual_of("equations"));
+    std::array<double, 7> e{};
+    for (std::size_t j = 0; j < tags.size(); ++j) e[j] = dot(residual_of(tags[j]));
+    const double identity = e[0] + e[1] + e[2] - 2.0 * e[3] - e[4];
+    const double scale = std::abs(e[0]) + std::abs(e[1]) + std::abs(e[2]) + 2.0 * std::abs(e[3]) + std::abs(e[4]) +
+                         2.0 * std::abs(e[5]) + 2.0 * std::abs(e[6]);
+    du_z = std::abs(e[3]);
+    return std::abs(installed - identity) / scale;
+}
+
+// Identity (5) on the installed rows: the coarse pressure terms cancel, the
+// skew convection does no work, the two transport cross terms cancel and the
+// two stress-divergence cross terms add.  The row-wise consistency test sees
+// none of the coarse correction (z = 0 there); this test fails when its
+// transport sign is flipped.  Tri3 P1 (D v = 0), distorted Quad4 Q1 and Tri3
+// P2 (D exercised); BDF2 and generalized alpha at a large and a small step.
+// (P2 with convection is left out: there the installed operator integrates
+// the non-polynomial damping with the convection's cell rule, a stand-alone
+// piece with its own, a 1e-4 difference of the damping work, not a defect.)
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesObeyTheEnergyIdentity)
+{
+    struct Cell {
+        FE::ElementType type;
+        int order;
+    };
+    for (const auto scheme : {ts::SchemeKind::BDF2, ts::SchemeKind::GeneralizedAlpha}) {
+        for (const double k : {0.1, 1e-5}) {
+            for (const bool convection : {true, false}) {
+                for (const Cell cell : {Cell{FE::ElementType::Triangle3, 1}, Cell{FE::ElementType::Quad4, 1},
+                                        Cell{FE::ElementType::Triangle3, 2}}) {
+                    if (cell.order == 2 && convection) {
+                        continue;
+                    }
+                    double du_z = 0.0;
+                    const double defect = energyIdentityDefect(cell.type, cell.order, scheme, k, convection, du_z);
+                    const std::string label = std::string(scheme == ts::SchemeKind::BDF2 ? "bdf2" : "ga") +
+                                              " k=" + std::to_string(k) + " convection=" + std::to_string(convection) +
+                                              " cell=" + std::to_string(static_cast<int>(cell.type)) +
+                                              " order=" + std::to_string(cell.order);
+                    std::cout << std::setprecision(3) << "energy " << label << " defect=" << defect
+                              << " |(Du,z)|=" << du_z << '\n';
+                    EXPECT_LE(defect, 1e-13) << label;
+                    if (cell.order == 2 || cell.type == FE::ElementType::Quad4) {
+                        EXPECT_GT(du_z, 0.0) << label << ": the stress-divergence cross term is not exercised";
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A small DynamicASGS registration on the unit square for the option checks.
+std::unique_ptr<FE::systems::FESystem> registerSubscaleOptions(ns::IncompressibleNavierStokesVMSOptions options,
+                                                               int order = 1)
+{
+    auto system = std::make_unique<FE::systems::FESystem>(makeSquare(2));
+    auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, order);
+    auto velocity = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
+    options.stabilization = ns::NavierStokesStabilization::DynamicASGS;
+    ns::IncompressibleNavierStokesVMSModule(velocity, scalar, std::move(options)).registerOn(*system);
+    return system;
+}
+
+void expectRefused(const std::function<void()>& action, const std::string& reason)
+{
+    try {
+        action();
+        ADD_FAILURE() << "accepted: " << reason;
+    } catch (const std::invalid_argument& error) {
+        const std::string message = error.what();
+        EXPECT_NE(message.find("DynamicASGS"), std::string::npos) << message;
+        EXPECT_NE(message.find(reason), std::string::npos) << message;
+    }
+}
+
+// What the derivation does not cover is refused before the system changes:
+// a cut active domain, ALE, a viscosity law and a velocity cell without a
+// derived damping constant.  (The two-fluid module has no stabilization
+// option; its phases keep the residual VMS.)
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesRefuseWhatTheDerivationDoesNotCover)
+{
+    namespace fs = FE::systems;
+    {
+        auto base = std::make_shared<MeshBase>();
+        base->build_from_arrays(3, {0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}, {0, 4}, {0, 1, 2, 3},
+                                {{CellFamily::Tetra, 4, 1}});
+        base->finalize();
+        auto mesh = create_mesh(base);
+        fs::FESystem system(mesh);
+        auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Tetra4, 1);
+        auto velocity = std::make_shared<FE::spaces::ProductSpace>(scalar, 3);
+        (void)system.addField({.name = "phi", .space = scalar, .source_kind = fs::FieldSourceKind::PrescribedData});
+        constexpr int interface_marker = 27192;
+        auto geometry = FE::level_set::cutGeometry(system, *mesh, {.level_set_field_name = "phi",
+            .domain_id = "slab", .interface_marker = interface_marker});
+        (void)geometry.side(FE::forms::CutVolumeSide::Negative);
+        ns::IncompressibleNavierStokesVMSOptions options;
+        options.viscosity = 0.01;
+        options.stabilization = ns::NavierStokesStabilization::DynamicASGS;
+        options.free_surface.push_back({.implementation = ns::FreeSurfaceImplementation::UnfittedLevelSet,
+            .interface_marker = interface_marker, .level_set_field_name = "phi", .generated_interface_domain_id = "slab",
+            .active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative, .surface_tension = 0.0,
+            .small_cut_aggregation = false});
+        expectRefused([&] { ns::IncompressibleNavierStokesVMSModule(velocity, scalar, options).registerOn(system); },
+                      "cut active domain");
+        EXPECT_EQ(system.findFieldByName("u"), FE::INVALID_FIELD_ID) << "a refused registration changed the system";
+        EXPECT_EQ(system.findFieldByName("u_subscale"), FE::INVALID_FIELD_ID);
+    }
+    {
+        ns::IncompressibleNavierStokesVMSOptions options;
+        options.viscosity = 0.01;
+        options.enable_ale = true;
+        expectRefused([&] { (void)registerSubscaleOptions(options); }, "ALE is refused");
+    }
+    {
+        ns::IncompressibleNavierStokesVMSOptions options;
+        options.viscosity_model = std::make_shared<materials::fluid::CarreauYasudaViscosity>(0.16, 0.0035, 8.2,
+                                                                                            0.2128, 0.64);
+        expectRefused([&] { (void)registerSubscaleOptions(options); }, "viscosity law is refused");
+    }
+    {
+        ns::IncompressibleNavierStokesVMSOptions options;
+        options.viscosity = 0.01;
+        expectRefused([&] { (void)registerSubscaleOptions(options, 3); }, "no derived damping constant");
+    }
+    {
+        // Natural or weak velocity boundaries: traction, weak Dirichlet, a partial strong condition.
+        ns::IncompressibleNavierStokesVMSOptions traction;
+        traction.viscosity = 0.01;
+        traction.traction_neumann.push_back({.boundary_marker = boundary_marker, .traction = {0.0, 0.0, 0.0}});
+        expectRefused([&] { (void)registerSubscaleOptions(traction); }, "natural or weak velocity boundary");
+        ns::IncompressibleNavierStokesVMSOptions weak;
+        weak.viscosity = 0.01;
+        weak.velocity_dirichlet_weak = {{.boundary_marker = boundary_marker, .value = {1.0, 0.0, 0.0}}};
+        expectRefused([&] { (void)registerSubscaleOptions(weak); }, "natural or weak velocity boundary");
+        ns::IncompressibleNavierStokesVMSOptions partial;
+        partial.viscosity = 0.01;
+        partial.velocity_dirichlet = {{.boundary_marker = boundary_marker, .value = {0.0, 0.0, 0.0},
+                                       .active_components = {false, true, true}}};
+        expectRefused([&] { (void)registerSubscaleOptions(partial); }, "natural or weak velocity boundary");
+    }
+}
+
+// The energy statement of the method holds for constant steps: the time loop
+// refuses a step controller and the variable-step, variable-order BDF scheme
+// for a system with the dynamic subgrid scales, before any step.
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesRefuseStepChanges)
+{
+    ns::IncompressibleNavierStokesVMSOptions options;
+    options.viscosity = 0.01;
+    options.velocity_dirichlet = {{.boundary_marker = boundary_marker, .value = {1.0, 0.0, 0.0}}};
+    options.node_pressure_constraints.id_type = ns::IncompressibleNavierStokesVMSOptions::
+        NodePressureConstraintIdType::LocalVertexId;
+    options.node_pressure_constraints.values = {{.node_id = 0, .pressure = 0.0}};
+    auto system = registerSubscaleOptions(options);
+    system->setup();
+    using namespace FE::backends;
+    auto factory = BackendFactory::create(BackendKind::Eigen);
+    SolverOptions linear_options;
+    linear_options.method = SolverMethod::Direct;
+    auto linear = factory->createLinearSolver(linear_options);
+    const auto refusal = [&](ts::SchemeKind scheme, std::shared_ptr<ts::StepController> controller) {
+        auto history = ts::TimeHistory::allocate(*factory, system->dofHandler().getNumDofs());
+        history.ensureSecondOrderState(*factory);
+        history.primeDtHistory(1e-2);
+        FE::systems::TransientSystem transient(*system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
+        ts::TimeLoopOptions loop;
+        loop.scheme = scheme;
+        loop.generalized_alpha_rho_inf = rho_inf;
+        loop.dt = 1e-2;
+        loop.t_end = 2e-2;
+        loop.max_steps = 4;
+        loop.step_controller = std::move(controller);
+        loop.newton.residual_op = loop.newton.jacobian_op = "equations";
+        int attempts = 0;
+        ts::TimeLoopCallbacks callbacks;
+        callbacks.on_step_start = [&](const ts::TimeHistory&) { ++attempts; };
+        std::string message;
+        try {
+            const auto report = ts::TimeLoop(loop).run(transient, *factory, *linear, history, callbacks);
+            message = report.success ? std::string{} : report.message;
+        } catch (const std::exception& error) {
+            message = error.what();
+        }
+        EXPECT_EQ(attempts, 0) << "a step was attempted";
+        return message;
+    };
+    ts::SimpleStepControllerOptions simple;
+    const auto adaptive = refusal(ts::SchemeKind::GeneralizedAlpha, std::make_shared<ts::SimpleStepController>(simple));
+    EXPECT_NE(adaptive.find("requires constant steps"), std::string::npos) << adaptive;
+    EXPECT_NE(adaptive.find("a step controller"), std::string::npos) << adaptive;
+    ts::VSVO_BDF_ControllerOptions vsvo;
+    const auto variable = refusal(ts::SchemeKind::VSVO_BDF, std::make_shared<ts::VSVO_BDF_Controller>(vsvo));
+    EXPECT_NE(variable.find("requires constant steps"), std::string::npos) << variable;
+    EXPECT_NE(variable.find("variable-step, variable-order BDF"), std::string::npos) << variable;
+}
+
+// The effective configuration records the method, the subscale field and the
+// damping constants only when the option is selected.
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesAppearInTheEffectiveConfigurationWhenSelected)
+{
+    const auto artifact = [](ns::NavierStokesStabilization method) {
+        FE::systems::FESystem system(makeSquare(2));
+        auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
+        auto velocity = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
+        ns::IncompressibleNavierStokesVMSOptions options;
+        options.viscosity = 0.01;
+        options.stabilization = method;
+        ns::IncompressibleNavierStokesVMSModule module(velocity, scalar, options);
+        module.registerOn(system);
+        const auto value = module.effectiveConfigurationArtifact();
+        return value ? value->json : std::string{};
+    };
+    const auto selected = artifact(ns::NavierStokesStabilization::DynamicASGS);
+    std::cout << "artifact stabilization: " << selected.substr(selected.find("\"stabilization\""), 420) << '\n';
+    EXPECT_NE(selected.find("\"method\":\"DynamicASGS\""), std::string::npos);
+    EXPECT_NE(selected.find("\"subscale_field\":\"u_subscale\""), std::string::npos);
+    EXPECT_NE(selected.find("\"c_nu\":32,\"c_a\":2"), std::string::npos) << selected;
+    for (const auto method : {ns::NavierStokesStabilization::ResidualVMS,
+                              ns::NavierStokesStabilization::ContinuousInteriorPenalty}) {
+        const auto other = artifact(method);
+        ASSERT_FALSE(other.empty());
+        EXPECT_EQ(other.find("DynamicASGS"), std::string::npos);
+        EXPECT_EQ(other.find("dynamic_subgrid_scales"), std::string::npos);
+    }
+}
+
+/// Errors between nodal P1 fields on the nested squares N and N_ref (N_ref a
+/// multiple of N): the coarse fields, linear on each fine triangle, against
+/// the fine ones; velocity L2 and H1 (with the L2 part), pressure L2 after
+/// aligning the means.
+std::array<double, 3> nestedErrors(int n, const Result& coarse, int n_ref, const Result& fine)
+{
+    const auto coarseAt = [&](double x, double y, int field) {
+        // The square (i, j) and its triangle of makeSquare: (sw, se, ne) below the diagonal, (sw, ne, nw) above.
+        const int i = std::min(static_cast<int>(std::floor(x * n)), n - 1);
+        const int j = std::min(static_cast<int>(std::floor(y * n)), n - 1);
+        const double a = x * n - i, b = y * n - j;
+        const auto value = [&](int ii, int jj) {
+            const auto v = static_cast<std::size_t>(jj * (n + 1) + ii);
+            return field < 2 ? coarse.nodal_velocity[v][field] : coarse.nodal_pressure[v];
+        };
+        const double sw = value(i, j), se = value(i + 1, j), ne = value(i + 1, j + 1), nw = value(i, j + 1);
+        return a >= b ? sw + a * (se - sw) + b * (ne - se) : sw + b * (nw - sw) + a * (ne - nw);
+    };
+    const int width = n_ref + 1;
+    std::vector<std::array<double, 3>> difference(static_cast<std::size_t>(width * width));
+    double mean_coarse = 0.0, mean_fine = 0.0;
+    for (int j = 0; j <= n_ref; ++j) {
+        for (int i = 0; i <= n_ref; ++i) {
+            const auto v = static_cast<std::size_t>(j * width + i);
+            const double x = static_cast<double>(i) / n_ref, y = static_cast<double>(j) / n_ref;
+            for (int field = 0; field < 3; ++field) {
+                const double f = field < 2 ? fine.nodal_velocity[v][field] : fine.nodal_pressure[v];
+                difference[v][field] = coarseAt(x, y, field) - f;
+            }
+        }
+    }
+    // Means of the two pressures (P1, exact on each triangle: average of its vertices).
+    const double area = 0.5 / (static_cast<double>(n_ref) * n_ref);
+    const auto forTriangles = [&](const std::function<void(std::array<std::size_t, 3>)>& visit) {
+        for (int j = 0; j < n_ref; ++j) {
+            for (int i = 0; i < n_ref; ++i) {
+                const auto sw = static_cast<std::size_t>(j * width + i);
+                const auto se = sw + 1, nw = sw + static_cast<std::size_t>(width), ne = nw + 1;
+                visit({sw, se, ne});
+                visit({sw, ne, nw});
+            }
+        }
+    };
+    forTriangles([&](std::array<std::size_t, 3> t) {
+        for (const auto v : t) mean_coarse += area * difference[v][2] / 3.0;
+    });
+    (void)mean_fine;
+    double velocity_l2 = 0.0, gradient = 0.0, pressure_l2 = 0.0;
+    const double h = 1.0 / n_ref;
+    forTriangles([&](std::array<std::size_t, 3> t) {
+        for (int field = 0; field < 3; ++field) {
+            std::array<double, 3> e{};
+            for (int k = 0; k < 3; ++k) e[k] = difference[t[k]][field] - (field == 2 ? mean_coarse : 0.0);
+            // Exact L2 of a linear function: |K|/6 (sum e_k^2 + sum_{k<l} e_k e_l).
+            const double sum2 = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+            const double cross = e[0] * e[1] + e[0] * e[2] + e[1] * e[2];
+            const double l2 = area / 6.0 * (sum2 + cross);
+            if (field < 2) {
+                velocity_l2 += l2;
+                // Both triangles are right triangles with legs h along x and y.
+                const bool lower = t[1] == t[0] + 1;   // (sw, se, ne)
+                const double gx = lower ? (e[1] - e[0]) / h : (e[1] - e[2]) / h;
+                const double gy = lower ? (e[2] - e[1]) / h : (e[2] - e[0]) / h;
+                gradient += area * (gx * gx + gy * gy);
+            } else {
+                pressure_l2 += l2;
+            }
+        }
+    });
+    return {std::sqrt(velocity_l2), std::sqrt(velocity_l2 + gradient), std::sqrt(pressure_l2)};
+}
+
+// Phase 3 (c): spatial rates at a fixed step (dt = 1e-2) from consecutive
+// differences of nested solutions, d_N = |u_N - u_2N| (the time-discrete
+// reference of each level is the next finer one), N = 8 ... 64 with N = 128 as
+// the top level; the rates log2(d_N / d_2N), and the errors against the exact
+// solution.  Long: run on demand.
+TEST(NavierStokesVMSManufactured, DISABLED_DynamicSubgridScalesSpatialConvergence)
+{
+    constexpr int steps = 25;
+    const std::vector<int> sizes{8, 16, 32, 64, 128};
+    std::vector<Result> runs;
+    for (const int n : sizes) {
+        runs.push_back(solve(ManufacturedRun{.n = n, .steps = steps, .stabilization = dynamic_subscales}));
+        std::cout << std::setprecision(6) << "spatial N=" << n << " exact: u_L2=" << runs.back().error.velocity_l2
+                  << " u_H1=" << runs.back().error.velocity_h1 << " p_L2=" << runs.back().error.pressure_l2
+                  << " newton=" << runs.back().newton_iterations << '\n';
+    }
+    std::vector<std::array<double, 3>> differences;
+    for (std::size_t i = 0; i + 1 < sizes.size(); ++i) {
+        differences.push_back(nestedErrors(sizes[i], runs[i], sizes[i + 1], runs[i + 1]));
+        std::cout << std::setprecision(6) << "consecutive N=" << sizes[i] << " |u_N - u_2N|: u_L2="
+                  << differences.back()[0] << " u_H1=" << differences.back()[1] << " p_L2=" << differences.back()[2]
+                  << '\n';
+    }
+    std::array<double, 3> finest{}, fit{};
+    for (int q = 0; q < 3; ++q) {
+        for (std::size_t k = 0; k + 1 < differences.size(); ++k) {
+            std::cout << "rate consecutive " << sizes[k] << "->" << sizes[k + 1] << " quantity " << q << ' '
+                      << std::log2(differences[k][q] / differences[k + 1][q]) << '\n';
+        }
+        finest[q] = std::log2(differences[differences.size() - 2][q] / differences.back()[q]);
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (std::size_t k = 0; k < differences.size(); ++k) {
+            const double x = std::log2(static_cast<double>(sizes[k])), y = -std::log2(differences[k][q]);
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+        }
+        const double m = static_cast<double>(differences.size());
+        fit[q] = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+    }
+    std::cout << "rate consecutive finest " << finest[0] << ' ' << finest[1] << ' ' << finest[2] << " least_squares "
+              << fit[0] << ' ' << fit[1] << ' ' << fit[2] << '\n';
+    for (std::size_t k = 0; k + 2 < sizes.size(); ++k) {
+        std::cout << "rate exact " << sizes[k] << "->" << sizes[k + 1] << ' '
+                  << std::log2(runs[k].error.velocity_l2 / runs[k + 1].error.velocity_l2) << ' '
+                  << std::log2(runs[k].error.velocity_h1 / runs[k + 1].error.velocity_h1) << ' '
+                  << std::log2(runs[k].error.pressure_l2 / runs[k + 1].error.pressure_l2) << '\n';
+    }
+    for (const auto& rate : {finest, fit}) {
+        EXPECT_GE(rate[0], 1.7);
+        EXPECT_GE(rate[1], 0.85);
+        EXPECT_GE(rate[2], 0.85);
+    }
+}
+
+// Phase 3 (d): h and dt refined together along dt = h^3 (h = 1/N, T = 1/128:
+// 4, 32, 256, 2048 steps): the errors do not grow.  Long: run on demand.
+TEST(NavierStokesVMSManufactured, DISABLED_DynamicSubgridScalesCubicStepRefinement)
+{
+    constexpr double end_time = 1.0 / 128.0;
+    std::array<double, 2> previous{};
+    for (const int n : {8, 16, 32, 64}) {
+        const int steps = n * n * n / 128;   // dt = 1/N^3
+        const auto result = solve(ManufacturedRun{.n = n, .steps = steps, .end_time = end_time,
+                                                  .stabilization = dynamic_subscales});
+        printSubscaleRow(("dasgs_h3 N=" + std::to_string(n)).c_str(), end_time / steps, end_time, result);
+        if (previous[0] > 0.0) {
+            EXPECT_LE(result.error.velocity_l2, 1.05 * previous[0]) << "N=" << n;
+            EXPECT_LE(result.error.pressure_l2, 1.05 * previous[1]) << "N=" << n;
+        }
+        previous = {result.error.velocity_l2, result.error.pressure_l2};
+    }
+}
+
+#if FE_HAS_MPI
+/// The DOF values of a run, keyed by entity: (vertex gid, field, component)
+/// for the velocity (field 0) and the pressure (field 1), (cell gid, 2, local
+/// index) for the subscale.
+using KeyedFields = std::map<std::tuple<long long, int, int>, double>;
+
+struct RankRun {
+    KeyedFields fields;
+    std::vector<int> newton;     // Newton iterations of each accepted step
+    int rejected{0};
+    ts::OverlapInitializationReport start{};
+};
+
+/// The manufactured DynamicASGS problem from t0 = 0.1 (zero data except the
+/// strong wall values, made consistent by the overlapping-field
+/// initialization), 10 generalized-alpha steps of 1e-2 on the N x N square:
+/// partitioned over MPI_COMM_WORLD (FSILS, gathered direct solve) or serial
+/// on MPI_COMM_SELF (Eigen, direct).
+RankRun runOnRanks(int n, bool partitioned)
+{
+    using namespace FE::backends;
+    std::vector<real_t> coordinates;
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            coordinates.push_back(static_cast<double>(i) / n);
+            coordinates.push_back(static_cast<double>(j) / n);
+        }
+    }
+    std::vector<index_t> vertices;
+    std::vector<offset_t> offsets{0};
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const index_t sw = j * (n + 1) + i;
+            const index_t nw = sw + n + 1;
+            vertices.insert(vertices.end(), {sw, sw + 1, nw + 1, sw, nw + 1, nw});
+            offsets.push_back(offsets.back() + 3);
+            offsets.push_back(offsets.back() + 3);
+        }
+    }
+    const CellShape tri{.family = CellFamily::Triangle, .num_corners = 3, .order = 1};
+    const std::vector<CellShape> shapes(static_cast<std::size_t>(2 * n * n), tri);
+    std::shared_ptr<Mesh> mesh;
+    if (partitioned) {
+        mesh = std::make_shared<Mesh>(MeshComm(MPI_COMM_WORLD));
+        mesh->build_from_arrays_global_and_partition(2, coordinates, offsets, vertices, shapes,
+                                                     PartitionHint::Cells, /*ghost_layers=*/1,
+                                                     {{"partition_method", "block"}});
+    } else {
+        auto base = std::make_shared<MeshBase>();
+        base->build_from_arrays(2, coordinates, offsets, vertices, shapes);
+        std::vector<gid_t> vertex_gids(base->n_vertices());
+        std::iota(vertex_gids.begin(), vertex_gids.end(), gid_t{0});
+        std::vector<gid_t> cell_gids(base->n_cells());
+        std::iota(cell_gids.begin(), cell_gids.end(), gid_t{0});
+        base->set_vertex_gids(std::move(vertex_gids));
+        base->set_cell_gids(std::move(cell_gids));
+        base->finalize();
+        mesh = create_mesh(std::move(base), MeshComm(MPI_COMM_SELF));
+    }
+    auto& local = mesh->local_mesh();
+    // On one rank the partitioned build keeps the local arrays without faces
+    // (and without global ids): build the faces before labelling the walls.
+    if (local.n_faces() == 0) {
+        local.finalize();
+    }
+    const auto& X = local.X_ref();
+    const auto on_side = [&](index_t a, index_t b) {
+        const auto xa = X[2 * static_cast<std::size_t>(a)], ya = X[2 * static_cast<std::size_t>(a) + 1];
+        const auto xb = X[2 * static_cast<std::size_t>(b)], yb = X[2 * static_cast<std::size_t>(b) + 1];
+        const auto edge = [](double s) { return std::abs(s) < 1e-12 || std::abs(s - 1.0) < 1e-12; };
+        return (std::abs(xa - xb) < 1e-12 && edge(xa)) || (std::abs(ya - yb) < 1e-12 && edge(ya));
+    };
+    int labelled = 0;
+    for (const auto face : local.boundary_faces()) {
+        const auto face_vertices = local.face_vertices(face);
+        if (face_vertices.size() == 2u && on_side(face_vertices[0], face_vertices[1])) {
+            mesh->set_boundary_label(face, boundary_marker);
+            ++labelled;
+        }
+    }
+    int labelled_total = labelled;
+    if (partitioned) {
+        MPI_Allreduce(&labelled, &labelled_total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    }
+    EXPECT_GE(labelled_total, 4 * n) << "the walls of the square are not labelled";
+
+    FE::systems::FESystem system(mesh);
+    {
+        using namespace FE::forms;
+        const auto coordinates_expr = FormExpr::coordinate();
+        const auto force = ns_mms::bodyAcceleration(
+            component(coordinates_expr, 0), component(coordinates_expr, 1),
+            FE::systems::timeFunction(system, "mms_amplitude", ns_mms::velocityAmplitude),
+            FE::systems::timeFunction(system, "mms_amplitude_rate", ns_mms::velocityAmplitudeRate),
+            FE::systems::timeFunction(system, "mms_pressure", ns_mms::pressureAmplitude));
+        ns::IncompressibleNavierStokesVMSOptions options;
+        options.density = ns_mms::kDensity;
+        options.viscosity = ns_mms::kViscosity;
+        options.stabilization = ns::NavierStokesStabilization::DynamicASGS;
+        options.jit_policy.enable = true;
+        options.jit_policy.enable_was_explicitly_set = true;
+        options.has_body_force_spacetime = true;
+        options.body_force_spacetime = {force[0], force[1], 0.0};
+        options.velocity_dirichlet = {{.boundary_marker = boundary_marker, .value = {1.0, 0.0, 0.0}}};
+        options.node_pressure_constraints.id_type =
+            ns::IncompressibleNavierStokesVMSOptions::NodePressureConstraintIdType::GlobalVertexGid;
+        options.node_pressure_constraints.values = {{.node_id = 0, .pressure = 0.0}};
+        auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
+        auto velocity = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
+        ns::IncompressibleNavierStokesVMSModule(velocity, p1, std::move(options)).registerOn(system);
+    }
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    FE::systems::SetupOptions setup;
+    setup.dof_options.my_rank = partitioned ? rank : 0;
+    setup.dof_options.world_size = partitioned ? size : 1;
+    setup.dof_options.mpi_comm = partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF;
+    system.setup(setup);
+
+    std::unique_ptr<BackendFactory> factory;
+    const char* backend = std::getenv("SVMP_TEST_DASGS_RANKS_BACKEND");   // diagnosis: "eigen" or "fsils"
+    const bool fsils = backend != nullptr ? std::string(backend) == "fsils" : partitioned;
+    if (fsils) {
+        BackendFactory::CreateOptions create;
+        create.dof_per_node = 1;
+        create.mpi_comm = MPI_COMM_WORLD;
+        factory = BackendFactory::create(BackendKind::FSILS, create);
+    } else {
+        factory = BackendFactory::create(BackendKind::Eigen);
+    }
+    SolverOptions linear_options;
+    linear_options.method = SolverMethod::Direct;
+    auto linear = factory->createLinearSolver(linear_options);
+
+    constexpr double t0 = 0.1, dt = 1e-2;
+    constexpr int steps = 10;
+    const auto n_dofs = system.dofHandler().getNumDofs();
+    auto history = ts::TimeHistory::allocate(*factory, n_dofs);
+    history.u().zero();
+    history.setTime(t0);
+    system.updateConstraints(t0, dt);
+    system.constraints().distribute(history.u());
+    history.u().updateGhosts();
+    for (int k = 1; k <= history.historyDepth(); ++k) history.uPrevK(k).copyFrom(history.u());
+    history.primeDtHistory(dt);
+
+    RankRun out;
+    out.start = ts::initializeOverlappingFields(system, *factory, *linear, history, {.time = t0});
+
+    const auto ga = ts::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
+    auto integrator = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
+        ts::GeneralizedAlphaFirstOrderIntegratorOptions{
+            .alpha_m = ga.alpha_m, .alpha_f = ga.alpha_f, .gamma = ga.gamma, .history_rate_order = 0});
+    FE::systems::TransientSystem transient(system, integrator);
+    ts::TimeLoopOptions loop;
+    loop.scheme = ts::SchemeKind::GeneralizedAlpha;
+    loop.generalized_alpha_rho_inf = rho_inf;
+    loop.t0 = t0;
+    loop.t_end = t0 + steps * dt;
+    loop.dt = dt;
+    loop.max_steps = steps;
+    loop.newton.residual_op = loop.newton.jacobian_op = "equations";
+    loop.newton.abs_tolerance = 1e-11;
+    loop.newton.rel_tolerance = 1e-10;
+    ts::TimeLoopCallbacks callbacks;
+    int iterations = 0;
+    callbacks.on_nonlinear_done = [&](const ts::TimeHistory&, const ts::NewtonReport& newton) {
+        iterations = newton.iterations;
+    };
+    callbacks.on_step_accepted = [&](const ts::TimeHistory&) { out.newton.push_back(iterations); };
+    callbacks.on_step_rejected = [&](const ts::TimeHistory&, ts::StepRejectReason, const ts::NewtonReport&) {
+        ++out.rejected;
+    };
+    const auto report = ts::TimeLoop(loop).run(transient, *factory, *linear, history, callbacks);
+    EXPECT_TRUE(report.success) << report.message;
+    EXPECT_EQ(report.steps_taken, steps);
+
+    // The accepted endpoint, keyed by entity, from the owned entities of each rank.
+    auto& endpoint = history.uPrevK(1);
+    endpoint.updateGhosts();
+    auto view = endpoint.createAssemblyView();
+    const auto u_id = system.findFieldByName("u");
+    const auto p_id = system.findFieldByName("p");
+    const auto z_id = system.findFieldByName("u_subscale");
+    std::vector<long long> keys;
+    std::vector<double> values;
+    const auto& vertex_gids = local.vertex_gids();
+    for (index_t v = 0; v < static_cast<index_t>(local.n_vertices()); ++v) {
+        if (partitioned && !mesh->is_owned_vertex(v)) continue;
+        for (const auto& [field, which, count] : {std::tuple{u_id, 0, 2}, std::tuple{p_id, 1, 1}}) {
+            const auto dofs = system.fieldDofHandler(field).getEntityDofMap()->getVertexDofs(
+                static_cast<FE::GlobalIndex>(v));
+            for (int c = 0; c < count; ++c) {
+                const auto gid = vertex_gids.empty() ? static_cast<long long>(v)
+                                                     : static_cast<long long>(vertex_gids[static_cast<std::size_t>(v)]);
+                keys.insert(keys.end(), {gid, which, c});
+                values.push_back(view->getVectorEntry(system.fieldDofOffset(field) + dofs[static_cast<std::size_t>(c)]));
+            }
+        }
+    }
+    const auto& cell_gids = local.cell_gids();
+    for (index_t c = 0; c < static_cast<index_t>(local.n_cells()); ++c) {
+        if (partitioned && !mesh->is_owned_cell(c)) continue;
+        const auto dofs = system.fieldDofHandler(z_id).getCellDofs(static_cast<FE::GlobalIndex>(c));
+        for (std::size_t i = 0; i < dofs.size(); ++i) {
+            const auto gid = cell_gids.empty() ? static_cast<long long>(c)
+                                               : static_cast<long long>(cell_gids[static_cast<std::size_t>(c)]);
+            keys.insert(keys.end(), {gid, 2, static_cast<long long>(i)});
+            values.push_back(view->getVectorEntry(system.fieldDofOffset(z_id) + dofs[i]));
+        }
+    }
+    if (partitioned) {
+        int count = static_cast<int>(values.size());
+        std::vector<int> counts(static_cast<std::size_t>(size)), displs(static_cast<std::size_t>(size), 0);
+        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, MPI_COMM_WORLD);
+        for (int r = 1; r < size; ++r) displs[r] = displs[r - 1] + counts[r - 1];
+        const int total = displs.back() + counts.back();
+        std::vector<double> all_values(static_cast<std::size_t>(total));
+        MPI_Allgatherv(values.data(), count, MPI_DOUBLE, all_values.data(), counts.data(), displs.data(), MPI_DOUBLE,
+                       MPI_COMM_WORLD);
+        std::vector<int> key_counts(counts), key_displs(displs);
+        for (auto& k : key_counts) k *= 3;
+        for (auto& k : key_displs) k *= 3;
+        std::vector<long long> all_keys(static_cast<std::size_t>(3 * total));
+        MPI_Allgatherv(keys.data(), 3 * count, MPI_LONG_LONG, all_keys.data(), key_counts.data(), key_displs.data(),
+                       MPI_LONG_LONG, MPI_COMM_WORLD);
+        keys = std::move(all_keys);
+        values = std::move(all_values);
+    }
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        out.fields[{keys[3 * i], static_cast<int>(keys[3 * i + 1]), static_cast<int>(keys[3 * i + 2])}] = values[i];
+    }
+    return out;
+}
+
+// Phase 3 (g): the same run partitioned over the ranks of mpiexec and serial
+// on one rank: identical Newton iteration counts and acceptance, and fields
+// within the solver tolerance.  Run under mpiexec with 1, 2 and 4 ranks.
+// Disabled: with the cell-local subscale the owned DOFs of a rank form no
+// single range and no node-interleaved layout exists, so the system has no
+// distributed sparsity and the FSILS backend refuses its matrix on two or
+// more ranks (the condensed subscale removes the cell DOFs from the global
+// system).
+TEST(NavierStokesVMSManufacturedMPI, DISABLED_DynamicSubgridScalesDoNotDependOnTheRankCount)
+{
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (initialized == 0) {
+        GTEST_SKIP() << "Run this test under mpiexec.";
+    }
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    constexpr int n = 8;
+    const auto distributed = runOnRanks(n, true);
+    const auto serial = runOnRanks(n, false);
+    EXPECT_EQ(distributed.newton, serial.newton);
+    EXPECT_EQ(distributed.rejected, serial.rejected);
+    EXPECT_EQ(distributed.fields.size(), serial.fields.size());
+    std::array<double, 3> scale{}, worst{};
+    for (const auto& [key, value] : serial.fields) {
+        scale[static_cast<std::size_t>(std::get<1>(key))] =
+            std::max(scale[static_cast<std::size_t>(std::get<1>(key))], std::abs(value));
+    }
+    for (const auto& [key, value] : serial.fields) {
+        const auto it = distributed.fields.find(key);
+        if (it == distributed.fields.end()) {
+            ADD_FAILURE() << "missing entity " << std::get<0>(key) << " field " << std::get<1>(key);
+            continue;
+        }
+        const auto f = static_cast<std::size_t>(std::get<1>(key));
+        worst[f] = std::max(worst[f], std::abs(it->second - value) / scale[f]);
+    }
+    if (rank == 0) {
+        std::cout << std::setprecision(3) << "ranks=" << size << " newton:";
+        for (const int k : distributed.newton) std::cout << ' ' << k;
+        std::cout << " (serial:";
+        for (const int k : serial.newton) std::cout << ' ' << k;
+        std::cout << ") rejected=" << distributed.rejected << " start split=" << distributed.start.split_defect
+                  << " rate=" << distributed.start.rate_defect << " state_change=" << distributed.start.state_change
+                  << " | max relative difference u=" << worst[0] << " p=" << worst[1] << " z=" << worst[2] << '\n';
+    }
+    for (const double difference : worst) {
+        EXPECT_LE(difference, 1e-9);
+    }
+}
+#endif
 
 } // namespace
 } // namespace svmp::Physics::test

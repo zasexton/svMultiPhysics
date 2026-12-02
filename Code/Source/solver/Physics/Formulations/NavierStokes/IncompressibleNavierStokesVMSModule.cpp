@@ -35,7 +35,9 @@
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
+#include "FE/TimeStepping/ConstantStepRequirement.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/TimeStepping/OverlappingFieldInitialization.h"
 
 #include "FE/Analysis/ConstitutiveLawMetadata.h"
 #include "FE/Constitutive/MetadataTaggedModel.h"
@@ -185,6 +187,81 @@ BulkCellScales bulkCellScales(const NavierStokesTerms& terms)
 
 } // namespace
 
+// The damping constants of the dynamic subgrid scales.
+//
+// c_nu.  Testing the three rows with (u, p, z) gives the dissipation
+// A(u, u) + |beta^1/2 z|^2 - 2 (D u, z)_h with A(u, u) = 2 mu |eps(u)|^2 and
+// D u = div(2 mu eps(u)).  It is bounded below by (1 - theta)(A(u, u) +
+// |beta^1/2 z|^2) when |beta^-1/2 D v| <= theta A(v, v)^1/2, theta < 1, for
+// every velocity v (report eq. (6)).  With the cell inverse inequality
+//   |D v|_K^2 <= C_I (mu / h_K^2) A_K(v, v)
+// and beta >= c_nu mu / h_K^2 this holds with theta = sqrt(C_I / c_nu), a
+// condition on the space alone, independent of the step.  C_I is the largest
+// generalized eigenvalue h_K^2 |div(2 eps v)|_K^2 / (2 |eps v|_K^2) over the
+// cell's vector Lagrange space (rigid motions excluded), with h_K = h(), the
+// cell diameter (exact values, unit cells):
+//   Quad4 Q1: square 8 (4 with h = side, report section 6), rectangle 2:1 10,
+//             skewed: parallelogram of shear 0.1 / 0.3 / 0.5: 14.5 / 35.5 / 69;
+//   Hex8 Q1:  cube 24, box 2:1:1 36, sheared 0.3 66.5;
+//   Tri6 P2:  equilateral 72, right isosceles 168, obtuse 120 deg 456;
+//   Quad9 Q2: square 98.2;  Tet10 P2: regular 160, Kuhn (cube / 6) 565;
+//   Hex27 Q2: cube 240;
+//   Tri3, Tet4 (affine P1): 0, D v = 0.
+// Where the condition binds, c_nu = 4 C_I of the family's reference cell (the
+// square, the cube, the right isosceles triangle of a split square, the Kuhn
+// tetrahedron of a split cube), rounded up: theta = 1/2 there, and theta < 1
+// on every cell with C_I(K) < c_nu, four times the reference value:
+//   Quad4 Q1 32, Hex8 Q1 96, Quad4 Q2 393, Hex8 Q2 960, Tri3 P2 672,
+//   Tet4 P2 2260.
+// On the square this reproduces the steady checkerboard ratio 3/2 of report
+// section 6 (24 / c_nu with h = side is 48 / c_nu with the diameter).  Cells
+// outside these classes (strong skew: a parallelogram of shear 0.3 already
+// has C_I = 35.5 > 32) keep exact consistency but lose the energy guarantee.
+// On affine P1 simplices the condition holds for every c_nu > 0 (D v = 0),
+// so stability does not fix the constant there.  They take the value of the
+// tensor cell of the same dimension, 32 in 2D and 96 in 3D: the spatial
+// damping is family-consistent (cells of equal diameter get equal viscous
+// time scales, simplex or tensor).  Accuracy decides it.  With D u_h = 0 on
+// these cells the subscale row lacks -mu Lap u, and the stabilization
+// carries a consistency defect tau mu Lap u (tau = 1/beta).  While the
+// advective part of beta dominates, up to N* = sqrt(2) c_a rho |u| / (c_nu mu)
+// cells per unit length (h = sqrt(2)/N), tau is proportional to h and the
+// velocity L2 rate falls toward one; beyond N* tau ~ h^2/(c_nu mu) and the
+// defect is O(h^2).  On the fitted manufactured case (rho = 1, |u| ~ 1,
+// mu = 0.01, c_a = 2) the published c_1 = 4 (Codina 2002, h = diameter) puts
+// N* near 71 and gave consecutive velocity L2 rates 1.75, 1.36, 1.27 over
+// N = 8 ... 64; c_nu = 32 puts N* near 9 and gave 2.05, 2.01, 2.00.  The
+// value was chosen after that measurement (phase 3 gate (c) and its
+// diagnostic), not before it.
+//
+// c_a.  The advective part does not enter the condition (it only increases
+// beta; any c_a > 0 serves the pressure estimate, report section 5).  It is
+// the published advective constant with h the cell diameter, c_2 = 2 p for
+// degree p (Codina 2002; Gravenkamp, Codina and Principe 2024, section 4.3).
+//
+// The derivations hold for the affine or multilinear geometry of the linear
+// cells; a velocity space on another reference cell (curved geometry, wedges,
+// pyramids) or of another degree has no constant and is refused.
+std::optional<DynamicSubscaleDampingCoefficients> dynamicSubscaleDampingCoefficients(FE::ElementType cell, int order)
+{
+    using FE::ElementType;
+    const bool two_d = cell == ElementType::Triangle3 || cell == ElementType::Quad4;
+    const bool three_d = cell == ElementType::Tetra4 || cell == ElementType::Hex8;
+    if (!two_d && !three_d) {
+        return std::nullopt;
+    }
+    const bool simplex = cell == ElementType::Triangle3 || cell == ElementType::Tetra4;
+    if (order == 1) {
+        const FE::Real viscous = two_d ? 32.0 : 96.0;   // simplex or tensor cell
+        return DynamicSubscaleDampingCoefficients{.viscous = viscous, .advective = 2.0};
+    }
+    if (order == 2) {
+        const FE::Real viscous = simplex ? (two_d ? 672.0 : 2260.0) : (two_d ? 393.0 : 960.0);
+        return DynamicSubscaleDampingCoefficients{.viscous = viscous, .advective = 4.0};
+    }
+    return std::nullopt;
+}
+
 NavierStokesVMSIntegrands navierStokesVMSIntegrands(const NavierStokesTerms& t,
                                                     const NavierStokesVMSSettings& s)
 {
@@ -256,6 +333,69 @@ NavierStokesVMSIntegrands navierStokesVMSIntegrands(const NavierStokesTerms& t,
             FormExpr::constant(g.divergence) * rho * h2 * xi * speed * jump(div(u)) * jump(div(v));
         r.interior_facet_continuity =
             FormExpr::constant(g.pressure) * (h2 * h / diffusivity) * inner(jump(grad(p)), jump(grad(q)));
+        return r;
+    }
+
+    if (s.stabilization == NavierStokesStabilization::DynamicASGS) {
+        // Dynamic algebraic subgrid scales on a fixed fitted mesh (the design
+        // report "Dynamic algebraic subgrid scales for incompressible
+        // Navier-Stokes without bubbles", 2026-12-01, eqs. (1)-(2); Codina,
+        // Principe, Guasch and Badia 2007; Badia and Codina 2009).  The
+        // subscale z is a field of its own,
+        // a cell-wise discontinuous copy of the velocity space, and U = u + z
+        // carries the rate.  With the advector a = u, the transport
+        // T_a x = rho ((a.grad) x + 1/2 div(a) x), the stress divergence
+        // D x = div(2 mu eps(x)) and the skew convection
+        // c(a; u, v) = rho/2 (((a.grad) u, v) - ((a.grad) v, u)), for all v, q, w:
+        //   (rho dt(U), v) + c(a; u, v) + (2 mu eps(u), eps(v)) - (p, div v)
+        //       - (z, T_a v + D v)_h                                       = (rho f, v)
+        //   (q, div u) - (grad q, z)_h                                     = 0
+        //   (rho dt(U), w)_h + (T_a u - D u + grad p, w)_h + (beta z, w)_h = (rho f, w)_h
+        // The coarse rows hold the Galerkin forms (momentum, continuity); the
+        // dynamic-subscale builder writes the rest, each rate term its own
+        // integral.  The subscale is driven by the full strong residual, so
+        // an exact solution with z = 0 meets every row; the damping
+        //   beta = sqrt((c_nu mu / h^2)^2 + (c_a rho |a| / h)^2)
+        // holds no time step, and every term enters the Newton tangent.
+        // There are no static subscales, no PSPG group and no cross stress.
+        const auto& subscale = s.dynamic_subscale;
+        if (!subscale.z.isValid() || !subscale.w.isValid()) {
+            throw std::invalid_argument(
+                "navierStokesVMSIntegrands: the dynamic subgrid scales need the subscale field and its test function");
+        }
+        if (s.ale || s.moving_control_volume || s.conservative_transport) {
+            throw std::invalid_argument(
+                "navierStokesVMSIntegrands: the dynamic subgrid scales are stated on a fixed domain (no ALE terms)");
+        }
+        const auto half = FormExpr::constant(0.5);
+        const auto two = FormExpr::constant(2.0);
+        const auto transport_of = [&](const FormExpr& x) {
+            return s.convection ? rho * (advect(u, x) + half * div(u) * x) : zero;
+        };
+        const auto stress_divergence = [&](const FormExpr& x) { return div(two * mu * symgrad(x)); };
+        const auto skew_convection =
+            s.convection ? half * rho * (inner(advect(u, u), v) - inner(advect(u, v), u)) : FormExpr::constant(0.0);
+        r.convection = skew_convection;
+        r.galerkin_momentum = inertia + skew_convection + viscous + pressure + forcing;
+        r.momentum = r.galerkin_momentum;
+
+        const auto h = FE::forms::h();
+        const auto viscous_rate = FormExpr::constant(subscale.damping.viscous) * mu / (h * h);
+        const auto beta = s.convection
+            ? sqrt(viscous_rate * viscous_rate +
+                   (FormExpr::constant(subscale.damping.advective) * rho / h) *
+                       (FormExpr::constant(subscale.damping.advective) * rho / h) * inner(u, u))
+            : viscous_rate;
+        DynamicSubscaleInput closure;
+        closure.resolved = u;
+        closure.resolved_test = v;
+        closure.subscale = subscale.z;
+        closure.subscale_test = subscale.w;
+        closure.rate_weight = rho;
+        closure.spatial_residual = transport_of(u) - stress_divergence(u) + grad(p) - rho * f;
+        closure.adjoint = {-transport_of(v) - stress_divergence(v), -grad(q)};
+        closure.damping = beta;
+        r.dynamic_subscale = dynamicSubscaleForms(closure);
         return r;
     }
 
@@ -452,6 +592,13 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     const auto& free_surfaces = preflight.effective_free_surfaces;
     fs::FieldBinding fields(system, "IncompressibleNavierStokesVMSModule::registerOn");
     const auto U = fields.unknownSymbols(std::move(preflight.u_spec), "velocity", o.velocity_field_name, "v");
+    // The velocity subscale of the dynamic subgrid scales, registered after
+    // the velocity so that a split solve keeps it in the velocity block.
+    std::optional<fs::BoundUnknown> Z;
+    if (preflight.subscale_spec) {
+        const auto name = preflight.subscale_spec->name;
+        Z = fields.unknownSymbols(std::move(*preflight.subscale_spec), "velocity subscale", name, "w");
+    }
     const auto P = fields.unknownSymbols(std::move(preflight.p_spec), "pressure", o.pressure_field_name, "q");
     const auto& [u_id, u, v] = U;
     const auto& [p_id, p, q] = P;
@@ -535,13 +682,27 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
                       (o.ale_momentum_form == ALEMomentumForm::Legacy && o.include_moving_control_volume_transient));
     const bool conservative = o.enable_ale && o.enable_convection &&
                               o.ale_momentum_form == ALEMomentumForm::Conservative;
+    NavierStokesDynamicSubscale dynamic_subscale;
+    if (Z) {
+        dynamic_subscale = {.z = Z->state, .w = Z->test, .damping = *preflight.subscale_damping};
+    }
     const auto r = navierStokesVMSIntegrands(
         t, {.convection = o.enable_convection, .ale = o.enable_ale, .moving_control_volume = mcv,
             .conservative_transport = conservative, .vms = preflight.enable_vms,
             .ct_m = o.ct_m, .ct_c = o.ct_c, .epsilon = o.stabilization_epsilon,
-            .stabilization = o.stabilization, .continuous_interior_penalty = o.continuous_interior_penalty});
+            .stabilization = o.stabilization, .continuous_interior_penalty = o.continuous_interior_penalty,
+            .dynamic_subscale = dynamic_subscale});
     FormExpr M = r.momentum.dx(Omega);
     FormExpr C = r.continuity.dx(Omega);
+    // Dynamic subgrid scales: the subscale closure over the whole (fitted)
+    // mesh (the preflight refuses a cut active domain); its velocity and
+    // subscale rows join M, its continuity coupling (adjoint entry 1) joins C.
+    if (r.dynamic_subscale) {
+        const auto& closure = *r.dynamic_subscale;
+        M = M + closure.coarse_rate + closure.coarse_correction.at(0) + closure.subscale_resolved_rate +
+            closure.subscale_rate + closure.subscale_residual + closure.subscale_damping;
+        C = C + closure.coarse_correction.at(1);
+    }
     // Continuous interior penalty: the facet terms over every interior facet
     // (fitted meshes; the preflight refuses a cut active domain).
     if (r.interior_facet_momentum.isValid()) {
@@ -646,7 +807,11 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
                                                 o.generated_boundary_nitsche_minimum_energy_ratio);
     }
     F.configure(ale);
-    (void)F.install({u_id, p_id}, M + C);
+    std::vector<FieldId> install_fields{u_id, p_id};
+    if (Z) {
+        install_fields.push_back(Z->id);
+    }
+    (void)F.install(std::span<const FieldId>(install_fields), M + C);
     if (preflight.has_exterior_free_surface) {
         post::declareFreeSurfaceExternalBoundaryEnergy(system, o);
         post::installResidualWork(F, o, u_id, p_id, work,
@@ -667,6 +832,16 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
         const auto& boundary = free_surfaces[preflight.fitted_normal_boundaries[index].boundary_index];
         declaration.binding.prescribed_tangential_mesh_velocity = fittedTangentialMeasurementVelocity(boundary);
         fs::declareMeshNormalKinematics(system, o.operator_tag, {std::move(declaration)});
+    }
+    if (Z) {
+        // The subscale copies the velocity space on every cell and the rate rows
+        // act on u + z: the combined mass is singular and the split of u + z is
+        // an algebraic equation.  Declared after the last install on the
+        // operator; the driver initializes it before the first step.
+        FE::timestepping::declareOverlappingFields(system, o.operator_tag, u_id, Z->id, F.options());
+        // The energy statement of the method holds for constant steps.
+        FE::timestepping::requireConstantSteps(
+            system, "IncompressibleNavierStokesVMSModule (Stabilization_method = DynamicASGS)");
     }
     effective_configuration_artifact_ = makeEffectiveConfigurationArtifact(
         o, free_surfaces, system, dim, preflight.enable_vms);
