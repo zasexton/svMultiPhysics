@@ -1,6 +1,7 @@
 #include "LevelSet/LevelSetInterfacePreservingRedistancing.h"
 
 #include "Dofs/EntityDofMap.h"
+#include "LevelSet/detail/PlanarSegmentDistance.h"
 #include "Spaces/FunctionSpace.h"
 
 #if FE_HAS_MPI
@@ -145,7 +146,9 @@ void sumCount(const Collective& context, std::size_t& value)
     return local;
 }
 
-using Point2 = std::array<Real, 2>;
+using detail::Point2;
+using detail::distanceToSegments;
+using detail::openEnds;
 
 struct CellData {
     std::array<std::size_t, 3> dof{};
@@ -266,19 +269,19 @@ constexpr std::array<std::array<std::size_t, 2>, 3> kEdges{{{0u, 1u}, {1u, 2u}, 
     return out;
 }
 
-struct Ray {
-    Point2 origin{};
-    Point2 direction{};
-};
+} // namespace
 
+namespace detail {
 // End points that belong to a single segment, continued away from it.  A
 // cell touched by the zero set at one vertex reports a segment of zero
 // length there; it has no direction and ends nothing.
-[[nodiscard]] std::vector<Ray> openEnds(const std::vector<Real>& segments)
+std::vector<Ray> openEnds(const std::vector<Real>& segments,
+                          std::span<const std::uint8_t> boundary_ends)
 {
     struct End {
         Point2 p{};
         Point2 other{};
+        bool boundary{};
     };
     const std::size_t count = segments.size() / 4u;
     std::vector<End> ends;
@@ -289,8 +292,8 @@ struct Ray {
         if (p0 == p1) {
             continue;
         }
-        ends.push_back({p0, p1});
-        ends.push_back({p1, p0});
+        ends.push_back({p0, p1, boundary_ends.empty() || boundary_ends[2u * s] != 0});
+        ends.push_back({p1, p0, boundary_ends.empty() || boundary_ends[2u * s + 1u] != 0});
     }
     std::sort(ends.begin(), ends.end(), [](const End& a, const End& b) {
         if (a.p[0] != b.p[0]) {
@@ -310,7 +313,7 @@ struct Ray {
         while (j < ends.size() && ends[j].p == ends[i].p) {
             ++j;
         }
-        if (j - i == 1u) {
+        if (j - i == 1u && ends[i].boundary) {
             const Real dx = ends[i].p[0] - ends[i].other[0];
             const Real dy = ends[i].p[1] - ends[i].other[1];
             const Real length = std::hypot(dx, dy);
@@ -325,9 +328,8 @@ struct Ray {
     return rays;
 }
 
-[[nodiscard]] Real distanceToSegments(const Point2& x,
-                                      const std::vector<Real>& segments,
-                                      const std::vector<Ray>& rays)
+Real distanceToSegments(const Point2& x, const std::vector<Real>& segments,
+                        const std::vector<Ray>& rays)
 {
     Real best = std::numeric_limits<Real>::infinity();
     const std::size_t count = segments.size() / 4u;
@@ -355,6 +357,9 @@ struct Ray {
     return best;
 }
 
+} // namespace detail
+
+namespace {
 [[nodiscard]] std::string validate(Real isovalue, std::span<const Real> values,
                                    std::size_t n)
 {

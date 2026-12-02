@@ -15,6 +15,7 @@
 #include "Geometry/MappingFactory.h"
 
 #include "Mesh/Core/MeshBase.h"
+#include "Mesh/Topology/DistributedTopology.h"
 
 #include <algorithm>
 #include <optional>
@@ -708,6 +709,14 @@ void MeshAccess::forEachBoundaryFace(
         }
 
         callback(static_cast<GlobalIndex>(f), adj_cell);
+    }
+}
+
+void MeshAccess::forEachPhysicalBoundaryFace(
+    std::function<void(GlobalIndex, GlobalIndex)> callback) const {
+    for (const auto face : svmp::DistributedTopology::global_boundary_faces(mesh_, /*owned_only=*/true)) {
+        const auto cells = mesh_.face_cells(face);
+        callback(face, cells[0] != svmp::INVALID_INDEX ? cells[0] : cells[1]);
     }
 }
 

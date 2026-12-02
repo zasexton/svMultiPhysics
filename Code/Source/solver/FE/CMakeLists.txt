@@ -1047,6 +1047,11 @@ if(FE_WITH_MESH)
     )
 endif()
 
+if(FE_WITH_MESH AND FE_ENABLE_ASSEMBLY)
+    list(APPEND FE_LEVELSET_HEADERS LevelSet/PlanarMaterialSignedDistance.h)
+    list(APPEND FE_LEVELSET_SOURCES LevelSet/PlanarMaterialSignedDistance.cpp)
+endif()
+
 # The PDE velocity extension works on the Mesh library's distributed mesh.
 if(FE_WITH_MESH)
     list(APPEND FE_LEVELSET_HEADERS
@@ -2611,6 +2616,9 @@ if(FE_BUILD_TESTS)
                 Tests/Unit/LevelSet/test_LevelSetSideSupport.cpp
             )
         endif()
+        if(FE_WITH_MESH AND FE_ENABLE_ASSEMBLY)
+            list(APPEND FE_LEVELSET_TEST_SOURCES Tests/Unit/LevelSet/test_PlanarMaterialSignedDistance.cpp)
+        endif()
         add_executable(test_fe_levelset ${FE_LEVELSET_TEST_SOURCES})
         _svmp_fe_target_enable_warnings(test_fe_levelset)
         target_link_libraries(test_fe_levelset
@@ -3304,6 +3312,9 @@ if(FE_BUILD_TESTS)
         if(NOT FE_WITH_MESH)
             list(FILTER FE_LEVELSET_MPI_TEST_SOURCES EXCLUDE
                 REGEX "test_LevelSetPdeVelocityExtensionMPI\\.cpp$")
+        endif()
+        if(FE_WITH_MESH AND FE_ENABLE_ASSEMBLY)
+            list(APPEND FE_LEVELSET_MPI_TEST_SOURCES Tests/Unit/LevelSet/test_PlanarMaterialSignedDistance.cpp)
         endif()
         if(FE_LEVELSET_MPI_TEST_SOURCES)
             add_executable(test_fe_levelset_mpi ${FE_LEVELSET_MPI_TEST_SOURCES})
