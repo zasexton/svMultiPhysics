@@ -26044,6 +26044,7 @@ void FESystem::updateConstraints(double time, double dt)
     invalidateGeneratedBoundaryNitscheTraceCertificates();
     closed_small_cut_aggregation_prolongations_.clear();
     bool any_updated = false;
+    std::exception_ptr value_failure;
 
     try {
         any_updated = updateTimeDependentConstraintValues(time, [&](double t) {
@@ -26065,8 +26066,16 @@ void FESystem::updateConstraints(double time, double dt)
     } catch (...) {
         invalidateGeneratedBoundaryNitscheTraceCertificates();
         closed_small_cut_aggregation_prolongations_.clear();
-        throw;
+        value_failure = std::current_exception();
     }
+    // A boundary value may exist on just one owner. Agree on failure
+    // before any rank enters the following publication or leaves for rollback.
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(activeMpiCommunicator());
+#else
+    const CollectiveCommunicator comm;
+#endif
+    requireCollectivePhasePreparation(value_failure, comm, "refresh time-dependent constraint values");
 
     if (any_updated) {
         ++constraint_time_epoch_;

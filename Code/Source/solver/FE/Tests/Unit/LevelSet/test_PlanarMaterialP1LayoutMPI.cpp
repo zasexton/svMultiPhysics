@@ -10,6 +10,7 @@
 #include "Assembly/StandardAssembler.h"
 #include "Backends/Interfaces/DofPermutation.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
+#include "Constraints/SystemConstraint.h"
 #include "Forms/CutCellForms.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormKernels.h"
@@ -229,6 +230,21 @@ TEST(PlanarMaterialP1LayoutMPI, OwnedGhostPenaltyRowsSeparateDisjointWetCrossing
         }
 }
 
+// A boundary value which is unavailable on its owner only after the
+// transported cut has been installed at the new endpoint.
+class EndpointBoundaryValue final : public constraints::ISystemConstraint {
+public:
+    bool fail_on_owner{false};
+    void apply(const systems::FESystem&, constraints::AffineConstraints&) override {}
+    bool updateValues(const systems::FESystem&, constraints::AffineConstraints&, double, double) override
+    {
+        if (fail_on_owner) throw std::runtime_error("endpoint boundary value unavailable");
+        return false;
+    }
+    bool isTimeDependent() const noexcept override { return true; }
+    systems::SetupStorageRequirements storageRequirements() const noexcept override { return {}; }
+};
+
 TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABackgroundUnknown)
 {
     const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
@@ -243,6 +259,9 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
         const auto p = system.addField({.name = "p", .space = space, .components = 1});
         if (background)
             system.addField({.name = "phi", .space = space, .components = 1});
+        auto endpoint_value = std::make_unique<EndpointBoundaryValue>();
+        auto* boundary_value = endpoint_value.get();
+        system.addSystemConstraint(std::move(endpoint_value));
         system.addOperator("mass");
         system.addCutVolumeKernel("mass", request().interface_marker, geometry::CutIntegrationSide::Negative,
                                   p, std::make_shared<assembly::MassKernel>(1.));
@@ -279,8 +298,20 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
             cut.domain, {}, {}, mesh, {}, cut.evaluator, req.generated_domain_id,
             systems::ownershipCollective(comm)));
         context->setFieldDofMaps(maps);
+        const auto* accepted = system.cutIntegrationContext();
+        const auto accepted_rows = system.dofHandler().getNumDofs();
+        system.beginCutIntegrationContextTransaction();
         system.setCutIntegrationContext(context);
-        system.setup(opts);
+        ASSERT_TRUE(system.rebindCutFieldLayout());
+        boundary_value->fail_on_owner = comm.rank() == 0;
+        EXPECT_THROW(system.updateConstraints(.25, .05), std::exception);
+        boundary_value->fail_on_owner = false;
+        system.rollbackCutIntegrationContextTransaction();
+        EXPECT_EQ(system.cutIntegrationContext(), accepted);
+        EXPECT_EQ(system.dofHandler().getNumDofs(), accepted_rows);
+        system.setCutIntegrationContext(context);
+        ASSERT_TRUE(system.rebindCutFieldLayout());
+        EXPECT_NO_THROW(system.updateConstraints(.25, .05));
         const auto n = layout->numRows();
         const auto total = 3 * n + (background ? 4 : 0);
         EXPECT_EQ(system.dofHandler().getNumDofs(), total);
