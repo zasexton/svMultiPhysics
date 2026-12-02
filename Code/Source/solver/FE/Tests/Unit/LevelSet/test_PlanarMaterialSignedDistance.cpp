@@ -253,6 +253,36 @@ TEST(PlanarMaterialSignedDistance, RejectsAnAppendedUnregisteredExposedFragment)
     EXPECT_THROW((void)derivePlanarMaterialSignedDistance(changed, mesh, field), std::invalid_argument);
 }
 
+TEST(PlanarMaterialSignedDistance, CheckpointRestoresASubUlpWallWedgeAndRejectsAlteredInput)
+{
+    const systems::CollectiveCommunicator comm;
+    const auto native = meshOf({1, 1, 2, 1, 1, 2}, {0, 1, 2});
+    assembly::MeshAccess mesh(*native);
+    const auto field = scalarP1(*native);
+    auto req = request();
+    req.isovalue = 0;
+    req.source.value_revision = 19;
+    const auto source = tinyWedgeAt(1);
+    const auto cut = interfaces::buildPlanarMaterialCut(req, mesh, {&source, 1});
+    const auto packet = systems::packPlanarMaterialCheckpoint(cut, mesh, comm);
+    auto initial_request = req;
+    initial_request.source.value_revision = 1;
+    const auto restored = systems::restorePlanarMaterialCheckpoint(initial_request, mesh, packet, comm);
+    EXPECT_EQ(restored.domain.request().source.value_revision, 19u);
+    EXPECT_EQ(restored.trajectorySourceDigest(), cut.trajectorySourceDigest());
+    const auto observed = derivePlanarMaterialSignedDistance(restored, mesh, field);
+    EXPECT_EQ(observed.coefficients, derivePlanarMaterialSignedDistance(cut, mesh, field).coefficients);
+    EXPECT_LT(*std::min_element(observed.coefficients.begin(), observed.coefficients.end()), 0);
+    auto damaged = packet;
+    damaged.back() ^= 1u;
+    EXPECT_THROW((void)systems::restorePlanarMaterialCheckpoint(req, mesh, damaged, comm), std::invalid_argument);
+    initial_request.interface_marker++;
+    EXPECT_THROW((void)systems::restorePlanarMaterialCheckpoint(initial_request, mesh, packet, comm), std::invalid_argument);
+    auto edited = cut;
+    edited.overlaps.clear();
+    EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(edited, mesh, comm), std::invalid_argument);
+}
+
 TEST(PlanarMaterialSignedDistance, ReportsWhenTheShiftedCoefficientCannotRepresentThePhase)
 {
     const auto native = meshOf({0, 0, 1, 0, 0, 1}, {0, 1, 2});

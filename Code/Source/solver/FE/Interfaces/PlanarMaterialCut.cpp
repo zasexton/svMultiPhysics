@@ -1236,6 +1236,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 struct PlanarMaterialCut::Storage {
     std::uint64_t source_digest{};
     detail::PlanarMaterialCutBuilder::SourceSignatures owned_sources;
+    std::vector<std::uint64_t> owned_trajectory_words;
     LevelSetInterfaceDomain registered_domain;
     RepresentedDomain cells;
     std::vector<OwnedSurfaceParent> owned_surface;
@@ -1261,6 +1262,15 @@ const detail::PlanarMaterialCutBuilder::SourceSignatures&
 detail::PlanarMaterialCutBuilder::ownedSources(const PlanarMaterialCut& cut)
 {
     return cut.geometry_->owned_sources;
+}
+
+std::span<const std::uint64_t> detail::PlanarMaterialCutBuilder::ownedTrajectoryWords(const PlanarMaterialCut& cut)
+{
+    if (!cut.matchesTrajectoryDomain(cut.domain) ||
+        &cut.domain.fragments() != &cut.geometry_->registered_domain.fragments())
+        throw std::invalid_argument("a material checkpoint requires the frozen trajectory domain");
+    cut.validateRegisteredOverlaps();
+    return cut.geometry_->owned_trajectory_words;
 }
 
 std::uint64_t detail::PlanarMaterialCutBuilder::validateLayoutCharts(const PlanarMaterialCut& cut,
@@ -2372,7 +2382,7 @@ PlanarMaterialCut buildPlanarMaterialCut(CutInterfaceDomainRequest request, cons
     using Builder = detail::PlanarMaterialCutBuilder;
     Builder::SourceSignatures signatures;
     const auto digest = Builder::sourceDigest(trajectories, &signatures);
-    return Builder::build(std::move(request), mesh, trajectories, digest, std::move(signatures));
+    return Builder::build(std::move(request), mesh, trajectories, digest, std::move(signatures), trajectories);
 }
 
 std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const PlanarMaterialTriangle> owned,
@@ -2393,7 +2403,7 @@ std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const Pla
 PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
     std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest,
-    SourceSignatures owned_sources, const ExteriorEdges* exterior)
+    SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned, const ExteriorEdges* exterior)
 {
     request.implicit_geometry_mode = "PlanarMaterial";
     request.implicit_quadrature_backend = "PlanarMaterial";
@@ -2528,6 +2538,8 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     }
     represented->source_digest = source_digest;
     represented->owned_sources = std::move(owned_sources);
+    for (const auto& triangle : owned)
+        detail::forEachSourceWord(triangle, [&](auto word) { represented->owned_trajectory_words.push_back(word); });
     represented->registered_domain = result.domain;
     represented->registered_overlaps = result.overlaps;
     result.evaluator.value = [represented, iso = request.isovalue](GlobalIndex cell, const Point& xi,

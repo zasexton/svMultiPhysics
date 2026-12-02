@@ -114,17 +114,29 @@ bool intersects(const Box& a, const Box& b)
     return a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
 }
 
+#endif
+
 constexpr int fixed_words = 34; // source key, 3x3x3 coordinates, three edge ids, exact chart size
 void append(std::vector<std::uint64_t>& words, const PlanarMaterialTriangle& t)
 {
     interfaces::detail::forEachSourceWord(t, [&](std::uint64_t word) { words.push_back(word); });
 }
-PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& record)
+std::span<const std::uint64_t> takeRecord(std::span<const std::uint64_t>& records)
 {
-    if (record.size() < fixed_words || record[fixed_words - 1] > record.size() - fixed_words)
+    if (records.size() < fixed_words || records[fixed_words - 1] > records.size() - fixed_words)
         throw std::invalid_argument("truncated planar material trajectory");
+    if (records[0] > static_cast<std::uint64_t>(std::numeric_limits<GlobalIndex>::max()) ||
+        records[2] > static_cast<std::uint64_t>(std::numeric_limits<LocalIndex>::max()))
+        throw std::invalid_argument("invalid planar material source identity");
+    const auto size = fixed_words + static_cast<std::size_t>(records[fixed_words - 1]);
+    const auto record = records.first(size);
+    records = records.subspan(size);
+    return record;
+}
+PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& records)
+{
+    const auto record = takeRecord(records);
     const auto* words = record.data();
-    const auto size = fixed_words + static_cast<std::size_t>(record[fixed_words - 1]);
     PlanarMaterialTriangle t;
     t.source_parent_global_id = static_cast<GlobalIndex>(*words++);
     t.source_region = *words++;
@@ -134,12 +146,86 @@ PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& record)
             for (auto& x : p)
                 x = std::bit_cast<Real>(*words++);
     std::copy_n(words, 3, t.interface_edges.begin());
-    t.source_chart_words.assign(record.begin() + fixed_words,
-                                record.begin() + static_cast<std::ptrdiff_t>(size));
-    record = record.subspan(size);
+    t.source_chart_words.assign(record.begin() + fixed_words, record.end());
     return t;
 }
 
+#if SVMP_FE_WITH_MESH
+using WordDigest = interfaces::detail::PlanarMaterialWordDigest;
+constexpr std::uint64_t checkpoint_magic = 0x5356504d43555431ull; // SVPMCUT1
+
+std::uint64_t wordDigest(std::span<const std::uint64_t> words)
+{
+    WordDigest digest;
+    for (const auto word : words) digest.append(word);
+    return digest.value();
+}
+
+std::uint64_t checkpointDomain(const interfaces::CutInterfaceDomainRequest& request)
+{
+    WordDigest digest;
+    const auto text = [&](const std::string& value) {
+        digest.append(value.size());
+        for (const unsigned char c : value) digest.append(c);
+    };
+    text(request.generated_domain_id);
+    text(request.source.identifier());
+    digest.append(static_cast<std::uint64_t>(request.source.kind));
+    digest.append(static_cast<std::uint64_t>(request.interface_marker));
+    digest.append(static_cast<std::uint64_t>(request.frame));
+    digest.append(std::bit_cast<std::uint64_t>(request.isovalue == 0 ? Real{0} : request.isovalue));
+    digest.append(std::bit_cast<std::uint64_t>(request.tolerance));
+    digest.append(static_cast<std::uint64_t>(request.coefficient_classification_policy));
+    digest.append(static_cast<std::uint64_t>(request.resolvedInterfaceQuadratureOrder()));
+    digest.append(static_cast<std::uint64_t>(request.resolvedVolumeQuadratureOrder()));
+    digest.append(static_cast<std::uint64_t>(request.resolvedClippedVolumeQuadratureOrder()));
+    digest.append(request.quadrature_policy_key);
+    digest.append(request.keep_degenerate_fragments);
+    return digest.value();
+}
+
+std::uint64_t checkpointMesh(const assembly::MeshAccess& mesh, const CollectiveCommunicator& comm)
+{
+    std::vector<std::uint64_t> local;
+    collectivePreparation(comm, "check material restart mesh", [&] {
+        if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
+            throw std::invalid_argument("material restart mesh and communicator disagree");
+        std::vector<GlobalIndex> nodes;
+        std::vector<Point> points;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            mesh.getCellNodes(cell, nodes);
+            mesh.getCellCoordinates(cell, points);
+            if (mesh.getCellType(cell) != ElementType::Triangle3 || mesh.getCellGeometryOrder(cell) != 1 ||
+                nodes.size() != 3 || points.size() != 3)
+                throw std::invalid_argument("material restart requires affine Triangle3 parent charts");
+            WordDigest chart;
+            for (std::size_t i = 0; i < 3; ++i) {
+                chart.append(static_cast<std::uint64_t>(mesh.vertexGlobalId(nodes[i])));
+                for (const Real x : points[i])
+                    chart.append(std::bit_cast<std::uint64_t>(x == 0 ? Real{0} : x));
+            }
+            local.push_back(static_cast<std::uint64_t>(mesh.getCellGlobalId(cell)));
+            local.push_back(chart.value());
+        });
+    });
+    const auto all = collectiveGatherWords(local, comm, "identify material restart mesh");
+    WordDigest digest;
+    collectivePreparation(comm, "order material restart parents", [&] {
+        std::map<std::uint64_t, std::uint64_t> parents;
+        for (std::size_t i = 0; i < all.size(); i += 2)
+            if (!parents.emplace(all[i], all[i + 1]).second)
+                throw std::invalid_argument("multiple owners of a material restart parent");
+        digest.append(parents.size());
+        for (const auto& [parent, chart] : parents) {
+            digest.append(parent);
+            digest.append(chart);
+        }
+    });
+    return digest.value();
+}
+#endif
+
+#if FE_HAS_MPI
 struct WireBuffer {
     std::vector<int> counts, offsets;
     std::vector<std::uint64_t> words;
@@ -179,7 +265,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
         owned_digest = Builder::sourceDigest(owned, &signatures);
     });
     if (!comm.isParallel())
-        return Builder::build(std::move(request), mesh, owned, owned_digest, std::move(signatures));
+        return Builder::build(std::move(request), mesh, owned, owned_digest, std::move(signatures), owned);
 #if FE_HAS_MPI
     // Reduce original owned sources once, before routing can replicate them or
     // drop an image that misses a receiver. Dry receivers take the same identity.
@@ -237,7 +323,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
             while (!records.empty())
                 visible.push_back(unpack(records));
         }
-        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures),
+        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures), owned,
                                       exterior ? &*exterior : nullptr));
     });
     return std::move(*result);
@@ -245,4 +331,75 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     throw std::invalid_argument("parallel planar material transport requires MPI");
 #endif
 }
+
+#if SVMP_FE_WITH_MESH
+std::vector<std::uint64_t> packPlanarMaterialCheckpoint(const interfaces::PlanarMaterialCut& cut,
+    const assembly::MeshAccess& mesh, const CollectiveCommunicator& comm)
+{
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    const auto background = checkpointMesh(mesh, comm);
+    std::span<const std::uint64_t> owned;
+    collectivePreparation(comm, "capture material checkpoint", [&] {
+        const auto& req = cut.domain.request();
+        if (req.mesh_geometry_revision != mesh.geometryRevision() || req.mesh_topology_revision != mesh.topologyRevision() ||
+            req.ownership_revision != mesh.ownershipRevision())
+            throw std::invalid_argument("a material checkpoint requires its current receiving mesh");
+        (void)Builder::validateLayoutCharts(cut, mesh);
+        owned = Builder::ownedTrajectoryWords(cut);
+    });
+    const auto gathered = collectiveGatherWords(owned, comm, "gather material checkpoint trajectories");
+    std::vector<std::uint64_t> result;
+    collectivePreparation(comm, "order material checkpoint trajectories", [&] {
+        auto records = std::span<const std::uint64_t>(gathered);
+        std::map<interfaces::detail::PlanarMaterialSourceId, std::span<const std::uint64_t>> ordered;
+        while (!records.empty()) {
+            const auto record = takeRecord(records);
+            const interfaces::detail::PlanarMaterialSourceId id{static_cast<GlobalIndex>(record[0]),
+                record[1], static_cast<LocalIndex>(record[2])};
+            if (!ordered.emplace(id, record).second)
+                throw std::invalid_argument("duplicate material checkpoint trajectory");
+        }
+        const auto& req = cut.domain.request();
+        result = {checkpoint_magic, background, checkpointDomain(req), req.source.layout_revision,
+                  req.source.value_revision, cut.trajectorySourceDigest(), ordered.size()};
+        for (const auto& [id, record] : ordered)
+            result.insert(result.end(), record.begin(), record.end());
+        result.push_back(wordDigest(result));
+    });
+    if (!collectiveCanonicalWordsAgree(result, comm, "capture material checkpoint"))
+        throw std::invalid_argument("different material checkpoint domains on the active ranks");
+    return result;
+}
+
+interfaces::PlanarMaterialCut restorePlanarMaterialCheckpoint(interfaces::CutInterfaceDomainRequest request,
+    const assembly::MeshAccess& mesh, std::span<const std::uint64_t> words, const CollectiveCommunicator& comm)
+{
+    if (!collectiveCanonicalWordsAgree(words, comm, "read material checkpoint"))
+        throw std::invalid_argument("different material checkpoint data on the active ranks");
+    const auto background = checkpointMesh(mesh, comm);
+    std::vector<PlanarMaterialTriangle> local;
+    collectivePreparation(comm, "restore material checkpoint", [&] {
+        if (words.size() < 8 || words[0] != checkpoint_magic || words[1] != background ||
+            words[2] != checkpointDomain(request) || words.back() != wordDigest(words.first(words.size() - 1)))
+            throw std::invalid_argument("material checkpoint is corrupt or belongs to a different mesh or domain");
+        request.source.layout_revision = words[3];
+        request.source.value_revision = words[4];
+        request.mesh_geometry_revision = request.mesh_topology_revision = request.ownership_revision = 0;
+        std::set<GlobalIndex> parents;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) { parents.insert(mesh.getCellGlobalId(cell)); });
+        auto records = words.subspan(7, words.size() - 8);
+        std::size_t count = 0;
+        while (!records.empty()) {
+            auto t = unpack(records);
+            if (parents.contains(t.source_parent_global_id)) local.push_back(std::move(t));
+            ++count;
+        }
+        if (count != words[6]) throw std::invalid_argument("material checkpoint trajectory count differs");
+    });
+    auto result = buildDistributedPlanarMaterialCut(std::move(request), mesh, local, comm);
+    if (result.trajectorySourceDigest() != words[5] || collectiveSumSize(local.size(), comm) != words[6])
+        throw std::invalid_argument("material checkpoint lost a source during repartition");
+    return result;
+}
+#endif
 } // namespace svmp::FE::systems

@@ -92,6 +92,7 @@ struct PlanarMaterialCutBuilder {
                                      const RegionalIndices& layout_vertices);
     static std::shared_ptr<const void> producer(const PlanarMaterialCut& cut);
     static const SourceSignatures& ownedSources(const PlanarMaterialCut& cut);
+    static std::span<const std::uint64_t> ownedTrajectoryWords(const PlanarMaterialCut& cut);
     /// One record per exact original vertex incident on a positive-area owner piece.
     /// Header words are parent, region, simplex, vertex and stencil length.
     /// The stencil encodes just the nonzero rational weights, sorted by global row.
@@ -104,7 +105,8 @@ struct PlanarMaterialCutBuilder {
                                       SourceSignatures* signatures = nullptr);
     static PlanarMaterialCut build(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                    std::span<const PlanarMaterialTriangle> visible, std::uint64_t source_digest,
-                                   SourceSignatures owned_sources, const ExteriorEdges* exterior = nullptr);
+                                   SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned,
+                                   const ExteriorEdges* exterior = nullptr);
 };
 
 } // namespace svmp::FE::interfaces::detail
