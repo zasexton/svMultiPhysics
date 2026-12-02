@@ -7681,9 +7681,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     dumpActiveCutVolumeRulesForProbe(*sim.fe_system,
                                      sim.time_history->stepIndex());
   }
-  logLevelSetMaintenanceCoverageDiagnostics(
-      activeCutVolumeRequests(params),
-      level_set_maintenance);
+  auto transported_cut_requests = transient_active_cut_requests;
+  if (carried_flow) {
+    std::erase_if(transported_cut_requests, [&](const auto& r) { return r.domain_id == carried_flow->domain_id; });
+  }
+  logLevelSetMaintenanceCoverageDiagnostics(transported_cut_requests, level_set_maintenance);
   logWetVolumeDiagnostics(
       activeCutVolumeRequests(params),
       sim.fe_system->cutIntegrationContext(),
@@ -7890,7 +7892,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             history, expected_attempt_index, phase);
       };
   const bool track_transient_cut_topology =
-      transient_selection.track_cut_topology;
+      transient_selection.track_cut_topology && !carried_flow;
   auto cut_topology_attempt_tracker =
       std::shared_ptr<TransientCutTopologyAttemptTracker>(
           cut_geometry, &cut_geometry->topologyTracker());
@@ -8576,6 +8578,13 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           // per-step-only generated state can skip every within-solve endpoint
           // synchronization, so the authoritative gate must observe h.u()
           // itself immediately before deciding.
+          if (carried_flow) {
+            const auto* installed = sim.fe_system->cutIntegrationContext();
+            if (!installed || !installed->materialTrajectoryBinding(carried_flow->marker))
+              throw std::logic_error("The carried candidate gate requires its solved endpoint geometry.");
+            two_fluid_stage.bindCandidateNumerics(newton_report);
+            return kinematic_candidate_rejection(h);
+          }
           const auto final_cut_report = cut_geometry->refreshCached(
               h.u(), "final_candidate_topology_gate");
           two_fluid_stage.bindCandidateNumerics(newton_report);
@@ -10020,7 +10029,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         pending_phase_work_mark.accepted_attempts,
         pending_phase_work_mark.accepted_rows,
         step_acceptance_attempt);
-    if (!level_set_maintenance_changed) {
+    if (!level_set_maintenance_changed && !carried_flow) {
       cut_report = refreshActiveCutIntegrationContextCached(
           sim, params, h.u(), *cut_lifecycle, *cut_refresh_cache,
           "accepted_step");

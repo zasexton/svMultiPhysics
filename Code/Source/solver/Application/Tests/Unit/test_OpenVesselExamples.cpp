@@ -1722,6 +1722,54 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 #endif
 }
 
+TEST(OpenVesselExamples, CarriedFreeSurfaceAdvancesARealXmlDeckToItsFirstOutput)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && FE_HAS_EIGEN)
+  GTEST_SKIP() << "Requires the native Triangle3 mesh and Eigen";
+#else
+  ensure_mpi_initialized_for_open_vessel_builder();
+  const auto temp = fs::temp_directory_path() /
+      ("svmp_carried_step_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(fs::create_directory(temp));
+  struct Cleanup {
+    fs::path directory;
+    ~Cleanup() { std::error_code ec; fs::remove_all(directory, ec); }
+  } cleanup{temp};
+  const ScopedCurrentPath cwd(temp);
+  std::ofstream("triangle.vtu") << R"xml(<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>
+<Piece NumberOfPoints="3" NumberOfCells="1">
+<PointData><DataArray type="Float64" Name="phi" format="ascii">-.25 .75 .75</DataArray></PointData>
+<Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">0 0 0 1 0 0 0 1 0</DataArray></Points>
+<Cells><DataArray type="Int32" Name="connectivity" format="ascii">0 1 2</DataArray>
+<DataArray type="Int32" Name="offsets" format="ascii">3</DataArray>
+<DataArray type="UInt8" Name="types" format="ascii">5</DataArray></Cells>
+</Piece></UnstructuredGrid></VTKFile>)xml";
+  std::ofstream("solver.xml") << R"xml(<?xml version="1.0"?>
+<svMultiPhysicsFile version="0.1"><GeneralSimulationParameters>
+<Use_new_OOP_solver>true</Use_new_OOP_solver><Continue_previous_simulation>false</Continue_previous_simulation>
+<Number_of_spatial_dimensions>2</Number_of_spatial_dimensions><Searched_file_name_to_trigger_stop>STOP_SIM</Searched_file_name_to_trigger_stop>
+<Combine_time_series>true</Combine_time_series><Name_prefix_of_saved_VTK_files>result</Name_prefix_of_saved_VTK_files>
+<Start_saving_after_time_step>1</Start_saving_after_time_step><Increment_in_saving_restart_files>10000</Increment_in_saving_restart_files>
+<Convert_BIN_to_VTK_format>0</Convert_BIN_to_VTK_format><Verbose>0</Verbose><Warning>0</Warning><Debug>0</Debug>
+<Number_of_time_steps>1</Number_of_time_steps><Time_step_size>0.002</Time_step_size>
+<Spectral_radius_of_infinite_time_step>0.5</Spectral_radius_of_infinite_time_step>
+<Save_results_to_VTK_format>true</Save_results_to_VTK_format><Save_results_in_folder>results</Save_results_in_folder>
+<Increment_in_saving_VTK_files>1</Increment_in_saving_VTK_files>
+</GeneralSimulationParameters><Add_mesh name="triangle"><Mesh_file_path>triangle.vtu</Mesh_file_path></Add_mesh>
+<Add_equation type="fluid"><Density>1</Density><Viscosity model="Constant"><Value>.01</Value></Viscosity>
+<Module_options>jit=false</Module_options>
+<LS type="GMRES"><Linear_algebra type="eigen"/></LS>
+<Add_BC name="front"><Type>Free_surface</Type><Implementation>UnfittedLevelSet</Implementation>
+<Level_set_field_name>phi</Level_set_field_name><Active_domain>LevelSetNegative</Active_domain>
+<Generated_interface_domain_id>front</Generated_interface_domain_id><Carry_material_interface>true</Carry_material_interface>
+</Add_BC></Add_equation><Add_equation type="level_set"><Level_set_field_name>phi</Level_set_field_name>
+</Add_equation></svMultiPhysicsFile>)xml";
+  ASSERT_NO_THROW(application::core::ApplicationDriver::run((temp/"solver.xml").string()));
+  EXPECT_TRUE(fs::exists(temp/"results"/"result_001.vtu"));
+#endif
+}
+
 TEST(OpenVesselExamples,
      SimulationDependencyPreflightResolvesTwoFluidMaterialInterfaceInEitherOrder)
 {
