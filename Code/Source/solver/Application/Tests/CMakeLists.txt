@@ -27,6 +27,7 @@ add_executable(test_application
   ../Core/LevelSetMaintenanceConfiguration.cpp
   ../Core/LevelSetMaintenanceTransactionConsensus.cpp
   ../Core/MeshCollection.cpp
+  ../Core/PlanarMaterialResults.cpp
   ../Core/SimulationBuilder.cpp
   ../Translators/EquationTranslator.cpp
   ../Translators/LevelSetConfigurationParsing.cpp
@@ -91,6 +92,7 @@ if(FE_ENABLE_MPI AND MPIEXEC_EXECUTABLE)
     ../Core/LevelSetMaintenanceConfiguration.cpp
     ../Core/LevelSetMaintenanceTransactionConsensus.cpp
     ../Core/MeshCollection.cpp
+    ../Core/PlanarMaterialResults.cpp
     ../Core/SimulationBuilder.cpp
     ../Translators/EquationTranslator.cpp
     ../Translators/LevelSetConfigurationParsing.cpp
