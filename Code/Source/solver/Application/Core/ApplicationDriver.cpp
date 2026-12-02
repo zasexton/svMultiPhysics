@@ -79,6 +79,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
 #include "FE/Analysis/ConstraintRangeCertificate.h"
 #include "FE/TimeStepping/NewtonSolver.h"
+#include "FE/TimeStepping/OverlappingFieldInitialization.h"
 #include "FE/TimeStepping/StepContext.h"
 #include "FE/TimeStepping/StepParticipants.h"
 #include "FE/TimeStepping/TimeHistory.h"
@@ -7671,6 +7672,23 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         sim.time_history->u(), "static_capillary_accepted");
   }
   initializeConservativePhaseStates(sim, level_set_maintenance);
+  // A system that declares overlapping fields (a cell-local field copying
+  // another field's space, rate rows on their sum) has a singular combined
+  // mass: its initial state, split, multiplier and carried rate are made
+  // consistent here, once the initial state is final and before the first
+  // step (every scheme).
+  if (svmp::FE::timestepping::findOverlappingFields(*sim.fe_system) != nullptr) {
+    const auto overlap_report = svmp::FE::timestepping::initializeOverlappingFields(
+        *sim.fe_system, *sim.backend, *sim.linear_solver, *sim.time_history,
+        {.time = sim.time_history->time()});
+    oopCout() << "[svMultiPhysics::Application] Overlapping-field initialization:"
+              << " constraint_defect_before=" << overlap_report.constraint_defect_before
+              << " split_defect_before=" << overlap_report.split_defect_before
+              << " constraint_defect=" << overlap_report.constraint_defect
+              << " split_defect=" << overlap_report.split_defect
+              << " rate_defect=" << overlap_report.rate_defect
+              << " state_change=" << overlap_report.state_change << std::endl;
+  }
   if (parseBoolEnv("SVMP_CUT_RULE_DUMP", false)) {
     dumpActiveCutVolumeRulesForProbe(*sim.fe_system,
                                      sim.time_history->stepIndex());
