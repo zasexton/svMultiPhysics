@@ -750,7 +750,7 @@ void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>
 // Geometry indexed by the producer's immutable fan order. Physical vertices
 // arrive in the source record even when the receiving rank has zero halo.
 struct TrajectoryPiece {
-    std::size_t overlap_index;
+    std::size_t overlap_index, polygon_index;
     WideTriangle old_position, new_position, scaled_velocity;
     WideGradient scaled_velocity_gradient;
     Real timed_interval{};
@@ -855,6 +855,7 @@ struct OriginalVertex {
 struct RepresentedCell {
     bool owned{false};
     bool clockwise_parent{false};
+    PlanarTriangleCoordinates physical_coordinates{};
     unsigned chart_vertex_mask{};
     std::map<std::uint64_t, std::vector<TrajectoryPiece>> trajectories;
     // Ghost reference points are expressed in this rank's own corner order.
@@ -1072,6 +1073,7 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                 auto& partition = parent.owned ? result.overlaps : field.ghost_overlaps;
                 auto& motion = field.trajectories[region.stable_id].emplace_back();
                 motion.overlap_index = partition.size();
+                motion.polygon_index = index;
                 motion.reference_area = area;
                 motion.old_area = trajectoryValue(old_area);
                 motion.new_area = trajectoryValue(new_area);
@@ -1521,32 +1523,42 @@ Real PlanarMaterialCut::maximumP1TrajectoryVelocityMismatch(
         const auto& cell = geometry_->cells.at(region.parent_cell);
         if (!cell.owned)
             continue;
-        const auto field = receiving_velocity(region);
-        for (const auto& u : field)
-            if (!std::isfinite(u[0]) || !std::isfinite(u[1]) || u[2] != 0)
-                throw std::invalid_argument("invalid receiving planar P1 velocity");
-
-        for (const auto& motion : cell.trajectories.at(region.stable_id)) {
-            if (motion.timed_interval > 0 && motion.timed_interval != elapsed)
+        const auto values = receiving_velocity(region);
+        const auto field = exactTriangle(values);
+        if (values.front()[2] != 0)
+            throw std::invalid_argument("invalid receiving planar P1 velocity");
+        const auto physical = exactTriangle(cell.physical_coordinates);
+        const Rational interval(elapsed);
+        std::optional<std::size_t> previous_polygon;
+        for (const auto& fan : cell.trajectories.at(region.stable_id)) {
+            if (previous_polygon == fan.polygon_index)
+                continue;
+            previous_polygon = fan.polygon_index;
+            const auto& pullback = cell.stage_pullbacks.at(fan.polygon_index);
+            if (pullback.motion && pullback.motion->elapsed != elapsed)
                 throw std::invalid_argument("material stage velocity belongs to a different time interval");
-            const auto& overlap = geometry_->registered_overlaps.at(motion.overlap_index);
-            // On each overlap both fields are affine. The norm of their
-            // difference is convex and attains its maximum at a vertex.
-            for (std::size_t k = 0; k < 3; ++k) {
-                const auto& xi = overlap.target_coordinates[k];
-                WidePoint difference{};
-                for (std::size_t d = 0; d < 2; ++d) {
-                    const long double base = field[0][d];
-                    const auto velocity = base + xi[0] * (field[1][d] - base)
-                                               + xi[1] * (field[2][d] - base);
-                    difference[d] = velocity - motion.scaled_velocity[k][d] / elapsed;
-                }
-                maximum = std::max(maximum, std::hypot(difference[0], difference[1]));
+
+            // The mismatch is affine in this single source simplex. Compute
+            // its vertex values on the exact charts before clipping or rounding.
+            Triangle mismatch;
+            for (std::size_t j = 0; j < 3; ++j) {
+                const auto& xi = pullback.image_in_parent[j];
+                const auto u = affinePoint(field, xi), x = affinePoint(physical, xi);
+                const auto& old = pullback.old_physical[j];
+                const auto k = pullback.motion ? pullback.motion->k[j] : Vertex{};
+                mismatch[j] = {u.x - (x.x - old.x + k.x) / interval,
+                               u.y - (x.y - old.y + k.y) / interval};
+            }
+            // A norm of an affine field attains its maximum on a polygon
+            // vertex. Even vertices that round to the same Real stay distinct.
+            for (const auto& xi : cell.material.at(fan.polygon_index)) {
+                const auto difference = affinePoint(mismatch, inversePoint(pullback.image_in_parent, xi));
+                maximum = std::max(maximum, std::hypot(trajectoryValue(difference.x), trajectoryValue(difference.y)));
             }
         }
     }
     const Real result = static_cast<Real>(maximum);
-    if (!std::isfinite(result))
+    if (!std::isfinite(result) || (result == 0 && maximum != 0))
         throw std::range_error("unrepresentable planar material velocity mismatch");
     return result;
 }
@@ -1645,6 +1657,18 @@ std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
 void PlanarMaterialTriangle::validate() const
 {
     (void)Source{*this};
+}
+
+PlanarTriangleCoordinates PlanarMaterialTriangle::sourceP1VertexValues(const PlanarTriangleCoordinates& field) const
+{
+    const Source source(*this);
+    const auto values = exactTriangle(field);
+    if (field.front()[2] != 0)
+        throw std::invalid_argument("transverse material velocity on a planar mesh");
+    PlanarTriangleCoordinates result{};
+    for (std::size_t j = 0; j < 3; ++j)
+        result[j] = rounded(affinePoint(values, source.coordinates[j]));
+    return result;
 }
 
 PlanarMaterialTriangle PlanarMaterialTriangle::withLinearVelocityInTime(
@@ -2387,6 +2411,8 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         if (!cell.regions.empty()) {
             const auto chart = producerChart(parent, mesh);
             cell.chart_vertex_mask = chart.vertices.global_mask;
+            if (parent.owned)
+                cell.physical_coordinates = chart.coordinates;
             represented->visible_chart_digest += chart.digest();
             ++represented->visible_wet_parents;
             if (represented->original_vertices.size() != prior_hits)

@@ -795,6 +795,47 @@ TEST(PlanarMaterialCut, MeasuresTheLargestVelocityDefectAtNewlyCutVertices)
     EXPECT_DOUBLE_EQ(cut.maximumP1TrajectoryVelocityMismatch(1., coefficients), 1.);
 }
 
+TEST(PlanarMaterialCut, BoundsTheVelocityDefectWhenDistinctOverlapVerticesRoundTogether)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto seed = material({{{.25,.125,0.}, {.5,.1875,0.}, {.25,.25,0.}}}, 11);
+    Triangle u0{}, us{};
+    u0[0][0] = u0[2][0] = .5;
+    u0[1][0] = std::ldexp(1., -55);
+    const auto image = seed.withLinearVelocityInTime(1., u0, us);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&image, 1});
+    const auto field = [](const auto&) {
+        const double a = std::ldexp(1., 39);
+        return Triangle{{{-a,0.,0.}, {a,0.,0.}, {-a,0.,0.}}};
+    };
+    ASSERT_FALSE(cut.overlaps.empty());
+    for (const auto& overlap : cut.overlaps)
+        for (const auto& xi : overlap.target_coordinates)
+            EXPECT_DOUBLE_EQ(xi[0], .5);
+    EXPECT_DOUBLE_EQ(cut.maximumP1TrajectoryVelocityMismatch(1., field), std::ldexp(1., -16));
+}
+
+TEST(PlanarMaterialCut, PredictsIdenticalVelocitiesAtSharedMaterialVerticesInAdjacentP1Charts)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    const auto left = material({{{.5,.5,0}, {.375,.25,0}, {.75,.25,0}}}, 11);
+    auto right = material({{{.5,.5,0}, {.75,.25,0}, {.75,.625,0}}}, 12);
+    right.source_parent_global_id = 1;
+    // The second parent's corners are (1,0), (1,1), (0,1).
+    right.source_coordinates = {{{0,.5,0}, {0,.25,0}, {.375,.25,0}}};
+    const Triangle left_field{{{.1,0,0}, {.2,0,0}, {.5,0,0}}};
+    const Triangle right_field{{{.2,0,0}, {.9,0,0}, {.5,0,0}}};
+    const auto ul = left.sourceP1VertexValues(left_field);
+    const auto ur = right.sourceP1VertexValues(right_field);
+    EXPECT_EQ(ul[0], ur[0]);
+    EXPECT_EQ(ul[2], ur[1]);
+    constexpr double h = 1./32.;
+    const std::array moved{left.withLinearVelocityInTime(h, ul, ul),
+                           right.withLinearVelocityInTime(h, ur, ur)};
+    EXPECT_NO_THROW((void)I::buildPlanarMaterialCut(request(), mesh, moved));
+}
+
 TEST(PlanarMaterialCut, FrozenTrajectoryDrivesNativeAndFunctionalAssembly)
 {
     namespace A = FE::assembly;

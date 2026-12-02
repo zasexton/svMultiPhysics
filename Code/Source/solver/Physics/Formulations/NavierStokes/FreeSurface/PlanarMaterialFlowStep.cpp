@@ -29,15 +29,6 @@ void prepareCollectively(const CollectiveCommunicator& comm, const char* phase, 
     FE::systems::requireCollectivePhasePreparation(failure, comm, phase);
 }
 
-// P1 evaluation in difference form preserves a constant even at a vertex
-// whose reference coordinates round very close to a parent edge.
-template<class Coefficient>
-Real evaluateP1(const std::array<Real, 3>& xi, const Coefficient& coefficient)
-{
-    const auto base = coefficient(0);
-    return base + xi[0] * (coefficient(1) - base) + xi[1] * (coefficient(2) - base);
-}
-
 std::vector<Real> stageVelocity(const ts::CandidateStageObservation& observation,
                                 const FE::systems::FESystem& system, FE::FieldId velocity,
                                 const PlanarMaterialP1Layout& layout, const CollectiveCommunicator& comm)
@@ -106,10 +97,11 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
         for (std::size_t i = 0; i < images.size(); ++i) {
             const auto& image = images[i];
             const auto& rows = source_layout.volumeRows(image.source_parent_global_id, image.source_region);
-            for (std::size_t k = 0; k < 3; ++k)
+            PlanarTriangleCoordinates field{};
+            for (std::size_t j = 0; j < 3; ++j)
                 for (int d = 0; d < 2; ++d)
-                    initial_velocity[i][k][d] = evaluateP1(image.source_coordinates[k],
-                        [&](int j) { return saved.velocity(rows[j], d); });
+                    field[j][d] = saved.velocity(rows[j], d);
+            initial_velocity[i] = image.sourceP1VertexValues(field);
         }
         trial_velocity = initial_velocity;
     });
@@ -224,7 +216,8 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
                 }
             };
             callbacks.on_step_rejected = [&](const auto&, auto reason, const auto&) {
-                correction_requested = reason == ts::StepRejectReason::ErrorTooLarge && defect > displacement_tolerance;
+                correction_requested = reason == ts::StepRejectReason::ErrorTooLarge &&
+                                       std::max(defect, vertex_correction) > displacement_tolerance;
             };
             try {
                 const auto report = ts::TimeLoop(options).run(transient, *solvers.factory, *solvers.linear, candidate, callbacks);

@@ -45,6 +45,9 @@ struct PlanarMaterialTriangle {
     /// that leaves every visible target parent.
     void validate() const;
 
+    /// Evaluate a parent's planar P1 field at the original material vertices.
+    [[nodiscard]] PlanarTriangleCoordinates sourceP1VertexValues(const PlanarTriangleCoordinates& field) const;
+
     /// Recompute the image from the same exact departure with one physical xy
     /// displacement per original vertex. Source charts and edge identities persist.
     [[nodiscard]] PlanarMaterialTriangle
