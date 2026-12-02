@@ -7,6 +7,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Constraints/SystemConstraint.h"
 #include "FE/Geometry/CutQuadratureMapping.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Spaces/H1Space.h"
@@ -22,7 +23,43 @@ namespace ns = formulations::navier_stokes;
 namespace flow = ns::free_surface;
 namespace ts = FE::timestepping;
 
-TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAndTransfersTheEndpoint)
+// A strong velocity condition whose trace becomes active between the fluid
+// stage and endpoint. A time-dependent value distinguishes the two clocks.
+class EndpointVelocityCondition final : public FE::constraints::ISystemConstraint {
+public:
+    void apply(const FE::systems::FESystem& system, FE::constraints::AffineConstraints& constraints) override
+    {
+        const auto* context = system.cutIntegrationContext();
+        if (!context) return;
+        for (const auto& snapshot : context->levelSetGeometrySnapshots()) {
+            for (const auto& r : snapshot->interfaceDomain().volumeRegions()) {
+                if (r.side == FE::geometry::CutIntegrationSide::Negative && r.centroid[0] > .284) {
+                    constraints.addLine(row(system));
+                    constraints.setInhomogeneity(row(system), .65);
+                    return;
+                }
+            }
+        }
+    }
+    bool updateValues(const FE::systems::FESystem& system, FE::constraints::AffineConstraints& constraints,
+                      double time, double) override
+    {
+        const auto i = row(system);
+        if (!constraints.isConstrained(i)) return false;
+        constraints.updateInhomogeneity(i, .65 + time);
+        return true;
+    }
+    bool isTimeDependent() const noexcept override { return true; }
+    FE::systems::SetupStorageRequirements storageRequirements() const noexcept override { return {}; }
+
+private:
+    static FE::GlobalIndex row(const FE::systems::FESystem& system)
+    {
+        return system.fieldDofOffset(system.findFieldByName("u"));
+    }
+};
+
+void checkAcceleratingDrop(bool constrain_endpoint)
 {
     constexpr double speed = .4, acceleration = .4, dt = .05, previous_dt = .035, pressure = 1.7;
     const CellShape tri{CellFamily::Triangle, 3, 1};
@@ -54,6 +91,7 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
     bc.carry_material_interface = true;
     physics.free_surface.push_back(bc);
     ns::IncompressibleNavierStokesVMSModule(vec, p1, physics).registerOn(system);
+    if (constrain_endpoint) system.addSystemConstraint(std::make_unique<EndpointVelocityCondition>());
     system.setup();
     system.setPrescribedFieldCoefficients(phi, std::vector<FE::Real>{-.2,.8,.8});
     (void)geometry.refresh();
@@ -143,10 +181,14 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
     for (FE::GlobalIndex row = 0; row < step.layout->numRows(); ++row) {
         EXPECT_NEAR(previous[system.fieldMap().componentToGlobal(u_field, 0, row)], speed, 1.e-9);
         EXPECT_NEAR(previous[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure + .2, 1.e-9);
-        EXPECT_NEAR(field.velocity(row, 0), speed + dt * acceleration, 1.e-9);
+        const bool constrained = constrain_endpoint && row == 0;
+        const double u_np1 = constrained ? .9 : speed + dt * acceleration;
+        EXPECT_EQ(system.constraints().isConstrained(system.fieldMap().componentToGlobal(u_field, 0, row)), constrained);
+        EXPECT_NEAR(field.velocity(row, 0), u_np1, 1.e-9);
         EXPECT_NEAR(field.velocity(row, 1), 0., 1.e-9);
         ASSERT_TRUE(field.velocityRate(row, 0));
-        EXPECT_NEAR(*field.velocityRate(row, 0), acceleration, 1.e-8);
+        const auto expected_rate = (u_np1 - speed) / (a.gamma * dt) - (1. - a.gamma) / a.gamma * acceleration;
+        EXPECT_NEAR(*field.velocityRate(row, 0), expected_rate, 1.e-8);
         EXPECT_NEAR(endpoint[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure + .25, 1.e-9);
     }
     double area = 0., moment = 0.;
@@ -159,6 +201,16 @@ TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAnd
     }
     EXPECT_NEAR(area, .02, 1.e-13);
     EXPECT_NEAR(moment / area, .8/3. + dt * (speed + .5 * dt * acceleration), 1.e-10);
+}
+
+TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAndTransfersTheEndpoint)
+{
+    checkAcceleratingDrop(false);
+}
+
+TEST(PlanarMaterialFlow, ReimposesNewStrongEndpointConditionsAndReconcilesTheMaterialRate)
+{
+    checkAcceleratingDrop(true);
 }
 } // namespace
 } // namespace svmp::Physics::test

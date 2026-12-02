@@ -65,7 +65,7 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
     const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
     const Real dt = requested.dt;
     const bool generalized_alpha = requested.scheme == ts::SchemeKind::GeneralizedAlpha;
-    Real stage_elapsed = dt;
+    Real stage_elapsed = dt, gamma_dt = dt;
     prepareCollectively(comm, "prepare material fluid time step", [&] {
         if (!fluid || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
             !std::isfinite(dt) || dt <= 0 || !std::isfinite(displacement_tolerance) || displacement_tolerance < 0 ||
@@ -75,7 +75,9 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
             throw std::invalid_argument("invalid first-order planar material fluid step");
         if (generalized_alpha) {
             const Real previous = committed.stepIndex() > 0 && committed.hasUDotState() ? committed.dtPrev() : dt;
-            stage_elapsed *= ts::utils::generalizedAlphaFirstOrderForStep(requested.generalized_alpha_rho_inf, previous, dt).alpha_f;
+            const auto alpha = ts::utils::generalizedAlphaFirstOrderForStep(requested.generalized_alpha_rho_inf, previous, dt);
+            stage_elapsed *= alpha.alpha_f;
+            gamma_dt *= alpha.gamma;
         }
     });
     const std::array<std::uint64_t, 6> policy{static_cast<std::uint64_t>(requested.scheme),
@@ -200,9 +202,12 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
                     });
                     auto cut = geometry.stageMaterialImages(*arriving, continuation);
                     auto endpoint = install(*cut, dt - stage_elapsed, pending);
+                    system.updateConstraints(committed.time() + dt, dt);
                     auto backend = make_solvers();
                     auto transferred = restorePlanarMaterialFlowHistory(endpoint_fields, *stage.layout,
                         *endpoint.layout, *cut, system, *backend.factory, 3, density);
+                    if (FE::systems::collectiveAnyTrue(!system.constraints().empty(), comm))
+                        ts::distributeTransferredGeneralizedAlphaEndpoint(system, transferred, options.newton.residual_op, gamma_dt);
                     result.layout = std::move(endpoint.layout);
                     result.material = std::move(cut);
                     result.solvers = std::move(backend);

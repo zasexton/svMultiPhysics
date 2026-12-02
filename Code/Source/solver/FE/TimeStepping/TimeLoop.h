@@ -295,6 +295,12 @@ private:
     TimeLoopOptions options_;
 };
 
+/// Reapply endpoint constraints after a reconstructed first-order endpoint
+/// and its rate have been transferred to another FE layout. Previous solution
+/// slots stay at their own times.
+void distributeTransferredGeneralizedAlphaEndpoint(systems::FESystem& system, TimeHistory& history,
+                                                   const systems::OperatorTag& residual_op, double gamma_dt);
+
 } // namespace timestepping
 } // namespace FE
 } // namespace svmp
