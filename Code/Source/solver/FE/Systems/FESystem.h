@@ -2520,6 +2520,8 @@ private:
     /// @p time.  At the stage time of an active ConstraintStageInterpolation
     /// it runs at both endpoint times and imposes the interpolated
     /// inhomogeneities.  Returns the result of @p update.
+    bool updateConstraintDefinitionValues(double time, double dt, bool time_dependent,
+                                          std::span<const int> refresh_flags = {});
     bool updateTimeDependentConstraintValues(
         double time, const std::function<bool(double)>& update);
     void emitAcceptedMeshNormalBoundaryConstraintHistory(

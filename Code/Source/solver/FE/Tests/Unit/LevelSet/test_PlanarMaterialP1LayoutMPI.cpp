@@ -235,9 +235,11 @@ TEST(PlanarMaterialP1LayoutMPI, OwnedGhostPenaltyRowsSeparateDisjointWetCrossing
 class EndpointBoundaryValue final : public constraints::ISystemConstraint {
 public:
     bool fail_on_owner{false};
+    int calls{};
     void apply(const systems::FESystem&, constraints::AffineConstraints&) override {}
     bool updateValues(const systems::FESystem&, constraints::AffineConstraints&, double, double) override
     {
+        ++calls;
         if (fail_on_owner) throw std::runtime_error("endpoint boundary value unavailable");
         return false;
     }
@@ -262,6 +264,9 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
         auto endpoint_value = std::make_unique<EndpointBoundaryValue>();
         auto* boundary_value = endpoint_value.get();
         system.addSystemConstraint(std::move(endpoint_value));
+        auto next_value = std::make_unique<EndpointBoundaryValue>();
+        auto* next_callback = next_value.get();
+        system.addSystemConstraint(std::move(next_value));
         system.addOperator("mass");
         system.addCutVolumeKernel("mass", request().interface_marker, geometry::CutIntegrationSide::Negative,
                                   p, std::make_shared<assembly::MassKernel>(1.));
@@ -303,8 +308,10 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
         system.beginCutIntegrationContextTransaction();
         system.setCutIntegrationContext(context);
         ASSERT_TRUE(system.rebindCutFieldLayout());
+        const int later_calls = next_callback->calls;
         boundary_value->fail_on_owner = comm.rank() == 0;
         EXPECT_THROW(system.updateConstraints(.25, .05), std::exception);
+        EXPECT_EQ(next_callback->calls, later_calls);
         boundary_value->fail_on_owner = false;
         system.rollbackCutIntegrationContextTransaction();
         EXPECT_EQ(system.cutIntegrationContext(), accepted);

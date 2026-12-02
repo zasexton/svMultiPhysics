@@ -6781,35 +6781,25 @@ FESystem::refreshConstraintStateForCurrentRevisions(double time,
     invalidateGeneratedBoundaryNitscheTraceCertificates();
     closed_small_cut_aggregation_prolongations_.clear();
     bool any_update = false;
+    std::exception_ptr value_failure;
     try {
         // Values that do not depend on time first, then the time-dependent
         // ones (the stage interpolant at a stage time).
-        const auto update_flagged = [&](bool time_dependent, double t) {
-            bool any = false;
-            std::size_t k = 1u;
-            for (const auto& c : constraint_defs_) {
-                FE_CHECK_NOT_NULL(c.get(), "FESystem::refreshConstraintStateForCurrentRevisions: constraint");
-                if (refresh_flags[k++] != 0 && c->isTimeDependent() == time_dependent) {
-                    any = c->updateValues(affine_constraints_, t) || any;
-                }
-            }
-            for (auto& c : system_constraint_defs_) {
-                FE_CHECK_NOT_NULL(c.get(), "FESystem::refreshConstraintStateForCurrentRevisions: system constraint");
-                if (refresh_flags[k++] != 0 && c->isTimeDependent() == time_dependent) {
-                    any = c->updateValues(*this, affine_constraints_, t, dt) || any;
-                }
-            }
-            return any;
-        };
-        any_update = update_flagged(/*time_dependent=*/false, time);
-        any_update = updateTimeDependentConstraintValues(
-                         time, [&](double t) { return update_flagged(/*time_dependent=*/true, t); }) ||
-                     any_update;
+        any_update = updateConstraintDefinitionValues(time, dt, false, refresh_flags);
+        any_update = updateTimeDependentConstraintValues(time, [&](double t) {
+            return updateConstraintDefinitionValues(t, dt, true, refresh_flags);
+        }) || any_update;
     } catch (...) {
         invalidateGeneratedBoundaryNitscheTraceCertificates();
         closed_small_cut_aggregation_prolongations_.clear();
-        throw;
+        value_failure = std::current_exception();
     }
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(activeMpiCommunicator());
+#else
+    const CollectiveCommunicator comm;
+#endif
+    requireCollectivePhasePreparation(value_failure, comm, "refresh dependent constraint values");
     ++constraint_time_epoch_;
     constraint_revision_snapshot_ = captureConstraintRevisionSnapshot(deps);
     if (republish_aggregation_prolongations) {
@@ -25990,6 +25980,38 @@ FESystem::AuxiliaryAnalysisSummary FESystem::auxiliaryAnalysisSummary() const
     return summary;
 }
 
+bool FESystem::updateConstraintDefinitionValues(double time, double dt, bool time_dependent,
+                                               std::span<const int> refresh_flags)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(activeMpiCommunicator());
+#else
+    const CollectiveCommunicator comm;
+#endif
+    bool any = false;
+    std::size_t slot = 1; // entry zero records a structural change
+    const auto update = [&](const auto& definition, const auto& apply) {
+        const bool selected = refresh_flags.empty() || refresh_flags[slot] != 0;
+        ++slot;
+        if (!selected) return;
+        std::exception_ptr failure;
+        try {
+            FE_CHECK_NOT_NULL(definition.get(), "FESystem: constraint definition");
+            if (definition->isTimeDependent() == time_dependent)
+                any = apply() || any;
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        // The next definition can itself exchange boundary data.
+        requireCollectivePhasePreparation(failure, comm, "update constraint definition values");
+    };
+    for (const auto& definition : constraint_defs_)
+        update(definition, [&] { return definition->updateValues(affine_constraints_, time); });
+    for (const auto& definition : system_constraint_defs_)
+        update(definition, [&] { return definition->updateValues(*this, affine_constraints_, time, dt); });
+    return any;
+}
+
 bool FESystem::updateTimeDependentConstraintValues(
     double time, const std::function<bool(double)>& update)
 {
@@ -26048,20 +26070,7 @@ void FESystem::updateConstraints(double time, double dt)
 
     try {
         any_updated = updateTimeDependentConstraintValues(time, [&](double t) {
-            bool any = false;
-            for (const auto& c : constraint_defs_) {
-                FE_CHECK_NOT_NULL(c.get(), "FESystem::updateConstraints: constraint");
-                if (c->isTimeDependent()) {
-                    any = c->updateValues(affine_constraints_, t) || any;
-                }
-            }
-            for (auto& c : system_constraint_defs_) {
-                FE_CHECK_NOT_NULL(c.get(), "FESystem::updateConstraints: system constraint");
-                if (c->isTimeDependent()) {
-                    any = c->updateValues(*this, affine_constraints_, t, dt) || any;
-                }
-            }
-            return any;
+            return updateConstraintDefinitionValues(t, dt, true);
         });
     } catch (...) {
         invalidateGeneratedBoundaryNitscheTraceCertificates();
