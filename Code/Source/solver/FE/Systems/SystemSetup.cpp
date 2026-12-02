@@ -6166,6 +6166,7 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
     if (nodal_map.has_value() || backend_map.has_value()) {
         auto& map = nodal_map.has_value() ? *nodal_map : *backend_map;
         auto perm = std::make_shared<backends::DofPermutation>();
+        perm->dofs_per_node = map.dof_per_node;
         perm->owner_rank.assign(map.fe_to_fs.size(), -1);
         if (map.dof_per_node > 0) {
             for (GlobalIndex backend_dof = 0;

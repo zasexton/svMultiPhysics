@@ -77,6 +77,15 @@ struct SimulationComponents {
   SimulationComponents& operator=(const SimulationComponents&) = delete;
 };
 
+struct SimulationSolvers {
+  std::unique_ptr<svmp::FE::backends::BackendFactory> backend;
+  std::unique_ptr<svmp::FE::backends::LinearSolver> linear_solver;
+};
+
+/// Build and prime the configured backend against the installed FE numbering.
+SimulationSolvers createSimulationSolvers(const Parameters& params, svmp::FE::systems::FESystem& system,
+                                          bool report_setup);
+
 namespace detail {
 
 /**
@@ -114,7 +123,6 @@ private:
   void createFESystem();
   void createPhysicsModules();
   void setupSystem();
-  void createSolvers();
   void allocateHistory();
 
   const Parameters& params_;

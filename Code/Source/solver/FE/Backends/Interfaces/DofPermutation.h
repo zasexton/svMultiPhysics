@@ -37,6 +37,10 @@ struct DofPermutation {
     // preconditioners whose construction must not depend on the partition.
     std::vector<std::uint64_t> node_key{};
 
+    /// Scalar rows in each backend node of this particular permutation.
+    /// Zero is an unspecified width for user-supplied permutations.
+    int dofs_per_node{0};
+
     [[nodiscard]] bool empty() const noexcept { return forward.empty() && inverse.empty(); }
 };
 

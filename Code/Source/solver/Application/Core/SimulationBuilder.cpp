@@ -1006,6 +1006,7 @@ std::shared_ptr<const svmp::FE::backends::DofPermutation> build_fsils_dof_permut
   }
 
   auto perm = std::make_shared<DofPermutation>();
+  perm->dofs_per_node = dof_per_node;
   perm->forward.assign(static_cast<std::size_t>(total_dofs), svmp::FE::INVALID_GLOBAL_INDEX);
   perm->inverse.assign(static_cast<std::size_t>(total_dofs), svmp::FE::INVALID_GLOBAL_INDEX);
 
@@ -1231,7 +1232,9 @@ SimulationComponents SimulationBuilder::build()
   setupSystem();
 
   oopCout() << "[svMultiPhysics::Application] SimulationBuilder: createSolvers()" << std::endl;
-  createSolvers();
+  auto solvers = createSimulationSolvers(params_, *components_.fe_system, true);
+  components_.backend = std::move(solvers.backend);
+  components_.linear_solver = std::move(solvers.linear_solver);
 
   oopCout() << "[svMultiPhysics::Application] SimulationBuilder: allocateHistory()" << std::endl;
   allocateHistory();
@@ -1649,13 +1652,15 @@ void SimulationBuilder::setupSystem()
   }
 }
 
-void SimulationBuilder::createSolvers()
+SimulationSolvers createSimulationSolvers(const Parameters& params, svmp::FE::systems::FESystem& system,
+                                          bool report_setup)
 {
-  if (!components_.fe_system || !components_.fe_system->isSetup()) {
+  if (!system.isSetup()) {
     throw std::runtime_error("[svMultiPhysics::Application] createSolvers() requires setupSystem() to run first.");
   }
 
-  const auto backend_kind = selectBackend(params_);
+  SimulationSolvers solvers;
+  const auto backend_kind = selectBackend(params);
   oopCout() << "[svMultiPhysics::Application] SimulationBuilder: backend="
             << svmp::FE::backends::backendKindToString(backend_kind) << std::endl;
   // Eigen holds the whole system on each rank but every rank assembles only
@@ -1671,16 +1676,16 @@ void SimulationBuilder::createSolvers()
   }
 
   svmp::FE::backends::BackendFactory::CreateOptions create_options{};
-  create_options.dof_per_node = 1;
-  {
-    int dof_per_node = 0;
-    const auto& fmap = components_.fe_system->fieldMap();
-    for (std::size_t i = 0; i < fmap.numFields(); ++i) {
-      dof_per_node += fmap.getField(i).n_components;
-    }
-    if (dof_per_node > 0) {
-      create_options.dof_per_node = dof_per_node;
-    }
+  const auto permutation = system.dofPermutation();
+  if (backend_kind == svmp::FE::backends::BackendKind::FSILS && permutation && permutation->dofs_per_node > 0) {
+    create_options.dof_per_node = permutation->dofs_per_node;
+    create_options.dof_permutation = permutation;
+  } else {
+    const auto& fields = system.fieldMap();
+    int components = 0;
+    for (std::size_t i = 0; i < fields.numFields(); ++i)
+      components += fields.getField(i).n_components;
+    create_options.dof_per_node = std::max(1, components);
   }
 
   oopCout() << "[svMultiPhysics::Application] SimulationBuilder: dof_per_node=" << create_options.dof_per_node
@@ -1693,13 +1698,13 @@ void SimulationBuilder::createSolvers()
   }
 #endif
 
-  if (backend_kind == svmp::FE::backends::BackendKind::FSILS && components_.fe_system->hasGlobalFields() &&
-      !components_.fe_system->hasBorderedGlobalFields()) {
+  if (backend_kind == svmp::FE::backends::BackendKind::FSILS && system.hasGlobalFields() &&
+      !system.hasBorderedGlobalFields()) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] SimulationBuilder: a global field (a multiplier) has no mesh node, "
         "and FSILS needs one block of DOFs per node, so its multipliers take the bordered lowering; the "
         "system was set up with the " +
-        std::string(svmp::FE::systems::multiplierLoweringName(components_.fe_system->multiplierLowering())) +
+        std::string(svmp::FE::systems::multiplierLoweringName(system.multiplierLowering())) +
         " lowering.");
   }
   if (backend_kind == svmp::FE::backends::BackendKind::FSILS && create_options.dof_per_node > 1) {
@@ -1716,7 +1721,7 @@ void SimulationBuilder::createSolvers()
 
     // Prefer the permutation built by the FE system setup (MPI-safe and consistent with any
     // node-interleaved distributed sparsity / backend indexing).
-    create_options.dof_permutation = components_.fe_system->dofPermutation();
+    create_options.dof_permutation = system.dofPermutation();
     if (!create_options.dof_permutation || create_options.dof_permutation->empty()) {
       if (dof_options.world_size > 1) {
         throw std::runtime_error(
@@ -1724,30 +1729,30 @@ void SimulationBuilder::createSolvers()
             "system did not provide one. This typically indicates distributed sparsity/permutation setup failed.");
       }
       create_options.dof_permutation =
-          build_fsils_dof_permutation(*components_.fe_system, create_options.dof_per_node, dof_options);
+          build_fsils_dof_permutation(system, create_options.dof_per_node, dof_options);
     }
 
     oopCout() << "[svMultiPhysics::Application] SimulationBuilder: FSILS DOF permutation="
               << (create_options.dof_permutation ? "enabled" : "disabled") << std::endl;
   }
 
-  components_.backend = svmp::FE::backends::BackendFactory::create(backend_kind, create_options);
-  if (!components_.backend) {
+  solvers.backend = svmp::FE::backends::BackendFactory::create(backend_kind, create_options);
+  if (!solvers.backend) {
     throw std::runtime_error("[svMultiPhysics::Application] Failed to create FE backend factory.");
   }
 
-  auto solver_options = translateSolverOptions(params_, backend_kind);
+  auto solver_options = translateSolverOptions(params, backend_kind);
 
   // A trace multiplier without a stabilization term has a zero diagonal on its
   // active rows (D54 T1), which FSILS's diagonal and row-column scaling and its
   // iterative solvers cannot handle; its gathered direct solve pivots.
   if (backend_kind == svmp::FE::backends::BackendKind::FSILS &&
       solver_options.method != svmp::FE::backends::SolverMethod::Direct) {
-    const auto unstabilized = components_.fe_system->unstabilizedTraceMultiplierFields();
+    const auto unstabilized = system.unstabilizedTraceMultiplierFields();
     if (!unstabilized.empty()) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] SimulationBuilder: the trace multiplier '" +
-          components_.fe_system->fieldRecord(unstabilized.front()).name +
+          system.fieldRecord(unstabilized.front()).name +
           "' has no stabilization term, so its rows have a zero diagonal, which the iterative FSILS solvers "
           "cannot handle; use the FSILS direct solve, add a stabilization term (for example "
           "bc::Multiplier{.field = lambda, .stabilization = beta} with beta > 0), or a backend with a direct or "
@@ -1759,19 +1764,19 @@ void SimulationBuilder::createSolvers()
   // BlockSchur solves a two-way split of the primary and the constraint
   // fields, and its saddle-point solves, and FSILS's coupled-boundary GMRES
   // solves of two fields, name the momentum and constraint blocks.
-  if (components_.fe_system->fieldMap().numFields() > 0) {
+  if (system.fieldMap().numFields() > 0) {
     const bool fsils = backend_kind == svmp::FE::backends::BackendKind::FSILS;
     const bool block_schur =
         solver_options.method == svmp::FE::backends::SolverMethod::BlockSchur;
     auto layout = svmp::FE::systems::deriveBlockLayout(
-        *components_.fe_system,
+        system,
         svmp::FE::systems::BlockLayoutRequest{
             .split_by_role = fsils && block_schur,
             .name_saddle_pair =
                 block_schur ||
-                (fsils && components_.fe_system->fieldMap().numFields() == 2u)});
+                (fsils && system.fieldMap().numFields() == 2u)});
     detail::requireTwoFluidMaterialInterfaceSolverLayout(
-        *components_.fe_system,
+        system,
         backend_kind,
         solver_options.method,
         layout);
@@ -1808,50 +1813,51 @@ void SimulationBuilder::createSolvers()
   }
   oopCout() << std::endl;
 
-  components_.fe_system->setAnalysisSolverOptions(solver_options);
+  system.setAnalysisSolverOptions(solver_options);
   const char* analysis_log = svmp::FE::environment::value("SVMP_FE_ANALYSIS_LOG");
   const auto analysis_log_mode = analysis_log ? lower_copy(analysis_log) : std::string{};
   const bool mpi_setup_analysis_requested = !analysis_log_mode.empty();
   const bool parallel_run = svmp::MeshComm::world().is_parallel();
-  if (!parallel_run || mpi_setup_analysis_requested) {
+  if (report_setup && (!parallel_run || mpi_setup_analysis_requested)) {
     if (parallel_run && mpi_setup_analysis_requested) {
       oopCout() << "[svMultiPhysics::Application] SVMP_FE_ANALYSIS_LOG requested during MPI setup; "
                 << "running setup analysis before FSILS priming." << std::endl;
     }
-    const auto& report = components_.fe_system->analysisReport();
+    const auto& report = system.analysisReport();
     if (analysis_log_mode == "full") {
       report.print(oopCout());
     } else {
       report.printApplicationLog(oopCout());
       if (analysis_log_mode == "trace") {
-        report.printTraceLog(oopCout(), components_.fe_system->latestAnalysisSummaries());
+        report.printTraceLog(oopCout(), system.latestAnalysisSummaries());
       }
     }
-  } else if (oopTraceEnabled()) {
+  } else if (report_setup && oopTraceEnabled()) {
     oopCout() << "[svMultiPhysics::Application] SimulationBuilder: skipping implicit setup analysis report in MPI; "
               << "set SVMP_FE_ANALYSIS_LOG to request it." << std::endl;
   }
 
-  components_.linear_solver = components_.backend->createLinearSolver(solver_options);
-  if (!components_.linear_solver) {
+  solvers.linear_solver = solvers.backend->createLinearSolver(solver_options);
+  if (!solvers.linear_solver) {
     throw std::runtime_error("[svMultiPhysics::Application] Failed to create FE linear solver.");
   }
 
   // Prime backend layout (notably FSILS) by creating the system matrix once.
   if (backend_kind == svmp::FE::backends::BackendKind::FSILS) {
-    const auto* dist = components_.fe_system->distributedSparsityIfAvailable("equations");
+    const auto* dist = system.distributedSparsityIfAvailable("equations");
     if (dist) {
       oopCout() << "[svMultiPhysics::Application] SimulationBuilder: priming FSILS matrix layout; distributed rows="
                 << dist->globalRows() << " cols=" << dist->globalCols()
                 << " local_nnz=" << dist->getLocalNnz() << std::endl;
-      (void)components_.backend->createMatrix(*dist);
+      (void)solvers.backend->createMatrix(*dist);
     } else {
-      const auto& pat = components_.fe_system->sparsity("equations");
+      const auto& pat = system.sparsity("equations");
       oopCout() << "[svMultiPhysics::Application] SimulationBuilder: priming FSILS matrix layout; pattern rows="
                 << pat.numRows() << " cols=" << pat.numCols() << " nnz=" << pat.getNnz() << std::endl;
-      (void)components_.backend->createMatrix(pat);
+      (void)solvers.backend->createMatrix(pat);
     }
   }
+  return solvers;
 }
 
 void SimulationBuilder::allocateHistory()
