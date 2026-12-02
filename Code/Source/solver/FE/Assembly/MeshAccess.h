@@ -110,10 +110,6 @@ public:
     void forEachBoundaryFace(int marker,
                              std::function<void(GlobalIndex, GlobalIndex)> callback) const override;
 
-    /// Owned exterior faces of the global mesh, including partitions without a halo.
-    void forEachPhysicalBoundaryFace(
-        std::function<void(GlobalIndex, GlobalIndex)> callback) const;
-
     void forEachInteriorFace(
         std::function<void(GlobalIndex, GlobalIndex, GlobalIndex)> callback) const override;
 

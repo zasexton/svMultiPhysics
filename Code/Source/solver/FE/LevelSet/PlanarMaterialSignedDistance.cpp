@@ -73,6 +73,8 @@ LocalGeometry localGeometry(const PlanarMaterialCut& cut, const assembly::MeshAc
             nodes.size() != 3 || rows.size() != 3)
             throw std::invalid_argument(
                 "carried signed distance requires scalar P1 on affine Triangle3 cells");
+        const auto exterior = interfaces::detail::PlanarMaterialCutBuilder::exteriorFacetMask(
+            cut, static_cast<MeshIndex>(cell));
         for (std::size_t i = 0; i < 3; ++i) {
             const auto row = entities->getVertexDofs(nodes[i]);
             if (row.size() != 1 || row.front() < 0 || row.front() >= field.getNumDofs() ||
@@ -80,20 +82,12 @@ LocalGeometry localGeometry(const PlanarMaterialCut& cut, const assembly::MeshAc
                 throw std::invalid_argument(
                     "carried signed distance requires one field DOF at each parent vertex");
             data.vertices.at(static_cast<std::size_t>(nodes[i])).row = row.front();
+            const auto incident_facets = (1u << i) | (1u << ((i + 2) % 3));
+            if (exterior & incident_facets)
+                data.wall_rows.push_back(static_cast<std::size_t>(row.front()));
         }
     });
 
-    std::map<GlobalIndex, unsigned> wall_facets;
-    mesh.forEachPhysicalBoundaryFace([&](GlobalIndex face, GlobalIndex cell) {
-        const auto edge = static_cast<std::size_t>(mesh.getLocalFaceIndex(face, cell));
-        if (edge >= 3)
-            throw std::invalid_argument("invalid carried signed-distance boundary facet");
-        wall_facets[cell] |= 1u << edge;
-        mesh.getCellNodes(cell, nodes);
-        for (const auto i : {edge, (edge + 1) % 3})
-            data.wall_rows.push_back(
-                static_cast<std::size_t>(data.vertices[static_cast<std::size_t>(nodes[i])].row));
-    });
     data.endpoints = interfaces::detail::PlanarMaterialCutBuilder::ownedBoundaryEndpointWords(
         cut, mesh, [&](MeshIndex parent, std::uint8_t mask) {
             if (const auto corner = parentCorner(mask)) {
@@ -101,8 +95,8 @@ LocalGeometry localGeometry(const PlanarMaterialCut& cut, const assembly::MeshAc
                 const auto node = static_cast<std::size_t>(nodes[*corner]);
                 return static_cast<std::uint64_t>(data.vertices[node].row);
             }
-            const auto faces = wall_facets.find(parent);
-            return faces != wall_facets.end() && (faces->second & mask) ? wall_endpoint : interior_endpoint;
+            const auto exterior = interfaces::detail::PlanarMaterialCutBuilder::exteriorFacetMask(cut, parent);
+            return exterior & mask ? wall_endpoint : interior_endpoint;
         });
     // A parent corner is an extreme point of the triangle. Its membership in
     // a closed negative region is exactly its incidence on a retained simplex

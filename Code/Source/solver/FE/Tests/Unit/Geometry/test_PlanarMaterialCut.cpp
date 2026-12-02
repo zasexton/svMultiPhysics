@@ -109,6 +109,24 @@ TEST(PlanarMaterialCut, NativeFormsMeasureAnEnclosedShearedInterface)
     }
 }
 
+TEST(PlanarMaterialCut, WetCornerTracesOnlyIncludeRegionsTouchingThePhysicalVertex)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto left = material({{{0,0,0}, {.25,.03,0}, {.25,.08,0}}}, 11);
+    const auto middle = material({{{.35,.1,0}, {.5,.1,0}, {.4,.2,0}}}, 12);
+    const auto upper = material({{{0,0,0}, {.06,.18,0}, {.02,.2,0}}}, 13);
+    std::array sources{left, middle, upper};
+    const auto one = I::buildPlanarMaterialCut(request(), mesh, std::span(sources).first(2));
+    const auto one_corner = one.negativeCornerRegions(0);
+    EXPECT_EQ(one_corner[0].size(), 1u);
+    EXPECT_TRUE(one_corner[1].empty());
+    EXPECT_TRUE(one_corner[2].empty());
+    const auto two = I::buildPlanarMaterialCut(request(), mesh, sources);
+    const auto two_corner = two.negativeCornerRegions(0);
+    ASSERT_EQ(two_corner[0].size(), 2u);
+    EXPECT_NE(two_corner[0][0], two_corner[0][1]);
+}
+
 TEST(PlanarMaterialCut, AcceleratingAffineChartBindsItsInstantaneousVelocityGradientAndContinuesExactly)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;

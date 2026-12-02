@@ -52,14 +52,15 @@ PlanarMaterialTriangle patch(LocalIndex simplex, const PlanarTriangleCoordinates
 const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
 
 std::shared_ptr<svmp::Mesh> meshOf(const std::vector<svmp::real_t>& coordinates,
-                                   const std::vector<svmp::index_t>& nodes)
+                                   const std::vector<svmp::index_t>& nodes,
+                                   svmp::MeshFinalizeOptions topology = {})
 {
     auto base = std::make_shared<svmp::MeshBase>();
     std::vector<svmp::offset_t> offsets{0};
     for (std::size_t end = 3; end <= nodes.size(); end += 3)
         offsets.push_back(static_cast<svmp::offset_t>(end));
     base->build_from_arrays(2, coordinates, offsets, nodes, std::vector(nodes.size() / 3, tri));
-    base->finalize();
+    base->finalize(topology);
     return svmp::create_mesh(std::move(base), svmp::MeshComm::self());
 }
 
@@ -148,6 +149,20 @@ TEST(PlanarMaterialSignedDistance, PointContactAtAnInteriorMeshVertexHasNoRay)
     const auto result = derivePlanarMaterialSignedDistance(cut, mesh, field);
     EXPECT_EQ(result.open_ends, 0u);
     expectNodalDistances(result, mesh, field, [](Point x) { return x[0] == 2 ? 0. : 1.25; });
+}
+
+TEST(PlanarMaterialSignedDistance, WallEndsAreIndependentOfStoredFaceTopology)
+{
+    const auto native = meshOf({0, 0, 1, 0, 0, 1, 1, 1}, {0, 1, 2, 1, 3, 2},
+                               {.codim1_storage = svmp::MeshCodim1StorageMode::None, .edge_storage = false});
+    ASSERT_EQ(native->n_faces(), 0u);
+    assembly::MeshAccess mesh(*native);
+    const auto field = scalarP1(*native);
+    const auto wedge = patch(0, {{{0, 0, 0}, {.25, 0, 0}, {0, .25, 0}}}, {0, 11, 0});
+    const auto cut = interfaces::buildPlanarMaterialCut(request(), mesh, {&wedge, 1});
+    const auto result = derivePlanarMaterialSignedDistance(cut, mesh, field);
+    EXPECT_EQ(result.open_ends, 2u);
+    expectNodalDistances(result, mesh, field, [](Point x) { return (x[0] + x[1] - .25) / std::sqrt(2.); });
 }
 
 TEST(PlanarMaterialSignedDistance, UsesTheRepresentedPhaseOnBothSidesOfADryHole)
@@ -251,6 +266,43 @@ TEST(PlanarMaterialSignedDistance, ReportsWhenTheShiftedCoefficientCannotReprese
 }
 
 #if FE_HAS_MPI && defined(MESH_HAS_MPI)
+TEST(PlanarMaterialSignedDistanceMPI, PartitionSeamIsInteriorWithoutStoredFacesOrAHalo)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two native owners";
+    auto native = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
+    native->build_from_arrays_global_and_partition(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6},
+                                                   {0, 1, 2, 1, 3, 2}, {tri, tri},
+                                                   svmp::PartitionHint::Cells, 0, {{"partition_method", "block"}});
+    native->base().set_faces_from_arrays({}, {0}, {}, {}, svmp::MeshCodim1StorageMode::None);
+    ASSERT_EQ(native->n_faces(), 0u);
+    assembly::MeshAccess mesh(*native);
+    ASSERT_EQ(mesh.numCells(), 1);
+    const auto field = scalarP1(*native);
+    std::vector<Point> corners;
+    mesh.getCellCoordinates(0, corners);
+    std::vector<PlanarMaterialTriangle> owned;
+    if (std::ranges::find(corners, Point{0, 0, 0}) != corners.end()) {
+        auto& t = owned.emplace_back(patch(0, {{{0, 0, 0}, {.75, 0, 0}, {0, 1.5, 0}}}, {0, 11, 0}));
+        t.source_parent_global_id = mesh.getCellGlobalId(0);
+    }
+    const auto cut = systems::buildDistributedPlanarMaterialCut(request(), mesh, owned, comm);
+    const auto result = derivePlanarMaterialSignedDistance(cut, mesh, field);
+    EXPECT_EQ(result.interface_segments, 2u);
+    EXPECT_EQ(result.open_ends, 2u);
+    expectNodalDistances(result, mesh, field, [](Point x) { return (2 * x[0] + x[1] - 1.5) / std::sqrt(5.); });
+
+    // An unlabelled edge may lie on a wall. The receiving partition's
+    // diagonal has fluid space on both sides and cannot close this polygon.
+    if (!owned.empty()) {
+        auto exposed_seam = patch(0, {{{.5, 0, 0}, {1, 0, 0}, {.5, .5, 0}}}, {0, 0, 11});
+        exposed_seam.source_parent_global_id = owned.front().source_parent_global_id;
+        owned.front() = std::move(exposed_seam);
+    }
+    EXPECT_THROW((void)systems::buildDistributedPlanarMaterialCut(request(), mesh, owned, comm), std::exception);
+}
+
 TEST(PlanarMaterialSignedDistanceMPI, SubUlpOpenEndsReachADryOwnerAndFailedShiftsAreCollective)
 {
     const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);

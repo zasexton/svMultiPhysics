@@ -176,6 +176,10 @@ class PlanarMaterialCut
     [[nodiscard]] std::vector<PlanarMaterialFacetInterval>
     negativeFacetIntervals(MeshIndex parent, LocalIndex facet, bool reversed) const;
 
+    /// Wet regions whose closure contains each exact parent P1 vertex. Regions
+    /// touching only at the vertex retain separate identities.
+    [[nodiscard]] std::array<std::vector<std::uint64_t>, 3> negativeCornerRegions(MeshIndex parent) const;
+
     /// Trace from the retained cut, with its common physical vertices and exact face incidences.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> mapVertices(const assembly::IMeshAccess& mesh,
                                                                   const PlanarMaterialPositionMap& map) const;

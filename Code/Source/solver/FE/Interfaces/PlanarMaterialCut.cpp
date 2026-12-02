@@ -856,6 +856,7 @@ struct OriginalVertex {
 struct RepresentedCell {
     bool owned{false};
     bool clockwise_parent{false};
+    std::uint8_t exterior_facets{};
     PlanarTriangleCoordinates physical_coordinates{};
     unsigned chart_vertex_mask{};
     std::map<std::uint64_t, std::vector<TrajectoryPiece>> trajectories;
@@ -1311,6 +1312,13 @@ detail::ExactPlanarPoint detail::readBoundaryPoint(std::span<const std::uint64_t
     return p;
 }
 
+std::uint8_t detail::PlanarMaterialCutBuilder::exteriorFacetMask(const PlanarMaterialCut& cut, MeshIndex parent)
+{
+    if (!cut.geometry_)
+        throw std::invalid_argument("carried boundary requires a registered receiving mesh");
+    return cut.geometry_->cells.at(parent).exterior_facets;
+}
+
 std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedBoundaryEndpointWords(
     const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
     const std::function<std::uint64_t(MeshIndex, std::uint8_t)>& endpoint_tag)
@@ -1626,6 +1634,25 @@ Real PlanarMaterialCut::maximumP1TrajectoryVelocityMismatch(
     const Real result = static_cast<Real>(maximum);
     if (!std::isfinite(result) || (result == 0 && maximum != 0))
         throw std::range_error("unrepresentable planar material velocity mismatch");
+    return result;
+}
+
+std::array<std::vector<std::uint64_t>, 3> PlanarMaterialCut::negativeCornerRegions(MeshIndex parent) const
+{
+    std::array<std::vector<std::uint64_t>, 3> result;
+    const auto& cell = geometry_->cells.at(parent);
+    for (std::size_t i = 0; i < cell.material.size(); ++i) {
+        const auto& polygon = cell.material[i];
+        // A parent corner is an extreme point. A clipped polygon contains it
+        // exactly when one of its vertices coincides with that corner.
+        for (std::size_t k = 0; k < 3; ++k)
+            if (std::find(polygon.begin(), polygon.end(), reference[k]) != polygon.end())
+                result[k].push_back(cell.regions[i]);
+    }
+    for (auto& regions : result) {
+        std::sort(regions.begin(), regions.end());
+        regions.erase(std::unique(regions.begin(), regions.end()), regions.end());
+    }
     return result;
 }
 
@@ -2365,7 +2392,8 @@ std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const Pla
 
 PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
-    std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest, SourceSignatures owned_sources)
+    std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest,
+    SourceSignatures owned_sources, const ExteriorEdges* exterior)
 {
     request.implicit_geometry_mode = "PlanarMaterial";
     request.implicit_quadrature_backend = "PlanarMaterial";
@@ -2437,17 +2465,26 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         return std::minmax(p.nodes[side], p.nodes[(side + 1) % 3]);
     };
     std::map<Edge, unsigned> incidences;
-    for (const auto& p : parents) {
-        for (std::size_t i = 0; i < 3; ++i)
-            ++incidences[edge_key(p, i)];
-    }
     std::set<std::pair<GlobalIndex, LocalIndex>> physical_faces;
-    if (mesh.parallelSize() > 1) {
-        mesh.forEachBoundaryFace(-1, [&](GlobalIndex face, GlobalIndex cell) {
-            physical_faces.emplace(cell, mesh.getLocalFaceIndex(face, cell));
-        });
+    if (!exterior) {
+        for (const auto& p : parents)
+            for (std::size_t i = 0; i < 3; ++i)
+                ++incidences[edge_key(p, i)];
+        if (mesh.parallelSize() > 1) {
+            mesh.forEachBoundaryFace(-1, [&](GlobalIndex face, GlobalIndex cell) {
+                physical_faces.emplace(cell, mesh.getLocalFaceIndex(face, cell));
+            });
+        }
     }
     for (auto& p : parents) {
+        if (exterior) {
+            const auto vertices = chartVertices(mesh, p.nodes);
+            if (vertices.global_mask != all_chart_vertices)
+                throw std::invalid_argument("missing planar background edge identifiers");
+            for (std::size_t i = 0; i < 3; ++i)
+                p.exterior[i] = exterior->contains(std::minmax(vertices.ids[i], vertices.ids[(i + 1) % 3]));
+            continue;
+        }
         for (LocalIndex i = 0; i < 3; ++i) {
             p.exterior[i] = incidences.at(edge_key(p, i)) == 1 &&
                             (mesh.parallelSize() == 1 || !p.owned || physical_faces.contains({p.local, i}));
@@ -2472,6 +2509,9 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         }
         std::erase_if(candidates, [&](auto i) { return sources[i].bounds.xmax < parent.bounds.xmin; });
         auto& cell = represented->cells[parent.local];
+        for (unsigned i = 0; i < 3; ++i)
+            if (parent.exterior[i])
+                cell.exterior_facets |= static_cast<std::uint8_t>(1u << i);
         const auto prior_hits = represented->original_vertices.size();
         appendCell(result, cell, parent, sources, candidates, *rule, represented->original_vertices,
                    represented->owned_surface);

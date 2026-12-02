@@ -9,6 +9,7 @@
 #include <bit>
 #include <compare>
 #include <map>
+#include <set>
 #include <string>
 
 namespace svmp::FE::interfaces::detail
@@ -73,6 +74,7 @@ inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
 
 struct PlanarMaterialCutBuilder {
     using SourceSignatures = std::map<PlanarMaterialSourceId, std::uint64_t>;
+    using ExteriorEdges = std::set<std::pair<GlobalIndex, GlobalIndex>>;
     using RegionalIndices = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
     /// Verify the mesh charts used to build this layout and return the signature
     /// of the wet owner charts for the existing layout ownership exchange.
@@ -83,6 +85,8 @@ struct PlanarMaterialCutBuilder {
     static std::vector<std::uint64_t> ownedBoundaryEndpointWords(
         const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
         const std::function<std::uint64_t(MeshIndex, std::uint8_t)>& endpoint_tag);
+    /// Bit i is set when the parent edge [i,(i+1)%3] is on the physical exterior.
+    static std::uint8_t exteriorFacetMask(const PlanarMaterialCut& cut, MeshIndex parent);
     /// Check only charts with retained owner vertex incidences during sampling.
     static void validateVertexCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
                                      const RegionalIndices& layout_vertices);
@@ -100,7 +104,7 @@ struct PlanarMaterialCutBuilder {
                                       SourceSignatures* signatures = nullptr);
     static PlanarMaterialCut build(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                    std::span<const PlanarMaterialTriangle> visible, std::uint64_t source_digest,
-                                   SourceSignatures owned_sources);
+                                   SourceSignatures owned_sources, const ExteriorEdges* exterior = nullptr);
 };
 
 } // namespace svmp::FE::interfaces::detail
