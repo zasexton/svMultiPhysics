@@ -20,6 +20,7 @@
 #include "Core/FEException.h"
 #include "Core/Types.h"
 #include "Forms/JIT/JITKernelWrapper.h"
+#include "Forms/MixedBlockKernelSet.h"
 #include "Forms/MonolithicCellKernel.h"
 #include "Geometry/MappingFactory.h"
 #include "Systems/FESystem.h"
@@ -399,17 +400,22 @@ inline std::string interpretedCellTerms(const systems::FESystem& sys, const std:
             out += label + " tangent interpreted; ";
         }
     };
-    for (const auto& term : sys.operatorDefinition(op).cells) {
-        const auto* fused = dynamic_cast<const forms::MonolithicCellKernel*>(term.kernel.get());
-        if (fused == nullptr) {
-            check(term.kernel, true, true, "cell term");
-            continue;
-        }
-        for (std::size_t b = 0; b < fused->numBlocks(); ++b) {
-            const auto& block = fused->blockSpec(b);
+    // The blocks of a fused cell kernel or a mixed block set run their own kernels.
+    const auto checkBlocks = [&](const auto& set) {
+        for (std::size_t b = 0; b < set.numBlocks(); ++b) {
+            const auto& block = set.blockSpec(b);
             if (!block.fallback_kernel || (!block.want_vector && !block.want_matrix)) continue;
             check(block.fallback_kernel, block.want_vector, block.want_matrix,
                   "block (" + std::to_string(block.test_field) + "," + std::to_string(block.trial_field) + ")");
+        }
+    };
+    for (const auto& term : sys.operatorDefinition(op).cells) {
+        if (const auto* fused = dynamic_cast<const forms::MonolithicCellKernel*>(term.kernel.get())) {
+            checkBlocks(*fused);
+        } else if (const auto* mixed = dynamic_cast<const forms::MixedBlockKernelSet*>(term.kernel.get())) {
+            checkBlocks(*mixed);
+        } else {
+            check(term.kernel, true, true, "cell term");
         }
     }
     if (count == 0) out += "no cell kernels; ";
