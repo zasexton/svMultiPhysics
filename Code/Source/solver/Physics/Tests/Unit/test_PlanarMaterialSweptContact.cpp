@@ -2,6 +2,7 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #include <gtest/gtest.h>
+#include <bit>
 #if SVMP_FE_WITH_MESH && FE_HAS_MPI && FE_HAS_FSILS
 #include "FE/Assembly/MeshAccess.h"
 #include "FE/Geometry/CutQuadratureMapping.h"
@@ -217,13 +218,22 @@ void firstContact(double dt, Encounter options = {})
         const auto observe = [&](const Cut& cut,const auto& layout,double,double) {
             ++publications;
             const auto labels = layout.componentRows();
-            std::vector<std::uint64_t> local;
+            std::vector<std::uint64_t> local, heights;
             for (const auto& o : cut.overlaps) {
                 const auto parent = access.getCellGlobalId(o.target_parent);
                 const auto rows = layout.volumeRows(parent,o.target_region);
                 const auto& xi = o.target_coordinates.front();
                 const auto y = parent==0 ? xi[1] : xi[0]+xi[1];
                 local.insert(local.end(),{std::uint64_t(labels.at(rows[0])),std::uint64_t(extra_contact && y>.5)});
+                if (transverse_acceleration) for (const auto& p : o.target_coordinates)
+                    heights.push_back(std::bit_cast<std::uint64_t>(parent==0 ? p[1] : p[0]+p[1]));
+            }
+            if (transverse_acceleration) {
+                const auto y = F::systems::collectiveGatherWords(heights,comm,"transversely advected endpoints");
+                ASSERT_FALSE(y.empty());
+                const auto [lo,hi] = std::minmax_element(y.begin(),y.end());
+                EXPECT_EQ(std::bit_cast<double>(*lo),7./16);
+                EXPECT_EQ(std::bit_cast<double>(*hi),.5);
             }
             const auto all = F::systems::collectiveGatherWords(local,comm,"accepted contact bands");
             std::array<std::set<std::uint64_t>,2> bands;

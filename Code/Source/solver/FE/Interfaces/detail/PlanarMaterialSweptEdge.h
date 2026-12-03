@@ -27,12 +27,15 @@ struct PlanarContactSpan {
     std::array<std::uint64_t, 2> edges;
     Real elevation;
     std::array<ExactPlanarPoint, 2> location;
+    boost::multiprecision::cpp_rational step_origin; // normalized time of the accepted state on this leg
     // For each incoming edge, the material coordinates of the two span
     // endpoints at physical step start, including a GA continuation's pullback.
     std::array<std::array<ExactPlanarPoint, 2>, 2> departure;
 };
 struct PlanarMaterialContactEvidence {
     std::vector<PlanarContactSpan> spans;
+    void appendWetInterval(const PlanarContactSpan& span, const boost::multiprecision::cpp_rational& lo,
+                           const boost::multiprecision::cpp_rational& hi);
     [[nodiscard]] std::optional<std::size_t> firstUnsupportedSpan(const std::vector<bool>& joined) const;
 };
 

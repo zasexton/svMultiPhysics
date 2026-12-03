@@ -48,8 +48,13 @@ struct PlanarMaterialContact {
     std::array<PlanarMaterialSourceId, 2> sources;
     std::array<Real, 4> bounds; // common swept xy bounding box
     std::shared_ptr<const detail::PlanarMaterialContactEvidence> evidence;
-    /// Compare all localized spans in physical and original material coordinates,
-    /// independently of which GA leg, source parent or subdivision emitted them.
+    /// True when the corrected contact covers every required pair of material
+    /// intervals at the same physical and elapsed clocks.
+    [[nodiscard]] bool coversMaterialEvent(const PlanarMaterialContact& required) const;
+    /// True when each distinct required material interval intersects this event
+    /// in positive length. Used with the actually retained wet traces.
+    [[nodiscard]] bool intersectsEachMaterialSpan(const PlanarMaterialContact& required) const;
+    /// Equal paired material intervals, independent of their new physical position.
     [[nodiscard]] bool sameMaterialEvent(const PlanarMaterialContact& other) const;
 };
 

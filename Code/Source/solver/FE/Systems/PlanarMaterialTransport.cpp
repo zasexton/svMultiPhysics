@@ -761,10 +761,12 @@ std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialC
 
 bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact& contact,
     const interfaces::PlanarMaterialCut& cut, const dofs::PlanarMaterialP1Layout& layout,
-    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm, interfaces::PlanarMaterialContact* failure)
+    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm, interfaces::PlanarMaterialContact* failure,
+    interfaces::PlanarMaterialContact* retained)
 {
     using Builder = interfaces::detail::PlanarMaterialCutBuilder;
     if (failure) *failure=contact;
+    if (retained) *retained={};
     bool valid=false;
     collectivePreparation(comm,"validate material contact producer",[&] {
         valid=contact.positive_span && contact.evidence && !contact.evidence->spans.empty() && layout.matchesCut(cut);
@@ -783,6 +785,7 @@ bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact&
                     for (const auto& point : points)
                         for (const auto& x : point) interfaces::detail::appendPlanarRational(requested,x);
                 };
+                interfaces::detail::appendPlanarRational(requested,w.step_origin);
                 append_points(w.location);
                 for (const auto& side : w.departure) append_points(side);
             }
@@ -801,6 +804,7 @@ bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact&
         using Intervals=std::vector<std::pair<R,R>>;
         using Key=std::array<std::uint64_t,5>; // witness, wet orientation for side 0, support triple
         std::map<Key,std::array<Intervals,2>> groups;
+        auto wet = retained ? std::make_shared<interfaces::detail::PlanarMaterialContactEvidence>() : nullptr;
         std::vector<bool> joined(contact.evidence->spans.size());
         std::span<const std::uint64_t> words=traces;
         while (!words.empty()) {
@@ -816,9 +820,11 @@ bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact&
             for (auto& intervals : sides) std::sort(intervals.begin(),intervals.end());
             auto a=sides[0].begin(), b=sides[1].begin();
             while (a!=sides[0].end() && b!=sides[1].end()) {
-                if (std::max(a->first,b->first)<std::min(a->second,b->second)) {
+                const R lo=std::max(a->first,b->first), hi=std::min(a->second,b->second);
+                if (lo<hi) {
                     joined[key[0]]=true;
-                    break;
+                    if (!wet) break;
+                    wet->appendWetInterval(contact.evidence->spans[key[0]],lo,hi);
                 }
                 if (a->second<b->second) ++a;
                 else ++b;
@@ -826,17 +832,22 @@ bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact&
         }
         const auto missing=contact.evidence->firstUnsupportedSpan(joined);
         result=!missing;
-        if (!result && failure) {
-            const auto& w=contact.evidence->spans[*missing];
-            failure->sources=w.sources;
+        const auto describe_span = [](auto& output,const auto& span) {
+            output.sources=span.sources;
             for (unsigned d=0; d<2; ++d) {
-                const auto& a=w.location[0][d];
-                const auto& b=w.location[1][d];
+                const auto& a=span.location[0][d];
+                const auto& b=span.location[1][d];
                 constexpr auto inf=std::numeric_limits<Real>::infinity();
-                failure->bounds[d]=std::nextafter(Real(std::min(a,b)),-inf);
-                failure->bounds[d+2]=std::nextafter(Real(std::max(a,b)),inf);
+                output.bounds[d]=std::nextafter(Real(std::min(a,b)),-inf);
+                output.bounds[d+2]=std::nextafter(Real(std::max(a,b)),inf);
             }
+        };
+        if (result && retained) {
+            *retained=contact;
+            describe_span(*retained,wet->spans.front());
+            retained->evidence=std::move(wet);
         }
+        if (!result && failure) describe_span(*failure,contact.evidence->spans[*missing]);
     });
     return result;
 }

@@ -35,11 +35,13 @@ namespace svmp::FE::systems
     const std::function<GlobalIndex(GlobalIndex,std::uint64_t)>& component = {});
 
 /// Verify each simultaneous wet span on both incident, immutable clipped
-/// source polygons and matching receiving support. Optionally return a failing witness.
+/// source polygons and matching receiving support. The receiving chart must pull
+/// the contacted physical faces back to the same material points at step start.
+/// Optionally report a failing witness or the actually retained paired intervals.
 [[nodiscard]] bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact& contact,
     const interfaces::PlanarMaterialCut& cut, const dofs::PlanarMaterialP1Layout& target_layout,
     const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
-    interfaces::PlanarMaterialContact* failure = nullptr);
+    interfaces::PlanarMaterialContact* failure = nullptr, interfaces::PlanarMaterialContact* retained = nullptr);
 
 /// Initial stationary source charts for independent per-vertex updates. Every
 /// positive-length shared material edge has the same exact partition on both

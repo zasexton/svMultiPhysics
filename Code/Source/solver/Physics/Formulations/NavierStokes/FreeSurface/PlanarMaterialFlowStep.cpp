@@ -221,6 +221,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     }
     const auto source = geometry.captureMaterialSource(fluid->domain_id);
     std::optional<FE::interfaces::PlanarMaterialContact> endpoint_contact;
+    FE::interfaces::PlanarMaterialContact retained_contact{};
     const auto check_sweep = [&](std::span<const PlanarMaterialTriangle> trial, Real begin, Real end,
                                  const PlanarMaterialP1Layout& layout) {
         std::optional<std::vector<FE::GlobalIndex>> components;
@@ -242,7 +243,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     const auto verify_contact_support = [&](const PlanarMaterialCut& cut, const PlanarMaterialP1Layout& layout) {
         if (!endpoint_contact) return;
         FE::interfaces::PlanarMaterialContact failed;
-        if (FE::systems::planarMaterialContactSharesSupport(*endpoint_contact,cut,layout,mesh,comm,&failed)) return;
+        if (FE::systems::planarMaterialContactSharesSupport(*endpoint_contact,cut,layout,mesh,comm,&failed,
+                run && run->required_contact ? &retained_contact : nullptr)) return;
         std::ostringstream message;
         message << std::setprecision(std::numeric_limits<Real>::max_digits10)
                 << "unresolved material contact between " << failed.sources[0].description() << " and "
@@ -468,7 +470,9 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     if (run && run->required_contact) {
                         bool same=false;
                         prepareCollectively(comm,"match the localized material span on the corrected endpoint",[&] {
-                            same=endpoint_contact && run->required_contact->event.sameMaterialEvent(*endpoint_contact);
+                            const auto& required=run->required_contact->event;
+                            same=endpoint_contact && endpoint_contact->coversMaterialEvent(required) &&
+                                retained_contact.intersectsEachMaterialSpan(required);
                         });
                         if (!same) {
                             auto message = "the corrected endpoint did not realize " + run->required_contact->description;
@@ -720,6 +724,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         int next_observation_attempt = 0;
         std::optional<LocalizedContact> localized_contact;
         std::optional<Real> contact_dt;
+        std::optional<std::pair<Real,int>> rejected_interval;
         int controller_attempt = 0, localizations = 0;
         for (;;) {
             const int attempt = controller_attempt;
@@ -731,6 +736,11 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                                               committed.time() + dt + time_tol >= schedule.t_end) &&
                 (report.steps_taken || initial_step_ceiling <= 0 || remaining <= initial_step_ceiling);
             if (terminal) dt = remaining;
+            if (rejected_interval && observers.on_dt_updated) {
+                const auto [prior_dt,prior_attempt] = *rejected_interval;
+                observers.on_dt_updated(prior_dt,dt,physical_step,prior_attempt);
+            }
+            rejected_interval.reset();
             auto options = schedule;
             options.dt = dt;
             options.t_end = terminal ? schedule.t_end : committed.time() + dt;
@@ -805,7 +815,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 rejection = e.what();
             }
             if (retry_at_contact) {
-                if (observers.on_dt_updated) observers.on_dt_updated(dt, *retry_at_contact, physical_step, attempt);
+                rejected_interval.emplace(dt,attempt);
                 contact_dt = retry_at_contact;
                 continue;
             }
@@ -823,7 +833,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                     return {false, report.steps_taken, committed.time(), decision.message.empty() ? *rejection : *rejection + ": " + decision.message};
                 if (!std::isfinite(decision.next_dt) || decision.next_dt <= 0)
                     throw std::invalid_argument("invalid physical retry interval for carried flow");
-                if (observers.on_dt_updated) observers.on_dt_updated(dt, decision.next_dt, physical_step, attempt);
+                rejected_interval.emplace(dt,attempt);
                 ++controller_attempt;
                 if (!contact_dt || decision.next_dt < *contact_dt) {
                     contact_dt.reset();
