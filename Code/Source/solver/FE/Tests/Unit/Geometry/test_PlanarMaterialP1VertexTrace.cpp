@@ -12,6 +12,7 @@
 
 #include <bit>
 #include <cmath>
+#include <limits>
 
 namespace svmp::FE::systems
 {
@@ -39,6 +40,51 @@ PlanarMaterialTriangle patch(LocalIndex ordinal, PlanarTriangleCoordinates verti
     t.source_coordinates = t.departure = t.arrival = vertices;
     t.interface_edges = {101 + 3u * ordinal, 102 + 3u * ordinal, 103 + 3u * ordinal};
     return t;
+}
+
+TEST(PlanarMaterialP1VertexTrace, ChecksRangeOfTheMaximumVelocityChange)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    const auto t = patch(0, {{{.125,.125,0}, {.25,.125,0}, {.125,.25,0}}});
+    const auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, {&t, 1});
+    const auto rows = dofs::buildPlanarMaterialP1Layout(cut, mesh);
+    std::vector<Real> field(2 * rows.numRows());
+    const auto correct = [&](Real elapsed = 1.) {
+        return correctPlanarMaterialP1Trajectories({&t, 1}, cut, rows, mesh, field, elapsed);
+    };
+    EXPECT_EQ(correct().maximum_velocity_change, 0.);
+    const auto unit = std::numeric_limits<Real>::denorm_min();
+    for (GlobalIndex row = 0; row < rows.numRows(); ++row)
+        if (rows.key(row).vertex_global_id == 1) field[2 * row] = unit;
+    // Ux = unit*x. The largest exact correction is unit/4.
+    EXPECT_THROW((void)correct(), std::range_error);
+    for (auto& value : field) value *= 4;
+    EXPECT_EQ(correct().maximum_velocity_change, unit);
+
+    const auto largest = std::numeric_limits<Real>::max();
+    for (GlobalIndex row = 0; row < rows.numRows(); ++row) field[2 * row] = largest;
+    // A short interval keeps the proposed geometry finite at this velocity.
+    EXPECT_EQ(correct(unit).maximum_velocity_change, largest);
+    for (GlobalIndex row = 0; row < rows.numRows(); ++row) field[2 * row + 1] = largest;
+    EXPECT_THROW((void)correct(unit), std::range_error);
+}
+
+TEST(PlanarMaterialP1VertexTrace, ResolvesTheHalfSubnormalVelocityBoundary)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    const auto t = patch(0, {{{.125,.125,0}, {.25,std::ldexp(1., -90),0}, {.125,.25,0}}});
+    const auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, {&t, 1});
+    const auto rows = dofs::buildPlanarMaterialP1Layout(cut, mesh);
+    const auto unit = std::numeric_limits<Real>::denorm_min();
+    std::vector<Real> field(2 * rows.numRows());
+    for (GlobalIndex i = 0; i < rows.numRows(); ++i)
+        if (rows.key(i).vertex_global_id == 1) field[2*i] = 2*unit;
+    const auto correct = [&] { return correctPlanarMaterialP1Trajectories({&t, 1}, cut, rows, mesh, field, 1.); };
+    EXPECT_THROW((void)correct(), std::range_error); // an exact halfway tie rounds to zero
+    for (GlobalIndex i = 0; i < rows.numRows(); ++i)
+        if (rows.key(i).vertex_global_id == 2) field[2*i+1] = unit;
+    // At the second vertex the exact vector is unit*(1/2, 2^-90).
+    EXPECT_EQ(correct().maximum_velocity_change, unit);
 }
 
 TEST(PlanarMaterialP1VertexTrace, SamplesEachSideOfAPointContactInSourceAndVertexOrder)
