@@ -551,7 +551,8 @@ private:
     std::vector<GlobalIndex> cell_gids_;
 };
 
-Strip buildGrid(int nx, int ny, const std::vector<int>& owners_in, bool condensed, bool distributed, MPI_Comm comm)
+Strip buildGrid(int nx, int ny, const std::vector<int>& owners_in, bool condensed, bool distributed, MPI_Comm comm,
+                const std::function<void(dofs::MeshTopologyInfo&)>& edit_topology = {})
 {
     const int rank = distributed ? mpiRank(comm) : 0;
     const int size = distributed ? mpiSize(comm) : 1;
@@ -591,6 +592,7 @@ Strip buildGrid(int nx, int ny, const std::vector<int>& owners_in, bool condense
     opts.dof_options.mpi_comm = distributed ? comm : MPI_COMM_SELF;
     systems::SetupInputs inputs;
     inputs.topology_override = mesh->topology(size);
+    if (edit_topology) edit_topology(*inputs.topology_override);
     sys.setup(opts, inputs);
     s.n = static_cast<std::size_t>(sys.dofHandler().getNumDofs());
     return s;
@@ -697,6 +699,37 @@ TEST(CellLocalCondensationMPI, GridCorrectionDoesNotDependOnTheRankCount)
     EXPECT_LE(maxAbs(dr) / maxAbs(M.r), 1e-12);
     EXPECT_LE(maxAbs(drhs) / maxAbs(rhs), 1e-12);
     EXPECT_LE(maxAbs(ddu) / maxAbs(ref), 1e-12);
+}
+
+// The rank that condenses a cell (its owner) must own the cell's cell-local
+// rows.  The DOF handler gives a cell's DOFs to the cell owner of the DOF
+// topology; here the topology names rank 1 as the owner of a cell the mesh
+// gives to rank 0, so rank 0 would condense a cell whose cell-local rows
+// rank 1 owns (and rank 1 owns the rows of a cell it does not condense):
+// refused on both ranks.
+TEST(CellLocalCondensationMPI, CellLocalRowsOwnedAwayFromTheirCellAreRefused)
+{
+    MPI_Comm comm = MPI_COMM_WORLD;
+    if (mpiSize(comm) != 2) {
+        GTEST_SKIP() << "This regression splits one cell between two ranks; run with exactly 2 MPI ranks";
+    }
+    const int rank = mpiRank(comm);
+    const int nx = 4, ny = 3;
+    std::vector<int> owners(static_cast<std::size_t>(nx * ny));
+    for (int cj = 0; cj < ny; ++cj)
+        for (int ci = 0; ci < nx; ++ci) owners[static_cast<std::size_t>(cj * nx + ci)] = (ci * 2) / nx;
+    std::string message;
+    try {
+        (void)buildGrid(nx, ny, owners, /*condensed=*/true, /*distributed=*/true, comm,
+                        [](dofs::MeshTopologyInfo& topology) { topology.cell_owner_ranks[0] = 1; });
+    } catch (const std::exception& e) {
+        message = e.what();
+    }
+    std::printf("[condensation MPI split ownership] rank %d: %s\n", rank,
+                message.substr(0, std::min<std::size_t>(message.size(), 300)).c_str());
+    std::fflush(stdout);
+    EXPECT_NE(message.find("must own the cell's cell-local rows"), std::string::npos) << message;
+    MPI_Barrier(comm);
 }
 
 // A configuration the condensed solve cannot take resolves to the monolithic

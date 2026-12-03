@@ -436,11 +436,7 @@ void CellLocalCondensation::finishMatrix(assembly::GlobalSystemView& matrix)
             statistics_.schur_entries += schur.size();
         }
         for (const auto dof : rec.z) {
-            if (rec.owned) {
-                matrix.addMatrixEntry(dof, dof, Real(1.0), assembly::AddMode::Add);
-            } else {
-                routeTo(routed_matrix_, dof, dof, Real(1.0));
-            }
+            matrix.addMatrixEntry(dof, dof, Real(1.0), assembly::AddMode::Add);   // owned here (setRouting)
         }
     }
     deliver(routed_matrix_, matrix, /*matrix=*/true);
@@ -482,100 +478,34 @@ void CellLocalCondensation::setRouting(const CollectiveCommunicator& comm, std::
     routed_matrix_.reset(comm_.size());
     routed_vector_.reset(comm_.size());
     const int size = comm_.size();
-    send_counts_.assign(static_cast<std::size_t>(size), 0);
-    recv_counts_.assign(static_cast<std::size_t>(size), 0);
-    send_displs_.assign(static_cast<std::size_t>(size), 0);
-    recv_displs_.assign(static_cast<std::size_t>(size), 0);
-    send_dofs_.clear();
-    recv_dofs_.clear();
     statistics_.owned_cells = 0;
+    // The rank that condenses a cell (its owner, which computes it) must own
+    // its cell-local rows: the factors, the cell-local residual and the
+    // recovered correction stay on that rank.  The DOF handler gives the
+    // DOFs of a cell to the cell's owner; an explicit row-owner rule or a
+    // DOF topology whose cell owners differ from the mesh's can split them.
+    std::string failure;
     for (auto& rec : records_) {
         rec.condensed = size <= 1 || !condenses_cell || condenses_cell(rec.cell);
         if (rec.condensed) {
             ++statistics_.owned_cells;
         }
-    }
-    if (size <= 1) {
-        return;
-    }
-#if FE_HAS_MPI
-    // The cell-local residual of each cell condensed here whose rows another
-    // rank owns is requested from that rank (failures are refused on every
-    // rank after the exchange).
-    std::string failure;
-    std::vector<std::vector<GlobalIndex>> requests(static_cast<std::size_t>(size));
-    for (const auto& rec : records_) {
-        if (!rec.condensed || rec.owned) {
-            continue;
-        }
-        for (const auto dof : rec.z) {
-            const int owner = owner_of_ ? owner_of_(dof) : -1;
-            if (owner < 0 || owner >= size || owner == comm_.rank()) {
-                if (failure.empty()) {
-                    failure = "CellLocalCondensation: rank " + std::to_string(comm_.rank()) +
-                              " condenses a cell whose cell-local DOF " + std::to_string(dof) +
-                              " has no other owner rank (owner " + std::to_string(owner) + ")";
-                }
-                continue;
-            }
-            requests[static_cast<std::size_t>(owner)].push_back(dof);
-        }
-    }
-    for (int r = 0; r < size; ++r) {
-        recv_counts_[static_cast<std::size_t>(r)] = static_cast<int>(requests[static_cast<std::size_t>(r)].size());
-        if (r > 0) {
-            recv_displs_[static_cast<std::size_t>(r)] =
-                recv_displs_[static_cast<std::size_t>(r - 1)] + recv_counts_[static_cast<std::size_t>(r - 1)];
-        }
-        recv_dofs_.insert(recv_dofs_.end(), requests[static_cast<std::size_t>(r)].begin(),
-                          requests[static_cast<std::size_t>(r)].end());
-    }
-    MPI_Alltoall(recv_counts_.data(), 1, MPI_INT, send_counts_.data(), 1, MPI_INT, comm_.native());
-    for (int r = 1; r < size; ++r) {
-        send_displs_[static_cast<std::size_t>(r)] =
-            send_displs_[static_cast<std::size_t>(r - 1)] + send_counts_[static_cast<std::size_t>(r - 1)];
-    }
-    send_dofs_.resize(static_cast<std::size_t>(send_displs_.back() + send_counts_.back()));
-    static_assert(sizeof(GlobalIndex) == sizeof(std::int64_t), "GlobalIndex is 64-bit");
-    MPI_Alltoallv(recv_dofs_.data(), recv_counts_.data(), recv_displs_.data(), MPI_INT64_T, send_dofs_.data(),
-                  send_counts_.data(), send_displs_.data(), MPI_INT64_T, comm_.native());
-    for (const auto dof : send_dofs_) {
-        if (failure.empty() && !std::binary_search(owned_dofs_.begin(), owned_dofs_.end(), dof)) {
+        if (rec.condensed != rec.owned && failure.empty()) {
+            const int row_owner = owner_of_ ? owner_of_(rec.z.front()) : -1;
             failure = "CellLocalCondensation: rank " + std::to_string(comm_.rank()) +
-                      " is asked for the cell-local DOF " + std::to_string(dof) + ", which it does not own";
+                      (rec.condensed ? " owns local cell " : " does not own local cell ") + std::to_string(rec.cell) +
+                      " but its cell-local rows (DOF " + std::to_string(rec.z.front()) + ") belong to rank " +
+                      std::to_string(row_owner) +
+                      ": a condensed assembly condenses each cell on the rank that owns it, which must own the "
+                      "cell's cell-local rows";
         }
     }
     if (collectiveAnyTrue(!failure.empty(), comm_)) {
-        FE_THROW(InvalidStateException,
-                 failure.empty() ? std::string("CellLocalCondensation: the cell-local routing failed on another rank")
-                                 : failure);
+        FE_THROW(NotImplementedException,
+                 failure.empty()
+                     ? std::string("CellLocalCondensation: cell-local rows owned away from their cell on another rank")
+                     : failure);
     }
-#endif
-}
-
-std::unordered_map<GlobalIndex, Real>
-CellLocalCondensation::fetchCellLocalValues(const std::function<Real(GlobalIndex)>& owned_value) const
-{
-    std::unordered_map<GlobalIndex, Real> out;
-    if (comm_.size() <= 1) {
-        return out;
-    }
-#if FE_HAS_MPI
-    std::vector<Real> send(send_dofs_.size());
-    for (std::size_t i = 0; i < send_dofs_.size(); ++i) {
-        send[i] = owned_value(send_dofs_[i]);
-    }
-    std::vector<Real> recv(recv_dofs_.size());
-    MPI_Alltoallv(send.data(), send_counts_.data(), send_displs_.data(), MPI_DOUBLE, recv.data(),
-                  recv_counts_.data(), recv_displs_.data(), MPI_DOUBLE, comm_.native());
-    out.reserve(recv_dofs_.size());
-    for (std::size_t i = 0; i < recv_dofs_.size(); ++i) {
-        out.emplace(recv_dofs_[i], recv[i]);
-    }
-#else
-    (void)owned_value;
-#endif
-    return out;
 }
 
 void CellLocalCondensation::routeTo(Routed& routed, GlobalIndex row, GlobalIndex col, Real value) const
@@ -761,8 +691,6 @@ void CellLocalCondensation::shiftCellLocalDiagonal(const std::function<Real(Glob
 {
     FE_THROW_IF(!factored_, InvalidStateException,
                 "CellLocalCondensation::shiftCellLocalDiagonal: no condensed matrix assembly");
-    // The shift of cell-local rows another rank owns comes from that rank.
-    const auto fetched = fetchCellLocalValues(owned_shift);
     std::string failure;
     std::vector<Real> delta, schur_old, schur_new;
     Routed routed;
@@ -775,14 +703,7 @@ void CellLocalCondensation::shiftCellLocalDiagonal(const std::function<Real(Glob
         delta.assign(n, Real(0.0));
         bool any = false;
         for (std::size_t k = 0; k < n; ++k) {
-            if (rec.owned) {
-                delta[k] = owned_shift(rec.z[k]);
-            } else if (const auto it = fetched.find(rec.z[k]); it != fetched.end()) {
-                delta[k] = it->second;
-            } else if (failure.empty()) {
-                failure = "CellLocalCondensation: no shift of the cell-local DOF " + std::to_string(rec.z[k]) +
-                          " from its owner";
-            }
+            delta[k] = owned_shift(rec.z[k]);   // a factored cell's cell-local rows are owned here (setRouting)
             any = any || delta[k] != Real(0.0);
         }
         if (!any) {
@@ -835,7 +756,6 @@ void CellLocalCondensation::applyToRightHandSide(backends::GenericVector& rhs) c
     {
         auto read = rhs.createAssemblyView();
         FE_CHECK_NOT_NULL(read.get(), "CellLocalCondensation: residual read view");
-        const auto fetched = fetchCellLocalValues([&](GlobalIndex dof) { return read->getVectorEntry(dof); });
         std::vector<Real> y;
         for (std::size_t r = 0; r < records_.size(); ++r) {
             const auto& rec = records_[r];
@@ -845,15 +765,7 @@ void CellLocalCondensation::applyToRightHandSide(backends::GenericVector& rhs) c
             const auto n = rec.z.size();
             y.resize(n);
             for (std::size_t k = 0; k < n; ++k) {
-                if (rec.owned) {
-                    y[k] = read->getVectorEntry(rec.z[k]);
-                } else {
-                    const auto it = fetched.find(rec.z[k]);
-                    FE_THROW_IF(it == fetched.end(), InvalidStateException,
-                                "CellLocalCondensation: no residual of the cell-local DOF " +
-                                    std::to_string(rec.z[k]) + " from its owner");
-                    y[k] = it->second;
-                }
+                y[k] = read->getVectorEntry(rec.z[k]);   // owned here (setRouting)
             }
             solve(rec, y);
             auto& shift = shifts[r];
@@ -942,33 +854,21 @@ void CellLocalCondensation::recover(backends::GenericVector& du, backends::Gener
         auto read_r = residual.createAssemblyView();
         FE_CHECK_NOT_NULL(read.get(), "CellLocalCondensation: correction read view");
         FE_CHECK_NOT_NULL(read_r.get(), "CellLocalCondensation: residual read view");
-        const auto fetched = fetchCellLocalValues([&](GlobalIndex dof) { return read_r->getVectorEntry(dof); });
-        values = recoveredValues(
-            [&](GlobalIndex dof) {
-                const auto it = fetched.find(dof);
-                return it != fetched.end() ? it->second : read_r->getVectorEntry(dof);
-            },
-            [&](GlobalIndex dof) { return read->getVectorEntry(dof); });
+        values = recoveredValues([&](GlobalIndex dof) { return read_r->getVectorEntry(dof); },
+                                 [&](GlobalIndex dof) { return read->getVectorEntry(dof); });
     }
     std::vector<GlobalIndex> dofs;
     std::vector<Real> dz;
     dofs.reserve(values.size());
     dz.reserve(values.size());
-    Routed routed;
-    routed.reset(comm_.size());
     for (const auto& [dof, value] : values) {
-        if (owns_row_(dof)) {
-            dofs.push_back(dof);
-            dz.push_back(value);
-        } else {
-            routeTo(routed, dof, 0, value);
-        }
+        dofs.push_back(dof);
+        dz.push_back(value);
     }
     auto view = du.createAssemblyView();
     FE_CHECK_NOT_NULL(view.get(), "CellLocalCondensation: correction view");
     view->beginAssemblyPhase();
     view->addVectorEntries(dofs, dz, assembly::AddMode::Insert);
-    deliver(routed, *view, /*matrix=*/false, assembly::AddMode::Insert);
     view->finalizeAssembly();
     du.updateGhosts();
 }

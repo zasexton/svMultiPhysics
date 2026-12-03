@@ -38,14 +38,13 @@
  * addition of the scheme, e.g. the old spatial residual of a trapezoidal
  * start), never from a cached kernel output.  A condensed assembly computes
  * each cell once, on its owner, and gives that rank every row of the cell: the
- * rank condenses the cell whole and sends every row it does not own (kernel
- * entries, Schur rows, the unit diagonal and residual of cell-local rows
- * another rank owns, right-hand-side shifts, the recovered correction) to its
- * owner point to point (setRouting).  The cell-local residual of a cell whose
- * rows another rank owns comes from that rank.  Recovery reads dx through the
- * ghosted read view of the owned cell.  No global gather and no complete cell
- * star around an owned row is needed; every physical contribution is
- * assembled once.
+ * rank condenses the cell whole and sends every retained row it does not own
+ * (kernel entries, Schur rows, right-hand-side shifts) to its owner through
+ * communicator-wide all-to-all exchanges (setRouting).  The rank that owns a
+ * cell must own its cell-local rows (refused otherwise).  Recovery reads dx
+ * through the ghosted read view of the owned cell.  No global gather and no
+ * complete cell star around an owned row is needed; every physical
+ * contribution is assembled once.
  *
  * H_K is factored by LU with partial pivoting (no inverse is formed).
  *
@@ -109,14 +108,13 @@ public:
      *
      * A distributed condensed assembly computes every cell once, on the rank
      * @p condenses_cell names (its owner), and gives that rank every row of
-     * it: the rank condenses the cell whole and sends the rows it does not own
-     * (kernel entries, Schur rows, the unit diagonal and residual of cell-local
-     * rows another rank owns, right-hand-side shifts) to their owners
-     * (@p owner_of) point to point, so no complete cell star around an owned
-     * row is needed.  The cell-local residual of a cell condensed here whose
-     * cell-local rows another rank owns comes from that rank before a
-     * right-hand side or a recovery, and the recovered correction goes back to
-     * it.  Collective on @p comm.
+     * it: the rank condenses the cell whole and sends the retained rows it does
+     * not own (kernel entries, Schur rows, right-hand-side shifts) to their
+     * owners (@p owner_of) through communicator-wide all-to-all exchanges, so
+     * no complete cell star around an owned row is needed.  The rank that
+     * condenses a cell must own its cell-local rows; a layout that splits
+     * them (an explicit row-owner rule, a DOF topology whose cell owners
+     * differ from the mesh's) is refused on every rank.  Collective on @p comm.
      */
     void setRouting(const CollectiveCommunicator& comm, std::function<int(GlobalIndex)> owner_of,
                     const std::function<bool(std::size_t)>& condenses_cell);
@@ -281,13 +279,7 @@ private:
     /// receives; a routing failure on any rank is refused on every rank.
     void deliver(Routed& routed, assembly::GlobalSystemView& out, bool matrix,
                  assembly::AddMode mode = assembly::AddMode::Add) const;
-    // The cell-local residual of the cells condensed here whose rows another
-    // rank owns: what this rank sends to and receives from each rank.
-    std::vector<int> send_counts_{}, recv_counts_{}, send_displs_{}, recv_displs_{};
-    std::vector<GlobalIndex> send_dofs_{};
-    std::vector<GlobalIndex> recv_dofs_{};
-    [[nodiscard]] std::unordered_map<GlobalIndex, Real>
-    fetchCellLocalValues(const std::function<Real(GlobalIndex)>& owned_value) const;
+
     bool factored_{false};
     bool capturing_matrix_{false};
     bool capture_only_{false};
