@@ -5,10 +5,12 @@
 #include "Application/Core/ActiveDomainOutput.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "FE/Assembly/MeshAccess.h"
+#include "FE/Core/LogRecord.h"
 #include "FE/Dofs/EntityDofMap.h"
 #include "FE/Systems/FESystem.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 
 #include <algorithm>
 #include <bit>
@@ -26,6 +28,12 @@ using Cut = interfaces::PlanarMaterialCut;
 using Fluid = flow::PlanarMaterialFlowDomain;
 
 namespace {
+void appendMoments(LogRecord& record, const std::string& prefix, const systems::PlanarMaterialMoments& moments)
+{
+    record.real(prefix + "_area", moments.area)
+          .real(prefix + "_first_x", moments.first[0]).real(prefix + "_first_y", moments.first[1]);
+}
+
 double* nodalValues(Mesh& mesh, const std::string& name, std::size_t components)
 {
     const auto field = prepareVtkPointField(mesh, name, components);
@@ -61,6 +69,40 @@ std::vector<Real> phaseIndicators(const Cut& cut, const dofs::DofHandler& field,
         throw std::range_error("Carried phase membership is unrepresentable at a background vertex");
     return values;
 }
+}
+
+void logPlanarMaterialComponentBalances(std::string_view domain, int step,
+    std::span<const flow::PlanarMaterialFlowIntervalBalance> intervals)
+{
+    for (const auto& interval : intervals) {
+        const auto& geometry = interval.geometry;
+        LogRecord record("ApplicationDriver", "accepted material component balance");
+        record.diagnostic("material_component_interval").quoted("domain", domain).integer("step", step)
+            .real("start_time", interval.start_time).real("end_time", interval.end_time)
+            .integer("source_count", geometry.sources.size()).integer("target_count", geometry.targets.size())
+            .integer("transfer_count", geometry.transfers.size());
+        const auto child = [&](std::string_view diagnostic) -> LogRecord& {
+            return record.child(diagnostic, {"domain", "step", "start_time", "end_time"});
+        };
+        for (const auto& [id, source] : geometry.sources) {
+            auto& line = child("material_component_source").integer("source", id);
+            appendMoments(line, "accepted", source.accepted);
+            appendMoments(line, "departing", source.departing);
+            appendMoments(line, "image", source.image);
+            appendMoments(line, "outside_departure", source.outside_departure);
+            appendMoments(line, "outside_image", source.outside_image);
+            line.real("integrated_area_change", source.integrated_area_change);
+        }
+        for (const auto& [id, target] : geometry.targets)
+            appendMoments(child("material_component_target").integer("target", id), "target", target);
+        for (const auto& [ids, transfer] : geometry.transfers) {
+            auto& line = child("material_component_transfer").integer("source", ids.first).integer("target", ids.second);
+            appendMoments(line, "departure", transfer.departure);
+            appendMoments(line, "arrival", transfer.arrival);
+            line.real("integrated_area_change", transfer.integrated_area_change);
+        }
+        logRecord(record);
+    }
 }
 
 level_set::PlanarMaterialSignedDistance updatePlanarMaterialDistance(

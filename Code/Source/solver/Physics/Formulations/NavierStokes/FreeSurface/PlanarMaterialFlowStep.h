@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+#include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/TimeStepping/TimeLoop.h"
 
 namespace svmp::FE::level_set { class LevelSetGeometryService; }
@@ -14,6 +15,15 @@ struct PlanarMaterialFlowSolvers {
     std::unique_ptr<FE::backends::BackendFactory> factory;
     std::unique_ptr<FE::backends::LinearSolver> linear;
 };
+
+struct PlanarMaterialFlowIntervalBalance {
+    FE::Real start_time{}, end_time{};
+    FE::systems::PlanarMaterialComponentBalance geometry;
+};
+
+/// Connections between incoming and outgoing components on each accepted map.
+/// The observer can be installed on just the rank that needs the measurements.
+using PlanarMaterialFlowBalanceObserver = std::function<void(int, std::span<const PlanarMaterialFlowIntervalBalance>)>;
 
 struct PlanarMaterialFlowStep {
     PlanarMaterialFlowSolvers solvers;
@@ -48,6 +58,7 @@ struct PlanarMaterialFlowStep {
     const std::function<void(const FE::timestepping::TimeHistory&)>& refresh_geometry,
     const FE::timestepping::TimeLoopCallbacks& observers = {},
     const std::function<void(const FE::interfaces::PlanarMaterialCut&, const FE::dofs::PlanarMaterialP1Layout&,
-                             FE::Real map_elapsed, FE::Real next_dt)>& on_material_accepted = {});
+                             FE::Real map_elapsed, FE::Real next_dt)>& on_material_accepted = {},
+    const PlanarMaterialFlowBalanceObserver& on_component_balance = {});
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

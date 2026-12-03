@@ -207,12 +207,32 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
             EXPECT_EQ(h.stepIndex(), 2 + accepted);
             EXPECT_NEAR(h.time(), .2 + accepted*dt/2, 1.e-14);
         };
+        int measured = 0;
+        const auto measure = [&](int step, std::span<const flow::PlanarMaterialFlowIntervalBalance> intervals) {
+            ++measured;
+            EXPECT_EQ(step, input.stepIndex());
+            EXPECT_EQ(step, 2 + measured);
+            ASSERT_EQ(intervals.size(), 2u);
+            EXPECT_NEAR(intervals.front().start_time, .2 + (measured - 1)*dt/2, 1.e-14);
+            EXPECT_DOUBLE_EQ(intervals.front().end_time, intervals.back().start_time);
+            EXPECT_NEAR(intervals.back().end_time, input.time(), 1.e-14);
+            for (const auto& interval : intervals) {
+                EXPECT_GT(interval.end_time, interval.start_time);
+                const auto& balance = interval.geometry;
+                ASSERT_EQ(balance.transfers.size(), 1u);
+                const auto& [ids, transfer] = *balance.transfers.begin();
+                EXPECT_NEAR(balance.sources.at(ids.first).accepted.area, .02, 1.e-12);
+                EXPECT_NEAR(balance.targets.at(ids.second).area, transfer.arrival.area, 1.e-14);
+                EXPECT_GT(transfer.arrival.first[0], transfer.departure.first[0]);
+            }
+        };
         const auto report = flow::runPlanarMaterialFlow(transient, *service, input, initial_solvers.factory,
-            initial_solvers.linear, options, 4, 1.e-11, make_solvers, refresh, observers);
+            initial_solvers.linear, options, 4, 1.e-11, make_solvers, refresh, observers, {}, measure);
         EXPECT_TRUE(report.success) << report.message;
         EXPECT_EQ(report.steps_taken, 2);
         EXPECT_EQ(gates, 3);
         EXPECT_EQ(accepted, 2);
+        EXPECT_EQ(measured, 2);
         EXPECT_GT(stages, accepted + 1);
         EXPECT_EQ(input.stepIndex(), 4);
         EXPECT_NEAR(input.dtPrev(), dt/2, 1.e-14);

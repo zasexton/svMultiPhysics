@@ -12,6 +12,7 @@
 #include "Application/Core/OopMpiLog.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "Physics/Options/NavierStokesRegistration.h"
 #include "Application/Translators/EquationTranslator.h"
 #include "Application/Translators/LevelSetConfigurationParsing.h"
 
@@ -863,6 +864,26 @@ std::optional<int> first_defined_int_parameter(
 std::string step_reject_reason_to_string(svmp::FE::timestepping::StepRejectReason r)
 {
   return svmp::FE::timestepping::stepRejectReasonName(r);
+}
+
+bool requestsCarriedComponentVolume(const Parameters& params, const application::core::SimulationComponents& sim)
+{
+  for (std::size_t i = 0; i < params.equation_parameters.size(); ++i) {
+    const auto* equation = params.equation_parameters[i];
+    if (!equation || !equation->type.defined()) continue;
+    const bool volume = std::any_of(equation->outputs.begin(), equation->outputs.end(), [](auto* output) {
+      return output && output->type.value() == "Volume_integral" && output->get_output_value("Volume");
+    });
+    if (!volume) continue;
+    const auto& level_set = sim.resolved_level_set_equations_by_input_index.at(i);
+    if (level_set && level_set->carried_material_interface) return true;
+    const auto type = lower_copy(trim_copy(equation->type.value()));
+    if (type == "fluid" || type == "stokes") {
+      const auto input = application::translators::EquationTranslator::buildInput(*equation, sim.meshes);
+      if (svmp::Physics::formulations::navier_stokes::carriedFreeSurfaceLevelSet(input)) return true;
+    }
+  }
+  return false;
 }
 
 const EquationParameters* first_equation(const Parameters& params)
@@ -10347,10 +10368,15 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         }
         writePlanarMaterialRestart(restart_prefix, restart_options.overwrite_restart_file.value(), accepted, material_comm);
       };
+      material_flow::PlanarMaterialFlowBalanceObserver report_components;
+      if (requestsCarriedComponentVolume(params, sim) && material_comm.rank() == 0)
+        report_components = [&](int step, auto intervals) {
+          logPlanarMaterialComponentBalances(carried_flow->domain_id, step, intervals);
+        };
       energy.recordInitialBaseline(*sim.time_history);
       rep = material_flow::runPlanarMaterialFlow(transient, *cut_geometry, *sim.time_history, sim.backend,
           sim.linear_solver, opts, max_geometry_iterations, carried_flow->displacement_tolerance,
-          make_solvers, refresh, callbacks, save);
+          make_solvers, refresh, callbacks, save, report_components);
     } else {
       rep = loop.run(transient, *sim.backend, *sim.linear_solver, *sim.time_history, callbacks);
     }

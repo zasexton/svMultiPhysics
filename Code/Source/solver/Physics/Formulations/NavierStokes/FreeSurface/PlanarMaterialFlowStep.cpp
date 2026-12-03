@@ -23,6 +23,16 @@ using FE::interfaces::PlanarMaterialTriangle;
 using FE::interfaces::PlanarTriangleCoordinates;
 using FE::systems::CollectiveCommunicator;
 
+CollectiveCommunicator flowCommunicator(const FE::systems::FESystem& system)
+{
+#if FE_HAS_MPI
+    return CollectiveCommunicator(system.activeMpiCommunicator());
+#else
+    (void)system;
+    return {};
+#endif
+}
+
 template<class F>
 void prepareCollectively(const CollectiveCommunicator& comm, const char* phase, F&& prepare)
 {
@@ -110,6 +120,7 @@ struct RunAttempt {
     const ts::TimeLoopCallbacks& observers;
     std::shared_ptr<PhysicalAttempt> policy;
     int& next_observation_attempt;
+    std::vector<PlanarMaterialFlowIntervalBalance>* balances;
 };
 
 struct RejectedMaterialStep : std::runtime_error {
@@ -125,11 +136,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
 {
     auto& system = transient.system();
     const auto& mesh = system.meshAccess();
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(system.activeMpiCommunicator());
-#else
-    const CollectiveCommunicator comm;
-#endif
+    const auto comm = flowCommunicator(system);
     const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
     const Real start_time = committed.time();
     const Real dt = requested.dt;
@@ -225,6 +232,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             bool correction_requested = false;
             bool endpoint_install_started = false;
             std::optional<ts::TimeHistory> transferred;
+            std::vector<PlanarMaterialTriangle> endpoint_motion;
             const ts::TimeLoopCallbacks empty;
             const auto& observers = run ? run->observers : empty;
             auto callbacks = observers;
@@ -302,6 +310,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     });
                     endpoint_install_started = true;
                     auto cut = geometry.stageMaterialImages(*arriving, continuation);
+                    if (run && run->balances) endpoint_motion = std::move(continuation);
                     auto endpoint = install(*cut, dt - stage_elapsed, pending);
                     system.updateConstraints(start_time + dt, dt);
                     auto backend = make_solvers();
@@ -335,6 +344,17 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 restore_stage();
             };
             callbacks.on_step_commit_ready = [&](ts::TimeHistory& pending) {
+                if (run && run->balances) {
+                    auto& balances = *run->balances;
+                    balances.push_back({start_time, start_time + stage_elapsed,
+                        FE::systems::measurePlanarMaterialComponentBalance(*source, source_layout, *arriving, *stage.layout,
+                            trial, mesh, mesh, stage_elapsed, comm)});
+                    if (transferred) {
+                        balances.push_back({start_time + stage_elapsed, start_time + dt,
+                            FE::systems::measurePlanarMaterialComponentBalance(*arriving, *stage.layout, *result.material,
+                                *result.layout, endpoint_motion, mesh, mesh, dt - stage_elapsed, comm)});
+                    }
+                }
                 if (observers.on_step_commit_ready)
                     on_endpoint(pending, [&](auto& end) { observers.on_step_commit_ready(end); });
                 if (transferred) pending = std::move(*transferred);
@@ -402,9 +422,12 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     const ts::TimeLoopOptions& schedule, int max_iterations, Real tolerance,
     const std::function<PlanarMaterialFlowSolvers()>& make_solvers,
     const std::function<void(const ts::TimeHistory&)>& refresh, const ts::TimeLoopCallbacks& observers,
-    const std::function<void(const PlanarMaterialCut&, const PlanarMaterialP1Layout&, Real, Real)>& on_material_accepted)
+    const std::function<void(const PlanarMaterialCut&, const PlanarMaterialP1Layout&, Real, Real)>& on_material_accepted,
+    const PlanarMaterialFlowBalanceObserver& on_component_balance)
 {
     const ts::TimeLoop validated(schedule);
+    const auto comm = flowCommunicator(transient.system());
+    const bool measure_components = FE::systems::collectiveAnyTrue(static_cast<bool>(on_component_balance), comm);
     const Real time_tol = 1000 * std::numeric_limits<Real>::epsilon() *
         std::max({1., std::abs(schedule.t_end), std::abs(schedule.t0), std::abs(schedule.t_end-schedule.t0),
                   schedule.max_steps * schedule.dt});
@@ -424,7 +447,11 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             options.dt = dt;
             auto policy = schedule.step_controller
                 ? std::make_shared<PhysicalAttempt>(schedule, physical_step, attempt) : nullptr;
-            RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt};
+            std::vector<PlanarMaterialFlowIntervalBalance> balances;
+            if (measure_components)
+                prepareCollectively(comm, "allocate accepted material interval balances", [&] { balances.reserve(2); });
+            RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt,
+                           measure_components ? &balances : nullptr};
             PlanarMaterialFlowStep step;
             try {
                 step = advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
@@ -445,6 +472,10 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 continue;
             }
             if (observers.on_step_accepted) observers.on_step_accepted(committed);
+            if (measure_components)
+                prepareCollectively(comm, "publish accepted material component balance", [&] {
+                    if (on_component_balance) on_component_balance(committed.stepIndex(), balances);
+                });
             if (policy && policy->decision && policy->decision->next_dt > 0) {
                 const Real next = policy->decision->next_dt;
                 if (!std::isfinite(next)) throw std::invalid_argument("invalid next carried flow interval");

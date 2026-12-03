@@ -44,6 +44,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1797,9 +1798,11 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
 <External_pressure>)xml" << (restart && driven ? 1.5 : 0.) << R"xml(</External_pressure>
 <Level_set_field_name>phi</Level_set_field_name><Active_domain>LevelSetNegative</Active_domain>
 <Generated_interface_domain_id>front</Generated_interface_domain_id><Carry_material_interface>true</Carry_material_interface>
-</Add_BC></Add_equation><Add_equation type="level_set"><Level_set_field_name>phi</Level_set_field_name>
+</Add_BC>)xml" << (!restart && redistance ? "<Output type=\"Volume_integral\"><Volume>true</Volume></Output>" : "")
+    << R"xml(</Add_equation><Add_equation type="level_set"><Level_set_field_name>phi</Level_set_field_name>
 <Enable_interface_preserving_redistancing>)xml" << (redistance ? "true" : "false") << R"xml(</Enable_interface_preserving_redistancing>
-</Add_equation></svMultiPhysicsFile>)xml";
+)xml" << (!restart && !redistance ? "<Output type=\"Volume_integral\"><Volume>true</Volume></Output>" : "")
+    << "</Add_equation></svMultiPhysicsFile>";
   }
 #if FE_HAS_MPI
   if (comm.is_parallel()) MPI_Barrier(comm.native());
@@ -1887,7 +1890,19 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
     else EXPECT_DOUBLE_EQ(max_speed, 0.);
     return;
   }
-  ASSERT_NO_THROW(run(2, false, "results", "state"));
+  testing::internal::CaptureStdout();
+  EXPECT_NO_THROW(run(2, false, "results", "state"));
+  std::istringstream log(testing::internal::GetCapturedStdout());
+  std::string line;
+  int transfers = 0;
+  while (std::getline(log, line)) {
+    if (line.find("diagnostic=material_component_transfer ") == std::string::npos) continue;
+    EXPECT_NE(line.find(" source=0 target=0 "), std::string::npos);
+    EXPECT_NE(line.find(" departure_area=0.03125 "), std::string::npos);
+    EXPECT_NE(line.find(" arrival_area=0.03125 "), std::string::npos);
+    ++transfers;
+  }
+  EXPECT_EQ(transfers, root ? (scheme == "GeneralizedAlpha" ? 4 : 2) : 0);
   if (!root) return;
   const auto output = temp / "results";
   bool checked_distance = false;

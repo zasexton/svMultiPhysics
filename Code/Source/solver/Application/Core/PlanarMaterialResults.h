@@ -6,10 +6,20 @@
 #include "FE/LevelSet/PlanarMaterialSignedDistance.h"
 #include "Mesh/Core/MeshTypes.h"
 
-namespace svmp::Physics::formulations::navier_stokes::free_surface { struct PlanarMaterialFlowDomain; }
+#include <span>
+#include <string_view>
+
+namespace svmp::Physics::formulations::navier_stokes::free_surface {
+struct PlanarMaterialFlowDomain;
+struct PlanarMaterialFlowIntervalBalance;
+}
 namespace application::core {
 struct SimulationComponents;
 enum class MaterialDistanceUse { AcceptedField, Visualization };
+
+/// Write the ancestry and physical area moments for each accepted material map.
+void logPlanarMaterialComponentBalances(std::string_view domain, int step,
+    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowIntervalBalance> intervals);
 
 /// Update the background scalar in FE order and its vertex output on the mesh.
 /// With no exposed boundary, the scalar records phase membership.
