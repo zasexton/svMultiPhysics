@@ -34,6 +34,7 @@
 #include "FE/TimeStepping/OverlappingFieldInitialization.h"
 #include "FE/TimeStepping/StepController.h"
 #include "FE/TimeStepping/StepIntegration.h"
+#include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 #include "FE/TimeStepping/TimeLoop.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "FE/TimeStepping/VSVO_BDF_Controller.h"
@@ -43,6 +44,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -1643,6 +1645,130 @@ TEST(NavierStokesVMSManufactured, DynamicSubgridScalesStartThroughTheOverlapInit
     // error and more Newton iterations over the same steps.
     EXPECT_GT(given.endpoint_pressure_l2, 3.0 * repaired.endpoint_pressure_l2);
     EXPECT_GT(given.newton_iterations, repaired.newton_iterations);
+}
+
+// A DynamicASGS run (velocity, pressure and the cell-local subscale field)
+// checkpointed at an accepted step (FE/TimeStepping/TimeHistoryCheckpoint.h)
+// and restarted in a fresh system and history continues bit for bit as the
+// uninterrupted run: states, carried rates, times and Newton iterations.
+struct CheckpointedRun {
+    std::vector<int> steps{};
+    std::vector<double> times{};
+    std::vector<int> newton{};
+    std::vector<std::vector<double>> states{};
+    std::vector<std::vector<double>> rates{};
+};
+
+CheckpointedRun runCheckpointed(int n, int steps, double end_time, double t0, int write_at,
+                                const std::filesystem::path& dir, bool restart)
+{
+    const double dt = end_time / steps;
+    const auto mesh = makeSquare(n);
+    FE::systems::FESystem system(mesh);
+    installFluid(system, dynamic_subscales);
+    const auto dofs = vertexDofs(system, mesh->n_vertices());
+    using namespace FE::backends;
+    auto factory = BackendFactory::create(BackendKind::Eigen);
+    SolverOptions linear_options;
+    linear_options.method = SolverMethod::Direct;
+    auto linear = factory->createLinearSolver(linear_options);
+    auto history = ts::TimeHistory::allocate(*factory, system.dofHandler().getNumDofs());
+    const auto ga = ts::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
+    auto integrator = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
+        ts::GeneralizedAlphaFirstOrderIntegratorOptions{
+            .alpha_m = ga.alpha_m, .alpha_f = ga.alpha_f, .gamma = ga.gamma, .history_rate_order = 0});
+    FE::systems::TransientSystem transient(system, integrator);
+    ts::TimeLoopOptions options;
+    options.scheme = ts::SchemeKind::GeneralizedAlpha;
+    options.generalized_alpha_rho_inf = rho_inf;
+    options.t0 = t0;
+    options.t_end = t0 + end_time;
+    options.dt = dt;
+    options.max_steps = steps;
+    options.newton.residual_op = options.newton.jacobian_op = "equations";
+    options.newton.abs_tolerance = 1e-11;
+    options.newton.rel_tolerance = 1e-10;
+    if (restart) {
+        const auto resume = ts::readTimeHistoryCheckpoint(transient, *factory, history, options, dir);
+        options.t0 = resume.t0;
+        options.dt = resume.dt;
+    } else {
+        history.ensureSecondOrderState(*factory);
+        history.uDot().zero();
+        history.u().zero();
+        for (std::size_t v = 0; v < dofs.size(); ++v) {
+            const auto x = mesh->get_vertex_coords(v);
+            const auto u = ns_mms::velocity(x[0], x[1], t0);
+            const auto rate = ns_mms::velocityRate(x[0], x[1], t0);
+            const auto& d = dofs[v];
+            history.uSpan()[d.ux] = u[0];
+            history.uSpan()[d.uy] = u[1];
+            history.uSpan()[d.p] = ns_mms::pressure(x[0], x[1], t0);
+            history.uDotSpan()[d.ux] = rate[0];
+            history.uDotSpan()[d.uy] = rate[1];
+        }
+        history.setTime(t0);
+        for (int k = 1; k <= history.historyDepth(); ++k) {
+            history.uPrevK(k).copyFrom(history.u());
+        }
+        history.primeDtHistory(dt);
+        (void)ts::initializeOverlappingFields(system, *factory, *linear, history, {.time = t0});
+    }
+    CheckpointedRun out;
+    int newton = 0;
+    ts::TimeLoopCallbacks callbacks;
+    callbacks.on_nonlinear_done = [&](const ts::TimeHistory&, const ts::NewtonReport& nr) { newton = nr.iterations; };
+    callbacks.on_step_completed = [&](const ts::TimeHistory& h, const ts::StepResume& next) {
+        out.steps.push_back(h.stepIndex());
+        out.times.push_back(h.time());
+        out.newton.push_back(newton);
+        const auto u = h.uSpan();
+        out.states.emplace_back(u.begin(), u.end());
+        const auto r = h.uDotSpan();
+        out.rates.emplace_back(r.begin(), r.end());
+        if (h.stepIndex() == write_at) {
+            ts::writeTimeHistoryCheckpoint(transient, h, options, next, dir);
+        }
+    };
+    const auto report = ts::TimeLoop(options).run(transient, *factory, *linear, history, callbacks);
+    if (!report.success) {
+        throw std::runtime_error("checkpointed run failed: " + report.message);
+    }
+    expectCompiledDispatch(system, "equations");
+    return out;
+}
+
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesRestartFromACheckpointContinuesBitwise)
+{
+    const char* tmp = std::getenv("TMPDIR");
+    const auto dir = std::filesystem::path(tmp != nullptr ? tmp : "/tmp") / "svmp_ns_dasgs_checkpoint";
+    std::filesystem::remove_all(dir);
+    const int n = 8;
+    const int steps = 10;
+    const int write_at = 4;
+    const auto full = runCheckpointed(n, steps, 0.1, 0.1, write_at, dir, false);
+    const auto resumed = runCheckpointed(n, steps, 0.1, 0.1, -1, dir, true);
+    ASSERT_EQ(full.steps.size(), static_cast<std::size_t>(steps));
+    ASSERT_EQ(resumed.steps.size(), static_cast<std::size_t>(steps - write_at));
+    double state_diff = 0.0;
+    double rate_diff = 0.0;
+    bool same = true;
+    for (std::size_t s = 0; s < resumed.steps.size(); ++s) {
+        const auto f = s + static_cast<std::size_t>(write_at);
+        same = same && full.steps[f] == resumed.steps[s] && full.times[f] == resumed.times[s] &&
+               full.newton[f] == resumed.newton[s];
+        for (std::size_t i = 0; i < full.states[f].size(); ++i) {
+            state_diff = std::max(state_diff, std::abs(full.states[f][i] - resumed.states[s][i]));
+            rate_diff = std::max(rate_diff, std::abs(full.rates[f][i] - resumed.rates[s][i]));
+        }
+    }
+    std::cout << "P1-H-7 DynamicASGS Tri3 N=" << n << " GA dt=1e-2 write_at=" << write_at
+              << " resumed_steps=" << resumed.steps.size() << " max|state diff|=" << state_diff
+              << " max|rate diff|=" << rate_diff << " same_steps_times_newton=" << same
+              << " dofs=" << full.states.front().size() << '\n';
+    EXPECT_TRUE(same);
+    EXPECT_EQ(state_diff, 0.0);
+    EXPECT_EQ(rate_diff, 0.0);
 }
 
 // A typical deck start: the fluid at rest inside (u = 0, z = 0, p = 0, zero
