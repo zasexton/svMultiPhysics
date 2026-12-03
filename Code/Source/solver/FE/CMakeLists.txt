@@ -2566,6 +2566,7 @@ if(FE_BUILD_TESTS)
     if(FE_ENABLE_ASSEMBLY)
         list(APPEND FE_GEOMETRY_TEST_SOURCES
             Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
+            Tests/Unit/Geometry/test_PlanarMaterialSources.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1Layout.cpp
             Tests/Unit/Geometry/test_PlanarMaterialComponentBalance.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1Projection.cpp
@@ -3328,7 +3329,8 @@ if(FE_BUILD_TESTS)
         if(FE_WITH_MESH AND FE_ENABLE_ASSEMBLY)
             list(APPEND FE_LEVELSET_MPI_TEST_SOURCES
                 Tests/Unit/LevelSet/test_PlanarMaterialSignedDistance.cpp
-                Tests/Unit/Geometry/test_PlanarMaterialComponentBalance.cpp)
+                Tests/Unit/Geometry/test_PlanarMaterialComponentBalance.cpp
+                Tests/Unit/Geometry/test_PlanarMaterialSources.cpp)
         endif()
         if(FE_LEVELSET_MPI_TEST_SOURCES)
             add_executable(test_fe_levelset_mpi ${FE_LEVELSET_MPI_TEST_SOURCES})

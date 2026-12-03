@@ -16,5 +16,16 @@ namespace svmp::FE::systems
 [[nodiscard]] interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(
     interfaces::CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
     std::span<const interfaces::PlanarMaterialTriangle> owned, const CollectiveCommunicator& comm);
+
+/// Initial stationary source charts for independent per-vertex updates. Every
+/// positive-length shared material edge has the same exact partition on both
+/// sides, including at a rank boundary with no halo. Only owners emit sources.
+/// Distributed wet parents require globally numbered background vertices.
+/// All ranks supply one accepted producer and field epoch. Caller-routed cuts
+/// may have different visible subsets. Each must include every positive-area
+/// image or positive-length material trace reaching a locally visible parent.
+[[nodiscard]] std::vector<interfaces::PlanarMaterialTriangle> conformingPlanarMaterialSources(
+    const interfaces::PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
+    const CollectiveCommunicator& comm);
 } // namespace svmp::FE::systems
 #endif
