@@ -5109,8 +5109,10 @@ void NewtonSolver::allocateWorkspace(const systems::FESystem& system,
     const auto n_dofs = system.dofHandler().getNumDofs();
     FE_THROW_IF(n_dofs <= 0, systems::InvalidStateException, "NewtonSolver::allocateWorkspace: system has no DOFs");
 
+    // The Newton matrix of an operator that condenses cell-local fields holds
+    // only the retained couplings and the cell-local diagonal.
     const auto* dist =
-        system.distributedSparsityIfAvailable(options_.jacobian_op);
+        system.distributedCondensedSparsityIfAvailable(options_.jacobian_op);
     workspace.jacobian.reset();
     workspace.extension_storage.clear();
 
@@ -5146,7 +5148,7 @@ void NewtonSolver::allocateWorkspace(const systems::FESystem& system,
         workspace.jacobian = factory.createMatrix(*dist);
     } else {
         workspace.jacobian =
-            factory.createMatrix(system.sparsity(options_.jacobian_op));
+            factory.createMatrix(system.condensedSparsity(options_.jacobian_op));
     }
     workspace.residual = factory.createVector(n_dofs);
     workspace.delta = factory.createVector(n_dofs);
@@ -5263,7 +5265,7 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
     }
 
     const auto& factory = *workspace.factory;
-    const auto* dist = system.distributedSparsityIfAvailable(options_.jacobian_op);
+    const auto* dist = system.distributedCondensedSparsityIfAvailable(options_.jacobian_op);
     const bool use_distributed =
         dist != nullptr && factory.backendKind() != backends::BackendKind::Eigen;
 
@@ -5271,7 +5273,7 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
         if (use_distributed) {
             return factory.createMatrix(*dist);
         }
-        return factory.createMatrix(system.sparsity(options_.jacobian_op));
+        return factory.createMatrix(system.condensedSparsity(options_.jacobian_op));
     };
 
     const auto installed_extensions = extensions();
@@ -5297,7 +5299,7 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
         in_place = use_distributed
                        ? workspace.jacobian->reinitFromPattern(*dist)
                        : workspace.jacobian->reinitFromPattern(
-                             system.sparsity(options_.jacobian_op));
+                             system.condensedSparsity(options_.jacobian_op));
     }
 #if FE_HAS_MPI
     if (use_distributed) {

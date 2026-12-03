@@ -1015,7 +1015,10 @@ TEST(CellLocalCondensation, CondensedCorrectionKeepsItsDigitsAtSmallSteps)
                     const double floor = rel(split_oracle, *split_mono, oracle, *total_mono, fm, ft);
                     SCOPED_TRACE(std::string(field == 0 ? "u" : "p") + " dt=" + std::to_string(dt));
                     EXPECT_LE(e_cond, 5.0 * std::max({e_total, floor, 1e-14}));
-                    EXPECT_LE(e_cond, std::max(e_mono, 1e-14));
+                    // Below 1e-12 both are round-off (the two direct solves
+                    // factor different patterns), so the comparison bites at
+                    // the small steps, where the monolithic solve loses digits.
+                    EXPECT_LE(e_cond, std::max(e_mono, 1e-12));
                     EXPECT_LE(rel(cond.first_correction, *split_cond, ref_c.first_correction, *total_cond, fs, fc), 1e-10);
                 }
                 std::printf("[small-step digits] BDF1 dt=%.0e from rest, first correction vs the extended-precision "
@@ -1094,14 +1097,13 @@ TEST(CellLocalCondensation, CondensedCorrectionKeepsItsDigitsAtSmallSteps)
 }
 
 
-// Nonzeros and assembly time of the condensed Newton matrix against the
-// monolithic one.  Only the numeric nonzeros drop: the matrix is allocated on
-// the monolithic pattern plus the cell Schur fill, so the stored pattern the
-// linear solver factorizes grows (Quad4 32x32: 338,505 -> 346,825 entries) and
-// the direct solve is currently slower (Quad4 32x32, BDF2, 3 steps, Eigen
-// SparseLU: linear solve 1.10 -> 1.66 s, Newton 1.67 -> 2.22 s).  Printed;
-// asserted: the condensed matrix holds no cell-local coupling but its unit
-// diagonal, and fewer numeric nonzeros.
+// Nonzeros, assembly and direct-solve time of the condensed Newton matrix
+// against the monolithic one.  The condensed matrix is allocated on its own
+// pattern (FESystem::condensedSparsity): the operator's pattern without the
+// cell-local rows and columns except their diagonal.  Printed; asserted: the
+// condensed matrix holds no cell-local coupling but its unit diagonal, its
+// pattern is exactly the retained couplings plus that diagonal, and it is
+// smaller than the monolithic pattern.
 TEST(CellLocalCondensation, CondensedMatrixHoldsOnlyRetainedCouplingsAndTheUnitDiagonal)
 {
     for (const auto type : {ElementType::Triangle3, ElementType::Quad4}) {
@@ -1116,11 +1118,16 @@ TEST(CellLocalCondensation, CondensedMatrixHoldsOnlyRetainedCouplingsAndTheUnitD
             ASSERT_TRUE(factory);
             const auto x0 = initialState(*mono, 1.0);
             Vec prev = initialState(*mono, 0.8);
-            const auto measure = [&](Model& m, bool condense, double* seconds, std::size_t* numeric_nnz,
-                                     std::size_t* z_offdiagonal, std::size_t* structural) {
-                const auto& pattern = m.sys->sparsity("op");
+            struct Measured {
+                double assembly{0.0}, solve{0.0};
+                std::size_t pattern{0}, numeric{0}, z_offdiagonal{0}, retained_plus_diagonal{0};
+            };
+            const auto measure = [&](Model& m, bool condense) {
+                Measured out;
+                const auto& pattern = m.sys->condensedSparsity("op");
                 auto J = factory->createMatrix(pattern);
                 auto r = factory->createVector(static_cast<GlobalIndex>(m.n));
+                auto x = factory->createVector(static_cast<GlobalIndex>(m.n));
                 auto integrator = std::make_shared<systems::BackwardDifferenceIntegrator>();
                 systems::TransientSystem transient(*m.sys, integrator);
                 const std::vector<std::span<const Real>> history(4, std::span<const Real>(prev));
@@ -1152,41 +1159,103 @@ TEST(CellLocalCondensation, CondensedMatrixHoldsOnlyRetainedCouplingsAndTheUnitD
                     Jv->finalizeAssembly();
                     rv->finalizeAssembly();
                     times.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-                    ASSERT_TRUE(result.success) << result.error_message;
+                    EXPECT_TRUE(result.success) << result.error_message;
                 }
                 std::sort(times.begin(), times.end());
-                *seconds = times[times.size() / 2];
+                out.assembly = times[times.size() / 2];
+                // The constrained rows as the solver leaves them (unit rows).
+                {
+                    std::vector<GlobalIndex> constrained;
+                    for (GlobalIndex i = 0; i < static_cast<GlobalIndex>(m.n); ++i)
+                        if (m.sys->constraints().isConstrained(i)) constrained.push_back(i);
+                    auto Jv = J->createAssemblyView();
+                    Jv->beginAssemblyPhase();
+                    Jv->zeroRows(constrained, true);
+                    Jv->finalizeAssembly();
+                }
+                auto linear = factory->createLinearSolver(directSolve());
+                times.clear();
+                for (int rep = 0; rep < 5; ++rep) {
+                    x->zero();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    (void)linear->solve(*J, *x, *r);
+                    times.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                }
+                std::sort(times.begin(), times.end());
+                out.solve = times[times.size() / 2];
                 const auto zdofs = sub::fieldDofs(*m.sys, m.z);
                 std::vector<bool> is_z(m.n, false);
                 for (const auto i : zdofs) is_z[i] = true;
-                *numeric_nnz = 0;
-                *z_offdiagonal = 0;
-                *structural = 0;
+                out.pattern = static_cast<std::size_t>(pattern.getNnz());
+                const auto& full = m.sys->sparsity("op");
                 for (GlobalIndex row = 0; row < static_cast<GlobalIndex>(m.n); ++row) {
+                    for (const auto col : full.getRowSpan(row)) {
+                        const bool zz = is_z[static_cast<std::size_t>(row)] || is_z[static_cast<std::size_t>(col)];
+                        if (!zz || row == col) ++out.retained_plus_diagonal;
+                    }
                     for (const auto col : pattern.getRowSpan(row)) {
                         const bool zz = is_z[static_cast<std::size_t>(row)] || is_z[static_cast<std::size_t>(col)];
-                        if (!zz || row == col) ++*structural;
                         if (J->getEntry(row, col) == 0.0) continue;
-                        ++*numeric_nnz;
-                        if (zz && row != col) ++*z_offdiagonal;
+                        ++out.numeric;
+                        if (zz && row != col) ++out.z_offdiagonal;
                     }
                 }
+                return out;
             };
-            double tm = 0.0, tc = 0.0;
-            std::size_t nm = 0, nc = 0, zm = 0, zc = 0, sm = 0, sc = 0;
-            measure(*mono, false, &tm, &nm, &zm, &sm);
-            measure(*cond, true, &tc, &nc, &zc, &sc);
+            const auto m0 = measure(*mono, false);
+            const auto c0 = measure(*cond, true);
             const auto& stats = cond->sys->cellLocalCondensation("op")->statistics();
-            std::printf("[condensed-matrix] %s %dx%d n=%zu pattern nnz=%lld (retained couplings + cell-local diagonal: "
-                        "%zu) | numeric nnz monolithic %zu, condensed %zu (cell-local off-diagonal %zu, %zu) | assembly "
-                        "median monolithic %.3e s, condensed %.3e s (ratio %.2f; per-cell factor+Schur %.3e s, %zu cells)\n",
-                        type == ElementType::Triangle3 ? "Tri3" : "Quad4", cells, cells, cond->n,
-                        static_cast<long long>(cond->sys->sparsity("op").getNnz()), sc, nm, nc, zm, zc, tm, tc, tc / tm,
-                        stats.condensation_seconds, stats.factored_cells);
-            EXPECT_EQ(zc, 0u);
-            EXPECT_GT(zm, 0u);
-            EXPECT_LT(nc, nm);
+            std::printf("[condensed-matrix] %s %dx%d n=%zu | pattern monolithic %zu, condensed %zu | numeric nnz "
+                        "monolithic %zu, condensed %zu (cell-local off-diagonal %zu, %zu) | assembly median "
+                        "monolithic %.3e s, condensed %.3e s (ratio %.2f; per-cell factor+Schur %.3e s) | direct "
+                        "solve median monolithic %.3e s, condensed %.3e s (ratio %.2f)\n",
+                        type == ElementType::Triangle3 ? "Tri3" : "Quad4", cells, cells, cond->n, m0.pattern,
+                        c0.pattern, m0.numeric, c0.numeric, m0.z_offdiagonal, c0.z_offdiagonal, m0.assembly,
+                        c0.assembly, c0.assembly / m0.assembly, stats.condensation_seconds, m0.solve, c0.solve,
+                        c0.solve / m0.solve);
+            EXPECT_EQ(c0.z_offdiagonal, 0u);
+            EXPECT_GT(m0.z_offdiagonal, 0u);
+            EXPECT_EQ(c0.pattern, c0.retained_plus_diagonal);
+            EXPECT_LT(c0.pattern, m0.pattern);
+            EXPECT_LT(c0.numeric, m0.numeric);
         }
+    }
+}
+
+// The cost of whole runs (assembly, linear solves, Newton) on a larger grid,
+// condensed against monolithic: Quad4 32 x 32, BDF2, 3 steps, Eigen direct.
+// Measurement (run on demand).
+TEST(CellLocalCondensation, DISABLED_CondensedRunCostAgainstMonolithic)
+{
+    for (const int cells : {16, 32}) {
+        ModelOptions o;
+        o.load = 50.0;
+        o.kappa = 300.0;
+        auto mono = build(sub::structuredGrid(ElementType::Quad4, {.cells = cells, .perturbation = 0.15}), o);
+        o.condensed = true;
+        auto cond = build(sub::structuredGrid(ElementType::Quad4, {.cells = cells, .perturbation = 0.15}), o);
+        RunControl control;
+        control.scheme = SchemeKind::BDF2;
+        control.dt = 0.05;
+        control.steps = 3;
+        control.initial_amplitude = 1.0;
+        // The direct solves pass their own residual check at 1e-10 (the
+        // monolithic one misses 1e-14 on these grids).
+        control.linear_rel_tolerance = 1e-10;
+        const auto timed = [&](Model& m) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto r = run(m, control);
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            EXPECT_TRUE(r.success) << r.message;
+            return std::pair{seconds, r};
+        };
+        const auto [tm, rm] = timed(*mono);
+        const auto [tc, rc] = timed(*cond);
+        std::printf("[condensed-run] Quad4 %dx%d n=%zu BDF2 3 steps: Newton solves %zu / %zu, iterations equal %d | "
+                    "pattern monolithic %lld, condensed %lld | run monolithic %.3f s, condensed %.3f s (ratio %.2f)\n",
+                    cells, cells, cond->n, rm.newton.size(), rc.newton.size(), rm.newton == rc.newton ? 1 : 0,
+                    static_cast<long long>(mono->sys->sparsity("op").getNnz()),
+                    static_cast<long long>(cond->sys->condensedSparsity("op").getNnz()), tm, tc, tc / tm);
     }
 }
 

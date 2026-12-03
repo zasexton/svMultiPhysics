@@ -6,6 +6,7 @@
  */
 
 #include "TimeStepping/TimeLoop.h"
+#include "Systems/CellLocalCondensation.h"
 
 #include "Backends/Interfaces/DofPermutation.h"
 #include "Core/FEException.h"
@@ -49,6 +50,27 @@ namespace FE {
 namespace timestepping {
 
 namespace {
+
+/// The workspace matrix for a monolithic assembly of @p op: the workspace's
+/// own matrix, or, when @p op condenses cell-local fields (its Newton matrix
+/// then holds no cell-local coupling), a matrix on the operator's monolithic
+/// pattern kept in @p holder.
+backends::GenericMatrix& monolithicWorkspaceMatrix(const systems::FESystem& sys,
+                                                   const systems::OperatorTag& op,
+                                                   NewtonWorkspace& workspace,
+                                                   std::unique_ptr<backends::GenericMatrix>& holder)
+{
+    if (sys.cellLocalCondensation(op) == nullptr) {
+        return *workspace.jacobian;
+    }
+    FE_CHECK_NOT_NULL(workspace.factory, "TimeLoop: workspace factory for a monolithic matrix");
+    const auto& factory = *workspace.factory;
+    const auto* dist = sys.distributedSparsityIfAvailable(op);
+    holder = (dist != nullptr && factory.backendKind() != backends::BackendKind::Eigen)
+                 ? factory.createMatrix(*dist)
+                 : factory.createMatrix(sys.sparsity(op));
+    return *holder;
+}
 
 class StepCandidateRollbackGuard {
 public:
@@ -1562,7 +1584,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         "TimeLoop: Newton workspace not allocated for (uDot,uDDot) initialization");
             FE_CHECK_NOT_NULL(dt12_nohistory.get(), "TimeLoop: dt12_nohistory integrator");
 
-            auto& mass = *workspace.jacobian;
+            std::unique_ptr<backends::GenericMatrix> monolithic_mass;
+            auto& mass = monolithicWorkspaceMatrix(transient.system(), options_.newton.jacobian_op, workspace,
+                                                   monolithic_mass);
             auto& rhs = *workspace.residual;
             auto& u_prev_scratch = *workspace.delta;
 
@@ -3238,7 +3262,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                         addPrescribedRateResidual(sys, factory, req_r, init_state, ctx_dt_only, r_non_dt, solve_time);
                                     }
 
-                                    auto& A = *workspace.jacobian;
+                                    std::unique_ptr<backends::GenericMatrix> monolithic_A;
+                                    auto& A = monolithicWorkspaceMatrix(sys, options_.newton.jacobian_op, workspace,
+                                                                        monolithic_A);
                                     A.zero();
                                     auto A_view = A.createAssemblyView();
                                     FE_CHECK_NOT_NULL(A_view.get(), "TimeLoop: uDot init matrix view");

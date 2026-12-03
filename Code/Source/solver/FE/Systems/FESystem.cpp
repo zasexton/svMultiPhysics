@@ -69,6 +69,7 @@
 #include "Core/MpiCollectiveTrace.h"
 #include "Spaces/FunctionSpace.h"
 #include "Sparsity/DistributedSparsityPattern.h"
+#include "Sparsity/SparsityPattern.h"
 
 #include "Analysis/ProblemAnalysisContext.h"
 #include "Analysis/ProblemAnalyzer.h"
@@ -6959,6 +6960,7 @@ void FESystem::invalidateSetup() noexcept
 {
     is_setup_ = false;
     cell_local_condensations_.clear();
+    condensed_sparsity_cache_.clear();
     assembler_.reset();
     assembler_selection_report_.clear();
     material_state_provider_.reset();
@@ -15559,6 +15561,117 @@ FESystem::distributedSparsityIfAvailable(const OperatorTag& op) const noexcept
         return nullptr;
     }
     return it->second.get();
+}
+
+const FESystem::CondensedSparsityCache& FESystem::condensedSparsityCache_(const OperatorTag& op) const
+{
+    requireSetup();
+    const auto* condensation = cellLocalCondensation(op);
+    FE_CHECK_NOT_NULL(condensation, "FESystem::condensedSparsity: no cell-local condensation");
+    auto& cache = condensed_sparsity_cache_[op];
+    if (cache.built && cache.revision == sparsity_pattern_revision_) {
+        return cache;
+    }
+    const auto is_z = [&](GlobalIndex fe_dof) { return fe_dof >= 0 && condensation->isCondensedDof(fe_dof); };
+
+    cache.serial.reset();
+    if (const auto it = sparsity_by_op_.find(op); it != sparsity_by_op_.end() && it->second) {
+        const auto& base = *it->second;
+        auto out = std::make_shared<sparsity::SparsityPattern>(base.numRows(), base.numCols());
+        for (GlobalIndex row = 0; row < base.numRows(); ++row) {
+            if (is_z(row)) {
+                out->addEntry(row, row);
+                continue;
+            }
+            for (const auto col : base.getRowSpan(row)) {
+                if (!is_z(col)) {
+                    out->addEntry(row, col);
+                }
+            }
+        }
+        out->finalize();
+        cache.serial = std::move(out);
+    }
+
+    cache.distributed.reset();
+    if (const auto it = distributed_sparsity_by_op_.find(op); it != distributed_sparsity_by_op_.end() && it->second) {
+        const auto& base = *it->second;
+        const bool nodal = base.dofIndexing() == sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved;
+        const auto to_fe = [&](GlobalIndex backend_dof) -> GlobalIndex {
+            if (!nodal) {
+                return backend_dof;
+            }
+            if (dof_permutation_ == nullptr || backend_dof < 0 ||
+                static_cast<std::size_t>(backend_dof) >= dof_permutation_->inverse.size()) {
+                return INVALID_GLOBAL_INDEX;
+            }
+            return dof_permutation_->inverse[static_cast<std::size_t>(backend_dof)];
+        };
+        auto out = std::make_shared<sparsity::DistributedSparsityPattern>(base.ownedRows(), base.ownedCols(),
+                                                                          base.globalRows(), base.globalCols());
+        out->setDofIndexing(base.dofIndexing());
+        std::vector<GlobalIndex> cols;
+        for (GlobalIndex local = 0; local < base.numOwnedRows(); ++local) {
+            const GlobalIndex row = base.ownedRows().first + local;
+            cols.clear();
+            if (is_z(to_fe(row))) {
+                cols.push_back(row);
+            } else {
+                for (const auto c : base.getRowDiagCols(local)) {
+                    const GlobalIndex col = base.ownedCols().first + c;
+                    if (!is_z(to_fe(col))) cols.push_back(col);
+                }
+                for (const auto c : base.getRowOffdiagCols(local)) {
+                    const GlobalIndex col = base.ghostColToGlobal(c);
+                    if (!is_z(to_fe(col))) cols.push_back(col);
+                }
+            }
+            out->addEntries(row, cols);
+        }
+        const auto ghost_rows = base.getGhostRowMap();
+        if (!ghost_rows.empty()) {
+            std::vector<GlobalIndex> rows(ghost_rows.begin(), ghost_rows.end());
+            std::vector<GlobalIndex> ptr{0};
+            std::vector<GlobalIndex> flat;
+            for (GlobalIndex k = 0; k < static_cast<GlobalIndex>(rows.size()); ++k) {
+                const auto row = rows[static_cast<std::size_t>(k)];
+                if (is_z(to_fe(row))) {
+                    flat.push_back(row);
+                } else {
+                    for (const auto col : base.getGhostRowCols(k)) {
+                        if (!is_z(to_fe(col))) flat.push_back(col);
+                    }
+                }
+                ptr.push_back(static_cast<GlobalIndex>(flat.size()));
+            }
+            out->setGhostRows(std::move(rows), std::move(ptr), std::move(flat));
+        }
+        out->finalize();
+        cache.distributed = std::move(out);
+    }
+    cache.revision = sparsity_pattern_revision_;
+    cache.built = true;
+    return cache;
+}
+
+const sparsity::SparsityPattern& FESystem::condensedSparsity(const OperatorTag& op) const
+{
+    if (cellLocalCondensation(op) == nullptr) {
+        return sparsity(op);
+    }
+    const auto& cache = condensedSparsityCache_(op);
+    FE_THROW_IF(!cache.serial, InvalidStateException,
+                "FESystem::condensedSparsity: no serial pattern for operator '" + op + "'");
+    return *cache.serial;
+}
+
+const sparsity::DistributedSparsityPattern*
+FESystem::distributedCondensedSparsityIfAvailable(const OperatorTag& op) const
+{
+    if (cellLocalCondensation(op) == nullptr) {
+        return distributedSparsityIfAvailable(op);
+    }
+    return condensedSparsityCache_(op).distributed.get();
 }
 
 int FESystem::temporalOrder() const noexcept

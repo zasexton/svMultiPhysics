@@ -2251,6 +2251,18 @@ public:
         bool allow_lagged_jacobian_on_geometry_change = false) const;
     [[nodiscard]] const sparsity::SparsityPattern& sparsity(const OperatorTag& op) const;
     [[nodiscard]] const sparsity::DistributedSparsityPattern* distributedSparsityIfAvailable(const OperatorTag& op) const noexcept;
+    /**
+     * @brief The pattern of the condensed Newton matrix of @p op
+     *
+     * For an operator that condenses cell-local fields: the active pattern of
+     * the operator without the entries of cell-local rows and columns except
+     * their diagonal (same numbering, owned rows and ghost rows), rebuilt
+     * with the sparsity revision.  For any other operator: sparsity(op) and
+     * distributedSparsityIfAvailable(op).
+     */
+    [[nodiscard]] const sparsity::SparsityPattern& condensedSparsity(const OperatorTag& op) const;
+    [[nodiscard]] const sparsity::DistributedSparsityPattern*
+    distributedCondensedSparsityIfAvailable(const OperatorTag& op) const;
     [[nodiscard]] std::shared_ptr<const backends::DofPermutation> dofPermutation() const noexcept { return dof_permutation_; }
 
     /**
@@ -3223,6 +3235,14 @@ private:
     std::vector<backends::ReducedFieldUpdate> last_reduced_field_updates_{};
     std::map<OperatorTag, std::vector<FieldId>> cell_local_condensation_requests_{};
     std::map<OperatorTag, std::shared_ptr<CellLocalCondensation>> cell_local_condensations_{};
+    struct CondensedSparsityCache {
+        std::uint64_t revision{0};
+        bool built{false};
+        std::shared_ptr<sparsity::SparsityPattern> serial{};
+        std::shared_ptr<sparsity::DistributedSparsityPattern> distributed{};
+    };
+    mutable std::map<OperatorTag, CondensedSparsityCache> condensed_sparsity_cache_{};
+    const CondensedSparsityCache& condensedSparsityCache_(const OperatorTag& op) const;
     void buildCellLocalCondensations_();
     std::vector<LocalCondensedEntityRecord> last_local_condensed_records_{};
     std::vector<Real> last_local_condensed_rhs_shift_{};
