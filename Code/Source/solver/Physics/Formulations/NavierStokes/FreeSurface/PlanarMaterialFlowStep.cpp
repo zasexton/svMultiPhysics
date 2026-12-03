@@ -121,6 +121,15 @@ struct RunAttempt {
     std::shared_ptr<PhysicalAttempt> policy;
     int& next_observation_attempt;
     std::vector<PlanarMaterialFlowIntervalBalance>* balances;
+
+    int startObservation(const ts::TimeHistory& history)
+    {
+        if (next_observation_attempt == std::numeric_limits<int>::max())
+            throw std::overflow_error("material solver attempt index overflow");
+        const int index = next_observation_attempt++;
+        if (observers.on_step_start) observers.on_step_start(history);
+        return index;
+    }
 };
 
 struct RejectedMaterialStep : std::runtime_error {
@@ -130,7 +139,8 @@ struct RejectedMaterialStep : std::runtime_error {
 // Only conflicts reported by materializing a trial image use the physical retry.
 struct RejectedMaterialImage : RejectedMaterialStep {
     using RejectedMaterialStep::RejectedMaterialStep;
-    ts::NewtonReport newton;
+    // A solved stage has already delivered its native start observation.
+    std::optional<ts::NewtonReport> solved_stage;
 };
 
 PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
@@ -274,12 +284,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             auto callbacks = observers;
             int stage_attempt = 0;
             callbacks.on_step_start = [&](const ts::TimeHistory& h) {
-                if (run) {
-                    if (run->next_observation_attempt == std::numeric_limits<int>::max())
-                        throw std::overflow_error("material solver attempt index overflow");
-                    stage_attempt = run->next_observation_attempt++;
-                }
-                if (observers.on_step_start) observers.on_step_start(h);
+                if (run) stage_attempt = run->startObservation(h);
             };
             // Publish only after the accepted history, solver and cut have
             // all been adopted by the host.
@@ -385,7 +390,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     prepare_endpoint(pending);
                 } catch (const RejectedMaterialImage& conflict) {
                     endpoint_conflict = conflict;
-                    endpoint_conflict->newton = nr;
+                    endpoint_conflict->solved_stage = nr;
                     return ts::StepRejectReason::CutTopologyChanged;
                 }
                 if (!observers.on_step_candidate_ready) return {};
@@ -531,8 +536,12 @@ PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& t
     const std::function<PlanarMaterialFlowSolvers()>& make_solvers,
     const std::function<void(const ts::TimeHistory&)>& refresh)
 {
-    return advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
-                           make_solvers, refresh, nullptr);
+    try {
+        return advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
+                               make_solvers, refresh, nullptr);
+    } catch (const RejectedMaterialImage& conflict) {
+        throw FE::interfaces::PlanarMaterialImageConflict(conflict.what());
+    }
 }
 
 ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient,
@@ -594,12 +603,26 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                                        make_solvers, refresh, &run);
             } catch (const RejectedMaterialImage& conflict) {
                 constexpr auto reason = ts::StepRejectReason::CutTopologyChanged;
+                const ts::NewtonReport pre_newton;
+                const auto& newton = conflict.solved_stage ? *conflict.solved_stage : pre_newton;
+                // Both observers see the rolled-back host and the trial clock.
+                // A predictor that failed before Newton still opens one attempt.
+                struct RestoreDt {
+                    ts::TimeHistory& history;
+                    Real saved;
+                    ~RestoreDt() { history.setDt(saved); }
+                } restore{committed, committed.dt()};
+                committed.setDt(dt);
+                if (!conflict.solved_stage)
+                    prepareCollectively(comm, "start rejected material predictor attempt", [&] {
+                        run.startObservation(committed);
+                    });
                 prepareCollectively(comm, "observe rejected material image", [&] {
-                    if (observers.on_step_rejected) observers.on_step_rejected(committed, reason, conflict.newton);
+                    if (observers.on_step_rejected) observers.on_step_rejected(committed, reason, newton);
                 });
                 if (!policy) return {false, report.steps_taken, committed.time(), conflict.what()};
                 policy->onRejected({.time=committed.time(), .dt=dt, .dt_prev=committed.dtPrev(),
-                                    .nonlinear_converged=conflict.newton.converged, .newton=conflict.newton}, reason);
+                                    .nonlinear_converged=newton.converged, .newton=newton}, reason);
                 rejection = conflict.what();
             } catch (const RejectedMaterialStep& e) {
                 if (!policy || !policy->reason) throw;

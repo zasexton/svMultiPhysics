@@ -3,6 +3,7 @@
  */
 #include <gtest/gtest.h>
 #if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
+#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
@@ -372,9 +373,9 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
     using Triangle = FE::interfaces::PlanarMaterialTriangle;
     std::vector<double> reference_state;
     std::uint64_t reference_geometry{};
-    for (const auto mode : {ConflictRun::Direct, ConflictRun::Adaptive, ConflictRun::Exhausted, ConflictRun::Fixed,
-                            ConflictRun::Invalid, ConflictRun::Shortened, ConflictRun::CompletionError,
-                            ConflictRun::DirectEndpoint, ConflictRun::Endpoint}) {
+    for (const auto mode : {ConflictRun::DirectEndpoint, ConflictRun::Endpoint, ConflictRun::Direct,
+                            ConflictRun::Adaptive, ConflictRun::Exhausted, ConflictRun::Fixed, ConflictRun::Invalid,
+                            ConflictRun::Shortened, ConflictRun::CompletionError}) {
         SCOPED_TRACE(static_cast<int>(mode));
         const bool direct = mode == ConflictRun::Direct || mode == ConflictRun::DirectEndpoint;
         const bool adaptive = mode == ConflictRun::Adaptive || mode == ConflictRun::Endpoint;
@@ -399,7 +400,12 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             base->finalize();
             mesh = create_mesh(base);
         }
-        FE::systems::FESystem system(mesh);
+        struct {
+            std::unique_ptr<FE::systems::FESystem> fe_system;
+            std::unique_ptr<ts::TimeHistory> time_history;
+            std::unique_ptr<FE::backends::BackendFactory> backend;
+        } sim{std::make_unique<FE::systems::FESystem>(mesh)};
+        auto& system = *sim.fe_system;
         const auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
         const auto vec = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
         const auto phi = system.addField({.name = "phi", .space = p1, .source_kind = FE::systems::FieldSourceKind::PrescribedData});
@@ -474,10 +480,12 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             auto linear = factory->createLinearSolver(options);
             return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
         };
-        auto host = solvers();
-        const auto* accepted_factory = host.factory.get();
+        auto [factory, linear] = solvers();
+        sim.backend = std::move(factory);
+        const auto* accepted_factory = sim.backend.get();
         const auto n = system.dofHandler().getNumDofs();
-        auto h = ts::TimeHistory::allocate(*host.factory, n, 2, true);
+        sim.time_history = std::make_unique<ts::TimeHistory>(ts::TimeHistory::allocate(*sim.backend, n, 2, true));
+        auto& h = *sim.time_history;
         const auto& map = system.fieldMap();
         const auto u = map.getFieldIndex("u");
         std::vector<double> state(n);
@@ -517,20 +525,85 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
         options.newton.residual_op = options.newton.jacobian_op = "equations";
         const auto controller = std::make_shared<PredictorController>(mode == ConflictRun::Exhausted ? 0 : 1);
         if (adaptive || mode == ConflictRun::Exhausted || mode == ConflictRun::Invalid) options.step_controller = controller;
-        int rejected = 0, completed = 0;
+        if (adaptive) {
+            EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, h, options, 4, 1.e-10,
+                solvers, [&](const auto&) { (void)geometry.refresh(); }), FE::interfaces::PlanarMaterialImageConflict);
+            EXPECT_EQ(service->captureMaterialSource("drops"), source);
+            EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+            EXPECT_EQ(h.time(), start);
+            EXPECT_EQ(h.stepIndex(), 3);
+            EXPECT_EQ(h.dt(), last_dt);
+            EXPECT_EQ(h.dtPrev(), last_dt);
+            EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.u(), comm), state);
+        }
+        std::optional<flow::EnergyParticipant> energy;
+        if (mode == ConflictRun::Adaptive) {
+            MeshComm energy_comm;
+#if FE_HAS_MPI
+            energy_comm = MeshComm(comm.native());
+#endif
+            energy.emplace(ts::StepContext{.sim=sim, .transient=transient, .opts={options.scheme},
+                .transient_scheme={options.scheme, "backward_euler"}, .active_comm=energy_comm,
+                .current_velocity_extension_revision=[] { return std::optional<std::uint64_t>{}; }});
+            ASSERT_TRUE(energy->complete_free_surface_energy_connector_available);
+            energy->recordInitialBaseline(h);
+        }
+        int rejected = 0, accepted = 0, completed = 0;
+        std::vector<double> starts;
         ts::TimeLoopCallbacks callbacks;
+        callbacks.on_step_start = [&](const ts::TimeHistory& history) {
+            starts.push_back(history.dt());
+            EXPECT_EQ(&history, &h);
+            EXPECT_EQ(history.time(), start);
+            EXPECT_EQ(history.stepIndex(), 3);
+            EXPECT_EQ(history.dtPrev(), last_dt);
+            if (!endpoint && history.dt() == dt) {
+                EXPECT_EQ(sim.backend.get(), accepted_factory);
+                EXPECT_EQ(service->captureMaterialSource("drops"), source);
+                EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+                EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.u(), comm), state);
+            }
+            if (energy) {
+                energy->requireNoResidualWorkStageAtStepStart();
+                energy->beginAttempt(history);
+            }
+        };
+        callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
+            EXPECT_EQ(stage.attempt_index, static_cast<int>(starts.size()) - 1);
+            if (energy) energy->onCandidateStage(stage);
+        };
+        callbacks.on_step_candidate_ready = [&](ts::TimeHistory& history, const ts::NewtonReport&)
+            -> std::optional<ts::StepRejectReason> {
+            if (energy) energy->requireStagedResidualWorkForAcceptance(history, energy->free_surface_energy_attempt);
+            return {};
+        };
+        callbacks.on_step_accepted = [&](const ts::TimeHistory& history) {
+            ++accepted;
+            if (energy) {
+                energy->requireAcceptedResidualWorkStage(history);
+                ASSERT_TRUE(energy->pending_free_surface_residual_work_stage);
+                EXPECT_EQ(energy->pending_free_surface_residual_work_stage->attempt_index, 1);
+                EXPECT_EQ(energy->free_surface_energy_attempt, 2u);
+            }
+        };
         callbacks.on_step_rejected = [&](const ts::TimeHistory& history, auto reason, const auto&) {
             ++rejected;
+            EXPECT_EQ(starts, std::vector<double>{dt});
+            EXPECT_EQ(history.dt(), dt);
+            EXPECT_EQ(history.dtPrev(), last_dt);
             EXPECT_EQ(reason, ts::StepRejectReason::CutTopologyChanged);
             EXPECT_EQ(history.time(), start);
             EXPECT_EQ(history.stepIndex(), 3);
-            EXPECT_EQ(host.factory.get(), accepted_factory);
+            EXPECT_EQ(sim.backend.get(), accepted_factory);
             EXPECT_EQ(service->captureMaterialSource("drops"), source);
             EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
             EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.u(), comm), state);
             EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uPrev(), comm), state);
             EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uPrev2(), comm), state);
             EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uDot(), comm), std::vector<double>(state.size()));
+            if (energy) {
+                EXPECT_NO_THROW(energy->recordRejectedAttempt(history, reason));
+            }
         };
         callbacks.on_step_completed = [&](const auto& history, const auto& resume) {
             ++completed;
@@ -541,7 +614,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             if (completion_error) throw std::runtime_error("checkpoint observer failure");
         };
         const auto run = [&] {
-            return flow::runPlanarMaterialFlow(transient, *service, h, host.factory, host.linear, options, 4,
+            return flow::runPlanarMaterialFlow(transient, *service, h, sim.backend, linear, options, 4,
                 mode == ConflictRun::Invalid ? -1. : 1.e-10, solvers, [&](const auto&) { (void)geometry.refresh(); }, callbacks);
         };
         if (mode == ConflictRun::Invalid) {
@@ -551,6 +624,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
                 EXPECT_THROW((void)run(), std::invalid_argument);
             }
             EXPECT_TRUE(controller->rejected.empty());
+            EXPECT_TRUE(starts.empty());
             EXPECT_EQ(rejected, 0);
             EXPECT_EQ(completed, 0);
             continue;
@@ -566,8 +640,21 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
         }
         const auto report = run();
         EXPECT_EQ(report.success, direct || adaptive || shortened) << report.message;
+        EXPECT_EQ(accepted, completed);
         EXPECT_EQ(completed, direct || adaptive || shortened ? 1 : 0);
         EXPECT_EQ(rejected, direct || shortened ? 0 : 1);
+        if (adaptive) EXPECT_EQ(starts, (std::vector<double>{dt, dt/2}));
+        else EXPECT_EQ(starts, (std::vector<double>{direct || shortened ? dt/2 : dt}));
+        if (energy) {
+            const auto& rejected_energy = energy->free_surface_energy_ledger.rejectedAttempts();
+            ASSERT_EQ(rejected_energy.size(), 1u);
+            const auto& metadata = rejected_energy.front().metadata;
+            EXPECT_EQ(metadata.step, 4u);
+            EXPECT_EQ(metadata.attempt, 1u);
+            EXPECT_EQ(metadata.time_before, start);
+            EXPECT_EQ(metadata.time_after, start + dt);
+            EXPECT_EQ(metadata.dt, dt);
+        }
         if (adaptive || mode == ConflictRun::Exhausted) {
             ASSERT_EQ(controller->rejected.size(), 1u);
             const auto& info = controller->rejected.front();
@@ -590,7 +677,20 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
         } else if (!shortened) {
             EXPECT_EQ(h.time(), start);
             EXPECT_EQ(h.stepIndex(), 3);
+            EXPECT_EQ(h.dt(), last_dt);
+            EXPECT_EQ(h.dtPrev(), last_dt);
             EXPECT_EQ(service->captureMaterialSource("drops"), source);
+        }
+        if (mode == ConflictRun::Fixed) {
+            callbacks.on_step_rejected = [&](const auto& history, auto, const auto&) {
+                EXPECT_EQ(history.dt(), dt);
+                throw std::runtime_error("rejection observer failure");
+            };
+            EXPECT_THROW((void)run(), std::runtime_error);
+            EXPECT_EQ(h.dt(), last_dt);
+            EXPECT_EQ(h.dtPrev(), last_dt);
+            EXPECT_EQ(service->captureMaterialSource("drops"), source);
+            EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
         }
     }
 }
