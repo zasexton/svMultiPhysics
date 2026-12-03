@@ -176,8 +176,21 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
         options.max_steps = 3;
         options.step_controller = std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
             .min_dt = dt/2, .max_dt = dt, .max_retries = 2, .decrease_factor = .5, .increase_factor = 1.});
-        int gates = 0, accepted = 0;
+        int gates = 0, accepted = 0, last_step = -1, attempt = -1, stages = 0;
         ts::TimeLoopCallbacks observers;
+        observers.on_step_start = [&](const ts::TimeHistory& h) {
+            if (h.stepIndex() != last_step) {
+                last_step = h.stepIndex();
+                attempt = 0;
+            } else {
+                ++attempt;
+            }
+        };
+        observers.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
+            EXPECT_EQ(stage.step_index, last_step + 1);
+            EXPECT_EQ(stage.attempt_index, attempt);
+            ++stages;
+        };
         observers.on_step_candidate_ready = [&](ts::TimeHistory& pending, const ts::NewtonReport&) {
             EXPECT_EQ(&input, &pending);
             ++gates;
@@ -200,6 +213,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
         EXPECT_EQ(report.steps_taken, 2);
         EXPECT_EQ(gates, 3);
         EXPECT_EQ(accepted, 2);
+        EXPECT_GT(stages, accepted + 1);
         EXPECT_EQ(input.stepIndex(), 4);
         EXPECT_NEAR(input.dtPrev(), dt/2, 1.e-14);
         return;

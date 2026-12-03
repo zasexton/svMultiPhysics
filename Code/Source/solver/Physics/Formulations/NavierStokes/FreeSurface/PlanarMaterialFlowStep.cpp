@@ -108,7 +108,7 @@ struct RunAttempt {
     HostLayout host;
     const ts::TimeLoopCallbacks& observers;
     std::shared_ptr<PhysicalAttempt> policy;
-    int attempt_index;
+    int& next_observation_attempt;
 };
 
 struct RejectedMaterialStep : std::runtime_error {
@@ -228,6 +228,15 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             const ts::TimeLoopCallbacks empty;
             const auto& observers = run ? run->observers : empty;
             auto callbacks = observers;
+            int stage_attempt = 0;
+            callbacks.on_step_start = [&](const ts::TimeHistory& h) {
+                if (run) {
+                    if (run->next_observation_attempt == std::numeric_limits<int>::max())
+                        throw std::overflow_error("material solver attempt index overflow");
+                    stage_attempt = run->next_observation_attempt++;
+                }
+                if (observers.on_step_start) observers.on_step_start(h);
+            };
             // Publish only after the accepted history, solver and cut have
             // all been adopted by the host.
             callbacks.on_step_accepted = {};
@@ -276,7 +285,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 vertex_correction = FE::systems::collectiveMaxDouble(local_correction, comm);
                 if (observers.on_candidate_stage) {
                     auto stage_observation = observed;
-                    stage_observation.attempt_index = run->attempt_index;
+                    stage_observation.attempt_index = stage_attempt;
                     observers.on_candidate_stage(stage_observation);
                 }
             };
@@ -400,6 +409,9 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     Real dt = schedule.dt;
     while (schedule.t_end - committed.time() > time_tol && report.steps_taken < schedule.max_steps) {
         const auto retries = schedule.step_controller ? schedule.step_controller->maxRetries() : 0;
+        // Observers open a transaction on each native solve, including a
+        // correction at the same physical dt. The controller counts dt retries.
+        int next_observation_attempt = 0;
         for (int attempt = 0; ; ++attempt) {
             const auto remaining = schedule.t_end - committed.time();
             if (schedule.adjust_last_step && remaining <= dt * (1 + schedule.last_step_absorb_fraction))
@@ -408,7 +420,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             options.dt = dt;
             auto policy = schedule.step_controller
                 ? std::make_shared<PhysicalAttempt>(schedule, report.steps_taken, attempt) : nullptr;
-            RunAttempt run{{committed, factory, linear}, observers, policy, attempt};
+            RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt};
             try {
                 auto step = advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
                                             make_solvers, refresh, &run);
