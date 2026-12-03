@@ -23,9 +23,16 @@ struct VtkTimeSeriesCollection {
   std::vector<Entry> entries;
 };
 
+struct PlanarMaterialScheduleOrigin {
+  int step{};
+  double time{};
+};
+
 struct PlanarMaterialRestartPolicy {
   double nominal_dt{}, accepted_time{};
   std::string controller;
+  // V5 records where the current step allowance started, including on a rebased branch.
+  std::optional<PlanarMaterialScheduleOrigin> budget_origin;
 };
 
 struct PlanarMaterialRestart {

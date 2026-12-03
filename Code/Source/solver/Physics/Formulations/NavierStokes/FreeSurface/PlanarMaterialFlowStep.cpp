@@ -576,7 +576,10 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         for (int attempt = 0; ; ++attempt) {
             Real dt = next_dt;
             const auto remaining = schedule.t_end - committed.time();
-            if (schedule.adjust_last_step && remaining <= dt * (1 + schedule.last_step_absorb_fraction) &&
+            // Use the terminal interval in the solve itself so the stage, accepted
+            // histories, scalar outputs and checkpoint all observe the same epoch.
+            if (schedule.adjust_last_step && (remaining <= dt * (1 + schedule.last_step_absorb_fraction) ||
+                                              committed.time() + dt + time_tol >= schedule.t_end) &&
                 (report.steps_taken || initial_step_ceiling <= 0 || remaining <= initial_step_ceiling))
                 dt = remaining;
             auto options = schedule;
@@ -628,8 +631,6 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             linear = std::move(step.solvers.linear);
             factory = std::move(step.solvers.factory);
             if (observers.on_step_accepted) observers.on_step_accepted(committed);
-            if (schedule.adjust_last_step && committed.time() + time_tol >= schedule.t_end)
-                committed.setTime(schedule.t_end);
             if (refresh_after_accept) ts::utils::distributeAcceptedMasterBearingState(transient.system(), committed);
             if (measure_components)
                 prepareCollectively(comm, "publish accepted material component balance", [&] {
@@ -651,7 +652,6 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         }
     }
     report.success = committed.time() + time_tol >= schedule.t_end;
-    if (report.steps_taken == 0 && report.success && schedule.adjust_last_step) committed.setTime(schedule.t_end);
     report.final_time = committed.time();
     if (!report.success) report.message = "carried flow reached its step limit";
     return report;

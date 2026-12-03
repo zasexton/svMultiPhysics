@@ -2342,7 +2342,10 @@ TEST(OpenVesselExamples, CarriedRestartRefusesUnencodedRcrState)
 
 TEST(OpenVesselExamples, CarriedRestartUsesOneTerminalClockForDecimalSteps)
 {
-  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::DecimalClock);
+  for (const auto* scheme : {"BackwardEuler", "GeneralizedAlpha"}) {
+    SCOPED_TRACE(scheme);
+    checkCarriedFreeSurfaceOutput(scheme, false, true, true, ContinuationCheck::DecimalClock);
+  }
 }
 
 TEST(OpenVesselExamples, CarriedRestartPreservesScalarRowsAcrossAnOutputGap)
@@ -2447,6 +2450,50 @@ TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfigured
   ASSERT_EQ(series.entries.size(), 2u);
   EXPECT_TRUE(fs::equivalent(series.pvd_path.parent_path() / series.entries[0].file,
                              temp / "deep" / "first" / "old.vtu"));
+}
+
+TEST(OpenVesselExamples,
+     CarriedRestartRoundTripsBudgetOriginsAndRecoversDisabledScalarHistory)
+{
+  using namespace application::core;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto temp = fs::temp_directory_path() / ("svmp_carried_budget_" + std::to_string(stamp));
+  ASSERT_TRUE(fs::create_directory(temp));
+  struct Cleanup {
+    fs::path directory;
+    ~Cleanup() { std::error_code ec; fs::remove_all(directory, ec); }
+  } cleanup{temp};
+  const auto prefix = temp/"state", csv = temp/"scalar_history.csv";
+  PlanarMaterialRestart s;
+  s.scheme = 1;
+  s.density = s.spectral_radius = 1.;
+  s.map_elapsed = s.next_dt = .125;
+  s.accepted_step = 7;
+  s.geometry = {1}; s.history = {2}; s.background = {3};
+  s.policy = PlanarMaterialRestartPolicy{.25, .875, "fixed", PlanarMaterialScheduleOrigin{3, .5}};
+  writePlanarMaterialRestart(prefix, true, s, {});
+  const auto saved = readPlanarMaterialRestart(prefix, {});
+  ASSERT_TRUE(saved.policy && saved.policy->budget_origin);
+  EXPECT_EQ(saved.policy->budget_origin->step, 3);
+  EXPECT_EQ(saved.policy->budget_origin->time, .5);
+  const std::string header = "step,time,mass\n", rows = header + "1,0.125,2.000\n2,0.25,3.2500\n";
+  std::ofstream(csv, std::ios::binary) << rows << "8,1,9\n";
+  bool new_segment = true;
+  EXPECT_EQ(restoreMaterialScalarHistory(csv, header, saved, prefix, .875, {}, new_segment), rows);
+  EXPECT_FALSE(new_segment);
+  for (const auto invalid : {PlanarMaterialScheduleOrigin{-1, .2}, PlanarMaterialScheduleOrigin{8, .5},
+                             PlanarMaterialScheduleOrigin{3, .875}}) {
+    s.policy->budget_origin = invalid;
+    EXPECT_THROW(writePlanarMaterialRestart(prefix, true, s, {}), std::invalid_argument);
+    EXPECT_EQ(readPlanarMaterialRestart(prefix, {}).policy->budget_origin->step, 3);
+  }
+  // V4 stored the controller and nominal interval without an allowance origin.
+  s.policy->budget_origin.reset();
+  writePlanarMaterialRestart(prefix, true, s, {});
+  const auto previous = readPlanarMaterialRestart(prefix, {});
+  ASSERT_TRUE(previous.policy);
+  EXPECT_FALSE(previous.policy->budget_origin);
+  EXPECT_EQ(previous.policy->nominal_dt, s.policy->nominal_dt);
 }
 
 TEST(OpenVesselExamples,

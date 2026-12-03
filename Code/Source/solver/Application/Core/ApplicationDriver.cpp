@@ -7499,6 +7499,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   std::optional<svmp::FE::timestepping::SimpleStepControllerOptions> adaptive_policy;
   int max_steps_multiplier = 1;
   double resumed_step_ceiling = 0.;
+  PlanarMaterialScheduleOrigin budget_origin{sim.time_history->stepIndex(), opts.t0};
   if (adaptive_time_loop_from_xml) {
     auto& controller_opts = adaptive_policy.emplace();
     controller_opts.min_dt =
@@ -7763,19 +7764,27 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     auto solvers = createSimulationSolvers(params, system, false);
     auto restored = material_flow::restorePlanarMaterialTimeHistory(system, *solvers.backend, carried_flow->velocity,
         carried_flow->pressure, *stage.layout, *cut, restart->history);
+    const double time_tolerance = 1000 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(opts.t_end));
     if (restored.stepIndex() != restart->accepted_step || restored.time() < opts.t0 ||
         (restart->policy && restart->policy->accepted_time != restored.time()) ||
-        restored.time() > opts.t_end + 1000 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(opts.t_end)))
+        restored.time() > opts.t_end + time_tolerance)
       throw std::invalid_argument("Carried material checkpoint lies outside the requested time schedule");
     const auto signature = opts.step_controller ? opts.step_controller->checkpointSignature() : std::string{"fixed"};
     const bool same_policy = restart->policy && restart->policy->nominal_dt == dt &&
                              restart->policy->controller == signature;
-    const double remaining = std::max(0., opts.t_end - restored.time());
-    const double budget = std::ceil(remaining / dt) * max_steps_multiplier;
-    const int available_steps = std::numeric_limits<int>::max() - restored.stepIndex();
-    if (remaining > 0. && available_steps == 0)
-      throw std::invalid_argument("Carried material continuation exhausted its physical step index");
-    opts.max_steps = std::max(1, static_cast<int>(std::min<double>(available_steps, budget)));
+    budget_origin = same_policy && restart->policy->budget_origin ? *restart->policy->budget_origin
+        : PlanarMaterialScheduleOrigin{restored.stepIndex(), restored.time()};
+    // Count the entire requested schedule from its origin, then subtract the
+    // physical steps already spent under it. The XML gives the exact nominal
+    // count when the schedule started at its configured initial time.
+    const double nominal_steps = budget_origin.time == opts.t0 ? num_steps
+        : std::ceil(std::max(0., opts.t_end - budget_origin.time) / dt);
+    const int allowance = static_cast<int>(std::min<double>(std::numeric_limits<int>::max() - budget_origin.step,
+                                                            nominal_steps * max_steps_multiplier));
+    const int steps_left = allowance - (restored.stepIndex() - budget_origin.step);
+    if (steps_left <= 0 && restored.time() + time_tolerance < opts.t_end)
+      throw std::invalid_argument("Carried material continuation exhausted its physical step budget");
+    opts.max_steps = std::max(1, steps_left);
     opts.t0 = restored.time();
     if (same_policy) {
       opts.dt = restart->next_dt;
@@ -10414,7 +10423,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         std::exception_ptr metadata_failure;
         if (material_comm.rank() == 0) try {
           accepted.policy = PlanarMaterialRestartPolicy{dt, history.time(),
-              opts.step_controller ? opts.step_controller->checkpointSignature() : std::string{"fixed"}};
+              opts.step_controller ? opts.step_controller->checkpointSignature() : std::string{"fixed"}, budget_origin};
           accepted.initial_wet_volume = initial_wet_volume_by_key;
           accepted.maintenance_sequence = level_set_maintenance_transaction_sequence;
           accepted.energy_sequence = energy.free_surface_energy_transaction_sequence;
