@@ -2340,6 +2340,39 @@ public:
 }
 ```
 
+#### Overlapping fields at the first step (`TimeStepping/OverlappingFieldInitialization.h`)
+
+A cell-local field z that copies the space of a differential field u, with rate rows on
+their sum (a dynamic subscale, `Forms/DynamicSubscale.h`), makes the combined mass
+singular: every pair (v, -E v) is in its kernel, and those rows hold an algebraic split
+equation, not a rate. A start-up rate solve from the mass would divide by that kernel.
+Declare the pair once after the residual is installed, and initialize before the first
+step:
+
+```cpp
+timestepping::declareOverlappingFields(system, "op", u_id, z_id);   // before setup
+system.setup(...);
+const auto report = timestepping::initializeOverlappingFields(system, factory, linear, history,
+                                                              {.time = t0});
+// state, every history slot and each field's rate now meet every row of "op";
+// report: structure checks, defects of the given and returned data, round-off floors
+```
+
+It works for every scheme. TimeLoop refuses, before its step loop, a declared pair whose
+rate is not initialized. The scope, the derived operators (`<op>.overlap_split`,
+`<op>.overlap_rows`) and the tests are described in `Forms/VOCABULARY.md` (the paragraph
+"A cell-local field z that copies the space of another differential field u").
+
+#### Constant-step formulations (`TimeStepping/ConstantStepRequirement.h`)
+
+`timestepping::requireConstantSteps(system, owner)` records, before setup, that a
+formulation's statements hold only on steps of one length: for example a discrete energy
+identity of BDF2 or of the carried-rate generalized-alpha scheme, whose weights change
+with the step ratio. `TimeLoop::run` then refuses, before its step loop, a run that
+changes the step by design: a step controller (adaptive steps, retries with another
+step) or the variable-step, variable-order BDF scheme. A fixed step is accepted,
+including a last step shortened to end exactly at t_end.
+
 #### Available Integrators
 
 | Class | Description |
