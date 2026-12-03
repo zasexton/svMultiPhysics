@@ -3,6 +3,7 @@
  */
 #include "PlanarMaterialFlowStep.h"
 #include "PlanarMaterialFlowHistory.h"
+#include "PlanarMaterialFlowRefinement.h"
 #include "FE/Interfaces/PlanarMaterialCut.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Systems/FESystem.h"
@@ -453,58 +454,22 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             }
             if (correction_requested) {
                 transaction->rollback();
-                // A proposal must be locally nonfolding throughout the stage
-                // and its complete set of images must give a valid partition.
-                const auto adopt = [&](FE::systems::PlanarMaterialP1Correction& update) {
-                    if (update.status != CorrectionStatus::Ready) return false;
-                    try {
-                        (void)FE::systems::buildDistributedPlanarMaterialCut(
-                            arriving->domain.request(), mesh, update.trajectories, comm);
-                    } catch (const FE::interfaces::PlanarMaterialImageConflict&) {
-                        return false;
-                    }
-                    refined_trial = std::move(update.trajectories);
-                    return true;
-                };
-                // A child can cross a different facet after its next solve. Fit
-                // only facets crossing a folded source and retry the same field
-                // on the same frozen map. Stop when no subdivision is possible.
-                const auto refit = [&](std::vector<std::uint64_t> knots) {
-                    std::span<const PlanarMaterialTriangle> base = trial;
-                    std::vector<PlanarMaterialTriangle> children;
-                    while (!knots.empty()) {
-                        const auto old_count = base.size();
-                        prepareCollectively(comm, "subdivide the lagged material map", [&] {
-                            children = FE::interfaces::refinePlanarMaterialTrajectories(base, knots);
-                        });
-                        if (!FE::systems::collectiveAnyTrue(children.size() > old_count, comm)) return false;
-                        base = children;
-                        const auto frozen = FE::systems::buildDistributedPlanarMaterialCut(
-                            arriving->domain.request(), mesh, children, comm);
-                        const auto frozen_layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
-                        prepareCollectively(comm, "bind the lagged regional field after subdivision", [&] {
-                            if (frozen_layout.canonicalVolumeWords() != stage.layout->canonicalVolumeWords())
-                                throw std::logic_error("material subdivision changed regional field rows");
-                        });
-                        auto proposal = FE::systems::correctPlanarMaterialP1Trajectories(
-                            children, frozen, frozen_layout, mesh, refinement_field, stage_elapsed, comm);
-                        if (adopt(proposal)) return true;
-                        knots = std::move(proposal.folded_facet_knots);
-                    }
-                    return false;
-                };
-                bool adopted = false;
+                std::vector<std::uint64_t> demand;
                 if (fit_facets) {
                     std::vector<std::uint64_t> local;
                     prepareCollectively(comm, "locate unresolved receiving facets", [&] {
                         local = arriving->trajectoryCorrectionKnots(stage_elapsed, displacement_tolerance / dt,
                             [&](const auto& region) { return coefficients(refinement_field, region); });
                     });
-                    adopted = refit(FE::systems::collectiveGatherWords(local, comm, "exchange material refinement knots"));
+                    demand = FE::systems::collectiveGatherWords(local, comm, "exchange material refinement knots");
                 }
-                if (!adopted && refined_trial && iteration < max_geometry_iterations &&
-                    !adopt(refined_update) && !refit(std::move(refined_update.folded_facet_knots)))
+                auto* vertex_update = refined_trial && iteration < max_geometry_iterations ? &refined_update : nullptr;
+                auto fit = refitPlanarMaterialFlowStage(trial, *arriving, *stage.layout, mesh, refinement_field,
+                                                        stage_elapsed, std::move(demand), vertex_update, comm);
+                if (fit.status == PlanarMaterialFlowRefit::Rejected)
                     throw RejectedMaterialStep("material velocity correction lacks a complete admissible map");
+                if (fit.status == PlanarMaterialFlowRefit::Updated)
+                    refined_trial = std::move(fit.trajectories);
                 if (run && run->policy && iteration < max_geometry_iterations) {
                     run->policy->reason.reset();
                     run->policy->decision.reset();
@@ -532,6 +497,60 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                              + " geometry iterations, displacement defect " + std::to_string(defect));
 }
 } // namespace
+
+PlanarMaterialFlowRefit refitPlanarMaterialFlowStage(std::span<const PlanarMaterialTriangle> trial,
+    const PlanarMaterialCut& arriving, const PlanarMaterialP1Layout& layout, const FE::assembly::IMeshAccess& mesh,
+    std::span<const Real> velocity, Real stage_elapsed, std::vector<std::uint64_t> demand,
+    FE::systems::PlanarMaterialP1Correction* vertex_update, const CollectiveCommunicator& comm)
+{
+    using CorrectionStatus = FE::systems::PlanarMaterialCorrectionStatus;
+    PlanarMaterialFlowRefit result;
+    // A proposal must be locally nonfolding throughout the stage
+    // and its complete set of images must give a valid partition.
+    const auto adopt = [&](FE::systems::PlanarMaterialP1Correction& update) {
+        if (update.status != CorrectionStatus::Ready) return false;
+        try {
+            (void)FE::systems::buildDistributedPlanarMaterialCut(
+                arriving.domain.request(), mesh, update.trajectories, comm);
+        } catch (const FE::interfaces::PlanarMaterialImageConflict&) {
+            return false;
+        }
+        result.trajectories = std::move(update.trajectories);
+        result.status = PlanarMaterialFlowRefit::Updated;
+        return true;
+    };
+    // A child can cross a different facet after its next solve. Fit
+    // only facets crossing a folded source and retry the same field
+    // on the same frozen map. Stop when no subdivision is possible.
+    const auto refit = [&](std::vector<std::uint64_t> knots) {
+        std::span<const PlanarMaterialTriangle> base = trial;
+        std::vector<PlanarMaterialTriangle> children;
+        while (!knots.empty()) {
+            const auto old_count = base.size();
+            prepareCollectively(comm, "subdivide the lagged material map", [&] {
+                children = FE::interfaces::refinePlanarMaterialTrajectories(base, knots);
+            });
+            if (!FE::systems::collectiveAnyTrue(children.size() > old_count, comm)) return false;
+            base = children;
+            const auto frozen = FE::systems::buildDistributedPlanarMaterialCut(
+                arriving.domain.request(), mesh, children, comm);
+            const auto frozen_layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
+            prepareCollectively(comm, "bind the lagged regional field after subdivision", [&] {
+                if (frozen_layout.canonicalVolumeWords() != layout.canonicalVolumeWords())
+                    throw std::logic_error("material subdivision changed regional field rows");
+            });
+            auto proposal = FE::systems::correctPlanarMaterialP1Trajectories(
+                children, frozen, frozen_layout, mesh, velocity, stage_elapsed, comm);
+            if (adopt(proposal)) return true;
+            knots = std::move(proposal.folded_facet_knots);
+        }
+        return false;
+    };
+    if (!refit(std::move(demand)) && vertex_update &&
+        !adopt(*vertex_update) && !refit(std::move(vertex_update->folded_facet_knots)))
+        result.status = PlanarMaterialFlowRefit::Rejected;
+    return result;
+}
 
 PlanarMaterialFlowStep advancePlanarMaterialFlow(FE::systems::TransientSystem& transient,
     FE::level_set::LevelSetGeometryService& geometry, const ts::TimeHistory& committed,
