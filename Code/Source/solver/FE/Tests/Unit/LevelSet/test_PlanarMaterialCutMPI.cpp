@@ -27,15 +27,15 @@ namespace
 using Point = std::array<Real, 3>;
 using systems::CollectiveCommunicator;
 
-std::shared_ptr<svmp::Mesh> twoTriangles(bool reverse, int halo = 1, Real width = 1)
+std::shared_ptr<svmp::Mesh> twoTriangles(bool reverse, int halo = 1, Real width = 1, Real top_extension = 0)
 {
     auto mesh = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
     std::vector<svmp::index_t> nodes{0, 1, 2, 1, 3, 2};
     if (reverse)
         std::rotate(nodes.begin(), nodes.begin() + 3, nodes.end());
-    mesh->build_from_arrays_global_and_partition(2, {0, 0, width, 0, 0, 1, width, 1}, {0, 3, 6}, nodes, {tri, tri},
-                                                 svmp::PartitionHint::Cells, halo,
+    mesh->build_from_arrays_global_and_partition(2, {0, 0, width, 0, 0, 1, width + top_extension, 1},
+                                                 {0, 3, 6}, nodes, {tri, tri}, svmp::PartitionHint::Cells, halo,
                                                  {{"partition_method", "block"}});
     return mesh;
 }
@@ -503,6 +503,44 @@ TEST(PlanarMaterialCutMPI, RetainsNonDyadicSharedFaceCoordinatesWhenRetracingAcr
     EXPECT_NEAR(systems::collectiveSumDouble(area, comm), .5 * (.30 * .22 - .03 * .06), 1e-14);
     const std::set<std::uint64_t> edges(second.interface_edges.begin(), second.interface_edges.end());
     EXPECT_EQ(edges, (std::set<std::uint64_t>{7, 8, 9}));
+}
+
+TEST(PlanarMaterialCutMPI, CheckpointBindsADryParentEvenWhenMeshRevisionCountersMatch)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() > 2) GTEST_SKIP() << "two physical triangles";
+    const auto original = twoTriangles(false, 0);
+    const auto extended = twoTriangles(false, 0, 1, 1);
+    assembly::MeshAccess mesh(*original), wrong(*extended);
+    ASSERT_EQ(mesh.geometryRevision(), wrong.geometryRevision());
+    ASSERT_EQ(mesh.topologyRevision(), wrong.topologyRevision());
+    std::vector<PlanarMaterialTriangle> motion;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        if (mesh.getCellGlobalId(cell) != 0) return;
+        PlanarMaterialTriangle t;
+        t.source_parent_global_id = 0;
+        t.source_region = 32;
+        t.source_coordinates = t.departure = t.arrival = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}};
+        t.interface_edges = {1, 2, 3};
+        motion.push_back(t);
+        t.source_simplex = 1;
+        t.interface_edges = {4, 5, 6};
+        for (auto& v : t.arrival) { v[0] += 1.125; v[1] += .625; }
+        motion.push_back(t);
+    });
+    const auto cut = systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, motion, comm);
+    const auto other = systems::buildDistributedPlanarMaterialCut(materialRequest(), wrong, motion, comm);
+    const auto area = [&](const auto& c) {
+        Real owned_area = 0;
+        for (const auto& o : c.overlaps) owned_area += o.source_measure * o.jacobian;
+        return systems::collectiveSumDouble(owned_area, comm);
+    };
+    EXPECT_DOUBLE_EQ(area(cut), 1. / 128);
+    EXPECT_DOUBLE_EQ(area(other), 1. / 64);
+    EXPECT_EQ(cut.trajectorySourceDigest(), other.trajectorySourceDigest());
+    EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(cut, wrong, comm), std::exception);
+    const auto packet = systems::packPlanarMaterialCheckpoint(cut, mesh, comm);
+    EXPECT_THROW((void)systems::restorePlanarMaterialCheckpoint(materialRequest(), wrong, packet, comm), std::exception);
 }
 
 TEST(PlanarMaterialCutMPI, RestartsExactTrajectoriesAfterRepartitionIncludingAnExteriorSource)

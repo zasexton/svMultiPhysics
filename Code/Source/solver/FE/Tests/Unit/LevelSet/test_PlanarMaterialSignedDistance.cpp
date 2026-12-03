@@ -3,7 +3,10 @@
  */
 #include "LevelSet/PlanarMaterialSignedDistance.h"
 
+#include "Assembly/CutIntegrationContext.h"
 #include "Assembly/MeshAccess.h"
+#include "LevelSet/LevelSetGeometry.h"
+#include "LevelSet/LevelSetGeometryService.h"
 #include "Dofs/DofHandler.h"
 #include "Dofs/EntityDofMap.h"
 #include "Mesh/Mesh.h"
@@ -281,6 +284,58 @@ TEST(PlanarMaterialSignedDistance, CheckpointRestoresASubUlpWallWedgeAndRejectsA
     auto edited = cut;
     edited.overlaps.clear();
     EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(edited, mesh, comm), std::invalid_argument);
+}
+
+TEST(PlanarMaterialSignedDistance, CheckpointRequiresAnOwnedSourceParent)
+{
+    const systems::CollectiveCommunicator comm;
+    const auto native = meshOf({0, 0, 1, 0, 0, 1}, {0, 1, 2});
+    assembly::MeshAccess mesh(*native);
+    auto t = patch(0, {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}}, {1, 2, 3});
+    t.source_parent_global_id = 9;
+    const auto visible = interfaces::buildPlanarMaterialCut(request(), mesh, {&t, 1});
+    EXPECT_FALSE(visible.overlaps.empty());
+    EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(visible, mesh, comm), std::invalid_argument);
+}
+
+TEST(PlanarMaterialSignedDistance, RestoredFieldSourceRefreshesOnTheLiveNumbering)
+{
+    const systems::CollectiveCommunicator comm;
+    std::vector<std::uint64_t> packet;
+    std::uint64_t original_layout{};
+    for (auto numbering : {dofs::DofNumberingStrategy::Sequential, dofs::DofNumberingStrategy::CuthillMcKee}) {
+        const auto mesh = meshOf({0, 0, 1, 0, 0, 1, 1, 1}, {0, 1, 2, 1, 3, 2});
+        systems::FESystem system(mesh);
+        const auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+        const auto phi = system.addField({.name = "phi", .space = space,
+                                         .source_kind = systems::FieldSourceKind::PrescribedData});
+        (void)system.addField({.name = "T", .space = space});
+        auto geometry = level_set::cutGeometry(system, *mesh, {.level_set_field_name = "phi", .domain_id = "wet"});
+        (void)geometry.side(forms::CutVolumeSide::Negative);
+        (void)geometry.side(forms::CutVolumeSide::Positive);
+        systems::SetupOptions opts;
+        opts.dof_options.numbering = numbering;
+        system.setup(opts);
+        const auto& field = system.fieldDofHandler(phi);
+        system.setPrescribedFieldCoefficients(phi, std::vector<Real>(static_cast<std::size_t>(field.getNumDofs()), -1.));
+        (void)geometry.refresh();
+        const auto seed = geometry.service()->captureMaterialSource("wet");
+        const assembly::MeshAccess access(*mesh);
+        if (packet.empty()) {
+            packet = systems::packPlanarMaterialCheckpoint(*seed, access, comm);
+            original_layout = field.getDofStateRevision();
+            continue;
+        }
+        ASSERT_NE(field.getDofStateRevision(), original_layout);
+        const auto restored = std::make_shared<interfaces::PlanarMaterialCut>(
+            systems::restorePlanarMaterialCheckpoint(seed->domain.request(), access, packet, comm));
+        EXPECT_EQ(restored->domain.request().source.layout_revision, field.getDofStateRevision());
+        geometry.service()->setMaterialSource("wet", restored);
+        (void)geometry.refresh();
+        EXPECT_DOUBLE_EQ(system.cutIntegrationContext()->levelSetGeometrySnapshots().at(0)
+                         ->ledger().owned_unpruned_negative_physical_volume, 1.);
+        EXPECT_EQ(systems::packPlanarMaterialCheckpoint(*restored, access, comm), packet);
+    }
 }
 
 TEST(PlanarMaterialSignedDistance, ReportsWhenTheShiftedCoefficientCannotRepresentThePhase)

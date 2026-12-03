@@ -868,6 +868,7 @@ struct RepresentedCell {
     std::uint8_t exterior_facets{};
     PlanarTriangleCoordinates physical_coordinates{};
     unsigned chart_vertex_mask{};
+    std::uint64_t checkpoint_chart_digest{};
     std::map<std::uint64_t, std::vector<TrajectoryPiece>> trajectories;
     // Ghost reference points are expressed in this rank's own corner order.
     // Conservative transfer uses only the receiving owner's registered fan.
@@ -1273,12 +1274,34 @@ detail::PlanarMaterialCutBuilder::ownedSources(const PlanarMaterialCut& cut)
     return cut.geometry_->owned_sources;
 }
 
-std::span<const std::uint64_t> detail::PlanarMaterialCutBuilder::ownedTrajectoryWords(const PlanarMaterialCut& cut)
+std::span<const std::uint64_t> detail::PlanarMaterialCutBuilder::ownedTrajectoryWords(
+    const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh)
 {
     if (!cut.matchesTrajectoryDomain(cut.domain) ||
         &cut.domain.fragments() != &cut.geometry_->registered_domain.fragments())
         throw std::invalid_argument("a material checkpoint requires the frozen trajectory domain");
     cut.validateRegisteredOverlaps();
+    const auto& cells = cut.geometry_->cells;
+    if (static_cast<std::size_t>(mesh.numCells()) != cells.size())
+        throw std::invalid_argument("material checkpoint receiving parent count changed");
+    std::set<GlobalIndex> owned_parents;
+    mesh.forEachCell([&](GlobalIndex cell) {
+        const auto local = static_cast<MeshIndex>(cell);
+        const auto it = cells.find(local);
+        if (it == cells.end())
+            throw std::invalid_argument("material checkpoint receiving parent changed");
+        const auto& frozen = it->second;
+        ChartVertices current;
+        const auto chart = currentChart(mesh, local, frozen.chart_vertex_mask, current);
+        if (current.ids != chart.vertices.ids || chart.digest() != frozen.checkpoint_chart_digest ||
+            mesh.isOwnedCell(cell) != frozen.owned)
+            throw std::invalid_argument("material checkpoint receiving chart changed on parent " +
+                                        std::to_string(chart.global));
+        if (frozen.owned) owned_parents.insert(chart.global);
+    });
+    for (const auto& [source, signature] : cut.geometry_->owned_sources)
+        if (!owned_parents.contains(source.parent))
+            throw std::invalid_argument("material checkpoint source has no owned parent: " + source.description());
     return cut.geometry_->owned_trajectory_words;
 }
 
@@ -2628,6 +2651,8 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         }
         sources.emplace_back(*ordered[i]);
     }
+    auto represented = std::make_shared<PlanarMaterialCut::Storage>();
+    result.geometry_ = represented;
     std::vector<Parent> parents;
     mesh.forEachCell([&](GlobalIndex cell) {
         if (mesh.getCellType(cell) != ElementType::Triangle3) {
@@ -2646,11 +2671,20 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         mesh.getCellNodes(cell, nodes);
         if (nodes.size() != 3)
             throw std::invalid_argument("invalid planar background vertex count");
+        const auto global = mesh.getCellGlobalId(cell);
+        const auto owner = mesh.getCellOwnerRank(cell);
+        const std::array<GlobalIndex, 3> corners{nodes[0], nodes[1], nodes[2]};
+        const ParentChart chart{global, owner, chartVertices(mesh, corners), vertices};
+        auto& frozen = represented->cells[static_cast<MeshIndex>(cell)];
+        // A change to a dry parent can bring a retained exterior source back
+        // into the mesh. Bind that chart even when it has no integration rule.
+        frozen.chart_vertex_mask = chart.vertices.global_mask;
+        frozen.checkpoint_chart_digest = chart.digest();
         parents.push_back({static_cast<MeshIndex>(cell),
-                           mesh.getCellGlobalId(cell),
-                           mesh.getCellOwnerRank(cell),
+                           global,
+                           owner,
                            mesh.isOwnedCell(cell),
-                           {nodes[0], nodes[1], nodes[2]},
+                           corners,
                            {},
                            physical,
                            coords[0][2],
@@ -2695,8 +2729,6 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
               [&](auto a, auto b) { return sources[a].bounds.xmin < sources[b].bounds.xmin; });
     const auto rule = quadrature::QuadratureFactory::create_pinned(
         ElementType::Triangle3, std::max(1, request.resolvedClippedVolumeQuadratureOrder()));
-    auto represented = std::make_shared<PlanarMaterialCut::Storage>();
-    result.geometry_ = represented;
     std::set<std::size_t> candidates;
     std::size_t next = 0;
     for (const auto& parent : parents) {
@@ -2713,10 +2745,9 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
                    represented->owned_surface);
         if (!cell.regions.empty()) {
             const auto chart = producerChart(parent, mesh);
-            cell.chart_vertex_mask = chart.vertices.global_mask;
             if (parent.owned)
                 cell.physical_coordinates = chart.coordinates;
-            represented->visible_chart_digest += chart.digest();
+            represented->visible_chart_digest += cell.checkpoint_chart_digest;
             ++represented->visible_wet_parents;
             if (represented->original_vertices.size() != prior_hits)
                 represented->owned_vertex_charts.emplace(parent.local, chart);
