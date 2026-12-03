@@ -9,6 +9,7 @@
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
 #include "Systems/PlanarMaterialP1VertexTrace.h"
+#include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -478,6 +479,13 @@ TEST(PlanarMaterialSources, SelectsFacetsFromCompatibleCallerRoutedSubsets)
     ASSERT_FALSE(words.empty());
     const auto routed = interfaces::buildPlanarMaterialCut(request(1), mesh, visible);
     EXPECT_EQ(gatherPlanarMaterialSourceFacets(routed, ids, comm), words);
+    // The same common vertex has x=1 on owner zero and x=1.125 on
+    // owner one. The selected material and its source signatures agree.
+    const auto wide_native = square(comm, false, 1.125);
+    const assembly::MeshAccess wide_mesh(*wide_native);
+    const auto wide = interfaces::buildPlanarMaterialCut(request(1), wide_mesh, visible);
+    const auto& mixed_geometry = comm.rank() == 0 ? routed : wide;
+    EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(mixed_geometry, ids, comm), std::exception);
 
     EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(comm.rank() == 0 ? distributed : routed, ids, comm),
                  std::invalid_argument);
@@ -489,6 +497,81 @@ TEST(PlanarMaterialSources, SelectsFacetsFromCompatibleCallerRoutedSubsets)
     if (comm.rank() == 1) visible.erase(visible.begin());
     const auto incomplete = interfaces::buildPlanarMaterialCut(request(1), mesh, visible);
     EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(incomplete, ids, comm), std::exception);
+}
+
+TEST(PlanarMaterialSources, ReconcilesCallerRoutedHaloCellsWithAnEmptyPeer)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2 && comm.size() != 3) GTEST_SKIP();
+    enum class Change { None, Coordinate, Incidence, TwoOwners, NoOwner };
+    const auto makeMesh = [&](Change change) {
+        // The same cell has opposite corner order on the ghost. The owner
+        // lacks one vertex ID. The third peer, when present, has no cells.
+        const bool ghost = comm.rank() == 1;
+        const bool empty = comm.rank() == 2;
+        std::vector<double> xy = ghost ? std::vector<double>{0,1, 1,0, -0.,0}
+                                       : std::vector<double>{0,0, 1,0, 0,1};
+        std::vector<svmp::gid_t> ids = ghost ? std::vector<svmp::gid_t>{23,22,21}
+                                             : std::vector<svmp::gid_t>{21,svmp::INVALID_GID,23};
+        if (ghost && change == Change::Coordinate) xy[2] = std::nextafter(1., 2.);
+        if (ghost && change == Change::Incidence) ids[0] = 25;
+        const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+        auto base = std::make_shared<svmp::MeshBase>();
+        base->build_from_arrays(2, xy,
+            empty ? std::vector<svmp::offset_t>{0} : std::vector<svmp::offset_t>{0,3},
+            empty ? std::vector<svmp::index_t>{} : std::vector<svmp::index_t>{0,1,2},
+            empty ? std::vector<svmp::CellShape>{} : std::vector<svmp::CellShape>{tri});
+        base->finalize();
+        auto meshcomm = svmp::MeshComm::self();
+#if FE_HAS_MPI
+        meshcomm = svmp::MeshComm(comm.native());
+#endif
+        auto native = std::make_shared<svmp::Mesh>(std::move(base), meshcomm);
+        native->set_vertex_gids(ids);
+        if (!empty) {
+            native->set_cell_gids({7});
+            int owner = 0;
+            if (change == Change::TwoOwners) owner = comm.rank();
+            if (change == Change::NoOwner) owner = 2;
+            native->set_ownership(0, svmp::EntityKind::Volume,
+                owner == comm.rank() ? svmp::Ownership::Owned : svmp::Ownership::Ghost, owner);
+        }
+        return native;
+    };
+    for (const auto change : {Change::None, Change::Coordinate, Change::Incidence, Change::TwoOwners, Change::NoOwner}) {
+        if (change == Change::NoOwner && comm.size() != 3) continue;
+        SCOPED_TRACE(static_cast<int>(change));
+        const auto native = makeMesh(change);
+        const assembly::MeshAccess mesh(*native);
+        const auto cut = interfaces::buildPlanarMaterialCut(request(1), mesh, {});
+        if (change == Change::None) {
+            EXPECT_TRUE(gatherPlanarMaterialSourceFacets(cut, {}, comm).empty());
+        } else {
+            EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(cut, {}, comm), std::exception);
+        }
+    }
+}
+
+TEST(PlanarMaterialSources, UsesTheOwnerDeclarationWhenTheGhostAdapterHasNoOwnerRank)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2) GTEST_SKIP();
+    class Halo final : public forms::test::SingleTriangleMeshAccess {
+      public:
+        explicit Halo(int rank) : rank_(rank) {}
+        int parallelRank() const override { return rank_; }
+        int parallelSize() const override { return 2; }
+        bool globalCellIdsAvailable() const override { return true; }
+        bool isOwnedCell(GlobalIndex) const override { return rank_ == 0; }
+        GlobalIndex numOwnedCells() const override { return rank_ == 0 ? 1 : 0; }
+        void forEachOwnedCell(std::function<void(GlobalIndex)> visit) const override { if (rank_ == 0) visit(0); }
+      private:
+        int rank_;
+    };
+    const Halo mesh(comm.rank());
+    EXPECT_EQ(mesh.getCellOwnerRank(0), comm.rank() == 0 ? 0 : -1);
+    const auto cut = interfaces::buildPlanarMaterialCut(request(1), mesh, {});
+    EXPECT_TRUE(gatherPlanarMaterialSourceFacets(cut, {}, comm).empty());
 }
 
 TEST(PlanarMaterialSources, RejectsDifferentDistributedReceivingMeshesAtTheSameEpoch)

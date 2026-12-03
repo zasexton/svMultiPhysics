@@ -1714,6 +1714,128 @@ void detail::PlanarMaterialCutBuilder::validateCallerRoutedVisibility(const Plan
     });
 }
 
+namespace {
+using ChartWord = std::uint64_t;
+using ChartPoint = std::array<ChartWord, 3>;
+constexpr ChartWord unassigned_chart_id = std::numeric_limits<ChartWord>::max();
+constexpr ChartWord vertex_record_size = 5, parent_record_size = 16;
+
+struct RegisteredCorner {
+    ChartPoint point;
+    ChartWord vertex;
+    auto operator<=>(const RegisteredCorner&) const = default;
+};
+
+void registerCallerVertex(std::map<ChartWord, ChartPoint>& vertices, ChartWord id, const ChartPoint& point)
+{
+    if (vertices.emplace(id, point).first->second != point)
+        throw std::invalid_argument("conflicting caller-routed coordinates for planar vertex " + std::to_string(id));
+}
+} // namespace
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::callerRoutedChartWords(
+    const PlanarMaterialCut& cut, std::span<int> counts)
+{
+    const auto& geometry = *cut.geometry_;
+    std::vector<std::vector<ChartWord>> destinations(counts.size());
+    std::map<ChartWord, ChartPoint> vertices;
+    for (const auto& [local, cell] : geometry.cells) {
+        const auto& chart = cell.chart;
+        if (chart.global < 0 || chart.owner < -1 || chart.owner >= geometry.receiving_size ||
+            (chart.owner >= 0 && cell.owned != (chart.owner == geometry.receiving_rank)))
+            throw std::invalid_argument("invalid caller-routed planar parent owner");
+        std::array<RegisteredCorner, 3> corners;
+        for (std::size_t j = 0; j < corners.size(); ++j) {
+            auto& corner = corners[j];
+            for (std::size_t k = 0; k < corner.point.size(); ++k) {
+                const auto x = chart.coordinates[j][k];
+                corner.point[k] = std::bit_cast<ChartWord>(x == 0 ? Real{0} : x);
+            }
+            corner.vertex = unassigned_chart_id;
+            if (chart.vertices.global_mask & (1u << j)) {
+                corner.vertex = static_cast<ChartWord>(chart.vertices.ids[j]);
+                registerCallerVertex(vertices, corner.vertex, corner.point);
+            }
+        }
+        // A halo may use a different corner orientation or only know some
+        // vertex IDs. Physical points are distinct within a valid triangle.
+        std::sort(corners.begin(), corners.end());
+        const auto parent = static_cast<ChartWord>(chart.global);
+        auto& packet = destinations[parent % destinations.size()];
+        // A generic ghost adapter may leave its owner rank unspecified.
+        const auto owner = cell.owned ? geometry.receiving_rank : chart.owner;
+        packet.insert(packet.end(), {parent_record_size, parent, static_cast<ChartWord>(owner), cell.owned});
+        for (const auto& corner : corners) {
+            packet.insert(packet.end(), corner.point.begin(), corner.point.end());
+            packet.push_back(corner.vertex);
+        }
+    }
+    for (const auto& [id, point] : vertices) {
+        auto& packet = destinations[id % destinations.size()];
+        packet.insert(packet.end(), {vertex_record_size, id, point[0], point[1], point[2]});
+    }
+    std::size_t total = 0;
+    for (std::size_t rank = 0; rank < destinations.size(); ++rank) {
+        const auto size = destinations[rank].size();
+        if (size > static_cast<std::size_t>(std::numeric_limits<int>::max()) - total)
+            throw std::length_error("caller-routed planar chart exchange exceeds MPI count range");
+        counts[rank] = static_cast<int>(size);
+        total += size;
+    }
+    std::vector<ChartWord> words;
+    words.reserve(total);
+    for (const auto& packet : destinations) words.insert(words.end(), packet.begin(), packet.end());
+    return words;
+}
+
+void detail::PlanarMaterialCutBuilder::validateCallerRoutedChartWords(std::span<const std::uint64_t> words)
+{
+    struct Parent {
+        ChartWord owner;
+        bool has_owner;
+        std::array<RegisteredCorner, 3> corners;
+    };
+    std::map<ChartWord, Parent> parents;
+    std::map<ChartWord, ChartPoint> vertices;
+    while (!words.empty()) {
+        const auto size = words.front();
+        if ((size != vertex_record_size && size != parent_record_size) || size > words.size())
+            throw std::logic_error("invalid caller-routed planar chart record");
+        const auto record = words.first(size);
+        words = words.subspan(size);
+        const auto id = record[1];
+        if (size == vertex_record_size) {
+            registerCallerVertex(vertices, id, {record[2], record[3], record[4]});
+            continue;
+        }
+        Parent observed{record[2], record[3] != 0, {}};
+        auto data = record.subspan(4);
+        for (auto& corner : observed.corners) {
+            corner = {{data[0], data[1], data[2]}, data[3]};
+            data = data.subspan(4);
+        }
+        auto [it, inserted] = parents.try_emplace(id, observed);
+        if (inserted) continue;
+        auto& parent = it->second;
+        if ((parent.owner != unassigned_chart_id && observed.owner != unassigned_chart_id && parent.owner != observed.owner) ||
+            (parent.has_owner && observed.has_owner))
+            throw std::invalid_argument("conflicting owners of caller-routed planar parent " + std::to_string(id));
+        if (parent.owner == unassigned_chart_id) parent.owner = observed.owner;
+        parent.has_owner |= observed.has_owner;
+        for (std::size_t j = 0; j < parent.corners.size(); ++j) {
+            auto& old = parent.corners[j];
+            const auto& seen = observed.corners[j];
+            if (old.point != seen.point ||
+                (old.vertex != unassigned_chart_id && seen.vertex != unassigned_chart_id && old.vertex != seen.vertex))
+                throw std::invalid_argument("conflicting caller-routed chart for planar parent " + std::to_string(id));
+            if (old.vertex == unassigned_chart_id) old.vertex = seen.vertex;
+        }
+    }
+    for (const auto& [id, parent] : parents)
+        if (!parent.has_owner)
+            throw std::invalid_argument("caller-routed planar parent " + std::to_string(id) + " has no owning chart");
+}
+
 std::uint64_t detail::PlanarMaterialCutBuilder::receivingParentDigest(const assembly::IMeshAccess& mesh,
                                                                      GlobalIndex cell)
 {

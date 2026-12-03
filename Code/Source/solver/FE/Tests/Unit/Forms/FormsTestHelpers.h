@@ -794,7 +794,7 @@ private:
     std::array<GlobalIndex, 8> hex_{};
 };
 
-class SingleTriangleMeshAccess final : public assembly::IMeshAccess {
+class SingleTriangleMeshAccess : public assembly::IMeshAccess {
 public:
     explicit SingleTriangleMeshAccess(
         GlobalIndex local_cell = 0, std::array<GlobalIndex, 3> order = {0, 1, 2},

@@ -18,7 +18,8 @@ struct PlanarMaterialProducerEpoch {
 [[nodiscard]] PlanarMaterialProducerEpoch planarMaterialProducerEpoch(
     const interfaces::PlanarMaterialCut& cut, const CollectiveCommunicator& comm);
 /// Distributed producers register global digests. Caller-routed cuts may have
-/// different visible subsets and must agree on replicated charts and routing.
+/// different visible subsets. Reconcile their shared receiving vertices and
+/// parent charts, material replicas and routing.
 void requirePlanarMaterialProducerAgreement(const interfaces::PlanarMaterialCut& cut,
     const PlanarMaterialProducerEpoch& epoch, const CollectiveCommunicator& comm);
 
