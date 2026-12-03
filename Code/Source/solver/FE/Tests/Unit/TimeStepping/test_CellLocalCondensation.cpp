@@ -232,6 +232,7 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
     if (o.face_term) {
         residual = residual + (c(1e-3) * forms::inner(forms::jump(Z.state), forms::jump(w))).dS();
     }
+
     systems::FormInstallOptions install;
     install.compiler_options.jit.enable = o.jit;
     install.compiler_options.use_symbolic_tangent = true;
@@ -361,6 +362,61 @@ struct RunControl {
     bool pseudo_transient{false};  ///< Newton pseudo-transient continuation (on linear failure)
     bool ptc_forced{false};        ///< ... from the first iteration instead, with ptc_gamma_initial
     double ptc_gamma_initial{0.0};
+    double ptc_gamma_growth{10.0};
+    std::vector<int> fail_solves{};   ///< time-loop linear solves (call index) reported as failed
+    bool without_rate_state{false};   ///< GA history without a rate state (the time loop's start-up rate solve)
+};
+
+/// Forwards to another solver; the listed calls report a failed solve without
+/// solving (the linear-failure activation of pseudo-transient continuation).
+class InjectedFailureSolver final : public backends::LinearSolver {
+public:
+    InjectedFailureSolver(backends::LinearSolver& inner, std::vector<int> fail) : inner_(&inner), fail_(std::move(fail)) {}
+    [[nodiscard]] backends::BackendKind backendKind() const noexcept override { return inner_->backendKind(); }
+    void setOptions(const backends::SolverOptions& options) override { inner_->setOptions(options); }
+    [[nodiscard]] const backends::SolverOptions& getOptions() const noexcept override { return inner_->getOptions(); }
+    [[nodiscard]] backends::SolverReport solve(const backends::GenericMatrix& A, backends::GenericVector& x,
+                                               const backends::GenericVector& b) override
+    {
+        const int call = calls++;
+        if (std::find(fail_.begin(), fail_.end(), call) != fail_.end()) {
+            ++injected;
+            x.zero();
+            backends::SolverReport r;
+            r.converged = false;
+            r.relative_residual = 1.0;
+            r.message = "injected failure";
+            return r;
+        }
+        return inner_->solve(A, x, b);
+    }
+    void setRankOneUpdates(std::span<const backends::RankOneUpdate> u) override { inner_->setRankOneUpdates(u); }
+    void setReducedFieldUpdates(std::span<const backends::ReducedFieldUpdate> u) override
+    {
+        inner_->setReducedFieldUpdates(u);
+    }
+    void setEffectiveTimeStep(double dt_eff) override { inner_->setEffectiveTimeStep(dt_eff); }
+    void setDirichletDofs(std::span<const GlobalIndex> dofs) override { inner_->setDirichletDofs(dofs); }
+    void setGroupedBorderedFieldCouplings(std::span<const backends::GroupedBorderedFieldCoupling> g) override
+    {
+        inner_->setGroupedBorderedFieldCouplings(g);
+    }
+    [[nodiscard]] bool supportsNativeRankOneUpdates() const noexcept override
+    {
+        return inner_->supportsNativeRankOneUpdates();
+    }
+    [[nodiscard]] bool supportsNativeReducedFieldUpdates() const noexcept override
+    {
+        return inner_->supportsNativeReducedFieldUpdates();
+    }
+    [[nodiscard]] bool supportsNullspace() const noexcept override { return inner_->supportsNullspace(); }
+    void setNullspaceBasis(std::span<const std::vector<double>> basis) override { inner_->setNullspaceBasis(basis); }
+    int calls{0};
+    int injected{0};
+
+private:
+    backends::LinearSolver* inner_{nullptr};
+    std::vector<int> fail_;
 };
 
 struct RunRecord {
@@ -389,12 +445,13 @@ RunRecord run(Model& m, const RunControl& control)
     if (control.start_from != nullptr) {
         history = restore(*control.start_from, *factory);
     } else {
-        history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m.n), 2, carried);
+        const bool rate_state = carried && !control.without_rate_state;
+        history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m.n), 2, rate_state);
         const Vec zero(m.n, 0.0);
         const auto x0 = initialState(m, control.initial_amplitude);
         setVectorByDof(history.uPrev(), x0);
         setVectorByDof(history.uPrev2(), x0);
-        if (carried) setVectorByDof(history.uDot(), zero);
+        if (rate_state) setVectorByDof(history.uDot(), zero);
         history.resetCurrentToPrevious();
         history.setPrevDt(control.dt);
     }
@@ -414,6 +471,7 @@ RunRecord run(Model& m, const RunControl& control)
     opts.newton.rel_tolerance = control.rel_tolerance;
     opts.newton.use_line_search = control.line_search;
     opts.newton.pseudo_transient.enabled = control.pseudo_transient;
+    opts.newton.pseudo_transient.gamma_growth = control.ptc_gamma_growth;
     if (control.ptc_forced) {
         opts.newton.pseudo_transient.activate_on_linear_failure = false;
         opts.newton.pseudo_transient.gamma_initial = control.ptc_gamma_initial;
@@ -445,10 +503,16 @@ RunRecord run(Model& m, const RunControl& control)
         };
     }
     systems::TransientSystem transient(*m.sys, std::make_shared<systems::BackwardDifferenceIntegrator>());
+    InjectedFailureSolver injecting(*linear, control.fail_solves);
+    backends::LinearSolver& solver = control.fail_solves.empty() ? *linear : injecting;
     try {
-        const auto report = TimeLoop(opts).run(transient, *factory, *linear, history, callbacks);
+        const auto report = TimeLoop(opts).run(transient, *factory, solver, history, callbacks);
         rec.success = report.success;
         rec.message = report.message;
+        if (!control.fail_solves.empty()) {
+            std::printf("[condensed PTC on failure] %d of %d linear solves reported failed\n", injecting.injected,
+                        injecting.calls);
+        }
     } catch (const std::exception& e) {
         rec.message = e.what();
     }
@@ -1338,6 +1402,98 @@ TEST(CellLocalCondensation, CondensedPseudoTransientContinuationEqualsTheMonolit
                         iterates.max(), endpoints.max());
         }
     }
+}
+
+// Pseudo-transient continuation as the Application driver runs it (activated
+// by a failed linear solve): the dt-only blocks are captured after a
+// condensed Jacobian, the Jacobian is reassembled, the shift grows on a second
+// failure (two retries in one Newton iteration), and the condensed right-hand
+// side is formed again from the shifted blocks on each retry.
+TEST(CellLocalCondensation, PseudoTransientOnLinearFailureEqualsTheMonolithicOne)
+{
+    for (const auto type : {ElementType::Triangle3, ElementType::Quad4}) {
+        ModelOptions o;
+        o.kappa = 300.0;
+        o.load = 50.0;
+        const sub::GridOptions grid{.cells = 4, .perturbation = type == ElementType::Quad4 ? 0.2 : 0.0};
+        auto mono = build(sub::structuredGrid(type, grid), o);
+        o.condensed = true;
+        auto cond = build(sub::structuredGrid(type, grid), o);
+        for (const auto scheme : {SchemeKind::BDF2, SchemeKind::GeneralizedAlpha}) {
+            const char* label = type == ElementType::Triangle3 ? "Tri3" : "Quad4";
+            const char* name = scheme == SchemeKind::BDF2 ? "BDF2" : "GA";
+            SCOPED_TRACE(std::string(label) + " " + name);
+            RunControl control;
+            control.scheme = scheme;
+            control.dt = 0.05;
+            control.steps = 4;
+            control.initial_amplitude = 4.0;
+            control.max_newton = 60;
+            const auto plain = run(*mono, control);
+            // The shifted direct solves pass their own residual check at 1e-10.
+            control.linear_rel_tolerance = 1e-10;
+            control.pseudo_transient = true;
+            control.fail_solves = {0, 1, 25};
+            control.ptc_gamma_growth = 1.5;
+            const auto rm = run(*mono, control);
+            const auto rc = run(*cond, control);
+            ASSERT_TRUE(plain.success) << plain.message;
+            ASSERT_TRUE(rm.success) << rm.message;
+            ASSERT_TRUE(rc.success) << rc.message;
+            ASSERT_NE(cond->sys->cellLocalCondensation("op"), nullptr);
+            std::vector<std::size_t> all(mono->n);
+            std::iota(all.begin(), all.end(), std::size_t{0});
+            const double active = relDiff(corrections(rm).front(), corrections(plain).front(), all);
+            EXPECT_GT(active, 1e-3) << "the continuation is not active";
+            EXPECT_EQ(rc.newton, rm.newton);
+            EXPECT_EQ(rc.rejections, rm.rejections);
+            ASSERT_EQ(rc.observations.size(), rm.observations.size());
+            const auto correction = sequenceDiff(*mono, corrections(rc), corrections(rm));
+            const auto iterates = sequenceDiff(*mono, observationVectors(rc, false), observationVectors(rm, false));
+            const auto endpoints = sequenceDiff(*mono, rc.endpoints, rm.endpoints);
+            EXPECT_LE(correction.max(), 1e-10) << "u " << correction.u << " p " << correction.p << " z " << correction.z;
+            EXPECT_LE(iterates.max(), 1e-10);
+            EXPECT_LE(endpoints.max(), 1e-10);
+            int newton_ptc = 0, newton_plain = 0;
+            for (const auto n : rm.newton) newton_ptc += n;
+            for (const auto n : plain.newton) newton_plain += n;
+            std::printf("[condensed PTC on failure] %s %s: newton %d (plain %d), first correction vs plain %.2e | "
+                        "condensed vs monolithic: correction u %.2e p %.2e z %.2e, iterates %.2e, endpoints %.2e\n",
+                        label, name, newton_ptc, newton_plain, active, correction.u, correction.p, correction.z,
+                        iterates.max(), endpoints.max());
+        }
+    }
+}
+
+// The time loop's own start-up rate solve (generalized alpha without a rate
+// state) assembles the condensing operator monolithically on a matrix of the
+// monolithic pattern; the condensed run equals the monolithic one.
+TEST(CellLocalCondensation, StartUpRateSolveOfACondensingOperator)
+{
+    ModelOptions o;
+    o.kappa = 300.0;
+    o.load = 50.0;
+    auto mono = build(sub::structuredGrid(ElementType::Triangle3, {.cells = 4}), o);
+    o.condensed = true;
+    auto cond = build(sub::structuredGrid(ElementType::Triangle3, {.cells = 4}), o);
+    RunControl control;
+    control.scheme = SchemeKind::GeneralizedAlpha;
+    control.dt = 0.05;
+    control.steps = 3;
+    control.initial_amplitude = 1.0;
+    control.without_rate_state = true;
+    const auto rm = run(*mono, control);
+    const auto rc = run(*cond, control);
+    ASSERT_TRUE(rm.success) << rm.message;
+    ASSERT_TRUE(rc.success) << rc.message;
+    ASSERT_NE(cond->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_EQ(rc.newton, rm.newton);
+    const auto endpoints = sequenceDiff(*mono, rc.endpoints, rm.endpoints);
+    const auto rates = sequenceDiff(*mono, rc.rates, rm.rates);
+    std::printf("[condensed start-up rate] endpoints u %.2e p %.2e z %.2e, rates %.2e\n", endpoints.u, endpoints.p,
+                endpoints.z, rates.max());
+    EXPECT_LE(endpoints.max(), 1e-10);
+    EXPECT_LE(rates.max(), 1e-10);
 }
 
 // A configuration the condensed solve cannot take keeps the monolithic solve
