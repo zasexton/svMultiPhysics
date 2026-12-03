@@ -39,6 +39,7 @@
 
 #include <mpi.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -169,6 +170,89 @@ static void test_accumulate_policy_sums_and_broadcasts(int rank, int world_size)
   }
 }
 
+// The last rank has no mesh or fields. Other ranks share a strip of hexes.
+static void test_sparse_field_exchange(int rank, int world_size) {
+  if (world_size < 2) return;
+  const int active = world_size - 1;
+  auto local = rank < active ? create_hex_strip_partition(rank, active) : std::make_shared<MeshBase>();
+  if (rank >= active) {
+    local->build_from_arrays(3, {}, {0}, {}, {});
+    local->finalize();
+  }
+  DistributedMesh mesh(local, MPI_COMM_WORLD);
+  if (rank < active) {
+    auto desc = FieldDescriptor::scalar(EntityKind::Vertex);
+    desc.ghost_policy = FieldGhostPolicy::Exchange;
+    // Independent field registration must still produce the same wire order.
+    for (int i = 0; i < 2; ++i) {
+      const int field = rank % 2 ? 1 - i : i;
+      const auto h = MeshFields::attach_field_with_descriptor(*local, EntityKind::Vertex,
+          field == 0 ? "a" : "b", FieldScalarType::Float64, desc);
+      auto* values = local->field_data_as<real_t>(h);
+      for (size_t v = 0; v < local->n_vertices(); ++v) {
+        values[v] = 1000 * field + 100 * rank + local->vertex_gids()[v];
+      }
+    }
+  }
+
+  // Lazy setup is collective, including the rank with no fields.
+  mesh.update_exchange_ghost_fields();
+  if (rank < active) {
+    auto check_fields = [&]() {
+      for (int field = 0; field < 2; ++field) {
+        const auto h = local->field_handle(EntityKind::Vertex, field == 0 ? "a" : "b");
+        const auto* values = local->field_data_as<const real_t>(h);
+        ASSERT(values);
+        for (size_t v = 0; v < local->n_vertices(); ++v) {
+          const auto gid = local->vertex_gids()[v];
+          const int owner = std::max(0, static_cast<int>(gid / 4) - 1);
+          ASSERT_NEAR(values[v], 1000 * field + 100 * owner + gid, 1e-12);
+        }
+      }
+    };
+    check_fields();
+
+    // Only the participating peers enter this exchange. Their selection order differs.
+    std::vector<FieldHandle> fields{local->field_handle(EntityKind::Vertex, "a"),
+                                    local->field_handle(EntityKind::Vertex, "b")};
+    if (rank % 2) std::reverse(fields.begin(), fields.end());
+    mesh.update_ghosts(fields);
+    check_fields();
+    mesh.update_exchange_ghost_coordinates(Configuration::Current);
+  } else {
+    ASSERT(local->field_names(EntityKind::Vertex).empty());
+    ASSERT(local->n_vertices() == 0);
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+
+  if (active >= 2) {
+    // A manual ghost on one rank also makes ownership discovery a collective decision.
+    const auto shared_vertex = local->global_to_local_vertex(strip_vertex_gid(1, 0, 0));
+    if (rank == 1) {
+      ASSERT(shared_vertex != INVALID_INDEX);
+      mesh.set_ownership(shared_vertex, EntityKind::Vertex, Ownership::Ghost, 0);
+    }
+    mesh.refresh_topology_ownership();
+    mesh.build_exchange_patterns();
+    if (rank == 1) {
+      ASSERT(mesh.is_ghost_vertex(shared_vertex));
+      ASSERT(mesh.owner_rank_vertex(shared_vertex) == 0);
+    }
+    mesh.build_ghost_layer(1);
+    ASSERT((mesh.n_ghost_cells() > 0) == (rank < active));
+  }
+
+#ifdef SVMP_HAS_PARMETIS
+  // A collective partitioner must refresh all plans if just one rank changes its GIDs.
+  if (rank == 0) mesh.set_cell_gids(local->cell_gids());
+  mesh.rebalance(PartitionHint::Cells, {{"partition_method", "parmetis"}, {"parmetis_algorithm", "mesh"}});
+  int local_cells = static_cast<int>(mesh.n_owned_cells());
+  int total_cells = 0;
+  MPI_Allreduce(&local_cells, &total_cells, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  ASSERT(total_cells == active);
+#endif
+}
+
 } // namespace svmp::test
 
 int main(int argc, char** argv) {
@@ -180,6 +264,7 @@ int main(int argc, char** argv) {
   MPI_Comm_size(MPI_COMM_WORLD, &world);
 
   svmp::test::test_accumulate_policy_sums_and_broadcasts(rank, world);
+  svmp::test::test_sparse_field_exchange(rank, world);
 
   if (rank == 0) {
     std::cout << "FieldGhostPolicy::Accumulate tests PASSED\n";
