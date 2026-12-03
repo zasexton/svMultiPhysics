@@ -1728,12 +1728,12 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 }
 
 enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary, DecimalClock, ScalarGap, StepBudget,
-                               RebasedClock, RewoundScalarGap };
+                               RebasedClock, RewoundScalarGap, OrdinaryPhaseClock };
 
 struct ContinuationDeck {
   double dt{1./1024}, min_dt{}, max_dt{};
   int interval{1};
-  bool scalars{true}, adaptive{}, rcr{}, resolve{};
+  bool scalars{true}, adaptive{}, rcr{}, resolve{}, ordinary_phase{};
   double increase_factor{2.};
   int max_steps_multiplier{8};
 };
@@ -1762,6 +1762,19 @@ void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& op
   auto* fluid = deck->FirstChildElement("Add_equation");
   set(fluid, "Force_x", 0.);
   set(fluid->FirstChildElement("Add_BC"), "External_pressure", 0.);
+  if (options.ordinary_phase) {
+    set(fluid->FirstChildElement("Add_BC"), "Carry_material_interface", false);
+    auto* phase = fluid->NextSiblingElement("Add_equation");
+    set(phase, "Level_set_source", "unknown");
+    set(phase, "Auto_register_level_set_field", true);
+    set(phase, "Velocity_source", "constant");
+    set(phase, "Constant_velocity", "0 0 0");
+    set(phase, "Enable_conservative_phase_transport", true);
+    set(phase, "Conservative_phase_field_name", "phase");
+    set(phase, "Auto_register_conservative_phase_field", true);
+    set(phase, "Conservative_phase_write_flux_artifacts", true);
+    set(phase, "Conservative_phase_flux_artifact_cadence_steps", 1);
+  }
   if (options.scalars) {
     auto* output = fluid->InsertNewChildElement("Output");
     output->SetAttribute("type", "Volume_integral");
@@ -1822,6 +1835,31 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     sync();
   };
   ContinuationDeck fixed;
+  if (test == ContinuationCheck::OrdinaryPhaseClock) {
+    constexpr double start = .001, end = .01, dt = end - start;
+    ASSERT_NE(start + dt, end);
+    fixed.dt = start;
+    fixed.max_dt = end;
+    fixed.increase_factor = 10.;
+    fixed.interval = 0;
+    fixed.adaptive = fixed.ordinary_phase = true;
+    run(10, false, "phase", "unused", &fixed);
+    sync();
+    const auto accepted = rows("phase");
+    ASSERT_EQ(accepted, (std::vector<std::pair<int, double>>{{1, start}, {2, end}}));
+    const auto artifact = bytes(fs::path("phase") / "conservative_phase_flux" /
+                               "conservative_phase_flux_phase_step_00000002.json");
+    for (const auto& [key, value] : std::vector<std::pair<std::string, double>>{
+             {"step_start_time", start}, {"q_input_time", start}, {"step_end_time", end},
+             {"velocity_state_time", end}, {"time_step", dt}}) {
+      const auto label = "\"" + key + "\":";
+      const auto position = artifact.find(label);
+      ASSERT_NE(position, std::string::npos) << key;
+      EXPECT_EQ(std::stod(artifact.substr(position + label.size())), value) << key;
+    }
+    sync();
+    return;
+  }
   if (test == ContinuationCheck::RebasedClock) {
     for (const bool scalars : {true, false}) {
       const std::string name = scalars ? "recorded" : "silent";
@@ -2405,6 +2443,11 @@ TEST(OpenVesselExamples, CarriedRestartUsesOneTerminalClockForDecimalSteps)
     SCOPED_TRACE(scheme);
     checkCarriedFreeSurfaceOutput(scheme, false, true, true, ContinuationCheck::DecimalClock);
   }
+}
+
+TEST(OpenVesselExamples, OrdinaryConservativePhasePublishesItsClippedAdaptiveInterval)
+{
+  checkCarriedFreeSurfaceOutput("BackwardEuler", false, true, true, ContinuationCheck::OrdinaryPhaseClock);
 }
 
 TEST(OpenVesselExamples, CarriedRestartReopensAnAbsoluteTerminalEpochAfterDecimalRebase)
