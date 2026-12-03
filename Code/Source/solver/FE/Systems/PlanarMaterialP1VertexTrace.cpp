@@ -16,7 +16,7 @@ namespace svmp::FE::systems
 namespace
 {
 using Builder = interfaces::detail::PlanarMaterialCutBuilder;
-using SourceId = interfaces::detail::PlanarMaterialSourceId;
+using SourceId = interfaces::PlanarMaterialSourceId;
 using Triangle = interfaces::PlanarMaterialTriangle;
 using Words = std::vector<std::uint64_t>;
 constexpr std::size_t field_limit = 1u << 22;
@@ -198,17 +198,44 @@ std::vector<Real> samplePlanarMaterialP1Vertices(
     return result;
 }
 
+std::vector<std::uint64_t> gatherPlanarMaterialSourceFacets(
+    const interfaces::PlanarMaterialCut& cut, std::span<const interfaces::PlanarMaterialSourceId> owned,
+    const CollectiveCommunicator& comm)
+{
+    Words local;
+    collectively(comm, [&] {
+        const auto& registered = Builder::ownedSources(cut);
+        for (const auto& id : owned) {
+            if (!registered.contains(id))
+                throw std::invalid_argument("unregistered material receiving-facet request for " + id.description());
+            local.insert(local.end(), {static_cast<std::uint64_t>(id.parent), id.region, id.simplex});
+        }
+    });
+    const auto ids = collectiveGatherWords(local, comm, "locate selected material sources");
+    if (ids.empty()) return {};
+    collectively(comm, [&] { local = Builder::correctionFacets(cut, ids); });
+    return collectiveGatherWords(local, comm, "exchange facets crossing selected sources");
+}
+
 PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
     std::span<const Triangle> owned, const interfaces::PlanarMaterialCut& cut,
     const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
     std::span<const Real> coefficients, Real elapsed, const CollectiveCommunicator& comm)
+{
+    return correctPlanarMaterialP1Trajectories(owned, cut, target, mesh, coefficients, elapsed, comm,
+                                               PlanarMaterialFoldDetail::CrossingFacets);
+}
+
+PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
+    std::span<const Triangle> owned, const interfaces::PlanarMaterialCut& cut,
+    const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, const CollectiveCommunicator& comm, PlanarMaterialFoldDetail detail)
 {
     using Status = PlanarMaterialCorrectionStatus;
     if (const auto range = collectiveMinMaxUint64(std::bit_cast<std::uint64_t>(elapsed), comm);
         range.first != range.second || !std::isfinite(elapsed) || elapsed <= 0)
         throw std::invalid_argument("material correction requires one positive finite interval");
     PlanarMaterialP1Correction result;
-    Words folded_sources;
     bool any_velocity_change = false;
     withVertexStencils(owned, cut, target, mesh, coefficients, 2, comm, [&](const auto& sources) {
         result.trajectories.resize(owned.size());
@@ -221,8 +248,7 @@ PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
             if (!Builder::correctVertexTrajectory(owned[i], source.stencils, coefficients, elapsed,
                                                   result.trajectories[i], result.maximum_velocity_change, any_velocity_change)) {
                 if (!std::isfinite(result.maximum_velocity_change)) return;
-                if (result.status == Status::Ready) result.status = Status::Folded;
-                folded_sources.insert(folded_sources.end(), {static_cast<std::uint64_t>(id.parent), id.region, id.simplex});
+                result.owned_folded_sources.push_back(id);
             }
         }
     });
@@ -231,13 +257,15 @@ PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
         (result.maximum_velocity_change == 0 && collectiveAnyTrue(any_velocity_change, comm)))
         throw std::range_error("unrepresentable material velocity correction");
     const bool missing = collectiveAnyTrue(result.status == Status::MissingTrace, comm);
-    const bool folded = collectiveAnyTrue(result.status == Status::Folded, comm);
+    const bool folded = collectiveAnyTrue(!result.owned_folded_sources.empty(), comm);
     result.status = missing ? Status::MissingTrace : (folded ? Status::Folded : Status::Ready);
     if (result.status == Status::Folded) {
-        const auto ids = collectiveGatherWords(folded_sources, comm, "locate folded trajectory corrections");
-        Words local;
-        collectively(comm, [&] { local = Builder::correctionFacets(cut, ids); });
-        result.folded_facet_knots = collectiveGatherWords(local, comm, "exchange facets crossing folded charts");
+        const auto mode = collectiveMinMaxUint64(static_cast<std::uint64_t>(detail), comm);
+        if (mode.first != mode.second ||
+            (detail != PlanarMaterialFoldDetail::SourceIds && detail != PlanarMaterialFoldDetail::CrossingFacets))
+            throw std::invalid_argument("inconsistent material fold detail selection");
+        if (detail == PlanarMaterialFoldDetail::CrossingFacets)
+            result.folded_facet_knots = gatherPlanarMaterialSourceFacets(cut, result.owned_folded_sources, comm);
     }
     if (result.status != Status::Ready) result.trajectories.clear();
     return result;

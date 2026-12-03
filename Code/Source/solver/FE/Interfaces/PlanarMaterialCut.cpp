@@ -1582,7 +1582,7 @@ struct PlanarMaterialCut::Storage {
     std::vector<std::uint64_t> registered_interface_edges;
 };
 
-std::string detail::PlanarMaterialSourceId::description() const
+std::string PlanarMaterialSourceId::description() const
 {
     return "source parent " + std::to_string(parent) + ", region " + std::to_string(region) +
            ", simplex " + std::to_string(simplex);

@@ -8,10 +8,12 @@
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <functional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace svmp::FE::interfaces
@@ -25,6 +27,15 @@ using PlanarTriangleCoordinates = std::array<std::array<Real, 3>, 3>;
 class PlanarMaterialImageConflict : public std::invalid_argument {
   public:
     using std::invalid_argument::invalid_argument;
+};
+
+/// Source identity in one registered material partition.
+struct PlanarMaterialSourceId {
+    GlobalIndex parent;
+    std::uint64_t region;
+    LocalIndex simplex;
+    auto operator<=>(const PlanarMaterialSourceId&) const = default;
+    [[nodiscard]] std::string description() const;
 };
 
 /// One affine trajectory of a material triangle. The three arrays use the
