@@ -10,6 +10,7 @@
 #include "Assembly/AssemblyContext.h"
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/TimeIntegrationContext.h"
+#include "Constraints/DirichletBC.h"
 #include "Core/Types.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormKernels.h"
@@ -22,6 +23,7 @@
 #include "Systems/TransientSystem.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
+#include "TimeStepping/CollocationMethods.h"
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/GeneratedState.h"
 #include "TimeStepping/StepController.h"
@@ -56,11 +58,12 @@ struct ContextSnapshot {
     double time_weight{1.0};
     double non_time_weight{1.0};
     std::vector<double> dt1{};
+    bool matrix{}, vector{};
 };
 
 bool sameSnapshot(const ContextSnapshot& a, const ContextSnapshot& b, double tol)
 {
-    if (std::abs(a.time - b.time) > tol) return false;
+    if (a.time != b.time || a.matrix != b.matrix || a.vector != b.vector) return false;
     if (std::abs(a.dt - b.dt) > tol) return false;
     if (std::abs(a.time_weight - b.time_weight) > tol) return false;
     if (std::abs(a.non_time_weight - b.non_time_weight) > tol) return false;
@@ -124,6 +127,8 @@ public:
         }
 
         ContextSnapshot snap;
+        snap.matrix = output.has_matrix;
+        snap.vector = output.has_vector;
         snap.time = static_cast<double>(ctx.time());
         snap.dt = static_cast<double>(ctx.timeStep());
         snap.time_weight = static_cast<double>(ti->time_derivative_term_weight);
@@ -181,7 +186,9 @@ RunResult runOneStep(svmp::FE::timestepping::SchemeKind scheme,
                      double dt,
                      double lambda,
                      std::function<void(svmp::FE::timestepping::TimeLoopOptions&)> configure_opts = {},
-                     std::optional<double> previous_step = std::nullopt)
+                     std::optional<double> previous_step = std::nullopt,
+                     const svmp::FE::timestepping::TimeLoopCallbacks& callbacks = {},
+                     std::function<void(svmp::FE::systems::FESystem&)> add_constraints = {})
 {
     RunResult out;
 
@@ -202,6 +209,7 @@ RunResult runOneStep(svmp::FE::timestepping::SchemeKind scheme,
     auto kernel = std::make_shared<RecordingKernel>(inner_kernel, &out.ctxs);
     sys.addCellKernel("op", u_field, u_field, kernel);
 
+    if (add_constraints) add_constraints(sys);
     svmp::FE::systems::SetupInputs inputs;
     inputs.topology_override = ts_test::singleTetraTopology();
     sys.setup({}, inputs);
@@ -243,9 +251,9 @@ RunResult runOneStep(svmp::FE::timestepping::SchemeKind scheme,
     }
 
     svmp::FE::timestepping::TimeLoop loop(opts);
-    const auto rep = loop.run(transient, *factory, *linear, history);
+    const auto rep = loop.run(transient, *factory, *linear, history, callbacks);
     EXPECT_TRUE(rep.success) << rep.message;
-    EXPECT_NEAR(rep.final_time, dt, 1e-12);
+    EXPECT_EQ(rep.final_time, opts.t_end);
 
     out.final_u = ts_test::getVectorByDof(history.uPrev());
     out.accepted_steps.assign(history.dtHistory().begin(), history.dtHistory().end());
@@ -268,6 +276,69 @@ const ContextSnapshot* findSnapshot(const RecordedContexts& ctxs,
 }
 
 } // namespace
+
+TEST(TimeLoopStageTimes, RadauCollocationAssemblesAndConstrainsAtTheSelectedTerminalEpoch)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "Requires the Eigen backend";
+#endif
+    namespace ts = svmp::FE::timestepping;
+    constexpr double start = 0.001, end = 0.01, dt = end - start;
+    ASSERT_NE(start + dt, end);
+    const auto method = ts::collocation::buildCollocationMethod(ts::collocation::CollocationFamily::RadauIIA, 2);
+    const double interior = start + method.c.front() * dt;
+    for (const auto strategy : {ts::CollocationSolveStrategy::StageGaussSeidel,
+                                ts::CollocationSolveStrategy::Monolithic}) {
+        SCOPED_TRACE(static_cast<int>(strategy));
+        std::vector<double> solve_times, accepted_times, constraint_times;
+        ts::TimeLoopCallbacks callbacks;
+        callbacks.on_before_physics_solve = [&](const auto& h, double time, double increment) {
+            solve_times.push_back(time);
+            if (h.time() == start) EXPECT_EQ(increment, dt);
+            return true;
+        };
+        callbacks.on_step_accepted = [&](auto& h) {
+            accepted_times.push_back(h.time());
+            if (h.time() == end) EXPECT_EQ(h.dtPrev(), dt);
+        };
+        const auto configure = [&](auto& opts) {
+            opts.t_end = end;
+            opts.collocation_solve = strategy;
+            opts.collocation_max_outer_iterations = 80;
+            opts.step_controller = std::make_shared<ts::SimpleStepController>(
+                ts::SimpleStepControllerOptions{.max_dt = end, .increase_factor = 10., .target_newton_iterations = 100});
+        };
+        const auto constrain = [&](auto& sys) {
+            sys.addConstraint(std::make_unique<svmp::FE::constraints::DirichletBC>(
+                std::vector<GlobalIndex>{0}, std::vector<std::array<double, 3>>{{0., 0., 0.}},
+                [&](double, double, double, double time) {
+                    constraint_times.push_back(time);
+                    return time > end ? 1.0 : 0.0;
+                }, 0.));
+        };
+        const auto result = runOneStep(ts::SchemeKind::DG1, start, 1., configure, {}, callbacks, constrain);
+        EXPECT_EQ(solve_times, (std::vector<double>{start, end}));
+        EXPECT_EQ(accepted_times, solve_times);
+        EXPECT_NE(std::find(constraint_times.begin(), constraint_times.end(), end), constraint_times.end());
+        EXPECT_NE(std::find(constraint_times.begin(), constraint_times.end(), interior), constraint_times.end());
+        EXPECT_EQ(std::find(constraint_times.begin(), constraint_times.end(), start + dt), constraint_times.end());
+        ASSERT_EQ(result.final_u.size(), 4u);
+        EXPECT_EQ(result.final_u.front(), 0.);
+        for (const double expected_time : {interior, end}) {
+            bool residual = false, jacobian = false;
+            for (const auto& stage : result.ctxs.snapshots) {
+                if (stage.dt != dt) continue;
+                EXPECT_TRUE(stage.time == end || stage.time == interior) << stage.time;
+                if (stage.time == expected_time) {
+                    residual |= stage.vector;
+                    jacobian |= stage.matrix;
+                }
+            }
+            EXPECT_TRUE(residual) << expected_time;
+            EXPECT_TRUE(jacobian) << expected_time;
+        }
+    }
+}
 
 TEST(TimeLoopStageTimes, GeneralizedAlphaUsesAlphaFStageTime)
 {

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -304,6 +305,29 @@ TEST(LevelSetConservativePhaseArtifact,
     EXPECT_NE(balanced_contents.find(
                   "\"absolute_total_within_tolerance\":true"),
               std::string::npos);
+
+    // Regenerate a ledger for a clipped interval whose selected end cannot be
+    // recovered by adding its rounded increment back to its start.
+    constexpr FE::Real start = 0.001, end = 0.01, dt = end - start;
+    ASSERT_NE(start + dt, end);
+    auto clipped = context;
+    auto clipped_stage = stage;
+    auto& clock = *clipped.split_stage_provenance;
+    clipped.accepted_step = clock.prospective_step = 20u;
+    clipped.accepted_time = clock.velocity_state_time = clock.step_end_time = end;
+    clock.q_input_time = clock.step_start_time = start;
+    clipped.time_step = clipped_stage.time_step = clock.time_step = dt;
+    clock.final_flux_ledger_digest = level_set::levelSetP1PhaseFluxLedgerDigest(clipped_stage);
+    const auto write = [&] {
+        return level_set::writeLevelSetConservativePhaseArtifact(output_directory, clipped, clipped_stage);
+    };
+    const auto decimal_artifact = write();
+    EXPECT_TRUE(decimal_artifact.success) << decimal_artifact.diagnostic;
+    clipped.accepted_step = clock.prospective_step = 21u;
+    clipped.accepted_time = start + dt;
+    EXPECT_FALSE(write().success);
+    clipped.accepted_time = clock.velocity_state_time = clock.step_end_time = std::nextafter(end, start);
+    EXPECT_FALSE(write().success);
 
     const auto replacement =
         level_set::writeLevelSetConservativePhaseArtifact(

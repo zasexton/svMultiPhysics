@@ -655,6 +655,37 @@ TEST(LevelSetConservativePhaseOperator,
 }
 
 TEST(LevelSetConservativePhaseOperator,
+     VerifiesTheSelectedEndpointAndExecutedIncrementOfAClippedInterval)
+{
+    constexpr FE::Real start = 0.001, end = 0.01, dt = end - start;
+    ASSERT_NE(start + dt, end);
+    auto fixture = makeUnitTriangleFixture();
+    const auto graph = level_set::buildLevelSetP1PhaseTransportGraph(
+        fixture.system, fixture.indicator);
+    ASSERT_TRUE(graph.success) << graph.diagnostic;
+    const std::array<FE::Real, 3> q{1., 0., 0.}, lower{}, upper{1., 1., 1.};
+    const std::array<std::array<FE::Real, 3>, 3> velocity{{
+        {0.25, 0., 0.}, {0.25, 0., 0.}, {0.25, 0., 0.}}};
+    const auto stage = level_set::advanceLevelSetP1ConservativePhaseStage(
+        graph, q, lower, upper, velocity, dt);
+    ASSERT_TRUE(stage.success) << stage.diagnostic;
+    auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage, start);
+    provenance.step_end_time = provenance.velocity_state_time = end;
+    const auto validate = [&] {
+        return level_set::validateLevelSetP1PhaseSplitStage(graph, q, stage, provenance);
+    };
+    const auto valid = validate();
+    EXPECT_TRUE(valid.valid) << valid.diagnostic;
+    provenance.velocity_state_time = start + dt;
+    EXPECT_FALSE(validate().valid);
+    provenance.step_end_time = provenance.velocity_state_time = std::nextafter(end, start);
+    EXPECT_FALSE(validate().valid);
+    provenance.step_end_time = provenance.velocity_state_time = end;
+    provenance.q_input_time = std::nextafter(start, end);
+    EXPECT_FALSE(validate().valid);
+}
+
+TEST(LevelSetConservativePhaseOperator,
      RejectsSplitStageTimeRevisionMetadataAndFixedGraphDrift)
 {
     auto fixture = makeUnitTriangleFixture();
