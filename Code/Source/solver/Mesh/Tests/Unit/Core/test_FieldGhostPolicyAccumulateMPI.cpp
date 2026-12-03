@@ -253,6 +253,65 @@ static void test_sparse_field_exchange(int rank, int world_size) {
 #endif
 }
 
+// A communicator duplicate has the same neighbor ranks and local entity indices.
+static void test_congruent_communicator_peer_exchange(int rank, int world_size) {
+  if (world_size < 2) return;
+  auto local = rank < 2 ? create_hex_strip_partition(rank, 2) : std::make_shared<MeshBase>();
+  if (rank >= 2) {
+    local->build_from_arrays(3, {}, {0}, {}, {});
+    local->finalize();
+  }
+  DistributedMesh mesh(local, MPI_COMM_WORLD);
+  mesh.build_exchange_patterns();
+
+  FieldHandle pressure;
+  if (rank < 2) {
+    pressure = local->attach_field(EntityKind::Vertex, "pressure", FieldScalarType::Int32, 1);
+  }
+  auto check_peer_exchange = [&](bool share_plane) {
+    if (rank < 2) {
+      auto* values = local->field_data_as<int>(pressure);
+      ASSERT(values);
+      for (size_t v = 0; v < local->n_vertices(); ++v) {
+        values[v] = 100 * rank + local->vertex_gids()[v];
+      }
+      mesh.update_ghosts({pressure});
+      for (size_t v = 0; v < local->n_vertices(); ++v) {
+        const auto gid = local->vertex_gids()[v];
+        const int owner = share_plane && gid >= 4 && gid < 8 ? 0 : rank;
+        ASSERT(values[v] == 100 * owner + gid);
+      }
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
+  };
+
+  MPI_Comm duplicate;
+  MPI_Comm_dup(MPI_COMM_WORLD, &duplicate);
+  mesh.set_mpi_comm(duplicate);
+  check_peer_exchange(true);
+  MPI_Comm_free(&duplicate);
+
+  // The mesh retains its own communicator. Rank one's local renumbering
+  // removes the shared plane and invalidates just that rank's cached plan.
+  if (rank == 1) {
+    auto gids = local->vertex_gids();
+    for (auto& gid : gids) gid += 100;
+    mesh.set_vertex_gids(std::move(gids));
+  }
+  mesh.set_mpi_comm(MPI_COMM_WORLD);
+  check_peer_exchange(false);
+
+  mesh.set_mpi_comm(MPI_COMM_NULL);
+  ASSERT(mesh.rank() == 0 && mesh.world_size() == 1);
+  mesh.set_mpi_comm(MPI_COMM_SELF);
+  ASSERT(mesh.rank() == 0 && mesh.world_size() == 1);
+  mesh.set_mpi_comm(MPI_COMM_WORLD);
+  std::vector<FieldHandle> fields;
+  if (rank < 2) fields.push_back(pressure);
+  mesh.update_ghosts(fields);
+  check_peer_exchange(false);
+}
+
 } // namespace svmp::test
 
 int main(int argc, char** argv) {
@@ -265,6 +324,7 @@ int main(int argc, char** argv) {
 
   svmp::test::test_accumulate_policy_sums_and_broadcasts(rank, world);
   svmp::test::test_sparse_field_exchange(rank, world);
+  svmp::test::test_congruent_communicator_peer_exchange(rank, world);
 
   if (rank == 0) {
     std::cout << "FieldGhostPolicy::Accumulate tests PASSED\n";

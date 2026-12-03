@@ -2551,8 +2551,9 @@ DistributedMesh::CommHolder::~CommHolder() {
 }
 
 void DistributedMesh::set_mpi_comm(MPI_Comm comm) {
-    invalidate_exchange_patterns_();
     user_comm_ = comm;
+    bool keep_patterns = false;
+    bool rebuild_patterns = false;
 
 #ifdef MESH_HAS_MPI
     int initialized = 0;
@@ -2572,6 +2573,21 @@ void DistributedMesh::set_mpi_comm(MPI_Comm comm) {
 
       MPI_Comm_rank(internal_comm, &my_rank_);
       MPI_Comm_size(internal_comm, &world_size_);
+      if (world_size_ > 1) {
+        // Plans contain rank numbers and local indices. Compare the mesh-owned
+        // contexts while both are live. The caller may have freed its input handle.
+        int relation = MPI_UNEQUAL;
+        MPI_Comm_compare(comm_, internal_comm, &relation);
+        const bool same_ranks = relation == MPI_IDENT || relation == MPI_CONGRUENT;
+        const int local[2] = {same_ranks, exchange_patterns_ready_};
+        int totals[2] = {};
+        MPI_Allreduce(local, totals, 2, MPI_INT, MPI_SUM, internal_comm);
+        if (totals[0] == world_size_) {
+          keep_patterns = totals[1] == world_size_;
+          // Repair mixed readiness here while every rank can participate.
+          rebuild_patterns = totals[1] > 0 && !keep_patterns;
+        }
+      }
     } else {
       my_rank_ = 0;
       world_size_ = 1;
@@ -2587,6 +2603,12 @@ void DistributedMesh::set_mpi_comm(MPI_Comm comm) {
     comm_holder_ = std::make_shared<CommHolder>();
     comm_holder_->comm = internal_comm;
     comm_holder_->owns = owns_internal_comm;
+    if (!keep_patterns) {
+        invalidate_exchange_patterns_();
+        if (rebuild_patterns) {
+            rebuild_exchange_patterns_();
+        }
+    }
 }
 
 // ==========================================
