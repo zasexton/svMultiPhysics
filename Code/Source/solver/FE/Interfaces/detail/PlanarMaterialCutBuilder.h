@@ -123,6 +123,8 @@ struct PlanarMaterialCutBuilder {
                                           std::vector<std::uint64_t>& words);
     static void validateCallerRoutedVisibility(const PlanarMaterialCut& cut, std::span<const std::uint64_t> arrivals);
     static std::uint64_t receivingParentDigest(const assembly::IMeshAccess& mesh, GlobalIndex cell);
+    /// The cut was built for this receiving rank and communicator size.
+    static bool matchesProducerPartition(const PlanarMaterialCut& cut, int rank, int size);
     /// Present only when the producer registered charts over all receiving owners.
     static std::optional<std::uint64_t> distributedMeshDigest(const PlanarMaterialCut& cut);
     /// One record per exact original vertex incident on a positive-area owner piece.

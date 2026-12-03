@@ -2,6 +2,7 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #include "Systems/PlanarMaterialP1VertexTrace.h"
+#include "Systems/detail/PlanarMaterialProducerEpoch.h"
 
 #include "Assembly/Assembler.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
@@ -203,7 +204,11 @@ std::vector<std::uint64_t> gatherPlanarMaterialSourceFacets(
     const CollectiveCommunicator& comm)
 {
     Words local;
+    detail::PlanarMaterialProducerEpoch epoch;
     collectively(comm, [&] {
+        if (!cut.matchesTrajectoryDomain(cut.domain))
+            throw std::invalid_argument("material receiving facets require the registered material domain");
+        epoch = detail::planarMaterialProducerEpoch(cut, comm);
         const auto& registered = Builder::ownedSources(cut);
         for (const auto& id : owned) {
             if (!registered.contains(id))
@@ -211,6 +216,7 @@ std::vector<std::uint64_t> gatherPlanarMaterialSourceFacets(
             local.insert(local.end(), {static_cast<std::uint64_t>(id.parent), id.region, id.simplex});
         }
     });
+    detail::requirePlanarMaterialProducerAgreement(cut, epoch, comm);
     const auto ids = collectiveGatherWords(local, comm, "locate selected material sources");
     if (ids.empty()) return {};
     collectively(comm, [&] { local = Builder::correctionFacets(cut, ids); });

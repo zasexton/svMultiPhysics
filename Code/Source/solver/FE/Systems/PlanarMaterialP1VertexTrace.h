@@ -59,8 +59,10 @@ enum class PlanarMaterialFoldDetail { SourceIds, CrossingFacets };
     std::span<const Real> coefficients, Real elapsed, const CollectiveCommunicator& comm, PlanarMaterialFoldDetail detail);
 
 /// Collect the exact receiving-facet preimages for the named sources of this
-/// frozen cut. Each publisher supplies only its local selection. Every rank
-/// receives the same knot stream for refinePlanarMaterialTrajectories.
+/// frozen cut on its receiving communicator. Each publisher supplies only its
+/// local selection. Validate the registered domain and common producer epoch,
+/// including compatible replicas and visibility for caller-routed cuts.
+/// Every rank receives the same knot stream for refinePlanarMaterialTrajectories.
 [[nodiscard]] std::vector<std::uint64_t> gatherPlanarMaterialSourceFacets(
     const interfaces::PlanarMaterialCut& arriving, std::span<const interfaces::PlanarMaterialSourceId> owned,
     const CollectiveCommunicator& comm);
