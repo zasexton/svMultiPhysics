@@ -36,11 +36,14 @@ struct Encounter {
     bool unresolved{};
     bool adaptive{};
     bool resume{};
+    bool tiny_remainder{};
+    bool changed_branches{};
+    bool moving_event{};
 };
 
 void firstContact(double dt, Encounter options = {})
 {
-    const auto [graze, reverse, right_v, unresolved, adaptive, resume] = options;
+    const auto [graze, reverse, right_v, unresolved, adaptive, resume, tiny_remainder, changed_branches, moving_event] = options;
     const F::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
     if (comm.size() != 2) GTEST_SKIP() << "two native owners";
     auto mesh = std::make_shared<Mesh>(MeshComm(comm.native()));
@@ -64,6 +67,12 @@ void firstContact(double dt, Encounter options = {})
     (void)geometry.side(F::forms::CutVolumeSide::Negative);
     ns::IncompressibleNavierStokesVMSOptions physics;
     physics.density = rho;
+    if (changed_branches || moving_event) {
+        physics.has_body_force_spacetime = true;
+        physics.body_force_spacetime[0] = F::forms::ScalarCoefficient{[changed_branches](double x, double y, double) {
+            return (x < .5 ? -1. : 1.) * (changed_branches && y >= .5 ? -1. : 1.);
+        }};
+    }
     physics.viscosity = .02;
     physics.jit_policy.enable = false;
     physics.jit_policy.enable_was_explicitly_set = true;
@@ -92,16 +101,20 @@ void firstContact(double dt, Encounter options = {})
     access.forEachOwnedCell([&](F::GlobalIndex local) {
         const auto id = access.getCellGlobalId(local);
         const bool left = id == 0;
-        const double x = left?3./8:5./8, y = (resume ? 15./32 : .5)+(graze?(left?-h:h):0);
-        T a;
-        a.source_parent_global_id = id;
-        a.source_region = 11+id;
-        if (left) a.departure = {P{x-h, y, 0}, P{x, y-h, 0}, P{x, y+h, 0}};
-        else a.departure = {P{x+h, y, 0}, P{x, y+h, 0}, P{x, y-h, 0}};
-        a.interface_edges = {std::uint64_t(1+id*3), std::uint64_t(2+id*3), std::uint64_t(3+id*3)};
-        a.arrival = a.source_coordinates = a.departure;
-        if (!left) for (auto& p:a.source_coordinates) p = {p[0]+p[1]-1, 1-p[0], 0};
-        seeds.push_back(a);
+        for (int band=0; band < (changed_branches ? 2 : 1); ++band) {
+            const double x = band ? (left ? 11./32 : 21./32) : (left ? 3./8 : 5./8);
+            const double y = changed_branches ? (band ? 9./16 : 7./16)
+                : (resume ? 15./32 : .5) + (graze ? (left ? -h : h) : 0);
+            T a;
+            a.source_parent_global_id = id;
+            a.source_region = 11+id+2*band;
+            if (left) a.departure = {P{x-h, y, 0}, P{x, y-h, 0}, P{x, y+h, 0}};
+            else a.departure = {P{x+h, y, 0}, P{x, y+h, 0}, P{x, y-h, 0}};
+            a.interface_edges = {std::uint64_t(1+id*3+band*6), std::uint64_t(2+id*3+band*6), std::uint64_t(3+id*3+band*6)};
+            a.arrival = a.source_coordinates = a.departure;
+            if (!left) for (auto& p:a.source_coordinates) p = {p[0]+p[1]-1, 1-p[0], 0};
+            seeds.push_back(a);
+        }
     });
     auto accepted = std::make_shared<Cut>(F::systems::buildDistributedPlanarMaterialCut(req, access, seeds, comm));
     service->setMaterialSource("swept", accepted);
@@ -135,6 +148,17 @@ void firstContact(double dt, Encounter options = {})
     for (F::GlobalIndex row = 0; row<frozen.layout->numRows(); ++row)
         initial.at(system.fieldMap().componentToGlobal(uf, 0, row)) = frozen.layout->key(row).anchor_parent_global_id == 0?v0:right_v;
     F::systems::assignFeOrderedVectorCollectively(history.u(), initial, comm);
+    if (moving_event || changed_branches) {
+        std::vector<std::uint64_t> rates;
+        for (const auto& o : accepted->overlaps) {
+            const bool left = o.source_parent_global_id == 0, upper = o.source_region >= 13;
+            for (auto row : frozen.layout->volumeRows(access.getCellGlobalId(o.target_parent),o.target_region))
+                rates.insert(rates.end(), {std::uint64_t(row), std::uint64_t(left == upper)});
+        }
+        const auto all = F::systems::collectiveGatherWords(rates, comm, "incoming material accelerations");
+        for (std::size_t j=0; j<all.size(); j+=2)
+            zero.at(system.fieldMap().componentToGlobal(uf,0,all[j])) = all[j+1] ? 1. : -1.;
+    }
     F::systems::assignFeOrderedVectorCollectively(history.uDot(), zero, comm);
     for (int k = 1; k <= history.historyDepth(); ++k) history.uPrevK(k).copyFrom(history.u());
     history.setDt(dt);
@@ -144,8 +168,21 @@ void firstContact(double dt, Encounter options = {})
     opts.dt = opts.t_end = dt;
     opts.max_steps = 1;
     opts.scheme = ts::SchemeKind::GeneralizedAlpha;
-    if (adaptive) opts.step_controller = std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
-        .min_dt = dt/8, .max_dt = dt, .max_retries = 3, .increase_factor = 1.});
+    struct ObservedController final : ts::StepController {
+        explicit ObservedController(double proposed) : policy(ts::SimpleStepControllerOptions{
+            .min_dt=proposed/8, .max_dt=proposed, .max_retries=3, .increase_factor=1.}) {}
+        ts::SimpleStepController policy;
+        std::vector<std::pair<double,ts::StepRejectReason>> rejected;
+        int maxRetries() const noexcept override { return policy.maxRetries(); }
+        ts::StepDecision onAccepted(const ts::StepAttemptInfo& info) override { return policy.onAccepted(info); }
+        ts::StepDecision onRejected(const ts::StepAttemptInfo& info, ts::StepRejectReason reason) override
+        {
+            rejected.emplace_back(info.dt,reason);
+            return policy.onRejected(info,reason);
+        }
+    };
+    auto controller = std::make_shared<ObservedController>(dt);
+    if (adaptive) opts.step_controller = controller;
     opts.generalized_alpha_rho_inf = 1.;
     opts.newton.abs_tolerance = 1e-11;
     opts.newton.rel_tolerance = 1e-10;
@@ -160,6 +197,31 @@ void firstContact(double dt, Encounter options = {})
     cb.on_step_accepted = [&](auto&) {++accepted_steps; };
     cb.on_candidate_stage = [&](const auto&) {++stages; };
 
+    if (changed_branches || moving_event) {
+        const auto result = flow::runPlanarMaterialFlow(transient,*service,history,sol.factory,sol.linear,opts,
+            8,1e-9,backend,[&](const auto&){ (void)geometry.refresh(); },cb);
+        if (changed_branches) {
+            // The corrected endpoint joins the upper pair at the same clock
+            // where the predictor requested localization of the lower pair.
+            EXPECT_FALSE(result.success);
+            EXPECT_EQ(history.time(),0.);
+            EXPECT_EQ(accepted_steps,0);
+            EXPECT_EQ(service->captureMaterialSource("swept"),accepted);
+            EXPECT_EQ(system.cutIntegrationContext(),prior_context);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.u(),comm),initial);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev(),comm),initial);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev2(),comm),initial);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uDot(),comm),zero);
+            EXPECT_NE(result.message.find("corrected endpoint"),std::string::npos) << result.message;
+        } else {
+            ASSERT_EQ(controller->rejected.size(),1u);
+            EXPECT_EQ(controller->rejected.front().first,.25);
+            EXPECT_EQ(controller->rejected.front().second,ts::StepRejectReason::CutTopologyChanged);
+            EXPECT_EQ(history.time(),.125);
+            EXPECT_EQ(accepted_steps,1);
+        }
+        return;
+    }
     const bool joins = !graze && right_v == v1;
     const double accepted_time = joins ? .25 : dt;
     const bool localized = joins && dt > accepted_time;
@@ -271,7 +333,7 @@ void firstContact(double dt, Encounter options = {})
             // This position leaves wet material on both owners after merger.
             // A short physical interval resolves the nonuniform projected velocity.
             opts.t0 = accepted_time;
-            opts.dt = 0x1p-25;
+            opts.dt = tiny_remainder ? std::nextafter(accepted_time,1.) - accepted_time : 0x1p-25;
             opts.t_end = opts.t0 + opts.dt;
             const auto next_interval = [&](auto& active, auto& domain, auto& h, auto& solvers) {
                 const auto alpha = ts::utils::generalizedAlphaFirstOrderForStep(1., h.dtPrev(), opts.dt);
@@ -286,6 +348,15 @@ void firstContact(double dt, Encounter options = {})
                         packets.second = flow::packPlanarMaterialTimeHistory(active, h, active.findFieldByName("u"),
                                                                              active.findFieldByName("p"), layout, cut);
                     });
+                if (tiny_remainder && !report.success) {
+                    EXPECT_EQ(h.time(),accepted_time);
+                    EXPECT_EQ(h.stepIndex(),1);
+                    EXPECT_EQ(report.steps_taken,0);
+                    EXPECT_EQ(report.final_time,accepted_time);
+                    EXPECT_NE(report.message.find("unresolved native flow clock"),std::string::npos) << report.message;
+                    EXPECT_TRUE(packets.first.empty() && packets.second.empty());
+                    return packets;
+                }
                 EXPECT_TRUE(report.success) << report.message;
                 EXPECT_EQ(h.stepIndex(), 2);
                 EXPECT_EQ(h.time(), opts.t_end);
@@ -298,6 +369,15 @@ void firstContact(double dt, Encounter options = {})
     }
 }
 
+TEST(PlanarMaterialFlowMPI, LocalizedRestartCannotFinishAtThePreviousClock) {
+    firstContact(std::nextafter(.25,1.),{.resume=true,.tiny_remainder=true});
+}
+TEST(PlanarMaterialFlowMPI, ACorrectedEndpointMustJoinTheRequestedBranches) {
+    firstContact(.75,{.changed_branches=true});
+}
+TEST(PlanarMaterialFlowMPI, CorrectedMissingEventUsesConfiguredRetry) {
+    firstContact(.75,{.adaptive=true,.moving_event=true});
+}
 TEST(PlanarMaterialFlowMPI, LocalizeContactBetweenStageSamples) { firstContact(.75); }
 TEST(PlanarMaterialFlowMPI, LocalizeSecondLegContactWithReversedOwners) { firstContact(.375, {.reverse = true}); }
 TEST(PlanarMaterialFlowMPI, ContactImmediatelyBeforeTerminalClockStillEndsAtContact) {

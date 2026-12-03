@@ -15,8 +15,11 @@
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/StepController.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -120,6 +123,15 @@ struct TimeLoopOptions {
     double t_end{0.0};
     double dt{0.0};
     int max_steps{1000000};
+
+    [[nodiscard]] double nominalTimeSpan() const noexcept {
+        return std::max({1., std::abs(t0), std::abs(t_end), std::abs(t_end-t0),
+                         static_cast<double>(max_steps)*std::abs(dt)});
+    }
+    /// Completion tolerance used to decide whether the native interval admits a solve.
+    [[nodiscard]] double clockTolerance() const noexcept {
+        return 1000.*std::numeric_limits<double>::epsilon()*nominalTimeSpan();
+    }
 
     bool adjust_last_step{true};
     // When adjust_last_step is enabled, absorb a terminal remainder smaller

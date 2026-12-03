@@ -5,8 +5,10 @@
 
 #include "Interfaces/detail/PlanarMaterialBalanceGeometry.h"
 #include <boost/math/tools/polynomial.hpp>
-#include <bit>
 #include <algorithm>
+#include <bit>
+#include <map>
+#include <ranges>
 #include <cmath>
 #include <set>
 #include <tuple>
@@ -180,6 +182,13 @@ void appendSweptContact(std::vector<std::uint64_t>& words, const SweptContactFin
     for (Real t : e.time) words.push_back(std::bit_cast<std::uint64_t>(t));
     for (Real t : e.step_elapsed) words.push_back(std::bit_cast<std::uint64_t>(t));
     for (Real x : e.bounds) words.push_back(std::bit_cast<std::uint64_t>(x));
+    words.push_back(bool(f.material));
+    if (f.material) {
+        words.insert(words.end(),{f.material->edges[0],f.material->edges[1],std::bit_cast<std::uint64_t>(f.material->elevation)});
+        for (const auto& side : f.material->departure)
+            for (const auto& point : side)
+                for (const auto& x : point) appendPlanarRational(words,x);
+    }
     for (const auto& x : f.isolation) appendPlanarRational(words, x);
     for (const auto& x : f.polynomial) appendPlanarRational(words, x);
     for (const auto& p : f.geometry)
@@ -188,7 +197,7 @@ void appendSweptContact(std::vector<std::uint64_t>& words, const SweptContactFin
 
 SweptContactFinding readSweptContact(std::span<const std::uint64_t>& words)
 {
-    if (words.size()<22 || words[12]>5 || words[13]>2) throw std::invalid_argument("invalid material contact record");
+    if (words.size()<23 || words[12]>5 || words[13]>2) throw std::invalid_argument("invalid material contact record");
     SweptContactFinding f;
     auto& e = f.event;
     for (unsigned j = 0; j < 2; ++j) {
@@ -200,11 +209,24 @@ SweptContactFinding readSweptContact(std::span<const std::uint64_t>& words)
     e.positive_span = words[10]; e.at_leg_end = words[11];
     f.polynomial.resize(words[12]); f.geometry.resize(words[13]);
     for (unsigned j = 0; j < 4; ++j) e.bounds[j] = std::bit_cast<Real>(words[18+j]);
-    words = words.subspan(22);
+    const bool has_material = words[22];
+    words = words.subspan(23);
+    if (has_material) {
+        if (words.size()<3 || f.geometry.empty()) throw std::invalid_argument("truncated material contact span");
+        auto& span = f.material.emplace();
+        span.sources = e.sources;
+        span.edges = {words[0],words[1]};
+        span.elevation = std::bit_cast<Real>(words[2]);
+        words = words.subspan(3);
+        for (auto& side : span.departure)
+            for (auto& point : side)
+                for (auto& x : point) x = readPlanarRational(words);
+    }
     for (auto& x : f.isolation) x = readPlanarRational(words);
     for (auto& x : f.polynomial) x = readPlanarRational(words);
     for (auto& p : f.geometry)
         for (auto& x : p) x = readPlanarRational(words);
+    if (f.material) f.material->location = {f.geometry.front(),f.geometry.back()};
     return f;
 }
 
@@ -238,6 +260,32 @@ bool onSegment(const ExactPlanarPoint& p, const ExactPlanarPoint& a, const Exact
         if (p[d]<std::min(a[d], b[d]) || p[d]>std::max(a[d], b[d])) return false;
     return (p[0]-a[0])*(b[1]-a[1]) == (p[1]-a[1])*(b[0]-a[0]);
 }
+
+bool sameMaterialPoint(const SweptContactFinding& point, const SweptContactFinding& face)
+{
+    if (!point.material || !face.material || point.material->elevation != face.material->elevation ||
+        point.components != face.components || point.geometry.size() != 1 || face.geometry.size() != 2)
+        return false;
+    const auto& p = point.geometry.front();
+    const auto& a = face.geometry.front();
+    const auto& b = face.geometry.back();
+    if (!onSegment(p,a,b)) return false;
+    // Every nondegenerate source simplex has a unique material preimage of p.
+    if (point.event.sources == face.event.sources) return true;
+    const unsigned axis = a[0] != b[0] ? 0 : 1;
+    const R u = (p[axis]-a[axis])/(b[axis]-a[axis]);
+    std::array<ExactPlanarPoint,2> incoming, on_face;
+    for (unsigned side = 0; side < 2; ++side) {
+        incoming[side] = point.material->departure[side][0];
+        const auto& edge = face.material->departure[side];
+        for (unsigned d = 0; d < 2; ++d)
+            on_face[side][d] = edge[0][d]+u*(edge[1][d]-edge[0][d]);
+    }
+    std::sort(incoming.begin(),incoming.end());
+    std::sort(on_face.begin(),on_face.end());
+    return incoming == on_face;
+}
+
 }
 
 PlanarMaterialContact resolveSimultaneousContacts(std::span<const SweptContactFinding> events)
@@ -255,12 +303,21 @@ PlanarMaterialContact resolveSimultaneousContacts(std::span<const SweptContactFi
         // a crossing at an endpoint of the very same face. A concurrent crossing
         // elsewhere, even in these same bodies, still needs a physical resolution.
         const bool covered = f.geometry.size() == 1 && std::ranges::any_of(events, [&](const auto& g) {
-            return g.event.positive_span && g.components == f.components && g.geometry.size() == 2 &&
-                onSegment(f.geometry.front(), g.geometry.front(), g.geometry.back());
+            return g.event.positive_span && sameMaterialPoint(f,g);
         });
         if (!covered && (!unresolved || precedes(f, *unresolved))) unresolved = &f;
     }
-    return (unresolved ? unresolved : span)->event;
+    if (unresolved) return unresolved->event;
+    auto result = span->event;
+    auto evidence = std::make_shared<PlanarMaterialContactEvidence>();
+    for (const auto& f : events)
+        if (f.event.positive_span && f.material) evidence->spans.push_back(*f.material);
+    const auto key=[](const auto& w){ return std::tie(w.sources,w.edges,w.elevation,w.location,w.departure); };
+    std::sort(evidence->spans.begin(),evidence->spans.end(),[&](const auto& a,const auto& b){return key(a)<key(b);});
+    evidence->spans.erase(std::unique(evidence->spans.begin(),evidence->spans.end(),
+        [&](const auto& a,const auto& b){return key(a)==key(b);}),evidence->spans.end());
+    result.evidence = std::move(evidence);
+    return result;
 }
 
 std::optional<SweptContactFinding> firstPlanarMaterialEdgeContact(
@@ -323,6 +380,27 @@ std::optional<SweptContactFinding> firstPlanarMaterialEdgeContact(
             if (!common.empty()) {
                 finding.geometry.push_back(*common.begin());
                 if (*common.rbegin() != *common.begin()) finding.geometry.push_back(*common.rbegin());
+                if (points[0] != points[1] && points[2] != points[3]) {
+                    auto& witness = finding.material.emplace();
+                    witness.sources = finding.event.sources;
+                    witness.elevation = a.elevation;
+                    witness.location = {finding.geometry.front(),finding.geometry.back()};
+                    const R step_origin = -R(leg_begin)/duration;
+                    for (unsigned side=0; side<2; ++side) {
+                        const unsigned first=2*side, last=first+1;
+                        const unsigned slot = a.source < b.source ? side : 1-side;
+                        witness.edges[slot] = side ? b.edge_id : a.edge_id;
+                        const unsigned axis = points[first][0]!=points[last][0] ? 0 : 1;
+                        for (unsigned j=0; j<2; ++j) {
+                            const R u=(witness.location[j][axis]-points[first][axis]) /
+                                (points[last][axis]-points[first][axis]);
+                            for (unsigned d=0; d<2; ++d) {
+                                const R left=paths[first][d](step_origin), right=paths[last][d](step_origin);
+                                witness.departure[slot][j][d]=left+u*(right-left);
+                            }
+                        }
+                    }
+                }
                 for (unsigned d = 0; d < 2; ++d) {
                     const auto& a = finding.geometry.front()[d];
                     const auto& b = finding.geometry.back()[d];
@@ -373,5 +451,75 @@ std::optional<SweptContactFinding> firstPlanarMaterialEdgeContact(
             for (unsigned j = i+1; j < 4; ++j)
                 for (const auto& p : predicates.order[i][j]) rootsOf(p);
     return first;
+}
+}
+
+
+namespace svmp::FE::interfaces {
+namespace {
+using R = boost::multiprecision::cpp_rational;
+using Interval = std::pair<R,R>;
+using MaterialSpanGroups = std::map<std::pair<std::vector<R>,Interval>,std::vector<std::size_t>>;
+
+MaterialSpanGroups materialSpans(const detail::PlanarMaterialContactEvidence& evidence)
+{
+    std::map<std::vector<R>,std::vector<std::pair<Interval,std::size_t>>> spans;
+    for (std::size_t index = 0; index < evidence.spans.size(); ++index) {
+        const auto& w = evidence.spans[index];
+        const auto& a=w.location[0];
+        const auto& b=w.location[1];
+        const unsigned d=a[0]!=b[0] ? 0 : 1;
+        if (a[d]>=b[d]) throw std::invalid_argument("invalid exact material contact segment");
+        const auto line = [&](const R& y0, const R& y1) -> std::array<R,2> {
+            const R slope=(y1-y0)/(b[d]-a[d]);
+            return {slope,y0-slope*a[d]};
+        };
+        const auto physical=line(a[1-d],b[1-d]);
+        std::vector<R> key{w.elevation,d,physical[0],physical[1]};
+        std::array<std::array<R,5>,2> sides;
+        for (unsigned i=0; i<2; ++i) {
+            const auto& old=w.departure[i];
+            const auto x=line(old[0][0],old[1][0]), y=line(old[0][1],old[1][1]);
+            sides[i]={R(w.edges[i]),x[0],x[1],y[0],y[1]};
+        }
+        std::sort(sides.begin(),sides.end());
+        for (const auto& side : sides) key.insert(key.end(),side.begin(),side.end());
+        spans[key].emplace_back(Interval{a[d],b[d]},index);
+    }
+    // Independent material encounters can share a clock or an entire line.
+    // Only overlapping or adjoining pieces on the same pair of material maps
+    // belong to one span, even when a refit changes its simplex numbering.
+    MaterialSpanGroups result;
+    for (auto& [key,parts] : spans) {
+        std::sort(parts.begin(),parts.end());
+        for (auto it = parts.begin(); it != parts.end();) {
+            auto [range,index] = *it++;
+            std::vector<std::size_t> members{index};
+            while (it != parts.end() && it->first.first <= range.second) {
+                range.second = std::max(range.second,it->first.second);
+                members.push_back(it++->second);
+            }
+            result.emplace(std::make_pair(key,range),std::move(members));
+        }
+    }
+    return result;
+}
+}
+
+std::optional<std::size_t> detail::PlanarMaterialContactEvidence::firstUnsupportedSpan(
+    const std::vector<bool>& joined) const
+{
+    for (const auto& [span,members] : materialSpans(*this))
+        if (std::ranges::none_of(members,[&](auto i) { return joined.at(i); }))
+            return members.front();
+    return {};
+}
+
+bool PlanarMaterialContact::sameMaterialEvent(const PlanarMaterialContact& other) const
+{
+    return positive_span && other.positive_span && time==other.time && step_elapsed==other.step_elapsed &&
+        evidence && other.evidence && !evidence->spans.empty() && !other.evidence->spans.empty() &&
+        std::ranges::equal(materialSpans(*evidence) | std::views::keys,
+                           materialSpans(*other.evidence) | std::views::keys);
 }
 }

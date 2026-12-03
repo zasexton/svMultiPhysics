@@ -1066,6 +1066,7 @@ struct StagePullback {
     Triangle image_in_parent, old_physical;
     std::optional<QuadraticMotion> motion;
     int publisher;
+    std::array<std::uint64_t,3> interface_edges;
 };
 
 constexpr unsigned all_chart_vertices = 7u;
@@ -1489,7 +1490,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
         field.material.push_back(piece.polygon);
         if (parent.owned)
             field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure, piece.source->motion,
-                                            piece.source->publisher});
+                                            piece.source->publisher,piece.source->data.interface_edges});
     }
     field.prepareDistanceQueries(dry.empty());
     LevelSetCellCutInput corners;
@@ -1583,6 +1584,77 @@ struct PlanarMaterialCut::Storage {
     std::vector<PlanarMaterialOverlap> registered_overlaps;
     std::vector<std::uint64_t> registered_interface_edges;
 };
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedContactTraces(
+    const PlanarMaterialCut& cut, const PlanarMaterialContactEvidence& evidence,
+    const assembly::IMeshAccess& mesh,
+    const std::function<std::array<GlobalIndex,3>(GlobalIndex,std::uint64_t)>& rows)
+{
+    (void)validateLayoutCharts(cut,mesh);
+    std::map<PlanarMaterialSourceId,std::vector<std::pair<std::size_t,unsigned>>> wanted;
+    for (std::size_t j=0; j<evidence.spans.size(); ++j)
+        for (unsigned side=0; side<2; ++side) wanted[evidence.spans[j].sources[side]].emplace_back(j,side);
+
+    std::vector<std::uint64_t> words;
+    const auto& geometry=*cut.geometry_;
+    for (const auto& [local,cell] : geometry.cells) {
+        if (!cell.owned) continue;
+        const auto parent=exactTriangle(cell.chart.coordinates);
+        for (const auto& [region,fans] : cell.trajectories) {
+            std::optional<std::size_t> previous;
+            for (const auto& fan : fans) {
+                if (previous==fan.polygon_index) continue;
+                previous=fan.polygon_index;
+                const auto& o=geometry.registered_overlaps.at(fan.overlap_index);
+                const auto it=wanted.find({o.source_parent_global_id,o.source_region,o.source_simplex});
+                if (it==wanted.end()) continue;
+                const auto& polygon=cell.material.at(fan.polygon_index);
+                const auto& chart=cell.stage_pullbacks.at(fan.polygon_index);
+                for (const auto& [j,side] : it->second) {
+                    const auto& w=evidence.spans[j];
+                    if (w.elevation!=cell.chart.coordinates[0][2]) continue;
+                    const Vertex a{w.location[0][0],w.location[0][1]}, b{w.location[1][0],w.location[1][1]};
+                    // Restrict the witness first to its original tagged simplex
+                    // edge, then to the boundary of its positive-area clipped polygon.
+                    for (unsigned k=0; k<3; ++k) {
+                        if (chart.interface_edges[k]!=w.edges[side]) continue;
+                        const auto c=affinePoint(parent,chart.image_in_parent[k]);
+                        const auto d=affinePoint(parent,chart.image_in_parent[(k+1)%3]);
+                        const auto original=sharedEdgeSpan(a,b,c,d);
+                        if (!original) continue;
+                        const auto tip=affinePoint(parent,chart.image_in_parent[(k+2)%3]);
+                        const bool left=orient(a,b,tip)>0;
+                        for (std::size_t n=0; n<polygon.size(); ++n) {
+                            const auto& u=polygon[n];
+                            const auto& v=polygon[(n+1)%polygon.size()];
+                            const auto x=affinePoint(parent,u), y=affinePoint(parent,v);
+                            const auto clipped=sharedEdgeSpan(a,b,x,y);
+                            if (!clipped) continue;
+                            const Rational lo=std::max(original->first,clipped->first);
+                            const Rational hi=std::min(original->last,clipped->last);
+                            if (lo>=hi) continue;
+                            const unsigned mask=parentFacetMask(u)&parentFacetMask(v);
+                            std::array<std::uint64_t,3> support{0,std::uint64_t(cell.chart.global),region};
+                            if (mask) {
+                                // Distinct parents must actually share the two
+                                // regional basis rows on this background facet.
+                                const unsigned facet=std::countr_zero(mask);
+                                const auto row=rows(cell.chart.global,region);
+                                const auto ids=std::minmax(row[facet],row[(facet+1)%3]);
+                                support={1,std::uint64_t(ids.first),std::uint64_t(ids.second)};
+                            }
+                            words.insert(words.end(),{j,side,left});
+                            words.insert(words.end(),support.begin(),support.end());
+                            appendPlanarRational(words,lo);
+                            appendPlanarRational(words,hi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return words;
+}
 
 std::string PlanarMaterialSourceId::description() const
 {
@@ -2721,7 +2793,7 @@ void detail::appendPlanarMaterialSweptEdges(const PlanarMaterialTriangle& t, Rea
     for (unsigned i = 0; i < 3; ++i) {
         if (!t.interface_edges[i]) continue;
         auto& e = edges.emplace_back(PlanarMaterialSweptEdge{{t.source_parent_global_id, t.source_region,
-            t.source_simplex}, {std::uint64_t(t.source_parent_global_id), t.source_region}, t.departure[i][2], {paths[i], paths[(i+1)%3]}, {}});
+            t.source_simplex}, {std::uint64_t(t.source_parent_global_id), t.source_region}, t.departure[i][2], {paths[i], paths[(i+1)%3]}, {}, t.interface_edges[i]});
         // A quadratic Bézier curve stays in its control hull at every time.
         for (unsigned d = 0; d < 2; ++d) {
             Rational lo = e.vertices[0][0][d], hi = lo;

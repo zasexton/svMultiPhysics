@@ -677,7 +677,7 @@ std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialC
                     if (!intersects(e.bounds, peers[r])) continue;
                     auto& words = send->words;
                     words.insert(words.end(), {Word(e.source.parent), e.source.region, Word(e.source.simplex),
-                        e.component[0], e.component[1], std::bit_cast<Word>(e.elevation)});
+                        e.component[0], e.component[1], std::bit_cast<Word>(e.elevation), e.edge_id});
                     for (Real x : e.bounds) words.push_back(std::bit_cast<Word>(x));
                     for (const auto& v : e.vertices)
                         for (const auto& coefficient : v)
@@ -696,13 +696,14 @@ std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialC
         collectivePreparation(comm,"decode incoming material sweeps", [&] {
             std::span<const Word> words = recv->words;
             while (!words.empty()) {
-                if (words.size()<10) throw std::invalid_argument("truncated material sweep");
+                if (words.size()<11) throw std::invalid_argument("truncated material sweep");
                 auto& e = edges.emplace_back();
                 e.source = {GlobalIndex(words[0]), words[1], LocalIndex(words[2])};
                 e.component = {words[3], words[4]};
                 e.elevation = std::bit_cast<Real>(words[5]);
-                for (unsigned i = 0; i < 4; ++i) e.bounds[i] = std::bit_cast<Real>(words[6+i]);
-                words = words.subspan(10);
+                e.edge_id = words[6];
+                for (unsigned i = 0; i < 4; ++i) e.bounds[i] = std::bit_cast<Real>(words[7+i]);
+                words = words.subspan(11);
                 for (auto& v : e.vertices)
                     for (auto& coefficient : v)
                         for (auto& x : coefficient) x = interfaces::detail::readPlanarRational(words);
@@ -760,34 +761,84 @@ std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialC
 
 bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact& contact,
     const interfaces::PlanarMaterialCut& cut, const dofs::PlanarMaterialP1Layout& layout,
-    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm)
+    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm, interfaces::PlanarMaterialContact* failure)
 {
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    if (failure) *failure=contact;
+    bool valid=false;
+    collectivePreparation(comm,"validate material contact producer",[&] {
+        valid=contact.positive_span && contact.evidence && !contact.evidence->spans.empty() && layout.matchesCut(cut);
+        try { cut.validateRegisteredOverlaps(); }
+        catch (const std::invalid_argument&) { valid=false; }
+    });
+    if (collectiveAnyTrue(!valid,comm)) return false;
+    if (comm.isParallel()) {
+        std::vector<std::uint64_t> requested;
+        collectivePreparation(comm,"identify all requested contact traces",[&] {
+            for (const auto& w : contact.evidence->spans) {
+                for (const auto& id : w.sources)
+                    requested.insert(requested.end(),{std::uint64_t(id.parent),id.region,std::uint64_t(id.simplex)});
+                requested.insert(requested.end(),{w.edges[0],w.edges[1],std::bit_cast<std::uint64_t>(w.elevation)});
+                const auto append_points = [&](const auto& points) {
+                    for (const auto& point : points)
+                        for (const auto& x : point) interfaces::detail::appendPlanarRational(requested,x);
+                };
+                append_points(w.location);
+                for (const auto& side : w.departure) append_points(side);
+            }
+        });
+        if (!collectiveCanonicalWordsAgree(requested,comm,"material contact witnesses")) return false;
+    }
     std::vector<std::uint64_t> local;
-    collectivePreparation(comm, "trace contacting source charts to receiving fields", [&] {
-        const auto components = layout.componentRows();
-        std::set<std::pair<std::size_t, GlobalIndex>> seen;
-        for (const auto& overlap : cut.overlaps) {
-            const interfaces::PlanarMaterialSourceId id{overlap.source_parent_global_id, overlap.source_region,
-                                                       overlap.source_simplex};
-            for (std::size_t i = 0; i < 2; ++i) {
-                if (id != contact.sources[i]) continue;
-                const auto& rows = layout.volumeRows(mesh.getCellGlobalId(overlap.target_parent), overlap.target_region);
-                seen.emplace(i, components.at(rows[0]));
+    collectivePreparation(comm, "clip each material contact to its registered receiving charts", [&] {
+        local=Builder::ownedContactTraces(cut,*contact.evidence,mesh,
+            [&](auto parent,auto region){ return layout.volumeRows(parent,region); });
+    });
+    const auto traces=collectiveGatherWords(local,comm,"verify both wet sides of each material contact");
+    bool result=false;
+    collectivePreparation(comm,"intersect wet contact traces on common receiving supports",[&] {
+        using R=interfaces::detail::PlanarRational;
+        using Intervals=std::vector<std::pair<R,R>>;
+        using Key=std::array<std::uint64_t,5>; // witness, wet orientation for side 0, support triple
+        std::map<Key,std::array<Intervals,2>> groups;
+        std::vector<bool> joined(contact.evidence->spans.size());
+        std::span<const std::uint64_t> words=traces;
+        while (!words.empty()) {
+            if (words.size()<6 || words[0]>=joined.size() || words[1]>1 || words[2]>1)
+                throw std::invalid_argument("invalid received contact trace");
+            const auto side=words[1];
+            const Key key{words[0],words[2]^side,words[3],words[4],words[5]};
+            words=words.subspan(6);
+            const R lo=interfaces::detail::readPlanarRational(words), hi=interfaces::detail::readPlanarRational(words);
+            groups[key][side].emplace_back(lo,hi);
+        }
+        for (auto& [key,sides] : groups) {
+            for (auto& intervals : sides) std::sort(intervals.begin(),intervals.end());
+            auto a=sides[0].begin(), b=sides[1].begin();
+            while (a!=sides[0].end() && b!=sides[1].end()) {
+                if (std::max(a->first,b->first)<std::min(a->second,b->second)) {
+                    joined[key[0]]=true;
+                    break;
+                }
+                if (a->second<b->second) ++a;
+                else ++b;
             }
         }
-        for (const auto& [i, component] : seen) local.insert(local.end(), {i, std::uint64_t(component)});
-    });
-    const auto words = collectiveGatherWords(local, comm,"verify material contact in the receiving support");
-    bool joined = false;
-    collectivePreparation(comm, "match incoming contact supports", [&] {
-        std::map<std::uint64_t, unsigned> sources;
-        for (std::size_t i = 0; i < words.size(); i += 2) {
-            auto& mask = sources[words[i+1]];
-            mask |= 1u << words[i];
-            joined |= mask == 3u;
+        const auto missing=contact.evidence->firstUnsupportedSpan(joined);
+        result=!missing;
+        if (!result && failure) {
+            const auto& w=contact.evidence->spans[*missing];
+            failure->sources=w.sources;
+            for (unsigned d=0; d<2; ++d) {
+                const auto& a=w.location[0][d];
+                const auto& b=w.location[1][d];
+                constexpr auto inf=std::numeric_limits<Real>::infinity();
+                failure->bounds[d]=std::nextafter(Real(std::min(a,b)),-inf);
+                failure->bounds[d+2]=std::nextafter(Real(std::max(a,b)),inf);
+            }
         }
     });
-    return joined;
+    return result;
 }
 
 interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutInterfaceDomainRequest request,
