@@ -1117,6 +1117,7 @@ public:
         , row_map_(&row_map)
         , row_offset_(row_offset)
         , explicit_row_owner_(std::move(explicit_row_owner))
+        , keeps_selected_rows_(base.insertionCapabilities().keeps_selected_unowned_rows)
     {
     }
 
@@ -1609,6 +1610,9 @@ public:
 private:
     [[nodiscard]] bool isOwnedRow(GlobalIndex global_row) const noexcept
     {
+        if (keeps_selected_rows_ && base_->keepsUnownedRow(global_row)) {
+            return true;
+        }
         if (explicit_row_owner_) {
             const int owner = explicit_row_owner_(global_row);
             if (owner >= 0) {
@@ -1629,6 +1633,7 @@ private:
     const dofs::DofMap* row_map_{nullptr};
     GlobalIndex row_offset_{0};
     std::function<int(GlobalIndex)> explicit_row_owner_{};
+    bool keeps_selected_rows_{false};
 
     std::vector<GlobalIndex> owned_rows_;
     std::vector<Real> owned_values_;
