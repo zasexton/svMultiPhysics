@@ -1217,6 +1217,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/DiagnosticRegistry.cpp
     Systems/FieldBinding.cpp
     Systems/FieldRegistry.cpp
+    Systems/FieldStateRecords.cpp
     Systems/GeometryTransaction.cpp
     Systems/GlobalKernelStateProvider.cpp
     Systems/GlobalRowKernel.cpp
@@ -3047,6 +3048,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/Systems/test_CutIntegrationInfrastructure.cpp
 		                Tests/Unit/Systems/test_BoundaryDistanceService.cpp
 		                Tests/Unit/Systems/test_FieldRegistry.cpp
+		                Tests/Unit/Systems/test_FieldStateRecords.cpp
 		                Tests/Unit/Systems/test_BoundedUpdatePolicy.cpp
 		                Tests/Unit/Systems/test_PairedExchange.cpp
 		                Tests/Unit/Systems/test_StateAdmissibility.cpp
