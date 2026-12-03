@@ -2327,7 +2327,7 @@ struct RankRun {
 /// initialization), 10 generalized-alpha steps of 1e-2 on the N x N square:
 /// partitioned over MPI_COMM_WORLD (FSILS, gathered direct solve) or serial
 /// on MPI_COMM_SELF (Eigen, direct).
-RankRun runOnRanks(int n, bool partitioned)
+RankRun runOnRanks(int n, bool partitioned, bool condensed = false)
 {
     using namespace FE::backends;
     std::vector<real_t> coordinates;
@@ -2418,6 +2418,11 @@ RankRun runOnRanks(int n, bool partitioned)
         auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
         auto velocity = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
         ns::IncompressibleNavierStokesVMSModule(velocity, p1, std::move(options)).registerOn(system);
+        if (condensed) {
+            // The subscale eliminated cell by cell in the Newton solves
+            // (FE/Systems/CellLocalCondensation.h).
+            system.condenseCellLocalFields("equations", {system.findFieldByName("u_subscale")});
+        }
     }
     int rank = 0, size = 1;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -2615,6 +2620,59 @@ TEST(NavierStokesVMSManufacturedMPI, DynamicSubgridScalesDoNotDependOnTheRankCou
     for (const double difference : worst) {
         EXPECT_LE(difference, 1e-9);
     }
+}
+
+// F4 on the production path: the DynamicASGS subscale condensed, TimeLoop and
+// Newton with FSILS on the partitioned mesh at the ranks of mpiexec, against
+// the serial monolithic run (the reference) and the serial condensed run:
+// identical Newton iterations and acceptance; fields within the band of the
+// problem's own round-off sensitivity (P4-F-8R; 1e-9 here, as gate (g)).
+TEST(NavierStokesVMSManufacturedMPI, DynamicSubgridScalesCondensedDoNotDependOnTheRankCount)
+{
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (initialized == 0) {
+        GTEST_SKIP() << "Run this test under mpiexec.";
+    }
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    constexpr int n = 8;
+    const auto distributed = runOnRanks(n, /*partitioned=*/true, /*condensed=*/true);
+    const auto serial = runOnRanks(n, /*partitioned=*/false, /*condensed=*/false);
+    const auto serial_condensed = runOnRanks(n, /*partitioned=*/false, /*condensed=*/true);
+    const auto compare = [&](const RankRun& a, const RankRun& b, const char* label) {
+        EXPECT_EQ(a.newton, b.newton) << label;
+        EXPECT_EQ(a.rejected, b.rejected) << label;
+        EXPECT_EQ(a.fields.size(), b.fields.size()) << label;
+        std::array<double, 3> scale{}, worst{};
+        for (const auto& [key, value] : b.fields) {
+            scale[static_cast<std::size_t>(std::get<1>(key))] =
+                std::max(scale[static_cast<std::size_t>(std::get<1>(key))], std::abs(value));
+        }
+        for (const auto& [key, value] : b.fields) {
+            const auto it = a.fields.find(key);
+            if (it == a.fields.end()) {
+                ADD_FAILURE() << label << ": missing entity " << std::get<0>(key) << " field " << std::get<1>(key);
+                continue;
+            }
+            const auto f = static_cast<std::size_t>(std::get<1>(key));
+            worst[f] = std::max(worst[f], std::abs(it->second - value) / scale[f]);
+        }
+        if (rank == 0) {
+            std::cout << std::setprecision(3) << "[condensed ranks] ranks=" << size << " " << label << " newton:";
+            for (const int k : a.newton) std::cout << ' ' << k;
+            std::cout << " (reference:";
+            for (const int k : b.newton) std::cout << ' ' << k;
+            std::cout << ") rejected=" << a.rejected << " | max relative difference u=" << worst[0]
+                      << " p=" << worst[1] << " z=" << worst[2] << '\n';
+        }
+        for (const double difference : worst) {
+            EXPECT_LE(difference, 1e-9) << label;
+        }
+    };
+    compare(distributed, serial, "distributed condensed vs serial monolithic");
+    compare(serial_condensed, serial, "serial condensed vs serial monolithic");
 }
 #endif
 

@@ -55,6 +55,7 @@
 #include "TimeStepping/TimeLoop.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 
+#include <chrono>
 #include <iomanip>
 #include <iostream>
 
@@ -475,7 +476,7 @@ struct SaddleModel {
 };
 
 SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
-                        const systems::SetupOptions& setup)
+                        const systems::SetupOptions& setup, bool condensed = false)
 {
     SaddleModel m;
     m.sys = std::make_unique<systems::FESystem>(mesh);
@@ -509,6 +510,11 @@ SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
     sys.addOperator("op");
     (void)systems::installFormulation(sys, "op", {m.u, m.p, m.z}, residual, compiledInstall());
     ts::declareOverlappingFields(sys, "op", m.u, m.z, compiledInstall());
+    if (condensed) {
+        // The subscale eliminated cell by cell in the Newton solves
+        // (Systems/CellLocalCondensation.h).
+        sys.condenseCellLocalFields("op", {m.z});
+    }
 
     // Zero values of u on the boundary vertices, p fixed at the origin
     // (vertex gid 0): rank-count independent constraints.
@@ -542,11 +548,12 @@ SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
     return m;
 }
 
-Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_loop)
+Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_loop, bool condensed = false,
+              int cells = 6, double* run_seconds = nullptr)
 {
     Run out;
-    auto mesh = buildMesh(squareTri3(6), partitioned);
-    auto m = buildSaddle(mesh, partitioned, setup);
+    auto mesh = buildMesh(squareTri3(cells), partitioned);
+    auto m = buildSaddle(mesh, partitioned, setup, condensed);
     auto& sys = *m.sys;
     const auto n = sys.dofHandler().getNumDofs();
     out.interpreted = interpretedCellTerms(sys, "op");
@@ -605,7 +612,13 @@ Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_lo
         ++out.rejected;
     };
     try {
+        MPI_Barrier(partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF);
+        const auto t_start = std::chrono::steady_clock::now();
         const auto report = ts::TimeLoop(loop).run(transient, *factory, *linear, history, callbacks);
+        MPI_Barrier(partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF);
+        if (run_seconds != nullptr) {
+            *run_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        }
         out.success = report.success;
         out.message = report.message;
     } catch (const std::exception& e) {
@@ -647,6 +660,36 @@ TEST(CellLocalFieldDistributedLayoutMPI, SaddlePointSubscaleClosureDoesNotDepend
     EXPECT_EQ(distributed.constrained, 49);
     expectSameStart(distributed, serial, "saddle start");
     expectSameRun(distributed, serial, 1e-10, "saddle GA");
+}
+
+// The production path with the subscale condensed: TimeLoop and Newton with
+// FSILS on the partitioned mesh (the condensed Newton matrix on its own
+// pattern, ghost-cell residuals exchanged point to point) against the serial
+// monolithic run (the reference) and the serial condensed run.
+TEST(CellLocalFieldDistributedLayoutMPI, CondensedSaddlePointClosureDoesNotDependOnTheRankCount)
+{
+    const auto distributed = runSaddle(/*partitioned=*/true, setupOptions(true), /*time_loop=*/true, /*condensed=*/true);
+    const auto serial = runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true);
+    const auto serial_condensed =
+        runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true, /*condensed=*/true);
+    expectSameRun(distributed, serial, 1e-10, "condensed saddle GA vs serial monolithic");
+    expectSameRun(serial_condensed, serial, 1e-10, "serial condensed saddle GA vs serial monolithic");
+}
+
+// The cost of the production path with FSILS, condensed against monolithic:
+// the saddle-point closure on a Tri3 24 x 24 grid, 10 generalized-alpha steps
+// (the time loop only), at the ranks of mpiexec.  Measurement (run on demand).
+TEST(CellLocalFieldDistributedLayoutMPI, DISABLED_CondensedSaddlePointClosureCost)
+{
+    double t_mono = 0.0;
+    double t_cond = 0.0;
+    const auto mono = runSaddle(/*partitioned=*/true, setupOptions(true), true, /*condensed=*/false, 24, &t_mono);
+    const auto cond = runSaddle(/*partitioned=*/true, setupOptions(true), true, /*condensed=*/true, 24, &t_cond);
+    expectSameRun(cond, mono, 1e-9, "condensed vs monolithic, Tri3 24 x 24, FSILS");
+    if (worldRank() == 0) {
+        std::cout << "[condensed-cost] FSILS ranks=" << worldSize() << " Tri3 24x24 10 GA steps: time loop monolithic "
+                  << t_mono << " s, condensed " << t_cond << " s (ratio " << t_cond / t_mono << ")\n";
+    }
 }
 
 TEST(CellLocalFieldDistributedLayoutMPI, OverlapStartDoesNotDependOnTheDofNumbering)
