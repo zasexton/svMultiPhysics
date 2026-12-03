@@ -221,6 +221,11 @@ buildUnstagedFreeSurfaceEnergyAttemptMetadata(
     double dt,
     const FreeSurfaceAcceptedEnergyGroup& before);
 
+svmp::FE::systems::EnergyBalanceAttemptMetadata
+buildUnstagedFreeSurfaceEnergyAttemptMetadata(
+    std::uint64_t transaction_id, std::uint64_t prospective_step, std::uint64_t attempt,
+    double time_before, double dt, const FreeSurfaceAcceptedEnergyGroup& before, double time_after);
+
 svmp::FE::systems::EnergyBalanceRejectionReason
 freeSurfaceEnergyRejectionReasonForStepReject(
     svmp::FE::timestepping::StepRejectReason reason);

@@ -171,6 +171,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         ts::TimeLoopCallbacks observers;
         observers.on_step_start = [&](const auto& h) {
             ++starts; EXPECT_EQ(h.time(), start); EXPECT_EQ(h.dt(), interval); EXPECT_EQ(h.dtPrev(), start);
+            EXPECT_EQ(h.attemptEndTime(), end);
         };
         observers.on_before_physics_solve = [&](auto&, double solve_time, double attempted_dt) {
             EXPECT_EQ(solve_time, end); EXPECT_EQ(attempted_dt, interval);
@@ -182,8 +183,18 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         };
         observers.on_step_accepted = [&](auto& h) { ++accepted; EXPECT_EQ(h.time(), end); EXPECT_EQ(h.dtPrev(), interval); };
         observers.on_step_completed = [&](const auto& h, const auto&) { ++completed; EXPECT_EQ(h.time(), end); };
+        observers.on_step_candidate_ready = [&](auto& pending, const auto&) -> std::optional<ts::StepRejectReason> {
+            EXPECT_EQ(pending.time(), start);
+            EXPECT_EQ(pending.attemptEndTime(), end);
+            return {};
+        };
+        const auto balances = [&](int, std::span<const flow::PlanarMaterialFlowIntervalBalance> stages) {
+            ASSERT_FALSE(stages.empty());
+            EXPECT_EQ(stages.front().start_time, start);
+            EXPECT_EQ(stages.back().end_time, end);
+        };
         const auto report = flow::runPlanarMaterialFlow(transient, *service, input, initial_solvers.factory,
-            initial_solvers.linear, options, 8, 1.e-10, make_solvers, refresh, observers);
+            initial_solvers.linear, options, 8, 1.e-10, make_solvers, refresh, observers, {}, balances);
         EXPECT_TRUE(report.success) << report.message;
         EXPECT_EQ(accepted, 1); EXPECT_EQ(completed, 1); EXPECT_EQ(input.time(), end);
         return;

@@ -2514,6 +2514,11 @@ TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfigured
   EXPECT_EQ(restore(), full);
   std::ofstream(destination, std::ios::binary) << header;
   EXPECT_EQ(restore(), two_rows);
+  const auto legacy_prefix = application::core::retainMaterialScalarHistory(destination, scalar_state, prefix, .5, comm);
+  ASSERT_TRUE(legacy_prefix.bytes);
+  EXPECT_EQ(*legacy_prefix.bytes, two_rows);
+  EXPECT_EQ(legacy_prefix.endpoint.step, 2);
+  EXPECT_EQ(legacy_prefix.endpoint.time, .25);
 
   state.output_directory = temp / "deep" / "first";
   application::core::writePlanarMaterialRestart(prefix, true, state, comm);
@@ -2566,6 +2571,40 @@ TEST(OpenVesselExamples,
   ASSERT_TRUE(previous.policy);
   EXPECT_FALSE(previous.policy->budget_origin);
   EXPECT_EQ(previous.policy->nominal_dt, s.policy->nominal_dt);
+
+  constexpr double h = 1./64;
+  const std::string recorded = header + "1,0.015625,2.000\n2,0.03125,3.2500\n";
+  s.accepted_step = 2;
+  s.policy->accepted_time = 2*h;
+  s.scalar_history = recorded;
+  for (const bool v5 : {false, true}) {
+    if (v5) s.policy->budget_origin = PlanarMaterialScheduleOrigin{0, 0};
+    writePlanarMaterialRestart(prefix, true, s, {});
+    const auto parent = readPlanarMaterialRestart(prefix, {});
+    // V4 and V5 hold the accepted writer prefix without a separate cutoff.
+    ASSERT_FALSE(parent.scalar_endpoint);
+    const auto inherited = retainMaterialScalarHistory(csv, parent, prefix, 2*h, {});
+    EXPECT_EQ(inherited.endpoint.step, 2);
+    EXPECT_EQ(inherited.endpoint.time, 2*h);
+    EXPECT_EQ(inherited.bytes, s.scalar_history);
+    for (const double time : {3*h, 4*h}) {
+      auto off = parent;
+      off.accepted_step = 3;
+      off.policy->accepted_time = time;
+      off.policy->budget_origin = PlanarMaterialScheduleOrigin{2, 2*h};
+      off.scalar_endpoint = inherited.endpoint;
+      off.scalar_history = inherited.bytes;
+      std::ofstream(csv, std::ios::binary) << recorded << "3,0.046875,999.25\n4,0.0625,-28\n";
+      writePlanarMaterialRestart(temp/"disabled", true, off, {});
+      auto resumed = readPlanarMaterialRestart(temp/"disabled", {});
+      ASSERT_TRUE(resumed.scalar_endpoint);
+      EXPECT_EQ(resumed.scalar_endpoint->step, 2);
+      EXPECT_EQ(restoreMaterialScalarHistory(csv, header, resumed, temp/"disabled", time, {}, new_segment), recorded);
+      EXPECT_FALSE(new_segment);
+      resumed.scalar_endpoint->time = h;
+      EXPECT_THROW(writePlanarMaterialRestart(temp/"disabled", true, resumed, {}), std::invalid_argument);
+    }
+  }
 }
 
 TEST(OpenVesselExamples,

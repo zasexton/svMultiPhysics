@@ -554,7 +554,7 @@ void EnergyParticipant::requireStagedResidualWorkForAcceptance(
         static_cast<std::uint64_t>(
             residual_work_stage.attempt_index + 1) !=
             step_acceptance_attempt ||
-        residual_work_stage.time != h.time() + h.dt() ||
+        residual_work_stage.time != h.attemptEndTime() ||
         residual_work_stage.dt != h.dt() ||
         residual_work_stage.algebraic_state_revision == 0u) {
       throw std::logic_error(
@@ -1572,7 +1572,8 @@ void EnergyParticipant::recordRejectedAttempt(
             free_surface_energy_attempt,
             h.time(),
             h.dt(),
-            before);
+            before,
+            h.attemptEndTime());
     const auto transaction_id = metadata.transaction_id;
     free_surface_energy_ledger.beginAttempt(
         std::move(metadata));

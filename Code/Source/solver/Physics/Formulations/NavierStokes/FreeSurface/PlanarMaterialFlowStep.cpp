@@ -145,6 +145,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
     const Real start_time = committed.time();
     const Real dt = requested.dt;
+    const Real end_time = run ? requested.t_end : start_time + dt;
     const bool generalized_alpha = requested.scheme == ts::SchemeKind::GeneralizedAlpha;
     Real stage_elapsed = dt, gamma_dt = dt;
     prepareCollectively(comm, "prepare material fluid time step", [&] {
@@ -199,7 +200,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     auto trial_velocity = initial_velocity;
     auto options = requested;
     options.t0 = committed.time();
-    options.t_end = committed.time() + dt;
+    options.t_end = end_time;
     options.max_steps = 1;
     options.step_controller = run ? run->policy : nullptr;
     const auto make_solvers = [&] {
@@ -358,7 +359,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     auto cut = stage_images(*arriving, continuation);
                     if (run && run->balances) endpoint_motion = std::move(continuation);
                     auto endpoint = install(*cut, dt - stage_elapsed, pending);
-                    system.updateConstraints(start_time + dt, dt);
+                    system.updateConstraints(end_time, dt);
                     auto backend = make_solvers();
                     auto history = restorePlanarMaterialFlowHistory(endpoint_fields, *stage.layout,
                         *endpoint.layout, *cut, system, *backend.factory, 3, density);
@@ -368,6 +369,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     result.material = std::move(cut);
                     result.map_elapsed = dt - stage_elapsed;
                     result.solvers = std::move(backend);
+                    history.setAttemptInterval(dt, end_time);
                     transferred.emplace(std::move(history));
                 } catch (...) {
                     restore_stage();
@@ -407,12 +409,13 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     const auto& first = transferred ? measured_stage_velocity : endpoint;
                     const auto from_source = [&](auto row, auto d) { return saved.velocity(row, d); };
                     const auto from_first = [&](auto row, auto d) { return first.at(2 * row + d); };
-                    balances.push_back(measurePlanarMaterialFlowInterval(start_time, start_time + stage_elapsed,
+                    const auto first_end = stage_elapsed == dt ? end_time : start_time + stage_elapsed;
+                    balances.push_back(measurePlanarMaterialFlowInterval(start_time, first_end,
                         stage_elapsed, fluid->density, *source, source_layout, *arriving, *stage.layout,
                         trial, mesh, from_source, from_first, comm));
                     if (transferred) {
                         const auto at_end = [&](auto row, auto d) { return endpoint.at(2 * row + d); };
-                        balances.push_back(measurePlanarMaterialFlowInterval(start_time + stage_elapsed, start_time + dt,
+                        balances.push_back(measurePlanarMaterialFlowInterval(first_end, end_time,
                             dt - stage_elapsed, fluid->density, *arriving, *stage.layout, *result.material, *result.layout,
                             endpoint_motion, mesh, from_first, at_end, comm));
                     }
@@ -578,12 +581,13 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             const auto remaining = schedule.t_end - committed.time();
             // Use the terminal interval in the solve itself so the stage, accepted
             // histories, scalar outputs and checkpoint all observe the same epoch.
-            if (schedule.adjust_last_step && (remaining <= dt * (1 + schedule.last_step_absorb_fraction) ||
+            const bool terminal = schedule.adjust_last_step && (remaining <= dt * (1 + schedule.last_step_absorb_fraction) ||
                                               committed.time() + dt + time_tol >= schedule.t_end) &&
-                (report.steps_taken || initial_step_ceiling <= 0 || remaining <= initial_step_ceiling))
-                dt = remaining;
+                (report.steps_taken || initial_step_ceiling <= 0 || remaining <= initial_step_ceiling);
+            if (terminal) dt = remaining;
             auto options = schedule;
             options.dt = dt;
+            options.t_end = terminal ? schedule.t_end : committed.time() + dt;
             auto policy = schedule.step_controller
                 ? std::make_shared<PhysicalAttempt>(schedule, physical_step, attempt) : nullptr;
             std::vector<PlanarMaterialFlowIntervalBalance> balances;
@@ -597,6 +601,13 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 step = advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
                                        make_solvers, refresh, &run);
             } catch (const RejectedMaterialImage& conflict) {
+                // Notify on the restored host using the interval chosen before geometry preparation.
+                struct RestoreAcceptedInterval {
+                    ts::TimeHistory& history;
+                    Real dt, end_time;
+                    ~RestoreAcceptedInterval() { history.setAttemptInterval(dt, end_time); }
+                } restore_interval{committed, committed.dt(), committed.attemptEndTime()};
+                committed.setAttemptInterval(dt, options.t_end);
                 constexpr auto reason = ts::StepRejectReason::CutTopologyChanged;
                 prepareCollectively(comm, "observe rejected material image", [&] {
                     if (observers.on_step_rejected) observers.on_step_rejected(committed, reason, conflict.newton);
