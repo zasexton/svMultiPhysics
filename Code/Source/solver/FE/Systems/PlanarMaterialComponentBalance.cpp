@@ -4,11 +4,10 @@
 #include "Systems/PlanarMaterialComponentBalance.h"
 
 #include "Assembly/Assembler.h"
-#include "Interfaces/detail/PlanarMaterialBalanceGeometry.h"
+#include "Interfaces/detail/PlanarMaterialIntegralSum.h"
 
 #include <bit>
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 
 namespace svmp::FE::systems
@@ -40,39 +39,17 @@ struct Key {
 };
 using Records = std::map<Key, Contribution>;
 
-Real representable(const Rational& value)
+using IntegralSum = interfaces::detail::PlanarMaterialIntegralSum;
+using MomentSums = std::array<IntegralSum, 3>;
+
+void accumulate(MomentSums& sums, const Moment& part)
 {
-    if (value == 0) return 0;
-    auto result = static_cast<Real>(value);
-    if (std::abs(result) <= std::numeric_limits<Real>::min()) {
-        // Rounding to a full significand and then scaling into the subnormal
-        // range can round twice. Divide directly in units of the least Real.
-        constexpr int shift = std::numeric_limits<Real>::digits - std::numeric_limits<Real>::min_exponent;
-        boost::multiprecision::cpp_int magnitude = abs(numerator(value));
-        magnitude <<= shift;
-        const auto divisor = denominator(value);
-        boost::multiprecision::cpp_int units, remainder;
-        divide_qr(magnitude, divisor, units, remainder);
-        remainder <<= 1;
-        const int midpoint = remainder.compare(divisor);
-        if (midpoint > 0 || (midpoint == 0 && bit_test(units, 0))) ++units;
-        result = std::ldexp(units.convert_to<Real>(), -shift);
-        if (value < 0) result = -result;
-    }
-    if (!std::isfinite(result) || result == 0)
-        throw std::range_error("unrepresentable planar component balance integral");
-    return result;
+    for (std::size_t i = 0; i < sums.size(); ++i) sums[i].add(part[i]);
 }
 
-PlanarMaterialMoments result(const Moment& m)
+PlanarMaterialMoments result(const MomentSums& m)
 {
-    return {representable(m[0]), {representable(m[1]), representable(m[2])}};
-}
-
-PlanarMaterialMoments difference(Moment whole, const Moment& covered)
-{
-    for (std::size_t i = 0; i < whole.size(); ++i) whole[i] -= covered[i];
-    return result(whole);
+    return {m[0].value(), {m[1].value(), m[2].value()}};
 }
 
 void measureRegions(Records& records, Kind kind, const Cut& cut, const Layout& layout,
@@ -172,52 +149,68 @@ PlanarMaterialComponentBalance combine(const Records& records, const Layout& sou
     PlanarMaterialComponentBalance ledger;
     ledger.source_component_for_row = source.componentRows();
     ledger.target_component_for_row = target.componentRows();
+    struct TransferSums {
+        MomentSums old, now;
+        IntegralSum area_change;
+    };
     struct SourceSums {
-        Moment accepted{};
-        Contribution full, covered;
+        MomentSums accepted, outside_old, outside_now;
+        TransferSums full;
     };
     std::map<GlobalIndex, SourceSums> sources;
-    std::map<GlobalIndex, Moment> targets;
-    std::map<std::pair<GlobalIndex, GlobalIndex>, Contribution> transfers;
+    std::map<GlobalIndex, MomentSums> targets;
+    std::map<std::pair<GlobalIndex, GlobalIndex>, TransferSums> transfers;
+    std::map<ChartId, Contribution> outside;
     for (const auto& [k, v] : records) {
         if (k.kind == Kind::TargetRegion) {
-            addMoments(targets[component(target, ledger.target_component_for_row, k.chart.parent, k.chart.region)], v.old);
+            accumulate(targets[component(target, ledger.target_component_for_row, k.chart.parent, k.chart.region)], v.old);
             continue;
         }
         const auto from = component(source, ledger.source_component_for_row, k.chart.parent, k.chart.region);
         auto& sums = sources[from];
         if (k.kind == Kind::SourceRegion) {
-            addMoments(sums.accepted, v.old);
+            accumulate(sums.accepted, v.old);
         } else if (k.kind == Kind::Chart) {
-            addMoments(sums.full.old, v.old);
-            addMoments(sums.full.now, v.now);
-            sums.full.area_change += v.area_change;
+            accumulate(sums.full.old, v.old);
+            accumulate(sums.full.now, v.now);
+            sums.full.area_change.add(v.area_change);
+            outside.emplace(k.chart, v);
         } else {
             const auto to = component(target, ledger.target_component_for_row, k.target_parent, k.target_region);
             auto& pair = transfers[{from, to}];
-            addMoments(pair.old, v.old);
-            addMoments(pair.now, v.now);
-            addMoments(sums.covered.old, v.old);
-            addMoments(sums.covered.now, v.now);
+            accumulate(pair.old, v.old);
+            accumulate(pair.now, v.now);
+            // Resolve exact cancellations in each source chart before combining
+            // unrelated charts. Interior charts have zero exterior residual.
+            auto& residual = outside.at(k.chart);
+            for (std::size_t i = 0; i < v.old.size(); ++i) {
+                residual.old[i] -= v.old[i];
+                residual.now[i] -= v.now[i];
+            }
             // An affine spatial chart has uniform area stretch at every time. Use
             // the old area fraction of these material labels for its rate integral.
             const auto& chart = records.at({Kind::Chart, k.chart});
-            pair.area_change += (v.old[0] / chart.old[0]) * chart.area_change;
+            pair.area_change.add((v.old[0] / chart.old[0]) * chart.area_change);
         }
+    }
+    for (const auto& [chart, residual] : outside) {
+        auto& s = sources.at(component(source, ledger.source_component_for_row, chart.parent, chart.region));
+        accumulate(s.outside_old, residual.old);
+        accumulate(s.outside_now, residual.now);
     }
     for (const auto& [id, s] : sources)
         ledger.sources.emplace(id, PlanarMaterialSourceBalance{result(s.accepted), result(s.full.old),
-            result(s.full.now), difference(s.full.old, s.covered.old), difference(s.full.now, s.covered.now),
-            representable(s.full.area_change)});
+            result(s.full.now), result(s.outside_old), result(s.outside_now),
+            s.full.area_change.value()});
     for (const auto& [id, m] : targets) ledger.targets.emplace(id, result(m));
     for (const auto& [ids, p] : transfers)
         ledger.transfers.emplace(ids, PlanarMaterialComponentTransfer{result(p.old), result(p.now),
-                                                                      representable(p.area_change)});
+                                                                      p.area_change.value()});
     return ledger;
 }
 
 using ComponentPair = std::pair<GlobalIndex, GlobalIndex>;
-using FieldSums = std::map<ComponentPair, std::vector<std::array<Rational, 2>>>;
+using FieldSums = std::map<ComponentPair, std::vector<std::array<IntegralSum, 2>>>;
 
 // Each triple is the constant, x and y coefficient in physical coordinates.
 // The source and receiving owners may store a parent in different corner orders.
@@ -275,9 +268,10 @@ FieldSums integrateOwnedFields(const Records& records, const PlanarMaterialCompo
                                      component(target, geometry.target_component_for_row, key.target_parent, key.target_region)};
             auto& total = sums.try_emplace(pair, fields.channels).first->second;
             const auto& moment = side == 0 ? record.old : record.now;
-            for (std::size_t c = 0; c < fields.channels; ++c)
-                for (std::size_t i = 0; i < moment.size(); ++i)
-                    total[c][side] += found->second[c][i] * moment[i];
+            for (std::size_t c = 0; c < fields.channels; ++c) {
+                const auto& a = found->second[c];
+                total[c][side].add(a[0] * moment[0] + a[1] * moment[1] + a[2] * moment[2]);
+            }
         }
     };
     integrate(0, source, source_mesh, fields.source);
@@ -291,7 +285,7 @@ Words packFieldSums(const FieldSums& sums)
     for (const auto& [ids, channels] : sums) {
         words.insert(words.end(), {static_cast<std::uint64_t>(ids.first), static_cast<std::uint64_t>(ids.second)});
         for (const auto& sides : channels)
-            for (const auto& value : sides) interfaces::detail::appendPlanarRational(words, value);
+            for (const auto& value : sides) value.pack(words);
     }
     return words;
 }
@@ -305,7 +299,7 @@ FieldSums sumFields(std::span<const std::uint64_t> words, std::size_t channels)
         words = words.subspan(2);
         auto& total = sums.try_emplace(ids, channels).first->second;
         for (auto& sides : total)
-            for (auto& value : sides) value += interfaces::detail::readPlanarRational(words);
+            for (auto& value : sides) value.unpack(words);
     }
     return sums;
 }
@@ -375,7 +369,7 @@ PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
         for (const auto& [ids, channels] : sums) {
             auto& values = ledger.integrals[ids];
             for (const auto& sides : channels)
-                values.push_back({representable(sides[0] * scale), representable(sides[1] * scale)});
+                values.push_back({sides[0].value(scale), sides[1].value(scale)});
         }
     } catch (...) {
         failure = std::current_exception();
