@@ -416,6 +416,61 @@ TEST(PlanarMaterialCut, DistinguishesSharedObliqueSubsegmentsFromSubUlpGaps)
     }
 }
 
+TEST(PlanarMaterialCut, PositiveObliqueSpanBelowOneUlpJoinsTwoCharts)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto upper = material({{{.125,.125,0}, {.375,.375,0}, {.125,.375,0}}}, 11);
+    const auto lower = material({{{.4375,.4375,0}, {.375,.375,0}, {.4375,.25,0}}}, 29);
+    for (const double shift : {0., -std::ldexp(1., -100)}) {
+        I::PlanarTriangleCoordinates displacement{};
+        for (auto& v : displacement) v = {shift, shift, 0};
+        const std::array pieces{upper, lower.withVertexDisplacements(displacement)};
+        ASSERT_EQ(pieces[1].arrival, lower.arrival);
+        const auto cut = I::buildPlanarMaterialCut(request(), mesh, pieces);
+        ASSERT_EQ(cut.overlaps.size(), 2u);
+        EXPECT_EQ(cut.overlaps[0].target_region == cut.overlaps[1].target_region, shift < 0);
+    }
+}
+
+TEST(PlanarMaterialCut, ObliqueSeamKeepsExposedLabelsAndRegionalMoments)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto upper = material({{{.125,.25,0}, {.5,.375,0}, {.125,.5,0}}}, 11);
+    const auto lower = material({{{.40625,.34375,0}, {.21875,.28125,0}, {.3125,.125,0}}}, 29);
+    const auto tip = material({{{.125,.5,0}, {.125,.625,0}, {.0625,.5,0}}}, 31);
+    std::array sources{upper, lower, tip};
+    const auto req = request();
+    for (int order = 0; order < 2; ++order) {
+        const auto cut = I::buildPlanarMaterialCut(req, mesh, sources);
+        const auto id = [&](int ordinal) {
+            return I::cutVolumeStableId(req.interface_marker, 0, ordinal, Side::Negative, req.source.value_revision);
+        };
+        // The leftmost component touches the joined triangles at a single point.
+        // Exact triangle areas times the mean of their vertices give the first moments.
+        std::size_t wet = 0;
+        for (const auto& r : cut.domain.volumeRegions()) {
+            if (r.side != Side::Negative) continue;
+            ++wet;
+            const bool tip_region = r.stable_id == id(0);
+            EXPECT_EQ(r.stable_id, id(tip_region ? 0 : 1));
+            EXPECT_DOUBLE_EQ(r.measure, tip_region ? 1./256 : 33./512);
+            EXPECT_DOUBLE_EQ(r.measure * r.centroid[0], tip_region ? 5./12288 : 141./8192);
+            EXPECT_DOUBLE_EQ(r.measure * r.centroid[1], tip_region ? 13./6144 : 45./2048);
+        }
+        EXPECT_EQ(wet, 2u);
+        auto tags = cut.interface_edges;
+        std::sort(tags.begin(), tags.end());
+        EXPECT_EQ(tags, (std::vector<std::uint64_t>{33,33,34,35,88,89,93,94,95}));
+        ASSERT_EQ(cut.interface_edges.size(), cut.domain.fragments().size());
+        for (std::size_t i = 0; i < cut.interface_edges.size(); ++i) {
+            const auto& f = cut.domain.fragments()[i];
+            ASSERT_TRUE(f.volume_incidence);
+            EXPECT_EQ(f.volume_incidence->negative, id(cut.interface_edges[i] >= 93 ? 0 : 1));
+        }
+        std::reverse(sources.begin(), sources.end());
+    }
+}
+
 TEST(PlanarMaterialCut, RejectsInvalidReferenceJacobiansFromAnAffineTriangleProducer)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
