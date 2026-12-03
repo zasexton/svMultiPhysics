@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include <mpi.h>
@@ -290,32 +291,42 @@ TEST(MeshFaceRebuildMPI, PartlyNumberedSharedFacetJoinsItsMissingCorner)
 
 TEST(MeshFaceRebuildMPI, IncomingNeighborsShareTheirProvenUnnumberedCorner)
 {
-    int size = 0;
+    int size = 0, rank = 0;
     MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     if (size != 4) GTEST_SKIP() << "one owner at each facet of a tetrahedron";
 
-    Mesh mesh{MeshComm(MPI_COMM_WORLD)};
-    const CellShape tri{CellFamily::Triangle, 3, 1};
-    mesh.build_from_arrays_global_and_partition(3, {0,0,0, 1,0,0, 0,1,0, 0,0,1},
-        {0,3,6,9,12}, {0,2,1, 0,1,3, 0,3,2, 1,2,3}, {tri,tri,tri,tri},
-        PartitionHint::Cells, 0, {{"partition_method","block"}});
-    std::vector<svmp::gid_t> faces(mesh.n_faces());
-    for (size_t f = 0; f < faces.size(); ++f) {
-        const auto e = endpoints(mesh, f);
-        faces[f] = 10 + e[0]*4 + e[1];
-    }
-    mesh.set_face_gids(std::move(faces));
-    auto vertices = mesh.vertex_gids();
-    for (auto& gid : vertices) if (gid == 3) gid = INVALID_GID;
-    mesh.set_vertex_gids(std::move(vertices));
-    mesh.build_ghost_layer(1);
-    EXPECT_EQ(mesh.n_cells(), 4u);
-    EXPECT_EQ(mesh.n_ghost_cells(), 3u);
-    EXPECT_EQ(mesh.n_vertices(), 4u);
-    EXPECT_EQ(mesh.n_faces(), 6u);
-    for (size_t f = 0; f < mesh.n_faces(); ++f) {
-        EXPECT_NE(mesh.base().face_cells(f)[1], INVALID_INDEX);
-        EXPECT_EQ(mesh.global_to_local_face(mesh.base().assigned_face_gid(f)), f);
+    for (int omitted : {-1, 0, 1, 2}) {
+        SCOPED_TRACE(omitted);
+        Mesh mesh{MeshComm(MPI_COMM_WORLD)};
+        const CellShape tri{CellFamily::Triangle, 3, 1};
+        mesh.build_from_arrays_global_and_partition(3, {0,0,0, 1,0,0, 0,1,0, 0,0,1},
+            {0,3,6,9,12}, {0,2,1, 0,1,3, 0,3,2, 1,2,3}, {tri,tri,tri,tri},
+            PartitionHint::Cells, 0, {{"partition_method","block"}});
+        std::vector<svmp::gid_t> faces(mesh.n_faces());
+        for (size_t f = 0; f < faces.size(); ++f) {
+            const auto e = endpoints(mesh, f);
+            faces[f] = e == Edge{omitted, 3} ? INVALID_GID : 10 + e[0]*4 + e[1];
+        }
+        mesh.set_face_gids(std::move(faces));
+        auto vertices = mesh.vertex_gids();
+        for (auto& gid : vertices) if (gid == 3) gid = INVALID_GID;
+        mesh.set_vertex_gids(std::move(vertices));
+        mesh.build_ghost_layer(1);
+        // Only the owner opposite the apex can request all three neighbors
+        // through fully numbered facets when a radial edge has no ID.
+        if (omitted >= 0 && rank != 0) continue;
+        EXPECT_EQ(mesh.n_cells(), 4u);
+        EXPECT_EQ(mesh.n_ghost_cells(), 3u);
+        EXPECT_EQ(mesh.n_vertices(), 4u);
+        EXPECT_EQ(mesh.n_faces(), 6u);
+        for (size_t f = 0; f < mesh.n_faces(); ++f) {
+            EXPECT_NE(mesh.base().face_cells(f)[1], INVALID_INDEX);
+            const auto gid = mesh.base().assigned_face_gid(f);
+            if (gid != INVALID_GID) {
+                EXPECT_EQ(mesh.global_to_local_face(gid), f);
+            }
+        }
     }
 }
 
@@ -355,6 +366,91 @@ TEST(MeshFaceRebuildMPI, PendingGeneratedIdsFollowLateVertexNumbering)
         const auto canonical = static_cast<svmp::gid_t>(hash & 0x7fffffffffffffffULL);
         EXPECT_EQ(mesh.base().assigned_face_gid(f), canonical);
         EXPECT_EQ(mesh.global_to_local_face(canonical), f);
+    }
+}
+
+TEST(MeshFaceRebuildMPI, ExchangePropagatesTheSuppliedIdOfAFullyIdentifiedFacet)
+{
+    int size = 0, rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (size != 2) GTEST_SKIP() << "two cell owners";
+
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    for (int provider : {0, 1}) {
+        for (svmp::gid_t incomplete : {INVALID_GID, svmp::gid_t{0}, svmp::gid_t{3}}) {
+            SCOPED_TRACE(::testing::Message() << "provider " << provider << " missing " << incomplete);
+            Mesh mesh{MeshComm(MPI_COMM_WORLD)};
+            mesh.build_from_arrays_global_and_partition(2, {0,0, 1,0, 0,1, 1,1},
+                {0,3,6}, {0,1,2, 2,1,3}, {tri,tri}, PartitionHint::Cells, 0, {{"partition_method","block"}});
+            std::vector<svmp::gid_t> ids(mesh.n_faces(), INVALID_GID);
+            index_t seam = INVALID_INDEX;
+            for (size_t f = 0; f < ids.size(); ++f) {
+                if (endpoints(mesh, f) == Edge{1,2}) {
+                    seam = static_cast<index_t>(f);
+                    if (rank == provider) ids[f] = 12;
+                }
+            }
+            mesh.set_face_gids(std::move(ids));
+            auto vertices = mesh.vertex_gids();
+            for (auto& gid : vertices) if (gid == incomplete) gid = INVALID_GID;
+            if (rank == 1 && provider == 1 && incomplete == 3) {
+                EXPECT_EQ(vertices.back(), INVALID_GID);
+                vertices.pop_back();
+            }
+            mesh.set_vertex_gids(std::move(vertices));
+            mesh.build_exchange_patterns();
+            EXPECT_EQ(mesh.n_cells(), 1u);
+            EXPECT_EQ(mesh.global_to_local_face(12), seam);
+            EXPECT_EQ(mesh.base().assigned_face_gid(static_cast<size_t>(seam)), 12);
+            EXPECT_TRUE(mesh.base().face_gid_is_supplied(static_cast<size_t>(seam)));
+            for (size_t f = 0; f < mesh.n_faces(); ++f) {
+                const auto row = mesh.base().face_vertices(static_cast<index_t>(f));
+                const auto& numbers = mesh.vertex_gids();
+                if (std::any_of(row.begin(), row.end(), [&](index_t v) {
+                    const auto i = static_cast<size_t>(v);
+                    return i >= numbers.size() || numbers[i] == INVALID_GID;
+                })) {
+                    EXPECT_EQ(mesh.base().assigned_face_gid(f), INVALID_GID);
+                }
+            }
+        }
+    }
+}
+
+TEST(MeshFaceRebuildMPI, RejectsDifferentNumberedFacetsWithTheSameCanonicalHashCollectively)
+{
+    int size = 0, rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (size != 2) GTEST_SKIP() << "two cell owners";
+
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    // The current canonical hash maps edges (0,1) and (1,1099511628382) to the same number.
+    constexpr svmp::gid_t third = 1099511628382LL;
+    for (bool split : {false, true}) {
+        SCOPED_TRACE(split ? "collision across owners" : "collision on one owner");
+        auto base = std::make_shared<MeshBase>();
+        base->build_from_arrays(2, {0,0, 1,0, 0,1}, {0,3}, {0,1,2}, {tri});
+        MeshFinalizeOptions options{};
+        options.edge_storage = false;
+        base->finalize(options);
+        Mesh mesh{std::move(base), MeshComm(MPI_COMM_WORLD)};
+        mesh.set_ownership(0, EntityKind::Volume, Ownership::Owned, rank);
+        mesh.set_cell_gids({7+rank});
+        mesh.set_vertex_gids(rank == 0 ? std::vector<svmp::gid_t>{0,1,split ? 42 : third}
+                                      : split ? std::vector<svmp::gid_t>{1,third,64}
+                                              : std::vector<svmp::gid_t>{10,11,12});
+        const auto before = mesh.face_gids();
+        try {
+            mesh.build_exchange_patterns();
+            ADD_FAILURE() << "the two different facets received the same canonical ID";
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find("canonical face GID collision"), std::string::npos);
+        }
+        EXPECT_EQ(mesh.face_gids(), before);
+        EXPECT_THROW(mesh.migrate({1-rank}), std::runtime_error);
+        EXPECT_EQ(mesh.cell_gids().at(0), 7+rank);
     }
 }
 

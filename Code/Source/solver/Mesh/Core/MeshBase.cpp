@@ -2991,8 +2991,12 @@ void MeshBase::set_face_gids(std::vector<gid_t> gids) {
 }
 
 void MeshBase::set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied) {
+    set_rebuilt_face_gids(std::move(gids), std::move(supplied), 0);
+}
+
+void MeshBase::set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied, size_t local_count) {
     face_gid_supplied_ = std::move(supplied);
-    update_generated_face_gids(std::move(gids));
+    update_generated_face_gids(std::move(gids), local_count);
 }
 
 void MeshBase::update_generated_face_gids(std::vector<gid_t> gids, size_t local_count) {

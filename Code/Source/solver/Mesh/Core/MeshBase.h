@@ -274,6 +274,7 @@ public:
   void set_face_gids(std::vector<gid_t> gids);
   // Rebuilds keep each supplied assignment separate from the generated rows.
   void set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied);
+  void set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied, size_t local_count);
   void update_generated_face_gids(std::vector<gid_t> gids, size_t local_count = 0);
   void set_edge_gids(std::vector<gid_t> gids);
 
