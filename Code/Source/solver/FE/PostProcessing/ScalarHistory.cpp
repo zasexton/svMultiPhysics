@@ -270,6 +270,12 @@ std::string scalarHistoryRow(std::uint64_t step, Real time, std::span<const Real
 ScalarHistoryWriter::ScalarHistoryWriter(const systems::FESystem& system,
                                          std::string path,
                                          systems::CollectiveCommunicator comm)
+    : ScalarHistoryWriter(system, std::move(path), comm, std::nullopt, false)
+{}
+
+ScalarHistoryWriter::ScalarHistoryWriter(const systems::FESystem& system, std::string path,
+                                         systems::CollectiveCommunicator comm,
+                                         std::optional<std::string> installed_prefix, bool retain_prefix)
     : system_(&system)
     , path_(std::move(path))
     , comm_(comm)
@@ -277,9 +283,14 @@ ScalarHistoryWriter::ScalarHistoryWriter(const systems::FESystem& system,
     std::exception_ptr failure;
     if (comm_.rank() == 0) {
         try {
-            out_.open(path_, std::ios::out | std::ios::trunc);
+            out_.open(path_, std::ios::out | std::ios::binary | (installed_prefix ? std::ios::app : std::ios::trunc));
             FE_THROW_IF(!out_, systems::InvalidStateException, std::string(kWhere) + "cannot open '" + path_ + "'");
-            out_ << scalarHistoryHeader(*system_) << std::flush;
+            out_.exceptions(std::ios::badbit | std::ios::failbit);
+            if (!installed_prefix) {
+                installed_prefix = scalarHistoryHeader(*system_);
+                out_ << *installed_prefix << std::flush;
+            }
+            if (retain_prefix) accepted_prefix_ = std::move(installed_prefix);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -306,9 +317,17 @@ void ScalarHistoryWriter::onStepAccepted(timestepping::TimeHistory& history)
 void ScalarHistoryWriter::write(std::uint64_t step, const systems::SystemStateView& state)
 {
     const auto values = scalarHistoryValues(*system_, state, comm_);
+    std::exception_ptr failure;
     if (comm_.rank() == 0) {
-        out_ << scalarHistoryRow(step, state.time, values) << std::flush;
+        try {
+            const auto row = scalarHistoryRow(step, state.time, values);
+            out_ << row << std::flush;
+            if (accepted_prefix_) accepted_prefix_->append(row);
+        } catch (...) {
+            failure = std::current_exception();
+        }
     }
+    systems::requireCollectivePhasePreparation(failure, comm_, "write accepted scalar history");
 }
 
 } // namespace post

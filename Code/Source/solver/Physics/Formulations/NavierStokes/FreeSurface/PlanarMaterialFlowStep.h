@@ -54,6 +54,7 @@ struct PlanarMaterialFlowStep {
     const FE::timestepping::TimeLoopCallbacks& observers = {},
     const std::function<void(const FE::interfaces::PlanarMaterialCut&, const FE::dofs::PlanarMaterialP1Layout&,
                              FE::Real map_elapsed, FE::Real next_dt)>& on_material_accepted = {},
-    const PlanarMaterialFlowBalanceObserver& on_component_balance = {});
+    const PlanarMaterialFlowBalanceObserver& on_component_balance = {},
+    FE::Real initial_step_ceiling = 0.);
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

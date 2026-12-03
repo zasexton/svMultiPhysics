@@ -23,6 +23,11 @@ struct VtkTimeSeriesCollection {
   std::vector<Entry> entries;
 };
 
+struct PlanarMaterialRestartPolicy {
+  double nominal_dt{}, accepted_time{};
+  std::string controller;
+};
+
 struct PlanarMaterialRestart {
   std::uint64_t scheme{};
   double spectral_radius{}, density{}, map_elapsed{}, next_dt{};
@@ -35,6 +40,9 @@ struct PlanarMaterialRestart {
   bool legacy_lexical_output_directory{};
   std::optional<std::filesystem::path> output_directory;
   std::vector<VtkTimeSeriesCollection::Entry> outputs;
+  // V4 includes the physical schedule and the enabled writer's complete accepted CSV.
+  std::optional<PlanarMaterialRestartPolicy> policy;
+  std::optional<std::string> scalar_history;
 };
 
 /// Collective reads and writes. Rank zero publishes complete files with the
@@ -47,6 +55,11 @@ PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& pre
     const svmp::FE::systems::CollectiveCommunicator&);
 std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection&, const PlanarMaterialRestart&,
     const std::filesystem::path& prefix, const svmp::FE::systems::CollectiveCommunicator&);
+
+/// Install the accepted CSV in the selected directory and return its bytes on rank zero.
+std::string restoreMaterialScalarHistory(const std::filesystem::path& destination, const std::string& header,
+    const PlanarMaterialRestart&, const std::filesystem::path& prefix, double accepted_time,
+    const svmp::FE::systems::CollectiveCommunicator&, bool& new_segment);
 
 /// Preserve both the prescribed P1 field and all vertex output components.
 std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponents&, svmp::FE::FieldId);
