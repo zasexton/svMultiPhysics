@@ -72,6 +72,7 @@ inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
     return {t.source_parent_global_id, t.source_region, t.source_simplex};
 }
 
+struct PlanarMaterialSourcePartition;
 struct PlanarMaterialChartMeasures;
 struct PlanarMaterialRegionMeasures;
 struct PlanarMaterialOverlapMeasures;
@@ -84,6 +85,11 @@ struct PlanarMaterialCutBuilder {
         std::set<std::pair<GlobalIndex, LocalIndex>> unique_facets;
     };
     using RegionalIndices = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
+    /// Prepare compact owner charts and serialize knots on the partition rim.
+    static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
+        const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words);
+    static std::vector<PlanarMaterialTriangle> conformingSources(
+        PlanarMaterialSourcePartition& partition, std::span<const std::uint64_t> rim_words);
     /// Keep balance integrals and departure chart witnesses exact across owners.
     static PlanarMaterialChartMeasures chartMeasures(const PlanarMaterialTriangle& triangle, Real elapsed,
         std::span<const std::array<Real, 3>> publisher_corners, std::vector<std::uint64_t>& departure_words);
