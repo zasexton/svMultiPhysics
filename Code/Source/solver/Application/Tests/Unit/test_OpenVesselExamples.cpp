@@ -2321,6 +2321,15 @@ TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfigured
   EXPECT_TRUE(fs::equivalent(series.pvd_path.parent_path() / series.entries[1].file,
                              temp / "deep" / "first" / "physical.vtu"));
 
+  // Both relocation candidates exist. Only the physical CSV belongs to the accepted step.
+  std::ofstream(temp/"first"/"scalar_history.csv") << "step,time,mass\n1,0.75,10\n";
+  std::ofstream(temp/"deep"/"first"/"scalar_history.csv") << "step,time,mass\n1,0.5,3.2500\n2,0.75,7\n";
+  bool new_segment = true;
+  const auto csv = application::core::restoreMaterialScalarHistory(temp/"continued"/"scalar_history.csv",
+      "step,time,mass\n", state, prefix, .5, comm, new_segment);
+  EXPECT_FALSE(new_segment);
+  EXPECT_EQ(csv, "step,time,mass\n1,0.5,3.2500\n");
+
   state.output_directory = temp / "deep" / "first";
   application::core::writePlanarMaterialRestart(prefix, true, state, comm);
   const auto current = application::core::readPlanarMaterialRestart(prefix, comm);

@@ -575,16 +575,27 @@ std::string restoreMaterialScalarHistory(const fs::path& destination, const std:
             auto origins = outputOrigins(state, prefix);
             origins.push_back(fs::canonical(prefix.string() + "_last.bin").parent_path());
             origins.push_back(fs::absolute(destination).parent_path());
+            std::exception_ptr invalid_history;
+            bool found = false;
             for (const auto& origin : origins) {
                 const auto file = origin / "scalar_history.csv";
                 if (!fs::is_regular_file(file)) continue;
                 auto bytes = readCsv(file);
-                if (csvHeader(bytes) != schema) continue;
-                bytes.resize(acceptedCsvSize(bytes, state.accepted_step, accepted_time, false));
+                try {
+                    if (csvHeader(bytes) != schema) continue;
+                    bytes.resize(acceptedCsvSize(bytes, state.accepted_step, accepted_time, false));
+                } catch (const std::invalid_argument&) {
+                    // A V2 lexical path and the physical checkpoint path may
+                    // both exist after relocation. Prefer a matching history.
+                    if (!invalid_history) invalid_history = std::current_exception();
+                    continue;
+                }
                 restored = std::move(bytes);
                 new_segment = restored.size() == restored.find('\n')+1;
+                found = true;
                 break;
             }
+            if (!found && invalid_history) std::rethrow_exception(invalid_history);
         }
         if (current && *current == restored) return;
         const StagingDirectory staging(destination);
