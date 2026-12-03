@@ -7,6 +7,7 @@
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialP1VertexTrace.h"
+#include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include <bit>
 #include <cmath>
@@ -159,10 +160,9 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     const auto source_layout = FE::dofs::buildPlanarMaterialP1Layout(*source, mesh, comm);
     const auto saved = capturePlanarMaterialFlowHistory(system, committed, fluid->velocity, fluid->pressure, source_layout, *source);
     const FE::systems::PlanarMaterialSourceDensity density = [rho = fluid->density](auto, auto, const auto&) { return rho; };
-    std::vector<PlanarMaterialTriangle> images;
+    const auto images = FE::systems::conformingPlanarMaterialSources(*source, mesh, comm);
     std::vector<PlanarTriangleCoordinates> initial_velocity, trial_velocity;
     prepareCollectively(comm, "predict material motion from accepted velocity", [&] {
-        images = source->mapP1Displacement(mesh, [](const auto&) { return PlanarTriangleCoordinates{}; });
         initial_velocity.resize(images.size());
         for (std::size_t i = 0; i < images.size(); ++i) {
             const auto& image = images[i];
