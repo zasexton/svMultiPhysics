@@ -225,6 +225,39 @@ Triangle exactTriangle(const PlanarTriangleCoordinates& p)
     return {exact(p[0]), exact(p[1]), exact(p[2])};
 }
 
+// Positive homogeneous weights preserve the orientation of an exact directed
+// edge without reducing a rational determinant at each vertex.
+struct HomogeneousPoint {
+    Integer x, y, weight;
+    explicit HomogeneousPoint(const Vertex& p)
+    {
+        const auto wx = denominator(p.x), wy = denominator(p.y);
+        if (wx == wy) {
+            x = numerator(p.x);
+            y = numerator(p.y);
+            weight = wx;
+        } else {
+            x = numerator(p.x) * wy;
+            y = numerator(p.y) * wx;
+            weight = wx * wy;
+        }
+    }
+};
+
+struct DirectedHalfPlane {
+    Integer x, y, constant;
+    DirectedHalfPlane(const HomogeneousPoint& a, const HomogeneousPoint& b)
+        : x(a.y * b.weight - a.weight * b.y), y(a.weight * b.x - a.x * b.weight),
+          constant(a.x * b.y - a.y * b.x)
+    {
+    }
+    Integer evaluate(const HomogeneousPoint& p) const
+    {
+        return x * p.x + y * p.y + constant * p.weight;
+    }
+    bool contains(const HomogeneousPoint& p) const { return evaluate(p) >= 0; }
+};
+
 Rational orient(const Vertex& a, const Vertex& b, const Vertex& c)
 {
     return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
@@ -292,29 +325,47 @@ Rational doubleArea(const Polygon& p)
 // cutting line belong to both closures; a line or a point has zero area.
 std::pair<Polygon, Polygon> split(const Polygon& p, const Vertex& a, const Vertex& b)
 {
-    Polygon left, right;
-    if (p.empty())
+    // An ordered convex polygon has area exactly when a third point is
+    // off a line through two distinct vertices, in either winding.
+    if (p.size() < 3) return {};
+    const auto next = std::find_if(std::next(p.begin()), p.end(), [&](const auto& x) { return x != p.front(); });
+    if (next == p.end()) return {};
+    const DirectedHalfPlane base{HomogeneousPoint(p.front()), HomogeneousPoint(*next)};
+    if (std::none_of(std::next(next), p.end(), [&](const auto& x) { return base.evaluate(HomogeneousPoint(x)) != 0; }))
         return {};
-    auto previous = p.size() - 1;
-    Rational d0 = orient(a, b, p[previous]);
-    for (std::size_t i = 0; i < p.size(); ++i) {
-        const Rational d1 = orient(a, b, p[i]);
+    if (a == b) return {p, p};
+
+    const DirectedHalfPlane line{HomogeneousPoint(a), HomogeneousPoint(b)};
+    Polygon left, right;
+    left.reserve(p.size() + 1);
+    right.reserve(p.size() + 1);
+    bool strictly_left = false, strictly_right = false;
+    HomogeneousPoint previous(p.back());
+    Integer d0 = line.evaluate(previous);
+    for (const auto& vertex : p) {
+        HomogeneousPoint current(vertex);
+        Integer d1 = line.evaluate(current);
         if ((d0 < 0 && d1 > 0) || (d0 > 0 && d1 < 0)) {
-            const auto cross = interpolate(p[previous], p[i], d0 / (d0 - d1));
+            // D1 P0 - D0 P1 is the intersection in homogeneous coordinates.
+            // The signs oppose, so positive weights give the same point.
+            const Integer w0 = abs(d1), w1 = abs(d0);
+            const Integer weight = w0 * previous.weight + w1 * current.weight;
+            const Vertex cross{Rational(w0 * previous.x + w1 * current.x, weight),
+                               Rational(w0 * previous.y + w1 * current.y, weight)};
             left.push_back(cross);
             right.push_back(cross);
         }
-        if (d1 >= 0)
-            left.push_back(p[i]);
-        if (d1 <= 0)
-            right.push_back(p[i]);
-        previous = i;
-        d0 = d1;
+        if (d1 >= 0) left.push_back(vertex);
+        if (d1 <= 0) right.push_back(vertex);
+        strictly_left |= d1 > 0;
+        strictly_right |= d1 < 0;
+        previous = std::move(current);
+        d0 = std::move(d1);
     }
-    if (left.size() < 3 || doubleArea(left) == 0)
-        left.clear();
-    if (right.size() < 3 || doubleArea(right) == 0)
-        right.clear();
+    // On a positive-area convex input a half-plane retains positive area
+    // exactly when it contains a strict vertex. Point and edge contacts vanish.
+    if (!strictly_left) left.clear();
+    if (!strictly_right) right.clear();
     return {std::move(left), std::move(right)};
 }
 
@@ -938,38 +989,6 @@ struct OriginalVertex {
     std::size_t vertex, polygon, corner;
     MeshIndex parent;
     GlobalIndex parent_global;
-};
-
-// Positive homogeneous weights let repeated point-in-polygon tests use just
-// integer products. A zero edge evaluation includes the polygon boundary.
-struct HomogeneousPoint {
-    Integer x, y, weight;
-    explicit HomogeneousPoint(const Vertex& p)
-    {
-        const auto wx = denominator(p.x), wy = denominator(p.y);
-        if (wx == wy) {
-            x = numerator(p.x);
-            y = numerator(p.y);
-            weight = wx;
-        } else {
-            x = numerator(p.x) * wy;
-            y = numerator(p.y) * wx;
-            weight = wx * wy;
-        }
-    }
-};
-
-struct DirectedHalfPlane {
-    Integer x, y, constant;
-    DirectedHalfPlane(const HomogeneousPoint& a, const HomogeneousPoint& b)
-        : x(a.y * b.weight - a.weight * b.y), y(a.weight * b.x - a.x * b.weight),
-          constant(a.x * b.y - a.y * b.x)
-    {
-    }
-    bool contains(const HomogeneousPoint& p) const
-    {
-        return x * p.x + y * p.y + constant * p.weight >= 0;
-    }
 };
 
 struct DistanceSegment {
