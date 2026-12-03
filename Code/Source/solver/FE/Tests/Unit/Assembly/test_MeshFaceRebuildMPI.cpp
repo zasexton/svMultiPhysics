@@ -986,6 +986,121 @@ TEST(MeshFaceRebuildMPI, MigrationReconcilesEdgeAuthorityByEndpointPair)
     }
 }
 
+TEST(MeshFaceRebuildMPI, HaloRetainsMetadataFromTheNumberedEdge)
+{
+    int size = 0, rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (size != 2) GTEST_SKIP() << "two cell owners";
+
+    enum class Recipient { ZeroField, MatchingAssignment, MissingField };
+    for (auto recipient : {Recipient::ZeroField, Recipient::MatchingAssignment, Recipient::MissingField}) {
+        for (int provider : {0, 1}) {
+            SCOPED_TRACE(::testing::Message() << "provider " << provider
+                                              << " recipient " << static_cast<int>(recipient));
+            Mesh mesh{MeshComm(MPI_COMM_WORLD)};
+            const CellShape tri{CellFamily::Triangle, 3, 1};
+            mesh.build_from_arrays_global_and_partition(2, {0,0, 1,0, 0,1, 1,1},
+                {0,3,6}, {0,1,2, 1,3,2}, {tri,tri}, PartitionHint::Cells, 0,
+                {{"partition_method","block"}});
+            const Edge seam{1,2};
+            const Edge exterior = provider ? Edge{1,3} : Edge{0,1};
+            auto shared = edge_with_endpoints(mesh, seam);
+            const auto original_id = mesh.edge_gids().at(static_cast<size_t>(shared));
+            std::vector<svmp::gid_t> ids(mesh.n_edges(), INVALID_GID);
+            if (rank == provider || recipient == Recipient::MatchingAssignment)
+                ids.at(static_cast<size_t>(shared)) = 81;
+            if (rank == provider) {
+                const auto other = edge_with_endpoints(mesh, exterior);
+                ids.at(static_cast<size_t>(other)) = original_id;
+                mesh.set_edge_label(other, 87);
+                mesh.add_to_set(EntityKind::Edge, "exterior", other);
+                mesh.set_edge_label(shared, 71);
+                mesh.add_to_set(EntityKind::Edge, "selected", shared);
+            } else if (recipient == Recipient::MatchingAssignment) {
+                mesh.set_edge_label(shared, 72);
+            }
+            mesh.set_edge_gids(std::move(ids));
+            if (rank == provider || recipient != Recipient::MissingField) {
+                const auto tag = mesh.attach_field(EntityKind::Edge, "tag", FieldScalarType::Int32, 1);
+                auto* values = mesh.field_data_as<std::int32_t>(tag);
+                std::fill_n(values, mesh.n_edges(), 0);
+                if (rank == provider) {
+                    values[shared] = 12345;
+                    values[edge_with_endpoints(mesh, exterior)] = 23456;
+                }
+            }
+            mesh.build_ghost_layer(1);
+            EXPECT_EQ(mesh.n_cells(), 2u);
+            EXPECT_EQ(mesh.n_ghost_cells(), 1u);
+            shared = edge_with_endpoints(mesh, seam);
+            const auto other = edge_with_endpoints(mesh, exterior);
+            EXPECT_EQ(mesh.global_to_local_edge(81), shared);
+            EXPECT_EQ(mesh.global_to_local_edge(original_id), other);
+            const bool keep_local = rank != provider && recipient == Recipient::MatchingAssignment;
+            EXPECT_EQ(mesh.edge_label(shared), keep_local ? 72 : 71);
+            EXPECT_EQ(mesh.edge_label(other), 87);
+            EXPECT_EQ(mesh.get_set(EntityKind::Edge, "selected"), std::vector<index_t>{shared});
+            EXPECT_EQ(mesh.get_set(EntityKind::Edge, "exterior"), std::vector<index_t>{other});
+            const auto tag = mesh.field_handle(EntityKind::Edge, "tag");
+            const auto* values = mesh.field_data_as<std::int32_t>(tag);
+            EXPECT_NE(values, nullptr);
+            if (values) {
+                EXPECT_EQ(values[shared], keep_local ? 0 : 12345);
+                EXPECT_EQ(values[other], 23456);
+            }
+            mesh.clear_ghosts();
+            EXPECT_EQ(mesh.n_ghost_cells(), 0u);
+            shared = edge_with_endpoints(mesh, seam);
+            EXPECT_EQ(mesh.global_to_local_edge(81), shared);
+            EXPECT_EQ(mesh.global_to_local_edge(original_id), edge_with_endpoints(mesh, exterior));
+            EXPECT_EQ(mesh.edge_label(shared), keep_local ? 72 : 71);
+            EXPECT_EQ(mesh.get_set(EntityKind::Edge, "selected"), std::vector<index_t>{shared});
+            const auto kept = mesh.field_handle(EntityKind::Edge, "tag");
+            const auto* kept_values = mesh.field_data_as<std::int32_t>(kept);
+            EXPECT_NE(kept_values, nullptr);
+            if (kept_values) EXPECT_EQ(kept_values[shared], keep_local ? 0 : 12345);
+        }
+    }
+}
+
+TEST(MeshFaceRebuildMPI, HaloRetainsSuppliedEdgeMetadataAcrossIncomingNeighbors)
+{
+    int size = 0, rank = 0;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (size != 4) GTEST_SKIP() << "four tetrahedra around one edge";
+
+    for (int provider : {0, 2}) {
+        SCOPED_TRACE(provider);
+        Mesh mesh{MeshComm(MPI_COMM_WORLD)};
+        const CellShape tet{CellFamily::Tetra, 4, 1};
+        mesh.build_from_arrays_global_and_partition(3,
+            {0,0,-1, 0,0,1, 1,0,0, 0,1,0, -1,0,0, 0,-1,0},
+            {0,4,8,12,16}, {0,1,2,3, 0,1,3,4, 0,1,4,5, 0,1,5,2},
+            {tet,tet,tet,tet}, PartitionHint::Cells, 0, {{"partition_method","block"}});
+        auto seam = edge_with_endpoints(mesh, {0,1});
+        const auto field = mesh.attach_field(EntityKind::Edge, "tag", FieldScalarType::Int32, 1);
+        mesh.field_data_as<std::int32_t>(field)[seam] = 0;
+        if (rank == provider) {
+            std::vector<svmp::gid_t> ids(mesh.n_edges(), INVALID_GID);
+            ids.at(static_cast<size_t>(seam)) = 81;
+            mesh.set_edge_gids(std::move(ids));
+            mesh.set_edge_label(seam, 71);
+            mesh.field_data_as<std::int32_t>(field)[seam] = 12345;
+        }
+        mesh.build_ghost_layer(1);
+        EXPECT_EQ(mesh.n_ghost_cells(), 2u);
+        // The opposite tetrahedron is outside the supplier's one-layer halo.
+        if ((rank + 2) % 4 == provider) continue;
+        seam = edge_with_endpoints(mesh, {0,1});
+        EXPECT_EQ(mesh.global_to_local_edge(81), seam);
+        EXPECT_EQ(mesh.edge_label(seam), 71);
+        const auto merged = mesh.field_handle(EntityKind::Edge, "tag");
+        EXPECT_EQ(mesh.field_data_as<std::int32_t>(merged)[seam], 12345);
+    }
+}
+
 TEST(MeshFaceRebuildMPI, HaloValidatesNewlyMaterializedEdgesBeforeReplacingEitherPartition)
 {
     int size = 0, rank = 0;

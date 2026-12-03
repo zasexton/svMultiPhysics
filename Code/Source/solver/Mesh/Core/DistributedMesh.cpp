@@ -3206,25 +3206,26 @@ void DistributedMesh::build_ghost_layer(int levels) {
 
         std::vector<FieldSnapshot> saved_fields;
 
+        const auto field_schema = [](const MeshBase& mesh, EntityKind kind, const std::string& name) {
+            FieldSnapshot snap;
+            snap.name = name;
+            snap.kind = kind;
+            snap.type = mesh.field_type_by_name(kind, name);
+            snap.components = mesh.field_components_by_name(kind, name);
+            snap.bytes_per_component = mesh.field_bytes_per_component_by_name(kind, name);
+            if (const auto* desc = mesh.field_descriptor(mesh.field_handle(kind, name))) {
+                snap.has_descriptor = true;
+                snap.descriptor = *desc;
+            }
+            return snap;
+        };
+
         auto snapshot_fields = [&](EntityKind kind,
                                    size_t n_entities,
                                    std::shared_ptr<const std::vector<gid_t>> gids = {}) {
             for (const auto& fname : local_mesh_->field_names(kind)) {
-                FieldSnapshot snap;
-                snap.name = fname;
-                snap.kind = kind;
-                snap.type = local_mesh_->field_type_by_name(kind, fname);
-                snap.components = local_mesh_->field_components_by_name(kind, fname);
-                snap.bytes_per_component = local_mesh_->field_bytes_per_component_by_name(kind, fname);
+                auto snap = field_schema(*local_mesh_, kind, fname);
                 snap.gids = gids;
-
-                const auto hnd = local_mesh_->field_handle(kind, fname);
-                if (hnd.id != 0) {
-                    if (const auto* desc = local_mesh_->field_descriptor(hnd)) {
-                        snap.has_descriptor = true;
-                        snap.descriptor = *desc;
-                    }
-                }
 
                 const uint8_t* src = static_cast<const uint8_t*>(local_mesh_->field_data_by_name(kind, fname));
                 if (!src) continue;
@@ -3241,7 +3242,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
                     face_transfer_keys(*local_mesh_, nullptr, false));
 	        std::vector<FaceGidAssignment> face_assignments;
 	        collect_face_gid_assignments(*local_mesh_, *face_gid_snapshot, face_assignments);
-	        auto edge_gid_snapshot = std::make_shared<std::vector<gid_t>>(local_mesh_->edge_gids());
+	        auto edge_gid_snapshot = std::make_shared<std::vector<gid_t>>();
 
 
 	        // Preserve entity sets (Vertex/Volume by index; Face/Edge by canonical GID).
@@ -3473,9 +3474,48 @@ void DistributedMesh::build_ghost_layer(int levels) {
             *edge_gid_snapshot = resolved_ids(*local_mesh_, nullptr);
             for (const auto& [rank, m] : incoming)
                 incoming_edge_gids_by_rank.emplace(rank, resolved_ids(m, &incoming_vertex_rows.at(rank)));
+
+            // An edge field may exist on only one side of a halo. Check all
+            // available schemas before any rank replaces its partition.
+            if (options.edge_storage) {
+                std::map<std::string, size_t> edge_fields;
+                for (size_t i = 0; i < saved_fields.size(); ++i)
+                    if (saved_fields[i].kind == EntityKind::Edge) edge_fields.emplace(saved_fields[i].name, i);
+                for (const auto& packet : incoming) {
+                    const auto& mesh = packet.second;
+                    for (const auto& name : mesh.field_names(EntityKind::Edge)) {
+                        auto schema = field_schema(mesh, EntityKind::Edge, name);
+                        auto [it, added] = edge_fields.emplace(name, saved_fields.size());
+                        if (added) {
+                            saved_fields.push_back(std::move(schema));
+                        } else {
+                            const auto& local = saved_fields[it->second];
+                            if (schema.type != local.type || schema.components != local.components ||
+                                schema.bytes_per_component != local.bytes_per_component)
+                                throw std::runtime_error("DistributedMesh::build_ghost_layer: incompatible schema "
+                                                         "for imported field '" + name + "'");
+                        }
+                    }
+                }
+            }
         });
         snapshot_gid_sets(EntityKind::Edge, *edge_gid_snapshot);
+        // Stable local numbers retain native precedence. A renumbered local
+        // row remains a fallback for metadata absent on the supplying packet.
+        enum class EdgeSource : uint8_t { Incoming, RenumberedLocal, SuppliedIncoming, StableLocal };
+        std::vector<EdgeSource> local_edge_source(old_n_edges, EdgeSource::RenumberedLocal);
+        const auto& original_edge_ids = local_mesh_->edge_gids();
+        for (size_t e = 0; e < old_n_edges && e < original_edge_ids.size(); ++e)
+            if (original_edge_ids[e] == (*edge_gid_snapshot)[e]) local_edge_source[e] = EdgeSource::StableLocal;
         local_mesh_->replace_with_rebuilt_mesh(std::move(rebuilt));
+        const auto take_edge_value = [](std::vector<EdgeSource>& sources, index_t row,
+                                        const MeshBase& packet, size_t edge) {
+            const auto source = packet.edge_gid_is_supplied(edge) ? EdgeSource::SuppliedIncoming : EdgeSource::Incoming;
+            auto& current = sources[static_cast<size_t>(row)];
+            if (source < current) return false;
+            current = source;
+            return true;
+        };
         FaceTopologyIndex faces(*local_mesh_, nullptr, false);
 
 	        // Restore communicator-wide label registry (name <-> id).
@@ -3615,6 +3655,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	            }
 	        }
 
+	        std::vector<EdgeSource> label_sources(local_mesh_->n_edges(), EdgeSource::Incoming);
 	        if (!old_edge_labels.empty() && edge_gid_snapshot && !edge_gid_snapshot->empty()) {
 	            const size_t n = std::min(old_edge_labels.size(), edge_gid_snapshot->size());
 	            for (size_t i = 0; i < n; ++i) {
@@ -3625,18 +3666,14 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                const index_t e = local_mesh_->global_to_local_edge(gid);
 	                if (e == INVALID_INDEX) continue;
 	                local_mesh_->set_edge_label(e, label);
+	                label_sources[static_cast<size_t>(e)] = local_edge_source[i];
 	            }
 	        }
 
 	        std::unordered_set<gid_t> old_face_gid_set;
-	        std::unordered_set<gid_t> old_edge_gid_set;
 	        if (face_gid_snapshot) {
 	            old_face_gid_set.insert(face_gid_snapshot->begin(), face_gid_snapshot->end());
 	            old_face_gid_set.erase(INVALID_GID);
-	        }
-	        if (edge_gid_snapshot) {
-	            old_edge_gid_set.insert(edge_gid_snapshot->begin(), edge_gid_snapshot->end());
-	            old_edge_gid_set.erase(INVALID_GID);
 	        }
 	        for (const auto& [owner_rank, incoming_mesh] : incoming) {
 	            const auto& incoming_face_gids = incoming_face_keys.at(owner_rank);
@@ -3664,12 +3701,11 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                for (size_t e = 0; e < incoming_mesh.n_edges(); ++e) {
 	                    const auto gid = incoming_edge_gids[e];
 	                    const auto label = incoming_edge_labels[e];
-	                    if (gid == INVALID_GID || label == INVALID_LABEL ||
-	                        old_edge_gid_set.count(gid) != 0) {
+	                    if (gid == INVALID_GID || label == INVALID_LABEL) {
 	                        continue;
 	                    }
 	                    const auto local_edge = local_mesh_->global_to_local_edge(gid);
-	                    if (local_edge != INVALID_INDEX) {
+	                    if (local_edge != INVALID_INDEX && take_edge_value(label_sources, local_edge, incoming_mesh, e)) {
 	                        local_mesh_->set_edge_label(local_edge, label);
 	                    }
 	                }
@@ -3759,12 +3795,12 @@ void DistributedMesh::build_ghost_layer(int levels) {
 
             const size_t new_count = local_mesh_->field_entity_count(h);
             std::memset(dst, 0, new_count * bpe);
+            std::vector<EdgeSource> field_sources(snap.kind == EntityKind::Edge ? new_count : 0, EdgeSource::Incoming);
 
             if (snap.kind == EntityKind::Vertex || snap.kind == EntityKind::Volume) {
                 const size_t n_copy = std::min(snap.data.size(), new_count * bpe);
                 std::memcpy(dst, snap.data.data(), n_copy);
-            } else if (snap.kind == EntityKind::Face || snap.kind == EntityKind::Edge) {
-                if (!snap.gids) continue;
+            } else if (snap.gids) {
                 const auto& gids = *snap.gids;
                 const size_t n_old = std::min(gids.size(), snap.data.size() / bpe);
                 for (size_t i = 0; i < n_old; ++i) {
@@ -3780,6 +3816,8 @@ void DistributedMesh::build_ghost_layer(int levels) {
                     std::memcpy(dst + static_cast<size_t>(new_id) * bpe,
                                 snap.data.data() + i * bpe,
                                 bpe);
+                    if (snap.kind == EntityKind::Edge)
+                        field_sources[static_cast<size_t>(new_id)] = local_edge_source[i];
                 }
             }
 
@@ -3791,6 +3829,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
                 const auto incoming_handle =
                     incoming_mesh.field_handle(snap.kind, snap.name);
                 if (incoming_handle.id == 0) {
+                    if (snap.kind == EntityKind::Edge) continue;
                     throw std::runtime_error(
                         "DistributedMesh::build_ghost_layer: imported mesh is "
                         "missing field '" + snap.name + "'");
@@ -3860,7 +3899,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
                         case EntityKind::Edge:
                             local_id = local_mesh_->global_to_local_edge(gid);
                             copy_value = local_id != INVALID_INDEX &&
-                                         old_edge_gid_set.count(gid) == 0;
+                                         take_edge_value(field_sources, local_id, incoming_mesh, incoming_id);
                             break;
                     }
                     if (!copy_value || local_id < 0 ||
