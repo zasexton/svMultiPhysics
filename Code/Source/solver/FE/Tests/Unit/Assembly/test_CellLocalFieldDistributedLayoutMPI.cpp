@@ -48,6 +48,7 @@
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 #include "Tests/Unit/Assembly/DistributedLayoutTestHelpers.h"
+#include "Tests/Unit/TimedLinearSolver.h"
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/OverlappingFieldInitialization.h"
 #include "TimeStepping/StepController.h"
@@ -56,6 +57,7 @@
 #include "TimeStepping/TimeSteppingUtils.h"
 
 #include <chrono>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 
@@ -548,8 +550,15 @@ SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
     return m;
 }
 
+double maxOverRanks(double v, bool partitioned)
+{
+    double out = v;
+    if (partitioned) MPI_Allreduce(&v, &out, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    return out;
+}
+
 Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_loop, bool condensed = false,
-              int cells = 6, double* run_seconds = nullptr)
+              int cells = 6, FE::testing::LoopCost* cost = nullptr)
 {
     Run out;
     auto mesh = buildMesh(squareTri3(cells), partitioned);
@@ -567,6 +576,14 @@ Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_lo
     const auto keys = keyDofs(sys, *mesh, partitioned, {m.u, m.p}, {m.z});
     auto factory = makeFactory(sys, partitioned, "op");
     auto linear = factory->createLinearSolver(directSolve());
+    if (cost != nullptr) {
+        const auto* dist = condensed ? sys.distributedCondensedSparsityIfAvailable("op")
+                                     : sys.distributedSparsityIfAvailable("op");
+        cost->nnz = partitioned && dist != nullptr
+                        ? sumOverRanks(static_cast<long long>(dist->getLocalNnz()))
+                        : static_cast<long long>(condensed ? sys.condensedSparsity("op").getNnz()
+                                                           : sys.sparsity("op").getNnz());
+    }
     constexpr double t0 = 0.1;
     constexpr double dt = 1e-2;
     auto history = ts::TimeHistory::allocate(*factory, n);
@@ -611,13 +628,19 @@ Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_lo
     callbacks.on_step_rejected = [&](const ts::TimeHistory&, ts::StepRejectReason, const ts::NewtonReport&) {
         ++out.rejected;
     };
+    FE::testing::TimedLinearSolver timed(*linear);
     try {
         MPI_Barrier(partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF);
         const auto t_start = std::chrono::steady_clock::now();
-        const auto report = ts::TimeLoop(loop).run(transient, *factory, *linear, history, callbacks);
-        MPI_Barrier(partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF);
-        if (run_seconds != nullptr) {
-            *run_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        const auto report = ts::TimeLoop(loop).run(transient, *factory, timed, history, callbacks);
+        const double loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (cost != nullptr) {
+            cost->loop_seconds = maxOverRanks(loop_seconds, partitioned);
+            cost->solve_seconds = maxOverRanks(timed.seconds, partitioned);
+            cost->solves = timed.solves;
+            cost->steps = static_cast<int>(out.newton.size());
+            cost->newton = 0;
+            for (const auto k : out.newton) cost->newton += k;
         }
         out.success = report.success;
         out.message = report.message;
@@ -676,19 +699,74 @@ TEST(CellLocalFieldDistributedLayoutMPI, CondensedSaddlePointClosureDoesNotDepen
     expectSameRun(serial_condensed, serial, 1e-10, "serial condensed saddle GA vs serial monolithic");
 }
 
-// The cost of the production path with FSILS, condensed against monolithic:
-// the saddle-point closure on a Tri3 24 x 24 grid, 10 generalized-alpha steps
-// (the time loop only), at the ranks of mpiexec.  Measurement (run on demand).
+// The cost of the production path, condensed against monolithic: the
+// saddle-point closure on Tri3 24 x 24 and 48 x 48 grids, 10 generalized-alpha
+// steps (the time loop only), FSILS at the ranks of mpiexec and Eigen on one
+// rank.  Measurement (run on demand).
 TEST(CellLocalFieldDistributedLayoutMPI, DISABLED_CondensedSaddlePointClosureCost)
 {
-    double t_mono = 0.0;
-    double t_cond = 0.0;
-    const auto mono = runSaddle(/*partitioned=*/true, setupOptions(true), true, /*condensed=*/false, 24, &t_mono);
-    const auto cond = runSaddle(/*partitioned=*/true, setupOptions(true), true, /*condensed=*/true, 24, &t_cond);
-    expectSameRun(cond, mono, 1e-9, "condensed vs monolithic, Tri3 24 x 24, FSILS");
-    if (worldRank() == 0) {
-        std::cout << "[condensed-cost] FSILS ranks=" << worldSize() << " Tri3 24x24 10 GA steps: time loop monolithic "
-                  << t_mono << " s, condensed " << t_cond << " s (ratio " << t_cond / t_mono << ")\n";
+    // Condensed against monolithic on the same case, alternating, three
+    // repeats each: FSILS on the distributed layout at any rank count, Eigen
+    // on one rank. Per step: the time loop (Newton total), the linear solves,
+    // and the rest (assembly, condensation, vector updates).
+    constexpr int repeats = 3;
+    using Costs = std::vector<FE::testing::LoopCost>;
+    const auto perStep = [](const Costs& c, auto value, bool worst) {
+        double out = worst ? 0.0 : 1e300;
+        for (const auto& k : c) {
+            const double v = value(k) / std::max(1, k.steps);
+            out = worst ? std::max(out, v) : std::min(out, v);
+        }
+        return out;
+    };
+    const auto loop = [](const FE::testing::LoopCost& k) { return k.loop_seconds; };
+    const auto solve = [](const FE::testing::LoopCost& k) { return k.solve_seconds; };
+    const auto rest = [](const FE::testing::LoopCost& k) { return k.loop_seconds - k.solve_seconds; };
+    const auto report = [&](const std::string& label, const Costs& c) {
+        if (worldRank() != 0) return;
+        std::cout << std::setprecision(4) << "[condensed-cost] " << label << ": nnz=" << c.front().nnz
+                  << " steps=" << c.front().steps << " newton=" << c.front().newton << " solves=" << c.front().solves
+                  << " | per step best s (spread):";
+        for (const auto& [name, value] : {std::pair<const char*, std::function<double(const FE::testing::LoopCost&)>>{
+                                              "loop", loop},
+                                          {"solve", solve},
+                                          {"rest", rest}}) {
+            const double best = perStep(c, value, false);
+            std::cout << " " << name << " " << best << " (" << (perStep(c, value, true) - best) / best << ")";
+        }
+        std::cout << "\n";
+    };
+    for (const int cells : {24, 48}) {
+        for (const bool partitioned : {true, false}) {
+            if (!partitioned && worldSize() != 1) continue;
+            const std::string label = std::string(partitioned ? "FSILS" : "Eigen") + " ranks=" +
+                                      std::to_string(worldSize()) + " Tri3 " + std::to_string(cells) + "x" +
+                                      std::to_string(cells) + " 10 GA steps";
+            Costs mono(repeats), cond(repeats);
+            const auto first_mono =
+                runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/false, cells, &mono[0]);
+            const auto first_cond =
+                runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/true, cells, &cond[0]);
+            for (int r = 1; r < repeats; ++r) {
+                (void)runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/false, cells, &mono[r]);
+                (void)runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/true, cells, &cond[r]);
+            }
+            // The start is monolithic on both systems; with the Eigen direct solve
+            // its cell-local rate differs by round-off that grows with the
+            // condition number (5e-10 at 24 x 24, 2e-9 at 48 x 48; the FSILS
+            // starts agree exactly).  The loop itself agrees to 2e-11.
+            expectSameRun(first_cond, first_mono, 1e-8, "condensed vs monolithic, " + label);
+            report(label + " monolithic", mono);
+            report(label + " condensed", cond);
+            if (worldRank() == 0) {
+                std::cout << std::setprecision(4) << "[condensed-cost] " << label
+                          << " condensed/monolithic (best per step): loop "
+                          << perStep(cond, loop, false) / perStep(mono, loop, false) << ", solve "
+                          << perStep(cond, solve, false) / perStep(mono, solve, false) << ", rest "
+                          << perStep(cond, rest, false) / perStep(mono, rest, false) << ", nnz "
+                          << static_cast<double>(cond.front().nnz) / static_cast<double>(mono.front().nnz) << "\n";
+            }
+        }
     }
 }
 

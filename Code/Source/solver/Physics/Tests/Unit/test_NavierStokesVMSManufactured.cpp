@@ -38,10 +38,12 @@
 #include "FE/TimeStepping/TimeLoop.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "FE/TimeStepping/VSVO_BDF_Controller.h"
+#include "FE/Tests/Unit/TimedLinearSolver.h"
 #include "Mesh/Mesh.h"
 #include "Mesh/Topology/DistributedTopology.h"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -2327,7 +2329,7 @@ struct RankRun {
 /// initialization), 10 generalized-alpha steps of 1e-2 on the N x N square:
 /// partitioned over MPI_COMM_WORLD (FSILS, gathered direct solve) or serial
 /// on MPI_COMM_SELF (Eigen, direct).
-RankRun runOnRanks(int n, bool partitioned, bool condensed = false)
+RankRun runOnRanks(int n, bool partitioned, bool condensed = false, FE::testing::LoopCost* cost = nullptr)
 {
     using namespace FE::backends;
     std::vector<real_t> coordinates;
@@ -2471,6 +2473,17 @@ RankRun runOnRanks(int n, bool partitioned, bool condensed = false)
     SolverOptions linear_options;
     linear_options.method = SolverMethod::Direct;
     auto linear = factory->createLinearSolver(linear_options);
+    FE::testing::TimedLinearSolver timed(*linear);
+    if (cost != nullptr) {
+        const auto* dist = condensed ? system.distributedCondensedSparsityIfAvailable("equations")
+                                     : system.distributedSparsityIfAvailable("equations");
+        long long nnz = partitioned && dist != nullptr
+                            ? static_cast<long long>(dist->getLocalNnz())
+                            : static_cast<long long>(condensed ? system.condensedSparsity("equations").getNnz()
+                                                               : system.sparsity("equations").getNnz());
+        if (partitioned && dist != nullptr) MPI_Allreduce(MPI_IN_PLACE, &nnz, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        cost->nnz = nnz;
+    }
 
     constexpr double t0 = 0.1, dt = 1e-2;
     constexpr int steps = 10;
@@ -2511,7 +2524,21 @@ RankRun runOnRanks(int n, bool partitioned, bool condensed = false)
     callbacks.on_step_rejected = [&](const ts::TimeHistory&, ts::StepRejectReason, const ts::NewtonReport&) {
         ++out.rejected;
     };
-    const auto report = ts::TimeLoop(loop).run(transient, *factory, *linear, history, callbacks);
+    MPI_Comm timing_comm = partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF;
+    MPI_Barrier(timing_comm);
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto report = ts::TimeLoop(loop).run(transient, *factory, timed, history, callbacks);
+    if (cost != nullptr) {
+        double times[2] = {std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count(),
+                           timed.seconds};
+        MPI_Allreduce(MPI_IN_PLACE, times, 2, MPI_DOUBLE, MPI_MAX, timing_comm);
+        cost->loop_seconds = times[0];
+        cost->solve_seconds = times[1];
+        cost->solves = timed.solves;
+        cost->steps = static_cast<int>(out.newton.size());
+        cost->newton = 0;
+        for (const auto k : out.newton) cost->newton += k;
+    }
     EXPECT_TRUE(report.success) << report.message;
     EXPECT_EQ(report.steps_taken, steps);
 
@@ -2673,6 +2700,74 @@ TEST(NavierStokesVMSManufacturedMPI, DynamicSubgridScalesCondensedDoNotDependOnT
     };
     compare(distributed, serial, "distributed condensed vs serial monolithic");
     compare(serial_condensed, serial, "serial condensed vs serial monolithic");
+}
+
+/// The cost of the production path, condensed against monolithic: the
+/// manufactured DynamicASGS case, 10 generalized-alpha steps on the N x N
+/// square, FSILS at the ranks of mpiexec and Eigen on one rank, three
+/// alternating repeats.  Per step: the time loop (Newton total), the linear
+/// solves and the rest (assembly, condensation, vector updates).  Measurement
+/// (run on demand).
+TEST(NavierStokesVMSManufacturedMPI, DISABLED_DynamicSubgridScalesCondensedCost)
+{
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (initialized == 0) {
+        GTEST_SKIP() << "Run this test under mpiexec.";
+    }
+    int rank = 0, size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    constexpr int repeats = 3;
+    using Costs = std::vector<FE::testing::LoopCost>;
+    const auto best = [](const Costs& c, auto value, bool worst) {
+        double out = worst ? 0.0 : 1e300;
+        for (const auto& k : c) {
+            const double v = value(k) / std::max(1, k.steps);
+            out = worst ? std::max(out, v) : std::min(out, v);
+        }
+        return out;
+    };
+    const auto loop = [](const FE::testing::LoopCost& k) { return k.loop_seconds; };
+    const auto solve = [](const FE::testing::LoopCost& k) { return k.solve_seconds; };
+    const auto rest = [](const FE::testing::LoopCost& k) { return k.loop_seconds - k.solve_seconds; };
+    for (const int n : {16, 32}) {
+        for (const bool partitioned : {true, false}) {
+            if (!partitioned && size != 1) continue;
+            const std::string label = std::string(partitioned ? "FSILS" : "Eigen") + " ranks=" + std::to_string(size) +
+                                      " N=" + std::to_string(n) + " 10 GA steps";
+            Costs mono(repeats), cond(repeats);
+            RankRun first_mono, first_cond;
+            for (int r = 0; r < repeats; ++r) {
+                auto m = runOnRanks(n, partitioned, /*condensed=*/false, &mono[static_cast<std::size_t>(r)]);
+                auto c = runOnRanks(n, partitioned, /*condensed=*/true, &cond[static_cast<std::size_t>(r)]);
+                if (r == 0) {
+                    first_mono = std::move(m);
+                    first_cond = std::move(c);
+                }
+            }
+            EXPECT_EQ(first_cond.newton, first_mono.newton) << label;
+            EXPECT_EQ(first_cond.rejected, first_mono.rejected) << label;
+            if (rank != 0) continue;
+            for (const auto& [path, c] : {std::pair<const char*, const Costs*>{"monolithic", &mono}, {"condensed", &cond}}) {
+                std::cout << std::setprecision(4) << "[condensed-cost] NS " << label << " " << path
+                          << ": nnz=" << c->front().nnz << " steps=" << c->front().steps
+                          << " newton=" << c->front().newton << " solves=" << c->front().solves
+                          << " | per step best s (spread): loop " << best(*c, loop, false) << " ("
+                          << (best(*c, loop, true) - best(*c, loop, false)) / best(*c, loop, false) << "), solve "
+                          << best(*c, solve, false) << " ("
+                          << (best(*c, solve, true) - best(*c, solve, false)) / best(*c, solve, false) << "), rest "
+                          << best(*c, rest, false) << " ("
+                          << (best(*c, rest, true) - best(*c, rest, false)) / best(*c, rest, false) << ")\n";
+            }
+            std::cout << std::setprecision(4) << "[condensed-cost] NS " << label
+                      << " condensed/monolithic (best per step): loop "
+                      << best(cond, loop, false) / best(mono, loop, false) << ", solve "
+                      << best(cond, solve, false) / best(mono, solve, false) << ", rest "
+                      << best(cond, rest, false) / best(mono, rest, false) << ", nnz "
+                      << static_cast<double>(cond.front().nnz) / static_cast<double>(mono.front().nnz) << "\n";
+        }
+    }
 }
 #endif
 
