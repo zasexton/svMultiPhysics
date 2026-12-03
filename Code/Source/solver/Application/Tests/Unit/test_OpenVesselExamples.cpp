@@ -1763,9 +1763,16 @@ void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& op
   set(fluid, "Force_x", 0.);
   set(fluid->FirstChildElement("Add_BC"), "External_pressure", 0.);
   if (options.ordinary_phase) {
-    set(fluid->FirstChildElement("Add_BC"), "Carry_material_interface", false);
+    auto* surface = fluid->FirstChildElement("Add_BC");
+    surface->DeleteChild(surface->FirstChildElement("Carry_material_interface"));
+    auto* algebra = fluid->FirstChildElement("LS")->FirstChildElement("Linear_algebra");
+    if (std::string_view(algebra->Attribute("type")) == "fsils") set(algebra, "Preconditioner", "rcs");
     auto* phase = fluid->NextSiblingElement("Add_equation");
-    set(phase, "Level_set_source", "unknown");
+    // The ordinary level-set module registers phi before the fluid binds its cut domain.
+    deck->InsertAfterChild(deck->FirstChildElement("Add_mesh"), phase);
+    set(phase, "Coupled", true);
+    set(fluid, "Coupled", true);
+    set(phase, "Level_set_source", "prescribed_data");
     set(phase, "Auto_register_level_set_field", true);
     set(phase, "Velocity_source", "constant");
     set(phase, "Constant_velocity", "0 0 0");
@@ -2167,11 +2174,14 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
   } cleanup{temp, root};
   const ScopedCurrentPath cwd(temp);
   if (root && restart) {
-    // A moving drop with a closed free surface has no wall-contact event.
+    // The ordinary active-domain solve needs a fully wet cell for its aggregation roots.
+    // The carried cases use a closed drop free of wall-contact events.
     std::ofstream("triangle.vtu") << R"xml(<?xml version="1.0"?>
 <VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>
 <Piece NumberOfPoints="5" NumberOfCells="4">
-<PointData><DataArray type="Float64" Name="phi" format="ascii">.25 .25 .25 .25 -.25</DataArray></PointData>
+<PointData><DataArray type="Float64" Name="phi" format="ascii">)xml"
+      << (continuation == ContinuationCheck::OrdinaryPhaseClock ? "-.25 -.25 .25 .25 -.25" : ".25 .25 .25 .25 -.25")
+      << R"xml(</DataArray></PointData>
 <Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">0 0 0 1 0 0 0 1 0 1 1 0 .5 .5 0</DataArray></Points>
 <Cells><DataArray type="Int32" Name="connectivity" format="ascii">0 1 4 1 3 4 3 2 4 2 0 4</DataArray>
 <DataArray type="Int32" Name="offsets" format="ascii">3 6 9 12</DataArray>
