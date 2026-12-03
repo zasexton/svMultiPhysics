@@ -2552,6 +2552,8 @@ DistributedMesh::CommHolder::~CommHolder() {
 
 void DistributedMesh::set_mpi_comm(MPI_Comm comm) {
     user_comm_ = comm;
+    bool keep_patterns = false;
+    bool rebuild_patterns = false;
 
 #ifdef MESH_HAS_MPI
     int initialized = 0;
@@ -2571,6 +2573,21 @@ void DistributedMesh::set_mpi_comm(MPI_Comm comm) {
 
       MPI_Comm_rank(internal_comm, &my_rank_);
       MPI_Comm_size(internal_comm, &world_size_);
+      if (world_size_ > 1) {
+        // Plans contain rank numbers and local indices. Compare the mesh-owned
+        // contexts while both are live. The caller may have freed its input handle.
+        int relation = MPI_UNEQUAL;
+        MPI_Comm_compare(comm_, internal_comm, &relation);
+        const bool same_ranks = relation == MPI_IDENT || relation == MPI_CONGRUENT;
+        const int local[2] = {same_ranks, exchange_patterns_ready_};
+        int totals[2] = {};
+        MPI_Allreduce(local, totals, 2, MPI_INT, MPI_SUM, internal_comm);
+        if (totals[0] == world_size_) {
+          keep_patterns = totals[1] == world_size_;
+          // Repair mixed readiness here while every rank can participate.
+          rebuild_patterns = totals[1] > 0 && !keep_patterns;
+        }
+      }
     } else {
       my_rank_ = 0;
       world_size_ = 1;
@@ -2586,6 +2603,12 @@ void DistributedMesh::set_mpi_comm(MPI_Comm comm) {
     comm_holder_ = std::make_shared<CommHolder>();
     comm_holder_->comm = internal_comm;
     comm_holder_->owns = owns_internal_comm;
+    if (!keep_patterns) {
+        invalidate_exchange_patterns_();
+        if (rebuild_patterns) {
+            rebuild_exchange_patterns_();
+        }
+    }
 }
 
 // ==========================================
@@ -2832,7 +2855,6 @@ void DistributedMesh::refresh_topology_ownership() {
         }
     }
 
-    invalidate_exchange_patterns_();
     gather_shared_entities();
 
     // Shared-entity discovery determines canonical owner ranks, but an
@@ -2874,41 +2896,19 @@ void DistributedMesh::refresh_topology_ownership() {
 
 void DistributedMesh::set_ownership(index_t entity_id, EntityKind kind,
                                    Ownership ownership, rank_t owner_rank) {
+    auto set_owner = [&](std::vector<Ownership>& flags, std::vector<rank_t>& ranks) {
+        if (entity_id < 0 || static_cast<size_t>(entity_id) >= flags.size()) return;
+        if (flags[entity_id] != ownership || (owner_rank >= 0 && ranks[entity_id] != owner_rank)) {
+            invalidate_exchange_patterns_();
+        }
+        flags[entity_id] = ownership;
+        if (owner_rank >= 0) ranks[entity_id] = owner_rank;
+    };
     switch (kind) {
-        case EntityKind::Vertex:
-            if (entity_id >= 0 && entity_id < static_cast<index_t>(vertex_owner_.size())) {
-                vertex_owner_[entity_id] = ownership;
-                if (owner_rank >= 0) {
-                    vertex_owner_rank_[entity_id] = owner_rank;
-                }
-            }
-            break;
-        case EntityKind::Face:
-            if (entity_id >= 0 && entity_id < static_cast<index_t>(face_owner_.size())) {
-                face_owner_[entity_id] = ownership;
-                if (owner_rank >= 0) {
-                    face_owner_rank_[entity_id] = owner_rank;
-                }
-            }
-            break;
-        case EntityKind::Edge:
-            if (entity_id >= 0 && entity_id < static_cast<index_t>(edge_owner_.size())) {
-                edge_owner_[entity_id] = ownership;
-                if (owner_rank >= 0) {
-                    edge_owner_rank_[entity_id] = owner_rank;
-                }
-            }
-            break;
-        case EntityKind::Volume:
-            if (entity_id >= 0 && entity_id < static_cast<index_t>(cell_owner_.size())) {
-                cell_owner_[entity_id] = ownership;
-                if (owner_rank >= 0) {
-                    cell_owner_rank_[entity_id] = owner_rank;
-                }
-            }
-            break;
-        default:
-            break;
+        case EntityKind::Vertex: set_owner(vertex_owner_, vertex_owner_rank_); break;
+        case EntityKind::Face:   set_owner(face_owner_, face_owner_rank_); break;
+        case EntityKind::Edge:   set_owner(edge_owner_, edge_owner_rank_); break;
+        case EntityKind::Volume: set_owner(cell_owner_, cell_owner_rank_); break;
     }
     if (local_mesh_) {
         local_mesh_->event_bus().notify(MeshEvent::PartitionChanged);
@@ -3045,6 +3045,14 @@ inline MeshBase extract_cells_by_gid(const MeshBase& mesh, const std::vector<gid
 } // namespace
 #endif // MESH_HAS_MPI
 
+bool DistributedMesh::any_rank_has_halo_() const {
+    const int local = ghost_levels_ > 0 || !ghost_vertices_.empty() || !ghost_cells_.empty() ||
+                      !ghost_faces_.empty() || !ghost_edges_.empty();
+    int any = 0;
+    MPI_Allreduce(&local, &any, 1, MPI_INT, MPI_MAX, comm_);
+    return any != 0;
+}
+
 void DistributedMesh::build_ghost_layer(int levels) {
 #ifdef MESH_HAS_MPI
     if (world_size_ == 1) return;
@@ -3054,7 +3062,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
     }
 
     // Always start from a clean (no-ghost) state.
-    if (ghost_levels_ > 0 || !ghost_cells_.empty() || !ghost_vertices_.empty()) {
+    if (any_rank_has_halo_()) {
         clear_ghosts();
     }
 
@@ -5216,10 +5224,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 #endif
 
 void DistributedMesh::clear_ghosts() {
-    ghost_vertices_.clear();
-    ghost_cells_.clear();
-    ghost_faces_.clear();
-    ghost_edges_.clear();
+    clear_ghost_indices_();
     ghost_levels_ = 0;
 
 #ifdef MESH_HAS_MPI
@@ -5698,21 +5703,11 @@ void DistributedMesh::update_ghosts(const std::vector<FieldHandle>& fields) {
     if (!local_mesh_) {
         return;
     }
+    if (!exchange_patterns_ready_) {
+        rebuild_exchange_patterns_();
+    }
     if (fields.empty()) {
         return;
-    }
-
-    // Check if exchange patterns are built
-    if (vertex_exchange_.send_ranks.empty() &&
-        vertex_exchange_.recv_ranks.empty() &&
-        cell_exchange_.send_ranks.empty() &&
-        cell_exchange_.recv_ranks.empty() &&
-        face_exchange_.send_ranks.empty() &&
-        face_exchange_.recv_ranks.empty() &&
-        edge_exchange_.send_ranks.empty() &&
-        edge_exchange_.recv_ranks.empty()) {
-        // Patterns not built - build them now
-        rebuild_exchange_patterns_();
     }
 
     auto pattern_for = [&](EntityKind kind) -> const ExchangePattern& {
@@ -6053,6 +6048,14 @@ void DistributedMesh::update_ghosts(const std::vector<FieldHandle>& fields) {
         }
     }
 
+    // Named fields can be registered or selected in a different order on each peer.
+    const auto by_name = [](const FieldHandle& lhs, const FieldHandle& rhs) {
+        return lhs.name < rhs.name;
+    };
+    for (auto& group : exchange_groups) {
+        std::sort(group.begin(), group.end(), by_name);
+    }
+
     // Performance timing (optional)
     double update_start = MPI_Wtime();
 
@@ -6063,7 +6066,8 @@ void DistributedMesh::update_ghosts(const std::vector<FieldHandle>& fields) {
     exchange_fields_packed(EntityKind::Edge, exchange_groups[3], tag_for(EntityKind::Edge, 0));
 
     // Accumulate fields (reduce to owner, then broadcast to copies).
-    for (const auto& [key, group] : accumulate_groups) {
+    for (auto& [key, group] : accumulate_groups) {
+        std::sort(group.begin(), group.end(), by_name);
         const EntityKind kind = static_cast<EntityKind>(key.first);
         const FieldScalarType type = static_cast<FieldScalarType>(key.second);
         accumulate_fields_typed(kind,
@@ -6073,15 +6077,9 @@ void DistributedMesh::update_ghosts(const std::vector<FieldHandle>& fields) {
                                 tag_for(kind, 2));
     }
 
-    if (getenv("MESH_VERBOSE")) {
-        double update_time = MPI_Wtime() - update_start;
-        double max_update_time = 0.0;
-        MPI_Reduce(&update_time, &max_update_time, 1, MPI_DOUBLE, MPI_MAX, 0, comm_);
-
-        if (my_rank_ == 0) {
-            std::cout << "Ghost/shared update for " << fields.size()
-                      << " fields completed in " << max_update_time << " seconds\n";
-        }
+    if (my_rank_ == 0 && getenv("MESH_VERBOSE")) {
+        std::cout << "Rank 0 ghost/shared update for " << fields.size()
+                  << " fields completed in " << (MPI_Wtime() - update_start) << " seconds\n";
     }
 
     local_mesh_->event_bus().notify(MeshEvent::FieldsChanged);
@@ -6112,6 +6110,10 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         return;
     }
 
+    if (!exchange_patterns_ready_) {
+        rebuild_exchange_patterns_();
+    }
+
     // Ensure current coordinates exist for in-place exchange.
     if (!local_mesh_->has_current_coords()) {
         local_mesh_->ensure_current_coords_buffer();
@@ -6120,13 +6122,6 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
     const int dim = local_mesh_->dim();
     if (dim <= 0) {
         return;
-    }
-
-    // Check if exchange patterns are built.
-    if (vertex_exchange_.send_ranks.empty() && vertex_exchange_.recv_ranks.empty() &&
-        cell_exchange_.send_ranks.empty() && cell_exchange_.recv_ranks.empty() &&
-        face_exchange_.send_ranks.empty() && face_exchange_.recv_ranks.empty()) {
-        rebuild_exchange_patterns_();
     }
 
     auto* coords = local_mesh_->X_cur_data_mutable();
@@ -7511,8 +7506,15 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
 	    // Step 7: Rebuild ghost layers
 	    // ========================================
 
-	    gather_shared_entities();
-	    build_ghost_layer(ghost_levels_);
+    if (ghost_levels_ > 0) {
+        gather_shared_entities();
+        build_ghost_layer(ghost_levels_);
+    } else {
+        // Migration imported only owned cells. Build the shared-entity plan for
+        // the new numbering before returning to neighbor-only field exchanges.
+        clear_ghost_indices_();
+        build_exchange_patterns();
+    }
 	#endif
 	}
 
@@ -7726,10 +7728,10 @@ void DistributedMesh::rebalance(PartitionHint hint,
         // ghost layer and gives ParMETIS the native cell->vertex incidence.
         if (want_mesh2dual) {
             // Ensure ownership and exchange patterns are valid before we assign global node IDs.
-            if (vertex_exchange_.send_ranks.empty() && vertex_exchange_.recv_ranks.empty() &&
-                cell_exchange_.send_ranks.empty() && cell_exchange_.recv_ranks.empty() &&
-                face_exchange_.send_ranks.empty() && face_exchange_.recv_ranks.empty() &&
-                edge_exchange_.send_ranks.empty() && edge_exchange_.recv_ranks.empty()) {
+            const int local_ready = exchange_patterns_ready_ ? 1 : 0;
+            int all_ready = 0;
+            MPI_Allreduce(&local_ready, &all_ready, 1, MPI_INT, MPI_MIN, comm_);
+            if (!all_ready) {
                 build_exchange_patterns();
             }
 
@@ -9755,8 +9757,8 @@ void DistributedMesh::rebuild_exchange_patterns_() {
         return;
     }
 
-    const bool gather_base_partition = ghost_levels_ == 0 && ghost_vertices_.empty() &&
-        ghost_cells_.empty() && ghost_faces_.empty() && ghost_edges_.empty();
+    exchange_patterns_ready_ = false;
+    const bool gather_base_partition = !any_rank_has_halo_();
 
     // Ensure derived entity GIDs are canonical before using them for shared/ghost detection or exchange patterns.
     if (local_mesh_) {
@@ -9988,6 +9990,7 @@ void DistributedMesh::rebuild_exchange_patterns_() {
     add_neighbors(cell_exchange_);
     add_neighbors(face_exchange_);
     add_neighbors(edge_exchange_);
+    exchange_patterns_ready_ = true;
 #endif
 }
 
@@ -10108,6 +10111,8 @@ void DistributedMesh::gather_shared_entities() {
         return;  // No shared entities in serial
     }
 
+    // Ownership discovery can change the peers or local indices in any pattern.
+    invalidate_exchange_patterns_();
     double gather_start = MPI_Wtime();
 
     // Get local entity GIDs

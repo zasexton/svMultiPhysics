@@ -505,12 +505,78 @@ int main(int argc, char** argv) {
         ASSERT_NEAR(e_data[e], svmp::test::expected_edge_value(svmp::test::edge_key(mesh, e)), 1e-12);
       }
     }
-
-    std::cout << "Migration codim metadata + current coords test PASSED (" << world << " ranks)\n";
   } else {
     ASSERT_EQ(dmesh.local_mesh().n_cells(), 0u);
+    ASSERT(dmesh.local_mesh().field_names(svmp::EntityKind::Vertex).empty());
+    ASSERT(dmesh.local_mesh().field_names(svmp::EntityKind::Volume).empty());
+    ASSERT(dmesh.local_mesh().field_names(svmp::EntityKind::Face).empty());
+    ASSERT(dmesh.local_mesh().field_names(svmp::EntityKind::Edge).empty());
   }
 
+  // Repopulate every rank from rank zero, keeping the original halo depth.
+  const auto& mesh = dmesh.local_mesh();
+  std::vector<svmp::rank_t> original_owners;
+  for (const auto gid : mesh.cell_gids()) {
+    original_owners.push_back(static_cast<svmp::rank_t>(gid - 1000));
+  }
+  dmesh.migrate(original_owners);
+
+  const auto owned = mesh.global_to_local_cell(1000 + rank);
+  ASSERT(owned != svmp::INVALID_INDEX);
+  ASSERT_EQ(dmesh.n_owned_cells(), 1u);
+  ASSERT_EQ(dmesh.owner_rank_cell(owned), rank);
+  ASSERT_EQ(mesh.region_label(owned), 300 + rank);
+  ASSERT_EQ(mesh.refinement_level(owned), static_cast<size_t>(rank + 1));
+  const auto cell_field = mesh.field_handle(svmp::EntityKind::Volume, "c_field");
+  const auto* cell_values = mesh.field_data_as<const svmp::real_t>(cell_field);
+  ASSERT(cell_values);
+  ASSERT_NEAR(cell_values[owned], 1000.25 + rank, 1e-12);
+
+  const auto face_key = svmp::test::marked_face_key_for_rank(rank);
+  const auto face = svmp::test::find_face_by_key(mesh, face_key);
+  ASSERT(face != svmp::INVALID_INDEX);
+  ASSERT_EQ(mesh.boundary_label(face), 100 + rank);
+  const auto face_field = mesh.field_handle(svmp::EntityKind::Face, "f_field");
+  const auto* face_values = mesh.field_data_as<const svmp::real_t>(face_field);
+  ASSERT(face_values);
+  ASSERT_NEAR(face_values[face],
+              svmp::test::expected_face_value(face_key), 1e-12);
+
+  const auto edge_key = svmp::test::marked_edge_key_for_rank(rank);
+  const auto edge = svmp::test::find_edge_by_key(mesh, edge_key);
+  ASSERT(edge != svmp::INVALID_INDEX);
+  ASSERT_EQ(mesh.edge_label(edge), 200 + rank);
+  const auto edge_field = mesh.field_handle(svmp::EntityKind::Edge, "e_field");
+  const auto* edge_values = mesh.field_data_as<const svmp::real_t>(edge_field);
+  ASSERT(edge_values);
+  ASSERT_NEAR(edge_values[edge],
+              svmp::test::expected_edge_value(edge_key), 1e-12);
+
+  ASSERT(mesh.has_current_coords());
+  ASSERT_EQ(mesh.active_configuration(), svmp::Configuration::Current);
+  const auto vertex_field = mesh.field_handle(svmp::EntityKind::Vertex, "v_field");
+  const auto* values = mesh.field_data_as<const svmp::real_t>(vertex_field);
+  ASSERT(values);
+  for (size_t v = 0; v < mesh.n_vertices(); ++v) {
+    const auto gid = mesh.vertex_gids()[v];
+    ASSERT_NEAR(values[v], gid, 1e-12);
+    for (int k = 0; k < 3; ++k) {
+      ASSERT_NEAR(mesh.X_cur()[3 * v + k], mesh.X_ref()[3 * v + k] + 1e-3 * (k + 1) * gid, 1e-12);
+    }
+  }
+
+  // A migration without a halo still returns a usable exchange plan for its new partition.
+  dmesh.clear_ghosts();
+  dmesh.migrate(std::vector<svmp::rank_t>(mesh.n_cells(), 0));
+  if (rank == 0) {
+    dmesh.update_ghosts({mesh.field_handle(svmp::EntityKind::Volume, "c_field")});
+    ASSERT_EQ(dmesh.n_owned_cells(), static_cast<size_t>(world));
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+
+  if (rank == 0) {
+    std::cout << "Migration codim metadata + current coords test PASSED (" << world << " ranks)\n";
+  }
   MPI_Finalize();
   return 0;
 }
