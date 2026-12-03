@@ -491,6 +491,32 @@ struct WireBuffer {
 };
 #endif
 
+// Caller-routed producers registered only their local mesh views. Reconcile
+// shared identities at one rank per key, including the charts of dry parents.
+void validateCallerRoutedReceivingCharts(const interfaces::PlanarMaterialCut& cut, const CollectiveCommunicator& comm)
+{
+#if FE_HAS_MPI
+    std::optional<WireBuffer> send, recv;
+    collectivePreparation(comm, "prepare caller-routed receiving charts", [&] {
+        send.emplace(comm.size());
+        recv.emplace(comm.size());
+        send->words = Builder::callerRoutedChartWords(cut, send->counts);
+        send->allocate();
+    });
+    MPI_Alltoall(send->counts.data(), 1, MPI_INT, recv->counts.data(), 1, MPI_INT, comm.native());
+    collectivePreparation(comm, "allocate caller-routed receiving charts", [&] { recv->allocate(); });
+    MPI_Alltoallv(send->words.data(), send->counts.data(), send->offsets.data(), MPI_UINT64_T,
+                  recv->words.data(), recv->counts.data(), recv->offsets.data(), MPI_UINT64_T, comm.native());
+    collectivePreparation(comm, "reconcile caller-routed receiving charts", [&] {
+        Builder::validateCallerRoutedChartWords(recv->words);
+    });
+#else
+    (void)cut;
+    (void)comm;
+    throw std::invalid_argument("distributed caller-routed receiving charts require MPI");
+#endif
+}
+
 // The boundary certificate is optional. If any owner cannot represent its
 // share of the exchange, all ranks use the existing exhaustive construction.
 template <class F>
@@ -556,7 +582,10 @@ void detail::requirePlanarMaterialProducerAgreement(const interfaces::PlanarMate
     if (!comm.isParallel()) return;
     if (!collectiveCanonicalWordsAgree(epoch.words, comm, "material source producer"))
         throw std::invalid_argument("material sources require the same accepted producer and epoch");
-    if (!epoch.distributed_mesh) validateCallerRoutedSources(cut, comm);
+    if (!epoch.distributed_mesh) {
+        validateCallerRoutedReceivingCharts(cut, comm);
+        validateCallerRoutedSources(cut, comm);
+    }
 }
 
 std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interfaces::PlanarMaterialCut& cut,

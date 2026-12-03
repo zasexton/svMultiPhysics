@@ -122,6 +122,9 @@ struct PlanarMaterialCutBuilder {
     static void appendCallerRoutedArrival(const PlanarMaterialCut& cut, const PlanarMaterialSourceId& source,
                                           std::vector<std::uint64_t>& words);
     static void validateCallerRoutedVisibility(const PlanarMaterialCut& cut, std::span<const std::uint64_t> arrivals);
+    /// Route each registered parent and numbered vertex to one checker by global ID.
+    static std::vector<std::uint64_t> callerRoutedChartWords(const PlanarMaterialCut& cut, std::span<int> counts);
+    static void validateCallerRoutedChartWords(std::span<const std::uint64_t> words);
     static std::uint64_t receivingParentDigest(const assembly::IMeshAccess& mesh, GlobalIndex cell);
     /// The cut was built for this receiving rank and communicator size.
     static bool matchesProducerPartition(const PlanarMaterialCut& cut, int rank, int size);

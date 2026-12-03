@@ -9,6 +9,7 @@
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
 #include "Systems/PlanarMaterialP1VertexTrace.h"
+#include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -529,7 +530,9 @@ TEST(PlanarMaterialSources, ReconcilesCallerRoutedHaloCellsWithAnEmptyPeer)
         native->set_vertex_gids(ids);
         if (!empty) {
             native->set_cell_gids({7});
-            const int owner = change == Change::TwoOwners ? comm.rank() : (change == Change::NoOwner ? 2 : 0);
+            int owner = 0;
+            if (change == Change::TwoOwners) owner = comm.rank();
+            if (change == Change::NoOwner) owner = 2;
             native->set_ownership(0, svmp::EntityKind::Volume,
                 owner == comm.rank() ? svmp::Ownership::Owned : svmp::Ownership::Ghost, owner);
         }
@@ -547,6 +550,28 @@ TEST(PlanarMaterialSources, ReconcilesCallerRoutedHaloCellsWithAnEmptyPeer)
             EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(cut, {}, comm), std::exception);
         }
     }
+}
+
+TEST(PlanarMaterialSources, UsesTheOwnerDeclarationWhenTheGhostAdapterHasNoOwnerRank)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2) GTEST_SKIP();
+    class Halo final : public forms::test::SingleTriangleMeshAccess {
+      public:
+        explicit Halo(int rank) : rank_(rank) {}
+        int parallelRank() const override { return rank_; }
+        int parallelSize() const override { return 2; }
+        bool globalCellIdsAvailable() const override { return true; }
+        bool isOwnedCell(GlobalIndex) const override { return rank_ == 0; }
+        GlobalIndex numOwnedCells() const override { return rank_ == 0 ? 1 : 0; }
+        void forEachOwnedCell(std::function<void(GlobalIndex)> visit) const override { if (rank_ == 0) visit(0); }
+      private:
+        int rank_;
+    };
+    const Halo mesh(comm.rank());
+    EXPECT_EQ(mesh.getCellOwnerRank(0), comm.rank() == 0 ? 0 : -1);
+    const auto cut = interfaces::buildPlanarMaterialCut(request(1), mesh, {});
+    EXPECT_TRUE(gatherPlanarMaterialSourceFacets(cut, {}, comm).empty());
 }
 
 TEST(PlanarMaterialSources, RejectsDifferentDistributedReceivingMeshesAtTheSameEpoch)
