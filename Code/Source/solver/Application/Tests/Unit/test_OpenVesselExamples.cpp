@@ -35,6 +35,8 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <bit>
+#include "FE/Auxiliary/AuxiliaryStateManager.h"
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -1725,7 +1727,218 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 #endif
 }
 
-void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, bool restart = false, bool driven = true)
+enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary };
+
+struct ContinuationDeck {
+  double dt{1./1024}, min_dt{}, max_dt{};
+  int interval{1};
+  bool scalars{true}, adaptive{}, rcr{}, resolve{};
+};
+
+void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& options)
+{
+  auto* deck = xml.RootElement();
+  auto* general = deck->FirstChildElement("GeneralSimulationParameters");
+  const auto set = [&](auto* parent, const char* key, auto value) {
+    auto* entry = parent->FirstChildElement(key);
+    if (!entry) entry = parent->InsertNewChildElement(key);
+    entry->SetText(value);
+  };
+  set(general, "Start_time", 0.);
+  set(general, "Time_step_size", options.dt);
+  set(general, "Save_results_to_VTK_format", false);
+  set(general, "Combine_time_series", false);
+  set(general, "Write_scalar_history", options.scalars);
+  set(general, "Increment_in_saving_restart_files", options.interval);
+  set(general, "Enable_adaptive_time_loop", options.adaptive);
+  set(general, "Adaptive_time_loop_min_dt", options.min_dt);
+  set(general, "Adaptive_time_loop_max_dt", options.max_dt);
+  set(general, "Adaptive_time_loop_increase_factor", 2.);
+  set(general, "Adaptive_time_loop_target_newton_iterations", 100);
+  auto* fluid = deck->FirstChildElement("Add_equation");
+  set(fluid, "Force_x", 0.);
+  set(fluid->FirstChildElement("Add_BC"), "External_pressure", 0.);
+  if (options.rcr) {
+    auto* face = deck->FirstChildElement("Add_mesh")->InsertNewChildElement("Add_face");
+    face->SetAttribute("name", "outlet");
+    set(face, "Face_file_path", "outlet.vtp");
+    auto* bc = fluid->InsertNewChildElement("Add_BC");
+    bc->SetAttribute("name", "outlet");
+    set(bc, "Type", "Neu");
+    set(bc, "Time_dependence", "RCR");
+    auto* rcr = bc->InsertNewChildElement("RCR_values");
+    for (const auto* key : {"Capacitance", "Proximal_resistance", "Distal_resistance", "Initial_pressure"})
+      set(rcr, key, 1.);
+    set(rcr, "Distal_pressure", 0.);
+  }
+}
+
+template<class Run>
+void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm, Run run)
+{
+  using namespace application::core;
+  constexpr double unit = 1./1024;
+  const bool root = comm.rank() == 0;
+  const auto sync = [&] {
+#if FE_HAS_MPI
+    if (comm.is_parallel()) MPI_Barrier(comm.native());
+#endif
+  };
+#if FE_HAS_MPI
+  const svmp::FE::systems::CollectiveCommunicator fe_comm(comm.native());
+#else
+  const svmp::FE::systems::CollectiveCommunicator fe_comm;
+#endif
+  const auto bytes = [](const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) throw std::runtime_error("missing test file " + path.string());
+    return std::string(std::istreambuf_iterator<char>(stream), {});
+  };
+  const auto rows = [&](const std::string& name) {
+    std::istringstream input(bytes(fs::path(name) / "scalar_history.csv"));
+    std::string line;
+    std::getline(input, line);
+    std::vector<std::pair<int,double>> out;
+    while (std::getline(input, line)) {
+      const auto comma = line.find(',');
+      out.emplace_back(std::stoi(line.substr(0, comma)), std::stod(line.substr(comma+1)));
+    }
+    return out;
+  };
+  const auto stage = [&](const fs::path& packet, const std::string& folder) {
+    if (root) {
+      fs::create_directories(folder);
+      fs::copy_file(packet, fs::path(folder)/"state_last.bin", fs::copy_options::overwrite_existing);
+    }
+    sync();
+  };
+  ContinuationDeck fixed;
+  if (test == ContinuationCheck::Scalars) {
+    run(4, false, "series", "state", &fixed);
+    const auto original = bytes("series/scalar_history.csv");
+    const auto history = rows("series");
+    ASSERT_EQ(history.size(), 4u);
+    for (int i=0; i<4; ++i) EXPECT_EQ(history[i], (std::pair<int,double>{i+1, (i+1)*unit}));
+    run(4, true, "series", "state", &fixed);
+    EXPECT_EQ(bytes("series/scalar_history.csv"), original);
+    stage("series/state_002.bin", "branch");
+    run(4, true, "branch", "state", &fixed);
+    EXPECT_EQ(bytes("branch/scalar_history.csv"), original);
+    stage("series/state_002.bin", "series");
+    run(2, true, "series", "state", &fixed);
+    EXPECT_EQ(rows("series").size(), 2u);
+    run(4, true, "series", "state", &fixed);
+    run(4, true, "series", "state", &fixed);
+    EXPECT_EQ(bytes("series/scalar_history.csv"), original);
+    stage("series/state_002.bin", "wrong");
+    if (root) std::ofstream("wrong/scalar_history.csv") << "step,time,other\n2,0.1,123\n";
+    sync();
+    const auto wrong = bytes("wrong/scalar_history.csv");
+    EXPECT_THROW(run(4, true, "wrong", "state", &fixed), std::exception);
+    EXPECT_EQ(bytes("wrong/scalar_history.csv"), wrong);
+    auto disabled=fixed; disabled.scalars=false;
+    run(4, true, "wrong", "state", &disabled);
+    EXPECT_EQ(bytes("wrong/scalar_history.csv"), wrong);
+    run(2, false, "disabled", "state", &disabled);
+    stage("disabled/state_002.bin", "enabled");
+    run(4, true, "enabled", "state", &fixed);
+    ASSERT_EQ(rows("enabled").size(), 2u);
+    EXPECT_EQ(rows("enabled").front().first, 3);
+    return;
+  }
+  if (test == ContinuationCheck::Auxiliary) {
+    run(1, false, "rcr", "state", &fixed);
+    const auto last=bytes("rcr/state_last.bin"), archived=bytes("rcr/state_001.bin");
+    const auto csv=bytes("rcr/scalar_history.csv");
+    if (root) std::ofstream("outlet.vtp") << R"xml(<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian"><PolyData><Piece NumberOfPoints="2" NumberOfLines="1"><Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">1 0 0 1 1 0</DataArray></Points><Lines><DataArray type="Int32" Name="connectivity" format="ascii">0 1</DataArray><DataArray type="Int32" Name="offsets" format="ascii">2</DataArray></Lines></Piece></PolyData></VTKFile>)xml";
+    sync();
+    auto rcr = fixed; rcr.rcr = true; rcr.resolve = true;
+    run(2, false, "rcr", "state", &rcr);
+    Parameters params; params.read_xml("solver.xml");
+    auto sim = SimulationBuilder(params).build();
+    const auto* aux = sim.fe_system->auxiliaryStateManagerIfPresent();
+    bool found = false;
+    if (aux) for (std::size_t i=0; i<aux->blockCount(); ++i) {
+      const auto& block = aux->state().block(i);
+      const auto values = block.committed();
+      found |= std::find(values.begin(), values.end(), 1.) != values.end();
+    }
+    ASSERT_TRUE(svmp::FE::systems::collectiveAnyTrue(found, fe_comm));
+    rcr.resolve = false;
+    for (const bool resume : {false, true}) {
+      rcr.interval = resume ? 0 : 1;
+      try { run(2, resume, "rcr", "state", &rcr); ADD_FAILURE() << "accepted incomplete auxiliary persistence"; }
+      catch (const std::exception& e) { EXPECT_NE(std::string_view(e.what()).find("auxiliary"), std::string_view::npos) << e.what(); }
+      EXPECT_EQ(bytes("rcr/state_last.bin"), last);
+      EXPECT_EQ(bytes("rcr/state_001.bin"), archived);
+      EXPECT_EQ(bytes("rcr/scalar_history.csv"), csv);
+      EXPECT_FALSE(fs::exists("rcr/state_002.bin"));
+    }
+    return;
+  }
+  auto adaptive=fixed;
+  adaptive.dt=4*unit; adaptive.adaptive=true; adaptive.max_dt=8*unit;
+  run(5, false, "adaptive", "state", &adaptive);
+  stage("adaptive/state_001.bin", "seed");
+  const auto first=readPlanarMaterialRestart("seed/state", fe_comm);
+  EXPECT_EQ(first.next_dt, 8*unit);
+  if (test == ContinuationCheck::Schedule) {
+    auto twice=fixed; twice.dt=2*unit;
+    auto bounded=adaptive; bounded.max_dt=2*unit;
+    for (const auto& [name, config] : std::vector<std::pair<std::string,ContinuationDeck>>{
+           {"same", adaptive}, {"fixed", twice}, {"bounded", bounded}}) {
+      stage("adaptive/state_001.bin", name);
+      run(5, true, name, "state", &config);
+      const auto actual=rows(name);
+      ASSERT_GE(actual.size(), 2u);
+      EXPECT_EQ(actual[1].second-actual[0].second, name=="same" ? 8*unit : 2*unit);
+      if (name=="same") EXPECT_EQ(readPlanarMaterialRestart("same/state", fe_comm).history,
+                                  readPlanarMaterialRestart("adaptive/state", fe_comm).history);
+    }
+    run(8, false, "short", "state", &fixed);
+    stage("short/state_008.bin", "extended");
+    auto coarse=fixed; coarse.dt=4*unit;
+    run(4, true, "extended", "state", &coarse);
+    EXPECT_EQ(rows("extended").back(), (std::pair<int,double>{10,16*unit}));
+    return;
+  }
+  // Encode the legacy outer layout around a real four-cell mesh, field and history.
+  for (unsigned version : {1u,2u,3u}) {
+    for (const bool bounded : {false,true}) {
+      const auto name = "legacy"+std::to_string(version)+(bounded?"a":"f");
+      stage("adaptive/state_001.bin", name);
+      if (root) {
+        std::vector<std::uint64_t> w{0x53564d5046525330ull+version, first.scheme,
+          std::bit_cast<std::uint64_t>(first.spectral_radius), std::bit_cast<std::uint64_t>(first.density),
+          std::bit_cast<std::uint64_t>(first.map_elapsed), std::bit_cast<std::uint64_t>(first.next_dt),
+          1,first.maintenance_sequence,first.energy_sequence,first.energy_history_contiguous};
+        for (const auto* part : {&first.geometry,&first.history,&first.background}) {
+          w.push_back(part->size()); w.insert(w.end(),part->begin(),part->end());
+        }
+        const auto text = [&](const std::string& x) {w.push_back(x.size());w.insert(w.end(),x.begin(),x.end());};
+        w.push_back(first.initial_wet_volume.size());
+        for (const auto& [key,value] : first.initial_wet_volume) {text(key);w.push_back(std::bit_cast<std::uint64_t>(value));}
+        if(version>1) text("../adaptive");
+        w.push_back(0); w.push_back(svmp::FE::systems::planarMaterialWordDigest(w));
+        std::ofstream out(fs::path(name)/"state_last.bin",std::ios::binary|std::ios::trunc);
+        for(auto word:w) for(unsigned j=0;j<8;++j) out.put(static_cast<char>(word>>(j*8)));
+      }
+      sync();
+      auto current=fixed;current.dt=2*unit;current.adaptive=bounded;current.max_dt=2*unit;
+      run(4,true,name,"state",&current);
+      const auto actual=rows(name);
+      ASSERT_FALSE(actual.empty());
+      auto second=std::find_if(actual.begin(),actual.end(),[](const auto& r){return r.first==2;});
+      ASSERT_NE(second,actual.end()); EXPECT_EQ(second->second,6*unit);
+      EXPECT_EQ(actual.front().first,version==1?2:1);
+      run(5,true,name,"state",&current);
+      EXPECT_EQ(rows(name).back().second,10*unit);
+    }
+  }
+}
+
+void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, bool restart = false, bool driven = true,
+                                   ContinuationCheck continuation = ContinuationCheck::None)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && FE_HAS_EIGEN)
   GTEST_SKIP() << "Requires the native Triangle3 mesh and Eigen";
@@ -1773,7 +1986,8 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
 <DataArray type="UInt8" Name="types" format="ascii">5 5</DataArray></Cells>
 </Piece></UnstructuredGrid></VTKFile>)xml";
   }
-  const auto run = [&](int steps, bool resume, std::string_view folder, std::string_view restart_prefix) {
+  const auto run = [&](int steps, bool resume, std::string_view folder, std::string_view restart_prefix,
+                       const ContinuationDeck* settings = nullptr) {
   if (root) {
   std::ofstream("solver.xml") << R"xml(<?xml version="1.0"?>
 <svMultiPhysicsFile version="0.1"><GeneralSimulationParameters>
@@ -1807,8 +2021,22 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
 #if FE_HAS_MPI
   if (comm.is_parallel()) MPI_Barrier(comm.native());
 #endif
-  application::core::ApplicationDriver::run((temp/"solver.xml").string());
+  if (root && settings) {
+    tinyxml2::XMLDocument doc;
+    if (doc.LoadFile("solver.xml") != tinyxml2::XML_SUCCESS) throw std::runtime_error("cannot read fixture XML");
+    editContinuationDeck(doc, *settings);
+    if (doc.SaveFile("solver.xml") != tinyxml2::XML_SUCCESS) throw std::runtime_error("cannot save fixture XML");
+  }
+#if FE_HAS_MPI
+  if (comm.is_parallel()) MPI_Barrier(comm.native());
+#endif
+  using Driver = application::core::ApplicationDriver;
+  Driver::run((temp/"solver.xml").string(), settings && settings->resolve ? Driver::RunMode::ResolveOnly : Driver::RunMode::Full);
   };
+  if (continuation != ContinuationCheck::None) {
+    checkCarriedContinuation(continuation, comm, run);
+    return;
+  }
   if (restart) {
     const auto initial_output = temp / (driven ? "results" : "original&water");
     const auto initial_xml_folder = driven ? "results" : "original&amp;water";
@@ -1984,6 +2212,26 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRestartsBackwardEulerWithRedistancing
 TEST(OpenVesselExamples, QuiescentCarriedFreeSurfaceRestoresItsOutputHistory)
 {
   checkCarriedFreeSurfaceOutput("GeneralizedAlpha", true, true, false);
+}
+
+TEST(OpenVesselExamples, CarriedRestartRetainsAcceptedScalarHistory)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Scalars);
+}
+
+TEST(OpenVesselExamples, CarriedRestartUsesTheRequestedPhysicalSchedule)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Schedule);
+}
+
+TEST(OpenVesselExamples, CarriedRestartReadsLegacyScalarAndSchedule)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Legacy);
+}
+
+TEST(OpenVesselExamples, CarriedRestartRefusesUnencodedRcrState)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Auxiliary);
 }
 
 TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfiguredPrefix)
