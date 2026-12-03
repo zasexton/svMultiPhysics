@@ -78,11 +78,11 @@ void logPlanarMaterialComponentBalances(std::string_view domain, int step,
         const auto& geometry = interval.geometry;
         LogRecord record("ApplicationDriver", "accepted material component balance");
         record.diagnostic("material_component_interval").quoted("domain", domain).integer("step", step)
-            .real("start_time", interval.start_time).real("end_time", interval.end_time)
+            .real("start_time", interval.start_time).real("end_time", interval.end_time).real("map_elapsed", interval.map_elapsed)
             .integer("source_count", geometry.sources.size()).integer("target_count", geometry.targets.size())
             .integer("transfer_count", geometry.transfers.size());
         const auto child = [&](std::string_view diagnostic) -> LogRecord& {
-            return record.child(diagnostic, {"domain", "step", "start_time", "end_time"});
+            return record.child(diagnostic, {"domain", "step", "start_time", "end_time", "map_elapsed"});
         };
         for (const auto& [id, source] : geometry.sources) {
             auto& line = child("material_component_source").integer("source", id);
@@ -100,6 +100,9 @@ void logPlanarMaterialComponentBalances(std::string_view domain, int step,
             appendMoments(line, "departure", transfer.departure);
             appendMoments(line, "arrival", transfer.arrival);
             line.real("integrated_area_change", transfer.integrated_area_change);
+            const auto& momentum = interval.momentum.at(ids);
+            line.real("departure_momentum_x", momentum.departure[0]).real("departure_momentum_y", momentum.departure[1])
+                .real("arrival_momentum_x", momentum.arrival[0]).real("arrival_momentum_y", momentum.arrival[1]);
         }
         logRecord(record);
     }

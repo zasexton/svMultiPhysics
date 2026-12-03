@@ -41,12 +41,12 @@ void prepareCollectively(const CollectiveCommunicator& comm, const char* phase, 
     FE::systems::requireCollectivePhasePreparation(failure, comm, phase);
 }
 
-std::vector<Real> stageVelocity(const ts::CandidateStageObservation& observation,
+std::vector<Real> regionalVelocity(const FE::backends::GenericVector* vector,
                                 const FE::systems::FESystem& system, FE::FieldId velocity,
                                 const PlanarMaterialP1Layout& layout, const CollectiveCommunicator& comm)
 {
     FE::systems::SystemStateView state;
-    state.u_vector = observation.state_vector;
+    state.u_vector = vector;
     const auto values = FE::systems::captureFeOrderedVectorCollectively(state, comm);
     std::vector<Real> field;
     prepareCollectively(comm, "read regional Newton stage", [&] {
@@ -233,6 +233,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             bool endpoint_install_started = false;
             std::optional<ts::TimeHistory> transferred;
             std::vector<PlanarMaterialTriangle> endpoint_motion;
+            std::vector<Real> measured_stage_velocity;
             const ts::TimeLoopCallbacks empty;
             const auto& observers = run ? run->observers : empty;
             auto callbacks = observers;
@@ -264,7 +265,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 return observe(transferred ? *transferred : pending);
             };
             callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observed) {
-                const auto field = stageVelocity(observed, system, fluid->velocity, *stage.layout, comm);
+                auto field = regionalVelocity(observed.state_vector, system, fluid->velocity, *stage.layout, comm);
                 const auto values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout, mesh, field, 2, comm);
                 Real local_defect = 0, local_correction = 0;
                 prepareCollectively(comm, "measure material kinematic defect", [&] {
@@ -291,6 +292,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 });
                 defect = FE::systems::collectiveMaxDouble(local_defect, comm);
                 vertex_correction = FE::systems::collectiveMaxDouble(local_correction, comm);
+                if (run && run->balances && stage_elapsed != dt) measured_stage_velocity = std::move(field);
                 if (observers.on_candidate_stage) {
                     auto stage_observation = observed;
                     stage_observation.attempt_index = stage_attempt;
@@ -344,19 +346,26 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 restore_stage();
             };
             callbacks.on_step_commit_ready = [&](ts::TimeHistory& pending) {
-                if (run && run->balances) {
-                    auto& balances = *run->balances;
-                    balances.push_back({start_time, start_time + stage_elapsed,
-                        FE::systems::measurePlanarMaterialComponentBalance(*source, source_layout, *arriving, *stage.layout,
-                            trial, mesh, mesh, stage_elapsed, comm)});
-                    if (transferred) {
-                        balances.push_back({start_time + stage_elapsed, start_time + dt,
-                            FE::systems::measurePlanarMaterialComponentBalance(*arriving, *stage.layout, *result.material,
-                                *result.layout, endpoint_motion, mesh, mesh, dt - stage_elapsed, comm)});
-                    }
-                }
                 if (observers.on_step_commit_ready)
                     on_endpoint(pending, [&](auto& end) { observers.on_step_commit_ready(end); });
+                if (run && run->balances) {
+                    auto& balances = *run->balances;
+                    const auto& end = transferred ? *transferred : pending;
+                    const auto& end_layout = transferred ? *result.layout : *stage.layout;
+                    const auto endpoint = regionalVelocity(&end.u(), system, fluid->velocity, end_layout, comm);
+                    const auto& first = transferred ? measured_stage_velocity : endpoint;
+                    const auto from_source = [&](auto row, auto d) { return saved.velocity(row, d); };
+                    const auto from_first = [&](auto row, auto d) { return first.at(2 * row + d); };
+                    balances.push_back(measurePlanarMaterialFlowInterval(start_time, start_time + stage_elapsed,
+                        stage_elapsed, fluid->density, *source, source_layout, *arriving, *stage.layout,
+                        trial, mesh, from_source, from_first, comm));
+                    if (transferred) {
+                        const auto at_end = [&](auto row, auto d) { return endpoint.at(2 * row + d); };
+                        balances.push_back(measurePlanarMaterialFlowInterval(start_time + stage_elapsed, start_time + dt,
+                            dt - stage_elapsed, fluid->density, *arriving, *stage.layout, *result.material, *result.layout,
+                            endpoint_motion, mesh, from_first, at_end, comm));
+                    }
+                }
                 if (transferred) pending = std::move(*transferred);
             };
             callbacks.on_step_rejected = [&](const auto& h, auto reason, const auto& nr) {

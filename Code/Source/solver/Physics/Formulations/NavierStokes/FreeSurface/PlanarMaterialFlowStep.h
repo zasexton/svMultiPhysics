@@ -3,7 +3,7 @@
  */
 #pragma once
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
-#include "FE/Systems/PlanarMaterialComponentBalance.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowBalance.h"
 #include "FE/TimeStepping/TimeLoop.h"
 
 namespace svmp::FE::level_set { class LevelSetGeometryService; }
@@ -14,11 +14,6 @@ namespace svmp::Physics::formulations::navier_stokes::free_surface {
 struct PlanarMaterialFlowSolvers {
     std::unique_ptr<FE::backends::BackendFactory> factory;
     std::unique_ptr<FE::backends::LinearSolver> linear;
-};
-
-struct PlanarMaterialFlowIntervalBalance {
-    FE::Real start_time{}, end_time{};
-    FE::systems::PlanarMaterialComponentBalance geometry;
 };
 
 /// Connections between incoming and outgoing components on each accepted map.

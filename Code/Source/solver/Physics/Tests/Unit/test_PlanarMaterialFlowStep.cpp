@@ -7,12 +7,14 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Assembly/MeshAccess.h"
 #include "FE/Constraints/SystemConstraint.h"
 #include "FE/Geometry/CutQuadratureMapping.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Mesh.h"
@@ -208,6 +210,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
             EXPECT_NEAR(h.time(), .2 + accepted*dt/2, 1.e-14);
         };
         int measured = 0;
+        std::array<double, 2> preceding_momentum{physics.density * .02 * speed, 0.};
         const auto measure = [&](int step, std::span<const flow::PlanarMaterialFlowIntervalBalance> intervals) {
             ++measured;
             EXPECT_EQ(step, input.stepIndex());
@@ -221,6 +224,11 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
                 const auto& balance = interval.geometry;
                 ASSERT_EQ(balance.transfers.size(), 1u);
                 const auto& [ids, transfer] = *balance.transfers.begin();
+                ASSERT_EQ(interval.momentum.size(), 1u);
+                const auto& momentum = interval.momentum.at(ids);
+                for (std::size_t d = 0; d < 2; ++d)
+                    EXPECT_NEAR(momentum.departure[d], preceding_momentum[d], 2.e-12);
+                preceding_momentum = momentum.arrival;
                 EXPECT_NEAR(balance.sources.at(ids.first).accepted.area, .02, 1.e-12);
                 EXPECT_NEAR(balance.targets.at(ids.second).area, transfer.arrival.area, 1.e-14);
                 EXPECT_GT(transfer.arrival.first[0], transfer.departure.first[0]);
@@ -285,6 +293,86 @@ TEST(PlanarMaterialFlow, ReimposesNewStrongEndpointConditionsAndReconcilesTheMat
 TEST(PlanarMaterialFlow, RetriesTheProjectedEndpointAndPublishesOnlyAcceptedIntervals)
 {
     checkAcceleratingDrop(true, true);
+}
+
+TEST(PlanarMaterialFlow, MeasuresIndependentAffineMomentaInTheOldAndNewPhysicalAreas)
+{
+    using Triangle = FE::interfaces::PlanarMaterialTriangle;
+    using Coordinates = FE::interfaces::PlanarTriangleCoordinates;
+    const CellShape shape{CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<MeshBase>();
+    base->build_from_arrays(2, {0,0, 1,0, 0,1}, {0,3}, {0,1,2}, {shape});
+    base->set_vertex_gids({0,1,2});
+    base->set_cell_gids({0});
+    base->finalize();
+    const auto native = create_mesh(base);
+    const FE::assembly::MeshAccess mesh(*native);
+    const FE::systems::CollectiveCommunicator comm;
+    FE::interfaces::CutInterfaceDomainRequest request;
+    request.source = FE::interfaces::LevelSetInterfaceSource::fromEvaluator("drop", 1, 1);
+    request.generated_domain_id = "drops";
+    request.interface_marker = 17;
+    request.quadrature_order = 2;
+    std::array<Triangle, 2> seeds;
+    for (std::size_t i = 0; i < seeds.size(); ++i) {
+        const double x = i ? .5 : .125;
+        auto& t = seeds[i];
+        t.source_parent_global_id = 0;
+        t.source_region = i + 1;
+        t.interface_edges = {3*i+1,3*i+2,3*i+3};
+        t.source_coordinates = t.departure = t.arrival = {{{x,.125,0}, {x+.125,.125,0}, {x,.25,0}}};
+    }
+    const auto source = FE::systems::buildDistributedPlanarMaterialCut(request, mesh, seeds, comm);
+    const auto old_layout = FE::dofs::buildPlanarMaterialP1Layout(source, mesh, comm);
+    auto motion = FE::systems::conformingPlanarMaterialSources(source, mesh, comm);
+    for (auto& t : motion) {
+        Coordinates displacement{};
+        const bool left = t.departure[0][0] < .4;
+        for (std::size_t j = 0; j < 3; ++j) {
+            const auto& x = t.departure[j];
+            if (left) displacement[j][0] = .03125 + .5 * (x[0] - .125);
+            else displacement[j][1] = -.5 * (x[1] - .125);
+        }
+        t = t.withVertexDisplacements(displacement);
+    }
+    ++request.source.value_revision;
+    const auto target = FE::systems::buildDistributedPlanarMaterialCut(request, mesh, motion, comm);
+    const auto new_layout = FE::dofs::buildPlanarMaterialP1Layout(target, mesh, comm);
+    const auto velocity = [](bool left, bool arrival, double x, double y) {
+        const double offset = left ? 1. : -3.;
+        return arrival ? std::array{offset + y, -offset + 2*x} : std::array{offset + 2*x-y, offset - x-y};
+    };
+    const auto coefficients = [&](const auto& cut, const auto& layout, bool arrival) {
+        std::vector<std::array<double, 2>> values(layout.numRows());
+        for (const auto& r : cut.domain.volumeRegions()) {
+            if (r.side != FE::geometry::CutIntegrationSide::Negative) continue;
+            const bool left = r.centroid[0] < .4;
+            for (const auto row : layout.ownerVolumeRows(0, r.stable_id)) {
+                const auto vertex = layout.key(row).vertex_global_id;
+                values[row] = velocity(left, arrival, vertex == 1 ? 1. : 0., vertex == 2 ? 1. : 0.);
+            }
+        }
+        return values;
+    };
+    const auto old = coefficients(source, old_layout, false), now = coefficients(target, new_layout, true);
+    constexpr double rho = 2.5, old_area = .125 * .125 / 2;
+    const auto measured = flow::measurePlanarMaterialFlowInterval(1.,2.,1.,rho,source,old_layout,target,new_layout,
+        motion,mesh,[&](auto row, auto d) { return old.at(row)[d]; },[&](auto row, auto d) { return now.at(row)[d]; },comm);
+    ASSERT_EQ(measured.momentum.size(), 2u);
+    for (const auto& [ids, pair] : measured.momentum) {
+        const auto& geometry = measured.geometry.transfers.at(ids);
+        const bool left = geometry.departure.first[0] < .4 * old_area;
+        const double x = (left ? .125 : .5) + .125/3, y = .125 + .125/3;
+        const auto u = velocity(left, false, x, y);
+        const auto v = velocity(left, true, left ? x + .03125 + .5*(x-.125) : x, left ? y : y - .5*(y-.125));
+        const double new_area = old_area * (left ? 1.5 : .5);
+        EXPECT_DOUBLE_EQ(geometry.departure.area, old_area);
+        EXPECT_DOUBLE_EQ(geometry.arrival.area, new_area);
+        for (std::size_t d = 0; d < 2; ++d) {
+            EXPECT_NEAR(pair.departure[d], rho * old_area * u[d], 2.e-15);
+            EXPECT_NEAR(pair.arrival[d], rho * new_area * v[d], 2.e-15);
+        }
+    }
 }
 } // namespace
 } // namespace svmp::Physics::test
