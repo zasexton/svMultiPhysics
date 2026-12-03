@@ -9021,9 +9021,36 @@ backends::BlockLayout deriveBlockLayout(const FESystem& system, const BlockLayou
     return layout;
 }
 
+namespace {
+
+/// The reason of the lowest rank that has one, on every rank (empty when no
+/// rank has one).
+std::string collectiveFirstReason(const std::string& local, const CollectiveCommunicator& comm)
+{
+#if FE_HAS_MPI
+    if (comm.size() > 1) {
+        const int mine = local.empty() ? comm.size() : comm.rank();
+        int first = mine;
+        MPI_Allreduce(&mine, &first, 1, MPI_INT, MPI_MIN, comm.native());
+        if (first == comm.size()) {
+            return {};
+        }
+        int length = comm.rank() == first ? static_cast<int>(local.size()) : 0;
+        MPI_Bcast(&length, 1, MPI_INT, first, comm.native());
+        std::string out = comm.rank() == first ? local : std::string(static_cast<std::size_t>(length), ' ');
+        MPI_Bcast(out.data(), length, MPI_CHAR, first, comm.native());
+        return out;
+    }
+#endif
+    return local;
+}
+
+} // namespace
+
 void FESystem::buildCellLocalCondensations_()
 {
     cell_local_condensations_.clear();
+    cell_local_condensation_fallbacks_.clear();
     for (const auto& [op, fields] : cell_local_condensation_requests_) {
         const std::string where = "FESystem::setup: cell-local condensation of operator '" + op + "'";
         FE_THROW_IF(!operator_registry_.has(op), InvalidArgumentException, where + ": no such operator");
@@ -9048,12 +9075,16 @@ void FESystem::buildCellLocalCondensations_()
         for (const auto& term : def.cut_volumes) {
             refuse_coupling(term.test_field, term.trial_field, "cut-volume");
         }
-        FE_THROW_IF(!def.global.empty(), NotImplementedException,
-                    where + ": global kernels may couple every cell; not supported with cell-local condensation");
-        FE_THROW_IF(hasBorderedGlobalFields() || hasGlobalFieldRecords(field_registry_), NotImplementedException,
-                    where + ": global fields are not supported with cell-local condensation");
-        FE_THROW_IF(!deployed_aux_entries_.empty(), NotImplementedException,
-                    where + ": auxiliary state deployments are not supported with cell-local condensation");
+        // What the system as configured keeps the condensed solve from (not a
+        // misuse of the field): the request resolves to the monolithic solve.
+        std::string structural;
+        if (!def.global.empty()) {
+            structural = "the operator has global kernels, which may couple every cell";
+        } else if (hasBorderedGlobalFields() || hasGlobalFieldRecords(field_registry_)) {
+            structural = "the system has global fields";
+        } else if (!deployed_aux_entries_.empty()) {
+            structural = "the system deploys auxiliary state";
+        }
 
         // Every cell-local field holds its diagonal cell block.
         std::vector<std::pair<FieldId, FieldId>> blocks;
@@ -9103,10 +9134,10 @@ void FESystem::buildCellLocalCondensations_()
                          local_failure.empty() ? where + ": refused on another rank" : local_failure);
             }
         };
-        refuseOnEveryRank(options.threading != assembly::ThreadingStrategy::Sequential || options.num_threads > 1 ||
-                                  options.use_coloring
-                              ? where + ": the condensed assembly runs on one assembly thread"
-                              : std::string{});
+        if (structural.empty() && (options.threading != assembly::ThreadingStrategy::Sequential ||
+                                   options.num_threads > 1 || options.use_coloring)) {
+            structural = "the assembly is threaded (the condensed assembly runs on one assembly thread)";
+        }
 
         std::vector<std::pair<GlobalIndex, GlobalIndex>> ranges;
         std::string constraint_failure;
@@ -9162,6 +9193,10 @@ void FESystem::buildCellLocalCondensations_()
             construction_failure = e.what();
         }
         refuseOnEveryRank(construction_failure);
+        if (const auto reason = collectiveFirstReason(structural, collective); !reason.empty()) {
+            resolveCellLocalCondensationToMonolithic(op, reason);
+            continue;
+        }
         // Each cell is condensed by the rank that computes it in a condensed
         // assembly (its owner); the rows it does not own go to their owners.
         const auto* mesh = &meshAccess();

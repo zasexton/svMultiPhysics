@@ -6658,6 +6658,23 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         extension->beginSolve();
     }
 
+    // A cell-local condensation this solve cannot run resolves to the
+    // monolithic solve before the matrices bind (the reallocation below then
+    // binds the monolithic pattern).
+    if (transient.system().cellLocalCondensation(options_.jacobian_op) != nullptr) {
+        std::string reason;
+        if (options_.residual_op != options_.jacobian_op) {
+            reason = "the Newton solve uses different residual and Jacobian operators";
+        } else if (options_.pseudo_transient.enabled) {
+            reason = "the Newton solve uses pseudo-transient continuation";
+        } else if (options_.scale_dt_increments) {
+            reason = "the Newton solve scales its time-derivative increments";
+        }
+        if (!reason.empty()) {
+            transient.system().resolveCellLocalCondensationToMonolithic(options_.jacobian_op, reason);
+        }
+    }
+
     // Interface-tracking constraints can re-augment the sparsity patterns at
     // any state-sync point (e.g. the accepted-state cut refresh at the end of
     // the previous solve). The matrix references below bind for the whole

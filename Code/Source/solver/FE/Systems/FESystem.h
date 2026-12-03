@@ -2559,6 +2559,21 @@ public:
      * condensed solve is checked against).
      */
     void keepCellLocalFieldsMonolithic(const OperatorTag& op);
+    /**
+     * @brief Resolve the condensation of @p op to the monolithic Newton solve
+     *
+     * For a configuration the condensed solve cannot take (a structural
+     * reason, not a field that is not cell-local): drops the condensation of
+     * @p op, records @p reason (cellLocalCondensationFallback) and logs it
+     * once.  Setup resolves the reasons of the system (global or auxiliary
+     * unknowns, threaded assembly); a solver resolves its own (e.g.
+     * pseudo-transient continuation) before it binds its matrix.  Collective
+     * in effect: every rank must resolve the same way.
+     */
+    void resolveCellLocalCondensationToMonolithic(const OperatorTag& op, std::string reason);
+    /// Why a requested condensation of @p op resolved to the monolithic
+    /// solve; empty when @p op condenses or no condensation was requested.
+    [[nodiscard]] std::string cellLocalCondensationFallback(const OperatorTag& op) const;
     /// The condensation of @p op after setup, or null.
     [[nodiscard]] CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) noexcept;
     [[nodiscard]] const CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) const noexcept;
@@ -3242,6 +3257,8 @@ private:
     std::vector<backends::RankOneUpdate> last_rank_one_updates_{};
     std::vector<backends::ReducedFieldUpdate> last_reduced_field_updates_{};
     std::map<OperatorTag, std::vector<FieldId>> cell_local_condensation_requests_{};
+    std::map<OperatorTag, std::string> cell_local_condensation_fallbacks_{};
+    std::map<OperatorTag, std::string> cell_local_condensation_fallbacks_logged_{};  ///< kept across setups
     std::map<OperatorTag, std::shared_ptr<CellLocalCondensation>> cell_local_condensations_{};
     struct CondensedSparsityCache {
         std::uint64_t revision{0};

@@ -14436,6 +14436,31 @@ void FESystem::keepCellLocalFieldsMonolithic(const OperatorTag& op)
     cell_local_condensation_requests_.erase(op);
 }
 
+void FESystem::resolveCellLocalCondensationToMonolithic(const OperatorTag& op, std::string reason)
+{
+    if (cell_local_condensations_.erase(op) > 0) {
+        // A solver's Newton matrix binds to the monolithic pattern again.
+        condensed_sparsity_cache_.erase(op);
+        ++sparsity_pattern_revision_;
+    }
+    // One line per operator and reason (a re-setup resolves the same way).
+    auto& logged = cell_local_condensation_fallbacks_logged_[op];
+    if (logged != reason) {
+        logged = reason;
+        if (CollectiveCommunicator(dof_handler_.mpiComm()).rank() == 0) {
+            FE_LOG_INFO("FESystem: the cell-local condensation of operator '" + op +
+                        "' resolves to the monolithic Newton solve: " + reason);
+        }
+    }
+    cell_local_condensation_fallbacks_[op] = std::move(reason);
+}
+
+std::string FESystem::cellLocalCondensationFallback(const OperatorTag& op) const
+{
+    const auto it = cell_local_condensation_fallbacks_.find(op);
+    return it != cell_local_condensation_fallbacks_.end() ? it->second : std::string{};
+}
+
 CellLocalCondensation* FESystem::cellLocalCondensation(const OperatorTag& op) noexcept
 {
     const auto it = cell_local_condensations_.find(op);

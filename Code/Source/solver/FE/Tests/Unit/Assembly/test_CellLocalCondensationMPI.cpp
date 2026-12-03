@@ -19,8 +19,8 @@
  * summed over the ranks; the condensed matrix and right-hand side, the
  * recovered cell-local correction and the full correction must equal the
  * monolithic system's on one rank (the dense Schur complement of the same
- * element blocks). A 4 x 3 grid variant runs at any rank count; a setup
- * refusal on one rank is refused on every rank.
+ * element blocks). A 4 x 3 grid variant runs at any rank count; a fall-back
+ * to the monolithic solve seen on one rank is taken on every rank.
  */
 
 #include <gtest/gtest.h>
@@ -699,10 +699,11 @@ TEST(CellLocalCondensationMPI, GridCorrectionDoesNotDependOnTheRankCount)
     EXPECT_LE(maxAbs(ddu) / maxAbs(ref), 1e-12);
 }
 
-// The setup refusals read rank-local data and are refused on every rank:
+// A configuration the condensed solve cannot take resolves to the monolithic
+// solve on every rank with the same reason, even when only one rank sees it:
 // here only rank 1 asks for two assembly threads (rank 1 also holds no ghost
 // cell, which a condensed assembly does not need).
-TEST(CellLocalCondensationMPI, SetupRefusalsAreCollective)
+TEST(CellLocalCondensationMPI, SetupFallBackIsCollective)
 {
     MPI_Comm comm = MPI_COMM_WORLD;
     if (mpiSize(comm) != 2) {
@@ -746,19 +747,18 @@ TEST(CellLocalCondensationMPI, SetupRefusalsAreCollective)
     }
     systems::SetupInputs inputs;
     inputs.topology_override = mesh->topology(2);
-    bool refused = false;
     std::string message;
     try {
         sys.setup(opts, inputs);
     } catch (const std::exception& e) {
-        refused = true;
         message = e.what();
     }
-    EXPECT_TRUE(refused) << "rank " << rank << " did not refuse";
-    EXPECT_NE(message.find(rank == 1 ? "runs on one assembly thread" : "refused on another rank"), std::string::npos)
-        << message;
-    std::printf("[condensation MPI refusal] rank %d refused=%d: %s\n", rank, refused ? 1 : 0,
-                message.substr(0, std::min<std::size_t>(message.size(), 400)).c_str());
+    EXPECT_EQ(message, "") << "rank " << rank;
+    EXPECT_EQ(sys.cellLocalCondensation("op"), nullptr) << "rank " << rank << " condenses";
+    const auto reason = sys.cellLocalCondensationFallback("op");
+    EXPECT_NE(reason.find("one assembly thread"), std::string::npos) << "rank " << rank << ": " << reason;
+    std::printf("[condensation MPI fall-back] rank %d condenses=%d: %s\n", rank,
+                sys.cellLocalCondensation("op") != nullptr ? 1 : 0, reason.c_str());
     std::fflush(stdout);
     MPI_Barrier(comm);
 }

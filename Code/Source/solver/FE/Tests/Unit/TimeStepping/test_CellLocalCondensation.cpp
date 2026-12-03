@@ -94,6 +94,7 @@ struct ModelOptions {
     std::vector<int> condense_fields{}; ///< 0 = u, 1 = p, 2 = z (default: z)
     bool root_reaction{false}; ///< the reaction kappa u / sqrt(1 + |u|^2) instead of kappa u / (1 + |u|^2)
     bool jit{true};            ///< compiled kernels (false: the interpreter)
+    int assembly_threads{1};   ///< AssemblyOptions::num_threads of the setup
 };
 
 struct Model {
@@ -243,7 +244,9 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
     }
     systems::SetupInputs inputs;
     inputs.topology_override = m->mesh->topology();
-    sys.setup({}, inputs);
+    systems::SetupOptions setup;
+    setup.assembly_options.num_threads = o.assembly_threads;
+    sys.setup(setup, inputs);
     m->dirichlet = primalBoundaryDofs(sys, *m->mesh, m->u, m->dim);
     sys.addConstraint(std::make_unique<constraints::DirichletBC>(m->dirichlet, 0.0));
     // The multiplier gauge: one multiplier DOF pinned (as a formulation's
@@ -254,7 +257,7 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
         sys.addConstraint(std::make_unique<constraints::DirichletBC>(
             std::vector<GlobalIndex>{sys.fieldDofOffset(m->z)}, 0.0));
     }
-    sys.setup({}, inputs);
+    sys.setup(setup, inputs);
     m->n = static_cast<std::size_t>(sys.dofHandler().getNumDofs());
     return m;
 }
@@ -354,6 +357,7 @@ struct RunControl {
     double rel_tolerance{1e-12};
     double abs_tolerance{1e-13};
     bool line_search{true};
+    bool pseudo_transient{false};  ///< Newton pseudo-transient continuation (on linear failure only)
 };
 
 struct RunRecord {
@@ -406,6 +410,7 @@ RunRecord run(Model& m, const RunControl& control)
     opts.newton.abs_tolerance = control.abs_tolerance;
     opts.newton.rel_tolerance = control.rel_tolerance;
     opts.newton.use_line_search = control.line_search;
+    opts.newton.pseudo_transient.enabled = control.pseudo_transient;
     opts.newton.extensions.observers.push_back(observer);
     if (control.reject_step) opts.step_controller = std::make_shared<RetrySameStep>();
 
@@ -1259,8 +1264,63 @@ TEST(CellLocalCondensation, DISABLED_CondensedRunCostAgainstMonolithic)
     }
 }
 
-// What is not cell-local is refused at setup; the Newton solve refuses what
-// the condensed solve does not cover.
+// A configuration the condensed solve cannot take keeps the monolithic solve
+// instead of refusing: threaded assembly (resolved at setup) and
+// pseudo-transient continuation (resolved by the Newton solve).  An eligible
+// configuration condenses.  Each run records which path ran and why; the
+// fall-backs give the monolithic results.
+TEST(CellLocalCondensation, IneligibleConfigurationsKeepTheMonolithicSolve)
+{
+    const auto grid = [] { return sub::structuredGrid(ElementType::Triangle3, {.cells = 4}); };
+    ModelOptions o;
+    o.kappa = 300.0;
+    o.load = 50.0;
+    auto mono = build(grid(), o);
+    o.condensed = true;
+    auto eligible = build(grid(), o);
+    auto ptc = build(grid(), o);
+    auto threaded_options = o;
+    threaded_options.assembly_threads = 2;
+    auto threaded = build(grid(), threaded_options);
+    ASSERT_NE(eligible->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_EQ(eligible->sys->cellLocalCondensationFallback("op"), "");
+    EXPECT_EQ(threaded->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_NE(threaded->sys->cellLocalCondensationFallback("op").find("one assembly thread"), std::string::npos)
+        << threaded->sys->cellLocalCondensationFallback("op");
+    ASSERT_NE(ptc->sys->cellLocalCondensation("op"), nullptr);
+
+    RunControl control;
+    control.steps = 3;
+    control.initial_amplitude = 4.0;
+    auto ptc_control = control;
+    ptc_control.pseudo_transient = true;
+    const auto rm = run(*mono, control);
+    const auto re = run(*eligible, control);
+    const auto rt = run(*threaded, control);
+    const auto rp = run(*ptc, ptc_control);
+    for (const auto* r : {&rm, &re, &rt, &rp}) ASSERT_TRUE(r->success) << r->message;
+    EXPECT_NE(eligible->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_EQ(ptc->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_NE(ptc->sys->cellLocalCondensationFallback("op").find("pseudo-transient"), std::string::npos)
+        << ptc->sys->cellLocalCondensationFallback("op");
+    // The condensed run agrees with the monolithic one; the fall-backs are it.
+    EXPECT_LE(sequenceDiff(*mono, re.endpoints, rm.endpoints).max(), 1e-10);
+    EXPECT_EQ(rt.newton, rm.newton);
+    EXPECT_EQ(rp.newton, rm.newton);
+    EXPECT_LE(sequenceDiff(*mono, rt.endpoints, rm.endpoints).max(), 1e-14);
+    EXPECT_LE(sequenceDiff(*mono, rp.endpoints, rm.endpoints).max(), 1e-14);
+    std::printf("[condensation fall-back] eligible condenses (endpoint %.2e); threaded: %s (endpoint %.2e); "
+                "pseudo-transient: %s (endpoint %.2e)\n",
+                sequenceDiff(*mono, re.endpoints, rm.endpoints).max(),
+                threaded->sys->cellLocalCondensationFallback("op").c_str(),
+                sequenceDiff(*mono, rt.endpoints, rm.endpoints).max(),
+                ptc->sys->cellLocalCondensationFallback("op").c_str(),
+                sequenceDiff(*mono, rp.endpoints, rm.endpoints).max());
+}
+
+// What is not cell-local is refused at setup (a configuration the condensed
+// solve cannot take falls back instead: IneligibleConfigurationsKeepThe
+// MonolithicSolve).
 TEST(CellLocalCondensation, RefusesFieldsThatAreNotCellLocal)
 {
     const auto mesh = [] { return sub::structuredGrid(ElementType::Triangle3, {.cells = 2}); };
@@ -1293,33 +1353,6 @@ TEST(CellLocalCondensation, RefusesFieldsThatAreNotCellLocal)
         auto bad = o;
         bad.condense_fields = {0};   // u is continuous: its DOFs are shared by cells
         expectRefused([&] { (void)build(mesh(), bad); }, "is not cell-local");
-    }
-    {
-        auto m = build(mesh(), o);
-        RunControl control;
-        control.steps = 1;
-        auto factory = createTestFactory();
-        // Pseudo-transient continuation shifts the cell blocks; refused.
-        TimeLoopOptions opts;
-        opts.dt = 0.05;
-        opts.t_end = 0.05;
-        opts.max_steps = 2;
-        opts.scheme = SchemeKind::BackwardEuler;
-        opts.newton.residual_op = opts.newton.jacobian_op = "op";
-        opts.newton.pseudo_transient.enabled = true;
-        auto linear = factory->createLinearSolver(directSolve());
-        auto history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m->n), 2);
-        history.setPrevDt(0.05);
-        systems::TransientSystem transient(*m->sys, std::make_shared<systems::BackwardDifferenceIntegrator>());
-        std::string message;
-        try {
-            const auto report = TimeLoop(opts).run(transient, *factory, *linear, history, {});
-            message = report.message;
-        } catch (const std::exception& e) {
-            message = e.what();
-        }
-        EXPECT_NE(message.find("pseudo-transient continuation with cell-local condensation"), std::string::npos)
-            << message;
     }
 }
 

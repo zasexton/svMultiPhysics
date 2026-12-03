@@ -2219,9 +2219,14 @@ every row of the cell; the rank condenses the cell whole and sends the rows it d
 (kernel entries, Schur rows, cell-local unit diagonal and residual, right-hand-side shifts,
 recovered corrections) to their owners point to point, and fetches the cell-local residual
 of rows another rank owns, so a face-adjacent ghost layer (or none) suffices and no global
-gather is needed. Refused: face, interface,
-cut-volume or global terms on the field, constraints on it, a field without its diagonal
-block, threaded assembly, auxiliary or global unknowns, pseudo-transient continuation.
+gather is needed. Refused (the field is not cell-local): face, interface or cut-volume
+terms on the field, constraints on it, a field without its diagonal block, a DOF on two
+cells. Resolved to the monolithic Newton solve instead (one info line; the reason is
+`FESystem::cellLocalCondensationFallback(op)`): what the system or the solver as configured
+keeps the condensed solve from: global kernels or fields, auxiliary state, threaded
+assembly (at setup, the same on every rank), and Newton solves with pseudo-transient
+continuation, separate residual and Jacobian operators or scaled time-derivative increments
+(by the solver, before its matrix binds).
 
 ---
 
