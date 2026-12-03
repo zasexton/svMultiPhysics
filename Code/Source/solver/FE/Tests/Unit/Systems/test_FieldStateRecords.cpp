@@ -23,9 +23,12 @@
 #include "Backends/Interfaces/BackendKind.h"
 #include "Backends/Interfaces/GenericVector.h"
 #include "Core/FEException.h"
+#include "Assembly/Assembler.h"
 #include "Systems/FieldStateRecords.h"
+#include "Systems/GlobalKernel.h"
 #include "Tests/Unit/Systems/FieldStateTestSupport.h"
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -113,7 +116,7 @@ std::size_t readAndCountMismatches(const BuiltSystem& b, const std::filesystem::
 
 std::vector<FieldDef> triFields()
 {
-    return {{"vel", spaces::SpaceType::H1, 1, 2},  {"p2", spaces::SpaceType::H1, 2, 1},
+    return {{"w", spaces::SpaceType::H1, 1, 2},  {"p2", spaces::SpaceType::H1, 2, 1},
             {"p3", spaces::SpaceType::H1, 3, 1},   {"z0", spaces::SpaceType::L2, 0, 1},
             {"z1", spaces::SpaceType::L2, 1, 2},   {"z2", spaces::SpaceType::L2, 2, 1},
             {"lambda", spaces::SpaceType::H1, 1, 1, true}};
@@ -234,8 +237,8 @@ TEST(FieldStateRecords, RefusesMismatchedLayoutsAndMeshes)
     extra.push_back({"extra", spaces::SpaceType::H1, 1, 1});
     expectRefusal("extra field", buildSystem(mesh, extra, false, true), "not in the checkpoint: 'extra'");
     auto renamed = defs;
-    renamed[0].name = "velocity";
-    expectRefusal("renamed field", buildSystem(mesh, renamed, false, true), "not in the checkpoint: 'velocity'");
+    renamed[0].name = "w_renamed";
+    expectRefusal("renamed field", buildSystem(mesh, renamed, false, true), "not in the checkpoint: 'w_renamed'");
     auto reorder = defs;
     reorder[1].order = 3;
     expectRefusal("order P2->P3", buildSystem(mesh, reorder, false, true), "field 'p2' has another space or basis");
@@ -261,13 +264,223 @@ TEST(FieldStateRecords, RefusesMismatchedLayoutsAndMeshes)
         f.write(&byte, 1);
     }
     expectRefusal("corrupted part", reader, "is corrupted");
+    {
+        // One message, not an exception text nested in another.
+        const auto message = refusalMessage([&] { (void)readAndCountMismatches(reader, dir, *factory, 1); });
+        std::size_t wrappers = 0;
+        for (auto at = message.find("[FE Exception]"); at != std::string::npos; at = message.find("[FE Exception]", at + 1)) {
+            ++wrappers;
+        }
+        EXPECT_EQ(wrappers, 1u) << message;
+    }
 
     // State outside the unknown vector is refused at write.
     auto motion = buildSystem(mesh, defs, false, true);
-    motion.sys->bindMeshMotionField(MeshMotionFieldRole::Displacement, motion.ids.at("vel"));
+    motion.sys->bindMeshMotionField(MeshMotionFieldRole::Displacement, motion.ids.at("w"));
     const auto message = refusalMessage([&] { writeLevels(motion, scratchDir("refusal_motion"), filledLevels(motion, *factory, 1)); });
     std::cout << "P1-H-6 mesh motion at write: " << message << std::endl;
     EXPECT_NE(message.find("bound mesh-motion fields"), std::string::npos) << message;
+}
+
+// Write every level of @p writer, read into @p reader, return the mismatch count (or throw).
+std::size_t transferMismatches(const BuiltSystem& writer, const BuiltSystem& reader, const std::string& tag, int levels,
+                               std::string* first = nullptr)
+{
+    auto factory = eigenFactory();
+    const auto dir = scratchDir(tag);
+    writeLevels(writer, dir, filledLevels(writer, *factory, levels));
+    return readAndCountMismatches(reader, dir, *factory, levels, first);
+}
+
+// P1-H-10: H(curl)/H(div) fields (oriented moments, one component block) round trip into a reader with
+// another field order, local mesh order and DOF numbering.
+TEST(FieldStateRecords, VectorBasisFieldsRoundTrip)
+{
+    struct Case {
+        std::string label;
+        MeshData mesh;
+        std::vector<FieldDef> defs;
+    };
+    const std::vector<Case> cases{
+        {"Tet4", tetMesh(1),
+         {{"e0", spaces::SpaceType::HCurl, 0, 3}, {"e1", spaces::SpaceType::HCurl, 1, 3},
+          {"f0", spaces::SpaceType::HDiv, 0, 3}, {"f1", spaces::SpaceType::HDiv, 1, 3}, {"s", spaces::SpaceType::H1, 1, 1}}},
+        {"Tri3", triMesh(3),
+         {{"e0", spaces::SpaceType::HCurl, 0, 2}, {"e1", spaces::SpaceType::HCurl, 1, 2},
+          {"f0", spaces::SpaceType::HDiv, 0, 2}, {"f1", spaces::SpaceType::HDiv, 1, 2}, {"s", spaces::SpaceType::H1, 1, 1}}},
+    };
+    for (const auto& c : cases) {
+        const auto writer = buildSystem(c.mesh, c.defs, false, true);
+        const auto reader = buildSystem(shuffled(c.mesh, 23u), c.defs, true, false);
+        std::string first;
+        const auto mismatches = transferMismatches(writer, reader, "vector_basis_" + c.label, 2, &first);
+        std::cout << "P1-H-10 " << c.label << " dofs=" << writer.sys->dofHandler().getNumDofs()
+                  << " mismatches=" << mismatches << " fields: " << entityCounts(writer) << std::endl;
+        EXPECT_EQ(mismatches, 0u) << c.label << " first mismatch at " << first;
+    }
+}
+
+// P1-H-11: shared faces listed in another vertex order (faces given in first-cell order, cells permuted):
+// a single normal moment changes sign with the face orientation, edge moments keep the canonical
+// direction, and face moments that would mix are refused.
+TEST(FieldStateRecords, VectorBasisReflectedFaces)
+{
+    auto mesh = tetMesh(1);
+    mesh.explicit_faces = true;
+    const auto permuted = permutedBy(mesh, referenceSymmetries(ElementType::Tetra4));
+    const std::vector<FieldDef> defs{{"e0", spaces::SpaceType::HCurl, 0, 3}, {"f0", spaces::SpaceType::HDiv, 0, 3}};
+    const auto writer = buildSystem(mesh, defs, false, true);
+    const auto reader = buildSystem(permuted, defs, false, true);
+    // How many shared faces of the H(div) field are listed in the opposite direction by the reader.
+    std::size_t reversed = 0;
+    {
+        const auto* we = writer.sys->fieldDofHandler(writer.ids.at("f0")).getEntityDofMap();
+        const auto* re = reader.sys->fieldDofHandler(reader.ids.at("f0")).getEntityDofMap();
+        std::map<std::vector<GlobalIndex>, std::vector<GlobalIndex>> frames;
+        for (GlobalIndex f = 0; f < we->numFaces(); ++f) {
+            const auto fr = we->faceFrame(f);
+            std::vector<GlobalIndex> key(fr.begin(), fr.end());
+            std::sort(key.begin(), key.end());
+            frames[key] = std::vector<GlobalIndex>(fr.begin(), fr.end());
+        }
+        for (GlobalIndex f = 0; f < re->numFaces(); ++f) {
+            const auto fr = re->faceFrame(f);
+            std::vector<GlobalIndex> key(fr.begin(), fr.end());
+            std::sort(key.begin(), key.end());
+            const auto& w = frames.at(key);
+            const auto k = static_cast<std::size_t>(std::find(w.begin(), w.end(), fr[0]) - w.begin());
+            reversed += (fr[1] == w[(k + 1) % 3]) ? 0u : 1u;
+        }
+    }
+    std::string first;
+    const auto mismatches = transferMismatches(writer, reader, "vector_basis_reflected", 2, &first);
+    std::cout << "P1-H-11 Tet4 H(curl) o0 + H(div) o0, faces in first-cell order, permuted cells: faces_reversed="
+              << reversed << " mismatches=" << mismatches << std::endl;
+    EXPECT_GT(reversed, 0u);
+    EXPECT_EQ(mismatches, 0u) << "first mismatch at " << first;
+
+    const std::vector<FieldDef> mixing{{"e1", spaces::SpaceType::HCurl, 1, 3}};
+    const auto message = refusalMessage([&] {
+        (void)transferMismatches(buildSystem(mesh, mixing, false, true), buildSystem(permuted, mixing, false, true),
+                                 "vector_basis_mixing", 1);
+    });
+    std::cout << "P1-H-11 H(curl) o1 face moments on reflected faces: " << message << std::endl;
+    EXPECT_NE(message.find("re-framing the moments of an H(curl)/H(div) basis"), std::string::npos) << message;
+}
+
+// P1-H-12 (review cases): high-order faces and cells of every family under permuted, reflected and
+// shuffled readers.
+TEST(FieldStateRecords, HighOrderFacesAndCellsOfEveryFamily)
+{
+    struct Case {
+        std::string label;
+        MeshData writer;
+        MeshData reader;
+        std::vector<FieldDef> defs;
+        bool reverse{false};
+    };
+    auto tet = tetMesh(2);
+    auto tet_faces = tet;
+    tet_faces.explicit_faces = true;
+    auto hex = hexMesh(2, 2, 2);
+    auto hex_faces = hex;
+    hex_faces.explicit_faces = true;
+    const auto quad = quadMesh(4);
+    const auto tri = triMesh(3);
+    const std::vector<FieldDef> tet_defs{{"t1v", spaces::SpaceType::H1, 1, 3}, {"t2", spaces::SpaceType::H1, 2, 1},
+                                         {"t3", spaces::SpaceType::H1, 3, 1},  {"t4", spaces::SpaceType::H1, 4, 1},
+                                         {"t4v", spaces::SpaceType::H1, 4, 2}, {"zt2", spaces::SpaceType::L2, 2, 3},
+                                         {"zt3", spaces::SpaceType::L2, 3, 1}};
+    const std::vector<FieldDef> hex_defs{{"q3", spaces::SpaceType::H1, 3, 1}, {"q3v", spaces::SpaceType::H1, 3, 2},
+                                         {"q2", spaces::SpaceType::H1, 2, 1}, {"zq2", spaces::SpaceType::L2, 2, 3},
+                                         {"zq3", spaces::SpaceType::L2, 3, 1}};
+    const std::vector<FieldDef> quad_defs{{"q4", spaces::SpaceType::H1, 4, 1}, {"zq2", spaces::SpaceType::L2, 2, 2},
+                                          {"zq3", spaces::SpaceType::L2, 3, 1}};
+    const std::vector<FieldDef> tri_defs{{"p4", spaces::SpaceType::H1, 4, 1}, {"p5v", spaces::SpaceType::H1, 5, 2},
+                                         {"zp3", spaces::SpaceType::L2, 3, 2}, {"zp4", spaces::SpaceType::L2, 4, 1}};
+    const std::vector<Case> cases{
+        {"tet_faces_first_cell_order_permuted", tet_faces, permutedBy(tet_faces, referenceSymmetries(ElementType::Tetra4)),
+         tet_defs},
+        {"tet_derived_faces_shuffled_permuted", tet,
+         shuffled(permutedBy(tet, referenceSymmetries(ElementType::Tetra4)), 5u), tet_defs, true},
+        {"hex_faces_first_cell_order_reflected", hex_faces, permutedBy(hex_faces, referenceSymmetries(ElementType::Hex8)),
+         hex_defs},
+        {"hex_derived_faces_shuffled_reflected", hex,
+         shuffled(permutedBy(hex, referenceSymmetries(ElementType::Hex8)), 9u), hex_defs, true},
+        {"quad_q4_shuffled_permuted", quad, shuffled(permutedBy(quad, referenceSymmetries(ElementType::Quad4)), 3u),
+         quad_defs, true},
+        {"tri_p4_p5_shuffled_permuted", tri, shuffled(permutedBy(tri, referenceSymmetries(ElementType::Triangle3)), 4u),
+         tri_defs, true},
+    };
+    for (const auto& c : cases) {
+        const auto writer = buildSystem(c.writer, c.defs, false, true);
+        const auto reader = buildSystem(c.reader, c.defs, c.reverse, false);
+        std::string first;
+        const auto mismatches = transferMismatches(writer, reader, "family_" + c.label, 2, &first);
+        std::cout << "P1-H-12 " << c.label << " dofs=" << writer.sys->dofHandler().getNumDofs()
+                  << " mismatches=" << mismatches << std::endl;
+        EXPECT_EQ(mismatches, 0u) << c.label << " first mismatch at " << first;
+    }
+}
+
+/// A global kernel that keeps one value per cell between steps.
+class StatefulGlobalKernel final : public GlobalKernel {
+public:
+    [[nodiscard]] GlobalStateSpec globalStateSpec() const noexcept override
+    {
+        GlobalStateSpec spec;
+        spec.domain = GlobalStateSpec::Domain::Cell;
+        spec.bytes_per_qpt = sizeof(double);
+        spec.max_qpts = 1;
+        return spec;
+    }
+    [[nodiscard]] assembly::AssemblyResult assemble(const FESystem&, const AssemblyRequest&, const SystemStateView&,
+                                                    assembly::GlobalSystemView*, assembly::GlobalSystemView*) override
+    {
+        return {};
+    }
+};
+
+// P1-H-6 (review fixes): global-kernel state and entity ids of another source are refused.
+TEST(FieldStateRecords, RefusesGlobalKernelStateAndAnotherIdSource)
+{
+    auto factory = eigenFactory();
+    ASSERT_TRUE(factory);
+    const auto mesh = triMesh(2);
+    const std::vector<FieldDef> defs{{"a", spaces::SpaceType::H1, 1, 1}};
+
+    BuiltSystem stateful;
+    stateful.mesh = std::make_shared<MeshDataAccess>(mesh, 0);
+    stateful.sys = std::make_unique<FESystem>(stateful.mesh);
+    stateful.ids["a"] = stateful.sys->addField(
+        FieldSpec{.name = "a", .space = spaces::Space(spaces::SpaceType::H1, mesh.type, 1, 1), .components = 1});
+    stateful.sys->addOperator("op");
+    stateful.sys->addGlobalKernel("op", std::make_shared<StatefulGlobalKernel>());
+    SetupInputs inputs;
+    inputs.topology_override = topologyOf(mesh, 0, 1);
+    stateful.sys->setup({}, inputs);
+    ASSERT_TRUE(stateful.sys->hasGlobalKernelState());
+    const auto state_message = refusalMessage(
+        [&] { writeLevels(stateful, scratchDir("refusal_global_state"), filledLevels(stateful, *factory, 1)); });
+    std::cout << "P1-H-6 global-kernel state at write: " << state_message << std::endl;
+    EXPECT_NE(state_message.find("global-kernel state"), std::string::npos) << state_message;
+
+    // A reader whose entity ids are its local indices (no topology override) against a writer with gids.
+    const auto writer = buildSystem(mesh, defs, false, true);
+    const auto dir = scratchDir("refusal_id_source");
+    writeLevels(writer, dir, filledLevels(writer, *factory, 1));
+    BuiltSystem local;
+    local.mesh = std::make_shared<MeshDataAccess>(mesh, 0);
+    local.sys = std::make_unique<FESystem>(local.mesh);
+    local.ids["a"] = local.sys->addField(
+        FieldSpec{.name = "a", .space = spaces::Space(spaces::SpaceType::H1, mesh.type, 1, 1), .components = 1});
+    local.sys->setup({}, SetupInputs{});
+    ASSERT_EQ(local.sys->persistentIdSource(), "local");
+    const auto id_message = refusalMessage([&] { (void)readFieldStateManifest(*local.sys, dir); });
+    std::cout << "P1-H-6 another id source at read: " << id_message << std::endl;
+    EXPECT_NE(id_message.find("entity ids come from 'topology_override', this system's from 'local'"),
+              std::string::npos)
+        << id_message;
 }
 
 // P1-H-9 (measurement): bytes of the recorded edge/face frames against the DOF map.
@@ -288,6 +501,23 @@ TEST(FieldStateRecords, EntityFrameMemory)
             EXPECT_EQ(frame, 0u);
         }
     }
+    // Write and read time of three levels (measurement only).
+    auto factory = eigenFactory();
+    ASSERT_TRUE(factory);
+    const auto dir = scratchDir("timing");
+    const auto levels = filledLevels(b, *factory, 3);
+    const auto t0 = std::chrono::steady_clock::now();
+    writeLevels(b, dir, levels);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto mismatches = readAndCountMismatches(b, dir, *factory, 3);
+    const auto t2 = std::chrono::steady_clock::now();
+    std::uintmax_t bytes = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) bytes += entry.file_size();
+    std::cout << "P1-H-9 Tri3 64x64 dofs=" << b.sys->dofHandler().getNumDofs() << " levels=3 checkpoint_bytes=" << bytes
+              << " write_s=" << std::chrono::duration<double>(t1 - t0).count()
+              << " read_and_check_s=" << std::chrono::duration<double>(t2 - t1).count()
+              << " mismatches=" << mismatches << std::endl;
+    EXPECT_EQ(mismatches, 0u);
 }
 
 } // namespace

@@ -240,6 +240,86 @@ private:
     return m;
 }
 
+/// Each hexahedron of hexMesh(n, n, n) split into six tetrahedra around its main diagonal.
+[[nodiscard]] inline MeshData tetMesh(int n)
+{
+    const auto h = hexMesh(n, n, n);
+    MeshData m;
+    m.type = ElementType::Tetra4;
+    m.dim = 3;
+    m.nodes = h.nodes;
+    m.vertex_gids = h.vertex_gids;
+    auto corner = [](int i, int j, int k) {
+        static const int tab[2][2][2] = {{{0, 4}, {3, 7}}, {{1, 5}, {2, 6}}};
+        return tab[i][j][k];
+    };
+    const int perms[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    for (const auto& hc : h.cells) {
+        for (const auto& p : perms) {
+            std::array<int, 3> b{0, 0, 0};
+            std::vector<GlobalIndex> tet{hc[static_cast<std::size_t>(corner(0, 0, 0))]};
+            for (int s = 0; s < 3; ++s) {
+                b[static_cast<std::size_t>(p[s])] = 1;
+                tet.push_back(hc[static_cast<std::size_t>(corner(b[0], b[1], b[2]))]);
+            }
+            m.cells.push_back(tet);
+        }
+    }
+    for (std::size_t c = 0; c < m.cells.size(); ++c) m.cell_gids.push_back(77 + 11 * static_cast<GlobalIndex>(c));
+    m.cell_owner.assign(m.cells.size(), 0);
+    return m;
+}
+
+/// Structured quadrilaterals on [0, 0.9876543211]^2 with distorted interior nodes and sparse gids.
+[[nodiscard]] inline MeshData quadMesh(int n)
+{
+    MeshData m;
+    m.type = ElementType::Quad4;
+    m.dim = 2;
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            const bool interior = i > 0 && j > 0 && i < n && j < n;
+            const double dx = interior ? perturbation(i, j, 0) / n : 0.0;
+            const double dy = interior ? perturbation(j, i, 1) / n : 0.0;
+            m.nodes.push_back({0.9876543211 * (static_cast<double>(i) / n + dx),
+                               0.9876543211 * (static_cast<double>(j) / n + dy), 0.0});
+        }
+    }
+    auto id = [n](int i, int j) { return static_cast<GlobalIndex>(j * (n + 1) + i); };
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) m.cells.push_back({id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)});
+    }
+    for (std::size_t v = 0; v < m.nodes.size(); ++v) m.vertex_gids.push_back(300 + 5 * static_cast<GlobalIndex>(v));
+    for (std::size_t c = 0; c < m.cells.size(); ++c) m.cell_gids.push_back(20 + 3 * static_cast<GlobalIndex>(c));
+    m.cell_owner.assign(m.cells.size(), 0);
+    return m;
+}
+
+/// Reference-cell symmetries (vertex permutations) including reflections, ending with the identity.
+[[nodiscard]] inline std::vector<std::vector<int>> referenceSymmetries(ElementType t)
+{
+    switch (t) {
+        case ElementType::Tetra4: return {{1, 2, 3, 0}, {0, 2, 1, 3}, {2, 0, 1, 3}, {3, 2, 1, 0}, {1, 0, 3, 2}, {0, 1, 2, 3}};
+        case ElementType::Hex8:
+            return {{1, 0, 3, 2, 5, 4, 7, 6}, {3, 2, 1, 0, 7, 6, 5, 4}, {4, 5, 6, 7, 0, 1, 2, 3}, {0, 3, 2, 1, 4, 7, 6, 5},
+                    {0, 1, 2, 3, 4, 5, 6, 7}};
+        case ElementType::Quad4: return {{1, 0, 3, 2}, {0, 3, 2, 1}, {3, 2, 1, 0}, {1, 2, 3, 0}, {0, 1, 2, 3}};
+        case ElementType::Triangle3: return {{0, 2, 1}, {1, 2, 0}, {2, 1, 0}, {0, 1, 2}};
+        default: return {};
+    }
+}
+
+/// Cell c lists its vertices by symmetries[c % size].
+[[nodiscard]] inline MeshData permutedBy(const MeshData& m, const std::vector<std::vector<int>>& symmetries)
+{
+    MeshData out = m;
+    for (std::size_t c = 0; c < m.cells.size(); ++c) {
+        const auto& s = symmetries[c % symmetries.size()];
+        for (std::size_t i = 0; i < s.size(); ++i) out.cells[c][i] = m.cells[c][static_cast<std::size_t>(s[i])];
+    }
+    return out;
+}
+
 /// The same mesh with its local vertex and cell order shuffled (gids carried along).
 [[nodiscard]] inline MeshData shuffled(const MeshData& m, unsigned seed)
 {
@@ -351,16 +431,19 @@ struct DofIdentity {
     bool global{false};
 };
 
+/// A coordinate on a 1e-9 grid shifted by an irrational offset, so that nodes
+/// at short decimal positions (exact half-grid points of an unshifted grid,
+/// which round-off sends either way) stay away from grid midpoints.
 [[nodiscard]] inline long long roundCoordinate(double x)
 {
-    return std::llround(x * 1e9);
+    return std::llround((x + 0.31830988618379067) * 1e9);
 }
 
 /// Identity of every DOF of @p field visible on this rank (field-local index -> identity).
-[[nodiscard]] inline std::map<GlobalIndex, DofIdentity> dofIdentities(const BuiltSystem& b, FieldId field)
+[[nodiscard]] inline std::map<GlobalIndex, DofIdentity> dofIdentities(const systems::FESystem& sys, const MeshData& md,
+                                                                       FieldId field)
 {
     std::map<GlobalIndex, DofIdentity> out;
-    const auto& sys = *b.sys;
     const auto& rec = sys.fieldRecord(field);
     const auto& handler = sys.fieldDofHandler(field);
     if (rec.scope == systems::FieldScope::Global) {
@@ -373,7 +456,6 @@ struct DofIdentity {
         return out;
     }
     const auto* emap = handler.getEntityDofMap();
-    const auto& md = b.mesh->data();
     const auto* nodal = dynamic_cast<const basis::LagrangeBasis*>(&rec.space->element().basis());
     basis::LagrangeBasis geometry(md.type, 1);
     const int comps = std::max(1, rec.space->value_dimension());
@@ -413,6 +495,11 @@ struct DofIdentity {
     return out;
 }
 
+[[nodiscard]] inline std::map<GlobalIndex, DofIdentity> dofIdentities(const BuiltSystem& b, FieldId field)
+{
+    return dofIdentities(*b.sys, b.mesh->data(), field);
+}
+
 /// A value in [0, 1) determined by (field name, identity, level).
 [[nodiscard]] inline double identityValue(const std::string& field, const DofIdentity& id, int level)
 {
@@ -432,12 +519,93 @@ struct DofIdentity {
 }
 
 /// Expected value at each global row of the system (rows not visible on this rank are NaN).
+/// Expected values of an H(curl)/H(div) field (oriented moments), keyed by the
+/// physical entity: an edge by its end points from the lower-gid end (the
+/// orientation of edge moments), a face by its centroid, the moment's place in
+/// the face's list and, for a single normal moment, the side its face normal
+/// points to (the normal follows the face's vertex order, so a face listed in
+/// the other direction carries the opposite value); a cell by its centroid.
+[[nodiscard]] inline std::map<GlobalIndex, double> vectorBasisValues(const BuiltSystem& b, const std::string& name,
+                                                                     FieldId field, int level)
+{
+    std::map<GlobalIndex, double> out;
+    const auto& md = b.mesh->data();
+    const auto* emap = b.sys->fieldDofHandler(field).getEntityDofMap();
+    std::map<GlobalIndex, std::array<Real, 3>> coords;
+    for (std::size_t v = 0; v < md.nodes.size(); ++v) coords[md.vertex_gids[v]] = md.nodes[v];
+    auto hash = [&](const char* kind, const std::vector<long long>& words, std::size_t slot) {
+        DofIdentity id;
+        id.component = static_cast<int>(slot);
+        id.global = true;
+        for (std::size_t k = 0; k < 3 && k < words.size(); ++k) id.node[k] = words[k];
+        for (std::size_t k = 3; k < 6 && k < words.size(); ++k) id.cell[k - 3] = words[k];
+        return identityValue(name + kind, id, level);
+    };
+    for (GlobalIndex e = 0; e < emap->numEdges(); ++e) {
+        const auto dofs = emap->getEdgeDofs(e);
+        const auto frame = emap->edgeFrame(e);
+        if (dofs.empty() || frame.size() != 2u) continue;
+        const auto& a = coords.at(frame[0]);
+        const auto& c = coords.at(frame[1]);
+        const std::vector<long long> words{roundCoordinate(a[0]), roundCoordinate(a[1]), roundCoordinate(a[2]),
+                                           roundCoordinate(c[0]), roundCoordinate(c[1]), roundCoordinate(c[2])};
+        for (std::size_t s = 0; s < dofs.size(); ++s) out[dofs[s]] = hash("|edge", words, s);
+    }
+    for (GlobalIndex f = 0; f < emap->numFaces(); ++f) {
+        const auto dofs = emap->getFaceDofs(f);
+        const auto frame = emap->faceFrame(f);
+        if (dofs.empty() || frame.size() < 3u) continue;
+        std::array<double, 3> centroid{};
+        for (const auto g : frame) {
+            for (int k = 0; k < 3; ++k) centroid[k] += coords.at(g)[k] / static_cast<double>(frame.size());
+        }
+        const auto& p0 = coords.at(frame[0]);
+        const auto& p1 = coords.at(frame[1]);
+        const auto& p2 = coords.at(frame[2]);
+        const std::array<double, 3> u{p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+        const std::array<double, 3> w{p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+        const std::array<double, 3> normal{u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
+        const double side = (0.3 * normal[0] + 0.5 * normal[1] + 0.8 * normal[2]) >= 0.0 ? 1.0 : -1.0;
+        const std::vector<long long> words{roundCoordinate(centroid[0]), roundCoordinate(centroid[1]),
+                                           roundCoordinate(centroid[2])};
+        for (std::size_t s = 0; s < dofs.size(); ++s) {
+            out[dofs[s]] = hash("|face", words, s) * (dofs.size() == 1u ? side : 1.0);
+        }
+    }
+    for (GlobalIndex c = 0; c < static_cast<GlobalIndex>(md.cells.size()); ++c) {
+        const auto dofs = emap->getCellInteriorDofs(c);
+        if (dofs.empty()) continue;
+        std::array<double, 3> centroid{};
+        for (const auto v : md.cells[static_cast<std::size_t>(c)]) {
+            for (int k = 0; k < 3; ++k) {
+                centroid[k] += md.nodes[static_cast<std::size_t>(v)][k] / static_cast<double>(md.cells[static_cast<std::size_t>(c)].size());
+            }
+        }
+        const std::vector<long long> words{roundCoordinate(centroid[0]), roundCoordinate(centroid[1]),
+                                           roundCoordinate(centroid[2])};
+        for (std::size_t s = 0; s < dofs.size(); ++s) out[dofs[s]] = hash("|cell", words, s);
+    }
+    return out;
+}
+
+[[nodiscard]] inline bool isVectorBasis(const systems::FESystem& sys, FieldId field)
+{
+    const auto c = sys.fieldRecord(field).space->continuity();
+    return c == Continuity::H_curl || c == Continuity::H_div;
+}
+
 [[nodiscard]] inline std::vector<double> expectedValues(const BuiltSystem& b, int level)
 {
     const auto n = b.sys->dofHandler().getNumDofs();
     std::vector<double> out(static_cast<std::size_t>(n), std::numeric_limits<double>::quiet_NaN());
     for (const auto& [name, id] : b.ids) {
         const auto offset = b.sys->fieldDofOffset(id);
+        if (b.sys->fieldRecord(id).scope != systems::FieldScope::Global && isVectorBasis(*b.sys, id)) {
+            for (const auto& [dof, value] : vectorBasisValues(b, name, id, level)) {
+                out[static_cast<std::size_t>(offset + dof)] = value;
+            }
+            continue;
+        }
         for (const auto& [dof, identity] : dofIdentities(b, id)) {
             out[static_cast<std::size_t>(offset + dof)] = identityValue(name, identity, level);
         }
