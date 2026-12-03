@@ -1166,7 +1166,10 @@ public:
     local_mesh().set_face_gids(std::move(gids));
     invalidate_exchange_patterns_();
   }
-  void set_edge_gids(std::vector<gid_t> gids) { local_mesh().set_edge_gids(std::move(gids)); }
+  void set_edge_gids(std::vector<gid_t> gids) {
+    local_mesh().set_edge_gids(std::move(gids));
+    invalidate_exchange_patterns_();
+  }
   index_t global_to_local_cell(gid_t gid) const { return local_mesh().global_to_local_cell(gid); }
   index_t global_to_local_vertex(gid_t gid) const { return local_mesh().global_to_local_vertex(gid); }
   index_t global_to_local_face(gid_t gid) const { return local_mesh().global_to_local_face(gid); }
@@ -1588,6 +1591,9 @@ public:
   // ---- Ghost layer construction
   void build_ghost_layer(int levels);
   void clear_ghosts();
+  // The first field/coordinate exchange needs collective pattern preparation.
+  // With prepared patterns, only the ranks sharing the selected entities participate.
+  // After rank-local partition edits, call build_exchange_patterns() on all ranks first.
   void update_ghosts(const std::vector<FieldHandle>& fields);
   void update_exchange_ghost_fields();
   void update_exchange_ghost_coordinates(Configuration cfg = Configuration::Current);
@@ -1659,7 +1665,7 @@ public:
 
 	private:
 	  // The body of build_exchange_patterns() without its PartitionChanged
-	  // announcement. An exchange that finds the patterns empty rebuilds them
+	  // announcement. An exchange with unprepared patterns rebuilds them
 	  // with this: ownership and ghosts are unchanged, and announcing a
 	  // partition change would make observers rebuild everything that depends
 	  // on the partition (for FE, a full system setup with a new solver layout)
@@ -1703,6 +1709,8 @@ public:
 
   // Ghost layer metadata
   int ghost_levels_ = 0;
+  // A completed plan can have no neighbors on this rank.
+  bool exchange_patterns_ready_ = false;
   std::unordered_set<index_t> ghost_vertices_;
   std::unordered_set<index_t> ghost_cells_;
   std::unordered_set<index_t> ghost_faces_;
@@ -1711,6 +1719,7 @@ public:
   // Helper methods
   void exchange_entity_data(EntityKind kind, const void* send_data, void* recv_data,
                             size_t bytes_per_entity, const ExchangePattern& pattern);
+  bool any_rank_has_halo_() const;
   void gather_shared_entities();
   void sync_ghost_metadata();
   void synchronize_field_data(EntityKind kind, const std::string& field_name);
@@ -1725,6 +1734,7 @@ public:
       const std::unordered_map<std::string, std::string>& options);
 
   void invalidate_exchange_patterns_() {
+    exchange_patterns_ready_ = false;
     neighbor_ranks_.clear();
     vertex_exchange_ = ExchangePattern{};
     cell_exchange_ = ExchangePattern{};
@@ -1732,13 +1742,17 @@ public:
     edge_exchange_ = ExchangePattern{};
   }
 
-  void reset_partition_state_() {
-    invalidate_exchange_patterns_();
-    ghost_levels_ = 0;
+  void clear_ghost_indices_() {
     ghost_vertices_.clear();
     ghost_cells_.clear();
     ghost_faces_.clear();
     ghost_edges_.clear();
+  }
+
+  void reset_partition_state_() {
+    invalidate_exchange_patterns_();
+    ghost_levels_ = 0;
+    clear_ghost_indices_();
     vertex_owner_.assign(local_mesh().n_vertices(), Ownership::Owned);
     vertex_owner_rank_.assign(local_mesh().n_vertices(), my_rank_);
     cell_owner_.assign(local_mesh().n_cells(), Ownership::Owned);
