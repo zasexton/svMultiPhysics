@@ -14430,6 +14430,12 @@ void FESystem::condenseCellLocalFields(const OperatorTag& op, std::vector<FieldI
     cell_local_condensation_requests_[op] = std::move(fields);
 }
 
+void FESystem::keepCellLocalFieldsMonolithic(const OperatorTag& op)
+{
+    invalidateSetup();
+    cell_local_condensation_requests_.erase(op);
+}
+
 CellLocalCondensation* FESystem::cellLocalCondensation(const OperatorTag& op) noexcept
 {
     const auto it = cell_local_condensations_.find(op);

@@ -2197,6 +2197,11 @@ system.setup(...);
 // cell-local correction; every other assembly of "op" stays monolithic.
 ```
 
+A formulation whose field is cell-local requests the condensation itself (the
+Navier-Stokes DynamicASGS subscale does); `system.keepCellLocalFieldsMonolithic("op")`
+before setup keeps the field in the monolithic Newton solve, the reference the condensed
+solve is checked against.
+
 The Newton matrix keeps the system's layout: its retained rows hold
 `J_xx - J_xz H^-1 J_zx`, its cell-local rows a unit diagonal; the right-hand side is
 `r_x - J_xz H^-1 r_z` (r_z read from the solver's residual, residual additions included) and

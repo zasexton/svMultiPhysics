@@ -2551,6 +2551,14 @@ public:
      * Other assemblies of @p op (initialization, analysis) stay monolithic.
      */
     void condenseCellLocalFields(const OperatorTag& op, std::vector<FieldId> fields);
+    /**
+     * @brief Keep the cell-local fields of @p op in the monolithic Newton solve
+     *
+     * Before setup: drops the condenseCellLocalFields request of @p op, so the
+     * Newton solver of @p op solves the full system (the reference the
+     * condensed solve is checked against).
+     */
+    void keepCellLocalFieldsMonolithic(const OperatorTag& op);
     /// The condensation of @p op after setup, or null.
     [[nodiscard]] CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) noexcept;
     [[nodiscard]] const CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) const noexcept;

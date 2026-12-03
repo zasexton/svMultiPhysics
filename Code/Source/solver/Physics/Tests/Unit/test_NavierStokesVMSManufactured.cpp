@@ -115,7 +115,7 @@ struct Stabilization {
     ns::ContinuousInteriorPenaltyCoefficients penalty{};
 };
 
-void installFluid(FE::systems::FESystem& system, const Stabilization& stabilization = {}, bool condense_subscale = false)
+void installFluid(FE::systems::FESystem& system, const Stabilization& stabilization = {}, bool monolithic_subscale = false)
 {
     // Each parameter is updated at the assembly time. The spatial polynomial
     // is part of the compiled residual, including its occurrences in PSPG and SUPG.
@@ -148,10 +148,10 @@ void installFluid(FE::systems::FESystem& system, const Stabilization& stabilizat
     auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
     auto velocity = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
     ns::IncompressibleNavierStokesVMSModule(velocity, p1, std::move(options)).registerOn(system);
-    if (condense_subscale) {
-        // The cell-local subscale eliminated cell by cell in the Newton solves
-        // (FE/Systems/CellLocalCondensation.h).
-        system.condenseCellLocalFields("equations", {system.findFieldByName("u_subscale")});
+    if (monolithic_subscale) {
+        // DynamicASGS condenses its subscale in the Newton solves; the
+        // reference keeps it in the monolithic solve.
+        system.keepCellLocalFieldsMonolithic("equations");
     }
     system.setup();
 }
@@ -312,7 +312,7 @@ struct ManufacturedRun {
     bool initialize_overlap{true};   // when the system declares an overlap
     bool zero_interior{false};       // data: zero inside, the wall values from the strong conditions
     double start_time{0.0};   // the run covers [start_time, start_time + end_time]
-    bool condense_subscale{false};   // DynamicASGS: eliminate the subscale per cell in the Newton solves
+    bool monolithic_subscale{false};   // DynamicASGS: the monolithic reference (the module condenses the subscale)
     double newton_abs_tolerance{1e-11};
     double newton_rel_tolerance{1e-10};
 };
@@ -328,7 +328,7 @@ Result solve(const ManufacturedRun& run)
     SCOPED_TRACE(::testing::Message() << "N=" << n << ", dt=" << dt << ", T=" << end_time);
     const auto mesh = makeSquare(n);
     FE::systems::FESystem system(mesh);
-    installFluid(system, stabilization, run.condense_subscale);
+    installFluid(system, stabilization, run.monolithic_subscale);
     const auto dofs = vertexDofs(system, mesh->n_vertices());
 
     using namespace FE::backends;
@@ -1467,10 +1467,10 @@ TEST(NavierStokesVMSManufactured, DynamicSubgridScalesCondensedSolveEqualsTheMon
         ManufacturedRun base{.n = 8, .steps = 5, .end_time = 5 * dt, .stabilization = dynamic_subscales};
         base.newton_rel_tolerance = rel_tolerance;
         base.newton_abs_tolerance = rel_tolerance == 0.0 ? 3e-13 : 1e-11;
-        auto condensed = base;
-        condensed.condense_subscale = true;
-        const auto mono = solve(base);
-        const auto cond = solve(condensed);
+        auto monolithic = base;
+        monolithic.monolithic_subscale = true;
+        const auto mono = solve(monolithic);
+        const auto cond = solve(base);
         const auto rel = [](const auto& a, const auto& b) {
             double num = 0.0, den = 0.0;
             for (std::size_t i = 0; i < b.size(); ++i) {
@@ -2420,10 +2420,9 @@ RankRun runOnRanks(int n, bool partitioned, bool condensed = false, FE::testing:
         auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
         auto velocity = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
         ns::IncompressibleNavierStokesVMSModule(velocity, p1, std::move(options)).registerOn(system);
-        if (condensed) {
-            // The subscale eliminated cell by cell in the Newton solves
-            // (FE/Systems/CellLocalCondensation.h).
-            system.condenseCellLocalFields("equations", {system.findFieldByName("u_subscale")});
+        if (!condensed) {
+            // The monolithic reference (the module condenses the subscale).
+            system.keepCellLocalFieldsMonolithic("equations");
         }
     }
     int rank = 0, size = 1;

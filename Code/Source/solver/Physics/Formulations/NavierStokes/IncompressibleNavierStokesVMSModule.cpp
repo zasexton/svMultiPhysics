@@ -866,6 +866,9 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
         // an algebraic equation.  Declared after the last install on the
         // operator; the driver initializes it before the first step.
         FE::timestepping::declareOverlappingFields(system, o.operator_tag, u_id, Z->id, F.options());
+        // The subscale is cell-local: the Newton solves eliminate it cell by
+        // cell and recover it (FE/Systems/CellLocalCondensation.h).
+        system.condenseCellLocalFields(o.operator_tag, {Z->id});
         // The energy statement of the method holds for constant steps.
         FE::timestepping::requireConstantSteps(
             system, "IncompressibleNavierStokesVMSModule (Stabilization_method = DynamicASGS)");
