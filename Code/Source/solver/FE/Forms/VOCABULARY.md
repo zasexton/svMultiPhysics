@@ -255,7 +255,10 @@ takes one row per DOF (`DofPermutation::dof_per_node == 1`, the DOFs of a cell
 owned by the cell's owner), so such a system assembles and solves on any number
 of ranks with FSILS (`test_CellLocalFieldDistributedLayoutMPI.cpp`: the layout,
 a per-cell ODE and a saddle point with a dynamic subscale closure on 1, 2 and 4
-ranks against the serial run, keyed by vertex and cell global ids). It takes `dt()` like any field: BDF1, BDF2 with its
+ranks against the serial run, keyed by vertex and cell global ids). Only FSILS
+reads the layout; with one row per DOF its BlockSchur solve and its AMG right
+preconditioner do not apply, so such a system needs a Krylov method or the
+gathered direct solve on FSILS (FE README, FSILS). It takes `dt()` like any field: BDF1, BDF2 with its
 Crank-Nicolson start, first-order generalized alpha (the start-up rate solve,
 the carried rate and the stage-to-endpoint map) and VSVO-BDF advance it as the
 schemes' discrete equations prescribe, and a rejected attempt restores its
