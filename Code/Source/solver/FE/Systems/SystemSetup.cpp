@@ -6,6 +6,7 @@
  */
 
 #include "Systems/FESystem.h"
+#include "Systems/CellLocalCondensation.h"
 #include "Systems/GlobalRowKernel.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/GlobalKernelStateProvider.h"
@@ -5322,6 +5323,31 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 	        for (const auto& term : def.cut_volumes) {
 	            maybe_add_cell_pair(term.test_field, term.trial_field, term.kernel);
 	        }
+	        // The condensed Newton matrix of an operator with cell-local fields
+	        // adds the Schur fill of each cell: rows of the fields coupled into a
+	        // cell-local field times the columns of the fields it depends on.
+	        if (const auto request = cell_local_condensation_requests_.find(tag);
+	            request != cell_local_condensation_requests_.end()) {
+	            const auto& condensed = request->second;
+	            const auto is_condensed = [&](FieldId f) {
+	                return std::binary_search(condensed.begin(), condensed.end(), f);
+	            };
+	            std::vector<FieldId> fill_rows;
+	            std::vector<FieldId> fill_cols;
+	            for (const auto& [test, trial] : cell_pairs) {
+	                if (!is_condensed(test) && is_condensed(trial)) {
+	                    fill_rows.push_back(test);
+	                }
+	                if (is_condensed(test) && !is_condensed(trial)) {
+	                    fill_cols.push_back(trial);
+	                }
+	            }
+	            for (const auto row_field : fill_rows) {
+	                for (const auto col_field : fill_cols) {
+	                    cell_pairs.emplace_back(row_field, col_field);
+	                }
+	            }
+	        }
 	        for (const auto& term : def.boundary) {
 	            maybe_add_boundary_pair(term.marker, term.test_field, term.trial_field, term.kernel);
 	        }
@@ -6753,6 +6779,7 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
     assembler_->setMaterialStateProvider(material_state_provider_.get());
     assembler_->setOptions(assembly_options);
     assembler_->initialize();
+    buildCellLocalCondensations_();
 
     // ---------------------------------------------------------------------
     // Optional: Auto-register matrix-free operators (explicit opt-in)
@@ -8913,6 +8940,119 @@ backends::BlockLayout deriveBlockLayout(const FESystem& system, const BlockLayou
         }
     }
     return layout;
+}
+
+void FESystem::buildCellLocalCondensations_()
+{
+    cell_local_condensations_.clear();
+    for (const auto& [op, fields] : cell_local_condensation_requests_) {
+        const std::string where = "FESystem::setup: cell-local condensation of operator '" + op + "'";
+        FE_THROW_IF(!operator_registry_.has(op), InvalidArgumentException, where + ": no such operator");
+        const auto& def = operator_registry_.get(op);
+        const auto is_condensed = [&](FieldId f) { return std::binary_search(fields.begin(), fields.end(), f); };
+        const auto field_name = [&](FieldId f) { return field_registry_.get(f).name; };
+        for (const auto f : fields) {
+            FE_THROW_IF(f < 0 || static_cast<std::size_t>(f) >= field_dof_handlers_.size(), InvalidArgumentException,
+                        where + ": invalid field id " + std::to_string(f));
+        }
+        const auto refuse_coupling = [&](FieldId test, FieldId trial, const char* kind) {
+            FE_THROW_IF(is_condensed(test) || is_condensed(trial), NotImplementedException,
+                        where + ": the " + kind + " term (test '" + field_name(test) + "', trial '" +
+                            field_name(trial) + "') couples a cell-local field across cells");
+        };
+        for (const auto& term : def.interior) {
+            refuse_coupling(term.test_field, term.trial_field, "interior-face");
+        }
+        for (const auto& term : def.interface_faces) {
+            refuse_coupling(term.test_field, term.trial_field, "interface-face");
+        }
+        for (const auto& term : def.cut_volumes) {
+            refuse_coupling(term.test_field, term.trial_field, "cut-volume");
+        }
+        FE_THROW_IF(!def.global.empty(), NotImplementedException,
+                    where + ": global kernels may couple every cell; not supported with cell-local condensation");
+        FE_THROW_IF(hasBorderedGlobalFields() || hasGlobalFieldRecords(field_registry_), NotImplementedException,
+                    where + ": global fields are not supported with cell-local condensation");
+        FE_THROW_IF(!deployed_aux_entries_.empty(), NotImplementedException,
+                    where + ": auxiliary state deployments are not supported with cell-local condensation");
+
+        // Every cell-local field holds its diagonal cell block.
+        std::vector<std::pair<FieldId, FieldId>> blocks;
+        for (const auto& term : def.cells) {
+            if (!term.kernel) {
+                continue;
+            }
+            if (term.kernel->semanticKernelKind() == assembly::SemanticKernelKind::MonolithicCell) {
+                const auto* monolithic = dynamic_cast<const forms::MonolithicCellKernel*>(term.kernel.get());
+                FE_CHECK_NOT_NULL(monolithic, where);
+                for (std::size_t bi = 0; bi < monolithic->numBlocks(); ++bi) {
+                    const auto& bs = monolithic->blockSpec(bi);
+                    if (bs.want_matrix) {
+                        blocks.emplace_back(bs.test_field, bs.trial_field);
+                    }
+                }
+            } else if (term.kernel->semanticKernelKind() == assembly::SemanticKernelKind::MixedBlockSet) {
+                const auto* mixed = dynamic_cast<const forms::MixedBlockKernelSet*>(term.kernel.get());
+                FE_CHECK_NOT_NULL(mixed, where);
+                for (std::size_t bi = 0; bi < mixed->numBlocks(); ++bi) {
+                    const auto& bs = mixed->blockSpec(bi);
+                    if (bs.want_matrix) {
+                        blocks.emplace_back(bs.test_field, bs.trial_field);
+                    }
+                }
+            } else if (!term.kernel->isVectorOnly()) {
+                blocks.emplace_back(term.test_field, term.trial_field);
+            }
+        }
+        for (const auto f : fields) {
+            const bool diagonal = std::any_of(blocks.begin(), blocks.end(), [&](const auto& b) {
+                return b.first == f && b.second == f;
+            });
+            FE_THROW_IF(!diagonal, InvalidArgumentException,
+                        where + ": field '" + field_name(f) + "' has no diagonal cell block");
+        }
+
+        const auto& options = assembler_->getOptions();
+        FE_THROW_IF(options.threading != assembly::ThreadingStrategy::Sequential || options.num_threads > 1 ||
+                        options.use_coloring,
+                    NotImplementedException, where + ": the condensed assembly runs on one assembly thread");
+
+        std::vector<std::pair<GlobalIndex, GlobalIndex>> ranges;
+        for (const auto f : fields) {
+            const auto offset = field_dof_offsets_[static_cast<std::size_t>(f)];
+            const auto count = field_dof_handlers_[static_cast<std::size_t>(f)].getNumDofs();
+            ranges.emplace_back(offset, offset + count);
+            for (GlobalIndex dof = offset; dof < offset + count; ++dof) {
+                FE_THROW_IF(affine_constraints_.isConstrained(dof), NotImplementedException,
+                            where + ": a constraint holds DOF " + std::to_string(dof) + " of the cell-local field '" +
+                                field_name(f) + "'");
+            }
+        }
+        const auto n_cells = meshAccess().numCells();
+        std::vector<std::vector<GlobalIndex>> cell_dofs(static_cast<std::size_t>(n_cells));
+        for (GlobalIndex cell = 0; cell < n_cells; ++cell) {
+            auto& dofs = cell_dofs[static_cast<std::size_t>(cell)];
+            for (const auto f : fields) {
+                const auto offset = field_dof_offsets_[static_cast<std::size_t>(f)];
+                for (const auto local : field_dof_handlers_[static_cast<std::size_t>(f)].getDofMap().getCellDofs(cell)) {
+                    dofs.push_back(local + offset);
+                }
+            }
+        }
+        const auto row_owner = options.row_owner_rank;
+        const auto* dof_map = &dof_handler_.getDofMap();
+        auto owns_row = [row_owner, dof_map](GlobalIndex row) {
+            if (row_owner) {
+                const int owner = row_owner(row);
+                if (owner >= 0) {
+                    return owner == dof_map->myRank();
+                }
+            }
+            return dof_map->isOwnedDof(row);
+        };
+        cell_local_condensations_[op] =
+            std::make_shared<CellLocalCondensation>(fields, std::move(ranges), cell_dofs, std::move(owns_row));
+    }
 }
 
 } // namespace systems

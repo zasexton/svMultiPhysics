@@ -6,6 +6,7 @@
  */
 
 #include "Systems/SystemAssembly.h"
+#include "Systems/CellLocalCondensation.h"
 #include "Systems/BorderedGlobalViews.h"
 
 #include "Systems/FESystem.h"
@@ -2674,6 +2675,29 @@ assembly::AssemblyResult assembleOperator(
     double ao_global_time = 0.0;
     double ao0;
 
+    // Cell-local condensation: the entries of cell-local rows and columns go
+    // to the operator's cell records; the retained entries to the backend.
+    CellLocalCondensation* condensation =
+        request.condense_cell_local_fields ? system.cellLocalCondensation(request.op) : nullptr;
+    std::optional<CellLocalCondensationView> condensation_view;
+    assembly::GlobalSystemView* const condensation_matrix_out = matrix_out;
+    assembly::GlobalSystemView* const condensation_vector_out = vector_out;
+    if (condensation != nullptr) {
+        FE_THROW_IF(system.hasBorderedGlobalFields() || !system.deployed_aux_entries_.empty(),
+                    NotImplementedException,
+                    "assembleOperator: cell-local condensation with global or auxiliary unknowns");
+        condensation->beginAssembly(request.want_matrix, request.want_vector);
+        condensation_view.emplace(*condensation,
+                                  request.want_matrix ? matrix_out : nullptr,
+                                  request.want_vector ? vector_out : nullptr);
+        if (request.want_matrix) {
+            matrix_out = &*condensation_view;
+        }
+        if (request.want_vector) {
+            vector_out = &*condensation_view;
+        }
+    }
+
     // Cell terms — fused multi-term assembly
     ao0 = AO_TP();
     {
@@ -3362,6 +3386,18 @@ assembly::AssemblyResult assembleOperator(
         }
     }
     ao_global_time += AO_TP() - ao0;
+
+    if (condensation != nullptr) {
+        if (request.want_matrix) {
+            FE_CHECK_NOT_NULL(condensation_matrix_out, "assembleOperator: condensed matrix");
+            condensation->finishMatrix(*condensation_matrix_out);
+        }
+        if (request.want_vector) {
+            condensation->finishVector();
+        }
+        matrix_out = condensation_matrix_out;
+        vector_out = condensation_vector_out;
+    }
 
     ao_other_time = ao_interior_time + ao_interface_time + ao_cut_volume_time + ao_global_time;
 

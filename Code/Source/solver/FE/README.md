@@ -2181,6 +2181,32 @@ public:
 | `GlobalKernel.h` | Global (non-local) kernel interface |
 | `TransientSystem.h` | Transient system helpers |
 | `ODEIntegrator.h` | ODE integration for auxiliary state |
+| `CellLocalCondensation.h` | Static condensation of cell-local fields (see below) |
+
+#### Cell-local condensation (`Systems/CellLocalCondensation.h`)
+
+A field whose DOFs belong to one cell each and couple only within that cell (a discontinuous
+space without face terms, e.g. a dynamic subscale; a bubble; the interior unknowns of a
+hybridized method) can be eliminated cell by cell in the Newton solve of an operator:
+
+```cpp
+system.condenseCellLocalFields("op", {subscale_id});   // before setup; validated at setup
+system.setup(...);
+// TimeLoop / NewtonSolver on "op" now solve the condensed system and recover the
+// cell-local correction; every other assembly of "op" stays monolithic.
+```
+
+The Newton matrix keeps the system's layout: its retained rows hold
+`J_xx - J_xz H^-1 J_zx`, its cell-local rows a unit diagonal; the right-hand side is
+`r_x - J_xz H^-1 r_z` (r_z read from the solver's residual, residual additions included) and
+`dz = H^-1 (r_z - J_zx dx)` is written into the correction before the line search, so
+iterates, decisions, histories and rates are those of the monolithic solve. H_K is
+LU-factored per cell. The capture is a `GlobalSystemView` decorator: the assembler computes
+every local cell and keeps the cell-local rows of ghost cells
+(`InsertionCapabilities::keeps_selected_unowned_rows`), so the Schur rows of owned retained
+rows see complete cell blocks without any global gather. Refused: face, interface,
+cut-volume or global terms on the field, constraints on it, a field without its diagonal
+block, threaded assembly, auxiliary or global unknowns, pseudo-transient continuation.
 
 ---
 
