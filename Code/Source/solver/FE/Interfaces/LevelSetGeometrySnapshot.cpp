@@ -17,6 +17,7 @@
 #include <numbers>
 #include <set>
 #include <span>
+#include <sstream>
 #include <string_view>
 #include <stdexcept>
 #include <tuple>
@@ -2381,7 +2382,8 @@ makePiecewiseAffineMomentCertificate(
 referenceSubcellMomentSamples(
     std::span<const CutInterfaceReferenceSimplex> subcells,
     int ambient_dimension,
-    int polynomial_order)
+    int polynomial_order,
+    std::vector<Real>* triangle_jacobians = nullptr)
 {
     if (ambient_dimension < 1 || ambient_dimension > 3 || subcells.empty()) {
         throw std::invalid_argument(
@@ -2420,7 +2422,12 @@ referenceSubcellMomentSamples(
         const auto ad = ambient_dimension == 3
                             ? subtractPoint(subcell.vertices[3], a)
                             : std::array<Real, 3>{{0.0, 0.0, 0.0}};
-        const Real jacobian =
+        if (triangle_jacobians &&
+            (ambient_dimension != 2 || !finitePoint(a) ||
+             !finitePoint(subcell.vertices[1]) || !finitePoint(subcell.vertices[2]))) {
+            throw std::invalid_argument("invalid affine triangle polynomial-moment certificate geometry");
+        }
+        const Real jacobian = subcell.reference_jacobian ? *subcell.reference_jacobian :
             ambient_dimension == 1
                 ? Real{0.5} * norm(ab)
                 : (ambient_dimension == 2
@@ -2432,6 +2439,7 @@ referenceSubcellMomentSamples(
             throw std::invalid_argument(
                 "volume moment certificate has a degenerate reference simplex");
         }
+        if (triangle_jacobians) triangle_jacobians->push_back(jacobian);
         samples.reserve(samples.size() + quadrature->num_points());
         for (std::size_t q = 0; q < quadrature->num_points(); ++q) {
             const auto coordinate = quadrature->point(q);
@@ -2456,11 +2464,75 @@ referenceSubcellMomentSamples(
             }
             samples.push_back(MomentCertificateSample{
                 .point = point,
-                .weight = quadrature->weight(q) * jacobian *
-                          subcell.measure_scale});
+                .weight = triangle_jacobians ? quadrature->weight(q) :
+                          quadrature->weight(q) * jacobian * subcell.measure_scale});
         }
     }
     return samples;
+}
+
+// The producer supplies a geometric determinant and consecutive pinned-rule
+// samples for each affine triangle. Check each triangle at its own scale before
+// summing it into a region that can be many orders of magnitude larger.
+[[nodiscard]] LevelSetGeometryMomentCertificate makeAffineTriangleFanMomentCertificate(
+    std::span<const CutInterfaceReferenceSimplex> subcells, const geometry::CutQuadratureRule& rule,
+    int dimension, Real tolerance)
+{
+    using Wide = long double;
+    std::vector<Real> jacobians;
+    jacobians.reserve(subcells.size());
+    const auto samples = referenceSubcellMomentSamples(subcells, dimension,
+        std::max(1, rule.provenance.requested_quadrature_order), &jacobians);
+    if (samples.size() != rule.points.size())
+        throw std::invalid_argument("affine triangle polynomial-moment certificate has an incomplete quadrature block");
+    const auto points_per_triangle = samples.size() / subcells.size();
+    const Wide relative_tolerance = tolerance + 4096.L * std::numeric_limits<Real>::epsilon();
+    LevelSetGeometryMomentCertificate certificate;
+    certificate.ambient_dimension = dimension;
+    certificate.polynomial_order = rule.exact_polynomial_order;
+    certificate.source = LevelSetGeometryMomentCertificateSource::PiecewiseAffineGeometry;
+    std::vector<std::array<int, 3>> untabulated;
+    for (const auto& powers : monomialExponents(dimension, certificate.polynomial_order, untabulated)) {
+        Wide total = 0;
+        for (std::size_t i = 0; i < subcells.size(); ++i) {
+            const auto& triangle = subcells[i];
+            const Real jacobian = jacobians[i];
+            const Wide scale = static_cast<Wide>(jacobian) * triangle.measure_scale;
+            Wide geometric = 0, expected = 0, observed = 0;
+            for (std::size_t j = 0; j < points_per_triangle; ++j) {
+                const auto q = i * points_per_triangle + j;
+                const auto& reference = samples[q];
+                const auto& emitted = rule.points[q];
+                const Real monomial = evaluateMonomial(reference.point, powers);
+                geometric += static_cast<Wide>(reference.weight) * monomial;
+                // Binary64 subnormal weights can incur appreciable relative
+                // rounding. Predict their representation from the geometry.
+                const Real representable_weight = jacobian * reference.weight * triangle.measure_scale;
+                expected += (static_cast<Wide>(representable_weight) / scale) * monomial;
+                observed += (static_cast<Wide>(emitted.weight) / scale) * evaluateMonomial(emitted.point, powers);
+            }
+            if (!(std::abs(observed - expected) <= relative_tolerance / 2)) {
+                std::ostringstream error;
+                error.precision(std::numeric_limits<Real>::max_digits10);
+                error << "affine triangle quadrature fails its polynomial-moment certificate on parent "
+                      << rule.provenance.parent_entity << ", subcell " << i << ", powers (" << powers[0] << ","
+                      << powers[1] << "), normalized actual=" << observed << ", expected=" << expected
+                      << ", tolerance=" << relative_tolerance / 2;
+                throw std::invalid_argument(error.str());
+            }
+            total += scale * geometric;
+        }
+        certificate.moments.push_back({powers, static_cast<Real>(total)});
+        if (powers == std::array{0, 0, 0}) {
+            // The published region area and each determinant were rounded
+            // independently. A subnormal determinant contributes at most a
+            // quarter binary64 quantum to its triangle area.
+            const Wide rounding = (.5L + .25L * subcells.size()) * std::numeric_limits<Real>::denorm_min();
+            if (!(std::abs(static_cast<Wide>(rule.measure) - total) <= relative_tolerance * total + rounding))
+                throw std::invalid_argument("affine triangle region measure fails its polynomial-moment certificate");
+        }
+    }
+    return certificate;
 }
 
 [[nodiscard]] LevelSetGeometryMomentCertificate
@@ -2470,13 +2542,14 @@ makeReferenceSubcellMomentCertificate(
     int ambient_dimension,
     Real tolerance)
 {
-    const auto samples = referenceSubcellMomentSamples(
-        subcells, ambient_dimension, rule.exact_polynomial_order);
-    auto certificate = makeMomentCertificateFromSamples(
-        samples,
-        ambient_dimension,
-        rule.exact_polynomial_order,
-        LevelSetGeometryMomentCertificateSource::PiecewiseAffineGeometry);
+    const bool supplied_jacobians = std::any_of(subcells.begin(), subcells.end(),
+        [](const auto& simplex) { return simplex.reference_jacobian.has_value(); });
+    auto certificate = supplied_jacobians
+        ? makeAffineTriangleFanMomentCertificate(subcells, rule, ambient_dimension, tolerance)
+        : makeMomentCertificateFromSamples(
+            referenceSubcellMomentSamples(subcells, ambient_dimension, rule.exact_polynomial_order),
+            ambient_dimension, rule.exact_polynomial_order,
+            LevelSetGeometryMomentCertificateSource::PiecewiseAffineGeometry);
     certificate.phase_sign_certified = certifyRepresentedVolumePhase(
         subcells, rule, ambient_dimension, tolerance);
     return certificate;
