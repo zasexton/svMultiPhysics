@@ -25508,6 +25508,156 @@ FESystem::loweredAuxiliaryOutputExpr(std::size_t output_id) const
     return it->second;
 }
 
+FESystem::AuxiliaryModelDependencies FESystem::auxiliaryModelDependencies(
+    std::string_view qualified_name, AuxiliaryModelValueKind kind) const
+{
+    using Kind = forms::FormExprType;
+    const auto separator = qualified_name.find('/');
+    const auto instance_name = qualified_name.substr(0, separator);
+    const auto fail = [&](std::string_view reason) {
+        throw std::invalid_argument(std::string(qualified_name) + ": " + std::string(reason));
+    };
+    const auto entry = std::find_if(deployed_aux_entries_.begin(), deployed_aux_entries_.end(),
+        [&](const auto& candidate) { return candidate.instance_name == instance_name; });
+    if (separator == std::string_view::npos || entry == deployed_aux_entries_.end() ||
+        !isAuxiliaryDeploymentSelected_(*entry))
+        fail("unresolved auxiliary model binding");
+
+    const auto* model = dynamic_cast<const BuiltAuxiliaryModel*>(entry->model.get());
+    if (!model)
+        fail("opaque auxiliary model");
+    const auto value_name = qualified_name.substr(separator + 1);
+    const auto& names = model->stateNames();
+    const auto equations = model->residualExpressions();
+    const auto metadata = model->structuralMetadata();
+    const auto& ports = model->signature().inputs;
+    const auto* registry = auxiliaryInputRegistryIfPresent();
+    AuxiliaryModelDependencies dependencies;
+
+    const auto input = [&](std::size_t flat_slot) {
+        // Model slots are offsets into the packed components of the input
+        // ports. They have no numerical relationship to registry slots.
+        for (const auto& port : ports) {
+            const auto width = static_cast<std::size_t>(port.size);
+            if (flat_slot >= width) {
+                flat_slot -= width;
+                continue;
+            }
+            const auto bound = entry->input_bindings.find(port.name);
+            if (bound == entry->input_bindings.end() && port.optional && port.default_value)
+                return;
+            if (bound == entry->input_bindings.end() || !registry || !registry->hasInput(bound->second) ||
+                flat_slot >= static_cast<std::size_t>(registry->specOf(bound->second).size))
+                fail("unresolved auxiliary input port '" + port.name + "'");
+            dependencies.inputs.push_back(bound->second);
+            // Monolithic deployment can use the typed quantity directly
+            // when an algebraic state is replaced by its assignment.
+            const auto coupled = entry->coupled_bindings.find(port.name);
+            if (coupled != entry->coupled_bindings.end()) {
+                if (const auto* definition = coupled->second.definition()) {
+                    if (definition->expression.isValid())
+                        dependencies.coupled_expressions.push_back(definition->expression);
+                    dependencies.current_fields.insert(dependencies.current_fields.end(),
+                        definition->referenced_fields.begin(), definition->referenced_fields.end());
+                }
+            }
+            return;
+        }
+        fail("unresolved model input slot");
+    };
+
+    enum class StateVisit { Unseen, ActiveAssignment, Checked };
+    std::vector<StateVisit> visited(names.size(), StateVisit::Unseen);
+    std::vector<std::size_t> differential_rows;
+
+    const auto walk = [&](const auto& self, const forms::FormExprNode& node) -> void {
+        switch (node.type()) {
+        case Kind::AuxiliaryInputRef:
+            if (!node.slotIndex())
+                fail("unresolved model input slot");
+            input(node.slotIndex().value());
+            return;
+        case Kind::AuxiliaryStateRef: {
+            const auto slot = node.slotIndex();
+            if (!slot || *slot >= names.size() || *slot >= equations.size() ||
+                *slot >= metadata.variable_kinds.size() || !equations[*slot].isValid())
+                fail("unresolved auxiliary state equation");
+            if (entry->spec.event_mode != AuxiliaryEventMode::None || entry->spec.has_mass_matrix ||
+                entry->ragged_entity_size_provider)
+                fail("opaque auxiliary state evolution");
+            auto& status = visited[*slot];
+            if (status == StateVisit::Checked)
+                return;
+            if (status == StateVisit::ActiveAssignment)
+                fail("cyclic auxiliary state assignment '" + names[*slot] + "'");
+            if (metadata.variable_kinds[*slot] == AuxiliaryVariableKind::Differential) {
+                // A differential state has an initial value and its RHS
+                // can depend on other differential states. Audit the RHS
+                // separately from the instantaneous assignment chain.
+                status = StateVisit::Checked;
+                differential_rows.push_back(*slot);
+                return;
+            }
+            const auto rhs = tryExtractExplicitStateAssignment(equations[*slot], *slot);
+            if (!rhs)
+                fail("unresolved auxiliary state assignment '" + names[*slot] + "'");
+            status = StateVisit::ActiveAssignment;
+            self(self, *rhs->node());
+            status = StateVisit::Checked;
+            return;
+        }
+        case Kind::StateField:
+        case Kind::DiscreteField:
+            if (!node.fieldId() || !hasField(*node.fieldId()))
+                fail("unbound FE field in auxiliary expression");
+            dependencies.current_fields.push_back(node.fieldId().value());
+            break;
+        case Kind::ParameterRef:
+            if (!node.slotIndex() || *node.slotIndex() >= model->signature().parameters.size())
+                fail("unresolved model parameter slot");
+            break;
+        case Kind::AuxiliaryInputSymbol:
+        case Kind::AuxiliaryOutputSymbol:
+        case Kind::AuxiliaryOutputRef:
+        case Kind::AuxiliaryStateSymbol:
+        case Kind::ParameterSymbol:
+        case Kind::BoundaryFunctionalSymbol:
+        case Kind::BoundaryIntegralSymbol:
+        case Kind::BoundaryIntegralRef:
+        case Kind::Coefficient:
+        case Kind::Constitutive:
+        case Kind::ConstitutiveOutput:
+        case Kind::MaterialStateOldRef:
+        case Kind::MaterialStateWorkRef:
+            fail("opaque or unresolved auxiliary expression");
+            break;
+        default:
+            break;
+        }
+        for (const auto* child : node.children())
+            if (child) self(self, *child);
+    };
+
+    if (kind == AuxiliaryModelValueKind::Output) {
+        const auto& outputs = model->outputExpressions();
+        const auto found = std::find_if(outputs.begin(), outputs.end(),
+            [&](const auto& candidate) { return candidate.first == value_name; });
+        if (found == outputs.end() || !found->second.isValid())
+            fail("unresolved auxiliary output expression");
+        walk(walk, *found->second.node());
+    } else {
+        const auto state = std::find(names.begin(), names.end(), value_name);
+        if (state == names.end())
+            fail("unresolved auxiliary state name");
+        const auto root = forms::FormExpr::auxiliaryStateRef(static_cast<std::uint32_t>(state - names.begin()));
+        walk(walk, *root.node());
+    }
+
+    for (std::size_t i = 0; i < differential_rows.size(); ++i)
+        walk(walk, *equations[differential_rows[i]].node());
+    return dependencies;
+}
+
 bool FESystem::auxiliaryOutputMetadataUsesRef(std::string_view output_name) const
 {
     const auto slash = output_name.find('/');

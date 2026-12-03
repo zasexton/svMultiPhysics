@@ -31,7 +31,7 @@ struct PlanarMaterialFlowStage {
 };
 
 /// Reject reads of current liquid pressure outside the verified pressure terms,
-/// including reads through auxiliary input producers.
+/// including reads through auxiliary inputs and deployed model values.
 /// The formulation supplies its own symbol for the verified pressure occurrences.
 void requireCarriedPressureIndependent(const FE::systems::FESystem&, const FE::forms::FormExpr& dimensioned_expression,
     const FE::forms::FormExpr& pressure_test, FE::FieldId pressure, std::string_view subject,

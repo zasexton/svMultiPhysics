@@ -1905,6 +1905,19 @@ public:
     [[nodiscard]] std::optional<forms::FormExpr>
     loweredAuxiliaryOutputExpr(std::string_view output_name) const;
 
+    enum class AuxiliaryModelValueKind { Output, State };
+    struct AuxiliaryModelDependencies {
+        std::vector<FieldId> current_fields;
+        std::vector<std::string> inputs;
+        std::vector<forms::FormExpr> coupled_expressions;
+    };
+
+    /// System-level reads determining one qualified state or output.
+    /// Throws if reachable model equations or bindings do not establish
+    /// the dependencies. Differential rows may participate in feedback.
+    [[nodiscard]] AuxiliaryModelDependencies auxiliaryModelDependencies(
+        std::string_view qualified_name, AuxiliaryModelValueKind kind) const;
+
     /// Slot-based lowered algebraic output lookup.
     [[nodiscard]] std::optional<forms::FormExpr>
     loweredAuxiliaryOutputExpr(std::size_t slot) const;
