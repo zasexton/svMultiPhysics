@@ -46,6 +46,16 @@ struct JITCompileResult {
     std::vector<JITCompiledKernel> kernels{};
 };
 
+/**
+ * @brief The argument convention of a kernel of @p domain emitted with @p options
+ *
+ * A cell kernel of a vectorizing compiler takes the batch arguments
+ * (assembly::jit::CellKernelBatchArgsV1); every other kernel takes the
+ * arguments of one cell or face (ABI v6). A caller passes the arguments of
+ * the convention of the options it was compiled with.
+ */
+[[nodiscard]] std::uint32_t kernelArgsABIVersion(const JITOptions& options, IntegralDomain domain) noexcept;
+
 class JITCompiler final {
 public:
     [[nodiscard]] static std::shared_ptr<JITCompiler> getOrCreate(const JITOptions& options);
@@ -93,6 +103,9 @@ public:
     struct ColocatedKernelResult {
         std::string symbol{};
         std::uintptr_t address{0};
+        /// The argument convention the kernel takes: kernelArgsABIVersion() of
+        /// this compiler's options and the kernel's domain.
+        std::uint32_t abi_version{0};
     };
 
     /** Compile multiple kernels into a single LLVM module for contiguous

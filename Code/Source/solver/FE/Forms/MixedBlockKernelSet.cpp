@@ -181,17 +181,21 @@ bool MixedBlockKernelSet::isVectorOnly() const noexcept
                        [](const BlockSpec& b) { return !b.want_matrix && b.want_vector; });
 }
 
-void MixedBlockKernelSet::primeColocatedTextLayout()
+std::size_t MixedBlockKernelSet::primeColocatedTextLayout()
 {
     if (blocks_.empty() || !compiler_) {
-        return;
+        return 0u;
     }
 
-    // Collect FormIR and JITKernelWrapper from each block's fallback kernel.
+    // Collect FormIR and JITKernelWrapper from each block's fallback kernel,
+    // with the compiler of the wrapper's own options: a wrapper calls its cell
+    // kernels with the argument convention of those options (a symbolic
+    // tangent wrapper calls one cell at a time even when the set's options
+    // vectorize), so its colocated kernel is compiled by that compiler.
     struct BlockInfo {
-        std::size_t block_index{0};
         jit::JITKernelWrapper* wrapper{nullptr};
         const FormIR* ir{nullptr};
+        std::shared_ptr<jit::JITCompiler> compiler{};
     };
     std::vector<BlockInfo> infos;
     infos.reserve(blocks_.size());
@@ -226,39 +230,12 @@ void MixedBlockKernelSet::primeColocatedTextLayout()
             continue;
         }
 
-        infos.push_back(BlockInfo{i, jit_wrapper, ir});
+        infos.push_back(BlockInfo{jit_wrapper, ir, jit::JITCompiler::getOrCreate(jit_wrapper->jitOptions())});
     }
 
     if (infos.size() < 2u) {
         // Colocation only benefits when there are multiple kernels.
-        return;
-    }
-
-    // Build colocated specs from the FormIRs.
-    std::vector<jit::JITCompiler::ColocatedKernelSpec> specs;
-    specs.reserve(infos.size());
-
-    for (const auto& info : infos) {
-        jit::JITCompiler::ColocatedKernelSpec spec;
-        spec.ir = info.ir;
-
-        // Collect cell-domain term indices from the FormIR.
-        for (std::size_t t = 0; t < info.ir->terms().size(); ++t) {
-            if (info.ir->terms()[t].domain == IntegralDomain::Cell) {
-                spec.term_indices.push_back(t);
-            }
-        }
-
-        if (spec.term_indices.empty()) {
-            continue;
-        }
-
-        spec.domain = IntegralDomain::Cell;
-        specs.push_back(std::move(spec));
-    }
-
-    if (specs.size() < 2u) {
-        return;
+        return 0u;
     }
 
     // Partition specs into groups whose estimated .text fits within L1i.
@@ -310,90 +287,108 @@ void MixedBlockKernelSet::primeColocatedTextLayout()
         return total_ops * kBytesPerOp;
     };
 
-    // Greedy first-fit partitioning.
-    struct Partition {
-        std::vector<std::size_t> spec_indices;  // indices into specs[]
-        std::uint64_t estimated_bytes{0};
-    };
-    std::vector<Partition> partitions;
-    for (std::size_t si = 0; si < specs.size(); ++si) {
-        const auto est = estimateSpecSize(specs[si]);
-        bool placed = false;
-        for (auto& part : partitions) {
-            if (part.estimated_bytes + est <= text_budget) {
-                part.spec_indices.push_back(si);
-                part.estimated_bytes += est;
-                placed = true;
-                break;
+    std::size_t colocated = 0;
+    std::size_t modules_compiled = 0;
+    std::vector<bool> grouped(infos.size(), false);
+    for (std::size_t first = 0; first < infos.size(); ++first) {
+        if (grouped[first]) {
+            continue;
+        }
+        const auto& compiler = infos[first].compiler;
+
+        // The blocks of this compiler with cell terms, in block order.
+        std::vector<std::size_t> members;
+        std::vector<jit::JITCompiler::ColocatedKernelSpec> specs;
+        for (std::size_t i = first; i < infos.size(); ++i) {
+            if (grouped[i] || infos[i].compiler != compiler) {
+                continue;
+            }
+            grouped[i] = true;
+
+            jit::JITCompiler::ColocatedKernelSpec spec;
+            spec.ir = infos[i].ir;
+            // Collect cell-domain term indices from the FormIR.
+            for (std::size_t t = 0; t < spec.ir->terms().size(); ++t) {
+                if (spec.ir->terms()[t].domain == IntegralDomain::Cell) {
+                    spec.term_indices.push_back(t);
+                }
+            }
+            if (spec.term_indices.empty()) {
+                continue;
+            }
+            spec.domain = IntegralDomain::Cell;
+            members.push_back(i);
+            specs.push_back(std::move(spec));
+        }
+
+        if (!compiler || specs.size() < 2u) {
+            continue;
+        }
+
+        // Greedy first-fit partitioning.
+        struct Partition {
+            std::vector<std::size_t> spec_indices;  // indices into specs[]
+            std::uint64_t estimated_bytes{0};
+        };
+        std::vector<Partition> partitions;
+        for (std::size_t si = 0; si < specs.size(); ++si) {
+            const auto est = estimateSpecSize(specs[si]);
+            bool placed = false;
+            for (auto& part : partitions) {
+                if (part.estimated_bytes + est <= text_budget) {
+                    part.spec_indices.push_back(si);
+                    part.estimated_bytes += est;
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) {
+                partitions.push_back({{si}, est});
             }
         }
-        if (!placed) {
-            partitions.push_back({{si}, est});
-        }
-    }
 
-    // Compile each partition as a separate colocated module.
-    std::vector<jit::JITCompiler::ColocatedKernelResult> results(specs.size());
-    std::size_t modules_compiled = 0;
-    for (const auto& part : partitions) {
-        if (part.spec_indices.size() < 2u) {
-            // Single-kernel partition — no colocation benefit.
-            continue;
-        }
+        // Compile each partition as a separate colocated module and inject
+        // the resolved addresses into the blocks' wrappers.
+        for (const auto& part : partitions) {
+            if (part.spec_indices.size() < 2u) {
+                // Single-kernel partition — no colocation benefit.
+                continue;
+            }
 
-        std::vector<jit::JITCompiler::ColocatedKernelSpec> group_specs;
-        group_specs.reserve(part.spec_indices.size());
-        for (const auto si : part.spec_indices) {
-            group_specs.push_back(specs[si]);
-        }
+            std::vector<jit::JITCompiler::ColocatedKernelSpec> group_specs;
+            group_specs.reserve(part.spec_indices.size());
+            for (const auto si : part.spec_indices) {
+                group_specs.push_back(specs[si]);
+            }
 
-        std::vector<jit::JITCompiler::ColocatedKernelResult> group_results;
-        auto compile_result = compiler_->compileColocated(group_specs, group_results);
+            std::vector<jit::JITCompiler::ColocatedKernelResult> group_results;
+            auto compile_result = compiler->compileColocated(group_specs, group_results);
 
-        if (!compile_result.ok || group_results.size() != group_specs.size()) {
-            FE_LOG_WARNING("MixedBlockKernelSet: colocated partition failed: " + compile_result.message);
-            continue;
-        }
+            if (!compile_result.ok || group_results.size() != group_specs.size()) {
+                FE_LOG_WARNING("MixedBlockKernelSet: colocated partition failed: " + compile_result.message);
+                continue;
+            }
 
-        for (std::size_t gi = 0; gi < group_results.size(); ++gi) {
-            results[part.spec_indices[gi]] = group_results[gi];
+            for (std::size_t gi = 0; gi < group_results.size(); ++gi) {
+                if (group_results[gi].address == 0) {
+                    continue;
+                }
+                infos[members[part.spec_indices[gi]]].wrapper->setExternalCellAddress(
+                    group_results[gi].address, group_results[gi].abi_version);
+                ++colocated;
+            }
+            ++modules_compiled;
         }
-        ++modules_compiled;
     }
 
     if (modules_compiled == 0) {
-        return;
+        return 0u;
     }
 
-    // Inject resolved addresses into each block's JITKernelWrapper.
-    std::size_t result_idx = 0;
-    for (const auto& info : infos) {
-        if (result_idx >= results.size()) {
-            break;
-        }
-
-        // Check that this info contributed a spec (had cell terms).
-        bool had_cell_terms = false;
-        for (std::size_t t = 0; t < info.ir->terms().size(); ++t) {
-            if (info.ir->terms()[t].domain == IntegralDomain::Cell) {
-                had_cell_terms = true;
-                break;
-            }
-        }
-
-        if (!had_cell_terms) {
-            continue;
-        }
-
-        if (results[result_idx].address != 0) {
-            info.wrapper->setExternalCellAddress(results[result_idx].address);
-        }
-        ++result_idx;
-    }
-
-    FE_LOG_INFO("MixedBlockKernelSet: colocated " + std::to_string(infos.size()) +
+    FE_LOG_INFO("MixedBlockKernelSet: colocated " + std::to_string(colocated) +
                 " block kernels into " + std::to_string(modules_compiled) +
                 " module(s) (L1i budget " + std::to_string(text_budget) + " bytes)");
+    return colocated;
 }
 
 } // namespace forms

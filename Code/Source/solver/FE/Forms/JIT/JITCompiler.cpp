@@ -488,12 +488,8 @@ struct CompilationPlan {
         }
 
         group.cacheable = cacheable;
-        const bool uses_cell_batch_abi =
-            (group.key.domain == IntegralDomain::Cell) && jit_options.vectorize;
         group.cache_key = computeKernelCacheKey(KernelCacheKeyInputs{
-            .abi_version = uses_cell_batch_abi
-                ? assembly::jit::kCellKernelBatchArgsABIV1
-                : assembly::jit::kKernelArgsABIVersionV6,
+            .abi_version = kernelArgsABIVersion(jit_options, group.key.domain),
             .abi_layout_revision = assembly::jit::kKernelArgsABILayoutRevisionV6,
             .form_kind = ir.kind(),
             .domain = group.key.domain,
@@ -561,6 +557,13 @@ struct JITCompiler::Impl {
 JITCompiler::JITCompiler(JITOptions options)
     : impl_(std::make_unique<Impl>(std::move(options)))
 {
+}
+
+std::uint32_t kernelArgsABIVersion(const JITOptions& options, IntegralDomain domain) noexcept
+{
+    return (domain == IntegralDomain::Cell && options.vectorize)
+        ? assembly::jit::kCellKernelBatchArgsABIV1
+        : assembly::jit::kKernelArgsABIVersionV6;
 }
 
 std::shared_ptr<JITCompiler> JITCompiler::getOrCreate(const JITOptions& requested_options)
@@ -1388,6 +1391,16 @@ JITCompileResult JITCompiler::compileColocated(
     // was already compiled (from disk cache or a previous run).
     bool all_resolved = true;
     out_results.resize(specs.size());
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        // The domain each kernel is generated for (below): its plan's cell
+        // group, else its first group.
+        const auto& groups = kernel_plans[i].plan.groups;
+        const bool has_cell = std::any_of(groups.begin(), groups.end(), [](const auto& group) {
+            return group.key.domain == IntegralDomain::Cell;
+        });
+        const auto domain = (has_cell || groups.empty()) ? IntegralDomain::Cell : groups.front().key.domain;
+        out_results[i].abi_version = kernelArgsABIVersion(impl_->options, domain);
+    }
     for (std::size_t i = 0; i < specs.size(); ++i) {
         JITEngine::SymbolAddress addr = 0;
         if (impl_->engine->tryLookup(kernel_symbols[i], addr)) {

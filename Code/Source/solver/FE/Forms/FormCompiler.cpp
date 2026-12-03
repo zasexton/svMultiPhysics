@@ -1341,6 +1341,13 @@ void collectIntegralTerms(
                 "FormCompiler: a dGlobal() term has no spatial integral and is not an element "
                 "kernel term; installFormulation adds it to the row of its global test function "
                 "(got: " + expr.toString() + ")");
+        case FormExprType::Constant:
+            // A zero summand of the sum contributes no term (a simplified
+            // derivative can keep one).
+            if (const auto value = n.constantValue(); value.has_value() && *value == Real(0.0)) {
+                return;
+            }
+            break;
         default:
             break;
     }

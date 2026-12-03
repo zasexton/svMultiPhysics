@@ -9,10 +9,11 @@
 // Static condensation of cell-local fields (Systems/CellLocalCondensation.h)
 // on the transient constrained-field (saddle-point) model of the dynamic
 // subscale closure: a vector field u (rate weight rho, symmetric-gradient
-// operator, a bounded reaction kappa u / (1 + |u|^2) that makes the problem
-// nonlinear and lets full Newton steps overshoot), a
-// scalar multiplier p with div(u) = 0, and a vector cell-local subscale z (the
-// vector L2 copy of u's space, no face terms) built by Forms/DynamicSubscale.h.
+// operator, a bounded reaction kappa u / (1 + |u|^2) or kappa u /
+// sqrt(1 + |u|^2) that makes the problem nonlinear and lets full Newton steps
+// overshoot), a scalar multiplier p with div(u) = 0, and a vector cell-local
+// subscale z (the vector L2 copy of u's space, no face terms) built by
+// Forms/DynamicSubscale.h.
 //
 //  - the condensed Newton path equals the monolithic path: every residual the
 //    solver assembles (line-search trials included), every iterate, the stage
@@ -26,7 +27,9 @@
 //  - the digits of the condensed correction at tiny steps against the
 //    total-variable reference (U = u + z the differential field);
 //  - the nonzeros and assembly time of the condensed and monolithic matrices;
-//  - the refusals of fields that are not cell-local.
+//  - the refusals of fields that are not cell-local;
+//  - the compiled Jacobian of the model (both reactions, per-block and fused
+//    compiled dispatch) against the interpreted one and the central difference.
 
 #include <gtest/gtest.h>
 
@@ -53,6 +56,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -88,6 +92,8 @@ struct ModelOptions {
     bool face_term{false};    ///< add an interior-facet term on the cell-local field (not cell-local then)
     bool constrain_subscale{false}; ///< a constraint on one cell-local DOF
     std::vector<int> condense_fields{}; ///< 0 = u, 1 = p, 2 = z (default: z)
+    bool root_reaction{false}; ///< the reaction kappa u / sqrt(1 + |u|^2) instead of kappa u / (1 + |u|^2)
+    bool jit{true};            ///< compiled kernels (false: the interpreter)
 };
 
 struct Model {
@@ -191,7 +197,8 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
     const auto beta = c(o.c_nu) * mu / (forms::h() * forms::h());
     // A bounded reaction: full Newton steps from a state where it decreases
     // overshoot, so the line search rejects candidates.
-    const auto reaction = c(o.kappa) * u / (c(1.0) + forms::inner(u, u));
+    const auto reaction = o.root_reaction ? c(o.kappa) * u / forms::sqrt(c(1.0) + forms::inner(u, u))
+                                          : c(o.kappa) * u / (c(1.0) + forms::inner(u, u));
     const FormExpr spatial_residual = -symDiv(u) + reaction + forms::grad(p) - rho * f;
 
     FormExpr galerkin_spatial = (c(2.0) * mu * forms::inner(forms::symgrad(u), forms::symgrad(v))).dx() +
@@ -224,7 +231,7 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
         residual = residual + (c(1e-3) * forms::inner(forms::jump(Z.state), forms::jump(w))).dS();
     }
     systems::FormInstallOptions install;
-    install.compiler_options.jit.enable = true;
+    install.compiler_options.jit.enable = o.jit;
     install.compiler_options.use_symbolic_tangent = true;
     sys.addOperator("op");
     (void)systems::installFormulation(sys, "op", {m->u, m->p, m->z}, residual, install);
@@ -1246,5 +1253,145 @@ TEST(CellLocalCondensation, RefusesFieldsThatAreNotCellLocal)
             << message;
     }
 }
+
+namespace {
+
+// Sets an environment variable for the lifetime of the guard and restores the
+// previous value afterwards.
+class ScopedEnvironment {
+public:
+    ScopedEnvironment(const char* name, const char* value) : name_(name)
+    {
+        if (const char* previous = std::getenv(name)) previous_ = std::string(previous);
+        if (value != nullptr) {
+            ::setenv(name, value, 1);
+        } else {
+            ::unsetenv(name);
+        }
+    }
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+    ~ScopedEnvironment()
+    {
+        if (previous_) {
+            ::setenv(name_, previous_->c_str(), 1);
+        } else {
+            ::unsetenv(name_);
+        }
+    }
+
+private:
+    const char* name_;
+    std::optional<std::string> previous_{};
+};
+
+} // namespace
+
+// The compiled Jacobian of the model is the derivative of its residual, for the
+// reactions kappa u / (1 + |u|^2) and kappa u / sqrt(1 + |u|^2), with per-block
+// compiled dispatch and with the fused compiled cell kernel: it equals the
+// interpreted Jacobian to round-off and the central difference of the residual.
+// Every block's planning tangent compiles, so the install keeps the fused cell
+// kernel, and every block assembles compiled. (The root reaction's planning
+// tangent once kept a zero summand the form compiler refused; the install then
+// fell back to a mixed block set whose colocated tangent kernels computed
+// nothing: only the constraint rows were left in the Jacobian.)
+TEST(CellLocalCondensation, CompiledJacobianIsTheDerivativeOfTheResidual)
+{
+    for (const bool root : {false, true}) {
+        for (const bool fused : {false, true}) {
+            SCOPED_TRACE(std::string(root ? "kappa u / sqrt(1 + |u|^2)" : "kappa u / (1 + |u|^2)") +
+                         (fused ? ", fused compiled cell kernel" : ", per-block compiled kernels"));
+            const ScopedEnvironment dispatch("SVMP_FE_ENABLE_MONOLITHIC_COMPILED_DISPATCH", fused ? "1" : nullptr);
+            ModelOptions o;
+            o.kappa = 300.0;
+            o.load = 50.0;
+            o.root_reaction = root;
+            const auto grid = [] {
+                return sub::structuredGrid(ElementType::Triangle3, {.cells = 4, .perturbation = 0.15});
+            };
+            auto m = build(grid(), o);
+            auto io = o;
+            io.jit = false;
+            auto interpreted = build(grid(), io);
+
+            const auto& cells = m->sys->operatorDefinition("op").cells;
+            ASSERT_EQ(cells.size(), 1u);
+            const auto* fused_kernel = dynamic_cast<const forms::MonolithicCellKernel*>(cells[0].kernel.get());
+            EXPECT_NE(fused_kernel, nullptr) << "the install fell back from the fused cell kernel to "
+                                             << cells[0].kernel->name();
+            EXPECT_EQ(sub::interpretedCellTerms(*m->sys, "op"), "");
+
+            auto previous = initialState(*m, 1.0);
+            auto x0 = initialState(*m, 1.5);
+            for (const auto i : sub::fieldDofs(*m->sys, m->z)) {
+                previous[i] = 0.05 * std::sin(0.7 * static_cast<double>(i));
+                x0[i] = 0.08 * std::cos(0.9 * static_cast<double>(i));
+            }
+            const Stage stage{.m = m.get(), .time = 0.1, .dt = 0.05, .previous = previous};
+            const Stage reference{.m = interpreted.get(), .time = 0.1, .dt = 0.05, .previous = previous};
+            const auto got = stage.assemble(x0, false);
+            const auto want = reference.assemble(x0, false);
+            if (fused && fused_kernel != nullptr) {
+                EXPECT_TRUE(fused_kernel->hasCompiledDispatch()) << fused_kernel->compileMessage();
+            }
+
+            const auto n = m->n;
+            double scale = 0.0;
+            double difference = 0.0;
+            std::size_t nonzeros = 0;
+            std::size_t reference_nonzeros = 0;
+            for (std::size_t k = 0; k < n * n; ++k) {
+                scale = std::max(scale, std::abs(want.matrix[k]));
+                difference = std::max(difference, std::abs(got.matrix[k] - want.matrix[k]));
+                nonzeros += got.matrix[k] != 0.0 ? 1u : 0u;
+                reference_nonzeros += want.matrix[k] != 0.0 ? 1u : 0u;
+            }
+            EXPECT_EQ(nonzeros, reference_nonzeros);
+            EXPECT_LE(difference, 1e-12 * scale) << "compiled vs interpreted Jacobian";
+            double residual_scale = 0.0;
+            double residual_difference = 0.0;
+            for (std::size_t i = 0; i < n; ++i) {
+                residual_scale = std::max(residual_scale, std::abs(want.residual[i]));
+                residual_difference = std::max(residual_difference, std::abs(got.residual[i] - want.residual[i]));
+            }
+            EXPECT_LE(residual_difference, 1e-12 * residual_scale) << "compiled vs interpreted residual";
+
+            // The central difference of the compiled residual along a direction
+            // of the unconstrained DOFs.
+            Vec d(n, 0.0);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!m->sys->constraints().isConstrained(static_cast<GlobalIndex>(i))) {
+                    d[i] = std::sin(1.3 * static_cast<double>(i) + 0.2);
+                }
+            }
+            Vec Jd(n, 0.0);
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = 0; j < n; ++j) Jd[i] += got.matrix[i * n + j] * d[j];
+            double best = 1e300;
+            for (const double h : {1e-4, 1e-5, 1e-6}) {
+                Vec plus = x0;
+                Vec minus = x0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    plus[i] += h * d[i];
+                    minus[i] -= h * d[i];
+                }
+                const auto rp = stage.assemble(plus, false, false).residual;
+                const auto rm = stage.assemble(minus, false, false).residual;
+                double error = 0.0;
+                double size = 0.0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (m->sys->constraints().isConstrained(static_cast<GlobalIndex>(i))) continue;
+                    const double fd = (rp[i] - rm[i]) / (2.0 * h);
+                    size = std::max(size, std::abs(fd));
+                    error = std::max(error, std::abs(fd - Jd[i]));
+                }
+                best = std::min(best, error / size);
+            }
+            EXPECT_LE(best, 1e-8) << "compiled Jacobian vs central difference of the residual";
+        }
+    }
+}
+
 
 } // namespace svmp::FE::timestepping::test

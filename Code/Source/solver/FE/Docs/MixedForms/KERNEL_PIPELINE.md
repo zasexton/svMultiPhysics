@@ -118,7 +118,11 @@ The surviving JIT entry points each have one production role:
   exact even when this acceleration is disabled.
 - `JITCompiler::compileColocated(...)`
   Used only by `MixedBlockKernelSet` to colocate already-exact per-block cell
-  kernels without changing semantics.
+  kernels without changing semantics. Each block's kernel is compiled by the
+  compiler of its wrapper's own options, so it takes the argument convention
+  the wrapper calls (a symbolic tangent wrapper calls one cell at a time even
+  when the set's options vectorize); `JITKernelWrapper::setExternalCellAddress`
+  refuses an address of another convention.
 
 There is no separate public fused mixed-residual entry point in the production
 API anymore.
