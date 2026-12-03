@@ -36,10 +36,61 @@ void collectivePreparation(const CollectiveCommunicator& comm, const char* phase
 }
 
 #if FE_HAS_MPI
+using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+#if SVMP_FE_WITH_MESH
+// A globally unique physical edge has no neighboring triangle even when
+// vertex numbering is incomplete. Coincident edges still require topology.
+void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
+                               Builder::UnnumberedExterior& result)
+{
+    using Corners = std::array<std::array<std::uint64_t, 3>, 3>;
+    using Edge = std::array<Corners::value_type, 2>;
+    const auto edge = [](const Corners& points, std::size_t i) {
+        Edge endpoints{points[i], points[(i + 1) % 3]};
+        if (endpoints[1] < endpoints[0]) std::swap(endpoints[0], endpoints[1]);
+        return endpoints;
+    };
+    std::vector<std::uint64_t> published;
+    std::map<GlobalIndex, Corners> visible;
+    std::set<std::uint64_t> visible_parents;
+    collectivePreparation(comm, "identify unnumbered planar mesh coverage", [&] {
+        std::vector<Point> x;
+        mesh.forEachCell([&](GlobalIndex cell) {
+            mesh.getCellCoordinates(cell, x);
+            if (x.size() != 3) throw std::invalid_argument("planar material requires three background vertices");
+            auto& points = visible[cell];
+            for (std::size_t i = 0; i < 3; ++i)
+                for (std::size_t d = 0; d < 3; ++d)
+                    points[i][d] = std::bit_cast<std::uint64_t>(x[i][d] == 0 ? Real{0} : x[i][d]);
+            const auto id = static_cast<std::uint64_t>(mesh.getCellGlobalId(cell));
+            visible_parents.insert(id);
+            if (!mesh.isOwnedCell(cell)) return;
+            published.push_back(id);
+            for (const auto& point : points) published.insert(published.end(), point.begin(), point.end());
+        });
+    });
+    const auto parents = collectiveGatherWords(published, comm, "match unnumbered planar edges");
+    collectivePreparation(comm, "resolve unnumbered planar exterior", [&] {
+        std::map<Edge, std::size_t> incidence;
+        result.complete_background = true;
+        for (std::size_t i = 0; i < parents.size(); i += 10) {
+            result.complete_background &= visible_parents.contains(parents[i]);
+            Corners points;
+            for (std::size_t j = 0; j < 3; ++j) std::copy_n(parents.data() + i + 1 + 3*j, 3, points[j].begin());
+            for (std::size_t j = 0; j < 3; ++j) ++incidence[edge(points, j)];
+        }
+        if (result.complete_background) return;
+        for (const auto& [cell, points] : visible)
+            for (LocalIndex j = 0; j < 3; ++j)
+                if (incidence.at(edge(points, j)) == 1) result.unique_facets.emplace(cell, j);
+    });
+}
+#endif
 // Count incidences on the owned mesh. Exchanging only each partition's rim
 // excludes interior seams and works with zero halo or omitted face tables.
 std::optional<interfaces::detail::PlanarMaterialCutBuilder::ExteriorEdges>
-physicalExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm)
+physicalExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
+                 Builder::UnnumberedExterior* fallback = nullptr)
 {
 #if SVMP_FE_WITH_MESH
     using Edges = interfaces::detail::PlanarMaterialCutBuilder::ExteriorEdges;
@@ -71,9 +122,10 @@ physicalExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator
             }
         }
     });
-    // Adapters with only local vertex numbering retain their face-based path.
-    if (collectiveAnyTrue(!numbered, comm))
+    if (collectiveAnyTrue(!numbered, comm)) {
+        if (fallback) resolveUnnumberedExterior(mesh, comm, *fallback);
         return std::nullopt;
+    }
     const auto all = collectiveGatherWords(rim, comm, "match planar partition edges");
     Edges exterior;
     collectivePreparation(comm, "resolve planar exterior edges", [&] {
@@ -88,6 +140,7 @@ physicalExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator
 #else
     (void)mesh;
     (void)comm;
+    (void)fallback;
     return std::nullopt;
 #endif
 }
@@ -314,7 +367,8 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     MPI_Alltoallv(send->words.data(), send->counts.data(), send->offsets.data(), MPI_UINT64_T,
                   recv->words.data(), recv->counts.data(), recv->offsets.data(), MPI_UINT64_T, comm.native());
     std::optional<interfaces::PlanarMaterialCut> result;
-    const auto exterior = physicalExterior(mesh, comm);
+    Builder::UnnumberedExterior fallback;
+    const auto exterior = physicalExterior(mesh, comm, &fallback);
     collectivePreparation(comm, "intersect received planar material", [&] {
         std::vector<PlanarMaterialTriangle> visible;
         for (std::size_t r = 0; r < recv->counts.size(); ++r) {
@@ -324,7 +378,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
                 visible.push_back(unpack(records));
         }
         result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures), owned,
-                                      exterior ? &*exterior : nullptr));
+                                      exterior ? &*exterior : nullptr, &fallback));
     });
     return std::move(*result);
 #else
@@ -338,13 +392,17 @@ std::vector<std::uint64_t> packPlanarMaterialCheckpoint(const interfaces::Planar
 {
     using Builder = interfaces::detail::PlanarMaterialCutBuilder;
     const auto background = checkpointMesh(mesh, comm);
+    std::optional<Builder::ExteriorEdges> exterior;
+#if FE_HAS_MPI
+    if (comm.isParallel()) exterior = physicalExterior(mesh, comm);
+#endif
     std::span<const std::uint64_t> owned;
     collectivePreparation(comm, "capture material checkpoint", [&] {
         const auto& req = cut.domain.request();
         if (req.mesh_geometry_revision != mesh.geometryRevision() || req.mesh_topology_revision != mesh.topologyRevision() ||
             req.ownership_revision != mesh.ownershipRevision())
             throw std::invalid_argument("a material checkpoint requires its current receiving mesh");
-        owned = Builder::ownedTrajectoryWords(cut, mesh);
+        owned = Builder::ownedTrajectoryWords(cut, mesh, exterior ? &*exterior : nullptr);
     });
     const auto gathered = collectiveGatherWords(owned, comm, "gather material checkpoint trajectories");
     std::vector<std::uint64_t> result;
