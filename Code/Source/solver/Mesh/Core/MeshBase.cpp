@@ -1719,7 +1719,7 @@ void MeshBase::add_boundary_face(index_t id, const std::vector<index_t>& vertice
     }
     face_shape_.push_back(fshape);
     face_gid_supplied_.resize(face_gid_.size(), 0);
-    face_gid_supplied_.push_back(id != INVALID_GID);
+    face_gid_supplied_.push_back(id == INVALID_GID ? GeneratedFaceGid : LocalFaceGid);
     face_gid_.push_back(id);
     if (!global2local_face_.empty()) {
         global2local_face_[id] = static_cast<index_t>(face_gid_.size() - 1);
@@ -2986,7 +2986,9 @@ void MeshBase::set_cell_gids(std::vector<gid_t> gids) {
 
 void MeshBase::set_face_gids(std::vector<gid_t> gids) {
     std::vector<std::uint8_t> supplied(gids.size());
-    std::transform(gids.begin(), gids.end(), supplied.begin(), [](gid_t gid) { return gid != INVALID_GID; });
+    std::transform(gids.begin(), gids.end(), supplied.begin(), [](gid_t gid) {
+        return gid == INVALID_GID ? GeneratedFaceGid : LocalFaceGid;
+    });
     set_rebuilt_face_gids(std::move(gids), std::move(supplied));
 }
 

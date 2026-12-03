@@ -267,6 +267,11 @@ public:
   bool face_gid_is_supplied(size_t f) const noexcept {
     return f < face_gid_supplied_.size() && face_gid_supplied_[f];
   }
+  // An inherited assignment follows changes made by the provider.
+  enum FaceGidSource : std::uint8_t { GeneratedFaceGid = 0, LocalFaceGid = 1, InheritedFaceGid = 2 };
+  FaceGidSource face_gid_source(size_t f) const noexcept {
+    return f < face_gid_supplied_.size() ? static_cast<FaceGidSource>(face_gid_supplied_[f]) : GeneratedFaceGid;
+  }
   const std::vector<gid_t>& edge_gids() const noexcept { return edge_gid_; }
 
   void set_vertex_gids(std::vector<gid_t> gids);
