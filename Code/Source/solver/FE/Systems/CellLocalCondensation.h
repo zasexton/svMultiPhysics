@@ -169,6 +169,22 @@ public:
      */
     void recover(backends::GenericVector& du, backends::GenericVector& residual) const;
 
+    /**
+     * @brief Shift the diagonal of the cell-local rows of the factored blocks
+     *
+     * What a diagonal shift of the full Newton matrix does to its cell-local
+     * rows (e.g. pseudo-transient continuation): H_K + D is refactored from
+     * the assembled block (shifts accumulate until the next condensed matrix
+     * assembly) and the Schur rows in @p matrix change by
+     * -J_xz [(H_K + D)^-1 - H_K^-1] J_zx, so the condensed matrix, right-hand
+     * side and recovery are those of the shifted full matrix.  The shift of
+     * the retained rows is the caller's (they are rows of @p matrix).
+     * @p owned_shift gives the added shift of a cell-local row this rank owns.
+     * Collective.
+     */
+    void shiftCellLocalDiagonal(const std::function<Real(GlobalIndex)>& owned_shift,
+                                assembly::GlobalSystemView& matrix);
+
     /// dz of every cell condensed here for the given r_z and dx (what
     /// recover() writes or sends to the owner), as (global z DOF, value)
     /// pairs: for checks.
@@ -196,6 +212,8 @@ private:
         bool matrix_touched{false};
         bool factored{false};
         std::vector<Real> H{};              ///< n x n row-major; LU in place after factoring
+        std::vector<Real> H0{};             ///< H as assembled (the factored block is H0 + diag(shift))
+        std::vector<Real> shift{};          ///< diagonal shift of the cell-local rows (shiftCellLocalDiagonal)
         std::vector<std::size_t> pivots{};
         std::vector<GlobalIndex> x_cols{};  ///< columns of J_zx
         std::vector<Real> Jzx{};            ///< column-major, n values per x column
@@ -213,6 +231,9 @@ private:
     [[nodiscard]] std::size_t columnPosition(Record& rec, GlobalIndex col);
     [[nodiscard]] std::size_t rowPosition(Record& rec, GlobalIndex row);
     void factor(Record& rec) const;
+    /// The Schur rows -J_xz W of a factored record (row-major, x_rows x x_cols).
+    void schurRows(const Record& rec, std::vector<Real>& out) const;
+
     void solve(const Record& rec, std::span<Real> b) const;
 
     std::vector<FieldId> fields_{};
@@ -236,6 +257,10 @@ private:
     Routed routed_matrix_{};
     Routed routed_vector_{};
     void routeTo(Routed& routed, GlobalIndex row, GlobalIndex col, Real value) const;
+    /// Adds @p values (rows x_rows, columns x_cols) of @p rec to @p matrix,
+    /// routing the rows this rank does not own.
+    void addRows(const Record& rec, std::span<const Real> values, assembly::GlobalSystemView& matrix,
+                 Routed& routed) const;
     /// Exchanges @p routed (collective) and adds (or inserts) what this rank
     /// receives; a routing failure on any rank is refused on every rank.
     void deliver(Routed& routed, assembly::GlobalSystemView& out, bool matrix,

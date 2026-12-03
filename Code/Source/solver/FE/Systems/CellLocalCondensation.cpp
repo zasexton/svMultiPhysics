@@ -394,6 +394,8 @@ void CellLocalCondensation::finishMatrix(assembly::GlobalSystemView& matrix)
             }
             continue;
         }
+        rec.H0 = rec.H;
+        rec.shift.assign(rec.z.size(), Real(0.0));
         try {
             factor(rec);
         } catch (const std::exception& e) {
@@ -421,37 +423,8 @@ void CellLocalCondensation::finishMatrix(assembly::GlobalSystemView& matrix)
             solve(rec, std::span<Real>(rec.W.data() + c * n, n));
         }
         if (n_r > 0u && n_c > 0u) {
-            schur.assign(n_r * n_c, Real(0.0));
-            for (std::size_t i = 0; i < n_r; ++i) {
-                const Real* jxz = rec.Jxz.data() + i * n;
-                for (std::size_t c = 0; c < n_c; ++c) {
-                    const Real* w = rec.W.data() + c * n;
-                    Real s = Real(0.0);
-                    for (std::size_t k = 0; k < n; ++k) {
-                        s += jxz[k] * w[k];
-                    }
-                    schur[i * n_c + c] = -s;
-                }
-            }
-            bool rows_owned = true;
-            for (const auto row : rec.x_rows) {
-                rows_owned = rows_owned && owns_row_(row);
-            }
-            if (rows_owned) {
-                matrix.addMatrixEntries(rec.x_rows, rec.x_cols, schur, assembly::AddMode::Add);
-            } else {
-                for (std::size_t i = 0; i < n_r; ++i) {
-                    const bool owned = owns_row_(rec.x_rows[i]);
-                    for (std::size_t c = 0; c < n_c; ++c) {
-                        if (owned) {
-                            matrix.addMatrixEntry(rec.x_rows[i], rec.x_cols[c], schur[i * n_c + c],
-                                                  assembly::AddMode::Add);
-                        } else {
-                            routeTo(routed_matrix_, rec.x_rows[i], rec.x_cols[c], schur[i * n_c + c]);
-                        }
-                    }
-                }
-            }
+            schurRows(rec, schur);
+            addRows(rec, schur, matrix, routed_matrix_);
             statistics_.schur_entries += schur.size();
         }
         for (const auto dof : rec.z) {
@@ -687,6 +660,119 @@ void CellLocalCondensation::deliver(Routed& routed, assembly::GlobalSystemView& 
     (void)mode;
 #endif
     routed.reset(size);
+}
+
+void CellLocalCondensation::schurRows(const Record& rec, std::vector<Real>& out) const
+{
+    const auto n = rec.z.size();
+    const auto n_r = rec.x_rows.size();
+    const auto n_c = rec.x_cols.size();
+    out.assign(n_r * n_c, Real(0.0));
+    for (std::size_t i = 0; i < n_r; ++i) {
+        const Real* jxz = rec.Jxz.data() + i * n;
+        for (std::size_t c = 0; c < n_c; ++c) {
+            const Real* w = rec.W.data() + c * n;
+            Real s = Real(0.0);
+            for (std::size_t k = 0; k < n; ++k) {
+                s += jxz[k] * w[k];
+            }
+            out[i * n_c + c] = -s;
+        }
+    }
+}
+
+void CellLocalCondensation::addRows(const Record& rec, std::span<const Real> values,
+                                    assembly::GlobalSystemView& matrix, Routed& routed) const
+{
+    const auto n_r = rec.x_rows.size();
+    const auto n_c = rec.x_cols.size();
+    bool rows_owned = true;
+    for (const auto row : rec.x_rows) {
+        rows_owned = rows_owned && owns_row_(row);
+    }
+    if (rows_owned) {
+        matrix.addMatrixEntries(rec.x_rows, rec.x_cols, values, assembly::AddMode::Add);
+        return;
+    }
+    for (std::size_t i = 0; i < n_r; ++i) {
+        const bool owned = owns_row_(rec.x_rows[i]);
+        for (std::size_t c = 0; c < n_c; ++c) {
+            if (owned) {
+                matrix.addMatrixEntry(rec.x_rows[i], rec.x_cols[c], values[i * n_c + c], assembly::AddMode::Add);
+            } else {
+                routeTo(routed, rec.x_rows[i], rec.x_cols[c], values[i * n_c + c]);
+            }
+        }
+    }
+}
+
+void CellLocalCondensation::shiftCellLocalDiagonal(const std::function<Real(GlobalIndex)>& owned_shift,
+                                                   assembly::GlobalSystemView& matrix)
+{
+    FE_THROW_IF(!factored_, InvalidStateException,
+                "CellLocalCondensation::shiftCellLocalDiagonal: no condensed matrix assembly");
+    // The shift of cell-local rows another rank owns comes from that rank.
+    const auto fetched = fetchCellLocalValues(owned_shift);
+    std::string failure;
+    std::vector<Real> delta, schur_old, schur_new;
+    Routed routed;
+    routed.reset(comm_.size());
+    for (auto& rec : records_) {
+        if (!rec.factored) {
+            continue;
+        }
+        const auto n = rec.z.size();
+        delta.assign(n, Real(0.0));
+        bool any = false;
+        for (std::size_t k = 0; k < n; ++k) {
+            if (rec.owned) {
+                delta[k] = owned_shift(rec.z[k]);
+            } else if (const auto it = fetched.find(rec.z[k]); it != fetched.end()) {
+                delta[k] = it->second;
+            } else if (failure.empty()) {
+                failure = "CellLocalCondensation: no shift of the cell-local DOF " + std::to_string(rec.z[k]) +
+                          " from its owner";
+            }
+            any = any || delta[k] != Real(0.0);
+        }
+        if (!any) {
+            continue;
+        }
+        const bool has_schur = !rec.x_rows.empty() && !rec.x_cols.empty();
+        if (has_schur) {
+            schurRows(rec, schur_old);
+        }
+        rec.H = rec.H0;
+        for (std::size_t k = 0; k < n; ++k) {
+            rec.shift[k] += delta[k];
+            rec.H[k * n + k] += rec.shift[k];
+        }
+        try {
+            factor(rec);
+        } catch (const std::exception& e) {
+            if (failure.empty()) {
+                failure = e.what();
+            }
+            continue;
+        }
+        rec.W = rec.Jzx;
+        for (std::size_t c = 0; c < rec.x_cols.size(); ++c) {
+            solve(rec, std::span<Real>(rec.W.data() + c * n, n));
+        }
+        if (has_schur) {
+            schurRows(rec, schur_new);
+            for (std::size_t i = 0; i < schur_new.size(); ++i) {
+                schur_new[i] -= schur_old[i];
+            }
+            addRows(rec, schur_new, matrix, routed);
+        }
+    }
+    if (any_rank_(!failure.empty())) {
+        FE_THROW(InvalidStateException,
+                 failure.empty() ? std::string("CellLocalCondensation: a shifted cell block on another rank failed")
+                                 : failure);
+    }
+    deliver(routed, matrix, /*matrix=*/true);
 }
 
 void CellLocalCondensation::applyToRightHandSide(backends::GenericVector& rhs) const

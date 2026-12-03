@@ -6665,8 +6665,6 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         std::string reason;
         if (options_.residual_op != options_.jacobian_op) {
             reason = "the Newton solve uses different residual and Jacobian operators";
-        } else if (options_.pseudo_transient.enabled) {
-            reason = "the Newton solve uses pseudo-transient continuation";
         } else if (options_.scale_dt_increments) {
             reason = "the Newton solve scales its time-derivative increments";
         }
@@ -6971,8 +6969,6 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     if (cell_condensation != nullptr) {
         FE_THROW_IF(!same_op, NotImplementedException,
                     "NewtonSolver: cell-local condensation needs one residual and Jacobian operator");
-        FE_THROW_IF(options_.pseudo_transient.enabled, NotImplementedException,
-                    "NewtonSolver: pseudo-transient continuation with cell-local condensation");
         FE_THROW_IF(options_.scale_dt_increments, NotImplementedException,
                     "NewtonSolver: scaled time-derivative increments with cell-local condensation");
     }
@@ -8453,8 +8449,23 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
 
         synchronizeState(state_dt, StateSyncPoint::JacobianAssembly);
         maybeReallocateJacobianForSparsity(transient.system(), workspace);
-        J.zero();
-        auto J_view = J.createAssemblyView();
+        // A condensed Newton matrix holds no cell-local couplings: the
+        // dt-only Jacobian (whose row sums are the mass) goes to a matrix on
+        // the operator's monolithic pattern, for this assembly only.
+        backends::GenericMatrix* A_dt = &J.get();
+        std::unique_ptr<backends::GenericMatrix> monolithic_dt;
+        if (cell_condensation != nullptr) {
+            FE_CHECK_NOT_NULL(workspace.factory, "NewtonSolver: PTC factory");
+            const auto& sys_dt = transient.system();
+            const auto* dist = sys_dt.distributedSparsityIfAvailable(options_.jacobian_op);
+            monolithic_dt = dist != nullptr && workspace.factory->backendKind() != backends::BackendKind::Eigen
+                                ? workspace.factory->createMatrix(*dist)
+                                : workspace.factory->createMatrix(sys_dt.sparsity(options_.jacobian_op));
+            FE_CHECK_NOT_NULL(monolithic_dt.get(), "NewtonSolver: PTC dt-only monolithic matrix");
+            A_dt = monolithic_dt.get();
+        }
+        A_dt->zero();
+        auto J_view = A_dt->createAssemblyView();
         FE_CHECK_NOT_NULL(J_view.get(), "NewtonSolver: PTC dt-only Jacobian view");
         transient.system().beginTimeStep(/*reset_auxiliary_state=*/false,
                                          /*invalidate_auxiliary_inputs=*/false);
@@ -8471,7 +8482,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         residual_scratch.set(static_cast<Real>(1.0));
         residual_scratch.updateGhosts();
         mass_lumped->zero();
-        J.mult(residual_scratch, *mass_lumped);
+        A_dt->mult(residual_scratch, *mass_lumped);
         ptc_mass_ready = true;
         return true;
     };
@@ -8496,6 +8507,9 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         FE_CHECK_NOT_NULL(J_mod.get(), "NewtonSolver: PTC matrix modify view");
         J_mod->beginAssemblyPhase();
         for (const auto dof : ptc_owned_dofs) {
+            if (cell_condensation != nullptr && cell_condensation->isCondensedDof(dof)) {
+                continue;  // shifted inside its cell block below
+            }
             const Real m = m_view->getVectorEntry(dof);
             const double md = std::abs(static_cast<double>(m));
             if (!(md > 0.0) || !std::isfinite(md)) {
@@ -8506,6 +8520,20 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 continue;
             }
             J_mod->addMatrixEntry(dof, dof, static_cast<Real>(v), assembly::AddMode::Add);
+        }
+        if (cell_condensation != nullptr) {
+            // The same shift of the cell-local rows, inside H_K before the
+            // blocks are refactored (the Schur rows of J follow).
+            cell_condensation->shiftCellLocalDiagonal(
+                [&](GlobalIndex dof) -> Real {
+                    if (!std::binary_search(ptc_owned_dofs.begin(), ptc_owned_dofs.end(), dof)) {
+                        return Real(0.0);
+                    }
+                    const double md = std::abs(static_cast<double>(m_view->getVectorEntry(dof)));
+                    const double v = delta_gamma * md;
+                    return md > 0.0 && std::isfinite(md) && std::isfinite(v) ? static_cast<Real>(v) : Real(0.0);
+                },
+                *J_mod);
         }
         J_mod->finalizeAssembly();
         ptc_gamma_applied = clamped;

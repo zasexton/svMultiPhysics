@@ -2224,9 +2224,12 @@ terms on the field, constraints on it, a field without its diagonal block, a DOF
 cells. Resolved to the monolithic Newton solve instead (one info line; the reason is
 `FESystem::cellLocalCondensationFallback(op)`): what the system or the solver as configured
 keeps the condensed solve from: global kernels or fields, auxiliary state, threaded
-assembly (at setup, the same on every rank), and Newton solves with pseudo-transient
-continuation, separate residual and Jacobian operators or scaled time-derivative increments
-(by the solver, before its matrix binds).
+assembly (at setup, the same on every rank), and Newton solves with separate residual and
+Jacobian operators or scaled time-derivative increments (by the solver, before its matrix
+binds). Pseudo-transient continuation runs condensed: its diagonal shift goes to the
+retained rows of the reduced matrix and, through `CellLocalCondensation::shiftCellLocalDiagonal`,
+into the cell blocks before they are refactored (the dt-only Jacobian that gives its mass is
+assembled on the monolithic pattern), so the condensed correction is the monolithic PTC one.
 
 ---
 

@@ -59,6 +59,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <vector>
@@ -357,7 +358,9 @@ struct RunControl {
     double rel_tolerance{1e-12};
     double abs_tolerance{1e-13};
     bool line_search{true};
-    bool pseudo_transient{false};  ///< Newton pseudo-transient continuation (on linear failure only)
+    bool pseudo_transient{false};  ///< Newton pseudo-transient continuation (on linear failure)
+    bool ptc_forced{false};        ///< ... from the first iteration instead, with ptc_gamma_initial
+    double ptc_gamma_initial{0.0};
 };
 
 struct RunRecord {
@@ -411,6 +414,10 @@ RunRecord run(Model& m, const RunControl& control)
     opts.newton.rel_tolerance = control.rel_tolerance;
     opts.newton.use_line_search = control.line_search;
     opts.newton.pseudo_transient.enabled = control.pseudo_transient;
+    if (control.ptc_forced) {
+        opts.newton.pseudo_transient.activate_on_linear_failure = false;
+        opts.newton.pseudo_transient.gamma_initial = control.ptc_gamma_initial;
+    }
     opts.newton.extensions.observers.push_back(observer);
     if (control.reject_step) opts.step_controller = std::make_shared<RetrySameStep>();
 
@@ -1264,11 +1271,80 @@ TEST(CellLocalCondensation, DISABLED_CondensedRunCostAgainstMonolithic)
     }
 }
 
+// Pseudo-transient continuation shifts the diagonal of the Newton matrix by
+// gamma |m_i| on the rows of time-derivative fields (m the row sums of the
+// dt-only Jacobian).  The condensed solve shifts the retained rows of its
+// matrix and the cell-local rows inside their blocks before refactoring: its
+// corrections are those of the shifted monolithic matrix.  Forced activation
+// (gamma from the first iteration, updated by the residual ratio).
+TEST(CellLocalCondensation, CondensedPseudoTransientContinuationEqualsTheMonolithicOne)
+{
+    struct Case {
+        const char* label;
+        ElementType type;
+        sub::GridOptions grid;
+    };
+    const std::vector<Case> cases{
+        {"Tri3 4x4", ElementType::Triangle3, {.cells = 4}},
+        {"Quad4 4x4 perturbed", ElementType::Quad4, {.cells = 4, .perturbation = 0.2}},
+    };
+    for (const auto& k : cases) {
+        ModelOptions o;
+        o.kappa = 300.0;
+        o.load = 50.0;
+        auto mono = build(sub::structuredGrid(k.type, k.grid), o);
+        o.condensed = true;
+        auto cond = build(sub::structuredGrid(k.type, k.grid), o);
+        for (const auto scheme : {SchemeKind::BDF2, SchemeKind::GeneralizedAlpha}) {
+            const char* name = scheme == SchemeKind::BDF2 ? "BDF2+CN" : "GA(0.5)";
+            SCOPED_TRACE(std::string(k.label) + " " + name);
+            RunControl control;
+            control.scheme = scheme;
+            control.dt = 0.05;
+            control.steps = 4;
+            control.initial_amplitude = 4.0;
+            control.max_newton = 60;
+            const auto plain = run(*mono, control);
+            control.pseudo_transient = true;
+            control.ptc_forced = true;
+            control.ptc_gamma_initial = 1.0;
+            const auto rm = run(*mono, control);
+            const auto rc = run(*cond, control);
+            ASSERT_TRUE(plain.success) << plain.message;
+            ASSERT_TRUE(rm.success) << rm.message;
+            ASSERT_TRUE(rc.success) << rc.message;
+            ASSERT_NE(cond->sys->cellLocalCondensation("op"), nullptr);
+            EXPECT_EQ(cond->sys->cellLocalCondensationFallback("op"), "");
+            // The shift is active: the first correction is not the plain one.
+            std::vector<std::size_t> all(mono->n);
+            std::iota(all.begin(), all.end(), std::size_t{0});
+            const double active = relDiff(corrections(rm).front(), corrections(plain).front(), all);
+            EXPECT_GT(active, 1e-3);
+            EXPECT_EQ(rc.newton, rm.newton);
+            EXPECT_EQ(rc.rejections, rm.rejections);
+            ASSERT_EQ(rc.observations.size(), rm.observations.size());
+            const auto correction = sequenceDiff(*mono, corrections(rc), corrections(rm));
+            const auto iterates = sequenceDiff(*mono, observationVectors(rc, false), observationVectors(rm, false));
+            const auto endpoints = sequenceDiff(*mono, rc.endpoints, rm.endpoints);
+            EXPECT_LE(correction.max(), 1e-10) << "u " << correction.u << " p " << correction.p << " z " << correction.z;
+            EXPECT_LE(iterates.max(), 1e-10);
+            EXPECT_LE(endpoints.max(), 1e-10);
+            int newton_ptc = 0, newton_plain = 0;
+            for (const auto n : rm.newton) newton_ptc += n;
+            for (const auto n : plain.newton) newton_plain += n;
+            std::printf("[condensed PTC] %s %s: newton %d (plain %d), first correction vs plain %.2e | condensed vs "
+                        "monolithic PTC: correction u %.2e p %.2e z %.2e, iterates %.2e, endpoints %.2e\n",
+                        k.label, name, newton_ptc, newton_plain, active, correction.u, correction.p, correction.z,
+                        iterates.max(), endpoints.max());
+        }
+    }
+}
+
 // A configuration the condensed solve cannot take keeps the monolithic solve
-// instead of refusing: threaded assembly (resolved at setup) and
-// pseudo-transient continuation (resolved by the Newton solve).  An eligible
-// configuration condenses.  Each run records which path ran and why; the
-// fall-backs give the monolithic results.
+// instead of refusing: threaded assembly (resolved at setup).  An eligible
+// configuration condenses, with pseudo-transient continuation enabled too
+// (CondensedPseudoTransientContinuationEqualsTheMonolithicOne).  Each run
+// records which path ran and why; the fall-back gives the monolithic results.
 TEST(CellLocalCondensation, IneligibleConfigurationsKeepTheMonolithicSolve)
 {
     const auto grid = [] { return sub::structuredGrid(ElementType::Triangle3, {.cells = 4}); };
@@ -1300,21 +1376,19 @@ TEST(CellLocalCondensation, IneligibleConfigurationsKeepTheMonolithicSolve)
     const auto rp = run(*ptc, ptc_control);
     for (const auto* r : {&rm, &re, &rt, &rp}) ASSERT_TRUE(r->success) << r->message;
     EXPECT_NE(eligible->sys->cellLocalCondensation("op"), nullptr);
-    EXPECT_EQ(ptc->sys->cellLocalCondensation("op"), nullptr);
-    EXPECT_NE(ptc->sys->cellLocalCondensationFallback("op").find("pseudo-transient"), std::string::npos)
-        << ptc->sys->cellLocalCondensationFallback("op");
-    // The condensed run agrees with the monolithic one; the fall-backs are it.
+    EXPECT_NE(ptc->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_EQ(ptc->sys->cellLocalCondensationFallback("op"), "");
+    // The condensed runs agree with the monolithic one; the fall-back is it.
     EXPECT_LE(sequenceDiff(*mono, re.endpoints, rm.endpoints).max(), 1e-10);
+    EXPECT_LE(sequenceDiff(*mono, rp.endpoints, rm.endpoints).max(), 1e-10);
     EXPECT_EQ(rt.newton, rm.newton);
     EXPECT_EQ(rp.newton, rm.newton);
     EXPECT_LE(sequenceDiff(*mono, rt.endpoints, rm.endpoints).max(), 1e-14);
-    EXPECT_LE(sequenceDiff(*mono, rp.endpoints, rm.endpoints).max(), 1e-14);
     std::printf("[condensation fall-back] eligible condenses (endpoint %.2e); threaded: %s (endpoint %.2e); "
-                "pseudo-transient: %s (endpoint %.2e)\n",
+                "pseudo-transient enabled condenses (endpoint %.2e)\n",
                 sequenceDiff(*mono, re.endpoints, rm.endpoints).max(),
                 threaded->sys->cellLocalCondensationFallback("op").c_str(),
                 sequenceDiff(*mono, rt.endpoints, rm.endpoints).max(),
-                ptc->sys->cellLocalCondensationFallback("op").c_str(),
                 sequenceDiff(*mono, rp.endpoints, rm.endpoints).max());
 }
 
