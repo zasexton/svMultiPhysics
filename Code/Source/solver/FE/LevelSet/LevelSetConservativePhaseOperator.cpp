@@ -2625,6 +2625,16 @@ void add(Vector3& target, const Vector3& source, int dimension) noexcept
 
 } // namespace
 
+bool LevelSetP1PhaseSplitStageProvenance::hasConsistentStepTimes() const noexcept
+{
+    return std::isfinite(step_start_time) && std::isfinite(step_end_time) &&
+           std::isfinite(time_step) && time_step > 0 && step_end_time > step_start_time &&
+           exactPhaseStageRealEqual(q_input_time, step_start_time) &&
+           exactPhaseStageRealEqual(velocity_state_time, step_end_time) &&
+           (exactPhaseStageRealEqual(step_start_time + time_step, step_end_time) ||
+            exactPhaseStageRealEqual(step_end_time - step_start_time, time_step));
+}
+
 LevelSetP1PhaseGradientView LevelSetP1PhaseTransportGraph::nodalVelocityGradients() const noexcept
 {
     if (integrated_gradients) {
@@ -4093,21 +4103,8 @@ validateLevelSetP1PhaseSplitStage(
             }) ||
             !(provenance.time_step > Real{0.0})) {
             reject("P1 conservative phase split-stage requires finite times and a positive finite time step");
-        } else {
-            const Real expected_end_time =
-                provenance.step_start_time + provenance.time_step;
-            if (!std::isfinite(expected_end_time) ||
-                !exactPhaseStageRealEqual(
-                    provenance.q_input_time,
-                    provenance.step_start_time) ||
-                !exactPhaseStageRealEqual(
-                    provenance.velocity_state_time,
-                    provenance.step_end_time) ||
-                !exactPhaseStageRealEqual(
-                    expected_end_time,
-                    provenance.step_end_time)) {
-                reject("P1 conservative phase split-stage requires exact q^n/start and endpoint-velocity/end time semantics");
-            }
+        } else if (!provenance.hasConsistentStepTimes()) {
+            reject("P1 conservative phase split-stage requires exact q^n/start and endpoint-velocity/end time semantics");
         }
         if (!exactPhaseStageRealEqual(
                 stage.time_step, provenance.time_step)) {

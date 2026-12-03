@@ -1997,6 +1997,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
     auto solveCollocationStep = [&](const CollocationMethod& method,
                                     double t_step,
+                                    double t_end_step,
                                     double dt_step) -> NewtonReport {
         FE_THROW_IF(method.stages <= 0, InvalidArgumentException, "TimeLoop: invalid collocation method");
         FE_THROW_IF(static_cast<int>(method.c.size()) != method.stages ||
@@ -2026,6 +2027,15 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
         auto& sys = transient.system();
         const auto& constraints = sys.constraints();
+        const bool timed_constraints =
+            candidateStageBooleanMinMax(sys, sys.constraintDependencyDeclaration().value.time).second;
+        const auto stageTime = [&](int i) {
+            const double c = method.c[static_cast<std::size_t>(i)];
+            return c == 1.0 ? t_end_step : t_step + c * dt_step;
+        };
+        const auto updateConstraintTime = [&](double time) {
+            if (timed_constraints) sys.updateConstraints(time, dt_step);
+        };
 
         const CollocationFamily family = method.stiffly_accurate ? CollocationFamily::RadauIIA : CollocationFamily::Gauss;
         const SecondOrderCollocationData* so_data = nullptr;
@@ -2040,6 +2050,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                         /*require_u_ddot=*/false);
         }
 
+        updateConstraintTime(t_step);
         updateGhostsAndDistributeAcceptedState(constraints, history);
         const auto u_n = history.uPrevSpan();
         FE_CHECK_ARG(static_cast<GlobalIndex>(u_n.size()) == n_dofs, "TimeLoop: collocation u_n size mismatch");
@@ -2054,14 +2065,16 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                     static_cast<std::size_t>(n_dofs));
             std::copy(u_n.begin(), u_n.end(), Ui.begin());
         }
-        if (!constraints.empty()) {
+        const auto distributeStages = [&] {
+            if (!timed_constraints && constraints.empty()) return;
             for (int s = 0; s < method.stages; ++s) {
+                updateConstraintTime(stageTime(s));
                 auto Ui = U_all.subspan(static_cast<std::size_t>(s) * static_cast<std::size_t>(n_dofs),
                                         static_cast<std::size_t>(n_dofs));
-                constraints.distribute(reinterpret_cast<double*>(Ui.data()),
-                                       static_cast<GlobalIndex>(Ui.size()));
+                constraints.distribute(reinterpret_cast<double*>(Ui.data()), static_cast<GlobalIndex>(Ui.size()));
             }
-        }
+        };
+        distributeStages();
 
         if (temporal_order == 2) {
             auto dv0 = collocation.dv0->localSpan();
@@ -2122,7 +2135,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 bool all_converged = true;
 
                 for (int i = 0; i < method.stages; ++i) {
-                    const double stage_time = t_step + method.c[static_cast<std::size_t>(i)] * dt_step;
+                    const double stage_time = stageTime(i);
+                    updateConstraintTime(stage_time);
                     auto Ui = U_all.subspan(static_cast<std::size_t>(i) * static_cast<std::size_t>(n_dofs),
                                             static_cast<std::size_t>(n_dofs));
                     FE_CHECK_ARG(Ui.size() == stage_old.size(), "TimeLoop: collocation stage size mismatch");
@@ -2295,7 +2309,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             req_vector.zero_outputs = false;
 
             for (int i = 0; i < method.stages; ++i) {
-                const double stage_time = t_step + method.c[static_cast<std::size_t>(i)] * dt_step;
+                const double stage_time = stageTime(i);
+                updateConstraintTime(stage_time);
                 const GlobalIndex row_offset = static_cast<GlobalIndex>(i) * n_dofs;
 
                 auto Ui = U_all.subspan(static_cast<std::size_t>(i) * static_cast<std::size_t>(n_dofs),
@@ -2604,14 +2619,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             for (std::size_t k = 0; k < U_all.size(); ++k) {
                 U_all[k] -= dU[k];
             }
-            if (!constraints.empty()) {
-                for (int s = 0; s < method.stages; ++s) {
-                    auto Ui = U_all.subspan(static_cast<std::size_t>(s) * static_cast<std::size_t>(n_dofs),
-                                            static_cast<std::size_t>(n_dofs));
-                    constraints.distribute(reinterpret_cast<double*>(Ui.data()),
-                                           static_cast<GlobalIndex>(Ui.size()));
-                }
-            }
+            distributeStages();
 
             if (options_.newton.step_tolerance > 0.0) {
                 const double step_norm = collocation.delta->norm();
@@ -2683,6 +2691,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             }
         }
 
+        if (!method.stiffly_accurate) updateConstraintTime(t_end_step);
         if (!constraints.empty()) {
             auto u_out = history.uSpan();
             constraints.distribute(reinterpret_cast<double*>(u_out.data()),
@@ -3087,7 +3096,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         collocation_family_used = family;
                         collocation_stages_used = method.stages;
                         scheme_order = method.order;
-                        nr = solveCollocationStep(method, t, dt);
+                        nr = solveCollocationStep(method, t, solve_time, dt);
                     }
                 } else if (options_.scheme == SchemeKind::CG1) {
                     nr = solveThetaStep(/*theta=*/0.5, solve_time, dt);

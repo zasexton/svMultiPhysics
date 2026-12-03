@@ -328,6 +328,8 @@ TEST(TimeLoopStageTimes, RadauCollocationAssemblesAndConstrainsAtTheSelectedTerm
             bool residual = false, jacobian = false;
             for (const auto& stage : result.ctxs.snapshots) {
                 if (stage.dt != dt) continue;
+                ASSERT_EQ(stage.dt1.size(), 1u);
+                EXPECT_EQ(stage.dt1.front(), 1. / dt);
                 EXPECT_TRUE(stage.time == end || stage.time == interior) << stage.time;
                 if (stage.time == expected_time) {
                     residual |= stage.vector;
