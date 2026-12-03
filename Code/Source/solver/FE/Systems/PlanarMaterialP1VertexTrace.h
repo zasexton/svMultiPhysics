@@ -23,5 +23,26 @@ namespace svmp::FE::systems
     std::span<const interfaces::PlanarMaterialTriangle> owned, const interfaces::PlanarMaterialCut& arriving,
     const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
     std::span<const Real> coefficients, std::size_t channels, const CollectiveCommunicator& comm = {});
+
+enum class PlanarMaterialCorrectionStatus { Ready, MissingTrace, Folded };
+
+struct PlanarMaterialP1Correction {
+    PlanarMaterialCorrectionStatus status{PlanarMaterialCorrectionStatus::Ready};
+    Real maximum_velocity_change{}; // global maximum over original material vertices
+    std::vector<interfaces::PlanarMaterialTriangle> trajectories; // present only on success
+    /// On a fold, exact receiving facets crossing those charts on the frozen map.
+    /// Every owner can refine its original trajectories with the same stream.
+    std::vector<std::uint64_t> folded_facet_knots;
+};
+
+/// Resample a planar vector field on the registered trial. Retain its original
+/// departure and, for motion linear in time, its original initial velocity.
+/// Exact receiving stencils determine the new trajectory before rounding any
+/// coordinates. Every rank receives the same status. A missing vertex trace
+/// or a fold rejects the whole proposal; stale chart or field data are errors.
+[[nodiscard]] PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
+    std::span<const interfaces::PlanarMaterialTriangle> owned, const interfaces::PlanarMaterialCut& arriving,
+    const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, const CollectiveCommunicator& comm = {});
 } // namespace svmp::FE::systems
 #endif

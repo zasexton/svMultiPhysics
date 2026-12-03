@@ -168,6 +168,13 @@ TEST(PlanarMaterialP1VertexTrace, RejectsAnOutsideVertexEvenWhenItRoundsOntoTheR
     const auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, {&moved, 1});
     const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh);
     ASSERT_EQ(layout.numRows(), 3);
+    const auto correction = correctPlanarMaterialP1Trajectories({&moved, 1}, cut, layout, mesh,
+                                                                std::vector<Real>(6), 1, {});
+    EXPECT_EQ(correction.status, PlanarMaterialCorrectionStatus::MissingTrace);
+    EXPECT_TRUE(correction.trajectories.empty());
+    // Changed registered inputs are still an error even on an unsupported trace.
+    EXPECT_THROW((void)correctPlanarMaterialP1Trajectories({&source, 1}, cut, layout, mesh,
+                                                           std::vector<Real>(6), 1, {}), std::exception);
     const std::array<Real, 3> field{3, 6, 7};
     try {
         (void)samplePlanarMaterialP1Vertices({&moved, 1}, cut, layout, mesh, field, 1);
@@ -196,6 +203,86 @@ TEST(PlanarMaterialP1VertexTrace, RetainsANonzeroBasisWeightWhichRoundsOntoTheRe
 }
 
 #if SVMP_FE_WITH_MESH
+TEST(PlanarMaterialP1VertexTrace, CorrectsExactChildTrajectoriesAcrossAffineAndKinkedFields)
+{
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<svmp::MeshBase>();
+    base->build_from_arrays(2, {0,0,1,0,0,1,1,1}, {0,3,6}, {0,1,2,1,3,2}, {tri,tri});
+    base->finalize();
+    auto native = svmp::create_mesh(std::move(base));
+    assembly::MeshAccess mesh(*native);
+    auto seed = patch(17, {{{.125,.375,0}, {.625,.375,0}, {.375,.625,0}}});
+    PlanarTriangleCoordinates drift{};
+    drift.fill({.125,.125,0});
+    const auto trial = seed.withLinearVelocityInTime(1., drift, drift);
+    for (bool affine : {true, false}) {
+        const std::vector<std::uint64_t> knot = affine
+            ? std::vector<std::uint64_t>{0,2,(3ull<<52)+1,2,1ull<<55,2,(3ull<<59)+1,2,1ull<<62}
+            : std::vector<std::uint64_t>{0,2,383,2,1024,2,385,2,1024};
+        auto children = interfaces::refinePlanarMaterialTrajectories({&trial, 1}, knot);
+        ASSERT_EQ(children.size(), 3u);
+        const auto frozen = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, children);
+        const auto layout = dofs::buildPlanarMaterialP1Layout(frozen, mesh);
+        std::vector<Real> field(2 * layout.numRows());
+        for (GlobalIndex row = 0; row < layout.numRows(); ++row) {
+            const auto id = layout.key(row).vertex_global_id;
+            field[2 * row] = .125;
+            field[2 * row + 1] = .125 + (affine ? ((id == 1 || id == 3) ? .125 : 0.) : (id == 3 ? .03125 : 0.));
+        }
+        const auto update = correctPlanarMaterialP1Trajectories(children, frozen, layout, mesh, field, 1., {});
+        if (affine) {
+            ASSERT_EQ(update.status, PlanarMaterialCorrectionStatus::Ready);
+            ASSERT_EQ(update.trajectories.size(), children.size());
+            const auto updated = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, update.trajectories);
+            const auto velocity = [&](const auto& region) {
+                std::vector<std::array<Real,3>> nodes;
+                mesh.getCellCoordinates(region.parent_cell, nodes);
+                PlanarTriangleCoordinates u{};
+                for (std::size_t j = 0; j < 3; ++j) u[j] = {.125, .125 + nodes[j][0] / 8, 0};
+                return u;
+            };
+            EXPECT_EQ(updated.maximumP1TrajectoryVelocityMismatch(1., velocity), 0.);
+        } else {
+            EXPECT_EQ(update.status, PlanarMaterialCorrectionStatus::Folded);
+            EXPECT_TRUE(update.trajectories.empty());
+            ASSERT_FALSE(update.folded_facet_knots.empty());
+            const auto repaired = interfaces::refinePlanarMaterialTrajectories(children, update.folded_facet_knots);
+            const auto repair_cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, repaired);
+            const auto repair_layout = dofs::buildPlanarMaterialP1Layout(repair_cut, mesh);
+            EXPECT_EQ(correctPlanarMaterialP1Trajectories(repaired, repair_cut, repair_layout, mesh,
+                      field, 1., {}).status, PlanarMaterialCorrectionStatus::Ready);
+            // The original chart is still a valid retry candidate.
+            const auto original = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, {&trial, 1});
+            const auto original_layout = dofs::buildPlanarMaterialP1Layout(original, mesh);
+            EXPECT_EQ(correctPlanarMaterialP1Trajectories({&trial, 1}, original, original_layout, mesh,
+                      field, 1., {}).status, PlanarMaterialCorrectionStatus::Ready);
+            const auto receiving = [&](const auto& region) {
+                const auto rows = original_layout.volumeRows(mesh.getCellGlobalId(region.parent_cell), region.stable_id);
+                PlanarTriangleCoordinates u{};
+                for (std::size_t j = 0; j < 3; ++j) u[j] = {field[2*rows[j]], field[2*rows[j]+1], 0};
+                return u;
+            };
+            auto constraints = original.trajectoryCorrectionKnots(1., 0., receiving);
+            constraints.insert(constraints.end(), knot.begin(), knot.end());
+            // An existing off-facet knot makes unconstrained point insertion
+            // choose a diagonal across the receiving facet.
+            constraints.insert(constraints.end(), {0,2,1,2,4,2,7,2,16});
+            const auto fitted = interfaces::refinePlanarMaterialTrajectories({&trial, 1}, constraints);
+            for (const auto& child : fitted) {
+                std::array<Real,3> signed_distance;
+                for (std::size_t j = 0; j < 3; ++j)
+                    signed_distance[j] = child.arrival[j][0] + child.arrival[j][1] - 1.;
+                const auto [lo, hi] = std::minmax_element(signed_distance.begin(), signed_distance.end());
+                EXPECT_FALSE(*lo < -1.e-15 && *hi > 1.e-15);
+            }
+            const auto fitted_cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, fitted);
+            const auto fitted_layout = dofs::buildPlanarMaterialP1Layout(fitted_cut, mesh);
+            EXPECT_EQ(correctPlanarMaterialP1Trajectories(fitted, fitted_cut, fitted_layout, mesh,
+                      field, 1., {}).status, PlanarMaterialCorrectionStatus::Ready);
+        }
+    }
+}
+
 TEST(PlanarMaterialP1VertexTrace, RejectsDifferentIncidentSupportsEvenForIdenticalFieldValues)
 {
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
