@@ -320,7 +320,7 @@ namespace {
         return keys;
     }
 
-    std::vector<svmp::gid_t> exchange_face_records(const std::vector<std::vector<svmp::gid_t>>& records,
+    std::vector<svmp::gid_t> exchange_gid_records(const std::vector<std::vector<svmp::gid_t>>& records,
                                                    MPI_Comm comm) {
         const auto ranks = records.size();
         std::vector<int> sends(ranks), recvs(ranks), send_offsets(ranks + 1), recv_offsets(ranks + 1);
@@ -379,7 +379,7 @@ namespace {
             auto& out = records[gids[f] % ranks];
             out.insert(out.end(), {gids[f], rank, static_cast<gid_t>(f)});
         }
-        const auto incoming = exchange_face_records(records, comm);
+        const auto incoming = exchange_gid_records(records, comm);
         std::unordered_map<gid_t, gid_t> edits;
         for (size_t i = 0; i < incoming.size(); i += 3) {
             if (incoming[i+1] == -1) {
@@ -396,7 +396,7 @@ namespace {
                 out.insert(out.end(), {incoming[i+2], edit->second});
             }
         }
-        const auto resolved = exchange_face_records(updates, comm);
+        const auto resolved = exchange_gid_records(updates, comm);
         for (size_t i = 0; i < resolved.size(); i += 2) {
             const auto f = static_cast<size_t>(resolved[i]);
             gids[f] = resolved[i+1];
@@ -443,7 +443,7 @@ namespace {
             out.insert(out.end(), {hash, inherited ? ~rank : rank, static_cast<gid_t>(f), assignment, static_cast<gid_t>(vertices[f].size())});
             out.insert(out.end(), vertices[f].begin(), vertices[f].end());
         }
-        const auto incoming = exchange_face_records(claims, comm);
+        const auto incoming = exchange_gid_records(claims, comm);
         struct Facet {
             gid_t hash, assignment = svmp::INVALID_GID, inherited = svmp::INVALID_GID;
             bool conflicting = false, conflicting_copies = false;
@@ -556,7 +556,7 @@ namespace {
         FaceGidResolution result;
         result.any_rank_publishes_ordinals = status & PublishOrdinals;
         if (status & Updates) {
-            const auto resolved = exchange_face_records(updates, comm);
+            const auto resolved = exchange_gid_records(updates, comm);
             for (size_t j = 0; j < resolved.size(); j += 2) {
                 const auto f = static_cast<size_t>(resolved[j]);
                 result.publish_local_ordinals |= f < first_global;
@@ -3088,6 +3088,39 @@ inline MeshBase extract_cells_by_gid(const MeshBase& mesh, const std::vector<gid
                            &local_cells);
 }
 
+// Route each attached edge schema by name. A disagreement means the requested
+// layers need validation: incompatible schemas on disconnected owners are legal.
+bool halo_schemas_need_validation(const MeshBase& mesh, int ranks, MPI_Comm comm) {
+    const auto names = mesh.field_names(EntityKind::Edge);
+    int any_fields = !names.empty();
+    MPI_Allreduce(MPI_IN_PLACE, &any_fields, 1, MPI_INT, MPI_LOR, comm);
+    if (!any_fields) return false;
+
+    std::vector<std::vector<gid_t>> records(ranks);
+    for (const auto& name : names) {
+        uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char ch : name) hash = fnv1a64_append(hash, ch);
+        // A hash collision can only trigger an extra validation. Packet merging
+        // compares the full field names on the partitions that actually meet.
+        const auto key = static_cast<gid_t>(hash >> 1);
+        auto& record = records[static_cast<size_t>(key % ranks)];
+        record.insert(record.end(), {
+            key, static_cast<gid_t>(mesh.field_type_by_name(EntityKind::Edge, name)),
+            static_cast<gid_t>(mesh.field_components_by_name(EntityKind::Edge, name)),
+            static_cast<gid_t>(mesh.field_bytes_per_component_by_name(EntityKind::Edge, name))});
+    }
+    const auto incoming = exchange_gid_records(records, comm);
+    std::unordered_map<gid_t, std::array<gid_t, 3>> schemas;
+    int mismatch = 0;
+    for (size_t i = 0; i < incoming.size(); i += 4) {
+        const std::array<gid_t, 3> shape{incoming[i+1], incoming[i+2], incoming[i+3]};
+        const auto [it, added] = schemas.emplace(incoming[i], shape);
+        if (!added && it->second != shape) mismatch = 1;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, &mismatch, 1, MPI_INT, MPI_LOR, comm);
+    return mismatch != 0;
+}
+
 } // namespace
 #endif // MESH_HAS_MPI
 
@@ -3107,6 +3140,23 @@ void DistributedMesh::build_ghost_layer(int levels) {
         return;
     }
 
+    if (halo_schemas_need_validation(*local_mesh_, world_size_, comm_)) {
+        // Run the same cleanup, numbering and packet discovery through all
+        // requested layers. The caller's mesh, observers and partition state
+        // remain untouched until every receiving rank accepts its packets.
+        std::unique_ptr<DistributedMesh> trial;
+        prepare_collectively(comm_, [&] {
+            trial = std::make_unique<DistributedMesh>(*this);
+            trial->local_mesh_ = local_mesh_->copy_for_halo_validation();
+        });
+        trial->build_ghost_layers_(levels, true);
+    }
+    build_ghost_layers_(levels, false);
+#endif
+}
+
+void DistributedMesh::build_ghost_layers_(int levels, bool validate_only) {
+#ifdef MESH_HAS_MPI
     // Always start from a clean (no-ghost) state.
     if (any_rank_has_halo_()) {
         clear_ghosts();
@@ -4494,6 +4544,8 @@ void DistributedMesh::build_ghost_layer(int levels) {
 
 	        frontier = exchange_cells(next_requests);
 	    }
+
+        if (validate_only) return;
 
 	    // Ghost-layer rebuild invalidates any existing exchange patterns; rebuild them now so
 	    // ghost/shared exchanges (fields/coordinates) use the correct post-ghost topology.

@@ -445,6 +445,9 @@ public:
   static std::vector<std::string> registered_writers();
 
 private:
+  friend class DistributedMesh;
+  std::shared_ptr<MeshBase> copy_for_halo_validation() const;
+
   // Core data
   int spatial_dim_ = 0;
   std::string mesh_id_;

@@ -1101,6 +1101,78 @@ TEST(MeshFaceRebuildMPI, HaloRetainsSuppliedEdgeMetadataAcrossIncomingNeighbors)
     }
 }
 
+TEST(MeshFaceRebuildMPI, RejectedHaloKeepsThePublishedPartition)
+{
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 2 && size != 4) GTEST_SKIP() << "two or four owned cells in a chain";
+    for (bool existing_halo : {false, true}) {
+        SCOPED_TRACE(existing_halo);
+        auto base = std::make_shared<MeshBase>();
+        const CellShape tri{CellFamily::Triangle, 3, 1};
+        base->build_from_arrays(2, {0,0, 1,0, 0,1}, {0,3}, {0,1,2}, {tri});
+        base->set_vertex_gids({10+rank, 11+rank, 12+rank});
+        base->set_cell_gids({601+rank});
+        base->finalize();
+        Mesh mesh{base, MeshComm(MPI_COMM_WORLD)};
+        mesh.set_ownership(0, EntityKind::Volume, Ownership::Owned, rank);
+        mesh.build_exchange_patterns();
+        if (existing_halo) mesh.build_ghost_layer(1);
+        if (rank == 0) {
+            const auto seam = edge_with_endpoints(mesh, {11,12});
+            std::vector<svmp::gid_t> sparse(mesh.n_edges(), INVALID_GID);
+            sparse.at(static_cast<size_t>(seam)) = 81;
+            mesh.set_edge_gids(std::move(sparse));
+        }
+        if (rank == 0 || rank == size-1)
+            mesh.attach_field(EntityKind::Edge, "opposite",
+                              rank == 0 ? FieldScalarType::Int32 : FieldScalarType::Int64, 1);
+        const auto cells = mesh.cell_gids();
+        const auto ghosts = mesh.n_ghost_cells();
+        const auto edges = mesh.edge_gids();
+        const auto fields = mesh.field_names(EntityKind::Edge);
+        const auto revision = base->topology_revision();
+        EXPECT_THROW(mesh.build_ghost_layer(size == 4 ? 2 : 1), std::runtime_error);
+        EXPECT_EQ(mesh.cell_gids(), cells);
+        EXPECT_EQ(mesh.n_ghost_cells(), ghosts);
+        EXPECT_EQ(mesh.edge_gids(), edges);
+        EXPECT_EQ(mesh.field_names(EntityKind::Edge), fields);
+        EXPECT_EQ(base->topology_revision(), revision);
+        if (!existing_halo && size == 4) {
+            // The end schemas do not meet in a single expansion.
+            mesh.build_ghost_layer(1);
+            EXPECT_EQ(mesh.n_ghost_cells(), rank == 0 || rank == 3 ? 1u : 2u);
+            const auto h = mesh.field_handle(EntityKind::Edge, "opposite");
+            EXPECT_EQ(mesh.field_type(h), rank < 2 ? FieldScalarType::Int32 : FieldScalarType::Int64);
+        }
+    }
+}
+
+TEST(MeshFaceRebuildMPI, DisconnectedHaloNeighborsCanUseDifferentEdgeSchemas)
+{
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 4) GTEST_SKIP() << "two disjoint pairs of cells";
+    auto base = std::make_shared<MeshBase>();
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    base->build_from_arrays(2, {0,0, 1,0, 0,1}, {0,3}, {0,1,2}, {tri});
+    const auto first = 10*(rank/2) + rank%2;
+    base->set_vertex_gids({first, first+1, first+2});
+    base->set_cell_gids({601+rank});
+    base->finalize();
+    Mesh mesh{base, MeshComm(MPI_COMM_WORLD)};
+    mesh.set_ownership(0, EntityKind::Volume, Ownership::Owned, rank);
+    mesh.build_exchange_patterns();
+    const auto type = rank < 2 ? FieldScalarType::Int32 : FieldScalarType::Int64;
+    if (rank%2 == 0) mesh.attach_field(EntityKind::Edge, "sample", type, 1);
+    mesh.build_ghost_layer(2);
+    EXPECT_EQ(mesh.n_ghost_cells(), 1u);
+    EXPECT_EQ(mesh.cell_gids(), (std::vector<svmp::gid_t>{601+rank, 601+(rank^1)}));
+    EXPECT_EQ(mesh.field_type(mesh.field_handle(EntityKind::Edge, "sample")), type);
+}
+
 TEST(MeshFaceRebuildMPI, HaloValidatesNewlyMaterializedEdgesBeforeReplacingEitherPartition)
 {
     int size = 0, rank = 0;
