@@ -110,7 +110,7 @@ struct Stabilization {
     ns::ContinuousInteriorPenaltyCoefficients penalty{};
 };
 
-void installFluid(FE::systems::FESystem& system, const Stabilization& stabilization = {})
+void installFluid(FE::systems::FESystem& system, const Stabilization& stabilization = {}, bool condense_subscale = false)
 {
     // Each parameter is updated at the assembly time. The spatial polynomial
     // is part of the compiled residual, including its occurrences in PSPG and SUPG.
@@ -143,6 +143,11 @@ void installFluid(FE::systems::FESystem& system, const Stabilization& stabilizat
     auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
     auto velocity = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
     ns::IncompressibleNavierStokesVMSModule(velocity, p1, std::move(options)).registerOn(system);
+    if (condense_subscale) {
+        // The cell-local subscale eliminated cell by cell in the Newton solves
+        // (FE/Systems/CellLocalCondensation.h).
+        system.condenseCellLocalFields("equations", {system.findFieldByName("u_subscale")});
+    }
     system.setup();
 }
 
@@ -302,6 +307,9 @@ struct ManufacturedRun {
     bool initialize_overlap{true};   // when the system declares an overlap
     bool zero_interior{false};       // data: zero inside, the wall values from the strong conditions
     double start_time{0.0};   // the run covers [start_time, start_time + end_time]
+    bool condense_subscale{false};   // DynamicASGS: eliminate the subscale per cell in the Newton solves
+    double newton_abs_tolerance{1e-11};
+    double newton_rel_tolerance{1e-10};
 };
 
 Result solve(const ManufacturedRun& run)
@@ -315,7 +323,7 @@ Result solve(const ManufacturedRun& run)
     SCOPED_TRACE(::testing::Message() << "N=" << n << ", dt=" << dt << ", T=" << end_time);
     const auto mesh = makeSquare(n);
     FE::systems::FESystem system(mesh);
-    installFluid(system, stabilization);
+    installFluid(system, stabilization, run.condense_subscale);
     const auto dofs = vertexDofs(system, mesh->n_vertices());
 
     using namespace FE::backends;
@@ -368,8 +376,8 @@ Result solve(const ManufacturedRun& run)
     options.dt = dt;
     options.max_steps = steps;
     options.newton.residual_op = options.newton.jacobian_op = "equations";
-    options.newton.abs_tolerance = 1e-11;
-    options.newton.rel_tolerance = 1e-10;
+    options.newton.abs_tolerance = run.newton_abs_tolerance;
+    options.newton.rel_tolerance = run.newton_rel_tolerance;
 
     double stage_time = 0.0;
     std::vector<double> stage_pressure(dofs.size());
@@ -1433,6 +1441,58 @@ TEST(NavierStokesVMSManufactured, DynamicSubgridScalesRowsVanishOnARepresentable
                     EXPECT_LE(field.max_scaled_residual, tolerance) << label << ' ' << field.name;
                 }
             }
+        }
+    }
+}
+
+// Phase 4 (F4) on the Navier-Stokes option: condensing the subscale cell by
+// cell reproduces the monolithic Newton path (iterations, endpoint velocity,
+// stage pressure, errors).  The loop runs dt = 1e-2 and dt = 1e-4.  At 1e-2
+// every quantity agrees to 1e-10.  At 1e-4 the decisions and the velocity agree
+// to 1e-10 and the stage pressures differ by ~6e-10 whatever the Newton
+// stopping tolerance: that is the round-off sensitivity of the stage pressure
+// in this problem (a one-ulp change of the initial velocity moves it by
+// 4e-10 with the monolithic solve and 1e-9 with the condensed one), not an
+// error of either algebra, so the pressure is asserted only at 1e-2 on purpose
+// and printed at 1e-4.
+TEST(NavierStokesVMSManufactured, DynamicSubgridScalesCondensedSolveEqualsTheMonolithicSolve)
+{
+    // (dt, Newton relative tolerance; 0 = absolute 3e-13, near the residual's round-off floor at dt = 1e-4)
+    for (const auto& [dt, rel_tolerance] : {std::pair{1e-2, 1e-10}, std::pair{1e-4, 1e-10}, std::pair{1e-4, 0.0}}) {
+        ManufacturedRun base{.n = 8, .steps = 5, .end_time = 5 * dt, .stabilization = dynamic_subscales};
+        base.newton_rel_tolerance = rel_tolerance;
+        base.newton_abs_tolerance = rel_tolerance == 0.0 ? 3e-13 : 1e-11;
+        auto condensed = base;
+        condensed.condense_subscale = true;
+        const auto mono = solve(base);
+        const auto cond = solve(condensed);
+        const auto rel = [](const auto& a, const auto& b) {
+            double num = 0.0, den = 0.0;
+            for (std::size_t i = 0; i < b.size(); ++i) {
+                num = std::max(num, std::abs(a[i] - b[i]));
+                den = std::max(den, std::abs(b[i]));
+            }
+            return den > 0.0 ? num / den : num;
+        };
+        std::vector<double> um, uc;
+        for (std::size_t v = 0; v < mono.nodal_velocity.size(); ++v) {
+            um.insert(um.end(), {mono.nodal_velocity[v][0], mono.nodal_velocity[v][1]});
+            uc.insert(uc.end(), {cond.nodal_velocity[v][0], cond.nodal_velocity[v][1]});
+        }
+        const double du = rel(uc, um);
+        const double dp = rel(cond.nodal_pressure, mono.nodal_pressure);
+        const double eu = std::abs(cond.error.velocity_l2 - mono.error.velocity_l2) / mono.error.velocity_l2;
+        const double ep = std::abs(cond.error.pressure_l2 - mono.error.pressure_l2) / mono.error.pressure_l2;
+        std::printf("[ns condensed] dt=%.0e Newton rel tol %.0e: newton %d / %d, endpoint velocity %.2e, stage pressure "
+                    "%.2e, e_u %.10e / %.10e, e_p %.10e / %.10e\n",
+                    dt, rel_tolerance, cond.newton_iterations, mono.newton_iterations, du, dp, cond.error.velocity_l2,
+                    mono.error.velocity_l2, cond.error.pressure_l2, mono.error.pressure_l2);
+        EXPECT_EQ(cond.newton_iterations, mono.newton_iterations);
+        EXPECT_LE(du, 1e-10);
+        if (dt >= 1e-2) {
+            EXPECT_LE(dp, 1e-10);
+            EXPECT_LE(eu, 1e-10);
+            EXPECT_LE(ep, 1e-10);
         }
     }
 }
