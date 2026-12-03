@@ -1990,9 +1990,13 @@ DistributedMesh::DistributedMesh(std::shared_ptr<MeshBase> local_mesh, MPI_Comm 
 	        local_mesh_ = std::make_shared<MeshBase>();
 	    }
 
-    // Serial / non-initialized MPI path.
+    // Serial / non-initialized MPI path.  One rank holds the whole mesh:
+    // finalize it (faces, edges) as every rank's submesh is finalized on more
+    // ranks, so the entities a rank sees do not depend on the rank count.
     if (world_size_ <= 1) {
-        build_from_arrays_local(spatial_dim, X_ref, cell2vertex_offsets, cell2vertex, cell_shape);
+        local_mesh().build_from_arrays(spatial_dim, X_ref, cell2vertex_offsets, cell2vertex, cell_shape);
+        local_mesh().finalize();
+        reset_partition_state_();
         return;
     }
 
@@ -2145,7 +2149,9 @@ DistributedMesh::DistributedMesh(std::shared_ptr<MeshBase> local_mesh, MPI_Comm 
     (void)hint;
     (void)ghost_layers;
     (void)options;
-    build_from_arrays_local(spatial_dim, X_ref, cell2vertex_offsets, cell2vertex, cell_shape);
+    local_mesh().build_from_arrays(spatial_dim, X_ref, cell2vertex_offsets, cell2vertex, cell_shape);
+    local_mesh().finalize();
+    reset_partition_state_();
 #endif
 }
 
