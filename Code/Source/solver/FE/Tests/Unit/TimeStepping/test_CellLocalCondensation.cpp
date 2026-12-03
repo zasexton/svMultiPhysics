@@ -96,6 +96,7 @@ struct ModelOptions {
     bool root_reaction{false}; ///< the reaction kappa u / sqrt(1 + |u|^2) instead of kappa u / (1 + |u|^2)
     bool jit{true};            ///< compiled kernels (false: the interpreter)
     int assembly_threads{1};   ///< AssemblyOptions::num_threads of the setup
+    bool interface_term{false}; ///< add a single-sided interface term on the retained field u
 };
 
 struct Model {
@@ -238,6 +239,12 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
     install.compiler_options.use_symbolic_tangent = true;
     sys.addOperator("op");
     (void)systems::installFormulation(sys, "op", {m->u, m->p, m->z}, residual, install);
+    if (o.interface_term) {
+        // A single-sided interface term of u alone (its own install: no block
+        // of the cell-local field).
+        (void)systems::installFormulation(sys, "op", {m->u},
+                                          (c(1e-3) * forms::inner(u.minus(), v.minus())).dI(91), install);
+    }
     if (o.condensed) {
         std::vector<FieldId> condensed;
         for (const int f : o.condense_fields) condensed.push_back(f == 0 ? m->u : (f == 1 ? m->p : m->z));
@@ -1497,7 +1504,8 @@ TEST(CellLocalCondensation, StartUpRateSolveOfACondensingOperator)
 }
 
 // A configuration the condensed solve cannot take keeps the monolithic solve
-// instead of refusing: threaded assembly (resolved at setup).  An eligible
+// instead of refusing: threaded assembly and an interface term on a retained
+// field (resolved at setup).  An eligible
 // configuration condenses, with pseudo-transient continuation enabled too
 // (CondensedPseudoTransientContinuationEqualsTheMonolithicOne).  Each run
 // records which path ran and why; the fall-back gives the monolithic results.
@@ -1520,6 +1528,13 @@ TEST(CellLocalCondensation, IneligibleConfigurationsKeepTheMonolithicSolve)
     EXPECT_NE(threaded->sys->cellLocalCondensationFallback("op").find("one assembly thread"), std::string::npos)
         << threaded->sys->cellLocalCondensationFallback("op");
     ASSERT_NE(ptc->sys->cellLocalCondensation("op"), nullptr);
+    auto interface_options = o;
+    interface_options.interface_term = true;
+    auto interface = build(grid(), interface_options);
+    EXPECT_EQ(interface->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_NE(interface->sys->cellLocalCondensationFallback("op").find("interface-face or cut-volume"),
+              std::string::npos)
+        << interface->sys->cellLocalCondensationFallback("op");
 
     RunControl control;
     control.steps = 3;

@@ -9080,6 +9080,10 @@ void FESystem::buildCellLocalCondensations_()
         std::string structural;
         if (!def.global.empty()) {
             structural = "the operator has global kernels, which may couple every cell";
+        } else if (!def.interface_faces.empty() || !def.cut_volumes.empty()) {
+            // The owned-cell traversal of a condensed assembly would compute a
+            // single-sided interface term on ghost parent cells too.
+            structural = "the operator has interface-face or cut-volume terms";
         } else if (hasBorderedGlobalFields() || hasGlobalFieldRecords(field_registry_)) {
             structural = "the system has global fields";
         } else if (!deployed_aux_entries_.empty()) {
