@@ -34,7 +34,8 @@ CollectiveCommunicator communicator()
 // Zero halo. Each owner uses a different local vertex numbering. The shared
 // edge has opposite orientations in the two reference charts.
 std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reverse, Real width = 1,
-                                   bool partly_numbered_dry_parent = false, Real dry_x = 9, bool include_ghost = false)
+                                   bool partly_numbered_dry_parent = false, Real dry_x = 9, bool include_ghost = false,
+                                   bool third_dry_owner = false)
 {
     const std::array<Point, 4> corners{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}}};
     const std::array<std::array<unsigned, 3>, 2> cells{{{0, 1, 2}, {1, 3, 2}}};
@@ -57,10 +58,10 @@ std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reve
         offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
         parents.push_back(c);
     }
-    if (partly_numbered_dry_parent && comm.rank() == 0) {
+    if ((partly_numbered_dry_parent && comm.rank() == 0) || (third_dry_owner && comm.rank() == 2)) {
         const auto first = static_cast<svmp::index_t>(ids.size());
         coords.insert(coords.end(), {dry_x, 0, dry_x + 1, 0, dry_x, 1});
-        ids.insert(ids.end(), {97, 98, svmp::INVALID_GID});
+        ids.insert(ids.end(), {97, 98, partly_numbered_dry_parent ? svmp::INVALID_GID : svmp::gid_t{99}});
         nodes.insert(nodes.end(), {first, first + 1, first + 2});
         offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
         parents.push_back(7);
@@ -224,30 +225,33 @@ void moveSharedKnot(FaceFixture fixture)
 TEST(PlanarMaterialSources, ReturnsCoverageToThePublisherAcrossAnOwnershipChange)
 {
     const auto comm = communicator();
-    if (comm.size() != 2) GTEST_SKIP() << "source and receiving owners";
+    if (comm.size() != 2 && comm.size() != 3) GTEST_SKIP() << "source and receiving owners";
     using Builder = interfaces::detail::PlanarMaterialCutBuilder;
     for (const bool reverse : {false, true}) {
-        const auto native = square(comm, reverse);
+        const auto native = square(comm, reverse, 1, false, 9, false, true);
         const assembly::MeshAccess mesh(*native);
         const int publisher = reverse ? 1 : 0;
         std::vector<Triangle> sources;
         if (comm.rank() == publisher) {
-            auto t = seed(0, 0, {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}}, {61, 62, 63});
-            for (auto& v : t.arrival) {
-                v[0] += .5;
-                v[1] += .5;
-            }
-            sources.push_back(t);
+            const Point a{.125, .125, 0}, b{.25, .125, 0}, c{.25, .25, 0}, d{.125, .25, 0};
+            sources.push_back(seed(0, 0, {a, b, c}, {61, 62, 0}));
+            sources.push_back(seed(0, 1, {a, c, d}, {0, 63, 64}));
+            for (auto& t : sources)
+                for (auto& v : t.arrival) {
+                    v[0] += .5;
+                    v[1] += .5;
+                }
         }
         const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, sources, comm);
-        std::array<int, 2> counts{};
+        std::vector<int> counts(comm.size());
         const auto words = Builder::sourceCoverageWords(cut, counts);
-        const bool receiver = comm.rank() != publisher;
-        EXPECT_EQ(words.size(), receiver ? 4u : 0u);
-        EXPECT_EQ(counts[publisher], receiver ? 4 : 0);
-        EXPECT_EQ(counts[1 - publisher], 0);
+        const bool receiver = comm.rank() == 1 - publisher;
+        EXPECT_EQ(words.size(), receiver ? 8u : 0u);
+        EXPECT_EQ(counts[publisher], receiver ? 8 : 0);
+        for (int r = 0; r < comm.size(); ++r)
+            if (r != publisher) EXPECT_EQ(counts[r], 0);
         const auto fresh = conformingPlanarMaterialSources(cut, mesh, comm);
-        EXPECT_EQ(fresh.size(), receiver ? 1u : 0u);
+        EXPECT_EQ(fresh.size(), receiver ? 2u : 0u);
     }
 }
 

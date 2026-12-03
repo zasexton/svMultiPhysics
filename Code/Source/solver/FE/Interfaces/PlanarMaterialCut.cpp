@@ -697,6 +697,7 @@ bool nonsingularMotion(const Triangle& old, const Triangle& image, const Triangl
 
 struct Source {
     const PlanarMaterialTriangle& data;
+    int publisher{-1};
     Triangle coordinates, departure, arrival;
     std::optional<QuadraticMotion> motion;
     WideGradient scaled_velocity_gradient;
@@ -1063,6 +1064,7 @@ struct TrajectoryPiece {
 struct StagePullback {
     Triangle image_in_parent, old_physical;
     std::optional<QuadraticMotion> motion;
+    int publisher;
 };
 
 constexpr unsigned all_chart_vertices = 7u;
@@ -1485,7 +1487,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
         if (parent.owned)
-            field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure, piece.source->motion});
+            field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure, piece.source->motion,
+                                            piece.source->publisher});
     }
     field.prepareDistanceQueries(dry.empty());
     LevelSetCellCutInput corners;
@@ -3403,9 +3406,11 @@ bool detail::PlanarMaterialCutBuilder::hasSourceInteriorSeams(const PlanarMateri
     return false;
 }
 
-std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::sourceCoverageWords(const PlanarMaterialCut& cut)
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::sourceCoverageWords(const PlanarMaterialCut& cut,
+                                                                                 std::span<int> counts)
 {
-    std::map<PlanarMaterialSourceId, Rational> fractions;
+    std::fill(counts.begin(), counts.end(), 0);
+    std::map<std::pair<int, PlanarMaterialSourceId>, Rational> fractions;
     const auto& geometry = *cut.geometry_;
     for (const auto& [local, cell] : geometry.cells) {
         if (!cell.owned) continue;
@@ -3415,9 +3420,13 @@ std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::sourceCoverageWords
                 if (previous == fan.polygon_index) continue;
                 previous = fan.polygon_index;
                 const auto& overlap = geometry.registered_overlaps.at(fan.overlap_index);
-                auto& fraction = fractions[{overlap.source_parent_global_id, overlap.source_region, overlap.source_simplex}];
+                const auto& pullback = cell.stage_pullbacks.at(fan.polygon_index);
+                if (pullback.publisher < 0 || static_cast<std::size_t>(pullback.publisher) >= counts.size())
+                    throw std::invalid_argument("missing original material source publisher");
+                auto& fraction = fractions[{pullback.publisher,
+                    {overlap.source_parent_global_id, overlap.source_region, overlap.source_simplex}}];
                 const auto& polygon = cell.material.at(fan.polygon_index);
-                const auto& image = cell.stage_pullbacks.at(fan.polygon_index).image_in_parent;
+                const auto& image = pullback.image_in_parent;
                 if (polygon.size() == 3 && std::all_of(image.begin(), image.end(), [&](const Vertex& p) {
                         return std::find(polygon.begin(), polygon.end(), p) != polygon.end();
                     })) {
@@ -3429,13 +3438,18 @@ std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::sourceCoverageWords
         }
     }
     std::vector<std::uint64_t> words;
-    for (const auto& [id, fraction] : fractions) {
+    for (const auto& [destination, fraction] : fractions) {
+        const auto& [publisher, id] = destination;
+        const auto start = words.size();
         words.insert(words.end(), {static_cast<std::uint64_t>(id.parent), id.region,
                                    static_cast<std::uint64_t>(id.simplex), 0});
-        if (fraction == 1) continue; // The common whole-image contribution requires no rational payload.
-        const auto length = words.size() - 1;
-        appendPlanarRational(words, fraction);
-        words[length] = words.size() - length - 1;
+        if (fraction != 1) { // Whole images need no rational payload.
+            appendPlanarRational(words, fraction);
+            words[start + 3] = words.size() - start - 4;
+        }
+        if (words.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+            throw std::length_error("material source coverage exceeds MPI count range");
+        counts[publisher] += static_cast<int>(words.size() - start);
     }
     return words;
 }
@@ -3451,7 +3465,7 @@ bool detail::PlanarMaterialCutBuilder::ownedSourcesFullyCovered(const PlanarMate
         const PlanarMaterialSourceId id{static_cast<GlobalIndex>(words[0]), words[1], static_cast<LocalIndex>(words[2])};
         auto payload = words.subspan(4, words[3]);
         words = words.subspan(4 + payload.size());
-        if (!owned.contains(id)) continue;
+        if (!owned.contains(id)) return false;
         if (payload.empty()) {
             fractions[id] += 1;
         } else {
@@ -3819,8 +3833,11 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
     std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest,
     SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned,
-    std::optional<std::uint64_t> distributed_mesh_digest, const ExteriorEdges* exterior, const UnnumberedExterior* fallback)
+    std::optional<std::uint64_t> distributed_mesh_digest, const ExteriorEdges* exterior, const UnnumberedExterior* fallback,
+    std::span<const int> publishers)
 {
+    if (!publishers.empty() && publishers.size() != trajectories.size())
+        throw std::invalid_argument("incorrect number of original material publishers");
     request.implicit_geometry_mode = "PlanarMaterial";
     request.implicit_quadrature_backend = "PlanarMaterial";
     if (mesh.revisionTrackingAvailable()) {
@@ -3857,6 +3874,10 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
             throw std::invalid_argument("duplicate planar material source identity");
         }
         sources.emplace_back(*ordered[i]);
+        if (!publishers.empty())
+            sources.back().publisher = publishers[ordered[i] - trajectories.data()];
+        else if (mesh.parallelSize() == 1)
+            sources.back().publisher = 0;
     }
     auto represented = std::make_shared<PlanarMaterialCut::Storage>();
     result.geometry_ = represented;
