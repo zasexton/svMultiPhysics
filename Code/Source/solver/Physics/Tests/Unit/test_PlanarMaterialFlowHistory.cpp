@@ -8,6 +8,7 @@
 
 #include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Assembly/MeshAccess.h"
 #include "FE/Backends/Interfaces/BackendKind.h"
 #include "FE/Forms/Vocabulary.h"
 #include "FE/Spaces/GlobalSpace.h"
@@ -25,6 +26,7 @@
 #include "Mesh/Mesh.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 
@@ -41,21 +43,31 @@ constexpr int marker = 92;
 constexpr int trace_label = 107;
 constexpr auto negative = forms::CutVolumeSide::Negative;
 
-std::shared_ptr<Mesh> square(const systems::CollectiveCommunicator& comm)
+std::shared_ptr<Mesh> square(const systems::CollectiveCommunicator& comm, bool reverse_owners = false,
+                             Real dry_corner_x = 1)
 {
     const CellShape tri{CellFamily::Triangle, 3, 1};
-    const std::vector<Real> points{0, 0, 1, 0, 0, 1, 1, 1};
-    const std::vector<index_t> cells{0, 1, 2, 1, 3, 2};
+    const std::vector<Real> points{0, 0, 1, 0, 0, 1, dry_corner_x, 1};
+    std::vector<index_t> cells{0, 1, 2, 1, 3, 2};
 #if FE_HAS_MPI
     if (comm.isParallel()) {
+        if (reverse_owners)
+            std::rotate(cells.begin(), cells.begin() + 3, cells.end());
         auto mesh = std::make_shared<Mesh>(MeshComm(comm.native()));
         mesh->build_from_arrays_global_and_partition(
             2, points, {0, 3, 6}, cells, {tri, tri}, PartitionHint::Cells, 0,
             {{"partition_method", "block"}});
+        if (reverse_owners) {
+            auto ids = mesh->cell_gids();
+            for (auto& id : ids)
+                id = 1 - id;
+            mesh->set_cell_gids(ids);
+        }
         return mesh;
     }
 #else
     (void)comm;
+    (void)reverse_owners;
 #endif
     auto base = std::make_shared<MeshBase>();
     base->build_from_arrays(2, points, {0, 3, 6}, cells, {tri, tri});
@@ -117,15 +129,22 @@ struct Flow {
     FieldId p;
     FieldId background;
     FieldId multiplier{INVALID_FIELD_ID};
+    FieldId trace{INVALID_FIELD_ID};
 
     explicit Flow(const systems::CollectiveCommunicator& comm, bool global = false)
-        : system(square(comm))
+        : Flow(square(comm), global) {}
+
+    explicit Flow(std::shared_ptr<Mesh> mesh, bool global, const std::string& background_name = "background",
+                  bool background_first = false)
+        : system(std::move(mesh))
     {
         auto scalar = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
         auto vector = std::make_shared<spaces::ProductSpace>(scalar, 2);
+        const auto add_background = [&] { return system.addField({.name = background_name, .space = vector, .components = 2}); };
+        if (background_first) background = add_background();
         u = system.addField({.name = "u", .space = vector, .components = 2});
         p = system.addField({.name = "p", .space = scalar});
-        background = system.addField({.name = "background", .space = vector, .components = 2});
+        if (!background_first) background = add_background();
         if (global)
             multiplier = system.addField({.name = "multiplier",
                 .space = std::make_shared<spaces::GlobalSpace>(), .scope = systems::FieldScope::Global});
@@ -145,6 +164,14 @@ struct Flow {
         systems::FormInstallOptions options;
         options.compiler_options.jit.enable = false;
         (void)systems::installFormulation(system, "flow", {u, p, background}, residual, options);
+    }
+
+    void addTrace()
+    {
+        constexpr int trace_marker = 108;
+        system.setInterfaceMeshFromBoundaryLabel(trace_marker, trace_label);
+        auto line = std::make_shared<spaces::H1Space>(ElementType::Line2, 1);
+        trace = system.addInterfaceField("trace", std::make_shared<spaces::ProductSpace>(line, 2), trace_marker);
     }
 
     void setup(dofs::DofNumberingStrategy numbering)
@@ -409,14 +436,11 @@ TEST(PlanarMaterialFlowHistory, RestoresTheFixedInterfaceVectorByPhysicalBasis)
 {
     const systems::CollectiveCommunicator comm;
     Flow flow(comm);
-    constexpr int trace_marker = 108;
-    flow.system.setInterfaceMeshFromBoundaryLabel(trace_marker, trace_label);
-    auto line = std::make_shared<spaces::H1Space>(ElementType::Line2, 1);
-    const auto trace = flow.system.addInterfaceField(
-        "trace", std::make_shared<spaces::ProductSpace>(line, 2), trace_marker);
+    flow.addTrace();
+    const auto trace = flow.trace;
     flow.setup(dofs::DofNumberingStrategy::Block);
     const auto& mesh = flow.system.meshAccess();
-    const auto& interface = flow.system.interfaceMesh(trace_marker);
+    const auto& interface = flow.system.interfaceMesh(flow.system.fieldRecord(trace).interface_marker);
     ASSERT_EQ(interface.n_faces(), 4u);
     const auto first_face = flow.system.fieldDofHandler(trace).getCellDofs(0);
     const std::vector<GlobalIndex> old_local(first_face.begin(), first_face.end());
@@ -501,6 +525,230 @@ TEST(PlanarMaterialFlowHistory, RejectsAReplacementSourceLayoutWithTheSameSize)
                  std::invalid_argument);
 }
 
+// Independent coefficient labels for both disconnected material stars and
+// every background field. The same physical value has a different FE row
+// after a change of numbering or ownership.
+std::vector<Real> packetValues(const Flow& flow, const Layout& layout, int slot,
+                               const systems::CollectiveCommunicator& comm)
+{
+    std::vector<Real> values(flow.system.dofHandler().getNumDofs(), -1);
+    const auto label = [slot](int id) {
+        return slot == 0 && id == 600 ? -0.0 : Real(1000 * slot + id) + .125;
+    };
+    for (GlobalIndex i = 0; i < layout.numRows(); ++i) {
+        const auto& key = layout.key(i);
+        const int id = 10 * key.anchor_region_index + key.vertex_global_id;
+        values.at(flow.materialRow(flow.u, i, 0)) = label(100 + id);
+        values.at(flow.materialRow(flow.u, i, 1)) = label(200 + id);
+        values.at(flow.materialRow(flow.p, i)) = label(400 + id);
+    }
+    const auto& mesh = dynamic_cast<const assembly::MeshAccess&>(flow.system.meshAccess());
+    std::vector<std::uint64_t> local;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        std::vector<GlobalIndex> vertices;
+        mesh.getCellNodes(cell, vertices);
+        for (std::size_t i = 0; i < vertices.size(); ++i) {
+            for (int c = 0; c < 2; ++c) {
+                local.push_back(flow.row(flow.background, cell, 3 * c + i));
+                local.push_back(600 + 10 * c + mesh.vertexGlobalId(vertices[i]));
+            }
+        }
+    });
+    const auto background = systems::collectiveGatherWords(local, comm, "test background labels");
+    for (std::size_t i = 0; i < background.size(); i += 2)
+        values.at(background[i]) = label(background[i + 1]);
+    if (flow.multiplier != INVALID_FIELD_ID)
+        values.at(flow.system.fieldDofOffset(flow.multiplier)) = label(800);
+    if (flow.trace != INVALID_FIELD_ID) {
+        const auto& surface = flow.system.interfaceMesh(flow.system.fieldRecord(flow.trace).interface_marker);
+        for (std::size_t face = 0; face < surface.n_faces(); ++face) {
+            const auto [vertices, count] = surface.face_vertices_span(face);
+            for (int i = 0; i < count; ++i)
+                for (int c = 0; c < 2; ++c)
+                    values.at(flow.row(flow.trace, face, count * c + i)) =
+                        label(850 + 10 * c + surface.vertex_gids().at(vertices[i]));
+        }
+    }
+    EXPECT_TRUE(std::none_of(values.begin(), values.end(), [](Real x) { return x == -1; }));
+    return values;
+}
+
+std::vector<backends::GenericVector*> packetSlots(ts::TimeHistory& history)
+{
+    std::vector<backends::GenericVector*> slots{&history.u()};
+    for (int k = 1; k <= history.historyDepth(); ++k)
+        slots.push_back(&history.uPrevK(k));
+    if (history.hasUDotState()) slots.push_back(&history.uDot());
+    if (history.hasUDDotState()) slots.push_back(&history.uDDot());
+    return slots;
+}
+
+void seedPacket(const Flow& flow, const Layout& layout, ts::TimeHistory& history,
+                const systems::CollectiveCommunicator& comm)
+{
+    const auto slots = packetSlots(history);
+    for (std::size_t i = 0; i < slots.size(); ++i)
+        assign(*slots[i], packetValues(flow, layout, i, comm), comm);
+    history.setStepIndex(11);
+    history.setTime(1.75);
+    history.setDt(.3125);
+    const std::array previous{.25, .0625, .375};
+    history.setDtHistory(std::span(previous).first(history.historyDepth()));
+}
+
+void checkPacket(const Flow& flow, const Layout& layout, ts::TimeHistory& history,
+                 bool rates, const systems::CollectiveCommunicator& comm)
+{
+    EXPECT_EQ(history.stepIndex(), 11);
+    EXPECT_EQ(history.time(), 1.75);
+    EXPECT_EQ(history.dt(), .3125);
+    EXPECT_EQ(history.dtPrev(), .25);
+    const std::vector<Real> previous = rates ? std::vector<Real>{.25, .0625, .375}
+                                            : std::vector<Real>{.25};
+    EXPECT_EQ(std::vector<Real>(history.dtHistory().begin(), history.dtHistory().end()), previous);
+    ASSERT_EQ(history.historyDepth(), previous.size());
+    ASSERT_EQ(history.hasUDotState(), rates);
+    ASSERT_EQ(history.hasUDDotState(), rates);
+    const auto slots = packetSlots(history);
+    for (std::size_t k = 0; k < slots.size(); ++k) {
+        const auto actual = read(*slots[k], comm);
+        const auto expected = packetValues(flow, layout, k, comm);
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t i = 0; i < actual.size(); ++i)
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(actual[i]), std::bit_cast<std::uint64_t>(expected[i]))
+                << "slot " << k << " row " << i;
+    }
+}
+
+TEST(PlanarMaterialFlowHistory, PacketRestoresEverySlotOnRenumberedDisconnectedSupports)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow source(comm, true), target(square(comm), true, "background", true);
+    source.addTrace();
+    target.addTrace();
+    ASSERT_NE(source.u, target.u);
+    const auto cut = seedCut(source.system.meshAccess(), comm);
+    const auto from = source.restrictTo(cut, comm);
+    ASSERT_EQ(from->numRows(), 6);
+    const auto& mesh = dynamic_cast<const assembly::MeshAccess&>(source.system.meshAccess());
+    const auto& target_mesh = dynamic_cast<const assembly::MeshAccess&>(target.system.meshAccess());
+    const auto geometry = systems::packPlanarMaterialCheckpoint(cut, mesh, comm);
+    const auto restored_cut = systems::restorePlanarMaterialCheckpoint(request(target_mesh, 9), target_mesh, geometry, comm);
+    const auto to = target.restrictTo(restored_cut, comm, dofs::DofNumberingStrategy::Interleaved);
+    ASSERT_NE(source.row(source.background, 0, 1), target.row(target.background, 0, 1));
+    const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    for (bool rates : {true, false}) {
+        auto history = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs(), rates ? 3 : 1, rates);
+        seedPacket(source, *from, history, comm);
+        const auto words = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut);
+        auto resumed = restorePlanarMaterialTimeHistory(target.system, *factory, target.u, target.p, *to, restored_cut, words);
+        checkPacket(target, *to, resumed, rates, comm);
+        EXPECT_EQ(packPlanarMaterialTimeHistory(target.system, resumed, target.u, target.p, *to, restored_cut), words);
+    }
+}
+
+TEST(PlanarMaterialFlowHistory, PacketRejectsDamageWrongCutMeshAndFieldSchema)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow flow(comm);
+    const auto& mesh = flow.system.meshAccess();
+    const auto cut = seedCut(mesh, comm);
+    const auto layout = flow.restrictTo(cut, comm);
+    const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto history = ts::TimeHistory::allocate(*factory, flow.system.dofHandler().getNumDofs(), 3, true);
+    seedPacket(flow, *layout, history, comm);
+    const auto words = packPlanarMaterialTimeHistory(flow.system, history, flow.u, flow.p, *layout, cut);
+    ASSERT_GT(words.size(), 3u);
+    auto bad = words;
+    bad[bad.size() - 2] ^= 1;
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *layout, cut, bad), std::exception);
+    bad = words;
+    bad.pop_back();
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *layout, cut, bad), std::exception);
+    bad = words;
+    bad.erase(bad.end() - 2);
+    bad.back() = systems::planarMaterialWordDigest(std::span(bad).first(bad.size() - 1));
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *layout, cut, bad), std::exception);
+    auto short_vector = ts::TimeHistory::allocate(*factory, flow.system.dofHandler().getNumDofs() - 1, 3, true);
+    EXPECT_THROW((void)packPlanarMaterialTimeHistory(flow.system, short_vector, flow.u, flow.p, *layout, cut), std::exception);
+    const auto moved = moveCut(cut, mesh, comm, 2, .03125);
+    const auto other_layout = dofs::buildPlanarMaterialP1Layout(moved, mesh, comm);
+    EXPECT_THROW((void)packPlanarMaterialTimeHistory(flow.system, history, flow.u, flow.p, other_layout, cut), std::exception);
+    EXPECT_THROW((void)packPlanarMaterialTimeHistory(flow.system, history, flow.u, flow.p, other_layout, moved), std::exception);
+    const auto other = flow.restrictTo(moved, comm);
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *other, moved, words), std::exception);
+    Flow changed_mesh(square(comm, false, 1.5), false);
+    const auto wrong_cut = seedCut(changed_mesh.system.meshAccess(), comm);
+    const auto wrong_layout = changed_mesh.restrictTo(wrong_cut, comm);
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(changed_mesh.system, *factory, changed_mesh.u, changed_mesh.p,
+                                                        *wrong_layout, wrong_cut, words), std::exception);
+    Flow renamed(square(comm), false, "replacement");
+    const auto same_cut = seedCut(renamed.system.meshAccess(), comm);
+    const auto same_layout = renamed.restrictTo(same_cut, comm);
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(renamed.system, *factory, renamed.u, renamed.p,
+                                                        *same_layout, same_cut, words), std::exception);
+    const auto same = flow.restrictTo(cut, comm);
+    flow.system.attachment<ts::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(flow.background);
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *same, cut, words), std::exception);
+}
+
+TEST(PlanarMaterialFlowHistory, PacketRejectsAnotherQuadraticBasisWithTheSamePhysicalRows)
+{
+    const systems::CollectiveCommunicator comm;
+    // Every basis slot on a single parent has the identical incidence key
+    // for the nodal and Bernstein bases. Their coefficients have different meanings.
+    const auto triangle = [] {
+        auto base = std::make_shared<MeshBase>();
+        base->build_from_arrays(2, {0, 0, 1, 0, 0, 1}, {0, 3}, {0, 1, 2}, {{CellFamily::Triangle, 3, 1}});
+        base->finalize();
+        return create_mesh(std::move(base));
+    };
+    Flow source(triangle(), false), target(triangle(), false);
+    source.system.addField({.name = "tracer",
+        .space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 2, BasisType::Lagrange)});
+    target.system.addField({.name = "tracer",
+        .space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 2, BasisType::Bernstein)});
+    const auto old = seedCut(source.system.meshAccess(), comm);
+    const auto cut = seedCut(target.system.meshAccess(), comm);
+    const auto from = source.restrictTo(old, comm);
+    const auto to = target.restrictTo(cut, comm);
+    ASSERT_EQ(source.system.dofHandler().getNumDofs(), target.system.dofHandler().getNumDofs());
+    const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto history = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs());
+    const auto words = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, old);
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *factory, target.u, target.p, *to, cut, words),
+                 std::exception);
+}
+
+TEST(PlanarMaterialFlowHistory, PacketResumesTheSameNextGeneralizedAlphaStep)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow original(comm), restarted(comm);
+    const auto cut = seedCut(original.system.meshAccess(), comm);
+    const auto layout = original.restrictTo(cut, comm);
+    const auto& mesh = dynamic_cast<const assembly::MeshAccess&>(restarted.system.meshAccess());
+    const auto geometry = systems::packPlanarMaterialCheckpoint(cut,
+        dynamic_cast<const assembly::MeshAccess&>(original.system.meshAccess()), comm);
+    const auto restored_cut = systems::restorePlanarMaterialCheckpoint(request(mesh, 1), mesh, geometry, comm);
+    const auto receiving = restarted.restrictTo(restored_cut, comm);
+    const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto uninterrupted = ts::TimeHistory::allocate(*factory, original.system.dofHandler().getNumDofs(), 3);
+    std::vector<Real> stage, resumed_stage;
+    const auto first = step(original, *factory, uninterrupted, .125, stage);
+    ASSERT_TRUE(first.success) << first.message;
+    const auto words = packPlanarMaterialTimeHistory(original.system, uninterrupted, original.u, original.p, *layout, cut);
+    auto resumed = restorePlanarMaterialTimeHistory(restarted.system, *factory, restarted.u, restarted.p, *receiving, restored_cut, words);
+    const auto next = step(original, *factory, uninterrupted, .25, stage);
+    ASSERT_TRUE(next.success) << next.message;
+    const auto repeated = step(restarted, *factory, resumed, .25, resumed_stage);
+    ASSERT_TRUE(repeated.success) << repeated.message;
+    EXPECT_EQ(resumed_stage, stage);
+    EXPECT_EQ(resumed.stepIndex(), 2);
+    EXPECT_EQ(resumed.time(), .375);
+    EXPECT_EQ(packPlanarMaterialTimeHistory(restarted.system, resumed, restarted.u, restarted.p, *receiving, restored_cut),
+              packPlanarMaterialTimeHistory(original.system, uninterrupted, original.u, original.p, *layout, cut));
+}
+
 #if FE_HAS_MPI && defined(FE_HAS_FSILS)
 std::unique_ptr<backends::BackendFactory> distributedFactory(
     const Flow& flow, const systems::CollectiveCommunicator& comm)
@@ -514,6 +762,55 @@ std::unique_ptr<backends::BackendFactory> distributedFactory(
         throw std::runtime_error("test requires distributed sparsity");
     (void)factory->createMatrix(*sparsity);
     return factory;
+}
+
+TEST(PlanarMaterialFlowHistoryMPI, PacketRestoresAfterTheWetParentChangesOwner)
+{
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (!initialized) GTEST_SKIP() << "two cell owners";
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two cell owners";
+    Flow source(comm), target(square(comm, true), false);
+    const auto& mesh = dynamic_cast<const assembly::MeshAccess&>(source.system.meshAccess());
+    const auto& target_mesh = dynamic_cast<const assembly::MeshAccess&>(target.system.meshAccess());
+    const auto cut = seedCut(mesh, comm);
+    const auto from = source.restrictTo(cut, comm);
+    const auto geometry = systems::packPlanarMaterialCheckpoint(cut, mesh, comm);
+    const auto restored_cut = systems::restorePlanarMaterialCheckpoint(request(target_mesh, 1), target_mesh, geometry, comm);
+    const auto to = target.restrictTo(restored_cut, comm, dofs::DofNumberingStrategy::Interleaved);
+    ASSERT_EQ(from->numRows(), 6);
+    ASSERT_EQ(to->numRows(), 6);
+    EXPECT_NE(from->owner(0), to->owner(0));
+    const auto factory = distributedFactory(source, comm);
+    const auto receiving = distributedFactory(target, comm);
+    auto history = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs(), 3, true);
+    seedPacket(source, *from, history, comm);
+    const auto words = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut);
+    auto result = restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p, *to, restored_cut, words);
+    checkPacket(target, *to, result, true, comm);
+    EXPECT_EQ(packPlanarMaterialTimeHistory(target.system, result, target.u, target.p, *to, restored_cut), words);
+
+    if (comm.rank() == 0) history.setTime(2.0);
+    EXPECT_THROW((void)packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut), std::exception);
+    history.setTime(1.75);
+    auto shallow = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs(), 1);
+    EXPECT_THROW((void)packPlanarMaterialTimeHistory(source.system, comm.rank() == 0 ? history : shallow,
+                                                     source.u, source.p, *from, cut), std::exception);
+    auto mixed = words;
+    if (comm.rank() == 0) mixed.pop_back();
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p,
+                                                        *to, restored_cut, mixed), std::exception);
+    history.setTime(2.0);
+    const auto later = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut);
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p, *to,
+                                                        restored_cut, comm.rank() == 0 ? later : words), std::exception);
+    const auto serial_factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, comm.rank() == 0 ? *serial_factory : *receiving,
+                                                        target.u, target.p, *to, restored_cut, words), std::exception);
+    const Layout unbound;
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p,
+                                                        comm.rank() == 0 ? unbound : *to, restored_cut, words), std::exception);
 }
 
 TEST(PlanarMaterialFlowHistoryMPI, CarriesNativeCoefficientsToAnotherCellOwnerAndRejectsInvalidData)

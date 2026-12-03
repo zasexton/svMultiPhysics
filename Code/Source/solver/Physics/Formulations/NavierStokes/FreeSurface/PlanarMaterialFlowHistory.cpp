@@ -5,11 +5,14 @@
 
 #include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Basis/BasisFunction.h"
 #include "FE/Dofs/DofHandler.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+#include "FE/Assembly/MeshAccess.h"
 #include "Mesh/Core/InterfaceMesh.h"
 #endif
 
@@ -277,6 +280,190 @@ std::vector<Real> readVector(const backends::GenericVector& vector, const system
     state.u_vector = &vector;
     return systems::captureFeOrderedVectorCollectively(state, comm);
 }
+
+void requireReceivingCommunicator(const backends::BackendFactory& factory,
+                                  const systems::CollectiveCommunicator& comm)
+{
+#if FE_HAS_MPI
+    int initialized = 0, finalized = 0;
+    MPI_Initialized(&initialized);
+    if (initialized) MPI_Finalized(&finalized);
+    if (initialized && !finalized) {
+        int relation = MPI_UNEQUAL;
+        const auto backend = factory.vectorCommunicator();
+        if (backend != MPI_COMM_NULL)
+            MPI_Comm_compare(comm.native(), backend, &relation);
+        if (relation != MPI_IDENT && relation != MPI_CONGRUENT)
+            throw std::invalid_argument("receiving flow vectors and FE system require the same communicator");
+    }
+#else
+    (void)factory;
+    (void)comm;
+#endif
+}
+
+using Words = std::vector<std::uint64_t>;
+// V1 stores the geometry and basis identity, clock and accepted intervals,
+// then one physical-row-ordered payload per native vector, and a checksum.
+constexpr std::uint64_t history_magic = 0x5356504d48495331ull; // SVPMHIS1
+
+struct PacketLayout {
+    Words identity;
+    // Packet coefficient ordinal -> native FE row on the current system.
+    std::vector<GlobalIndex> rows;
+};
+
+void appendString(Words& words, std::string_view text)
+{
+    words.push_back(text.size());
+    for (const unsigned char character : text)
+        words.push_back(character);
+}
+
+std::map<FieldId, std::size_t> appendFieldSchema(Words& words, const systems::FESystem& system,
+                                                 FieldId velocity, FieldId pressure)
+{
+    const auto* endpoints = system.findAttachment<timestepping::GeneralizedAlphaEndpointFields>();
+    if (!endpoints || !endpoints->algebraic_fields.contains(pressure) || endpoints->algebraic_fields.contains(velocity))
+        throw std::invalid_argument("material restart requires differential velocity and endpoint pressure");
+    auto ids = system.unknownFieldIdsInDofMapOrder();
+    std::sort(ids.begin(), ids.end(), [&](FieldId a, FieldId b) {
+        return system.fieldRecord(a).name < system.fieldRecord(b).name;
+    });
+    words.push_back(ids.size());
+    std::map<FieldId, std::size_t> ordinals;
+    for (const auto id : ids) {
+        ordinals.emplace(id, ordinals.size());
+        const auto& field = system.fieldRecord(id);
+        if (!field.space)
+            throw std::invalid_argument("material restart field has no function space");
+        const auto& map = system.fieldMap();
+        const auto& descriptor = map.getField(map.getFieldIndex(field.name));
+        const auto& space = *field.space;
+        appendString(words, field.name);
+        appendString(words, field.participant_name.value_or(""));
+        appendString(words, field.solver_block);
+        const auto add = [&](auto value) { words.push_back(static_cast<std::uint64_t>(value)); };
+        add(id == velocity);
+        add(id == pressure);
+        add(endpoints->algebraic_fields.contains(id));
+        add(field.source_kind);
+        add(field.scope);
+        add(field.interface_marker);
+        add(field.participant_domain_id.has_value());
+        add(field.participant_domain_id.value_or(0));
+        add(field.solver_role.value_or(systems::SolverRole::Primary));
+        add(field.components);
+        add(field.max_time_derivative_order);
+        add(descriptor.component_dof_layout);
+        add(descriptor.n_dofs);
+        add(space.space_type());
+        add(space.field_type());
+        add(space.continuity());
+        add(space.element_type());
+        add(space.polynomial_order());
+        add(space.value_dimension());
+        add(space.dofs_per_element());
+        add(space.is_variable_order());
+        const auto& basis = space.element().basis();
+        add(basis.basis_type());
+        Words basis_key;
+        const bool structured = basis.cache_identity_words(basis_key);
+        add(structured);
+        if (structured) {
+            add(basis_key.size());
+            words.insert(words.end(), basis_key.begin(), basis_key.end());
+        } else {
+            appendString(words, basis.cache_identity());
+        }
+    }
+    return ordinals;
+}
+
+PacketLayout packetLayout(const systems::FESystem& system, FieldId velocity, FieldId pressure,
+                          const Layout& layout, const interfaces::PlanarMaterialCut& cut,
+                          const systems::CollectiveCommunicator& comm)
+{
+    std::uint64_t geometry = 0;
+#if SVMP_FE_WITH_MESH
+    const assembly::MeshAccess* mesh{};
+    collectivelyPrepare(comm, "identify accepted flow system and geometry", [&] {
+        mesh = dynamic_cast<const assembly::MeshAccess*>(&system.meshAccess());
+        const auto* context = system.cutIntegrationContext();
+        if (!mesh || !system.isSetup() || !layout.matchesCut(cut) || !context ||
+            std::none_of(context->levelSetGeometrySnapshots().begin(), context->levelSetGeometrySnapshots().end(),
+                         [&](const auto& snapshot) { return snapshot && cut.matchesTrajectoryDomain(snapshot->interfaceDomain()); }))
+            throw std::invalid_argument("material restart requires the system's accepted native cut and layout");
+    });
+    // The geometry packet already binds the complete fixed mesh (including dry
+    // parents), domain, revisions and exact owner trajectories across repartition.
+    geometry = systems::packPlanarMaterialCheckpoint(cut, *mesh, comm).back();
+#else
+    throw std::invalid_argument("material flow restart requires native mesh support");
+#endif
+    const auto material = materialRows(system, velocity, pressure, layout, cut, comm, true);
+    const auto background = unchangedRows(system, velocity, pressure, comm);
+    PacketLayout packet;
+    collectivelyPrepare(comm, "identify physical rows of the native flow packet", [&] {
+        const auto n = static_cast<std::size_t>(system.dofHandler().getNumDofs());
+        auto& words = packet.identity;
+        words = {history_magic, geometry, n};
+        const auto ordinals = appendFieldSchema(words, system, velocity, pressure);
+        std::vector<bool> used(n);
+        packet.rows.reserve(n);
+        const auto append_row = [&](GlobalIndex row) {
+            if (row < 0 || static_cast<std::size_t>(row) >= n || used[row])
+                throw std::invalid_argument("material restart has a repeated or out-of-range native row");
+            used[row] = true;
+            packet.rows.push_back(row);
+        };
+        // Material rows are ordered by (global vertex, anchor parent, region).
+        // Each carries velocity-x, velocity-y, pressure in that order.
+        words.push_back(material.size());
+        for (std::size_t i = 0; i < material.size(); ++i) {
+            const auto& key = layout.key(i);
+            words.push_back(static_cast<std::uint64_t>(key.vertex_global_id));
+            words.push_back(static_cast<std::uint64_t>(key.anchor_parent_global_id));
+            words.push_back(key.anchor_region_index);
+            for (const auto row : material[i])
+                append_row(row);
+        }
+        BackgroundRows named;
+        for (const auto& [key, row] : background) {
+            auto physical = key;
+            if (key[0] != non_volume)
+                physical[0] = ordinals.at(static_cast<FieldId>(key[0]));
+            named.emplace(physical, row);
+        }
+        words.push_back(named.size());
+        for (const auto& [key, row] : named) {
+            words.insert(words.end(), key.begin(), key.end());
+            append_row(row);
+        }
+        if (packet.rows.size() != n)
+            throw std::invalid_argument("material restart does not identify every native vector row");
+    });
+    return packet;
+}
+
+void validatePacketClock(int step, double time, double dt, double previous, std::span<const double> intervals)
+{
+    const auto interval = [](double value) { return value >= 0 && std::isfinite(value); };
+    if (step < 0 || !std::isfinite(time) || !interval(dt) || !interval(previous) || intervals.empty() ||
+        !std::all_of(intervals.begin(), intervals.end(), interval) ||
+        (intervals.front() > 0 && intervals.front() != previous))
+        throw std::invalid_argument("invalid native flow restart clock");
+}
+
+template <typename History, typename Visit>
+void forEachHistorySlot(History& history, Visit&& visit)
+{
+    visit(history.u());
+    for (int i = 0; i < history.historyDepth(); ++i)
+        visit(history.uPrevK(i + 1));
+    if (history.hasUDotState()) visit(history.uDot());
+    if (history.hasUDDotState()) visit(history.uDDot());
+}
 } // namespace
 
 struct PlanarMaterialFlowHistory::Data {
@@ -468,16 +655,7 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
     std::vector<std::pair<GlobalIndex, GlobalIndex>> copies;
     std::vector<Real> values;
     collectivelyPrepare(comm, "prepare receiving flow TimeHistory", [&] {
-#if FE_HAS_MPI
-        if (comm.isParallel()) {
-            int relationship = MPI_UNEQUAL;
-            const auto backend_comm = factory.vectorCommunicator();
-            if (backend_comm != MPI_COMM_NULL)
-                MPI_Comm_compare(comm.native(), backend_comm, &relationship);
-            if (relationship != MPI_IDENT && relationship != MPI_CONGRUENT)
-                throw std::invalid_argument("receiving flow vectors and FE system require the same communicator");
-        }
-#endif
+        if (comm.isParallel()) requireReceivingCommunicator(factory, comm);
         if (source.unchanged.size() != unchanged.size())
             throw std::invalid_argument("receiving flow history changed an unrelated FE field");
         copies.reserve(unchanged.size());
@@ -520,6 +698,114 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
         write(receiving.uDDot(), source.acceleration, 0, 0);
     }
     return receiving;
+}
+
+std::vector<std::uint64_t> packPlanarMaterialTimeHistory(
+    const systems::FESystem& system, const timestepping::TimeHistory& history,
+    FieldId velocity, FieldId pressure, const Layout& layout, const interfaces::PlanarMaterialCut& cut)
+{
+    const auto comm = communicator(system);
+    auto packet = packetLayout(system, velocity, pressure, layout, cut, comm);
+    auto words = std::move(packet.identity);
+    collectivelyPrepare(comm, "prepare native flow restart slots", [&] {
+        const auto depth = history.historyDepth();
+        if (depth <= 0 || history.dtHistory().size() != static_cast<std::size_t>(depth) ||
+            history.hasUDotState() != history.hasUDDotState())
+            throw std::invalid_argument("invalid native flow restart history depth or rate allocation");
+        forEachHistorySlot(history, [&](const auto& vector) {
+            if (vector.size() != static_cast<GlobalIndex>(packet.rows.size()))
+                throw std::invalid_argument("native flow restart slot has the wrong vector size");
+        });
+        validatePacketClock(history.stepIndex(), history.time(), history.dt(), history.dtPrev(), history.dtHistory());
+        words.push_back(static_cast<std::uint64_t>(depth));
+        words.push_back(history.hasUDotState());
+        words.push_back(static_cast<std::uint64_t>(history.stepIndex()));
+        for (const auto value : {history.time(), history.dt(), history.dtPrev()})
+            words.push_back(std::bit_cast<std::uint64_t>(value));
+        for (const auto value : history.dtHistory())
+            words.push_back(std::bit_cast<std::uint64_t>(value));
+        const auto slots = 1u + static_cast<std::size_t>(depth) + (history.hasUDotState() ? 2u : 0u);
+        if (words.size() == words.max_size() || packet.rows.size() > (words.max_size() - words.size() - 1) / slots)
+            throw std::length_error("native flow restart packet is too large");
+        words.reserve(words.size() + slots * packet.rows.size() + 1);
+    });
+    // Agree on the clock and slot schedule before entering a collective read
+    // for each vector. Local coefficient values belong to their backend owners.
+    if (!systems::collectiveCanonicalWordsAgree(words, comm, "pack native flow restart"))
+        throw std::invalid_argument("native flow restart fields, support or clocks differ across ranks");
+    forEachHistorySlot(history, [&](const auto& vector) {
+        const auto values = readVector(vector, comm);
+        for (const auto row : packet.rows)
+            words.push_back(std::bit_cast<std::uint64_t>(values[row]));
+    });
+    words.push_back(systems::planarMaterialWordDigest(words));
+    return words;
+}
+
+timestepping::TimeHistory restorePlanarMaterialTimeHistory(
+    const systems::FESystem& system, const backends::BackendFactory& factory,
+    FieldId velocity, FieldId pressure, const Layout& layout, const interfaces::PlanarMaterialCut& cut,
+    std::span<const std::uint64_t> words)
+{
+    const auto comm = communicator(system);
+    if (!systems::collectiveCanonicalWordsAgree(words, comm, "read native flow restart"))
+        throw std::invalid_argument("native flow restart packets differ across ranks");
+    collectivelyPrepare(comm, "check native flow restart packet", [&] {
+        if (words.size() < 2 || words.front() != history_magic ||
+            words.back() != systems::planarMaterialWordDigest(words.first(words.size() - 1)))
+            throw std::invalid_argument("invalid native flow restart version or checksum");
+        requireReceivingCommunicator(factory, comm);
+    });
+    const auto packet = packetLayout(system, velocity, pressure, layout, cut, comm);
+    int step{};
+    bool rates{};
+    double time{}, dt{}, previous{};
+    std::vector<double> intervals;
+    std::vector<Real> values;
+    std::span<const std::uint64_t> payload;
+    collectivelyPrepare(comm, "validate native flow restart layout and slots", [&] {
+        auto body = words.first(words.size() - 1);
+        if (body.size() < packet.identity.size() || !std::equal(packet.identity.begin(), packet.identity.end(), body.begin()))
+            throw std::invalid_argument("native flow restart belongs to a different geometry, field schema or basis");
+        body = body.subspan(packet.identity.size());
+        constexpr std::size_t clock_size = 6; // depth, rates, step, time, dt, dtPrev
+        constexpr auto max_int = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+        if (body.size() < clock_size || body[0] == 0 || body[0] > max_int || body[0] > body.size() - clock_size ||
+            body[1] > 1 || body[2] > max_int)
+            throw std::invalid_argument("invalid native flow restart clock header");
+        const auto depth = static_cast<std::size_t>(body[0]);
+        rates = body[1] != 0;
+        step = static_cast<int>(body[2]);
+        time = std::bit_cast<double>(body[3]);
+        dt = std::bit_cast<double>(body[4]);
+        previous = std::bit_cast<double>(body[5]);
+        const auto slots = 1 + depth + (rates ? 2 : 0);
+        payload = body.subspan(clock_size + depth);
+        if (payload.size() % slots != 0 || payload.size() / slots != packet.rows.size())
+            throw std::invalid_argument("native flow restart coefficient count differs from the receiving layout");
+        intervals.reserve(depth);
+        for (const auto word : body.subspan(clock_size, depth))
+            intervals.push_back(std::bit_cast<double>(word));
+        validatePacketClock(step, time, dt, previous, intervals);
+        values.resize(packet.rows.size());
+    });
+    timestepping::TimeHistory history;
+    collectivelyPrepare(comm, "allocate native flow restart vectors", [&] {
+        history = timestepping::TimeHistory::allocate(factory, static_cast<GlobalIndex>(packet.rows.size()),
+                                                       static_cast<int>(intervals.size()), rates);
+        history.setStepIndex(step);
+        history.setTime(time);
+        history.setDt(dt);
+        history.setPrevDt(previous);
+        history.setDtHistory(intervals);
+    });
+    forEachHistorySlot(history, [&](auto& vector) {
+        for (std::size_t i = 0; i < packet.rows.size(); ++i)
+            values[packet.rows[i]] = std::bit_cast<Real>(payload[i]);
+        payload = payload.subspan(packet.rows.size());
+        systems::assignFeOrderedVectorCollectively(vector, values, comm);
+    });
+    return history;
 }
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

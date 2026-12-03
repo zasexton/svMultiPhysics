@@ -19,6 +19,13 @@
 
 namespace svmp::FE::systems
 {
+std::uint64_t planarMaterialWordDigest(std::span<const std::uint64_t> words)
+{
+    interfaces::detail::PlanarMaterialWordDigest digest;
+    for (const auto word : words) digest.append(word);
+    return digest.value();
+}
+
 namespace
 {
 using interfaces::PlanarMaterialTriangle;
@@ -206,13 +213,6 @@ PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& records)
 #if SVMP_FE_WITH_MESH
 using WordDigest = interfaces::detail::PlanarMaterialWordDigest;
 constexpr std::uint64_t checkpoint_magic = 0x5356504d43555431ull; // SVPMCUT1
-
-std::uint64_t wordDigest(std::span<const std::uint64_t> words)
-{
-    WordDigest digest;
-    for (const auto word : words) digest.append(word);
-    return digest.value();
-}
 
 std::uint64_t checkpointDomain(const interfaces::CutInterfaceDomainRequest& request)
 {
@@ -424,7 +424,7 @@ std::vector<std::uint64_t> packPlanarMaterialCheckpoint(const interfaces::Planar
                   req.source.value_revision, cut.trajectorySourceDigest(), ordered.size()};
         for (const auto& [id, record] : ordered)
             result.insert(result.end(), record.begin(), record.end());
-        result.push_back(wordDigest(result));
+        result.push_back(planarMaterialWordDigest(result));
     });
     if (!collectiveCanonicalWordsAgree(result, comm, "capture material checkpoint"))
         throw std::invalid_argument("different material checkpoint domains on the active ranks");
@@ -440,7 +440,7 @@ interfaces::PlanarMaterialCut restorePlanarMaterialCheckpoint(interfaces::CutInt
     std::vector<PlanarMaterialTriangle> local;
     collectivePreparation(comm, "restore material checkpoint", [&] {
         if (words.size() < 8 || words[0] != checkpoint_magic || words[1] != background ||
-            words[2] != checkpointDomain(request) || words.back() != wordDigest(words.first(words.size() - 1)))
+            words[2] != checkpointDomain(request) || words.back() != planarMaterialWordDigest(words.first(words.size() - 1)))
             throw std::invalid_argument("material checkpoint is corrupt or belongs to a different mesh or domain");
         if (request.source.kind != interfaces::CutInterfaceSourceKind::Field)
             request.source.layout_revision = words[3];

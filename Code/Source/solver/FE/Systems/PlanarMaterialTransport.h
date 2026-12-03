@@ -11,6 +11,9 @@ namespace svmp::FE::assembly { class MeshAccess; }
 
 namespace svmp::FE::systems
 {
+/// Content checksum of an ordered material checkpoint word stream.
+[[nodiscard]] std::uint64_t planarMaterialWordDigest(std::span<const std::uint64_t> words);
+
 /// Collectively intersect material traced by each source owner with the
 /// visible fixed parents on each destination rank. An image merely touching
 /// a parent face still contributes to its seam and phase classification.
