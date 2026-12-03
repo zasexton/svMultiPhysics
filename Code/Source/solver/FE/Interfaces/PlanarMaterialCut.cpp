@@ -454,6 +454,157 @@ std::optional<Interval> sharedInterval(const Vertex& a, const Vertex& b, const V
     return {};
 }
 
+// Closed intervals on a dyadic grid in receiving-parent coordinates. The
+// grid is only a rejection filter. All positive spans use rational endpoints.
+constexpr int edge_grid_fraction_bits = 26;
+
+struct GridInterval {
+    std::int32_t lo, hi;
+    static constexpr auto unbounded = std::numeric_limits<std::int32_t>::max();
+};
+
+GridInterval gridInterval(const Rational& coordinate)
+{
+    constexpr int limit = 1 << 29;
+    const Integer scaled = numerator(coordinate) << edge_grid_fraction_bits;
+    Integer quotient, remainder;
+    boost::multiprecision::divide_qr(scaled, denominator(coordinate), quotient, remainder);
+    // Leave very distant image vertices to the exact predicate. Bounding the
+    // finite endpoints to +/-2^29 also bounds each determinant by 2^61.
+    if (quotient <= -limit || quotient >= limit)
+        return {-GridInterval::unbounded, GridInterval::unbounded};
+    const auto q = quotient.convert_to<std::int32_t>();
+    return {q - (remainder < 0), q + (remainder > 0)};
+}
+
+struct GridBox {
+    GridInterval x, y;
+};
+
+GridBox pointBounds(const Vertex& p)
+{
+    return {gridInterval(p.x), gridInterval(p.y)};
+}
+
+GridInterval hull(GridInterval a, GridInterval b)
+{
+    return {std::min(a.lo, b.lo), std::max(a.hi, b.hi)};
+}
+
+GridBox hull(GridBox a, GridBox b)
+{
+    return {hull(a.x, b.x), hull(a.y, b.y)};
+}
+
+bool separated(GridInterval a, GridInterval b)
+{
+    return a.hi < b.lo || b.hi < a.lo;
+}
+
+bool separated(GridBox a, GridBox b)
+{
+    return separated(a.x, b.x) || separated(a.y, b.y);
+}
+
+bool excludesPositiveProjection(GridInterval a, GridInterval b, GridInterval c, GridInterval d)
+{
+    const auto ab = hull(a, b), cd = hull(c, d);
+    // Equality at an extreme excludes point-only contact on a varying axis.
+    // The same equality on the fixed axis of a vertical or horizontal edge
+    // is compatible with a positive shared span.
+    return separated(ab, cd) || ((ab.hi == cd.lo || cd.hi == ab.lo) && separated(a, b));
+}
+
+bool offSupportingLine(const GridBox& a, const GridBox& b, const GridBox& p)
+{
+    const auto bounded = [](const GridBox& v) {
+        return v.x.hi != GridInterval::unbounded && v.y.hi != GridInterval::unbounded;
+    };
+    if (!bounded(a) || !bounded(b) || !bounded(p)) return false;
+    const std::int64_t dx = b.x.lo - a.x.lo, dy = b.y.lo - a.y.lo;
+    const std::int64_t px = p.x.lo - a.x.lo, py = p.y.lo - a.y.lo;
+    // Each bounded coordinate is within one grid unit above its lower end,
+    // so each difference has absolute error <= 1. Expanding the two
+    // products gives this bound on the error of the integer determinant.
+    const auto error = std::abs(dx) + std::abs(dy) + std::abs(px) + std::abs(py) + 2;
+    return std::abs(dx * py - dy * px) > error;
+}
+
+struct PreparedEdge {
+    const Vertex &a, &b;
+    GridBox first, last;
+};
+
+PreparedEdge referenceEdge(std::size_t i)
+{
+    constexpr GridInterval zero{0, 0};
+    constexpr GridInterval one{1 << edge_grid_fraction_bits, 1 << edge_grid_fraction_bits};
+    constexpr std::array<GridBox, 3> points{{{zero, zero}, {one, zero}, {zero, one}}};
+    const auto next = (i + 1) % points.size();
+    return {reference[i], reference[next], points[i], points[next]};
+}
+
+std::optional<SharedEdgeSpan> filteredSpan(const PreparedEdge& e, const PreparedEdge& f)
+{
+    if (excludesPositiveProjection(e.first.x, e.last.x, f.first.x, f.last.x) ||
+        excludesPositiveProjection(e.first.y, e.last.y, f.first.y, f.last.y)) return {};
+    const bool opposed = e.a == f.b && e.b == f.a;
+    if (opposed || (e.a == f.a && e.b == f.b)) {
+        const bool use_x = e.a.x != e.b.x;
+        if (!use_x && e.a.y == e.b.y) return {};
+        const auto& from = use_x ? e.a.x : e.a.y;
+        const auto& to = use_x ? e.b.x : e.b.y;
+        return SharedEdgeSpan{from, to, from, to, opposed};
+    }
+    if (offSupportingLine(e.first, e.last, f.first) ||
+        offSupportingLine(e.first, e.last, f.last)) return {};
+    return sharedEdgeSpan(e.a, e.b, f.a, f.b);
+}
+
+// Views are constructed after clipping/subtraction, while all final parent
+// polygons and neighboring images have stable addresses and exact vertices.
+struct PreparedPolygon {
+    std::span<const Vertex> vertices;
+    std::vector<GridBox> points;
+    GridBox box{};
+
+    explicit PreparedPolygon(std::span<const Vertex> polygon) : vertices(polygon)
+    {
+        points.reserve(polygon.size());
+        for (const auto& p : polygon) {
+            const auto bounds = pointBounds(p);
+            box = points.empty() ? bounds : hull(box, bounds);
+            points.push_back(bounds);
+        }
+    }
+
+    PreparedEdge edge(std::size_t i) const
+    {
+        const auto next = (i + 1) % vertices.size();
+        return {vertices[i], vertices[next], points[i], points[next]};
+    }
+};
+
+template<class T, class Coordinates>
+std::vector<PreparedPolygon> preparePolygons(const std::vector<T>& inputs, Coordinates T::* coordinates)
+{
+    std::vector<PreparedPolygon> result;
+    result.reserve(inputs.size());
+    for (const auto& input : inputs) result.emplace_back(input.*coordinates);
+    return result;
+}
+
+bool connected(const PreparedPolygon& a, const PreparedPolygon& b)
+{
+    if (separated(a.box, b.box)) return false;
+    for (std::size_t i = 0; i < a.vertices.size(); ++i) {
+        const auto subject = a.edge(i);
+        for (std::size_t j = 0; j < b.vertices.size(); ++j)
+            if (filteredSpan(subject, b.edge(j))) return true;
+    }
+    return false;
+}
+
 bool connected(const Polygon& a, const Polygon& b)
 {
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -613,10 +764,11 @@ struct Piece {
     Polygon polygon;
     const Source* source{};
     Triangle image_in_parent{};
+    std::size_t neighbor{};
 };
 
 // Each input polygon is convex. A connected union can wrap around a hole.
-std::vector<std::vector<std::size_t>> components(const std::vector<Piece>& pieces)
+std::vector<std::vector<std::size_t>> components(const std::vector<PreparedPolygon>& pieces)
 {
     std::vector<std::vector<std::size_t>> groups;
     std::vector<bool> visited(pieces.size());
@@ -628,7 +780,7 @@ std::vector<std::vector<std::size_t>> components(const std::vector<Piece>& piece
         visited[i] = true;
         for (std::size_t k = 0; k < group.size(); ++k) {
             for (std::size_t j = i + 1; j < pieces.size(); ++j) {
-                if (!visited[j] && connected(pieces[group[k]].polygon, pieces[j].polygon)) {
+                if (!visited[j] && connected(pieces[group[k]], pieces[j])) {
                     group.push_back(j);
                     visited[j] = true;
                 }
@@ -673,22 +825,26 @@ struct IncidentSegment {
 
 // Split only where an adjacent region changes. A quadrature subdivision of
 // the same region on either side must leave the original trace whole.
-std::vector<IncidentSegment> incidentSegments(const Segment& segment, const std::vector<Piece>& wet,
+std::vector<IncidentSegment> incidentSegments(const Segment& segment, const std::vector<PreparedPolygon>& wet,
                                               const std::vector<std::uint64_t>& wet_ids,
-                                              const std::vector<Piece>& dry,
+                                              const std::vector<PreparedPolygon>& dry,
                                               const std::vector<std::uint64_t>& dry_ids)
 {
     using Hit = std::pair<Interval, std::uint64_t>;
     std::set<Rational> endpoints{0, 1};
-    const auto collect = [&](const std::vector<Piece>& pieces, const std::vector<std::uint64_t>& ids) {
+    const PreparedEdge subject{segment.a, segment.b, pointBounds(segment.a), pointBounds(segment.b)};
+    const auto box = hull(subject.first, subject.last);
+    const auto collect = [&](const std::vector<PreparedPolygon>& pieces, const std::vector<std::uint64_t>& ids) {
         std::vector<Hit> hits;
         for (std::size_t i = 0; i < pieces.size(); ++i) {
-            const auto& p = pieces[i].polygon;
-            for (std::size_t j = 0; j < p.size(); ++j) {
-                if (auto span = sharedInterval(segment.a, segment.b, p[j], p[(j + 1) % p.size()])) {
-                    endpoints.insert(span->first);
-                    endpoints.insert(span->last);
-                    hits.emplace_back(*span, ids[i]);
+            const auto& p = pieces[i];
+            if (separated(box, p.box)) continue;
+            for (std::size_t j = 0; j < p.vertices.size(); ++j) {
+                if (const auto span = filteredSpan(subject, p.edge(j))) {
+                    const auto interval = span->parameters();
+                    endpoints.insert(interval.first);
+                    endpoints.insert(interval.last);
+                    hits.emplace_back(interval, ids[i]);
                 }
             }
         }
@@ -795,7 +951,6 @@ void emitSourceTriangles(const Triangle& triangle, const std::vector<BoundaryInt
 }
 
 struct Image {
-    const Source* source;
     Triangle vertices; // counterclockwise in the receiving chart
     std::array<std::uint64_t, 3> edge_ids;
     bool has_area;
@@ -803,18 +958,16 @@ struct Image {
 
 // A neighboring image can cover part of an edge while its interior is
 // wholly in the next background cell. Only opposite material covers a seam.
-std::vector<Interval> exposedIntervals(const Vertex& a, const Vertex& b, const Source* source,
-                                       const std::vector<Image>& neighbors)
+std::vector<Interval> exposedIntervals(const PreparedEdge& edge, std::size_t source_neighbor,
+                                       const std::vector<PreparedPolygon>& neighbors)
 {
     std::vector<Interval> covered;
-    for (const auto& neighbor : neighbors) {
-        if (neighbor.source == source)
-            continue;
-        const auto& q = neighbor.vertices;
+    const auto box = hull(edge.first, edge.last);
+    for (std::size_t i = 0; i < neighbors.size(); ++i) {
+        const auto& neighbor = neighbors[i];
+        if (i == source_neighbor || separated(box, neighbor.box)) continue;
         for (std::size_t j = 0; j < 3; ++j) {
-            const auto& c = q[j];
-            const auto& d = q[(j + 1) % 3];
-            if (const auto span = sharedEdgeSpan(a, b, c, d); span && span->opposed)
+            if (const auto span = filteredSpan(edge, neighbor.edge(j)); span && span->opposed)
                 covered.push_back(span->parameters());
         }
     }
@@ -832,29 +985,29 @@ std::vector<Interval> exposedIntervals(const Vertex& a, const Vertex& b, const S
 }
 
 std::vector<Segment> exposedSegments(const Parent& parent, const std::vector<Piece>& wet,
-                                     const std::vector<Image>& neighbors)
+                                     const std::vector<PreparedPolygon>& polygons, const std::vector<Image>& neighbors,
+                                     const std::vector<PreparedPolygon>& images)
 {
     std::vector<Segment> segments;
-    for (const auto& piece : wet) {
-        const auto& p = piece.polygon;
-        for (std::size_t i = 0; i < p.size(); ++i) {
-            const auto& a = p[i];
-            const auto& b = p[(i + 1) % p.size()];
+    for (std::size_t k = 0; k < wet.size(); ++k) {
+        const auto n = wet[k].neighbor;
+        const auto& p = polygons[k];
+        for (std::size_t i = 0; i < p.vertices.size(); ++i) {
+            const auto edge = p.edge(i);
             std::optional<std::uint64_t> source_edge;
             bool exterior = false;
             for (std::size_t j = 0; j < 3; ++j) {
-                const auto next = (j + 1) % 3;
-                if (sharedEdgeSpan(a, b, piece.image_in_parent[j], piece.image_in_parent[next]))
-                    source_edge = piece.source->data.interface_edges[j];
-                if (parent.exterior[j] && sharedEdgeSpan(a, b, reference[j], reference[next]))
+                if (filteredSpan(edge, images[n].edge(j)))
+                    source_edge = neighbors[n].edge_ids[j];
+                if (parent.exterior[j] && filteredSpan(edge, referenceEdge(j)))
                     exterior = true;
             }
             if (!source_edge)
                 continue; // created by clipping, inside this source triangle
-            for (const auto& span : exposedIntervals(a, b, piece.source, neighbors)) {
+            for (const auto& span : exposedIntervals(edge, n, images)) {
                 if (*source_edge) {
                     segments.push_back(
-                        {interpolate(a, b, span.first), interpolate(a, b, span.last), *source_edge});
+                        {interpolate(edge.a, edge.b, span.first), interpolate(edge.a, edge.b, span.last), *source_edge});
                 } else if (!exterior) {
                     throw PlanarMaterialImageConflict("unpaired planar material edge has no interface identity");
                 }
@@ -866,9 +1019,11 @@ std::vector<Segment> exposedSegments(const Parent& parent, const std::vector<Pie
 
 // Publish an aligned segment only on the material owner. Both parents still
 // evaluate the same zero set on their common face.
-void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>& neighbors)
+void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>& neighbors,
+                          const std::vector<PreparedPolygon>& images)
 {
-    for (const auto& image : neighbors) {
+    for (std::size_t n = 0; n < neighbors.size(); ++n) {
+        const auto& image = neighbors[n];
         if (image.has_area)
             continue;
         for (std::size_t i = 0; i < 3; ++i) {
@@ -877,11 +1032,13 @@ void appendNeighborTraces(std::vector<Segment>& traces, const std::vector<Image>
             const auto& a = image.vertices[i];
             const auto& b = image.vertices[(i + 1) % 3];
             for (std::size_t j = 0; j < 3; ++j) {
-                const auto edge = sharedInterval(a, b, reference[j], reference[(j + 1) % 3]);
+                const auto edge = filteredSpan(images[n].edge(i), referenceEdge(j));
                 if (!edge)
                     continue;
-                const auto l = interpolate(a, b, edge->first), r = interpolate(a, b, edge->last);
-                for (const auto& span : exposedIntervals(l, r, image.source, neighbors)) {
+                const auto interval = edge->parameters();
+                const auto l = interpolate(a, b, interval.first), r = interpolate(a, b, interval.last);
+                const PreparedEdge clipped{l, r, pointBounds(l), pointBounds(r)};
+                for (const auto& span : exposedIntervals(clipped, n, images)) {
                     traces.push_back(
                         {interpolate(l, r, span.first), interpolate(l, r, span.last), image.edge_ids[i]});
                 }
@@ -1150,14 +1307,15 @@ std::size_t materialFanOrigin(const Polygon& polygon, const Triangle& parent)
 }
 
 void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::vector<Piece>& pieces,
-                   Side side, std::uint64_t topology, const quadrature::QuadratureRule& rule,
+                   const std::vector<PreparedPolygon>& polygons, Side side, std::uint64_t topology,
+                   const quadrature::QuadratureRule& rule,
                    std::vector<std::uint64_t>& region_ids, RepresentedCell& field,
                    std::vector<OriginalVertex>& original_vertices)
 {
     const auto& req = result.domain.request();
     LocalIndex number = 0;
     region_ids.resize(pieces.size());
-    auto groups = components(pieces);
+    auto groups = components(polygons);
     if (side == Side::Negative && groups.size() > 1) {
         std::map<RegionOrder, std::vector<std::size_t>> sorted;
         for (auto& group : groups) {
@@ -1309,18 +1467,21 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
             std::swap(edge_ids[0], edge_ids[2]);
         }
         auto inside = intersect(Polygon(ccw.begin(), ccw.end()), reference);
-        neighbors.push_back({&source, ccw, edge_ids, !inside.empty()});
+        neighbors.push_back({ccw, edge_ids, !inside.empty()});
         if (inside.empty())
             continue;
         subtractMaterial(dry, inside);
         wet_fraction += doubleArea(inside);
-        wet.push_back({std::move(inside), &source, std::move(image)});
+        wet.push_back({std::move(inside), &source, std::move(image), neighbors.size() - 1});
     }
-    field.segments = exposedSegments(parent, wet, neighbors);
+    const auto polygons = preparePolygons(wet, &Piece::polygon);
+    const auto complement = preparePolygons(dry, &Piece::polygon);
+    const auto images = preparePolygons(neighbors, &Image::vertices);
+    field.segments = exposedSegments(parent, wet, polygons, neighbors, images);
     const auto published = field.segments.size();
     if (parent.owned && published)
         owned_surface.push_back({parent.local, published, {}});
-    appendNeighborTraces(field.segments, neighbors);
+    appendNeighborTraces(field.segments, neighbors, images);
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
         if (parent.owned)
@@ -1337,11 +1498,11 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     }
     const auto topology = levelSetParentCornerTopologyKey(req, corners);
     std::vector<std::uint64_t> dry_regions;
-    appendRegions(result, parent, wet, Side::Negative, topology, rule, field.regions, field, original_vertices);
-    appendRegions(result, parent, dry, Side::Positive, topology, rule, dry_regions, field, original_vertices);
+    appendRegions(result, parent, wet, polygons, Side::Negative, topology, rule, field.regions, field, original_vertices);
+    appendRegions(result, parent, dry, complement, Side::Positive, topology, rule, dry_regions, field, original_vertices);
     std::vector<IncidentSegment> traces;
     for (std::size_t j = 0; j < published; ++j) {
-        const auto parts = incidentSegments(field.segments[j], wet, field.regions, dry, dry_regions);
+        const auto parts = incidentSegments(field.segments[j], polygons, field.regions, complement, dry_regions);
         if (parent.owned && parts.size() > 1) {
             auto& breaks = owned_surface.back().breaks[j];
             for (std::size_t i = 1; i < parts.size(); ++i)
