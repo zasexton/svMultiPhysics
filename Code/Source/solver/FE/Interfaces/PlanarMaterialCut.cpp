@@ -2843,32 +2843,23 @@ std::vector<Triangle> acceptedTriangles(const CutInterfaceVolumeRegion& r, const
     return triangles;
 }
 
-// An H1 P1 field is affine throughout a connected part of one parent.
-// Cancel opposite directed edges in the accepted triangulation, including
-// partial matches at T junctions. The vertical sections of the remaining
-// boundary give disjoint trapezoids, including on either side of a hole.
-std::vector<Triangle> triangulateAffineRegion(const std::vector<Triangle>& pieces)
+using AffineLine = std::pair<Rational, Rational>; // y = slope * x + intercept
+using AffineLineChanges = std::map<AffineLine, std::map<Rational, int>>;
+
+void addAffineEdge(AffineLineChanges& changes, const Vertex& a, const Vertex& b)
 {
-    if (pieces.size() == 1)
-        return pieces;
-    using Line = std::pair<Rational, Rational>; // y = slope * x + intercept
-    std::map<Line, std::map<Rational, int>> changes;
-    Rational conserved_area = 0;
-    for (const auto& p : pieces) {
-        conserved_area += orient(p[0], p[1], p[2]);
-        for (std::size_t k = 0; k < 3; ++k) {
-            const auto& a = p[k];
-            const auto& b = p[(k + 1) % 3];
-            if (a.x == b.x)
-                continue;
-            const Rational slope = (b.y - a.y) / (b.x - a.x);
-            auto& marks = changes[{slope, a.y - slope * a.x}];
-            ++marks[a.x];
-            --marks[b.x];
-        }
-    }
+    if (a.x == b.x) return;
+    const Rational slope = (b.y - a.y) / (b.x - a.x);
+    auto& marks = changes[{slope, a.y - slope * a.x}];
+    ++marks[a.x];
+    --marks[b.x];
+}
+
+// The oriented boundary defines disjoint vertical trapezoids, including on either side of a hole.
+std::vector<Triangle> triangulateAffineSlabs(const AffineLineChanges& changes, const Rational& conserved_area)
+{
     struct Edge {
-        Line line;
+        AffineLine line;
         Rational begin, end;
         int sign;
     };
@@ -2937,6 +2928,170 @@ std::vector<Triangle> triangulateAffineRegion(const std::vector<Triangle>& piece
     if (triangles.empty() || area != conserved_area)
         throw std::invalid_argument("affine material partition changed the accepted area");
     return triangles;
+}
+
+// Cancel internal directed edges, including partial matches at T junctions.
+std::vector<Triangle> triangulateAffineRegion(const std::vector<Triangle>& pieces)
+{
+    if (pieces.size() == 1) return pieces;
+    AffineLineChanges changes;
+    Rational area = 0;
+    for (const auto& p : pieces) {
+        area += orient(p[0], p[1], p[2]);
+        for (std::size_t j = 0; j < 3; ++j) addAffineEdge(changes, p[j], p[(j + 1) % 3]);
+    }
+    return triangulateAffineSlabs(changes, area);
+}
+
+using RegionTriangles = std::map<std::uint64_t, std::vector<Triangle>>;
+using DirectedEdges = std::vector<std::pair<Vertex, Vertex>>;
+
+// One positive clipped polygon keeps the legacy fan and its cyclic anchor.
+// With multiple polygons, the ordinary affine source always uses the slab rule.
+bool hasInteriorSeams(const std::vector<TrajectoryPiece>& fans)
+{
+    return !fans.empty() && fans.front().polygon_index != fans.back().polygon_index;
+}
+
+std::vector<Triangle> triangulateRegisteredBoundary(const RepresentedCell& cell,
+    const std::vector<TrajectoryPiece>& fans, DirectedEdges edges)
+{
+    Rational registered_area = 0;
+    std::array<std::vector<Interval>, 3> facet_spans;
+    std::optional<std::size_t> previous;
+    for (const auto& fan : fans) {
+        if (previous == fan.polygon_index) continue;
+        previous = fan.polygon_index;
+        const auto& polygon = cell.material.at(fan.polygon_index);
+        registered_area += doubleArea(polygon);
+        auto prior_mask = parentFacetMask(polygon.back());
+        for (std::size_t i = 0; i < polygon.size(); ++i) {
+            const auto& b = polygon[i];
+            const auto mask = parentFacetMask(b);
+            const auto common = prior_mask & mask;
+            prior_mask = mask;
+            if (!common) continue;
+            const auto& a = polygon[i ? i - 1 : polygon.size() - 1];
+            for (unsigned facet = 0; facet < 3; ++facet) {
+                if (!(common & (1u << facet))) continue;
+                const auto parameter = [facet](const Vertex& v) -> Rational {
+                    if (facet == 0) return v.x;
+                    if (facet == 1) return v.y;
+                    return 1 - v.y;
+                };
+                auto lo = parameter(a), hi = parameter(b);
+                if (lo > hi) return {};
+                if (lo < hi) facet_spans[facet].push_back({std::move(lo), std::move(hi)});
+            }
+        }
+    }
+    for (std::size_t j = 0; j < 3; ++j) {
+        auto& spans = facet_spans[j];
+        std::sort(spans.begin(), spans.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (std::size_t i = 0; i < spans.size();) {
+            auto span = spans[i++];
+            while (i < spans.size() && spans[i].first <= span.last) {
+                if (spans[i].first < span.last) return {};
+                span.last = spans[i++].last;
+            }
+            const auto point = [j](const Rational& t) {
+                return interpolate(reference[j], reference[(j + 1) % 3], t);
+            };
+            edges.emplace_back(point(span.first), point(span.last));
+        }
+    }
+
+    // A simple directed circuit ensures all traced edges belong to one loop.
+    // Holes, branched contacts and ambiguous incidences use the polygon union.
+    const auto less = [](const Vertex* a, const Vertex* b) {
+        return std::tie(a->x, a->y) < std::tie(b->x, b->y);
+    };
+    std::map<const Vertex*, const Vertex*, decltype(less)> successor(less);
+    Rational boundary_area = 0;
+    for (const auto& [a, b] : edges) {
+        if (!successor.emplace(&a, &b).second) return {};
+        boundary_area += a.x * b.y - a.y * b.x;
+    }
+    if (successor.empty() || boundary_area != registered_area) return {};
+    const auto* first = successor.begin()->first;
+    auto* vertex = first;
+    for (std::size_t i = 0; i < successor.size(); ++i) {
+        const auto it = successor.find(vertex);
+        if (it == successor.end()) return {};
+        vertex = it->second;
+        if (*vertex == *first && i + 1 != successor.size()) return {};
+    }
+    if (*vertex != *first) return {};
+    AffineLineChanges changes;
+    for (const auto& [a, b] : edges) addAffineEdge(changes, a, b);
+    try {
+        return triangulateAffineSlabs(changes, registered_area);
+    } catch (const std::invalid_argument&) {
+        return {}; // The slab winding/area certificate failed. Rebuild from the original polygons.
+    }
+}
+
+RegionTriangles registeredSourceTriangles(const LevelSetInterfaceDomain& domain, const RepresentedDomain& cells,
+                                         const std::vector<OwnedSurfaceParent>& surfaces)
+{
+    std::map<std::uint64_t, DirectedEdges> edges;
+    std::set<MeshIndex> parents;
+    for (const auto& [local, cell] : cells) {
+        if (!cell.owned || cell.fully_wet) continue;
+        for (const auto& [id, fans] : cell.trajectories)
+            if (hasInteriorSeams(fans)) {
+                parents.insert(local);
+                edges.try_emplace(id);
+            }
+    }
+    if (edges.empty()) return {};
+
+    // appendCell numbers fragments in order of the published surface prefix,
+    // splitting at the stored exact incidence breaks. Use its negative region
+    // even when independent sheets meet at the same coordinate.
+    std::map<std::pair<MeshIndex, LocalIndex>, std::uint64_t> incidence;
+    for (const auto& f : domain.fragments()) {
+        if (!parents.contains(f.parent_cell)) continue;
+        if (!f.volume_incidence || !f.volume_incidence->negative) return {};
+        const auto key = std::pair{f.parent_cell, f.local_fragment_index};
+        if (!incidence.emplace(key, f.volume_incidence->negative).second) return {};
+    }
+    for (const auto& surface : surfaces) {
+        if (!parents.contains(surface.cell)) continue;
+        const auto& cell = cells.at(surface.cell);
+        LocalIndex part = 0;
+        for (std::size_t i = 0; i < surface.segments; ++i) {
+            const auto& s = cell.segments[i];
+            const Vertex* start = &s.a;
+            const auto append = [&](const Vertex& end) {
+                const auto it = incidence.find({surface.cell, part++});
+                if (it == incidence.end()) return false;
+                const auto region = edges.find(it->second);
+                if (region != edges.end() && !(parentFacetMask(*start) & parentFacetMask(end)))
+                    region->second.emplace_back(*start, end);
+                incidence.erase(it);
+                start = &end;
+                return true;
+            };
+            if (const auto split = surface.breaks.find(i); split != surface.breaks.end())
+                for (const auto& end : split->second)
+                    if (!append(end)) return {};
+            if (!append(s.b)) return {};
+        }
+    }
+    if (!incidence.empty()) return {};
+
+    RegionTriangles result;
+    for (const auto parent : parents) {
+        const auto& cell = cells.at(parent);
+        for (const auto& [id, fans] : cell.trajectories) {
+            const auto it = edges.find(id);
+            if (it == edges.end()) continue;
+            auto triangles = triangulateRegisteredBoundary(cell, fans, std::move(it->second));
+            if (!triangles.empty()) result.emplace(id, std::move(triangles));
+        }
+    }
+    return result;
 }
 
 // Use the weight of the larger-numbered endpoint to identify a point on a
@@ -3023,7 +3178,8 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                                                           const PlanarMaterialPositionMap& map,
                                                           const RepresentedDomain* represented,
                                                           const PlanarMaterialP1Displacement& p1 = {},
-                                                          const ContinuationInterval* continuation = nullptr)
+                                                          const ContinuationInterval* continuation = nullptr,
+                                                          RegionTriangles* fresh_regions = nullptr)
 {
     if ((!map && !p1 && !continuation) || mesh.dimension() != 2 ||
         accepted.request().frame != geometry::CutGeometryFrame::Reference ||
@@ -3070,7 +3226,9 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
     for (const auto& r : accepted.volumeRegions()) {
         if (!r.active() || r.side != Side::Negative)
             continue;
-        (void)is_owned(r);
+        const bool owned = is_owned(r);
+        // Only owners emit P1 sources; the collective rim exchange supplies remote knots.
+        if (fresh_regions && !owned) continue;
         auto [parent, inserted] = parent_nodes.try_emplace(r.parent_cell);
         if (inserted) {
             std::vector<GlobalIndex> nodes;
@@ -3080,16 +3238,21 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             std::copy(nodes.begin(), nodes.end(), parent->second.begin());
         }
         const auto seed = initial.find(r.parent_cell);
-        auto triangles = (seed == initial.end() || r.full_cell_equivalent)
-                             ? acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr,
-                                                 continuation && is_owned(r) ? &pullbacks[r.stable_id] : nullptr)
-                             : seed->second.triangles;
-        if (triangles.empty())
-            throw std::invalid_argument("initial material has no positive-area source");
-        if (p1) {
-            triangles = r.full_cell_equivalent ? std::vector<Triangle>{reference}
-                                               : triangulateAffineRegion(triangles);
-        } else if (!continuation) {
+        std::vector<Triangle> triangles;
+        if (fresh_regions && r.full_cell_equivalent) {
+            triangles.push_back(reference);
+        } else if (fresh_regions && fresh_regions->contains(r.stable_id)) {
+            triangles = std::move(fresh_regions->at(r.stable_id));
+        } else {
+            triangles = (seed == initial.end() || r.full_cell_equivalent)
+                            ? acceptedTriangles(r, represented ? &represented->at(r.parent_cell) : nullptr,
+                                                continuation && is_owned(r) ? &pullbacks[r.stable_id] : nullptr)
+                            : seed->second.triangles;
+            if (triangles.empty()) throw std::invalid_argument("initial material has no positive-area source");
+            if (p1) triangles = r.full_cell_equivalent ? std::vector<Triangle>{reference}
+                                                       : triangulateAffineRegion(triangles);
+        }
+        if (!p1 && !continuation) {
             for (const auto& t : triangles)
                 for (const auto& v : t)
                     face_vertices.insert(parent->second, v);
@@ -3229,9 +3392,88 @@ struct PlanarMaterialSourcePartition {
 };
 } // namespace detail
 
+bool detail::PlanarMaterialCutBuilder::hasSourceInteriorSeams(const PlanarMaterialCut& cut)
+{
+    if (!cut.matchesTrajectoryDomain(cut.domain))
+        throw std::invalid_argument("conforming sources require the registered material domain");
+    for (const auto& [parent, cell] : cut.geometry_->cells)
+        if (cell.owned && !cell.fully_wet)
+            for (const auto& [id, fans] : cell.trajectories)
+                if (hasInteriorSeams(fans)) return true;
+    return false;
+}
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::sourceCoverageWords(const PlanarMaterialCut& cut)
+{
+    std::map<PlanarMaterialSourceId, Rational> fractions;
+    const auto& geometry = *cut.geometry_;
+    for (const auto& [local, cell] : geometry.cells) {
+        if (!cell.owned) continue;
+        for (const auto& [region, fans] : cell.trajectories) {
+            std::optional<std::size_t> previous;
+            for (const auto& fan : fans) {
+                if (previous == fan.polygon_index) continue;
+                previous = fan.polygon_index;
+                const auto& overlap = geometry.registered_overlaps.at(fan.overlap_index);
+                auto& fraction = fractions[{overlap.source_parent_global_id, overlap.source_region, overlap.source_simplex}];
+                const auto& polygon = cell.material.at(fan.polygon_index);
+                const auto& image = cell.stage_pullbacks.at(fan.polygon_index).image_in_parent;
+                if (polygon.size() == 3 && std::all_of(image.begin(), image.end(), [&](const Vertex& p) {
+                        return std::find(polygon.begin(), polygon.end(), p) != polygon.end();
+                    })) {
+                    fraction += 1;
+                } else {
+                    fraction += doubleArea(polygon) / abs(orient(image[0], image[1], image[2]));
+                }
+            }
+        }
+    }
+    std::vector<std::uint64_t> words;
+    for (const auto& [id, fraction] : fractions) {
+        words.insert(words.end(), {static_cast<std::uint64_t>(id.parent), id.region,
+                                   static_cast<std::uint64_t>(id.simplex), 0});
+        if (fraction == 1) continue; // The common whole-image contribution requires no rational payload.
+        const auto length = words.size() - 1;
+        appendPlanarRational(words, fraction);
+        words[length] = words.size() - length - 1;
+    }
+    return words;
+}
+
+bool detail::PlanarMaterialCutBuilder::ownedSourcesFullyCovered(const PlanarMaterialCut& cut,
+                                                               std::span<const std::uint64_t> words)
+{
+    const auto& owned = cut.geometry_->owned_sources;
+    std::map<PlanarMaterialSourceId, Rational> fractions;
+    while (!words.empty()) {
+        if (words.size() < 4 || words[3] > words.size() - 4)
+            throw std::invalid_argument("truncated material source coverage");
+        const PlanarMaterialSourceId id{static_cast<GlobalIndex>(words[0]), words[1], static_cast<LocalIndex>(words[2])};
+        auto payload = words.subspan(4, words[3]);
+        words = words.subspan(4 + payload.size());
+        if (!owned.contains(id)) continue;
+        if (payload.empty()) {
+            fractions[id] += 1;
+        } else {
+            fractions[id] += readPlanarRational(payload);
+            if (!payload.empty()) throw std::invalid_argument("trailing material source coverage");
+        }
+    }
+    // Missing records include entire material charts lying outside the receiving mesh.
+    return fractions.size() == owned.size() && std::all_of(fractions.begin(), fractions.end(),
+                                                           [](const auto& entry) { return entry.second == 1; });
+}
+
 std::shared_ptr<detail::PlanarMaterialSourcePartition>
 detail::PlanarMaterialCutBuilder::prepareConformingSources(const PlanarMaterialCut& cut,
     const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words)
+{
+    return prepareConformingSources(cut, mesh, rim_words, false);
+}
+
+std::shared_ptr<detail::PlanarMaterialSourcePartition>
+detail::PlanarMaterialCutBuilder::prepareConformingSources(const PlanarMaterialCut& cut,
+    const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words, bool all_sources_covered)
 {
     if (!cut.matchesTrajectoryDomain(cut.domain))
         throw std::invalid_argument("conforming sources require the registered material domain");
@@ -3255,7 +3497,10 @@ detail::PlanarMaterialCutBuilder::prepareConformingSources(const PlanarMaterialC
         cut.interface_edges != geometry.registered_interface_edges)
         throw std::invalid_argument("conforming sources require the registered material boundary");
     cut.validateRegisteredOverlaps();
-    const auto compact = cut.mapP1Displacement(mesh, [](const auto&) { return PlanarTriangleCoordinates{}; });
+    RegionTriangles regions;
+    if (all_sources_covered) regions = registeredSourceTriangles(cut.domain, geometry.cells, geometry.owned_surface);
+    const auto zero = [](const auto&) { return PlanarTriangleCoordinates{}; };
+    const auto compact = traceMaterialVertices(cut.domain, mesh, {}, &geometry.cells, zero, nullptr, &regions);
     auto partition = std::make_shared<PlanarMaterialSourcePartition>();
     // Count only owner incidences in local mesh numbering. A one-sided wet edge
     // can meet another owner's partition even when no remote parent is visible.

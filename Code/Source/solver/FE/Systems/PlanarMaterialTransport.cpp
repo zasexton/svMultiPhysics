@@ -497,10 +497,12 @@ std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interf
     std::shared_ptr<interfaces::detail::PlanarMaterialSourcePartition> partition;
     std::vector<std::uint64_t> local, epoch;
     std::optional<std::uint64_t> distributed_mesh;
+    bool has_seams = false;
     collectivePreparation(comm, "prepare conforming material sources", [&] {
         if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
             throw std::invalid_argument("planar material mesh and communicator disagree");
-        partition = Builder::prepareConformingSources(cut, mesh, local);
+        has_seams = Builder::hasSourceInteriorSeams(cut);
+        if (!has_seams) partition = Builder::prepareConformingSources(cut, mesh, local);
         if (comm.isParallel()) {
             distributed_mesh = Builder::distributedMeshDigest(cut);
             epoch = conformingSourceEpoch(cut, distributed_mesh);
@@ -509,6 +511,21 @@ std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interf
     if (!collectiveCanonicalWordsAgree(epoch, comm, "conforming material producer"))
         throw std::invalid_argument("conforming material sources require the same accepted producer and epoch");
     if (comm.isParallel() && !distributed_mesh) validateCallerRoutedSources(cut, comm);
+    if (collectiveSumSize(has_seams, comm) != 0) {
+        std::vector<std::uint64_t> fractions;
+        collectivePreparation(comm, "prepare material source coverage", [&] {
+            fractions = Builder::sourceCoverageWords(cut);
+        });
+        const auto all = collectiveGatherWords(fractions, comm, "exchange material source coverage");
+        bool covered = false;
+        collectivePreparation(comm, "check original material coverage", [&] {
+            covered = Builder::ownedSourcesFullyCovered(cut, all);
+        });
+        covered = collectiveSumSize(!covered, comm) == 0;
+        collectivePreparation(comm, "prepare sources from registered boundaries", [&] {
+            if (has_seams) partition = Builder::prepareConformingSources(cut, mesh, local, covered);
+        });
+    }
     const auto knots = collectiveGatherWords(local, comm, "exchange material source edge knots");
     std::vector<PlanarMaterialTriangle> result;
     collectivePreparation(comm, "split conforming material sources", [&] {

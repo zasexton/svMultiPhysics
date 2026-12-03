@@ -5,6 +5,7 @@
 
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
+#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
 
@@ -217,6 +218,54 @@ void moveSharedKnot(FaceFixture fixture)
             moved = buildDistributedPlanarMaterialCut(request(3 + step), mesh, next, comm);
             expectSupport(moved, comm, 27./32, boundary);
         }
+    }
+}
+
+TEST(PlanarMaterialSources, EnumeratesTheSameTaggedBoundaryOfATiledRegionAfterOwnershipChanges)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP() << "one or two triangle owners";
+    const auto native = square(comm, false);
+    const assembly::MeshAccess mesh(*native);
+    const auto vertex = [](int i, int j) { return Point{.125 + i / 32., .125 + j / 32., 0}; };
+    std::vector<Triangle> tiles;
+    if (comm.rank() == 0) {
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j) {
+                const auto a = vertex(i, j), b = vertex(i + 1, j), c = vertex(i + 1, j + 1), d = vertex(i, j + 1);
+                tiles.push_back(seed(0, static_cast<LocalIndex>(tiles.size()), {a, b, c}, {91, 91, 91}));
+                tiles.push_back(seed(0, static_cast<LocalIndex>(tiles.size()), {a, c, d}, {91, 91, 91}));
+            }
+    }
+    const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, tiles, comm);
+    const auto packet = packPlanarMaterialCheckpoint(cut, mesh, comm);
+    std::vector<std::uint64_t> original;
+    for (bool reverse : {false, true}) {
+        const auto target = square(comm, reverse);
+        const assembly::MeshAccess receiving(*target);
+        const auto restored = restorePlanarMaterialCheckpoint(request(1), receiving, packet, comm);
+        const auto fresh = conformingPlanarMaterialSources(restored, receiving, comm);
+        EXPECT_EQ(collectiveSumSize(fresh.size(), comm), 2u);
+        const bool owns = !comm.isParallel() || comm.rank() == (reverse ? 1 : 0);
+        EXPECT_EQ(fresh.size(), owns ? 2u : 0u);
+        if (fresh.size() == 2) {
+            EXPECT_EQ(fresh[0].departure, (Coordinates{vertex(0, 0), vertex(8, 0), vertex(8, 8)}));
+            EXPECT_EQ(fresh[1].departure, (Coordinates{vertex(0, 0), vertex(8, 8), vertex(0, 8)}));
+            EXPECT_EQ(fresh[0].interface_edges, (Tags{91, 91, 0}));
+            EXPECT_EQ(fresh[1].interface_edges, (Tags{0, 91, 91}));
+            EXPECT_EQ(fresh[0].source_region, fresh[1].source_region);
+        }
+        std::vector<std::uint64_t> words;
+        for (std::size_t i = 0; i < fresh.size(); ++i) {
+            EXPECT_EQ(fresh[i].source_parent_global_id, 0);
+            EXPECT_EQ(fresh[i].source_simplex, static_cast<LocalIndex>(i));
+            EXPECT_EQ(fresh[i].source_coordinates, fresh[i].departure);
+            EXPECT_EQ(fresh[i].arrival, fresh[i].departure);
+            interfaces::detail::forEachSourceWord(fresh[i], [&](auto word) { words.push_back(word); });
+        }
+        const auto all = collectiveGatherWords(words, comm, "compare restored stationary sources");
+        if (reverse) EXPECT_EQ(all, original);
+        else original = all;
     }
 }
 

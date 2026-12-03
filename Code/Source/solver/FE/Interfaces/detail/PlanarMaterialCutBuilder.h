@@ -86,6 +86,14 @@ struct PlanarMaterialCutBuilder {
     /// Prepare compact owner charts and serialize knots on the partition rim.
     static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
         const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words);
+    /// Does an owned partial region contain multiple clipped source polygons?
+    static bool hasSourceInteriorSeams(const PlanarMaterialCut& cut);
+    /// Each receiving owner contributes its fraction of each original triangle.
+    static std::vector<std::uint64_t> sourceCoverageWords(const PlanarMaterialCut& cut);
+    static bool ownedSourcesFullyCovered(const PlanarMaterialCut& cut, std::span<const std::uint64_t> words);
+    static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
+        const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words,
+        bool all_sources_covered);
     static std::vector<PlanarMaterialTriangle> conformingSources(
         PlanarMaterialSourcePartition& partition, std::span<const std::uint64_t> rim_words);
     /// Keep balance integrals and departure chart witnesses exact across owners.
