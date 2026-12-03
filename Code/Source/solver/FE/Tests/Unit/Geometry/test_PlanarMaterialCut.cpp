@@ -390,6 +390,32 @@ TEST(PlanarMaterialCut, CertifiesATinyTriangleWithinALargerWetRegionIndependentl
     }
 }
 
+TEST(PlanarMaterialCut, DistinguishesSharedObliqueSubsegmentsFromSubUlpGaps)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto upper = material({{{.125,.25,0.}, {.5,.375,0.}, {.125,.5,0.}}}, 11);
+    auto lower = material({{{.40625,.34375,0.}, {.21875,.28125,0.}, {.3125,.125,0.}}}, 29);
+    for (int traversal : {0, 1}) {
+        if (traversal) {
+            std::swap(lower.source_coordinates[0], lower.source_coordinates[1]);
+            std::swap(lower.departure[0], lower.departure[1]);
+            std::swap(lower.arrival[0], lower.arrival[1]);
+            std::swap(lower.interface_edges[1], lower.interface_edges[2]);
+        }
+        for (const double gap : {0., std::ldexp(1., -57)}) {
+            I::PlanarTriangleCoordinates shift{};
+            for (auto& vertex : shift) vertex[1] = -gap;
+            const std::array pieces{upper, lower.withVertexDisplacements(shift)};
+            ASSERT_EQ(pieces[1].arrival, lower.arrival);
+            const auto cut = I::buildPlanarMaterialCut(request(), mesh, pieces);
+            const auto& regions = cut.domain.volumeRegions();
+            EXPECT_EQ(std::count_if(regions.begin(), regions.end(), [](const auto& region) {
+                return region.side == Side::Negative;
+            }), gap == 0. ? 1 : 2);
+        }
+    }
+}
+
 TEST(PlanarMaterialCut, RejectsInvalidReferenceJacobiansFromAnAffineTriangleProducer)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
