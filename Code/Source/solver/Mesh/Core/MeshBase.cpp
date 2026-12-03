@@ -389,6 +389,8 @@ MeshBase::MeshBase(int spatial_dim)
     event_bus_.subscribe(std::make_shared<SearchAccelInvalidator>(search_accel_.get()));
 }
 
+MeshBase::MeshBase(MeshBase&&) noexcept = default;
+
 MeshBase::~MeshBase() {
   MeshLabels::clear_refinement_provenance(*this);
 }
@@ -427,6 +429,7 @@ MeshBase& MeshBase::operator=(MeshBase&& other) noexcept {
     face_gid_ = std::move(other.face_gid_);
     local_face_gid_count_ = std::exchange(other.local_face_gid_count_, 0);
     edge_gid_ = std::move(other.edge_gid_);
+    edge_gids_assigned_ = std::exchange(other.edge_gids_assigned_, false);
 
     vertex_owner_ = std::move(other.vertex_owner_);
     cell_owner_ = std::move(other.cell_owner_);
@@ -502,6 +505,7 @@ void MeshBase::clear() {
     face_gid_.clear();
     local_face_gid_count_ = 0;
     edge_gid_.clear();
+    edge_gids_assigned_ = false;
 
     // Clear ownership
     vertex_owner_.clear();
@@ -788,6 +792,7 @@ void MeshBase::set_edges_from_arrays(std::vector<std::array<index_t,2>>&& edge2v
 	    edge_label_id_.resize(edge2vertex_.size(), INVALID_LABEL);
 
     // Build edge global IDs
+    edge_gids_assigned_ = false;
     edge_gid_.resize(edge2vertex_.size());
     std::iota(edge_gid_.begin(), edge_gid_.end(), 0);
 
@@ -1718,8 +1723,8 @@ void MeshBase::add_boundary_face(index_t id, const std::vector<index_t>& vertice
         global2local_face_.clear();
     }
     face_shape_.push_back(fshape);
-    face_gid_supplied_.resize(face_gid_.size(), 0);
-    face_gid_supplied_.push_back(id == INVALID_GID ? GeneratedFaceGid : LocalFaceGid);
+    face_gid_supplied_.resize(face_gid_.size());
+    face_gid_supplied_.push_back({id == INVALID_GID ? GeneratedFaceGid : LocalFaceGid, INVALID_GID});
     face_gid_.push_back(id);
     if (!global2local_face_.empty()) {
         global2local_face_[id] = static_cast<index_t>(face_gid_.size() - 1);
@@ -2845,7 +2850,7 @@ size_t MeshBase::memory_usage_bytes() const {
     // Ownership
     total += vertex_owner_.capacity() * sizeof(Ownership);
     total += cell_owner_.capacity() * sizeof(Ownership);
-    total += face_gid_supplied_.capacity() * sizeof(std::uint8_t);
+    total += face_gid_supplied_.capacity() * sizeof(FaceAssignment);
     total += edge_owner_.capacity() * sizeof(Ownership);
 
 	    // Labels
@@ -2985,11 +2990,17 @@ void MeshBase::set_cell_gids(std::vector<gid_t> gids) {
 }
 
 void MeshBase::set_face_gids(std::vector<gid_t> gids) {
-    std::vector<std::uint8_t> supplied(gids.size());
-    std::transform(gids.begin(), gids.end(), supplied.begin(), [](gid_t gid) {
-        return gid == INVALID_GID ? GeneratedFaceGid : LocalFaceGid;
-    });
-    set_rebuilt_face_gids(std::move(gids), std::move(supplied));
+    // Keep prior publications long enough to withdraw assignments omitted from a shorter table.
+    face_gid_supplied_.resize(std::max(gids.size(), face_gid_supplied_.size()));
+    for (size_t f = 0; f < face_gid_supplied_.size(); ++f) {
+        const bool supplied = f < gids.size() && gids[f] != INVALID_GID;
+        auto& assignment = face_gid_supplied_[f];
+        // Omitting a copy only clears this row. A new explicit write can identify
+        // the previously agreed face even if its original supplier has moved.
+        if (!supplied && assignment.source == InheritedFaceGid) assignment.published = INVALID_GID;
+        assignment.source = supplied ? LocalFaceGid : GeneratedFaceGid;
+    }
+    update_generated_face_gids(std::move(gids));
 }
 
 void MeshBase::set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied) {
@@ -2997,8 +3008,18 @@ void MeshBase::set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::u
 }
 
 void MeshBase::set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied, size_t local_count) {
-    face_gid_supplied_ = std::move(supplied);
+    face_gid_supplied_.resize(supplied.size());
+    for (size_t f = 0; f < supplied.size(); ++f) {
+        face_gid_supplied_[f] = {static_cast<FaceGidSource>(supplied[f]), INVALID_GID};
+    }
     update_generated_face_gids(std::move(gids), local_count);
+}
+
+void MeshBase::mark_face_gids_published() noexcept {
+    for (size_t f = 0; f < face_gid_supplied_.size(); ++f) {
+        auto& assignment = face_gid_supplied_[f];
+        assignment.published = assignment.source == GeneratedFaceGid ? INVALID_GID : assigned_face_gid(f);
+    }
 }
 
 void MeshBase::update_generated_face_gids(std::vector<gid_t> gids, size_t local_count) {
@@ -3010,6 +3031,7 @@ void MeshBase::update_generated_face_gids(std::vector<gid_t> gids, size_t local_
 
 void MeshBase::set_edge_gids(std::vector<gid_t> gids) {
     edge_gid_ = std::move(gids);
+    edge_gids_assigned_ = true;
     global2local_edge_.clear();
     event_bus_.notify(MeshEvent::NumberingChanged);
 }

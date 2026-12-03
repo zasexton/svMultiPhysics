@@ -76,7 +76,7 @@ public:
   // Copy and move constructors
   MeshBase(const MeshBase&) = delete;
   MeshBase& operator=(const MeshBase&) = delete;
-  MeshBase(MeshBase&&) = default;
+  MeshBase(MeshBase&&) noexcept;
   MeshBase& operator=(MeshBase&& other) noexcept;
 
   // ---- Builders ----
@@ -265,13 +265,18 @@ public:
     return f >= local_face_gid_count_ && f < face_gid_.size() ? face_gid_[f] : INVALID_GID;
   }
   bool face_gid_is_supplied(size_t f) const noexcept {
-    return f < face_gid_supplied_.size() && face_gid_supplied_[f];
+    return face_gid_source(f) != GeneratedFaceGid;
   }
   // An inherited assignment follows changes made by the provider.
   enum FaceGidSource : std::uint8_t { GeneratedFaceGid = 0, LocalFaceGid = 1, InheritedFaceGid = 2 };
   FaceGidSource face_gid_source(size_t f) const noexcept {
-    return f < face_gid_supplied_.size() ? static_cast<FaceGidSource>(face_gid_supplied_[f]) : GeneratedFaceGid;
+    return f < face_gid_supplied_.size() ? face_gid_supplied_[f].source : GeneratedFaceGid;
   }
+  // A provider can change its number while the endpoints are only partly visible.
+  gid_t published_face_gid(size_t f) const noexcept {
+    return f < face_gid_supplied_.size() ? face_gid_supplied_[f].published : INVALID_GID;
+  }
+  void mark_face_gids_published() noexcept;
   const std::vector<gid_t>& edge_gids() const noexcept { return edge_gid_; }
 
   void set_vertex_gids(std::vector<gid_t> gids);
@@ -282,6 +287,7 @@ public:
   void set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied, size_t local_count);
   void update_generated_face_gids(std::vector<gid_t> gids, size_t local_count = 0);
   void set_edge_gids(std::vector<gid_t> gids);
+  bool has_assigned_edge_gids() const noexcept { return edge_gids_assigned_; }
 
   index_t global_to_local_cell(gid_t gid) const;
   index_t global_to_local_vertex(gid_t gid) const;
@@ -454,6 +460,7 @@ private:
   std::vector<index_t> face2vertex_;
   std::vector<std::array<index_t,2>> face2cell_;
   MeshCodim1StorageMode codim1_storage_mode_{MeshCodim1StorageMode::None};
+  bool edge_gids_assigned_ = false;
   std::uint32_t local_face_gid_count_{0};
   // Optional cell->face adjacency (parallel arrays).
   std::vector<offset_t> cell2face_offsets_;
@@ -473,7 +480,11 @@ private:
   // Ownership
   std::vector<Ownership> vertex_owner_;
   std::vector<Ownership> cell_owner_;
-  std::vector<std::uint8_t> face_gid_supplied_;  // An empty array means all rows are generated.
+  struct FaceAssignment {
+    FaceGidSource source = GeneratedFaceGid;
+    gid_t published = INVALID_GID;
+  };
+  std::vector<FaceAssignment> face_gid_supplied_;  // An empty array means all rows are generated.
   std::vector<Ownership> edge_owner_;
 
   // Labels
