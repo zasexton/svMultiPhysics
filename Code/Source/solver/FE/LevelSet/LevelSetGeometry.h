@@ -127,10 +127,9 @@ struct ActiveCutVolumeRequest {
   int affected_cell_neighborhood_layers{0};
   // Generated cut data is kept on the owned cells and on ghost cells at most
   // this many face layers away from them (owned cells are layer 0); -1 keeps
-  // every stored cell.  The Application applies it to distributed runs on the
-  // production path, where no consumer of cut data reads beyond the first
-  // ghost layer, so results do not depend on it.  Like the parsing provenance
-  // above it is not part of the policy key.
+  // every stored cell. A carried material trajectory requires its complete
+  // locally visible domain. Consumers requesting every layer also bypass
+  // this limit. Like the parsing provenance above it is not part of the policy key.
   int generated_cut_ghost_layers{2};
   LevelSetActiveSide active_side{LevelSetActiveSide::Negative};
   ActiveCutVolumeRetention volume_retention{
