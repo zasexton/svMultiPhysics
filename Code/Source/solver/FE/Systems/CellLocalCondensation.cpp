@@ -17,6 +17,10 @@
 #include <limits>
 #include <string>
 
+#if FE_HAS_MPI
+#include <mpi.h>
+#endif
+
 namespace svmp {
 namespace FE {
 namespace systems {
@@ -413,16 +417,97 @@ void CellLocalCondensation::finishVector()
     capturing_vector_ = false;
 }
 
+void CellLocalCondensation::planGhostExchange(const CollectiveCommunicator& comm,
+                                              const std::function<int(GlobalIndex)>& owner_of)
+{
+    comm_ = comm;
+    const int size = comm_.size();
+    send_counts_.assign(static_cast<std::size_t>(size), 0);
+    recv_counts_.assign(static_cast<std::size_t>(size), 0);
+    send_displs_.assign(static_cast<std::size_t>(size), 0);
+    recv_displs_.assign(static_cast<std::size_t>(size), 0);
+    send_dofs_.clear();
+    recv_dofs_.clear();
+    if (size <= 1) {
+        return;
+    }
+#if FE_HAS_MPI
+    std::vector<std::vector<GlobalIndex>> requests(static_cast<std::size_t>(size));
+    for (const auto& rec : records_) {
+        if (rec.owned) {
+            continue;
+        }
+        for (const auto dof : rec.z) {
+            const int owner = owner_of(dof);
+            FE_THROW_IF(owner < 0 || owner >= size || owner == comm_.rank(), InvalidStateException,
+                        "CellLocalCondensation: no owner rank for the ghost cell-local DOF " + std::to_string(dof));
+            requests[static_cast<std::size_t>(owner)].push_back(dof);
+        }
+    }
+    for (int r = 0; r < size; ++r) {
+        recv_counts_[static_cast<std::size_t>(r)] = static_cast<int>(requests[static_cast<std::size_t>(r)].size());
+        if (r > 0) {
+            recv_displs_[static_cast<std::size_t>(r)] =
+                recv_displs_[static_cast<std::size_t>(r - 1)] + recv_counts_[static_cast<std::size_t>(r - 1)];
+        }
+        recv_dofs_.insert(recv_dofs_.end(), requests[static_cast<std::size_t>(r)].begin(),
+                          requests[static_cast<std::size_t>(r)].end());
+    }
+    MPI_Alltoall(recv_counts_.data(), 1, MPI_INT, send_counts_.data(), 1, MPI_INT, comm_.native());
+    for (int r = 1; r < size; ++r) {
+        send_displs_[static_cast<std::size_t>(r)] =
+            send_displs_[static_cast<std::size_t>(r - 1)] + send_counts_[static_cast<std::size_t>(r - 1)];
+    }
+    send_dofs_.resize(static_cast<std::size_t>(send_displs_.back() + send_counts_.back()));
+    static_assert(sizeof(GlobalIndex) == sizeof(std::int64_t), "GlobalIndex is 64-bit");
+    MPI_Alltoallv(recv_dofs_.data(), recv_counts_.data(), recv_displs_.data(), MPI_INT64_T, send_dofs_.data(),
+                  send_counts_.data(), send_displs_.data(), MPI_INT64_T, comm_.native());
+    for (const auto dof : send_dofs_) {
+        FE_THROW_IF(!std::binary_search(owned_dofs_.begin(), owned_dofs_.end(), dof), InvalidStateException,
+                    "CellLocalCondensation: another rank requests the cell-local DOF " + std::to_string(dof) +
+                        ", which this rank does not own");
+    }
+#else
+    (void)owner_of;
+#endif
+}
+
+std::unordered_map<GlobalIndex, Real>
+CellLocalCondensation::exchangeGhostValues(const std::function<Real(GlobalIndex)>& owned_value) const
+{
+    std::unordered_map<GlobalIndex, Real> out;
+    if (comm_.size() <= 1) {
+        return out;
+    }
+#if FE_HAS_MPI
+    std::vector<Real> send(send_dofs_.size());
+    for (std::size_t i = 0; i < send_dofs_.size(); ++i) {
+        send[i] = owned_value(send_dofs_[i]);
+    }
+    std::vector<Real> recv(recv_dofs_.size());
+    MPI_Alltoallv(send.data(), send_counts_.data(), send_displs_.data(), MPI_DOUBLE, recv.data(),
+                  recv_counts_.data(), recv_displs_.data(), MPI_DOUBLE, comm_.native());
+    out.reserve(recv_dofs_.size());
+    for (std::size_t i = 0; i < recv_dofs_.size(); ++i) {
+        out.emplace(recv_dofs_[i], recv[i]);
+    }
+#else
+    (void)owned_value;
+#endif
+    return out;
+}
+
 void CellLocalCondensation::applyToRightHandSide(backends::GenericVector& rhs) const
 {
     FE_THROW_IF(!factored_, InvalidStateException,
                 "CellLocalCondensation::applyToRightHandSide: no condensed matrix assembly before the solve");
-    // r_z of every factored cell, ghost cells included, from the residual.
-    rhs.updateGhosts();
+    // r_z of every factored cell: owned rows from the residual, the rows of
+    // ghost cells from their owners.
     std::vector<std::vector<Real>> shifts(records_.size());
     {
-        auto read = rhs.createGhostedReadView();
+        auto read = rhs.createAssemblyView();
         FE_CHECK_NOT_NULL(read.get(), "CellLocalCondensation: residual read view");
+        const auto ghost = exchangeGhostValues([&](GlobalIndex dof) { return read->getVectorEntry(dof); });
         std::vector<Real> y;
         for (std::size_t r = 0; r < records_.size(); ++r) {
             const auto& rec = records_[r];
@@ -431,7 +516,17 @@ void CellLocalCondensation::applyToRightHandSide(backends::GenericVector& rhs) c
             }
             const auto n = rec.z.size();
             y.resize(n);
-            read->getVectorEntries(rec.z, y);
+            for (std::size_t k = 0; k < n; ++k) {
+                if (rec.owned) {
+                    y[k] = read->getVectorEntry(rec.z[k]);
+                } else {
+                    const auto it = ghost.find(rec.z[k]);
+                    FE_THROW_IF(it == ghost.end(), InvalidStateException,
+                                "CellLocalCondensation: no value of the ghost cell-local DOF " +
+                                    std::to_string(rec.z[k]));
+                    y[k] = it->second;
+                }
+            }
             solve(rec, y);
             auto& shift = shifts[r];
             shift.assign(rec.x_rows.size(), Real(0.0));

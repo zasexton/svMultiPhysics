@@ -52,6 +52,7 @@
 
 #include "Assembly/GlobalSystemView.h"
 #include "Core/Types.h"
+#include "Systems/SystemCollectives.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -101,6 +102,17 @@ public:
 
     [[nodiscard]] std::span<const FieldId> fields() const noexcept { return fields_; }
 
+    /**
+     * @brief Plan the exchange of the cell-local values of ghost cells
+     *
+     * The right-hand side needs r_z of every factored cell, ghost cells
+     * included, and a backend overlap does not hold the cell-local rows of
+     * ghost cells.  Each rank requests the cell-local DOFs of its ghost cells
+     * from their owners (@p owner_of) once; applyToRightHandSide() then
+     * exchanges their values point to point.  Collective on @p comm.
+     */
+    void planGhostExchange(const CollectiveCommunicator& comm, const std::function<int(GlobalIndex)>& owner_of);
+
     /// Whether @p dof (global) belongs to a cell-local field.
     [[nodiscard]] bool isCondensedDof(GlobalIndex dof) const noexcept
     {
@@ -134,8 +146,8 @@ public:
      *
      * On entry @p rhs holds the residual r of the solve (constrained rows as
      * the solver set them); on exit its x rows hold r_x - J_xz H^-1 r_z and its
-     * owned z rows zero.  r_z of a ghost cell is read through the ghosted
-     * read view.  Collective (ghost updates, vector assembly phases).
+     * owned z rows zero.  r_z of a ghost cell comes from its owner through the
+     * planned exchange.  Collective (exchange, vector assembly phases).
      */
     void applyToRightHandSide(backends::GenericVector& rhs) const;
 
@@ -197,6 +209,13 @@ private:
     std::vector<Record> records_{};
     std::unordered_map<GlobalIndex, Slot> slots_{};
     std::vector<GlobalIndex> owned_dofs_{};
+    // Ghost exchange: what this rank sends to and receives from each rank.
+    CollectiveCommunicator comm_{};
+    std::vector<int> send_counts_{}, send_displs_{}, recv_counts_{}, recv_displs_{};
+    std::vector<GlobalIndex> send_dofs_{};   ///< owned cell-local DOFs other ranks hold on ghost cells
+    std::vector<GlobalIndex> recv_dofs_{};   ///< cell-local DOFs of this rank's ghost cells, in receive order
+    [[nodiscard]] std::unordered_map<GlobalIndex, Real>
+    exchangeGhostValues(const std::function<Real(GlobalIndex)>& owned_value) const;
     bool factored_{false};
     bool capturing_matrix_{false};
     bool capturing_vector_{false};

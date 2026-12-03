@@ -9181,6 +9181,7 @@ void FESystem::buildCellLocalCondensations_()
             construction_failure = e.what();
         }
         refuseOnEveryRank(construction_failure);
+        condensation->planGhostExchange(collective, [dof_map](GlobalIndex dof) { return dof_map->getDofOwner(dof); });
         cell_local_condensations_[op] = std::move(condensation);
     }
 }
