@@ -60,13 +60,7 @@ class PlanarMaterialWordDigest {
     std::uint64_t hash_{14695981039346656037ull};
 };
 
-struct PlanarMaterialSourceId {
-    GlobalIndex parent;
-    std::uint64_t region;
-    LocalIndex simplex;
-    auto operator<=>(const PlanarMaterialSourceId&) const = default;
-    [[nodiscard]] std::string description() const;
-};
+using interfaces::PlanarMaterialSourceId;
 
 inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
 {
@@ -128,7 +122,12 @@ struct PlanarMaterialCutBuilder {
     static void appendCallerRoutedArrival(const PlanarMaterialCut& cut, const PlanarMaterialSourceId& source,
                                           std::vector<std::uint64_t>& words);
     static void validateCallerRoutedVisibility(const PlanarMaterialCut& cut, std::span<const std::uint64_t> arrivals);
+    /// Route each registered parent and numbered vertex to one checker by global ID.
+    static std::vector<std::uint64_t> callerRoutedChartWords(const PlanarMaterialCut& cut, std::span<int> counts);
+    static void validateCallerRoutedChartWords(std::span<const std::uint64_t> words);
     static std::uint64_t receivingParentDigest(const assembly::IMeshAccess& mesh, GlobalIndex cell);
+    /// The cut was built for this receiving rank and communicator size.
+    static bool matchesProducerPartition(const PlanarMaterialCut& cut, int rank, int size);
     /// Present only when the producer registered charts over all receiving owners.
     static std::optional<std::uint64_t> distributedMeshDigest(const PlanarMaterialCut& cut);
     /// One record per exact original vertex incident on a positive-area owner piece.

@@ -228,6 +228,30 @@ TEST(PlanarMaterialP1VertexTrace, SamplesOnlyTheFrozenIncidencesWhenProjectionRe
     EXPECT_EQ(samplePlanarMaterialP1Vertices(owned, cut, layout, mesh, x, 1), expected);
 }
 
+TEST(PlanarMaterialP1VertexTrace, ReportsOnlyLocallyFoldedSourcesWhenAnotherTraceIsMissing)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    for (const LocalIndex ordinal : {3u, 17u}) {
+        auto outside = patch(ordinal, {{{.25,.125,0}, {.5,.5,0}, {.25,.375,0}}});
+        PlanarTriangleCoordinates displacement{};
+        displacement[1][0] = std::ldexp(1., -55);
+        outside = outside.withVertexDisplacements(displacement);
+        const auto inside = patch(20-ordinal, {{{.0625,.0625,0}, {.125,.0625,0}, {.0625,.125,0}}});
+        const std::array sources{outside, inside};
+        const auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, sources);
+        const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh);
+        std::vector<Real> field(2*layout.numRows());
+        for (GlobalIndex i = 0; i < layout.numRows(); ++i)
+            field[2*i] = layout.key(i).vertex_global_id == 1 ? -2. : 0.;
+        const auto result = correctPlanarMaterialP1Trajectories(sources, cut, layout, mesh, field, 1., {});
+        EXPECT_EQ(result.status, PlanarMaterialCorrectionStatus::MissingTrace);
+        EXPECT_TRUE(result.trajectories.empty());
+        EXPECT_TRUE(result.folded_facet_knots.empty());
+        const std::vector<interfaces::PlanarMaterialSourceId> folded{{0, inside.source_region, inside.source_simplex}};
+        EXPECT_EQ(result.owned_folded_sources, folded);
+    }
+}
+
 TEST(PlanarMaterialP1VertexTrace, RejectsAnOutsideVertexEvenWhenItRoundsOntoTheReceivingFace)
 {
     forms::test::SingleTriangleMeshAccess mesh;
@@ -242,6 +266,7 @@ TEST(PlanarMaterialP1VertexTrace, RejectsAnOutsideVertexEvenWhenItRoundsOntoTheR
     const auto correction = correctPlanarMaterialP1Trajectories({&moved, 1}, cut, layout, mesh,
                                                                 std::vector<Real>(6), 1, {});
     EXPECT_EQ(correction.status, PlanarMaterialCorrectionStatus::MissingTrace);
+    EXPECT_TRUE(correction.owned_folded_sources.empty());
     EXPECT_TRUE(correction.trajectories.empty());
     // Changed registered inputs are still an error even on an unsupported trace.
     EXPECT_THROW((void)correctPlanarMaterialP1Trajectories({&source, 1}, cut, layout, mesh,

@@ -33,6 +33,9 @@ struct PlanarMaterialP1Correction {
     /// On a fold, exact receiving facets crossing those charts on the frozen map.
     /// Every owner can refine its original trajectories with the same stream.
     std::vector<std::uint64_t> folded_facet_knots;
+    /// Locally owned sources whose traced time map folded. Missing traces
+    /// have no entry, even when another source folded in the same proposal.
+    std::vector<interfaces::PlanarMaterialSourceId> owned_folded_sources;
 };
 
 /// Resample a planar vector field on the registered trial. Retain its original
@@ -46,5 +49,24 @@ struct PlanarMaterialP1Correction {
     std::span<const interfaces::PlanarMaterialTriangle> owned, const interfaces::PlanarMaterialCut& arriving,
     const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
     std::span<const Real> coefficients, Real elapsed, const CollectiveCommunicator& comm = {});
+
+/// Request only source identities when the caller selects its own fit on a
+/// different partition. The ordinary overload also returns folded_facet_knots.
+enum class PlanarMaterialFoldDetail { SourceIds, CrossingFacets };
+[[nodiscard]] PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
+    std::span<const interfaces::PlanarMaterialTriangle> owned, const interfaces::PlanarMaterialCut& arriving,
+    const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, const CollectiveCommunicator& comm, PlanarMaterialFoldDetail detail);
+
+/// Collect the exact receiving-facet preimages for the named sources of this
+/// frozen cut on its receiving communicator. Each publisher supplies only its
+/// local selection. Validate the registered domain and common producer epoch,
+/// including material visibility and shared receiving charts for caller-routed
+/// cuts. Their numbered vertices agree in position and every global parent
+/// has one owner with compatible halo incidences.
+/// Every rank receives the same knot stream for refinePlanarMaterialTrajectories.
+[[nodiscard]] std::vector<std::uint64_t> gatherPlanarMaterialSourceFacets(
+    const interfaces::PlanarMaterialCut& arriving, std::span<const interfaces::PlanarMaterialSourceId> owned,
+    const CollectiveCommunicator& comm);
 } // namespace svmp::FE::systems
 #endif
