@@ -21,6 +21,8 @@ namespace svmp::FE::systems
 /// positive-length shared material edge has the same exact partition on both
 /// sides, including at a rank boundary with no halo. Only owners emit sources.
 /// Distributed wet parents require globally numbered background vertices.
+/// All ranks supply one accepted producer and field epoch. Caller-routed cuts
+/// may have different visible subsets with agreeing replicas of each trajectory.
 [[nodiscard]] std::vector<interfaces::PlanarMaterialTriangle> conformingPlanarMaterialSources(
     const interfaces::PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
     const CollectiveCommunicator& comm);
