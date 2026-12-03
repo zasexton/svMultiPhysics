@@ -15628,6 +15628,7 @@ const FESystem::CondensedSparsityCache& FESystem::condensedSparsityCache_(const 
             }
             out->addEntries(row, cols);
         }
+        out->finalize();  // ghost rows are set on a finalized pattern
         const auto ghost_rows = base.getGhostRowMap();
         if (!ghost_rows.empty()) {
             std::vector<GlobalIndex> rows(ghost_rows.begin(), ghost_rows.end());
@@ -15646,7 +15647,6 @@ const FESystem::CondensedSparsityCache& FESystem::condensedSparsityCache_(const 
             }
             out->setGhostRows(std::move(rows), std::move(ptr), std::move(flat));
         }
-        out->finalize();
         cache.distributed = std::move(out);
     }
     cache.revision = sparsity_pattern_revision_;
