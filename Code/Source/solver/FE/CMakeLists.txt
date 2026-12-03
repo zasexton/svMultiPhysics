@@ -912,6 +912,7 @@ set(FE_GEOMETRY_HEADERS
     Interfaces/LevelSetInterfaceBuilder.h
     Interfaces/PlanarMaterialCut.h
     Interfaces/detail/PlanarMaterialBalanceGeometry.h
+    Interfaces/detail/PlanarMaterialSweptEdge.h
     Interfaces/detail/PlanarMaterialCutBuilder.h
     Interfaces/LevelSetInterfaceDomain.h
     Interfaces/detail/ProducerArithmeticAssessment.h
@@ -950,6 +951,7 @@ set(FE_GEOMETRY_SOURCES
     Interfaces/LevelSetInterfaceGeometryWriter.cpp
     Interfaces/LevelSetInterfaceBuilder.cpp
     Interfaces/PlanarMaterialCut.cpp
+    Interfaces/PlanarMaterialSweptContact.cpp
     Interfaces/detail/ProducerArithmeticAssessment.cpp
     Geometry/FrameAwareTransform.cpp
     Geometry/MovingFrame.cpp
@@ -2570,6 +2572,7 @@ if(FE_BUILD_TESTS)
     if(FE_ENABLE_ASSEMBLY)
         list(APPEND FE_GEOMETRY_TEST_SOURCES
             Tests/Unit/Geometry/test_PlanarMaterialCut.cpp
+            Tests/Unit/Geometry/test_PlanarMaterialSweptContact.cpp
             Tests/Unit/Geometry/test_PlanarMaterialSources.cpp
             Tests/Unit/Geometry/test_PlanarMaterialP1Layout.cpp
             Tests/Unit/Geometry/test_PlanarMaterialComponentBalance.cpp

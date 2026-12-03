@@ -5,7 +5,10 @@
 #include "Systems/PlanarMaterialTransport.h"
 #include "Systems/detail/PlanarMaterialProducerEpoch.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
+#include "Interfaces/detail/PlanarMaterialBalanceGeometry.h"
+#include "Interfaces/detail/PlanarMaterialSweptEdge.h"
 #include "Assembly/Assembler.h"
+#include "Dofs/PlanarMaterialP1Layout.h"
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #endif
@@ -14,7 +17,9 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -620,6 +625,169 @@ std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interf
         result = Builder::conformingSources(*partition, knots);
     });
     return result;
+}
+
+std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialContact(
+    std::span<const PlanarMaterialTriangle> owned, Real start, Real leg_begin, Real leg_end,
+    const CollectiveCommunicator& comm, const std::function<GlobalIndex(GlobalIndex, std::uint64_t)>& component)
+{
+    using Edge = interfaces::detail::PlanarMaterialSweptEdge;
+    using Finding = interfaces::detail::SweptContactFinding;
+    std::vector<Edge> edges;
+    collectivePreparation(comm, "prepare material boundary sweep", [&] {
+        if (!std::isfinite(start) || !std::isfinite(leg_begin) || !std::isfinite(leg_end) ||
+            leg_begin < 0 || leg_end <= leg_begin || !std::isfinite(start+leg_end))
+            throw std::invalid_argument("invalid material sweep interval");
+        for (const auto& t : owned)
+            interfaces::detail::appendPlanarMaterialSweptEdges(t, leg_end-leg_begin, edges);
+        if (component)
+            for (auto& e : edges) e.component = {std::uint64_t(component(e.source.parent, e.source.region)), 0};
+    });
+    if (comm.isParallel()) {
+        const std::array<std::uint64_t, 4> clock{std::bit_cast<std::uint64_t>(start),
+            std::bit_cast<std::uint64_t>(leg_begin), std::bit_cast<std::uint64_t>(leg_end), bool(component)};
+        if (!collectiveCanonicalWordsAgree(clock, comm,"swept material interval"))
+            throw std::invalid_argument("owners selected different material sweep clocks or component labels");
+    }
+    const auto owned_count = edges.size();
+#if FE_HAS_MPI
+    if (comm.isParallel()) {
+        using Word = std::uint64_t;
+        auto local = emptyBox();
+        std::vector<Box> peers;
+        std::optional<WireBuffer> send, recv;
+        collectivePreparation(comm, "bound owner material sweeps", [&] {
+            peers.resize(comm.size());
+            send.emplace(comm.size());
+            recv.emplace(comm.size());
+            for (const auto& e : edges)
+                for (unsigned d = 0; d < 2; ++d) {
+                    local[d] = std::min(local[d], e.bounds[d]);
+                    local[d+2] = std::max(local[d+2], e.bounds[d+2]);
+                }
+        });
+        MPI_Allgather(local.data(), 4, MPI_DOUBLE, peers.data(), 4, MPI_DOUBLE, comm.native());
+        // Each cross-owner pair is tested once, on the higher owner. Exchange
+        // only exposed edges whose Bézier hull reaches that owner's sweep.
+        collectivePreparation(comm, "route exposed material sweeps", [&] {
+            for (int r = comm.rank()+1; r < comm.size(); ++r) {
+                if (!intersects(local, peers[r])) continue;
+                const auto offset = send->words.size();
+                for (const auto& e : edges) {
+                    if (!intersects(e.bounds, peers[r])) continue;
+                    auto& words = send->words;
+                    words.insert(words.end(), {Word(e.source.parent), e.source.region, Word(e.source.simplex),
+                        e.component[0], e.component[1], std::bit_cast<Word>(e.elevation)});
+                    for (Real x : e.bounds) words.push_back(std::bit_cast<Word>(x));
+                    for (const auto& v : e.vertices)
+                        for (const auto& coefficient : v)
+                            for (const auto& x : coefficient) interfaces::detail::appendPlanarRational(words, x);
+                }
+                if (send->words.size()-offset > std::numeric_limits<int>::max())
+                    throw std::length_error("material sweep exchange exceeds MPI count range");
+                send->counts[r] = static_cast<int>(send->words.size()-offset);
+            }
+            send->allocate();
+        });
+        MPI_Alltoall(send->counts.data(), 1, MPI_INT, recv->counts.data(), 1, MPI_INT, comm.native());
+        collectivePreparation(comm,"allocate incoming material sweeps", [&]{ recv->allocate(); });
+        MPI_Alltoallv(send->words.data(), send->counts.data(), send->offsets.data(), MPI_UINT64_T,
+            recv->words.data(), recv->counts.data(), recv->offsets.data(), MPI_UINT64_T, comm.native());
+        collectivePreparation(comm,"decode incoming material sweeps", [&] {
+            std::span<const Word> words = recv->words;
+            while (!words.empty()) {
+                if (words.size()<10) throw std::invalid_argument("truncated material sweep");
+                auto& e = edges.emplace_back();
+                e.source = {GlobalIndex(words[0]), words[1], LocalIndex(words[2])};
+                e.component = {words[3], words[4]};
+                e.elevation = std::bit_cast<Real>(words[5]);
+                for (unsigned i = 0; i < 4; ++i) e.bounds[i] = std::bit_cast<Real>(words[6+i]);
+                words = words.subspan(10);
+                for (auto& v : e.vertices)
+                    for (auto& coefficient : v)
+                        for (auto& x : coefficient) x = interfaces::detail::readPlanarRational(words);
+            }
+        });
+    }
+#endif
+    std::vector<Finding> earliest;
+    const auto consider = [&](Finding f) {
+        const int cmp = earliest.empty() ? -1 : interfaces::detail::compareSweptContactTime(f, earliest.front());
+        if (cmp < 0) earliest.clear();
+        if (cmp <= 0) earliest.push_back(std::move(f));
+    };
+    std::vector<std::uint64_t> report;
+    collectivePreparation(comm,"intersect swept material boundaries", [&] {
+        std::vector<std::size_t> order(edges.size());
+        std::iota(order.begin(), order.end(), 0);
+        // Sweep the axis with the smaller typical fractional edge width.
+        std::array<long double, 2> width{}, extent{};
+        for (unsigned d = 0; d < 2; ++d) {
+            Real lo = std::numeric_limits<Real>::infinity(), hi = -lo;
+            for (const auto& e : edges) {
+                lo = std::min(lo, e.bounds[d]); hi = std::max(hi, e.bounds[2+d]);
+                width[d] += static_cast<long double>(e.bounds[2+d])-e.bounds[d];
+            }
+            extent[d] = static_cast<long double>(hi)-lo;
+        }
+        const unsigned d = width[1]*extent[0] < width[0]*extent[1] ? 1 : 0;
+        std::sort(order.begin(), order.end(), [&](auto a, auto b) {return edges[a].bounds[d]<edges[b].bounds[d]; });
+        for (auto i = order.begin(); i != order.end(); ++i) {
+            const auto& a = edges[*i];
+            for (auto j = std::next(i); j != order.end() && edges[*j].bounds[d] <= a.bounds[d+2]; ++j) {
+                if (*i >= owned_count && *j >= owned_count) continue;
+                if (const auto e = interfaces::detail::firstPlanarMaterialEdgeContact(
+                        a, edges[*j], start, leg_begin, leg_end)) consider(*e);
+            }
+        }
+        if (comm.isParallel())
+            for (const auto& f : earliest) interfaces::detail::appendSweptContact(report, f);
+    });
+    if (comm.isParallel()) {
+        const auto reports = collectiveGatherWords(report, comm,"first material contact");
+        collectivePreparation(comm,"reconcile simultaneous material contacts", [&] {
+            earliest.clear();
+            std::span<const std::uint64_t> words = reports;
+            while (!words.empty()) consider(interfaces::detail::readSweptContact(words));
+        });
+    }
+    std::optional<interfaces::PlanarMaterialContact> result;
+    collectivePreparation(comm,"resolve material contact incidences", [&] {
+        if (!earliest.empty()) result = interfaces::detail::resolveSimultaneousContacts(earliest);
+    });
+    return result;
+}
+
+bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact& contact,
+    const interfaces::PlanarMaterialCut& cut, const dofs::PlanarMaterialP1Layout& layout,
+    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm)
+{
+    std::vector<std::uint64_t> local;
+    collectivePreparation(comm, "trace contacting source charts to receiving fields", [&] {
+        const auto components = layout.componentRows();
+        std::set<std::pair<std::size_t, GlobalIndex>> seen;
+        for (const auto& overlap : cut.overlaps) {
+            const interfaces::PlanarMaterialSourceId id{overlap.source_parent_global_id, overlap.source_region,
+                                                       overlap.source_simplex};
+            for (std::size_t i = 0; i < 2; ++i) {
+                if (id != contact.sources[i]) continue;
+                const auto& rows = layout.volumeRows(mesh.getCellGlobalId(overlap.target_parent), overlap.target_region);
+                seen.emplace(i, components.at(rows[0]));
+            }
+        }
+        for (const auto& [i, component] : seen) local.insert(local.end(), {i, std::uint64_t(component)});
+    });
+    const auto words = collectiveGatherWords(local, comm,"verify material contact in the receiving support");
+    bool joined = false;
+    collectivePreparation(comm, "match incoming contact supports", [&] {
+        std::map<std::uint64_t, unsigned> sources;
+        for (std::size_t i = 0; i < words.size(); i += 2) {
+            auto& mask = sources[words[i+1]];
+            mask |= 1u << words[i];
+            joined |= mask == 3u;
+        }
+    });
+    return joined;
 }
 
 interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutInterfaceDomainRequest request,

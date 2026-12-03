@@ -11,6 +11,7 @@
 #include <compare>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,16 @@ struct PlanarMaterialSourceId {
     LocalIndex simplex;
     auto operator<=>(const PlanarMaterialSourceId&) const = default;
     [[nodiscard]] std::string description() const;
+};
+
+/// First change at an exposed material boundary. The clock and physical step
+/// duration enclosures each contain either one exact Real or adjacent Reals.
+/// A point followed by interpenetration has no positive span at its onset.
+struct PlanarMaterialContact {
+    std::array<Real, 2> time, step_elapsed;
+    bool positive_span, at_leg_end;
+    std::array<PlanarMaterialSourceId, 2> sources;
+    std::array<Real, 4> bounds; // common swept xy bounding box
 };
 
 /// One affine trajectory of a material triangle. The three arrays use the

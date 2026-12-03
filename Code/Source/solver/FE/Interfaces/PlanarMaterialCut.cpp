@@ -4,6 +4,7 @@
 
 #include "Interfaces/detail/PlanarMaterialBalanceGeometry.h"
 #include "Interfaces/detail/PlanarMaterialBoundaryPoint.h"
+#include "Interfaces/detail/PlanarMaterialSweptEdge.h"
 
 #include "Assembly/Assembler.h"
 #if SVMP_FE_WITH_MESH
@@ -2701,6 +2702,41 @@ std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
             box[2 + d] = std::max(box[2 + d], hi);
         }
     return box;
+}
+
+void detail::appendPlanarMaterialSweptEdges(const PlanarMaterialTriangle& t, Real elapsed,
+                                            std::vector<PlanarMaterialSweptEdge>& edges)
+{
+    if (std::ranges::none_of(t.interface_edges, [](auto id) { return id != 0; })) return;
+    auto xi = exactTriangle(t.source_coordinates), old = exactTriangle(t.departure), end = exactTriangle(t.arrival);
+    const auto motion = restoreChart(t, xi, old, end);
+    if (motion && motion->elapsed != elapsed)
+        throw std::invalid_argument("material sweep duration differs from the recorded trajectory");
+    std::array<PlanarVertexPath, 3> paths;
+    for (unsigned j = 0; j < 3; ++j) {
+        const auto k = motion ? motion->k[j] : Vertex{};
+        paths[j] = {{{old[j].x, old[j].y}, {end[j].x - old[j].x - k.x, end[j].y - old[j].y - k.y},
+                     {k.x, k.y}}};
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!t.interface_edges[i]) continue;
+        auto& e = edges.emplace_back(PlanarMaterialSweptEdge{{t.source_parent_global_id, t.source_region,
+            t.source_simplex}, {std::uint64_t(t.source_parent_global_id), t.source_region}, t.departure[i][2], {paths[i], paths[(i+1)%3]}, {}});
+        // A quadratic Bézier curve stays in its control hull at every time.
+        for (unsigned d = 0; d < 2; ++d) {
+            Rational lo = e.vertices[0][0][d], hi = lo;
+            for (const auto& path : e.vertices) {
+                for (const Rational& x : std::array<Rational,3>{path[0][d], path[0][d] + path[1][d]/2,
+                        path[0][d] + path[1][d] + path[2][d]}) {
+                    lo = std::min(lo, x);
+                    hi = std::max(hi, x);
+                }
+            }
+            constexpr auto inf = std::numeric_limits<Real>::infinity();
+            e.bounds[d] = std::nextafter(Real(lo), -inf);
+            e.bounds[d+2] = std::nextafter(Real(hi), inf);
+        }
+    }
 }
 
 void PlanarMaterialTriangle::validate() const
