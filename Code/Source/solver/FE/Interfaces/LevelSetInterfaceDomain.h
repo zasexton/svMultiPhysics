@@ -25,6 +25,7 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <optional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -532,6 +533,10 @@ struct CutInterfaceReferenceSimplex {
     Real measure_scale{1.0};
     /// Same exact incidence as CutInterfaceVertex, for each live vertex.
     std::array<std::uint8_t, 4> parent_facet_masks{};
+    /// Positive affine Triangle3 determinant rounded from the producer's exact
+    /// reference geometry. Such a region emits one pinned triangle rule per
+    /// simplex, in decomposition order. Rounded vertices alone can coincide.
+    std::optional<Real> reference_jacobian{};
 };
 
 // Producer observation, not derivative availability. Stage one never emits
