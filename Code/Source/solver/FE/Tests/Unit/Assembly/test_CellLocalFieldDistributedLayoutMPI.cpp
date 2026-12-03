@@ -557,8 +557,11 @@ double maxOverRanks(double v, bool partitioned)
     return out;
 }
 
+/// With @p forced_ptc the Newton solves run pseudo-transient continuation from
+/// the first iteration (gamma 1, updated by the residual ratio) and the run
+/// records the accepted state after every step.
 Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_loop, bool condensed = false,
-              int cells = 6, FE::testing::LoopCost* cost = nullptr)
+              int cells = 6, FE::testing::LoopCost* cost = nullptr, bool forced_ptc = false)
 {
     Run out;
     auto mesh = buildMesh(squareTri3(cells), partitioned);
@@ -621,10 +624,20 @@ Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_lo
     loop.newton.residual_op = loop.newton.jacobian_op = "op";
     loop.newton.abs_tolerance = 1e-11;
     loop.newton.rel_tolerance = 1e-10;
+    if (forced_ptc) {
+        loop.newton.pseudo_transient.enabled = true;
+        loop.newton.pseudo_transient.activate_on_linear_failure = false;
+        loop.newton.pseudo_transient.gamma_initial = 1.0;
+    }
     ts::TimeLoopCallbacks callbacks;
     int iterations = 0;
     callbacks.on_nonlinear_done = [&](const ts::TimeHistory&, const ts::NewtonReport& r) { iterations = r.iterations; };
-    callbacks.on_step_accepted = [&](const ts::TimeHistory&) { out.newton.push_back(iterations); };
+    callbacks.on_step_accepted = [&](const ts::TimeHistory&) {
+        out.newton.push_back(iterations);
+        if (forced_ptc) {
+            out.fields["step " + std::to_string(out.newton.size())] = readKeyed(history.u(), keys, partitioned);
+        }
+    };
     callbacks.on_step_rejected = [&](const ts::TimeHistory&, ts::StepRejectReason, const ts::NewtonReport&) {
         ++out.rejected;
     };
@@ -697,6 +710,23 @@ TEST(CellLocalFieldDistributedLayoutMPI, CondensedSaddlePointClosureDoesNotDepen
         runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true, /*condensed=*/true);
     expectSameRun(distributed, serial, 1e-10, "condensed saddle GA vs serial monolithic");
     expectSameRun(serial_condensed, serial, 1e-10, "serial condensed saddle GA vs serial monolithic");
+}
+
+// Pseudo-transient continuation forced on (gamma from the first iteration):
+// the condensed solve on the distributed layout shifts the cell-local rows
+// inside their blocks (the shifts of rows another rank owns fetched, the
+// Schur differences routed to the owners) and gives the serial monolithic
+// run with the same continuation, step by step.
+TEST(CellLocalFieldDistributedLayoutMPI, CondensedPseudoTransientContinuationDoesNotDependOnTheRankCount)
+{
+    const auto distributed = runSaddle(/*partitioned=*/true, setupOptions(true), /*time_loop=*/true,
+                                       /*condensed=*/true, 6, nullptr, /*forced_ptc=*/true);
+    const auto serial = runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true,
+                                  /*condensed=*/false, 6, nullptr, /*forced_ptc=*/true);
+    const auto plain = runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true);
+    ASSERT_TRUE(plain.success) << plain.message;
+    EXPECT_NE(serial.newton, plain.newton) << "the continuation is not active";
+    expectSameRun(distributed, serial, 1e-10, "condensed PTC vs serial monolithic PTC");
 }
 
 // The cost of the production path, condensed against monolithic: the
