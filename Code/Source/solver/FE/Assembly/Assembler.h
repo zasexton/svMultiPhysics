@@ -635,6 +635,16 @@ public:
     /// Iterate over all interior faces
     virtual void forEachInteriorFace(
         std::function<void(GlobalIndex, GlobalIndex, GlobalIndex)> callback) const = 0;
+
+    /// A distributed parent chart can be identified before all stored faces are numbered.
+    [[nodiscard]] virtual bool globalCellIdsAvailable() const { return globalEntityIdsAvailable(); }
+
+    /// Assigned global identity of a stored boundary face, when available.
+    [[nodiscard]] virtual std::optional<GlobalIndex> assignedFaceGlobalId(GlobalIndex face) const
+    {
+        if (globalEntityIdsAvailable()) return getBoundaryFaceGlobalId(face);
+        return std::nullopt;
+    }
 };
 
 /**

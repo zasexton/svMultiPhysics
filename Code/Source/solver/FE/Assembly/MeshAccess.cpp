@@ -360,6 +360,14 @@ std::uint64_t MeshAccess::coordinateConfigurationKey() const {
 }
 
 bool MeshAccess::globalEntityIdsAvailable() const {
+    return globalIdsAvailable(true);
+}
+
+bool MeshAccess::globalCellIdsAvailable() const {
+    return globalIdsAvailable(false);
+}
+
+bool MeshAccess::globalIdsAvailable(bool include_faces) const {
     const auto& cells = mesh_.cell_gids();
     const auto& faces = mesh_.face_gids();
     const auto revisions = mesh_.revision_state();
@@ -377,21 +385,14 @@ bool MeshAccess::globalEntityIdsAvailable() const {
         cache.face_ids == static_cast<const void*>(faces.data()) &&
         cache.cell_id_count == cells.size() &&
         cache.face_id_count == faces.size()) {
-        return cache.available;
+        return include_faces ? cache.available : cache.cells_available;
     }
 
-    const bool available =
-        cells.size() == n_cells &&
-        faces.size() == n_faces &&
-        std::all_of(cells.begin(), cells.end(), [](const auto id) {
-            return id != svmp::INVALID_GID;
-        }) &&
-        std::all_of(faces.begin(), faces.end(), [](const auto id) {
-            return id != svmp::INVALID_GID;
-        });
-
+    cache.cells_available = cells.size() == n_cells &&
+        std::find(cells.begin(), cells.end(), svmp::INVALID_GID) == cells.end();
+    cache.available = cache.cells_available && faces.size() == n_faces &&
+        std::find(faces.begin(), faces.end(), svmp::INVALID_GID) == faces.end();
     cache.valid = true;
-    cache.available = available;
     cache.topology_revision = revisions.topology;
     cache.numbering_revision = revisions.numbering;
     cache.ownership_revision = revisions.ownership;
@@ -401,7 +402,15 @@ bool MeshAccess::globalEntityIdsAvailable() const {
     cache.face_ids = static_cast<const void*>(faces.data());
     cache.cell_id_count = cells.size();
     cache.face_id_count = faces.size();
-    return available;
+    return include_faces ? cache.available : cache.cells_available;
+}
+
+std::optional<GlobalIndex> MeshAccess::assignedFaceGlobalId(GlobalIndex face) const {
+    if (face < 0 || static_cast<std::size_t>(face) >= mesh_.n_faces())
+        throw std::out_of_range("MeshAccess face is out of range");
+    const auto id = mesh_.base().assigned_face_gid(static_cast<std::size_t>(face));
+    if (id == svmp::INVALID_GID) return std::nullopt;
+    return static_cast<GlobalIndex>(id);
 }
 
 std::optional<GlobalIndex> MeshAccess::assignedVertexGlobalId(GlobalIndex vertex) const {

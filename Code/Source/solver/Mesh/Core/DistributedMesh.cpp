@@ -260,61 +260,41 @@ namespace {
     }
 
     void ensure_canonical_face_gids(svmp::MeshBase& mesh) {
-        // In serial, MeshBase assigns face GIDs as local iota. In MPI builds we need face
-        // IDs that are consistent across ranks so shared-face detection and ghost exchange
-        // patterns are meaningful.
-        const auto& current = mesh.face_gids();
-        if (current.empty()) return;
-        if (!gids_are_local_iota(current)) return;
+        // Replace only topology-generated ordinals. Supplied IDs may have the
+        // same values, even for a whole table explicitly numbered from zero.
+        const auto local_count = mesh.local_face_gid_count();
+        if (local_count == 0) return;
 
         const auto& vertex_gids = mesh.vertex_gids();
         if (vertex_gids.size() != mesh.n_vertices()) return;
 
-        std::vector<svmp::gid_t> new_face_gids(mesh.n_faces(), svmp::INVALID_GID);
-        std::unordered_map<svmp::gid_t, std::vector<svmp::gid_t>> seen;
-        seen.reserve(mesh.n_faces() * 2);
+        auto new_face_gids = mesh.face_gids();
+        std::unordered_set<svmp::gid_t> seen(new_face_gids.begin() + local_count, new_face_gids.end());
+        seen.reserve(mesh.n_faces());
 
-        for (svmp::index_t f = 0; f < static_cast<svmp::index_t>(mesh.n_faces()); ++f) {
+        for (size_t f = 0; f < local_count; ++f) {
             auto [verts, nverts] = mesh.face_vertices_span(f);
-            if (!verts || nverts == 0) continue;
+            if (!verts || nverts == 0) return;
 
             std::vector<svmp::gid_t> face_vertices;
             face_vertices.reserve(nverts);
-
-            bool valid = true;
             for (size_t i = 0; i < nverts; ++i) {
                 const auto v = verts[i];
-                if (v < 0 || static_cast<size_t>(v) >= vertex_gids.size()) {
-                    valid = false;
-                    break;
-                }
+                if (v < 0 || static_cast<size_t>(v) >= vertex_gids.size()) return;
                 const auto gid = vertex_gids[static_cast<size_t>(v)];
-                if (gid == svmp::INVALID_GID) {
-                    valid = false;
-                    break;
-                }
+                if (gid == svmp::INVALID_GID) return;
                 face_vertices.push_back(gid);
             }
 
-            if (!valid) continue;
             std::sort(face_vertices.begin(), face_vertices.end());
-            face_vertices.erase(std::unique(face_vertices.begin(), face_vertices.end()),
-                                face_vertices.end());
-
-            const svmp::gid_t gid = stable_gid_from_sorted_vertex_gids(face_vertices);
-            const auto [it, inserted] = seen.emplace(gid, face_vertices);
-            if (!inserted) {
-                // Either the mesh contains duplicate faces or we hit a hash collision.
+            face_vertices.erase(std::unique(face_vertices.begin(), face_vertices.end()), face_vertices.end());
+            const auto gid = stable_gid_from_sorted_vertex_gids(face_vertices);
+            if (!seen.insert(gid).second)
                 throw std::runtime_error("DistributedMesh: canonical face GID collision detected");
-            }
-            new_face_gids[static_cast<size_t>(f)] = gid;
+            new_face_gids[f] = gid;
         }
 
-        // Only update if we successfully assigned all GIDs.
-        for (const auto gid : new_face_gids) {
-            if (gid == svmp::INVALID_GID) return;
-        }
-
+        // Publish only after all local ordinals could be replaced.
         mesh.set_face_gids(std::move(new_face_gids));
     }
 
@@ -9275,23 +9255,23 @@ void DistributedMesh::rebuild_exchange_patterns_() {
         [&](const std::vector<Ownership>& ownership,
             const std::vector<rank_t>& owner_rank,
             const std::vector<gid_t>& gids,
-            const auto& global_to_local) -> ExchangePattern {
+            const auto& global_to_local, size_t first_global = 0) -> ExchangePattern {
             ExchangePattern pattern;
 
             // Build "request" lists: for each owner rank, send the GIDs we need values for.
             std::vector<std::vector<gid_t>> request_gids(static_cast<size_t>(world_size_));
             std::vector<std::vector<index_t>> recv_lists(static_cast<size_t>(world_size_));
 
-            for (index_t i = 0; i < static_cast<index_t>(ownership.size()); ++i) {
-                if (ownership[static_cast<size_t>(i)] == Ownership::Owned) {
+            for (size_t i = first_global; i < ownership.size() && i < gids.size(); ++i) {
+                if (ownership[i] == Ownership::Owned || gids[i] == INVALID_GID) {
                     continue;
                 }
-                const rank_t owner = owner_rank[static_cast<size_t>(i)];
+                const rank_t owner = owner_rank[i];
                 if (owner < 0 || owner == my_rank_ || owner >= world_size_) {
                     continue;
                 }
-                request_gids[static_cast<size_t>(owner)].push_back(gids[static_cast<size_t>(i)]);
-                recv_lists[static_cast<size_t>(owner)].push_back(i);
+                request_gids[static_cast<size_t>(owner)].push_back(gids[i]);
+                recv_lists[static_cast<size_t>(owner)].push_back(static_cast<index_t>(i));
             }
 
             // Exchange request GIDs using MPI_Alltoallv (bytes).
@@ -9378,7 +9358,8 @@ void DistributedMesh::rebuild_exchange_patterns_() {
             face_owner_,
             face_owner_rank_,
             local_mesh_->face_gids(),
-            [&](gid_t gid) { return local_mesh_->global_to_local_face(gid); });
+            [&](gid_t gid) { return local_mesh_->global_to_local_face(gid); },
+            local_mesh_->local_face_gid_count());
 
     edge_exchange_ =
         build_request_response_pattern(
@@ -9636,7 +9617,8 @@ void DistributedMesh::gather_shared_entities() {
     }
 
     // Add faces (if available)
-    for (index_t f = 0; f < static_cast<index_t>(face_gids.size()); ++f) {
+    for (index_t f = static_cast<index_t>(local_mesh_->local_face_gid_count());
+         f < static_cast<index_t>(face_gids.size()); ++f) {
         gid_t gid = face_gids[f];
         if (gid >= 0) {  // Valid GID
             rank_t home = gid_home_rank(gid, EntityKind::Face);
@@ -9842,7 +9824,8 @@ void DistributedMesh::gather_shared_entities() {
     for (index_t c = 0; c < static_cast<index_t>(cell_gids.size()); ++c) {
         cell_gid_to_local[cell_gids[c]] = c;
     }
-    for (index_t f = 0; f < static_cast<index_t>(face_gids.size()); ++f) {
+    for (index_t f = static_cast<index_t>(local_mesh_->local_face_gid_count());
+         f < static_cast<index_t>(face_gids.size()); ++f) {
         face_gid_to_local[face_gids[f]] = f;
     }
     for (index_t e = 0; e < static_cast<index_t>(edge_gids.size()); ++e) {

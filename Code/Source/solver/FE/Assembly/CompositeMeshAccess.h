@@ -91,6 +91,8 @@ public:
     [[nodiscard]] std::uint64_t coordinateConfigurationKey() const override;
     [[nodiscard]] bool cellIdsAreDense() const override { return true; }
     [[nodiscard]] bool globalEntityIdsAvailable() const override;
+    [[nodiscard]] bool globalCellIdsAvailable() const override;
+    [[nodiscard]] std::optional<GlobalIndex> assignedFaceGlobalId(GlobalIndex face) const override;
     [[nodiscard]] GlobalIndex getCellGlobalId(GlobalIndex cell_id) const override;
     [[nodiscard]] GlobalIndex getBoundaryFaceGlobalId(GlobalIndex face_id) const override;
     [[nodiscard]] int parallelRank() const override;

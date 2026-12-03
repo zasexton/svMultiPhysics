@@ -68,6 +68,8 @@ public:
     [[nodiscard]] std::uint64_t coordinateConfigurationKey() const override;
     [[nodiscard]] bool cellIdsAreDense() const override { return true; }
     [[nodiscard]] bool globalEntityIdsAvailable() const override;
+    [[nodiscard]] bool globalCellIdsAvailable() const override;
+    [[nodiscard]] std::optional<GlobalIndex> assignedFaceGlobalId(GlobalIndex face) const override;
     /// Explicit global ID of a valid local vertex, when the mesh carries one.
     [[nodiscard]] std::optional<GlobalIndex> assignedVertexGlobalId(GlobalIndex vertex) const;
     [[nodiscard]] GlobalIndex vertexGlobalId(GlobalIndex vertex) const;
@@ -130,6 +132,7 @@ private:
         std::mutex mutex{};
         bool valid{false};
         bool available{false};
+        bool cells_available{false};
         std::uint64_t topology_revision{0};
         std::uint64_t numbering_revision{0};
         std::uint64_t ownership_revision{0};
@@ -146,6 +149,7 @@ private:
     };
     mutable GlobalEntityIdCache global_entity_id_cache_{};
 
+    [[nodiscard]] bool globalIdsAvailable(bool include_faces) const;
     void ensureCellToFace() const;
 };
 

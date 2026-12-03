@@ -324,6 +324,24 @@ public:
     {
     }
 
+    [[nodiscard]] bool globalEntityIdsAvailable() const override { return base_->globalEntityIdsAvailable(); }
+    [[nodiscard]] bool globalCellIdsAvailable() const override { return base_->globalCellIdsAvailable(); }
+    [[nodiscard]] std::optional<GlobalIndex> assignedFaceGlobalId(GlobalIndex face) const override
+    {
+        return base_->assignedFaceGlobalId(face);
+    }
+    [[nodiscard]] GlobalIndex getCellGlobalId(GlobalIndex cell) const override { return base_->getCellGlobalId(cell); }
+    [[nodiscard]] GlobalIndex getBoundaryFaceGlobalId(GlobalIndex face) const override
+    {
+        return base_->getBoundaryFaceGlobalId(face);
+    }
+    [[nodiscard]] int parallelRank() const override { return base_->parallelRank(); }
+    [[nodiscard]] int parallelSize() const override { return base_->parallelSize(); }
+    [[nodiscard]] int getCellOwnerRank(GlobalIndex cell) const override { return base_->getCellOwnerRank(cell); }
+    [[nodiscard]] int getBoundaryFaceOwnerRank(GlobalIndex face, GlobalIndex cell) const override
+    {
+        return base_->getBoundaryFaceOwnerRank(face, cell);
+    }
     [[nodiscard]] GlobalIndex numCells() const override { return static_cast<GlobalIndex>(cell_ids_.size()); }
     [[nodiscard]] GlobalIndex numOwnedCells() const override { return static_cast<GlobalIndex>(cell_ids_.size()); }
     [[nodiscard]] GlobalIndex numVertices() const override { return base_->numVertices(); }

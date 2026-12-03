@@ -256,6 +256,14 @@ public:
   const std::vector<gid_t>& vertex_gids() const noexcept { return vertex_gid_; }
   const std::vector<gid_t>& cell_gids() const noexcept { return cell_gid_; }
   const std::vector<gid_t>& face_gids() const noexcept { return face_gid_; }
+  // Rebuilding face topology initializes a prefix with rank-local ordinals.
+  // Incremental faces carry their supplied ID; replacing the ID table assigns every entry.
+  size_t local_face_gid_count() const noexcept {
+    return face_gid_.empty() ? 0 : local_face_gid_count_;
+  }
+  gid_t assigned_face_gid(size_t f) const noexcept {
+    return f >= local_face_gid_count_ && f < face_gid_.size() ? face_gid_[f] : INVALID_GID;
+  }
   const std::vector<gid_t>& edge_gids() const noexcept { return edge_gid_; }
 
   void set_vertex_gids(std::vector<gid_t> gids);
@@ -434,6 +442,7 @@ private:
   std::vector<index_t> face2vertex_;
   std::vector<std::array<index_t,2>> face2cell_;
   MeshCodim1StorageMode codim1_storage_mode_{MeshCodim1StorageMode::None};
+  std::uint32_t local_face_gid_count_{0};
   // Optional cell->face adjacency (parallel arrays).
   std::vector<offset_t> cell2face_offsets_;
   std::vector<index_t> cell2face_;
