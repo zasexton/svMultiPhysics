@@ -77,9 +77,10 @@ namespace backends {
     [[nodiscard]] virtual MPI_Comm vectorCommunicator() const { return MPI_COMM_SELF; }
 #endif
 
-    /// Qualify the native allocation and halo on the caller's known communicator
-    /// before using a factory selected independently on each rank.
-    void requireCompatibleVectorCreation(GlobalIndex size, const systems::CollectiveCommunicator& comm) const;
+    /// Qualify the native allocation and halo on the caller's known communicator.
+    /// Allocate with the returned factory so every slot uses the certified plan.
+    [[nodiscard]] const BackendFactory&
+    requireCompatibleVectorCreation(GlobalIndex size, const systems::CollectiveCommunicator& comm) const;
 
 #if defined(FE_HAS_MPI) && FE_HAS_MPI
 protected:
@@ -87,6 +88,15 @@ protected:
     /// setup. The identifier belongs to the context's lifetime, including reuse.
     static void registerVectorCommunicator(MPI_Comm comm);
 #endif
+};
+
+/// A wrapper can delegate collective vector allocation to an existing factory.
+/// This lookup is local and performs no communication. The returned factory
+/// must outlive qualification and subsequent vector allocation.
+class VectorAllocationDelegate {
+public:
+    virtual ~VectorAllocationDelegate() = default;
+    [[nodiscard]] virtual const BackendFactory& vectorAllocationFactory() const noexcept = 0;
 };
 
 } // namespace backends

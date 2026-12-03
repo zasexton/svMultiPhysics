@@ -10,9 +10,11 @@
 #include "Core/FEException.h"
 #include "Systems/SystemCollectives.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <new>
+#include <vector>
 
 #include "Backends/Interfaces/BackendKind.h"
 
@@ -99,13 +101,24 @@ void BackendFactory::registerVectorCommunicator(MPI_Comm context)
 }
 #endif
 
-void BackendFactory::requireCompatibleVectorCreation(GlobalIndex size, const systems::CollectiveCommunicator& comm) const
+const BackendFactory& BackendFactory::requireCompatibleVectorCreation(
+    GlobalIndex size, const systems::CollectiveCommunicator& comm) const
 {
-    const auto* fsils = dynamic_cast<const FsilsFactory*>(this);
-    const auto* layout = fsils ? fsils->vectorLayout() : nullptr;
+    const BackendFactory* allocator = this;
+    const FsilsFactory* fsils = nullptr;
     std::array<std::uint64_t, 4> identity{};
     std::exception_ptr failure;
     try {
+        // Resolve locally before any rank can enter a backend collective.
+        std::vector<const BackendFactory*> path;
+        while (const auto* delegate = dynamic_cast<const VectorAllocationDelegate*>(allocator)) {
+            FE_THROW_IF(std::find(path.begin(), path.end(), allocator) != path.end(), InvalidArgumentException,
+                        "Cyclic backend vector allocation delegation");
+            path.push_back(allocator);
+            allocator = &delegate->vectorAllocationFactory();
+        }
+        fsils = dynamic_cast<const FsilsFactory*>(allocator);
+        const auto* layout = fsils ? fsils->vectorLayout() : nullptr;
         bool fixed_context = false;
         std::uint64_t allocation = 0, context = 0;
         if (fsils) {
@@ -117,27 +130,31 @@ void BackendFactory::requireCompatibleVectorCreation(GlobalIndex size, const sys
             }
         }
 #if defined(FE_HAS_PETSC) && FE_HAS_PETSC
-        if (const auto* petsc = dynamic_cast<const PetscFactory*>(this)) {
+        if (const auto* petsc = dynamic_cast<const PetscFactory*>(allocator)) {
             fixed_context = true;
             allocation = petsc->createsGhostedVector(size);
         }
 #endif
 #if defined(FE_HAS_TRILINOS) && FE_HAS_TRILINOS
-        if (const auto* trilinos = dynamic_cast<const TrilinosFactory*>(this)) {
+        if (const auto* trilinos = dynamic_cast<const TrilinosFactory*>(allocator)) {
             fixed_context = true;
             allocation = trilinos->createsGhostedVector(size);
         }
 #endif
+        // The native distributed factories above own concrete allocation plans.
+        // A kind or communicator reported by an opaque factory cannot certify one.
+        FE_THROW_IF(comm.isParallel() && !fsils && !fixed_context, InvalidArgumentException,
+                    "Distributed vector creation requires a qualified native allocator or an explicit delegate");
 #if FE_HAS_MPI
         int initialized = 0, finalized = 0;
         MPI_Initialized(&initialized);
         if (initialized) MPI_Finalized(&finalized);
         if (initialized && !finalized) {
-            const auto native = layout ? layout->lhs.commu.comm : vectorCommunicator();
+            const auto native = layout ? layout->lhs.commu.comm : allocator->vectorCommunicator();
             context = vectorContext(native, comm, fixed_context);
         }
 #endif
-        identity = {static_cast<std::uint64_t>(backendKind()), fsils || fixed_context, allocation, context};
+        identity = {static_cast<std::uint64_t>(allocator->backendKind()), fsils || fixed_context, allocation, context};
     } catch (...) {
         failure = std::current_exception();
     }
@@ -145,6 +162,7 @@ void BackendFactory::requireCompatibleVectorCreation(GlobalIndex size, const sys
     if (!systems::collectiveCanonicalWordsAgree(identity, comm, "backend vector creation"))
         FE_THROW(InvalidArgumentException, "Backend vector allocation, halo width or communication context differs across ranks");
     if (comm.isParallel() && fsils) fsils->requireCompatibleVectorHalo(comm);
+    return *allocator;
 }
 
 std::unique_ptr<GenericMatrix>

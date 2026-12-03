@@ -833,11 +833,11 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
         validatePacketClock(step, time, dt, previous, intervals);
         values.resize(packet.rows.size());
     });
-    factory.requireCompatibleVectorCreation(static_cast<GlobalIndex>(packet.rows.size()), comm);
+    const auto size = static_cast<GlobalIndex>(packet.rows.size());
+    const auto& allocator = factory.requireCompatibleVectorCreation(size, comm);
     timestepping::TimeHistory history;
     collectivelyPrepare(comm, "allocate native flow restart vectors", [&] {
-        history = timestepping::TimeHistory::allocate(factory, static_cast<GlobalIndex>(packet.rows.size()),
-                                                       static_cast<int>(intervals.size()), rates);
+        history = timestepping::TimeHistory::allocate(allocator, size, static_cast<int>(intervals.size()), rates);
         history.setStepIndex(step);
         history.setTime(time);
         history.setDt(dt);

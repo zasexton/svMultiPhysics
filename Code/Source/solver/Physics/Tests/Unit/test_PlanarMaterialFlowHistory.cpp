@@ -624,6 +624,52 @@ void checkPacket(const Flow& flow, const Layout& layout, ts::TimeHistory& histor
     }
 }
 
+class OpaqueVectorFactory : public backends::BackendFactory {
+public:
+    OpaqueVectorFactory(const BackendFactory& wrapped, backends::BackendKind label)
+        : wrapped_(wrapped), label_(label) {}
+    using BackendFactory::createMatrix;
+    using BackendFactory::createVector;
+    backends::BackendKind backendKind() const noexcept override { return label_; }
+#if FE_HAS_MPI
+    MPI_Comm vectorCommunicator() const override { return wrapped_.vectorCommunicator(); }
+#endif
+    std::unique_ptr<backends::GenericMatrix> createMatrix(const sparsity::SparsityPattern& pattern) const override
+    {
+        return wrapped_.createMatrix(pattern);
+    }
+    std::unique_ptr<backends::GenericVector> createVector(GlobalIndex n) const override
+    {
+        ++allocations;
+        return wrapped_.createVector(n);
+    }
+    std::unique_ptr<backends::LinearSolver> createLinearSolver(const backends::SolverOptions& options) const override
+    {
+        return wrapped_.createLinearSolver(options);
+    }
+    mutable int allocations = 0;
+protected:
+    const BackendFactory& wrapped_;
+private:
+    backends::BackendKind label_;
+};
+
+TEST(PlanarMaterialFlowHistory, PacketRestoresUsingTheSerialCustomAllocator)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow flow(comm);
+    const auto cut = seedCut(flow.system.meshAccess(), comm);
+    const auto layout = flow.restrictTo(cut, comm);
+    const auto native = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto saved = ts::TimeHistory::allocate(*native, flow.system.dofHandler().getNumDofs(), 3, true);
+    seedPacket(flow, *layout, saved, comm);
+    const auto words = packPlanarMaterialTimeHistory(flow.system, saved, flow.u, flow.p, *layout, cut);
+    const OpaqueVectorFactory custom(*native, native->backendKind());
+    auto restored = restorePlanarMaterialTimeHistory(flow.system, custom, flow.u, flow.p, *layout, cut, words);
+    EXPECT_EQ(custom.allocations, packetSlots(restored).size());
+    checkPacket(flow, *layout, restored, true, comm);
+}
+
 TEST(PlanarMaterialFlowHistory, PacketRestoresEverySlotOnRenumberedDisconnectedSupports)
 {
     const systems::CollectiveCommunicator comm;
@@ -887,6 +933,40 @@ TEST(PlanarMaterialFlowHistoryMPI, PacketRejectsUnpreparedReceiversOnEveryRank)
     checkUnpreparedPacketReceiver(true);
 }
 
+class ForwardedVectorFactory final : public OpaqueVectorFactory, public backends::VectorAllocationDelegate {
+public:
+    ForwardedVectorFactory(const BackendFactory& ordinary, const BackendFactory& collective)
+        : OpaqueVectorFactory(ordinary, ordinary.backendKind()), allocator(&collective) {}
+    const BackendFactory& vectorAllocationFactory() const noexcept override { return *allocator; }
+    const BackendFactory* allocator;
+};
+
+TEST(PlanarMaterialFlowHistoryMPI, RejectsOpaqueDistributedFactoriesBeforeAllocation)
+{
+    withRepartitionedPacket([&](auto& target, const auto& layout, const auto& cut, const auto& words, const auto& comm) {
+        const auto native = distributedFactory(target, comm);
+        for (const auto kind : {backends::BackendKind::FSILS, backends::BackendKind::Eigen}) {
+            const OpaqueVectorFactory opaque(*native, kind);
+            const backends::BackendFactory& wrapper = opaque;
+            for (bool both : {false, true}) {
+                const auto& supplied = both || comm.rank() == 0 ? wrapper : *native;
+                EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, supplied, target.u, target.p,
+                                                                     *layout, cut, words), std::exception);
+                EXPECT_EQ(opaque.allocations, 0);
+            }
+        }
+        ForwardedVectorFactory cycle(*native, *native);
+        cycle.allocator = &cycle;
+        const backends::BackendFactory& cyclic = cycle;
+        const auto& supplied = comm.rank() == 0 ? cyclic : *native;
+        EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, supplied, target.u, target.p, *layout, cut, words),
+                     std::exception);
+        EXPECT_EQ(cycle.allocations, 0);
+        auto restored = restorePlanarMaterialTimeHistory(target.system, *native, target.u, target.p, *layout, cut, words);
+        checkPacket(target, *layout, restored, true, comm);
+    });
+}
+
 enum class HaloMismatch { Rows, Neighbor, Context, Permutation };
 
 void checkPreparedPacketReceiver(HaloMismatch mismatch)
@@ -944,6 +1024,22 @@ void checkPreparedPacketReceiver(HaloMismatch mismatch)
             const auto& mixed = comm.rank() == 0 ? *a : *b;
             EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, mixed, target.u, target.p, *layout, cut, words),
                          std::exception);
+            const ForwardedVectorFactory forwarded(mixed, mixed);
+            const backends::BackendFactory& wrapper = forwarded;
+            for (bool both : {false, true}) {
+                const auto& candidate = both || comm.rank() == 0 ? wrapper : mixed;
+                EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, candidate, target.u, target.p,
+                                                                     *layout, cut, words), std::exception);
+            }
+            // The ordinary wrapper allocation can differ from the allocator it
+            // explicitly delegates for collective use. All slots must use the latter.
+            const ForwardedVectorFactory accepted(mixed, *a), nested(mixed, accepted);
+            const backends::BackendFactory& forwarded_twice = nested;
+            check(accepted, 0);
+            check(comm.rank() == 0 ? forwarded_twice : *a, 0);
+            EXPECT_EQ(forwarded.allocations, 0);
+            EXPECT_EQ(accepted.allocations, 0);
+            EXPECT_EQ(nested.allocations, 0);
             check(*a, 0);
             check(*b, permuted ? 1 : offset);
             const auto same = factory(first, 0, false);
