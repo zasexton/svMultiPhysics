@@ -130,6 +130,14 @@ struct PlanarMaterialCutBuilder {
                                                          const RegionalIndices& rows, std::size_t word_limit);
     static void evaluateVertexStencil(std::span<const std::uint64_t> stencil, std::span<const Real> field,
                                       std::span<Real> sample);
+    /// Return false only when the corrected exact map folds. The input is a
+    /// validated frozen source with three registered, nonempty stencils.
+    static bool correctVertexTrajectory(const PlanarMaterialTriangle& source,
+        const std::array<std::span<const std::uint64_t>, 3>& stencils, std::span<const Real> field,
+        Real elapsed, PlanarMaterialTriangle& next, Real& maximum_velocity_change);
+    /// Receiving-facet preimages for the given global (parent, region, simplex) triples.
+    static std::vector<std::uint64_t> correctionFacets(const PlanarMaterialCut& cut,
+                                                       std::span<const std::uint64_t> source_ids);
     /// Unsigned sum of per-record hashes, composable across disjoint source owners.
     static std::uint64_t sourceDigest(std::span<const PlanarMaterialTriangle> owned,
                                       SourceSignatures* signatures = nullptr);

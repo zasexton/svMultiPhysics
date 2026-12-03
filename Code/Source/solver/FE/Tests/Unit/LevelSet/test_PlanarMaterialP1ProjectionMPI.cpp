@@ -348,6 +348,12 @@ TEST(PlanarMaterialP1VertexTraceMPI, ReturnsTheReceivingTraceToTheOriginalOwner)
                 ++stale.front().interface_edges[2];
             EXPECT_THROW((void)samplePlanarMaterialP1Vertices(stale, cut, layout, mesh, field, 3, comm),
                          std::exception);
+            std::vector<Real> velocity(2 * layout.numRows());
+            const auto corrected = correctPlanarMaterialP1Trajectories(owned, cut, layout, mesh, velocity, 1., comm);
+            EXPECT_EQ(corrected.status, PlanarMaterialCorrectionStatus::Ready);
+            EXPECT_EQ(corrected.trajectories.size(), owned.size());
+            EXPECT_THROW((void)correctPlanarMaterialP1Trajectories(stale, cut, layout, mesh, velocity, 1., comm),
+                         std::exception);
             EXPECT_THROW((void)samplePlanarMaterialP1Vertices({}, cut, layout, mesh, field, 3, comm),
                          std::exception);
             auto inconsistent = field;
@@ -363,6 +369,9 @@ TEST(PlanarMaterialP1VertexTraceMPI, ReturnsTheReceivingTraceToTheOriginalOwner)
                 const auto missed = buildDistributedPlanarMaterialCut(projectionRequest(6), mesh, exterior, comm);
                 const auto empty = dofs::buildPlanarMaterialP1Layout(missed, mesh, comm);
                 ASSERT_FALSE(collectiveAnyTrue(!missed.overlaps.empty() || empty.numRows() != 0, comm));
+                const auto unsupported = correctPlanarMaterialP1Trajectories(exterior, missed, empty, mesh, {}, 1., comm);
+                EXPECT_EQ(unsupported.status, PlanarMaterialCorrectionStatus::MissingTrace);
+                EXPECT_TRUE(unsupported.trajectories.empty());
                 try {
                     (void)samplePlanarMaterialP1Vertices(exterior, missed, empty, mesh, {}, 3, comm);
                     ADD_FAILURE() << "an exterior triangle acquired a receiving trace";

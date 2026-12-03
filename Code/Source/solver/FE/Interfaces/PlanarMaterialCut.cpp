@@ -43,6 +43,10 @@ struct Vertex {
 };
 using Triangle = std::array<Vertex, 3>;
 using Polygon = std::vector<Vertex>;
+using FacetEndpoints = std::array<Rational, 4>;
+using MaterialFacets = std::map<detail::PlanarMaterialSourceId, std::set<FacetEndpoints>>;
+// Point records start with a finite elevation, so its NaN encoding is free.
+constexpr std::uint64_t material_facet_record = std::numeric_limits<std::uint64_t>::max();
 const Triangle reference{{{0, 0}, {1, 0}, {0, 1}}};
 
 Point rounded(const Vertex& a)
@@ -652,7 +656,7 @@ void subtractMaterial(std::vector<Piece>& dry, const Polygon& wet)
         }
     }
     if (removed != doubleArea(wet)) {
-        throw std::invalid_argument("overlapping images of planar material triangles");
+        throw PlanarMaterialImageConflict("overlapping images of planar material triangles");
     }
     dry = std::move(next);
 }
@@ -852,7 +856,7 @@ std::vector<Segment> exposedSegments(const Parent& parent, const std::vector<Pie
                     segments.push_back(
                         {interpolate(a, b, span.first), interpolate(a, b, span.last), *source_edge});
                 } else if (!exterior) {
-                    throw std::invalid_argument("unpaired planar material edge has no interface identity");
+                    throw PlanarMaterialImageConflict("unpaired planar material edge has no interface identity");
                 }
             }
         }
@@ -1722,27 +1726,30 @@ std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedVertexStencils
     return words;
 }
 
-void detail::PlanarMaterialCutBuilder::evaluateVertexStencil(std::span<const std::uint64_t> stencil,
-                                                              std::span<const Real> field,
-                                                              std::span<Real> sample)
+namespace {
+// Keep the affine combination exact for geometric updates. The scalar sampler
+// rounds each result only upon delivery to its caller.
+template<class Emit>
+void evaluateStencil(std::span<const std::uint64_t> stencil, std::span<const Real> field,
+                     std::size_t channels, Emit emit)
 {
     std::array<std::size_t, 3> offsets;
     std::array<Rational, 3> basis;
     std::size_t count = 0;
     while (!stencil.empty()) {
         const auto row = stencil.front();
-        if (count == basis.size() || row >= field.size() / sample.size())
+        if (count == basis.size() || row >= field.size() / channels)
             throw std::invalid_argument("invalid receiving material vertex stencil");
         stencil = stencil.subspan(1);
         const auto n = readInteger(stencil), d = readInteger(stencil);
         if (n <= 0 || d < n)
             throw std::invalid_argument("invalid receiving material vertex weight");
-        offsets[count] = row * sample.size();
+        offsets[count] = row * channels;
         basis[count++] = Rational(n, d);
     }
     if (!count)
         throw std::invalid_argument("empty receiving material vertex stencil");
-    for (std::size_t k = 0; k < sample.size(); ++k) {
+    for (std::size_t k = 0; k < channels; ++k) {
         const auto origin = field[offsets[0] + k];
         bool constant = true;
         Rational increment;
@@ -1753,8 +1760,66 @@ void detail::PlanarMaterialCutBuilder::evaluateVertexStencil(std::span<const std
                 constant = false;
             }
         }
-        sample[k] = constant ? origin : Real(increment + origin);
+        emit(k, origin, increment, constant);
     }
+}
+} // namespace
+
+void detail::PlanarMaterialCutBuilder::evaluateVertexStencil(std::span<const std::uint64_t> stencil,
+                                                              std::span<const Real> field,
+                                                              std::span<Real> sample)
+{
+    evaluateStencil(stencil, field, sample.size(), [&](std::size_t k, Real origin, const Rational& increment,
+                                                       bool constant) {
+        sample[k] = constant ? origin : Real(increment + origin);
+    });
+}
+
+bool detail::PlanarMaterialCutBuilder::correctVertexTrajectory(
+    const PlanarMaterialTriangle& t, const std::array<std::span<const std::uint64_t>, 3>& stencils,
+    std::span<const Real> field, Real elapsed, PlanarMaterialTriangle& next, Real& maximum_velocity_change)
+{
+    const Source source(t);
+    if (source.motion && source.motion->elapsed != elapsed)
+        throw std::invalid_argument("material correction belongs to a different trajectory interval");
+    const Rational interval(elapsed);
+    Triangle image, curvature{};
+    for (std::size_t j = 0; j < 3; ++j) {
+        std::array<Rational, 2> end;
+        evaluateStencil(stencils[j], field, 2, [&](std::size_t d, Real origin, const Rational& increment, bool) {
+            end[d] = origin + increment;
+        });
+        const auto& x = source.departure[j];
+        const auto& y = source.arrival[j];
+        const auto k = source.motion ? source.motion->k[j] : Vertex{};
+        const Vertex delta{interval * end[0] - (y.x - x.x + k.x),
+                           interval * end[1] - (y.y - x.y + k.y)};
+        const Real change = Real(std::hypot(trajectoryValue(delta.x / interval),
+                                            trajectoryValue(delta.y / interval)));
+        if (!std::isfinite(change))
+            throw std::range_error("unrepresentable material velocity correction");
+        maximum_velocity_change = std::max(maximum_velocity_change, change);
+        if (source.motion) {
+            // Half the endpoint-velocity change enters each of Y and K.
+            // Consequently (Y-X-K)/elapsed, the initial velocity, is unchanged.
+            image[j] = {y.x + delta.x/2, y.y + delta.y/2};
+            curvature[j] = {k.x + delta.x/2, k.y + delta.y/2};
+        } else {
+            image[j] = {y.x + delta.x, y.y + delta.y};
+        }
+    }
+    const Rational det = orient(source.departure[0], source.departure[1], source.departure[2]);
+    if (det * orient(image[0], image[1], image[2]) <= 0 ||
+        !nonsingularMotion(source.departure, image, curvature, det)) return false;
+    next = t;
+    next.source_chart_words.clear();
+    for (std::size_t j = 0; j < 3; ++j) {
+        next.arrival[j] = rounded(image[j]);
+        next.arrival[j][2] = t.departure[j][2];
+    }
+    const QuadraticMotion motion{curvature, elapsed};
+    retainChart(next, source.coordinates, source.departure, &image, source.motion ? &motion : nullptr);
+    return true;
 }
 
 std::uint64_t PlanarMaterialCut::trajectorySourceDigest() const
@@ -1896,13 +1961,93 @@ std::vector<std::uint64_t> PlanarMaterialCut::trajectoryCorrectionKnots(
     return knots;
 }
 
+namespace {
+struct CorrectionFacets {
+    std::set<std::tuple<Real, Rational, Rational>> knots;
+    MaterialFacets facets;
+
+    void add(const Polygon& polygon, const StagePullback& pullback, Real elevation,
+             const detail::PlanarMaterialSourceId& id)
+    {
+        for (std::size_t j = 0; j < polygon.size(); ++j) {
+            const auto& xi = polygon[j];
+            if (!parentFacetMask(xi)) continue;
+            const auto local = inversePoint(pullback.image_in_parent, xi);
+            const auto& other = polygon[(j+1) % polygon.size()];
+            if (parentFacetMask(xi) & parentFacetMask(other)) {
+                const auto end = inversePoint(pullback.image_in_parent, other);
+                if (!(parentFacetMask(local) & parentFacetMask(end))) {
+                    FacetEndpoints edge{local.x, local.y, end.x, end.y};
+                    if (std::tie(edge[2], edge[3]) < std::tie(edge[0], edge[1])) {
+                        std::swap(edge[0], edge[2]);
+                        std::swap(edge[1], edge[3]);
+                    }
+                    facets[id].insert(std::move(edge));
+                }
+            }
+            if (std::find(reference.begin(), reference.end(), local) != reference.end()) continue;
+            const auto departure = affinePoint(pullback.old_physical, local);
+            knots.emplace(elevation, departure.x, departure.y);
+        }
+    }
+
+    std::vector<std::uint64_t> words() const
+    {
+        std::vector<std::uint64_t> result;
+        for (const auto& [z, x, y] : knots) {
+            result.push_back(std::bit_cast<std::uint64_t>(z));
+            packInteger(result, numerator(x));
+            packInteger(result, denominator(x));
+            packInteger(result, numerator(y));
+            packInteger(result, denominator(y));
+        }
+        for (const auto& [id, edges] : facets)
+            for (const auto& edge : edges) {
+                result.insert(result.end(), {material_facet_record, static_cast<std::uint64_t>(id.parent),
+                                             id.region, id.simplex});
+                for (const auto& coordinate : edge) detail::appendPlanarRational(result, coordinate);
+            }
+        return result;
+    }
+};
+} // namespace
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::correctionFacets(
+    const PlanarMaterialCut& cut, std::span<const std::uint64_t> source_ids)
+{
+    std::set<PlanarMaterialSourceId> selected;
+    for (; !source_ids.empty(); source_ids = source_ids.subspan(3)) {
+        if (source_ids.size() < 3 || source_ids[0] > std::numeric_limits<GlobalIndex>::max() ||
+            !source_ids[1] || source_ids[2] > std::numeric_limits<LocalIndex>::max())
+            throw std::invalid_argument("invalid folded material source identity");
+        selected.insert({static_cast<GlobalIndex>(source_ids[0]), source_ids[1], static_cast<LocalIndex>(source_ids[2])});
+    }
+    CorrectionFacets result;
+    for (const auto& region : cut.domain.volumeRegions()) {
+        if (region.side != Side::Negative) continue;
+        const auto& cell = cut.geometry_->cells.at(region.parent_cell);
+        if (!cell.owned) continue;
+        std::optional<std::size_t> previous;
+        for (const auto& fan : cell.trajectories.at(region.stable_id)) {
+            if (previous == fan.polygon_index) continue;
+            previous = fan.polygon_index;
+            const auto& overlap = cut.geometry_->registered_overlaps.at(fan.overlap_index);
+            const PlanarMaterialSourceId id{overlap.source_parent_global_id, overlap.source_region, overlap.source_simplex};
+            if (selected.contains(id))
+                result.add(cell.material.at(fan.polygon_index), cell.stage_pullbacks.at(fan.polygon_index),
+                           cell.chart.coordinates[0][2], id);
+        }
+    }
+    return result.words();
+}
+
 Real PlanarMaterialCut::measureTrajectoryMismatch(
     Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity, Real velocity_tolerance,
     std::vector<std::uint64_t>* knots) const
 {
     if (!(elapsed > 0) || !std::isfinite(elapsed) || !receiving_velocity)
         throw std::invalid_argument("invalid planar material velocity comparison");
-    std::set<std::tuple<Real, Rational, Rational>> unique_knots;
+    CorrectionFacets constraints;
     long double maximum = 0;
     for (const auto& region : domain.volumeRegions()) {
         if (region.side != Side::Negative)
@@ -1947,25 +2092,13 @@ Real PlanarMaterialCut::measureTrajectoryMismatch(
             }
             maximum = std::max(maximum, polygon_max);
             if (knots && polygon_max > velocity_tolerance) {
-                for (const auto& xi : polygon) {
-                    if (!parentFacetMask(xi)) continue;
-                    const auto local = inversePoint(pullback.image_in_parent, xi);
-                    if (std::find(reference.begin(), reference.end(), local) != reference.end()) continue;
-                    const auto departure = affinePoint(pullback.old_physical, local);
-                    unique_knots.emplace(cell.chart.coordinates[0][2], departure.x, departure.y);
-                }
+                const auto& overlap = geometry_->registered_overlaps.at(fan.overlap_index);
+                constraints.add(polygon, pullback, cell.chart.coordinates[0][2],
+                                {overlap.source_parent_global_id, overlap.source_region, overlap.source_simplex});
             }
         }
     }
-    if (knots) {
-        for (const auto& [z, x, y] : unique_knots) {
-            knots->push_back(std::bit_cast<std::uint64_t>(z));
-            packInteger(*knots, numerator(x));
-            packInteger(*knots, denominator(x));
-            packInteger(*knots, numerator(y));
-            packInteger(*knots, denominator(y));
-        }
-    }
+    if (knots) *knots = constraints.words();
     const Real result = static_cast<Real>(maximum);
     if (!std::isfinite(result) || (result == 0 && maximum != 0))
         throw std::range_error("unrepresentable planar material velocity mismatch");
@@ -1978,10 +2111,26 @@ struct MaterialKnot {
     Point approximate;
 };
 
-std::vector<MaterialKnot> readMaterialKnots(std::span<const std::uint64_t> words)
+std::vector<MaterialKnot> readMaterialKnots(std::span<const std::uint64_t> words, MaterialFacets& facets)
 {
     std::set<std::tuple<Real, Rational, Rational>> points;
     while (!words.empty()) {
+        if (words.front() == material_facet_record) {
+            if (words.size() < 4 || words[1] > std::numeric_limits<GlobalIndex>::max() || !words[2] ||
+                words[3] > std::numeric_limits<LocalIndex>::max())
+                throw std::invalid_argument("invalid material correction facet identity");
+            const detail::PlanarMaterialSourceId id{static_cast<GlobalIndex>(words[1]), words[2],
+                                                    static_cast<LocalIndex>(words[3])};
+            words = words.subspan(4);
+            FacetEndpoints edge;
+            for (auto& coordinate : edge) coordinate = detail::readPlanarRational(words);
+            if (edge[0] < 0 || edge[1] < 0 || edge[0] + edge[1] > 1 ||
+                edge[2] < 0 || edge[3] < 0 || edge[2] + edge[3] > 1 ||
+                (edge[0] == edge[2] && edge[1] == edge[3]))
+                throw std::invalid_argument("invalid material correction facet endpoints");
+            facets[id].insert(std::move(edge));
+            continue;
+        }
         const auto z = std::bit_cast<Real>(words.front());
         words = words.subspan(1);
         const auto nx = readInteger(words), dx = readInteger(words);
@@ -2018,6 +2167,32 @@ void insertMaterialKnot(std::vector<Triangle>& parts, const Vertex& point)
     }
 }
 
+// Both endpoints are already vertices. Cut precisely the triangles traversed
+// by this finite receiving facet. Crossing an existing interior diagonal can
+// introduce a shared Steiner vertex, but never a new point on the source rim.
+void insertMaterialFacet(std::vector<Triangle>& parts, const FacetEndpoints& edge)
+{
+    const Vertex a{edge[0],edge[1]}, b{edge[2],edge[3]};
+    const auto count = parts.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        auto [left, right] = split(Polygon(parts[i].begin(), parts[i].end()), a, b);
+        if (left.empty() || right.empty()) continue;
+        bool crossed = false;
+        for (std::size_t j = 0; j < left.size(); ++j)
+            crossed |= sharedEdgeSpan(a, b, left[j], left[(j+1) % left.size()]).has_value();
+        if (!crossed) continue;
+        bool first = true;
+        for (const auto* polygon : {&left, &right})
+            for (std::size_t j = 1; j+1 < polygon->size(); ++j) {
+                Triangle face{polygon->front(), (*polygon)[j], (*polygon)[j+1]};
+                if (orient(face[0], face[1], face[2]) == 0) continue;
+                if (first) parts[i] = std::move(face);
+                else parts.push_back(std::move(face));
+                first = false;
+            }
+    }
+}
+
 PlanarMaterialTriangle restrictTrajectory(const Source& source, const Triangle& part, LocalIndex id)
 {
     PlanarMaterialTriangle child;
@@ -2048,7 +2223,8 @@ PlanarMaterialTriangle restrictTrajectory(const Source& source, const Triangle& 
 std::vector<PlanarMaterialTriangle> refinePlanarMaterialTrajectories(
     std::span<const PlanarMaterialTriangle> trajectories, std::span<const std::uint64_t> words)
 {
-    const auto knots = readMaterialKnots(words);
+    MaterialFacets facets;
+    const auto knots = readMaterialKnots(words, facets);
     using Region = std::pair<GlobalIndex, std::uint64_t>;
     std::map<Region, LocalIndex> last;
     std::set<std::tuple<GlobalIndex, std::uint64_t, LocalIndex>> ids;
@@ -2074,6 +2250,14 @@ std::vector<PlanarMaterialTriangle> refinePlanarMaterialTrajectories(
             if (!source) source.emplace(t);
             const auto xi = inversePoint(source->departure, knot.physical);
             if (xi.x >= 0 && xi.y >= 0 && xi.x+xi.y <= 1) insertMaterialKnot(parts, xi);
+        }
+        if (const auto found = facets.find(detail::sourceId(t)); found != facets.end()) {
+            if (!source) source.emplace(t);
+            for (const auto& edge : found->second) {
+                insertMaterialKnot(parts, {edge[0], edge[1]});
+                insertMaterialKnot(parts, {edge[2], edge[3]});
+                insertMaterialFacet(parts, edge);
+            }
         }
         if (parts.size() == 1) {
             result.push_back(t);

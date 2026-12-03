@@ -99,12 +99,11 @@ void collectStencils(std::span<const std::uint64_t> records, std::map<SourceId, 
         records = records.subspan(5 + stencil.size());
     }
 }
-} // namespace
-
-std::vector<Real> samplePlanarMaterialP1Vertices(
+template<class Visit>
+void withVertexStencils(
     std::span<const Triangle> owned, const interfaces::PlanarMaterialCut& cut,
     const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
-    std::span<const Real> coefficients, std::size_t channels, const CollectiveCommunicator& comm)
+    std::span<const Real> coefficients, std::size_t channels, const CollectiveCommunicator& comm, Visit visit)
 {
     Words identity, local;
     std::map<SourceId, SourceResult> sources;
@@ -172,9 +171,20 @@ std::vector<Real> samplePlanarMaterialP1Vertices(
         throw std::length_error("replicated material vertex trace exceeds its global stencil limit");
     const auto records = comm.isParallel() ? collectiveGatherWords(local, comm, "material vertex stencils")
                                            : std::move(local);
-    std::vector<Real> result;
     collectively(comm, [&] {
         collectStencils(records, sources);
+        visit(sources);
+    });
+}
+} // namespace
+
+std::vector<Real> samplePlanarMaterialP1Vertices(
+    std::span<const Triangle> owned, const interfaces::PlanarMaterialCut& cut,
+    const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, std::size_t channels, const CollectiveCommunicator& comm)
+{
+    std::vector<Real> result;
+    withVertexStencils(owned, cut, target, mesh, coefficients, channels, comm, [&](const auto& sources) {
         result.resize(owned.size() * 3 * channels);
         for (const auto& [id, source] : sources)
             for (std::size_t v = 0; v < 3; ++v) {
@@ -185,6 +195,46 @@ std::vector<Real> samplePlanarMaterialP1Vertices(
                     std::span(result).subspan((3 * source.position + v) * channels, channels));
             }
     });
+    return result;
+}
+
+PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
+    std::span<const Triangle> owned, const interfaces::PlanarMaterialCut& cut,
+    const dofs::PlanarMaterialP1Layout& target, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, const CollectiveCommunicator& comm)
+{
+    using Status = PlanarMaterialCorrectionStatus;
+    if (const auto range = collectiveMinMaxUint64(std::bit_cast<std::uint64_t>(elapsed), comm);
+        range.first != range.second || !std::isfinite(elapsed) || elapsed <= 0)
+        throw std::invalid_argument("material correction requires one positive finite interval");
+    PlanarMaterialP1Correction result;
+    Words folded_sources;
+    withVertexStencils(owned, cut, target, mesh, coefficients, 2, comm, [&](const auto& sources) {
+        result.trajectories.resize(owned.size());
+        for (const auto& [id, source] : sources) {
+            if (std::ranges::any_of(source.stencils, [](auto stencil) { return stencil.empty(); })) {
+                result.status = Status::MissingTrace;
+                continue;
+            }
+            const auto i = source.position;
+            if (!Builder::correctVertexTrajectory(owned[i], source.stencils, coefficients, elapsed,
+                                                  result.trajectories[i], result.maximum_velocity_change)) {
+                if (result.status == Status::Ready) result.status = Status::Folded;
+                folded_sources.insert(folded_sources.end(), {static_cast<std::uint64_t>(id.parent), id.region, id.simplex});
+            }
+        }
+    });
+    const bool missing = collectiveAnyTrue(result.status == Status::MissingTrace, comm);
+    const bool folded = collectiveAnyTrue(result.status == Status::Folded, comm);
+    result.status = missing ? Status::MissingTrace : (folded ? Status::Folded : Status::Ready);
+    result.maximum_velocity_change = collectiveMaxDouble(result.maximum_velocity_change, comm);
+    if (result.status == Status::Folded) {
+        const auto ids = collectiveGatherWords(folded_sources, comm, "locate folded trajectory corrections");
+        Words local;
+        collectively(comm, [&] { local = Builder::correctionFacets(cut, ids); });
+        result.folded_facet_knots = collectiveGatherWords(local, comm, "exchange facets crossing folded charts");
+    }
+    if (result.status != Status::Ready) result.trajectories.clear();
     return result;
 }
 } // namespace svmp::FE::systems

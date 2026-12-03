@@ -591,6 +591,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     std::optional<interfaces::PlanarMaterialCut> result;
     std::optional<Builder::UnnumberedExterior> fallback;
     const auto exterior = physicalExterior(mesh, comm, &fallback);
+    std::exception_ptr image_conflict;
     collectivePreparation(comm, "intersect received planar material", [&] {
         std::vector<PlanarMaterialTriangle> visible;
         for (std::size_t r = 0; r < recv->counts.size(); ++r) {
@@ -599,9 +600,17 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
             while (!records.empty())
                 visible.push_back(unpack(records));
         }
-        result.emplace(Builder::build(std::move(request), mesh, visible, digests[0], std::move(signatures), owned, digests[1],
-                                      exterior ? &*exterior : nullptr, fallback ? &*fallback : nullptr));
+        try {
+            result.emplace(Builder::build(std::move(request), mesh, visible, digests[0], std::move(signatures), owned,
+                                          digests[1], exterior ? &*exterior : nullptr, fallback ? &*fallback : nullptr));
+        } catch (const interfaces::PlanarMaterialImageConflict&) {
+            image_conflict = std::current_exception();
+        }
     });
+    if (collectiveAnyTrue(image_conflict != nullptr, comm)) {
+        if (image_conflict) std::rethrow_exception(image_conflict);
+        throw interfaces::PlanarMaterialImageConflict("material image partition failed on a receiving rank");
+    }
     return std::move(*result);
 #else
     throw std::invalid_argument("parallel planar material transport requires MPI");

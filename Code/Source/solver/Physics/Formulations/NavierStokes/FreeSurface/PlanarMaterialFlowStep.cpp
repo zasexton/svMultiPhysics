@@ -200,12 +200,20 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
         return solvers;
     };
     Real defect = 0, vertex_correction = 0;
+    using CorrectionStatus = FE::systems::PlanarMaterialCorrectionStatus;
+    // Refined sources retain their exact time maps. A subsequent iteration
+    // must not reconstruct a thin child from rounded vertex velocities.
+    std::optional<std::vector<PlanarMaterialTriangle>> refined_trial;
     for (int iteration = 1; iteration <= max_geometry_iterations; ++iteration) {
         auto transaction = geometry.beginTransaction();
         PlanarMaterialFlowStep result;
         try {
             std::vector<PlanarMaterialTriangle> trial;
             prepareCollectively(comm, "trace corrected material vertices", [&] {
+                if (refined_trial) {
+                    trial = std::move(*refined_trial);
+                    return;
+                }
                 trial.reserve(images.size());
                 for (std::size_t i = 0; i < images.size(); ++i) {
                     if (generalized_alpha) {
@@ -238,6 +246,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             std::vector<PlanarMaterialTriangle> endpoint_motion;
             std::vector<Real> measured_stage_velocity;
             std::vector<Real> refinement_field;
+            FE::systems::PlanarMaterialP1Correction refined_update;
+            bool fit_facets = false;
             const auto coefficients = [&](const std::vector<Real>& field, const auto& region) {
                 const auto& rows = stage.layout->volumeRows(mesh.getCellGlobalId(region.parent_cell), region.stable_id);
                 PlanarTriangleCoordinates values{};
@@ -278,29 +288,38 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             };
             callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observed) {
                 auto field = regionalVelocity(observed.state_vector, system, fluid->velocity, *stage.layout, comm);
-                const auto values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout, mesh, field, 2, comm);
-                Real local_defect = 0, local_correction = 0;
+                std::vector<Real> values;
+                if (refined_trial) {
+                    refined_update = FE::systems::correctPlanarMaterialP1Trajectories(
+                        trial, *arriving, *stage.layout, mesh, field, stage_elapsed, comm);
+                } else {
+                    values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout,
+                                                                       mesh, field, 2, comm);
+                }
+                Real local_defect = 0, velocity_change = refined_update.maximum_velocity_change;
                 prepareCollectively(comm, "measure material kinematic defect", [&] {
                     local_defect = dt * arriving->maximumP1TrajectoryVelocityMismatch(stage_elapsed, [&](const auto& region) {
                         return coefficients(field, region);
                     });
-                    // The generalized-alpha stage position integrates the two
-                    // material velocities by the trapezoid rule on [0,s].
-                    const Real position_scale = generalized_alpha ? stage_elapsed / 2 : stage_elapsed;
+                    if (refined_trial) return;
                     for (std::size_t i = 0; i < images.size(); ++i) {
                         for (std::size_t k = 0; k < 3; ++k) {
                             auto& velocity = trial_velocity[i][k];
                             const Real ux = values.at((3*i+k)*2), uy = values.at((3*i+k)*2+1);
-                            local_correction = std::max(local_correction,
-                                position_scale * std::hypot(ux - velocity[0], uy - velocity[1]));
+                            velocity_change = std::max(velocity_change, std::hypot(ux - velocity[0], uy - velocity[1]));
                             velocity = {ux, uy, 0};
                         }
                     }
                 });
                 defect = FE::systems::collectiveMaxDouble(local_defect, comm);
-                vertex_correction = FE::systems::collectiveMaxDouble(local_correction, comm);
-                if (defect > displacement_tolerance && vertex_correction <= displacement_tolerance &&
-                    iteration < max_geometry_iterations)
+                velocity_change = FE::systems::collectiveMaxDouble(velocity_change, comm);
+                vertex_correction = (generalized_alpha ? stage_elapsed / 2 : stage_elapsed) * velocity_change;
+                // Before adding a new mode, measure the ordinary corner
+                // residual in the same units as the full supremum defect.
+                fit_facets = defect > displacement_tolerance && dt * velocity_change <= displacement_tolerance &&
+                             refined_update.status != CorrectionStatus::MissingTrace && iteration < max_geometry_iterations;
+                if (fit_facets || (refined_update.status == CorrectionStatus::Folded &&
+                                   std::max(defect, vertex_correction) > displacement_tolerance))
                     refinement_field = std::move(field);
                 else if (run && run->balances && stage_elapsed != dt)
                     measured_stage_velocity = std::move(field);
@@ -343,7 +362,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             };
             callbacks.on_step_candidate_ready = [&](ts::TimeHistory& pending, const ts::NewtonReport& nr)
                 -> std::optional<ts::StepRejectReason> {
-                if (std::max(defect, vertex_correction) > displacement_tolerance) {
+                if (refined_update.status == CorrectionStatus::MissingTrace ||
+                    std::max(defect, vertex_correction) > displacement_tolerance) {
                     correction_requested = true;
                     return ts::StepRejectReason::ErrorTooLarge;
                 }
@@ -381,6 +401,10 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             };
             callbacks.on_step_rejected = [&](const auto& h, auto reason, const auto& nr) {
                 if (observers.on_step_rejected) observers.on_step_rejected(h, reason, nr);
+                // The fixed-step native loop otherwise raises a generic final
+                // gate error. Only our own completed rejection is a geometry iteration.
+                if (correction_requested && !options.step_controller)
+                    throw RejectedMaterialStep("material kinematic correction requested");
             };
             try {
                 ts::TimeLoopReport report;
@@ -393,51 +417,63 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 }
                 if (!report.success || report.steps_taken != 1)
                     throw RejectedMaterialStep(report.message);
-            } catch (...) {
+            } catch (const RejectedMaterialStep&) {
                 if (!correction_requested) throw;
             }
             if (correction_requested) {
                 transaction->rollback();
-                if (defect > displacement_tolerance && vertex_correction <= displacement_tolerance &&
-                    iteration < max_geometry_iterations) {
-                    // The vertex update can converge while an affine image still spans
-                    // a kink in the receiving P1 field. Insert its exact material
-                    // preimages and sample the same solved field on the restricted map.
-                    std::vector<std::uint64_t> local_knots;
+                // A proposal must be locally nonfolding throughout the stage
+                // and its complete set of images must give a valid partition.
+                const auto adopt = [&](FE::systems::PlanarMaterialP1Correction& update) {
+                    if (update.status != CorrectionStatus::Ready) return false;
+                    try {
+                        (void)FE::systems::buildDistributedPlanarMaterialCut(
+                            arriving->domain.request(), mesh, update.trajectories, comm);
+                    } catch (const FE::interfaces::PlanarMaterialImageConflict&) {
+                        return false;
+                    }
+                    refined_trial = std::move(update.trajectories);
+                    return true;
+                };
+                // A child can cross a different facet after its next solve. Fit
+                // only facets crossing a folded source and retry the same field
+                // on the same frozen map. Stop when no subdivision is possible.
+                const auto refit = [&](std::vector<std::uint64_t> knots) {
+                    std::span<const PlanarMaterialTriangle> base = trial;
+                    std::vector<PlanarMaterialTriangle> children;
+                    while (!knots.empty()) {
+                        const auto old_count = base.size();
+                        prepareCollectively(comm, "subdivide the lagged material map", [&] {
+                            children = FE::interfaces::refinePlanarMaterialTrajectories(base, knots);
+                        });
+                        if (!FE::systems::collectiveAnyTrue(children.size() > old_count, comm)) return false;
+                        base = children;
+                        const auto frozen = FE::systems::buildDistributedPlanarMaterialCut(
+                            arriving->domain.request(), mesh, children, comm);
+                        const auto frozen_layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
+                        prepareCollectively(comm, "bind the lagged regional field after subdivision", [&] {
+                            if (frozen_layout.canonicalVolumeWords() != stage.layout->canonicalVolumeWords())
+                                throw std::logic_error("material subdivision changed regional field rows");
+                        });
+                        auto proposal = FE::systems::correctPlanarMaterialP1Trajectories(
+                            children, frozen, frozen_layout, mesh, refinement_field, stage_elapsed, comm);
+                        if (adopt(proposal)) return true;
+                        knots = std::move(proposal.folded_facet_knots);
+                    }
+                    return false;
+                };
+                bool adopted = false;
+                if (fit_facets) {
+                    std::vector<std::uint64_t> local;
                     prepareCollectively(comm, "locate unresolved receiving facets", [&] {
-                        local_knots = arriving->trajectoryCorrectionKnots(stage_elapsed, displacement_tolerance / dt,
+                        local = arriving->trajectoryCorrectionKnots(stage_elapsed, displacement_tolerance / dt,
                             [&](const auto& region) { return coefficients(refinement_field, region); });
                     });
-                    const auto knots = FE::systems::collectiveGatherWords(local_knots, comm, "exchange material refinement knots");
-                    if (!knots.empty()) {
-                        std::vector<PlanarMaterialTriangle> children;
-                        prepareCollectively(comm, "subdivide the lagged material map", [&] {
-                            children = FE::interfaces::refinePlanarMaterialTrajectories(trial, knots);
-                        });
-                        if (FE::systems::collectiveAnyTrue(children.size() > trial.size(), comm)) {
-                            const auto frozen = FE::systems::buildDistributedPlanarMaterialCut(
-                                arriving->domain.request(), mesh, children, comm);
-                            const auto frozen_layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
-                            prepareCollectively(comm, "bind the lagged regional field after subdivision", [&] {
-                                if (frozen_layout.canonicalVolumeWords() != stage.layout->canonicalVolumeWords())
-                                    throw std::logic_error("material subdivision changed regional field rows");
-                            });
-                            const auto values = FE::systems::samplePlanarMaterialP1Vertices(
-                                children, frozen, frozen_layout, mesh, refinement_field, 2, comm);
-                            auto initial = acceptedVelocities(children);
-                            std::vector<PlanarTriangleCoordinates> corrected;
-                            prepareCollectively(comm, "read velocities at material correction knots", [&] {
-                                corrected.resize(children.size());
-                                for (std::size_t i = 0; i < children.size(); ++i)
-                                    for (std::size_t j = 0; j < 3; ++j)
-                                        corrected[i][j] = {values.at(2*(3*i+j)), values.at(2*(3*i+j)+1), 0};
-                            });
-                            images = std::move(children);
-                            initial_velocity = std::move(initial);
-                            trial_velocity = std::move(corrected);
-                        }
-                    }
+                    adopted = refit(FE::systems::collectiveGatherWords(local, comm, "exchange material refinement knots"));
                 }
+                if (!adopted && refined_trial && iteration < max_geometry_iterations &&
+                    !adopt(refined_update) && !refit(std::move(refined_update.folded_facet_knots)))
+                    throw RejectedMaterialStep("material velocity correction lacks a complete admissible map");
                 if (run && run->policy && iteration < max_geometry_iterations) {
                     run->policy->reason.reset();
                     run->policy->decision.reset();
