@@ -355,6 +355,45 @@ TEST(MeshAccess, RevisionQueriesFollowMeshState)
     EXPECT_EQ(access.numberingRevision(), initial_numbering + 1u);
 }
 
+TEST(MeshAccess, AssignedFaceIdsFollowFaceConstructionAndNumbering) {
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    MeshBase original;
+    original.build_from_arrays(2, {0, 0, 1, 0, 0, 1}, {0, 3}, {0, 1, 2}, {tri});
+    original.finalize();
+    ASSERT_EQ(original.n_faces(), 3u);
+    original.add_boundary_face(0, {0, 1});
+
+    MeshBase moved(std::move(original));
+    auto base = std::make_shared<MeshBase>();
+    *base = std::move(moved);
+    Mesh mesh(base, svmp::MeshComm::self());
+    const MeshAccess access(mesh);
+    const MeshAccess copy(access);
+    for (int f = 0; f < 3; ++f) {
+        EXPECT_EQ(access.getBoundaryFaceGlobalId(f), f);
+        EXPECT_FALSE(copy.assignedFaceGlobalId(f));
+    }
+    EXPECT_EQ(copy.assignedFaceGlobalId(3), 0);
+
+    base->set_face_gids({0, 1, svmp::INVALID_GID});
+    EXPECT_EQ(access.assignedFaceGlobalId(0), 0);
+    EXPECT_EQ(access.assignedFaceGlobalId(1), 1);
+    EXPECT_FALSE(access.assignedFaceGlobalId(2));
+    EXPECT_FALSE(access.assignedFaceGlobalId(3));
+    EXPECT_TRUE(access.globalCellIdsAvailable());
+    EXPECT_FALSE(access.globalEntityIdsAvailable());
+    base->add_boundary_face(4, {1, 2});
+    EXPECT_FALSE(access.assignedFaceGlobalId(3));
+    EXPECT_EQ(access.assignedFaceGlobalId(4), 4);
+
+    base->set_faces_from_arrays({{CellFamily::Line, 2, 1}}, {0, 2}, {1, 2}, {{0, svmp::INVALID_INDEX}});
+    EXPECT_FALSE(access.assignedFaceGlobalId(0));
+    EXPECT_EQ(access.getBoundaryFaceGlobalId(0), 0);
+    base->clear();
+    base->add_boundary_face(0, {1, 2});
+    EXPECT_EQ(access.assignedFaceGlobalId(0), 0);
+}
+
 TEST(MeshAccess, GlobalEntityIdsAvailableFollowsNumberingTopologyAndOwnership)
 {
     auto mesh = build_two_triangles_mesh();

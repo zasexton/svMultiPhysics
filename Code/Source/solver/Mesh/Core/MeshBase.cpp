@@ -425,6 +425,7 @@ MeshBase& MeshBase::operator=(MeshBase&& other) noexcept {
     vertex_gid_ = std::move(other.vertex_gid_);
     cell_gid_ = std::move(other.cell_gid_);
     face_gid_ = std::move(other.face_gid_);
+    local_face_gid_count_ = std::exchange(other.local_face_gid_count_, 0);
     edge_gid_ = std::move(other.edge_gid_);
 
     vertex_owner_ = std::move(other.vertex_owner_);
@@ -499,6 +500,7 @@ void MeshBase::clear() {
     vertex_gid_.clear();
     cell_gid_.clear();
     face_gid_.clear();
+    local_face_gid_count_ = 0;
     edge_gid_.clear();
 
     // Clear ownership
@@ -732,6 +734,7 @@ void MeshBase::set_faces_from_arrays(
     // Build face global IDs
     face_gid_.resize(face_shape_.size());
     std::iota(face_gid_.begin(), face_gid_.end(), 0);
+    local_face_gid_count_ = static_cast<std::uint32_t>(face_gid_.size());
 
     global2local_face_.clear();
 
@@ -1699,6 +1702,7 @@ void MeshBase::add_cell(index_t id, CellFamily family, const std::vector<index_t
 }
 
 void MeshBase::add_boundary_face(index_t id, const std::vector<index_t>& vertices) {
+    if (face_gid_.empty()) local_face_gid_count_ = 0;
     if (face2vertex_offsets_.empty()) face2vertex_offsets_.push_back(0);
     for (auto v : vertices) face2vertex_.push_back(v);
     face2vertex_offsets_.push_back(static_cast<offset_t>(face2vertex_.size()));
@@ -1708,6 +1712,10 @@ void MeshBase::add_boundary_face(index_t id, const std::vector<index_t>& vertice
     else if (vertices.size() == 4) fshape.family = CellFamily::Quad;
     else fshape.family = CellFamily::Polygon;
     fshape.num_corners = static_cast<int>(vertices.size());
+    if (face_gid_.size() != n_faces()) {
+        face_gid_.resize(n_faces(), INVALID_GID);
+        global2local_face_.clear();
+    }
     face_shape_.push_back(fshape);
     face_gid_.push_back(id);
     if (!global2local_face_.empty()) {
@@ -2975,6 +2983,7 @@ void MeshBase::set_cell_gids(std::vector<gid_t> gids) {
 
 void MeshBase::set_face_gids(std::vector<gid_t> gids) {
     face_gid_ = std::move(gids);
+    local_face_gid_count_ = 0;
     global2local_face_.clear();
     event_bus_.notify(MeshEvent::NumberingChanged);
 }

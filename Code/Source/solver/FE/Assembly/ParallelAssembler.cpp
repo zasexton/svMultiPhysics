@@ -324,6 +324,11 @@ public:
     explicit PartitionTraversalMesh(const IMeshAccess& base) : base_(base) {}
 
     [[nodiscard]] bool globalEntityIdsAvailable() const override { return base_.globalEntityIdsAvailable(); }
+    [[nodiscard]] bool globalCellIdsAvailable() const override { return base_.globalCellIdsAvailable(); }
+    [[nodiscard]] std::optional<GlobalIndex> assignedFaceGlobalId(GlobalIndex face) const override
+    {
+        return base_.assignedFaceGlobalId(face);
+    }
     [[nodiscard]] GlobalIndex getCellGlobalId(GlobalIndex cell) const override { return base_.getCellGlobalId(cell); }
     [[nodiscard]] GlobalIndex getBoundaryFaceGlobalId(GlobalIndex face) const override
     {

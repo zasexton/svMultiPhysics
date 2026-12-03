@@ -89,7 +89,7 @@ struct PartialParent {
         EdgePoints::value_type point;
         Word vertex, node;
     };
-    Word rank, id, ordinal_faces, owned;
+    Word rank, id, owned;
     std::array<Corner, 3> corners;
     std::array<Word, 3> faces;
 
@@ -106,29 +106,8 @@ struct PartialParent {
         return {a.point, b.point};
     }
 };
-using ParentWords = std::array<Word, 4 + 3 * 5 + 3>;
+using ParentWords = std::array<Word, 3 + 3 * 5 + 3>;
 static_assert(sizeof(PartialParent) == sizeof(ParentWords));
-
-// MeshBase can initialize face IDs to local ordinals. If such a table
-// reuses an ID seen on another physical edge it cannot identify faces.
-std::set<Word> ranksWithLocalFaceIds(std::span<const PartialParent> parents)
-{
-    std::map<Word, EdgePoints> face_points;
-    std::set<Word> reused, local_tables;
-    for (const auto& parent : parents) {
-        for (unsigned i = 0; i < 3; ++i) {
-            const Word face = parent.faces[i];
-            if (face == missing_id) continue;
-            const auto points = parent.points(i);
-            if (face_points.emplace(face, points).first->second != points) reused.insert(face);
-        }
-    }
-    for (const auto& parent : parents) {
-        if (parent.ordinal_faces && std::ranges::any_of(parent.faces, [&](Word face) { return reused.contains(face); }))
-            local_tables.insert(parent.rank);
-    }
-    return local_tables;
-}
 
 void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
                                Builder::UnnumberedExterior& exterior)
@@ -139,11 +118,9 @@ void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const Collecti
     std::vector<Word> published;
     collectivePreparation(comm, "identify unnumbered planar mesh coverage", [&] {
         std::map<Facet, Word> faces;
-        bool ordinal_faces = native != nullptr;
         const auto record_face = [&](GlobalIndex face, GlobalIndex cell) {
-            const auto id = mesh.getBoundaryFaceGlobalId(face);
-            ordinal_faces &= id == face;
-            faces.emplace(Facet{cell, mesh.getLocalFaceIndex(face, cell)}, static_cast<Word>(id));
+            if (const auto id = mesh.assignedFaceGlobalId(face))
+                faces.emplace(Facet{cell, mesh.getLocalFaceIndex(face, cell)}, static_cast<Word>(*id));
         };
         mesh.forEachBoundaryFace(-1, record_face);
         if (native) mesh.forEachInteriorFace([&](GlobalIndex face, GlobalIndex a, GlobalIndex b) {
@@ -160,7 +137,6 @@ void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const Collecti
             PartialParent record{};
             record.rank = static_cast<Word>(comm.rank());
             record.id = static_cast<Word>(mesh.getCellGlobalId(cell));
-            record.ordinal_faces = ordinal_faces;
             record.owned = mesh.isOwnedCell(cell);
             local_cells.emplace(record.id, cell);
             for (LocalIndex k = 0; k < 3; ++k) {
@@ -186,7 +162,6 @@ void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const Collecti
             std::copy_n(all.data() + i, words.size(), words.begin());
             parents.push_back(std::bit_cast<PartialParent>(words));
         }
-        const auto local_tables = ranksWithLocalFaceIds(parents);
         std::map<EdgePoints, std::map<Word, SideTopology>> candidates;
         std::map<Word, EdgePoints> face_points;
         std::map<Word, EdgePoints::value_type> vertex_points;
@@ -205,7 +180,7 @@ void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const Collecti
             for (unsigned i = 0; i < 3; ++i) {
                 const auto [a, b] = parent.side(i);
                 const EdgePoints points{a.point, b.point};
-                const Word face = local_tables.contains(parent.rank) ? missing_id : parent.faces[i];
+                const Word face = parent.faces[i];
                 if (face != missing_id && face_points.emplace(face, points).first->second != points)
                     throw std::invalid_argument("conflicting coordinates for planar face ID");
                 auto& topology = candidates[points][parent.id];

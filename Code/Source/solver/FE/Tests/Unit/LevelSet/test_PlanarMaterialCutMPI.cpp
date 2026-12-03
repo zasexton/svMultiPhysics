@@ -678,7 +678,8 @@ TEST(PlanarMaterialCutMPI, CheckpointPreservesWettedWallIncidenceWhenVertexNumbe
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);
     if (comm.size() != 2) GTEST_SKIP() << "two parent owners";
-    for (bool replicated : {true, false}) {
+    for (bool replicated : {true, false}) for (bool stored_faces : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "replicated " << replicated << ", stored faces " << stored_faces);
         const bool first = comm.rank() == 0;
         const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
         auto base = std::make_shared<svmp::MeshBase>();
@@ -688,7 +689,8 @@ TEST(PlanarMaterialCutMPI, CheckpointPreservesWettedWallIncidenceWhenVertexNumbe
             base->build_from_arrays(2, {0, 0, 1, 0, 0, 1}, {0, 3}, {0, 1, 2}, {tri});
         else
             base->build_from_arrays(2, {1, 0, 1, 1, 0, 1}, {0, 3}, {0, 1, 2}, {tri});
-        base->finalize({.codim1_storage = svmp::MeshCodim1StorageMode::None, .edge_storage = false});
+        if (stored_faces) base->finalize();
+        else base->finalize({.codim1_storage = svmp::MeshCodim1StorageMode::None, .edge_storage = false});
         const auto native = std::make_shared<svmp::Mesh>(std::move(base), svmp::MeshComm(MPI_COMM_WORLD));
         if (replicated) {
             native->set_cell_gids({0, 1});
@@ -716,6 +718,13 @@ TEST(PlanarMaterialCutMPI, CheckpointPreservesWettedWallIncidenceWhenVertexNumbe
         else native->set_vertex_gids({102, 104, 103});
         const auto packet = systems::packPlanarMaterialCheckpoint(cut, mesh, comm);
         const auto restored = systems::restorePlanarMaterialCheckpoint(materialRequest(), mesh, packet, comm);
+        const auto fresh = systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, owned, comm);
+        EXPECT_EQ(packet, systems::packPlanarMaterialCheckpoint(fresh, mesh, comm));
+        for (const auto* geometry : {&cut, &restored, &fresh}) {
+            Real area = 0;
+            for (const auto& overlap : geometry->overlaps) area += overlap.source_measure * overlap.jacobian;
+            EXPECT_DOUBLE_EQ(systems::collectiveSumDouble(area, comm), 1. / 8);
+        }
         dofs::DofHandler field;
         field.distributeDofs(*native, spaces::H1Space(ElementType::Triangle3, 1));
         field.finalize();
@@ -739,12 +748,38 @@ TEST(PlanarMaterialCutMPI, CheckpointPreservesWettedWallIncidenceWhenVertexNumbe
     }
 }
 
+TEST(PlanarMaterialCutMPI, CanonicalExchangePreservesAnAppendedAssignedFace)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two owners of disjoint triangles";
+    const auto rank = comm.rank();
+    const Real offset = 2 * rank;
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<svmp::MeshBase>();
+    base->build_from_arrays(2, {offset, 0, offset + 1, 0, offset, 1, 8, 0, 9, 0}, {0, 3}, {0, 1, 2}, {tri});
+    base->finalize();
+    base->add_boundary_face(0, {3, 4});  // A supplied shared edge beside the generated triangle sides.
+    svmp::Mesh native(base, svmp::MeshComm(MPI_COMM_WORLD));
+    native.set_vertex_gids({10 * rank, 10 * rank + 1, 10 * rank + 2, 40, 41});
+    native.set_cell_gids({rank});
+    const assembly::MeshAccess mesh(native);
+    for (int f = 0; f < 3; ++f) EXPECT_FALSE(mesh.assignedFaceGlobalId(f));
+    EXPECT_EQ(mesh.assignedFaceGlobalId(3), 0);
+    native.build_exchange_patterns();
+    for (int f = 0; f < 3; ++f) {
+        EXPECT_EQ(mesh.assignedFaceGlobalId(f), native.face_gids()[f]);
+        EXPECT_EQ(native.owner_rank_face(f), rank);
+    }
+    EXPECT_EQ(mesh.assignedFaceGlobalId(3), 0);
+    EXPECT_EQ(native.owner_rank_face(3), 0);
+}
+
 TEST(PlanarMaterialCutMPI, UsesAvailableEdgeIdentitiesBeforeVertexNumberingIsComplete)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);
     if (comm.size() != 2) GTEST_SKIP() << "two zero-halo parent owners";
     const bool first = comm.rank() == 0;
-    enum class Faces { None, Shared, Distinct, LocalOrdinals };
+    enum class Faces { None, Shared, Distinct, LocalOrdinals, AssignedIota, PartialShared };
     enum class Outcome { Capture, RejectCapture, RejectCut };
     struct Case {
         Faces faces;
@@ -753,6 +788,9 @@ TEST(PlanarMaterialCutMPI, UsesAvailableEdgeIdentitiesBeforeVertexNumberingIsCom
         Outcome outcome;
         Real wet_area = 1;
         bool shared_tip = false;
+        Faces second_faces = faces;
+        bool build_exchange = false;
+        int fully_numbered_rank = -1;
     };
     for (const Case test : {
              Case{Faces::Shared, 0, true, Outcome::Capture},
@@ -766,18 +804,29 @@ TEST(PlanarMaterialCutMPI, UsesAvailableEdgeIdentitiesBeforeVertexNumberingIsCom
              Case{Faces::None, 0, true, Outcome::Capture},
              Case{Faces::LocalOrdinals, 0, true, Outcome::Capture},
              Case{Faces::LocalOrdinals, 0, false, Outcome::RejectCapture},
+             Case{Faces::PartialShared, 0, true, Outcome::Capture},
+             Case{Faces::AssignedIota, 0, true, Outcome::RejectCut},
+             // Rank 0 has generated ordinals. Rank 1 has either supplied or canonical face IDs.
+             Case{Faces::LocalOrdinals, 2, true, Outcome::Capture, 1, false, Faces::Distinct},
+             Case{Faces::LocalOrdinals, 2, true, Outcome::Capture, 1. / 128, false, Faces::Distinct},
+             Case{Faces::LocalOrdinals, 2, true, Outcome::Capture, 1, false, Faces::LocalOrdinals, true, 1},
+             Case{Faces::LocalOrdinals, 2, true, Outcome::Capture, 1. / 128, false, Faces::LocalOrdinals, true, 1},
+             // An explicitly supplied iota survives exchange, even with fully numbered vertices.
+             Case{Faces::AssignedIota, 2, true, Outcome::RejectCut, 1, false, Faces::Distinct, true, 0},
+             Case{Faces::LocalOrdinals, 2, true, Outcome::Capture, 1, false, Faces::AssignedIota, true},
              Case{Faces::Shared, 1, false, Outcome::RejectCut},
              Case{Faces::Distinct, 2, true, Outcome::RejectCut}}) {
-        SCOPED_TRACE(::testing::Message() << "faces " << int(test.faces) << ", known "
+        const Faces local_faces = first ? test.faces : test.second_faces;
+        SCOPED_TRACE(::testing::Message() << "faces " << int(local_faces) << ", known "
                                           << test.known_endpoints << ", joined " << test.joined << ", area " << test.wet_area);
         const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
         auto base = std::make_shared<svmp::MeshBase>();
         const std::vector<svmp::real_t> x = first ? std::vector<svmp::real_t>{0, 0, 1, 0, 0, 1}
                                                    : std::vector<svmp::real_t>{1, 0, 1, 1, 0, 1};
-        const std::vector<svmp::index_t> nodes = !first && test.faces == Faces::None
+        const std::vector<svmp::index_t> nodes = !first && local_faces == Faces::None
             ? std::vector<svmp::index_t>{2, 1, 0} : std::vector<svmp::index_t>{0, 1, 2};
         base->build_from_arrays(2, x, {0, 3}, nodes, {tri});
-        if (test.faces == Faces::None)
+        if (local_faces == Faces::None)
             base->finalize({.codim1_storage = svmp::MeshCodim1StorageMode::None, .edge_storage = false});
         else
             base->finalize();
@@ -785,22 +834,38 @@ TEST(PlanarMaterialCutMPI, UsesAvailableEdgeIdentitiesBeforeVertexNumberingIsCom
         native.set_cell_gids({comm.rank()});
         native.set_ownership(0, svmp::EntityKind::Volume, svmp::Ownership::Owned, comm.rank());
         const assembly::MeshAccess mesh(native);
-        std::vector<svmp::gid_t> faces(native.n_faces());
-        for (std::size_t f = 0; f < faces.size(); ++f) {
-            const auto local = static_cast<GlobalIndex>(f);
-            const auto side = mesh.getLocalFaceIndex(local, 0);
-            const bool diagonal = side == (first ? 1 : 2);
-            if (test.faces == Faces::LocalOrdinals) faces[f] = local;
-            else faces[f] = diagonal && test.faces == Faces::Shared ? 10 : 20 + 3 * comm.rank() + local;
+        if (local_faces != Faces::LocalOrdinals && local_faces != Faces::None) {
+            std::vector<svmp::gid_t> faces(native.n_faces());
+            for (std::size_t f = 0; f < faces.size(); ++f) {
+                const auto local = static_cast<GlobalIndex>(f);
+                const bool diagonal = mesh.getLocalFaceIndex(local, 0) == (first ? 1 : 2);
+                if (local_faces == Faces::AssignedIota) faces[f] = local;
+                else if (local_faces == Faces::PartialShared) faces[f] = diagonal ? 0 : svmp::INVALID_GID;
+                else if (local_faces == Faces::Shared && diagonal) faces[f] = 10;
+                else faces[f] = 20 + 3 * comm.rank() + local;
+            }
+            native.set_face_gids(std::move(faces));
         }
-        native.set_face_gids(faces);
         std::vector<svmp::gid_t> complete = first ? std::vector<svmp::gid_t>{101, 102, 103}
             : test.joined ? std::vector<svmp::gid_t>{102, 104, 103} : std::vector<svmp::gid_t>{105, 104, 106};
         if (test.shared_tip && !first) complete[0] = 102;
         std::vector<svmp::gid_t> initial(3, svmp::INVALID_GID);
         if (test.known_endpoints >= 1) initial[first ? 1 : 0] = complete[first ? 1 : 0];
         if (test.known_endpoints == 2) initial[2] = complete[2];
+        if (comm.rank() == test.fully_numbered_rank) initial = complete;
         native.set_vertex_gids(initial);
+        if (test.build_exchange) {
+            const auto before = native.face_gids();
+            native.build_exchange_patterns();
+            const bool canonicalized = local_faces == Faces::LocalOrdinals && comm.rank() == test.fully_numbered_rank;
+            EXPECT_EQ(native.face_gids() != before, canonicalized);
+            for (std::size_t f = 0; f < native.n_faces(); ++f) {
+                EXPECT_EQ(mesh.assignedFaceGlobalId(f).has_value(), local_faces != Faces::LocalOrdinals || canonicalized);
+                EXPECT_EQ(mesh.getBoundaryFaceGlobalId(f), native.face_gids()[f]);
+                // The IDs on the opposite rank are all local, or are in a disjoint namespace.
+                EXPECT_EQ(native.owner_rank_face(f), comm.rank());
+            }
+        }
 
         std::vector<PlanarMaterialTriangle> owned;
         if (first) {
@@ -810,6 +875,8 @@ TEST(PlanarMaterialCutMPI, UsesAvailableEdgeIdentitiesBeforeVertexNumberingIsCom
             t.source_coordinates = t.departure = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}};
             if (test.wet_area == 0)
                 t.arrival = {{{2, 2, 0}, {3, 2, 0}, {2, 3, 0}}};
+            else if (test.wet_area == 1. / 128)
+                t.arrival = t.departure;
             else if (test.wet_area == .5)
                 t.arrival = {{{-1, -1, 0}, {1.5, -1, 0}, {1.5, 1.5, 0}}};
             else

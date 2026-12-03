@@ -2260,7 +2260,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
 {
     if ((!map && !p1 && !continuation) || mesh.dimension() != 2 ||
         accepted.request().frame != geometry::CutGeometryFrame::Reference ||
-        (mesh.parallelSize() > 1 && !mesh.globalEntityIdsAvailable())) {
+        (mesh.parallelSize() > 1 && !mesh.globalCellIdsAvailable())) {
         throw std::invalid_argument("invalid accepted planar material geometry or position map");
     }
     const auto& req = accepted.request();
@@ -2796,7 +2796,7 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     }
     request.aligned_zero_interface_parent_side = Side::Negative;
     if (!request.valid() || request.frame != geometry::CutGeometryFrame::Reference || mesh.dimension() != 2 ||
-        (mesh.parallelSize() > 1 && !mesh.globalEntityIdsAvailable()) ||
+        (mesh.parallelSize() > 1 && !mesh.globalCellIdsAvailable()) ||
         request.resolvedClippedVolumeQuadratureOrder() > kMaximumSimplexSubdivisionCutVolumeOrder) {
         throw std::invalid_argument(
             "invalid planar material cut request, fixed background, or global identities");

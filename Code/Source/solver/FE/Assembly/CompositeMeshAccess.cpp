@@ -493,9 +493,21 @@ bool CompositeMeshAccess::globalEntityIdsAvailable() const
            participants_.front().access->globalEntityIdsAvailable();
 }
 
+bool CompositeMeshAccess::globalCellIdsAvailable() const
+{
+    return participants_.size() == 1u && participants_.front().access->globalCellIdsAvailable();
+}
+
+std::optional<GlobalIndex> CompositeMeshAccess::assignedFaceGlobalId(GlobalIndex face) const
+{
+    if (participants_.size() != 1u) return std::nullopt;
+    const auto location = storedFaceLocation(face);
+    return participants_.front().access->assignedFaceGlobalId(location.local_id);
+}
+
 GlobalIndex CompositeMeshAccess::getCellGlobalId(GlobalIndex cell_id) const
 {
-    if (!globalEntityIdsAvailable()) {
+    if (!globalCellIdsAvailable()) {
         throw composite_error(
             "partition-independent cell ids are unavailable for this composite mesh");
     }
