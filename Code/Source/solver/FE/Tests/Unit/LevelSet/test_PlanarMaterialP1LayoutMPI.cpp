@@ -328,7 +328,7 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
         EXPECT_EQ(system.dofHandler().getNumDofs(), total);
         auto perm = system.dofPermutation();
         ASSERT_TRUE(perm);
-        EXPECT_EQ(perm->dofs_per_node, background ? 1 : 3);
+        EXPECT_EQ(perm->dof_per_node, background ? 1 : 3);
         ASSERT_EQ(perm->inverse.size(), static_cast<std::size_t>(total));
         ASSERT_NE(system.distributedSparsityIfAvailable("mass"), nullptr);
         for (GlobalIndex row = 0; row < n; ++row) {

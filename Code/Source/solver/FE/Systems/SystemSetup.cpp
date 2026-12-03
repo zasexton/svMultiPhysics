@@ -5099,6 +5099,15 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                 backend_fields = &scalar_rows;
             }
         }
+        // A cell-local field next to a field that is not cell-local shares no
+        // node with it, so no block of one size holds both: one backend row
+        // per DOF (the backend owner of a cell's DOFs is the cell's owner).
+        // A property of the field set, the same on every rank.
+        if (backend_fields == &field_map_ && mixesCellLocalFields()) {
+            scalar_rows.addScalarField("algebraic row", dof_handler_.getNumDofs());
+            scalar_rows.finalize();
+            backend_fields = &scalar_rows;
+        }
         backend_map =
             tryBuildNodalInterleavedDofMap(dof_handler_, *backend_fields, meshAccess(), opts.dof_options);
     }
@@ -6219,7 +6228,6 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
     if (nodal_map.has_value() || backend_map.has_value()) {
         auto& map = nodal_map.has_value() ? *nodal_map : *backend_map;
         auto perm = std::make_shared<backends::DofPermutation>();
-        perm->dofs_per_node = map.dof_per_node;
         perm->owner_rank.assign(map.fe_to_fs.size(), -1);
         if (map.dof_per_node > 0) {
             for (GlobalIndex backend_dof = 0;
@@ -6232,6 +6240,7 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
         perm->forward = std::move(map.fe_to_fs);
         perm->inverse = std::move(map.fs_to_fe);
         perm->node_key = std::move(map.node_key);
+        perm->dof_per_node = map.dof_per_node;
         dof_permutation_ = std::move(perm);
     } else {
         dof_permutation_.reset();

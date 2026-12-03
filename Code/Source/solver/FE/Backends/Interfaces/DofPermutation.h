@@ -36,10 +36,11 @@ struct DofPermutation {
     // mesh node on every partition and distinct for distinct nodes.  Used by
     // preconditioners whose construction must not depend on the partition.
     std::vector<std::uint64_t> node_key{};
-
-    /// Scalar rows in each backend node of this particular permutation.
-    /// Zero is an unspecified width for user-supplied permutations.
-    int dofs_per_node{0};
+    // Backend DOFs per backend node (the block size the backend node ids above
+    // use); 0 when unknown.  The FE system's layout sets it: the per-node
+    // component count for fields that share one node set, 1 for a field set
+    // that mixes cell-local fields with other fields (one row per DOF).
+    int dof_per_node{0};
 
     [[nodiscard]] bool empty() const noexcept { return forward.empty() && inverse.empty(); }
 };

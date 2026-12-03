@@ -2450,6 +2450,28 @@ FSILS (Fast Scalable Iterative Linear Solver) integration.
 | `commu.h` | MPI communication |
 | `omp_la.h` | OpenMP linear algebra |
 
+FSILS holds one block of DOFs per backend node.  `FESystem::setup` gives the
+backend its layout as `dofPermutation()`: node-interleaved blocks of the
+per-node components when the fields share one node set, one row per DOF for a
+field set that mixes cell-local fields with other fields
+(`FESystem::mixesCellLocalFields()`); `DofPermutation::dof_per_node` carries the
+block size, and the backend owner of every DOF is its FE owner.
+
+Only FSILS reads `dofPermutation()`.  With one row per DOF, its BlockSchur solve
+refuses (it needs a saddle-point split within each node block) and its AMG right
+preconditioner is skipped (it needs more than one DOF per node), so a system
+that mixes cell-local fields with other fields needs, on FSILS, a Krylov method
+(GMRES, BiCGSTAB; convergence on such systems not measured here) or the gathered
+direct solve.  PETSc and Trilinos
+receive the distributed pattern in the backend indexing (node-interleaved, as
+nodal field sets already do without FSILS row ownership) but do not read the
+permutation: a limitation that predates the per-DOF layout; neither backend is
+tested with these layouts.  The Application's `SimulationBuilder` takes the
+block size and permutation from the system for these field sets; that branch
+has no test of its own here: it is covered only through the path the FE layout
+tests and the Navier-Stokes rank test share (the same `FESystem` query and
+permutation), and the Application suite exercises the builder at integration.
+
 ---
 
 ## Usage Examples

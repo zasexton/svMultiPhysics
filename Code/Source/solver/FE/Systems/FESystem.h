@@ -726,6 +726,18 @@ public:
      * with the bordered correction.
      */
     [[nodiscard]] bool hasBorderedGlobalFields() const noexcept;
+    /**
+     * @brief True when the unknowns hold a cell-local field next to a field that is not cell-local
+     *
+     * A cell-local field is cell-scoped with L2 continuity: every DOF is
+     * numbered on one cell (e.g. Space(SpaceType::L2, element, order, dim)).
+     * Such a field shares no node with the other fields, so no backend block
+     * of one size holds both: the backend layout of the system (setup,
+     * dofPermutation()) then takes one row per DOF
+     * (DofPermutation::dof_per_node == 1), whatever the rank count.  Fields
+     * outside the monolithic vector (bordered global fields) do not count.
+     */
+    [[nodiscard]] bool mixesCellLocalFields() const noexcept;
     /// The number of bordered global DOFs (0 without the bordered lowering).
     [[nodiscard]] GlobalIndex numBorderedGlobalDofs() const noexcept
     {

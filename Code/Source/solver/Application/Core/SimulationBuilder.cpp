@@ -1006,7 +1006,7 @@ std::shared_ptr<const svmp::FE::backends::DofPermutation> build_fsils_dof_permut
   }
 
   auto perm = std::make_shared<DofPermutation>();
-  perm->dofs_per_node = dof_per_node;
+  perm->dof_per_node = dof_per_node;
   perm->forward.assign(static_cast<std::size_t>(total_dofs), svmp::FE::INVALID_GLOBAL_INDEX);
   perm->inverse.assign(static_cast<std::size_t>(total_dofs), svmp::FE::INVALID_GLOBAL_INDEX);
 
@@ -1683,9 +1683,15 @@ SimulationSolvers createSimulationSolvers(const Parameters& params, svmp::FE::sy
 
   svmp::FE::backends::BackendFactory::CreateOptions create_options{};
   const auto permutation = system.dofPermutation();
-  if (backend_kind == svmp::FE::backends::BackendKind::FSILS && permutation && permutation->dofs_per_node > 0) {
-    create_options.dof_per_node = permutation->dofs_per_node;
-    create_options.dof_permutation = permutation;
+  const bool per_dof_layout = system.mixesCellLocalFields();
+  if (permutation && permutation->dof_per_node > 0 &&
+      (backend_kind == svmp::FE::backends::BackendKind::FSILS || per_dof_layout)) {
+    create_options.dof_per_node = permutation->dof_per_node;
+    if (backend_kind == svmp::FE::backends::BackendKind::FSILS)
+      create_options.dof_permutation = permutation;
+  } else if (per_dof_layout) {
+    // Cell-local and non-cell-local fields share no backend node block.
+    create_options.dof_per_node = 1;
   } else {
     const auto& fields = system.fieldMap();
     int components = 0;
@@ -1713,7 +1719,8 @@ SimulationSolvers createSimulationSolvers(const Parameters& params, svmp::FE::sy
         std::string(svmp::FE::systems::multiplierLoweringName(system.multiplierLowering())) +
         " lowering.");
   }
-  if (backend_kind == svmp::FE::backends::BackendKind::FSILS && create_options.dof_per_node > 1) {
+  if (backend_kind == svmp::FE::backends::BackendKind::FSILS &&
+      (create_options.dof_per_node > 1 || per_dof_layout)) {
     oopCout() << "[svMultiPhysics::Application] SimulationBuilder: configuring FSILS DOF permutation." << std::endl;
     svmp::FE::dofs::DofDistributionOptions dof_options{};
     {
@@ -1734,8 +1741,11 @@ SimulationSolvers createSimulationSolvers(const Parameters& params, svmp::FE::sy
             "[svMultiPhysics::Application] FSILS requires a node-interleaved DOF permutation in MPI runs, but the FE "
             "system did not provide one. This typically indicates distributed sparsity/permutation setup failed.");
       }
-      create_options.dof_permutation =
-          build_fsils_dof_permutation(system, create_options.dof_per_node, dof_options);
+      // One row per DOF in serial needs no permutation.
+      if (!per_dof_layout) {
+        create_options.dof_permutation =
+            build_fsils_dof_permutation(system, create_options.dof_per_node, dof_options);
+      }
     }
 
     oopCout() << "[svMultiPhysics::Application] SimulationBuilder: FSILS DOF permutation="
