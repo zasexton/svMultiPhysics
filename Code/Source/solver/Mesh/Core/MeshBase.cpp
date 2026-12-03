@@ -430,7 +430,7 @@ MeshBase& MeshBase::operator=(MeshBase&& other) noexcept {
 
     vertex_owner_ = std::move(other.vertex_owner_);
     cell_owner_ = std::move(other.cell_owner_);
-    face_owner_ = std::move(other.face_owner_);
+    face_gid_supplied_ = std::move(other.face_gid_supplied_);
     edge_owner_ = std::move(other.edge_owner_);
 
     vertex_label_id_ = std::move(other.vertex_label_id_);
@@ -506,7 +506,7 @@ void MeshBase::clear() {
     // Clear ownership
     vertex_owner_.clear();
     cell_owner_.clear();
-    face_owner_.clear();
+    face_gid_supplied_.clear();
     edge_owner_.clear();
 
 	    // Clear labels
@@ -734,6 +734,7 @@ void MeshBase::set_faces_from_arrays(
     // Build face global IDs
     face_gid_.resize(face_shape_.size());
     std::iota(face_gid_.begin(), face_gid_.end(), 0);
+    face_gid_supplied_.clear();
     local_face_gid_count_ = static_cast<std::uint32_t>(face_gid_.size());
 
     global2local_face_.clear();
@@ -1717,6 +1718,8 @@ void MeshBase::add_boundary_face(index_t id, const std::vector<index_t>& vertice
         global2local_face_.clear();
     }
     face_shape_.push_back(fshape);
+    face_gid_supplied_.resize(face_gid_.size(), 0);
+    face_gid_supplied_.push_back(id != INVALID_GID);
     face_gid_.push_back(id);
     if (!global2local_face_.empty()) {
         global2local_face_[id] = static_cast<index_t>(face_gid_.size() - 1);
@@ -2785,7 +2788,7 @@ void MeshBase::shrink_to_fit() {
 
     vertex_owner_.shrink_to_fit();
     cell_owner_.shrink_to_fit();
-    face_owner_.shrink_to_fit();
+    face_gid_supplied_.shrink_to_fit();
     edge_owner_.shrink_to_fit();
 
 	    cell_region_id_.shrink_to_fit();
@@ -2842,7 +2845,7 @@ size_t MeshBase::memory_usage_bytes() const {
     // Ownership
     total += vertex_owner_.capacity() * sizeof(Ownership);
     total += cell_owner_.capacity() * sizeof(Ownership);
-    total += face_owner_.capacity() * sizeof(Ownership);
+    total += face_gid_supplied_.capacity() * sizeof(std::uint8_t);
     total += edge_owner_.capacity() * sizeof(Ownership);
 
 	    // Labels
@@ -2982,8 +2985,19 @@ void MeshBase::set_cell_gids(std::vector<gid_t> gids) {
 }
 
 void MeshBase::set_face_gids(std::vector<gid_t> gids) {
+    std::vector<std::uint8_t> supplied(gids.size());
+    std::transform(gids.begin(), gids.end(), supplied.begin(), [](gid_t gid) { return gid != INVALID_GID; });
+    set_rebuilt_face_gids(std::move(gids), std::move(supplied));
+}
+
+void MeshBase::set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied) {
+    face_gid_supplied_ = std::move(supplied);
+    update_generated_face_gids(std::move(gids));
+}
+
+void MeshBase::update_generated_face_gids(std::vector<gid_t> gids, size_t local_count) {
     face_gid_ = std::move(gids);
-    local_face_gid_count_ = 0;
+    local_face_gid_count_ = static_cast<std::uint32_t>(local_count);
     global2local_face_.clear();
     event_bus_.notify(MeshEvent::NumberingChanged);
 }
@@ -3034,7 +3048,7 @@ void MeshBase::ensure_global2local_face() const {
     global2local_face_.clear();
     global2local_face_.reserve(face_gid_.size());
     for (index_t i = 0; i < static_cast<index_t>(face_gid_.size()); ++i) {
-        global2local_face_[face_gid_[i]] = i;
+        if (face_gid_[i] != INVALID_GID) global2local_face_[face_gid_[i]] = i;
     }
 }
 

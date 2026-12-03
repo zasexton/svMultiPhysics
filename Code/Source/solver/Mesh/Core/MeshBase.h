@@ -256,19 +256,25 @@ public:
   const std::vector<gid_t>& vertex_gids() const noexcept { return vertex_gid_; }
   const std::vector<gid_t>& cell_gids() const noexcept { return cell_gid_; }
   const std::vector<gid_t>& face_gids() const noexcept { return face_gid_; }
-  // Rebuilding face topology initializes a prefix with rank-local ordinals.
-  // Incremental faces carry their supplied ID; replacing the ID table assigns every entry.
+  // Local ordinals have no global meaning. A usable global ID can be supplied
+  // by the caller or generated from the numbered vertices of the face.
   size_t local_face_gid_count() const noexcept {
     return face_gid_.empty() ? 0 : local_face_gid_count_;
   }
   gid_t assigned_face_gid(size_t f) const noexcept {
     return f >= local_face_gid_count_ && f < face_gid_.size() ? face_gid_[f] : INVALID_GID;
   }
+  bool face_gid_is_supplied(size_t f) const noexcept {
+    return f < face_gid_supplied_.size() && face_gid_supplied_[f];
+  }
   const std::vector<gid_t>& edge_gids() const noexcept { return edge_gid_; }
 
   void set_vertex_gids(std::vector<gid_t> gids);
   void set_cell_gids(std::vector<gid_t> gids);
   void set_face_gids(std::vector<gid_t> gids);
+  // Rebuilds keep each supplied assignment separate from the generated rows.
+  void set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied);
+  void update_generated_face_gids(std::vector<gid_t> gids, size_t local_count = 0);
   void set_edge_gids(std::vector<gid_t> gids);
 
   index_t global_to_local_cell(gid_t gid) const;
@@ -461,7 +467,7 @@ private:
   // Ownership
   std::vector<Ownership> vertex_owner_;
   std::vector<Ownership> cell_owner_;
-  std::vector<Ownership> face_owner_;
+  std::vector<std::uint8_t> face_gid_supplied_;  // An empty array means all rows are generated.
   std::vector<Ownership> edge_owner_;
 
   // Labels
