@@ -549,6 +549,8 @@ std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interf
     collectivePreparation(comm, "prepare conforming material sources", [&] {
         if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
             throw std::invalid_argument("planar material mesh and communicator disagree");
+        if (!cut.matchesTrajectoryDomain(cut.domain))
+            throw std::invalid_argument("conforming sources require the registered material domain");
         if (comm.isParallel()) {
             distributed_mesh = Builder::distributedMeshDigest(cut);
             epoch = conformingSourceEpoch(cut, distributed_mesh);
