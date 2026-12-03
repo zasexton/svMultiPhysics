@@ -126,6 +126,11 @@ struct InsertionCapabilities {
     bool resolved_vector_entries{false};
     bool contiguous_combined_matrix_insert{false};
     bool exact_rank_one_updates{false};
+    /// The view keeps the rows keepsUnownedRow() names on every rank that
+    /// computes the cell, whatever their owner: an assembler that inserts only
+    /// owned rows passes those rows through (a decorator that eliminates
+    /// cell-local unknowns needs them on ghost cells too).
+    bool keeps_selected_unowned_rows{false};
 };
 
 // ============================================================================
@@ -175,6 +180,14 @@ public:
             .contiguous_combined_matrix_insert = false,
             .exact_rank_one_updates = false,
         };
+    }
+
+    /// Whether this view keeps @p global_row on every rank that computes its
+    /// cell (only consulted when insertionCapabilities() sets
+    /// keeps_selected_unowned_rows).
+    [[nodiscard]] virtual bool keepsUnownedRow(GlobalIndex /*global_row*/) const noexcept
+    {
+        return false;
     }
 
     // =========================================================================
