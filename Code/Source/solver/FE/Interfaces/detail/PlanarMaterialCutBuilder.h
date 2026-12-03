@@ -79,6 +79,10 @@ struct PlanarMaterialOverlapMeasures;
 struct PlanarMaterialCutBuilder {
     using SourceSignatures = std::map<PlanarMaterialSourceId, std::uint64_t>;
     using ExteriorEdges = std::set<std::pair<GlobalIndex, GlobalIndex>>;
+    struct UnnumberedExterior {
+        bool complete_background{};
+        std::set<std::pair<GlobalIndex, LocalIndex>> unique_facets;
+    };
     using RegionalIndices = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
     /// Keep balance integrals and departure chart witnesses exact across owners.
     static PlanarMaterialChartMeasures chartMeasures(const PlanarMaterialTriangle& triangle, Real elapsed,
@@ -105,7 +109,8 @@ struct PlanarMaterialCutBuilder {
     static std::shared_ptr<const void> producer(const PlanarMaterialCut& cut);
     static const SourceSignatures& ownedSources(const PlanarMaterialCut& cut);
     static std::span<const std::uint64_t> ownedTrajectoryWords(const PlanarMaterialCut& cut,
-                                                               const assembly::IMeshAccess& mesh);
+                                                               const assembly::IMeshAccess& mesh,
+                                                               const ExteriorEdges* exterior);
     /// One record per exact original vertex incident on a positive-area owner piece.
     /// Header words are parent, region, simplex, vertex and stencil length.
     /// The stencil encodes just the nonzero rational weights, sorted by global row.
@@ -119,7 +124,7 @@ struct PlanarMaterialCutBuilder {
     static PlanarMaterialCut build(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                    std::span<const PlanarMaterialTriangle> visible, std::uint64_t source_digest,
                                    SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned,
-                                   const ExteriorEdges* exterior = nullptr);
+                                   const ExteriorEdges* exterior = nullptr, const UnnumberedExterior* fallback = nullptr);
 };
 
 } // namespace svmp::FE::interfaces::detail

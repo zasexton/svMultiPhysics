@@ -10,6 +10,7 @@
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Interfaces/PlanarMaterialCut.h"
+#include "LevelSet/PlanarMaterialSignedDistance.h"
 #include "Mesh/Mesh.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/PlanarMaterialTransport.h"
@@ -578,6 +579,71 @@ TEST(PlanarMaterialCutMPI, CheckpointUsesStableVertexIdsAssignedAfterTheCutWasBu
             for (auto& id : complete) if (id == 101) id += 10;
             native->set_vertex_gids(complete);
             EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(early, mesh, comm), std::exception);
+        }
+    }
+}
+
+TEST(PlanarMaterialCutMPI, CheckpointPreservesWettedWallIncidenceWhenVertexNumberingIsCompleted)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two parent owners";
+    for (bool replicated : {true, false}) {
+        const bool first = comm.rank() == 0;
+        const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+        auto base = std::make_shared<svmp::MeshBase>();
+        if (replicated)
+            base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2}, {tri, tri});
+        else if (first)
+            base->build_from_arrays(2, {0, 0, 1, 0, 0, 1}, {0, 3}, {0, 1, 2}, {tri});
+        else
+            base->build_from_arrays(2, {1, 0, 1, 1, 0, 1}, {0, 3}, {0, 1, 2}, {tri});
+        base->finalize({.codim1_storage = svmp::MeshCodim1StorageMode::None, .edge_storage = false});
+        const auto native = std::make_shared<svmp::Mesh>(std::move(base), svmp::MeshComm(MPI_COMM_WORLD));
+        if (replicated) {
+            native->set_cell_gids({0, 1});
+            for (int i = 0; i < 2; ++i)
+                native->set_ownership(i, svmp::EntityKind::Volume,
+                                      i == comm.rank() ? svmp::Ownership::Owned : svmp::Ownership::Ghost, i);
+        } else {
+            native->set_cell_gids({comm.rank()});
+            native->set_ownership(0, svmp::EntityKind::Volume, svmp::Ownership::Owned, comm.rank());
+        }
+        native->set_vertex_gids({});
+        const assembly::MeshAccess mesh(*native);
+        std::vector<PlanarMaterialTriangle> owned;
+        if (first) {
+            auto& t = owned.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = 31;
+            t.source_coordinates = t.departure = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}};
+            t.arrival = {{{-1, -1, 0}, {1.5, -1, 0}, {-1, 1.5, 0}}};
+            t.interface_edges = {3, 4, 5};
+        }
+        const auto cut = systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, owned, comm);
+        if (replicated) native->set_vertex_gids({101, 102, 103, 104});
+        else if (first) native->set_vertex_gids({101, 102, 103});
+        else native->set_vertex_gids({102, 104, 103});
+        const auto packet = systems::packPlanarMaterialCheckpoint(cut, mesh, comm);
+        const auto restored = systems::restorePlanarMaterialCheckpoint(materialRequest(), mesh, packet, comm);
+        dofs::DofHandler field;
+        field.distributeDofs(*native, spaces::H1Space(ElementType::Triangle3, 1));
+        field.finalize();
+        const auto initial = level_set::derivePlanarMaterialSignedDistance(cut, mesh, field);
+        const auto resumed = level_set::derivePlanarMaterialSignedDistance(restored, mesh, field);
+        EXPECT_EQ(initial.open_ends, 2u);
+        EXPECT_EQ(resumed.open_ends, initial.open_ends);
+        EXPECT_EQ(resumed.coefficients, initial.coefficients);
+        if (!replicated) {
+            // The same two geometric edges can instead be opposing walls
+            // with distinct vertex IDs. Their coordinates cannot prove a seam.
+            native->set_vertex_gids({});
+            if (first) owned.front().arrival = {{{-1, -1, 0}, {4, -1, 0}, {-1, 4, 0}}};
+            const auto ambiguous = systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, owned, comm);
+            if (first) native->set_vertex_gids({101, 102, 103});
+            else native->set_vertex_gids({105, 104, 106});
+            EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(ambiguous, mesh, comm), std::exception);
+            const auto resolved = systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, owned, comm);
+            EXPECT_NO_THROW((void)systems::packPlanarMaterialCheckpoint(resolved, mesh, comm));
         }
     }
 }

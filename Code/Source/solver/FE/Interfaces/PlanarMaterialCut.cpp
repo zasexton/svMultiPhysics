@@ -1275,7 +1275,7 @@ detail::PlanarMaterialCutBuilder::ownedSources(const PlanarMaterialCut& cut)
 }
 
 std::span<const std::uint64_t> detail::PlanarMaterialCutBuilder::ownedTrajectoryWords(
-    const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh)
+    const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, const ExteriorEdges* exterior)
 {
     if (!cut.matchesTrajectoryDomain(cut.domain) ||
         &cut.domain.fragments() != &cut.geometry_->registered_domain.fragments())
@@ -1296,7 +1296,20 @@ std::span<const std::uint64_t> detail::PlanarMaterialCutBuilder::ownedTrajectory
         if (chart.digest() != frozen.checkpoint_chart_digest || mesh.isOwnedCell(cell) != frozen.owned)
             throw std::invalid_argument("material checkpoint receiving chart changed on parent " +
                                         std::to_string(chart.global));
-        if (frozen.owned) owned_parents.insert(chart.global);
+        if (!frozen.owned) return;
+        owned_parents.insert(chart.global);
+        if (exterior) {
+            std::uint8_t touched = 0;
+            for (const auto& piece : frozen.material)
+                for (const auto& vertex : piece) touched |= parentFacetMask(vertex);
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (!(touched & (1u << i))) continue;
+                const auto edge = std::minmax(current.ids[i], current.ids[(i + 1) % 3]);
+                if (exterior->contains(edge) != bool(frozen.exterior_facets & (1u << i)))
+                    throw std::invalid_argument("material checkpoint changes wet wall incidence on parent " +
+                                                std::to_string(chart.global));
+            }
+        }
     });
     for (const auto& [source, signature] : cut.geometry_->owned_sources)
         if (!owned_parents.contains(source.parent))
@@ -2611,7 +2624,8 @@ std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const Pla
 PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
     std::span<const PlanarMaterialTriangle> trajectories, std::uint64_t source_digest,
-    SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned, const ExteriorEdges* exterior)
+    SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned, const ExteriorEdges* exterior,
+    const UnnumberedExterior* fallback)
 {
     request.implicit_geometry_mode = "PlanarMaterial";
     request.implicit_quadrature_backend = "PlanarMaterial";
@@ -2716,7 +2730,8 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
         }
         for (LocalIndex i = 0; i < 3; ++i) {
             p.exterior[i] = incidences.at(edge_key(p, i)) == 1 &&
-                            (mesh.parallelSize() == 1 || !p.owned || physical_faces.contains({p.local, i}));
+                            (mesh.parallelSize() == 1 || !p.owned || physical_faces.contains({p.local, i}) ||
+                             (fallback && (fallback->complete_background || fallback->unique_facets.contains({p.local, i}))));
         }
     }
     std::sort(parents.begin(), parents.end(), [](const Parent& a, const Parent& b) {
