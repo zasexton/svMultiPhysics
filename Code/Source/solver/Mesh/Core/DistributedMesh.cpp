@@ -790,14 +790,14 @@ namespace {
         return ids;
     }
 
-    // Transfer custom numbers by vertex rows within a packet or retained submesh.
+    // Transfer supplied numbers by vertex rows within a packet or retained submesh.
     // Canonical numbers are reconstructed from the destination's vertex numbering.
-    void collect_custom_edge_gids(const svmp::MeshBase& mesh, EdgeNumbers& numbers,
+    void collect_supplied_edge_gids(const svmp::MeshBase& mesh, EdgeNumbers& numbers,
                                   const std::vector<svmp::index_t>* rows = nullptr) {
         if (!mesh.has_assigned_edge_gids()) return;
         const auto& ids = mesh.edge_gids();
         for (size_t e = 0; e < mesh.n_edges() && e < ids.size(); ++e) {
-            if (ids[e] != svmp::INVALID_GID && ids[e] != canonical_edge_gid(numbered_edge(mesh, e)))
+            if (mesh.edge_gid_is_supplied(e))
                 merge_edge_number(numbers, edge_rows(mesh, e, rows), ids[e]);
         }
     }
@@ -806,14 +806,17 @@ namespace {
     void install_edge_gids(svmp::MeshBase& mesh, const EdgeNumbers& assignments, Key key) {
         const auto& current = mesh.edge_gids();
         if (mesh.n_edges() == 0) return;
-        if (mesh.has_assigned_edge_gids() && current.size() == mesh.n_edges() &&
+        if (assignments.empty() && mesh.has_assigned_edge_gids() && current.size() == mesh.n_edges() &&
             std::find(current.begin(), current.end(), svmp::INVALID_GID) == current.end()) return;
         auto ids = effective_edge_gids(mesh);
+        std::vector<std::uint8_t> supplied(ids.size());
         std::unordered_set<svmp::gid_t> used;
         for (size_t e = 0; e < ids.size(); ++e) {
-            if (!assignments.empty()) {
-                const auto it = assignments.find(key(e));
-                if (it != assignments.end()) ids[e] = it->second;
+            supplied[e] = mesh.edge_gid_is_supplied(e);
+            const auto it = assignments.find(key(e));
+            if (it != assignments.end() && it->second != svmp::INVALID_GID) {
+                ids[e] = it->second;
+                supplied[e] = 1;
             }
             if (ids[e] == svmp::INVALID_GID) {
                 if (assignments.empty() && !mesh.has_assigned_edge_gids()) return;
@@ -822,7 +825,30 @@ namespace {
             if (!used.insert(ids[e]).second)
                 throw std::runtime_error("DistributedMesh: canonical edge GID collision detected");
         }
-        mesh.set_edge_gids(std::move(ids));
+        mesh.set_rebuilt_edge_gids(std::move(ids), std::move(supplied));
+    }
+
+    template<class Key>
+    EdgeNumbers index_edge_gids(const svmp::MeshBase& mesh, Key key) {
+        EdgeNumbers numbers;
+        for (size_t e = 0; e < mesh.n_edges(); ++e)
+            numbers.emplace(key(e), mesh.edge_gids().at(e));
+        return numbers;
+    }
+
+    // All participants must finish validation before any publishes its new topology.
+    template<class Prepare>
+    void prepare_collectively(MPI_Comm comm, Prepare prepare) {
+        std::string message;
+        try {
+            prepare();
+        } catch (const std::exception& error) {
+            message = error.what();
+        }
+        int failed = !message.empty();
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_LOR, comm);
+        if (failed)
+            throw std::runtime_error(message.empty() ? "DistributedMesh: mesh preparation failed on another rank" : message);
     }
 
     void ensure_canonical_edge_gids(svmp::MeshBase& mesh, const EdgeNumbers& custom_rows = {},
@@ -1203,7 +1229,7 @@ static MeshBase extract_submesh(const MeshBase& global_mesh,
     // These are required for production boundary-condition fidelity.
     FaceTopologyIndex faces(submesh, &local_vertices, false);
     EdgeNumbers custom_edges;
-    collect_custom_edge_gids(global_mesh, custom_edges);
+    collect_supplied_edge_gids(global_mesh, custom_edges);
     ensure_canonical_edge_gids(submesh, custom_edges, &local_vertices);
     const auto global_face_gids = face_transfer_keys(global_mesh, nullptr, false);
     const auto global_edge_gids = effective_edge_gids(global_mesh);
@@ -1594,11 +1620,11 @@ static void serialize_mesh(const MeshBase& mesh, std::vector<char>& buffer) {
     if (unique_face_keys.size() != face_gids.size()) face_gids = face_transfer_keys(mesh, nullptr, false);
     const auto edge_gids = effective_edge_gids(mesh);
     EdgeNumbers custom_edges;
-    collect_custom_edge_gids(mesh, custom_edges);
+    collect_supplied_edge_gids(mesh, custom_edges);
 
     const int codim1_storage_mode = static_cast<int>(mesh.codim1_storage_mode());
-    // Mode 2 adds the source vertex rows for noncanonical edge assignments.
-    const int edge_storage_enabled = mesh.n_edges() == 0 ? 0 : custom_edges.empty() ? 1 : 2;
+    // Mode 3 carries only genuine assignments, keyed by packet vertex rows.
+    const int edge_storage_enabled = mesh.n_edges() == 0 ? 0 : custom_edges.empty() ? 1 : 3;
     append_data(&codim1_storage_mode, sizeof(int));
     append_data(&edge_storage_enabled, sizeof(int));
 
@@ -1612,8 +1638,14 @@ static void serialize_mesh(const MeshBase& mesh, std::vector<char>& buffer) {
     append_data(&n_edges, sizeof(std::uint64_t));
     if (n_edges > 0) {
         append_data(edge_gids.data(), static_cast<size_t>(n_edges) * sizeof(gid_t));
-        if (edge_storage_enabled == 2)
-            append_data(mesh.edge2vertex().data(), mesh.n_edges() * sizeof(mesh.edge2vertex()[0]));
+        if (edge_storage_enabled == 3) {
+            const std::uint64_t count = custom_edges.size();
+            append_data(&count, sizeof(count));
+            for (const auto& [rows, gid] : custom_edges) {
+                append_data(rows.data(), sizeof(rows));
+                append_data(&gid, sizeof(gid));
+            }
+        }
     }
 
     // Boundary labels per face (sparse: only non-INVALID_LABEL entries).
@@ -2039,11 +2071,25 @@ static void deserialize_mesh(const std::vector<char>& buffer, MeshBase& mesh) {
     }
 
     EdgeNumbers packet_edges;
-    if (edge_storage_enabled == 2) {
+    if (edge_storage_enabled == 3) {
+        std::uint64_t count = 0;
+        read_data(&count, sizeof(count));
+        if (count > n_edges) throw std::runtime_error("deserialize_mesh: too many edge assignments");
+        for (std::uint64_t i = 0; i < count; ++i) {
+            EdgeVertices rows;
+            gid_t gid;
+            read_data(rows.data(), sizeof(rows));
+            read_data(&gid, sizeof(gid));
+            merge_edge_number(packet_edges, rows, gid);
+        }
+    } else if (edge_storage_enabled == 2) {
+        // Older packets recorded every effective ID without a provenance flag.
         for (const auto id : edge_gids) {
             std::array<index_t, 2> rows;
             read_data(rows.data(), sizeof(rows));
-            merge_edge_number(packet_edges, ordered_edge(rows[0], rows[1]), id);
+            const auto vertices = ordered_edge(vertex_gid_at(mesh, rows[0]), vertex_gid_at(mesh, rows[1]));
+            if (id != canonical_edge_gid(vertices))
+                merge_edge_number(packet_edges, ordered_edge(rows[0], rows[1]), id);
         }
     }
 
@@ -3088,13 +3134,12 @@ void DistributedMesh::build_ghost_layer(int levels) {
     // Ensure ownership arrays exist for the base partition (owned/shared).
     gather_shared_entities();
 
-    ghost_levels_ = levels;
-
     auto rebuild_with_ghost_meshes = [&](const std::vector<std::pair<rank_t, MeshBase>>& incoming) -> std::vector<gid_t> {
         // Ghost-layer construction is a collective operation. Even ranks that do not
         // receive any new ghost entities in a given layer must still participate in
         // the shared-entity detection collectives to avoid deadlocks.
         if (incoming.empty()) {
+            prepare_collectively(comm_, [] {});
             std::vector<index_t> explicit_ghost_vertices;
             explicit_ghost_vertices.reserve(ghost_vertices_.size());
             for (index_t v = 0; v < static_cast<index_t>(vertex_owner_.size()); ++v) {
@@ -3197,8 +3242,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	        std::vector<FaceGidAssignment> face_assignments;
 	        collect_face_gid_assignments(*local_mesh_, *face_gid_snapshot, face_assignments);
 	        auto edge_gid_snapshot = std::make_shared<std::vector<gid_t>>(local_mesh_->edge_gids());
-            EdgeNumbers custom_edges;
-            collect_custom_edge_gids(*local_mesh_, custom_edges);
+
 
 	        // Preserve entity sets (Vertex/Volume by index; Face/Edge by canonical GID).
 	        struct SetSnapshot {
@@ -3244,7 +3288,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	        snapshot_index_sets(EntityKind::Vertex, old_n_vertices);
 	        snapshot_index_sets(EntityKind::Volume, old_n_cells);
 	        snapshot_gid_sets(EntityKind::Face, *face_gid_snapshot);
-	        snapshot_gid_sets(EntityKind::Edge, *edge_gid_snapshot);
+
 
 	        snapshot_fields(EntityKind::Vertex, old_n_vertices);
 	        snapshot_fields(EntityKind::Volume, old_n_cells);
@@ -3360,7 +3404,6 @@ void DistributedMesh::build_ghost_layer(int levels) {
             auto& keys = incoming_face_keys[owner_rank];
             keys = face_transfer_keys(m, &rows, false);
             collect_face_gid_assignments(m, keys, face_assignments, true);
-            collect_custom_edge_gids(m, custom_edges, &rows);
         }
 
         std::vector<CellShape> new_cell_shapes = local_mesh_->cell_shapes();
@@ -3396,23 +3439,44 @@ void DistributedMesh::build_ghost_layer(int levels) {
             }
         }
 
-        // Rebuild mesh (this clears fields, so restore after).
         const int dim = local_mesh_->dim();
-        local_mesh_->clear();
-        local_mesh_->build_from_arrays(dim,
-                                       std::move(new_coords),
-                                       std::move(new_offsets),
-                                       std::move(new_conn),
-                                       std::move(new_cell_shapes));
-        local_mesh_->set_vertex_gids(std::move(new_vertex_gids));
-	        local_mesh_->set_cell_gids(std::move(new_cell_gids));
-	        MeshFinalizeOptions rebuilt_topology_options{};
-	        rebuilt_topology_options.codim1_storage = MeshCodim1StorageMode::Full;
-	        rebuilt_topology_options.edge_storage = old_n_edges > 0;
-	        local_mesh_->finalize(rebuilt_topology_options);
+        MeshBase rebuilt;
+        std::map<rank_t, std::vector<gid_t>> incoming_edge_gids_by_rank;
+        prepare_collectively(comm_, [&] {
+            MeshFinalizeOptions options{};
+            options.edge_storage = old_n_edges > 0;
+            rebuilt.build_from_arrays(dim, std::move(new_coords), std::move(new_offsets),
+                                      std::move(new_conn), std::move(new_cell_shapes));
+            rebuilt.set_vertex_gids(std::move(new_vertex_gids));
+            rebuilt.set_cell_gids(std::move(new_cell_gids));
+            rebuilt.finalize(options);
 
-	        FaceTopologyIndex faces(*local_mesh_, nullptr, false);
-	        ensure_canonical_edge_gids(*local_mesh_, custom_edges);
+            EdgeNumbers assignments;
+            if (options.edge_storage) {
+                collect_supplied_edge_gids(*local_mesh_, assignments);
+                for (const auto& [rank, m] : incoming)
+                    collect_supplied_edge_gids(m, assignments, &incoming_vertex_rows.at(rank));
+            }
+            ensure_canonical_edge_gids(rebuilt, assignments);
+
+            // Source IDs may name a different edge on a peer. Address metadata
+            // by its endpoints in the merged vertex table before replacing the mesh.
+            const auto resolved = index_edge_gids(rebuilt, [&](size_t e) { return edge_rows(rebuilt, e); });
+            const auto resolved_ids = [&](const MeshBase& source, const std::vector<index_t>* rows) {
+                std::vector<gid_t> ids(source.n_edges(), INVALID_GID);
+                for (size_t e = 0; e < ids.size(); ++e) {
+                    const auto it = resolved.find(edge_rows(source, e, rows));
+                    if (it != resolved.end()) ids[e] = it->second;
+                }
+                return ids;
+            };
+            *edge_gid_snapshot = resolved_ids(*local_mesh_, nullptr);
+            for (const auto& [rank, m] : incoming)
+                incoming_edge_gids_by_rank.emplace(rank, resolved_ids(m, &incoming_vertex_rows.at(rank)));
+        });
+        snapshot_gid_sets(EntityKind::Edge, *edge_gid_snapshot);
+        local_mesh_->replace_with_rebuilt_mesh(std::move(rebuilt));
+        FaceTopologyIndex faces(*local_mesh_, nullptr, false);
 
 	        // Restore communicator-wide label registry (name <-> id).
 	        for (const auto& [label, name] : label_registry) {
@@ -3593,7 +3657,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                }
 	            }
 
-	            const auto& incoming_edge_gids = incoming_mesh.edge_gids();
+	            const auto& incoming_edge_gids = incoming_edge_gids_by_rank.at(owner_rank);
 	            const auto& incoming_edge_labels = incoming_mesh.edge_label_ids();
 	            if (incoming_edge_gids.size() == incoming_mesh.n_edges() &&
 	                incoming_edge_labels.size() == incoming_mesh.n_edges()) {
@@ -3683,7 +3747,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	            merge_codim_sets_by_gid(EntityKind::Face,
 	                                    incoming_face_keys.at(owner_rank));
 	            merge_codim_sets_by_gid(EntityKind::Edge,
-	                                    incoming_mesh.edge_gids());
+	                                    incoming_edge_gids_by_rank.at(owner_rank));
 	        }
 
 	        // Restore fields (all kinds), remapping face/edge data by canonical GIDs.
@@ -3763,7 +3827,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
                         break;
                     case EntityKind::Edge:
                         incoming_count = incoming_mesh.n_edges();
-                        incoming_gids = &incoming_mesh.edge_gids();
+                        incoming_gids = &incoming_edge_gids_by_rank.at(owner_rank);
                         break;
                 }
                 if (!incoming_gids || incoming_gids->size() != incoming_count) {
@@ -4253,6 +4317,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
     // ---- Layer 1: match partition boundary faces and import adjacent cells.
     auto layer1_requests = match_partition_faces();
     std::vector<gid_t> frontier = exchange_cells(layer1_requests);
+    ghost_levels_ = levels;
 
     // ---- Additional layers: expand from the last imported ghost cells.
     for (int layer = 2; layer <= levels; ++layer) {
@@ -5386,7 +5451,7 @@ void DistributedMesh::clear_ghosts() {
 	    collect_face_gid_assignments(*local_mesh_, *face_gid_snapshot, face_assignments);
 	    auto edge_gid_snapshot = std::make_shared<std::vector<gid_t>>(local_mesh_->edge_gids());
 	    EdgeNumbers custom_edges;
-	    collect_custom_edge_gids(*local_mesh_, custom_edges);
+	    collect_supplied_edge_gids(*local_mesh_, custom_edges);
 	    const auto old_face_boundary_labels = local_mesh_->face_boundary_ids();
 	    const auto old_edge_labels = local_mesh_->edge_label_ids();
 
@@ -6219,7 +6284,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
 	    struct MeshPacket {
 	        enum : std::uint32_t {
 	            kMagic = 0x53564d50u, // 'SVMP'
-	            kVersion = 5u,
+	            kVersion = 6u,
 	        };
 
 	        // Header information
@@ -6249,6 +6314,12 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         std::vector<FaceGidAssignment> face_assignments;
         std::vector<gid_t> edge_gids;
         std::vector<std::array<index_t, 2>> edge_vertices;
+        std::vector<std::uint8_t> edge_supplied;
+
+        EdgeVertices numbered_endpoints(size_t e) const {
+            const auto v = edge_vertices.at(e);
+            return ordered_edge(vertex_gids.at(v[0]), vertex_gids.at(v[1]));
+        }
 
         // Sparse labels keyed by canonical GID.
         std::vector<std::pair<gid_t, label_t>> face_boundary_labels;
@@ -6320,6 +6391,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             size += sizeof(std::uint64_t) + face_assignments.size() * sizeof(FaceGidAssignment);
             size += edge_gids.size() * sizeof(gid_t);
             size += edge_vertices.size() * sizeof(edge_vertices[0]);
+            size += edge_supplied.size();
 
             size += sizeof(std::uint64_t); // face_boundary_labels count
             size += face_boundary_labels.size() * (sizeof(gid_t) + sizeof(label_t));
@@ -6451,6 +6523,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             if (!edge_gids.empty()) {
                 append(edge_gids.data(), edge_gids.size() * sizeof(gid_t));
                 append(edge_vertices.data(), edge_vertices.size() * sizeof(edge_vertices[0]));
+                append(edge_supplied.data(), edge_supplied.size());
             }
 
             append_u64(static_cast<std::uint64_t>(face_assignments.size()));
@@ -6669,6 +6742,15 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
                     if (edge_vertices.size() != edge_gids.size())
                         throw std::runtime_error("migrate: inconsistent legacy packet edge count");
                 }
+                edge_supplied.resize(edge_gids.size());
+                if (version >= 6u) {
+                    read(edge_supplied.data(), edge_supplied.size());
+                } else {
+                    for (size_t e = 0; e < edge_gids.size(); ++e) {
+                        const auto id = edge_gids[e];
+                        edge_supplied[e] = id != INVALID_GID && id != canonical_edge_gid(numbered_endpoints(e));
+                    }
+                }
             }
 
             if (version >= 4u) {
@@ -6745,7 +6827,8 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         }
     };
 
-    EdgeNumbers source_edges;
+    const auto source_edge_ids = effective_edge_gids(*local_mesh_);
+    std::map<EdgeVertices, size_t> source_edge_rows;
 	    auto build_packet_for_cells = [&](const std::vector<index_t>& cells, MeshPacket& packet,
 	                                      const FaceTopologyIndex& source_faces, rank_t destination) {
 	        packet = MeshPacket{};
@@ -6857,9 +6940,13 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
 
         packet.edge_vertices = tmp.edge2vertex();
         packet.edge_gids.reserve(tmp.n_edges());
+        std::vector<index_t> source_rows(tmp.n_edges(), INVALID_INDEX);
         for (size_t e = 0; e < tmp.n_edges(); ++e) {
-            const auto it = source_edges.find(numbered_edge(tmp, e));
-            packet.edge_gids.push_back(it == source_edges.end() ? INVALID_GID : it->second);
+            const auto it = source_edge_rows.find(numbered_edge(tmp, e));
+            const bool present = it != source_edge_rows.end();
+            if (present) source_rows[e] = static_cast<index_t>(it->second);
+            packet.edge_gids.push_back(present ? source_edge_ids.at(it->second) : INVALID_GID);
+            packet.edge_supplied.push_back(present && local_mesh_->edge_gid_is_supplied(it->second));
         }
         packet.face_gids = face_transfer_keys(tmp, &vertices_for_packet, true, &migration_face_keys);
         packet.n_faces = static_cast<std::uint64_t>(packet.face_gids.size());
@@ -6888,7 +6975,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         packet.edge_labels.reserve(tmp.n_edges());
         for (size_t e = 0; e < tmp.n_edges(); ++e) {
             const gid_t gid = packet.edge_gids[e];
-            const index_t orig = local_mesh_->global_to_local_edge(gid);
+            const index_t orig = source_rows[e];
             if (orig == INVALID_INDEX) continue;
             const label_t label = local_mesh_->edge_label(orig);
             if (label != INVALID_LABEL) {
@@ -6948,7 +7035,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             std::vector<gid_t> members;
             for (const auto e : local_mesh_->get_set(EntityKind::Edge, set_name)) {
                 if (e < 0 || static_cast<size_t>(e) >= local_mesh_->n_edges()) continue;
-                const gid_t gid = local_mesh_->edge_gids()[static_cast<size_t>(e)];
+                const gid_t gid = source_edge_ids[static_cast<size_t>(e)];
                 if (edge_set.find(gid) == edge_set.end()) continue;
                 members.push_back(gid);
             }
@@ -7040,7 +7127,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
                     const index_t orig =
                         (kind == EntityKind::Face)
                             ? source_faces.find(gid)
-                            : local_mesh_->global_to_local_edge(gid);
+                            : source_rows[i];
                     if (orig == INVALID_INDEX) continue;
                     std::memcpy(fp.data.data() + i * bpe,
                                 src + static_cast<size_t>(orig) * bpe,
@@ -7058,24 +7145,20 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
     // Build local keep packet and outgoing packets.
     MeshPacket keep_packet;
     std::map<rank_t, MeshPacket> send_packets;
-    std::string packet_error;
-    try {
+    prepare_collectively(comm_, [&] {
         FaceTopologyIndex source_faces(*local_mesh_, nullptr, true, &migration_face_keys);
-        ensure_canonical_edge_gids(*local_mesh_);
-        for (size_t e = 0; e < local_mesh_->n_edges(); ++e)
-            merge_edge_number(source_edges, numbered_edge(*local_mesh_, e), local_mesh_->edge_gids().at(e));
+        std::unordered_set<gid_t> used_edge_ids;
+        for (size_t e = 0; e < source_edge_ids.size(); ++e) {
+            const auto id = source_edge_ids[e];
+            if (id != INVALID_GID && !used_edge_ids.insert(id).second)
+                throw std::runtime_error("migrate: distinct source edges have the same GID");
+            source_edge_rows.emplace(numbered_edge(*local_mesh_, e), e);
+        }
         build_packet_for_cells(cells_to_keep, keep_packet, source_faces, my_rank_);
         for (const auto& [rank, cells] : cells_to_send) {
             build_packet_for_cells(cells, send_packets[rank], source_faces, rank);
         }
-    } catch (const std::exception& error) {
-        packet_error = error.what();
-    }
-    int failed = !packet_error.empty();
-    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_LOR, comm_);
-    if (failed) {
-        throw std::runtime_error(packet_error.empty() ? "migrate: invalid mesh data on another rank" : packet_error);
-    }
+    });
 
     // ========================================
     // Step 4: Exchange data sizes
@@ -7143,32 +7226,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         }
     }
 
-    EdgeNumbers destination_edges;
-    auto collect_edges = [&](const MeshPacket& packet) {
-        for (size_t e = 0; e < packet.edge_gids.size(); ++e) {
-            const auto v = packet.edge_vertices.at(e);
-            merge_edge_number(destination_edges, ordered_edge(packet.vertex_gids.at(v[0]), packet.vertex_gids.at(v[1])),
-                              packet.edge_gids[e]);
-        }
-    };
-    try {
-        collect_edges(keep_packet);
-        for (const auto& packet : recv_packets) collect_edges(packet);
-        std::unordered_set<gid_t> used;
-        for (auto& [vertices, id] : destination_edges) {
-            if (id == INVALID_GID) id = canonical_edge_gid(vertices);
-            if (!used.insert(id).second)
-                throw std::runtime_error("migrate: distinct destination edges have the same GID");
-        }
-    } catch (const std::exception& error) {
-        packet_error = error.what();
-    }
-    failed = !packet_error.empty();
-    MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_LOR, comm_);
-    if (failed)
-        throw std::runtime_error(packet_error.empty() ? "migrate: conflicting edge IDs on another rank" : packet_error);
-
-	    // Combine kept (local) and received data into new mesh.
+    // Combine kept (local) and received data into new mesh.
 	    const int spatial_dim = local_mesh_->dim();
 
 	    bool want_current_coords = old_has_current_coords || (keep_packet.has_current_coords != 0);
@@ -7284,15 +7342,48 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         append_cells(packet);
     }
 
-	    // Rebuild local mesh.
-	    local_mesh_->clear();
-	    local_mesh_->build_from_arrays(spatial_dim,
-	                                   std::move(new_coords_ref),
-	                                   std::move(new_cell_offsets),
-	                                   std::move(new_cell_connectivity),
-	                                   std::move(new_cell_shapes));
-	    local_mesh_->set_vertex_gids(std::move(new_vertex_gids));
-	    local_mesh_->set_cell_gids(std::move(new_cell_gids));
+    MeshBase rebuilt;
+    prepare_collectively(comm_, [&] {
+        rebuilt.build_from_arrays(spatial_dim, std::move(new_coords_ref), std::move(new_cell_offsets),
+                                  std::move(new_cell_connectivity), std::move(new_cell_shapes));
+        rebuilt.set_vertex_gids(std::move(new_vertex_gids));
+        rebuilt.set_cell_gids(std::move(new_cell_gids));
+        MeshFinalizeOptions options{};
+        options.edge_storage = destination_has_edges[my_rank_] != 0;
+        rebuilt.finalize(options);
+
+        EdgeNumbers assignments;
+        const auto collect = [&](const MeshPacket& packet) {
+            for (size_t e = 0; e < packet.edge_gids.size(); ++e) {
+                if (packet.edge_supplied[e])
+                    merge_edge_number(assignments, packet.numbered_endpoints(e), packet.edge_gids[e]);
+            }
+        };
+        collect(keep_packet);
+        for (const auto& packet : recv_packets) collect(packet);
+        const auto endpoints = [&](size_t e) { return numbered_edge(rebuilt, e); };
+        install_edge_gids(rebuilt, assignments, endpoints);
+        const auto resolved = index_edge_gids(rebuilt, endpoints);
+
+        // Translate each packet's metadata in its own source number space.
+        const auto remap = [&](MeshPacket& packet) {
+            std::unordered_map<gid_t, gid_t> replacements;
+            for (size_t e = 0; e < packet.edge_gids.size(); ++e) {
+                const auto gid = resolved.at(packet.numbered_endpoints(e));
+                auto& original = packet.edge_gids[e];
+                if (original != INVALID_GID) replacements.emplace(original, gid);
+                original = gid;
+            }
+            for (auto& label : packet.edge_labels) label.first = replacements.at(label.first);
+            for (auto& set : packet.sets) {
+                if (set.kind == EntityKind::Edge)
+                    for (auto& gid : set.gids) gid = replacements.at(gid);
+            }
+        };
+        remap(keep_packet);
+        for (auto& packet : recv_packets) remap(packet);
+    });
+    local_mesh_->replace_with_rebuilt_mesh(std::move(rebuilt));
 
     for (size_t c = 0; c < new_cell_regions.size(); ++c) {
         local_mesh_->set_region_label(static_cast<index_t>(c), new_cell_regions[c]);
@@ -7306,10 +7397,6 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         }
         local_mesh_->set_cell_refinement_levels(std::move(levels));
     }
-
-	    MeshFinalizeOptions destination_options{};
-	    destination_options.edge_storage = destination_has_edges[my_rank_] != 0;
-	    local_mesh_->finalize(destination_options);
 
 	    if (want_current_coords && new_coords_cur.size() == local_mesh_->n_vertices() * static_cast<size_t>(spatial_dim)) {
 	        local_mesh_->set_current_coords(new_coords_cur);
@@ -7327,7 +7414,6 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
 
     // Match incoming metadata to the rebuilt faces and edges before installing supplied face IDs.
     FaceTopologyIndex faces(*local_mesh_, nullptr, true, &migration_face_keys);
-    install_edge_gids(*local_mesh_, destination_edges, [&](size_t e) { return numbered_edge(*local_mesh_, e); });
 
     // Restore vertex labels by GID mapping.
     auto restore_vertex_labels = [&](const MeshPacket& packet) {

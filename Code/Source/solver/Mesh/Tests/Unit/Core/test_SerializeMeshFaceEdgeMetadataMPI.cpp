@@ -586,8 +586,21 @@ int main(int argc, char** argv) {
     ASSERT(first != svmp::INVALID_INDEX);
     ASSERT_EQ(svmp::test::edge_key(decoded, first), svmp::test::edge_key(numbered, 0));
     const auto values = decoded.field_data_as<svmp::real_t>(decoded.field_handle(svmp::EntityKind::Edge, "eval"));
-    for (svmp::index_t e = 0; e < static_cast<svmp::index_t>(decoded.n_edges()); ++e)
+    for (svmp::index_t e = 0; e < static_cast<svmp::index_t>(decoded.n_edges()); ++e) {
+      ASSERT_EQ(decoded.edge_gid_is_supplied(e), e == first);
       ASSERT_NEAR(values[e], svmp::test::expected_edge_value(svmp::test::edge_key(decoded, e)), 1e-12);
+    }
+    // Explicitly supply the canonical value on one row. Only that row carries authority.
+    const size_t row = first == 0 ? 1 : 0;
+    const auto canonical = decoded.edge_gids().at(row);
+    std::vector<svmp::gid_t> prefix(row + 1, svmp::INVALID_GID);
+    prefix[row] = canonical;
+    decoded.set_edge_gids(std::move(prefix));
+    svmp::test::internal::serialize_mesh_for_test(decoded, packet);
+    svmp::test::internal::deserialize_mesh_for_test(packet, numbered);
+    ASSERT(numbered.global_to_local_edge(canonical) != svmp::INVALID_INDEX);
+    for (size_t e = 0; e < numbered.n_edges(); ++e)
+      ASSERT_EQ(numbered.edge_gid_is_supplied(e), numbered.edge_gids()[e] == canonical);
   }
 
   // Meshes distributed during memory-minimal startup may intentionally carry
