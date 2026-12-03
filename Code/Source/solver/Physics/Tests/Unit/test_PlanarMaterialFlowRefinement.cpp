@@ -2,6 +2,9 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <bit>
+#include <map>
 #if SVMP_FE_WITH_MESH
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowRefinement.h"
 #include "FE/Assembly/MeshAccess.h"
@@ -80,14 +83,30 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
     b.interface_edges = {0, 0, 13};
     d.interface_edges = {14, 15, 0};
     c.interface_edges = {16, 17, 18};
-    Coordinates zero{}, constant;
-    constant.fill({1./64, -1./64, 0});
+    const std::array<double,3> active_drift{.125, .125, 0};
+    const std::array<double,3> dormant_drift{-.125+1./64, -.125-1./64, 0};
+    // Start every root inside its accepted source parent. The predictor
+    // translates it across the receiving facet before the solved correction.
+    const auto predictor = [&](Triangle t, const auto& drift) {
+        Coordinates u;
+        u.fill(drift);
+        for (int j = 0; j < 3; ++j) {
+            for (int k = 0; k < 2; ++k) t.departure[j][k] = t.arrival[j][k] - drift[k];
+            const auto& x = t.departure[j];
+            t.source_coordinates[j] = t.source_parent_global_id == 0 ? x :
+                std::array<double,3>{x[0]+x[1]-1, 1-x[0], 0};
+            EXPECT_GE(t.source_coordinates[j][0], 0.);
+            EXPECT_GE(t.source_coordinates[j][1], 0.);
+            EXPECT_LE(t.source_coordinates[j][0]+t.source_coordinates[j][1], 1.);
+        }
+        return t.withLinearVelocityInTime(1, u, u);
+    };
     std::vector<Triangle> roots;
     mesh.forEachOwnedCell([&](auto cell) {
         if (mesh.getCellGlobalId(cell) == 0) {
-            for (const auto& t : {a, b, d}) roots.push_back(t.withLinearVelocityInTime(1, zero, zero));
+            for (const auto& t : {a, b, d}) roots.push_back(predictor(t, active_drift));
         } else {
-            roots.push_back(c.withLinearVelocityInTime(1, constant, constant));
+            roots.push_back(predictor(c, dormant_drift));
         }
     });
     const auto build = [&](const auto& ts) { return S::buildDistributedPlanarMaterialCut(request(), mesh, ts, comm); };
@@ -100,8 +119,9 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
         std::vector<std::array<double,3>> vertices;
         mesh.getCellCoordinates(region.parent_cell, vertices);
         for (int j = 0; j < 3; ++j) {
-            const auto f = dormant.at(region.stable_id) ? -1./64 : std::max(0., vertices[j][0]+vertices[j][1]-1);
-            u[j] = {-f, f, 0};
+            const auto f = std::max(0., vertices[j][0]+vertices[j][1]-1);
+            u[j] = dormant.at(region.stable_id) ? dormant_drift :
+                std::array<double,3>{active_drift[0]-f, active_drift[1]+f, 0};
         }
         return u;
     };
@@ -122,14 +142,15 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
         field.at(2*records[i]+1) = std::bit_cast<double>(records[i+2]);
     }
     const auto demand = gather(frozen.trajectoryCorrectionKnots(1, .2, velocity));
-    EXPECT_EQ(demand, gather(CutBuilder::correctionFacets(frozen, Words{0,71,0})));
+    const auto demanded_root = gather(CutBuilder::correctionFacets(frozen, Words{0,71,0}));
     const auto partial = I::refinePlanarMaterialTrajectories(roots, demand);
     const auto partial_cut = build(partial);
+    EXPECT_EQ(partial_cut.trajectorySourceDigest(),
+              build(I::refinePlanarMaterialTrajectories(roots, demanded_root)).trajectorySourceDigest());
     const auto partial_rows = FE::dofs::buildPlanarMaterialP1Layout(partial_cut, mesh, comm);
     EXPECT_EQ(partial_rows.canonicalVolumeWords(), layout.canonicalVolumeWords());
     const auto initial = S::correctPlanarMaterialP1Trajectories(partial, partial_cut, partial_rows, mesh, field, 1, comm);
     ASSERT_EQ(initial.status, S::PlanarMaterialCorrectionStatus::Folded);
-
     // Only the original region with the folded sibling should conform to the
     // kink. The third sibling is broad enough to remain injective across it.
     const auto fitted = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, field, 1, demand, nullptr, comm);
@@ -168,7 +189,7 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
     for (const auto& r : accepted.trajectoryQuadrature(1, 1))
         for (const auto& v : r.points)
             for (int dim = 0; dim < 2; ++dim) {
-                const double initial_u = v.source_region == 73 ? constant[0][dim] : 0.;
+                const double initial_u = v.source_region == 73 ? dormant_drift[dim] : active_drift[dim];
                 EXPECT_NEAR(2*(v.new_position[dim]-v.old_position[dim])-v.velocity[dim], initial_u, 4.e-16);
             }
 }
@@ -186,6 +207,31 @@ TEST(PlanarMaterialFlowMPI, RefitsFoldedOriginalSiblingsAcrossReceivingOwners)
     checkSiblingRefit(comm);
 }
 #endif
+
+TEST(PlanarMaterialFlow, RejectsOverlappingCorrectedImagesWithoutASourceFold)
+{
+    const auto native = twoReceivers({});
+    FE::assembly::MeshAccess mesh(*native);
+    auto a = patch(0, 71, 0, {{{.125,.125,0}, {.25,.125,0}, {.125,.25,0}}});
+    auto b = patch(0, 73, 0, {{{.375,.125,0}, {.5,.125,0}, {.375,.25,0}}});
+    a.interface_edges = {1,2,3};
+    b.interface_edges = {4,5,6};
+    const std::array roots{a,b};
+    const auto frozen = S::buildDistributedPlanarMaterialCut(request(), mesh, roots, {});
+    const auto layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh);
+    std::vector<double> velocity(2*layout.numRows());
+    for (const auto& overlap : frozen.overlaps) {
+        const auto& rows = layout.volumeRows(mesh.getCellGlobalId(overlap.target_parent), overlap.target_region);
+        for (auto row : rows) velocity[2*row] = overlap.source_region == 71 ? .25 : 0.;
+    }
+    auto proposal = S::correctPlanarMaterialP1Trajectories(roots, frozen, layout, mesh, velocity, 1, {});
+    ASSERT_EQ(proposal.status, S::PlanarMaterialCorrectionStatus::Ready);
+    EXPECT_THROW((void)S::buildDistributedPlanarMaterialCut(request(), mesh, proposal.trajectories, {}),
+                 I::PlanarMaterialImageConflict);
+    const auto fit = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, velocity, 1, {}, &proposal, {});
+    EXPECT_EQ(fit.status, flow::PlanarMaterialFlowRefit::Rejected);
+    EXPECT_TRUE(fit.trajectories.empty());
+}
 
 TEST(PlanarMaterialFlow, RejectsAnIntrinsicMidstageFoldAfterFittingItsOriginalGroup)
 {
@@ -216,6 +262,10 @@ TEST(PlanarMaterialFlow, RejectsAnIntrinsicMidstageFoldAfterFittingItsOriginalGr
     auto update = S::correctPlanarMaterialP1Trajectories(roots, frozen, layout, mesh, field, 1, {});
     ASSERT_EQ(update.status, S::PlanarMaterialCorrectionStatus::Folded);
     ASSERT_FALSE(update.folded_facet_knots.empty());
+    const auto demand = CutBuilder::correctionFacets(frozen, Words{0,71,0});
+    const auto from_demand = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, field, 1, demand, nullptr, {});
+    EXPECT_EQ(from_demand.status, flow::PlanarMaterialFlowRefit::Rejected);
+    EXPECT_TRUE(from_demand.trajectories.empty());
     const auto fit = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, field, 1, {}, &update, {});
     EXPECT_EQ(fit.status, flow::PlanarMaterialFlowRefit::Rejected);
     EXPECT_TRUE(fit.trajectories.empty());
