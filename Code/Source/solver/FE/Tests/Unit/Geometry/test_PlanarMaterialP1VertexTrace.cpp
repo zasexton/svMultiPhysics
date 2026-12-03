@@ -69,6 +69,31 @@ TEST(PlanarMaterialP1VertexTrace, ChecksRangeOfTheMaximumVelocityChange)
     EXPECT_THROW((void)correct(unit), std::range_error);
 }
 
+TEST(PlanarMaterialP1VertexTrace, ResolvesTheVelocityOverflowMidpoint)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    const auto seed = patch(0, {{{.125,std::ldexp(1., -180),0}, {.25,.125,0}, {.125,.25,0}}});
+    const Real largest = std::numeric_limits<Real>::max();
+    const Real elapsed = std::ldexp(1., -1000);
+    // The lagged velocity is -2^970. Adding 2^970 to the largest Real
+    // lands exactly halfway between it and the next power of two.
+    PlanarTriangleCoordinates displacement{};
+    displacement.fill({-std::ldexp(1., -30), 0, 0});
+    const auto t = seed.withVertexDisplacements(displacement);
+    const auto cut = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, {&t, 1});
+    const auto rows = dofs::buildPlanarMaterialP1Layout(cut, mesh);
+    std::vector<Real> field(2 * rows.numRows());
+    for (GlobalIndex i = 0; i < rows.numRows(); ++i) field[2*i] = largest;
+    const auto correct = [&] {
+        return correctPlanarMaterialP1Trajectories({&t, 1}, cut, rows, mesh, field, elapsed);
+    };
+    EXPECT_THROW((void)correct(), std::range_error);
+    for (GlobalIndex i = 0; i < rows.numRows(); ++i)
+        if (rows.key(i).vertex_global_id == 2) field[2*i] = std::nextafter(largest, Real{0});
+    // The smallest y weight puts the maximum 2^-180 ulps below that tie.
+    EXPECT_EQ(correct().maximum_velocity_change, largest);
+}
+
 TEST(PlanarMaterialP1VertexTrace, ResolvesTheHalfSubnormalVelocityBoundary)
 {
     forms::test::SingleTriangleMeshAccess mesh;

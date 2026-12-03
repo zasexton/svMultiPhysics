@@ -1924,6 +1924,32 @@ void evaluateStencil(std::span<const std::uint64_t> stencil, std::span<const Rea
         emit(k, origin, increment, constant);
     }
 }
+
+// Use the ordinary wide norm away from the representability limits. Near
+// either end a rounded component or hypot can land exactly on a midpoint
+// while the rational norm is still strictly on one side.
+Real velocityChangeNorm(const Rational& x, const Rational& y)
+{
+    const long double norm = std::hypot(static_cast<long double>(x), static_cast<long double>(y));
+    const Real unit = std::numeric_limits<Real>::denorm_min();
+    if (norm <= unit) {
+        const Rational squared = x*x + y*y;
+        const Rational half_unit_squared = Rational(unit)*unit/4;
+        if (squared <= half_unit_squared) return 0;
+        // Even with binary64 intermediate arithmetic, each input rounding
+        // to at most one unit is within 1.5 units. Two units is the largest
+        // possible rounded norm here. Break midpoint ties to even.
+        return squared < 9*half_unit_squared ? unit : 2*unit;
+    }
+    const Real largest = std::numeric_limits<Real>::max();
+    if (norm >= largest) {
+        const Rational ulp = largest - std::nextafter(largest, Real{0});
+        const Rational overflow_midpoint = Rational(largest) + ulp/2;
+        return x*x + y*y < overflow_midpoint*overflow_midpoint
+            ? largest : std::numeric_limits<Real>::infinity();
+    }
+    return static_cast<Real>(norm);
+}
 } // namespace
 
 void detail::PlanarMaterialCutBuilder::evaluateVertexStencil(std::span<const std::uint64_t> stencil,
@@ -1938,7 +1964,8 @@ void detail::PlanarMaterialCutBuilder::evaluateVertexStencil(std::span<const std
 
 bool detail::PlanarMaterialCutBuilder::correctVertexTrajectory(
     const PlanarMaterialTriangle& t, const std::array<std::span<const std::uint64_t>, 3>& stencils,
-    std::span<const Real> field, Real elapsed, PlanarMaterialTriangle& next, Real& maximum_velocity_change)
+    std::span<const Real> field, Real elapsed, PlanarMaterialTriangle& next, Real& maximum_velocity_change,
+    bool& any_velocity_change)
 {
     const Source source(t);
     if (source.motion && source.motion->elapsed != elapsed)
@@ -1955,11 +1982,12 @@ bool detail::PlanarMaterialCutBuilder::correctVertexTrajectory(
         const auto k = source.motion ? source.motion->k[j] : Vertex{};
         const Vertex delta{interval * end[0] - (y.x - x.x + k.x),
                            interval * end[1] - (y.y - x.y + k.y)};
-        const Real change = Real(std::hypot(trajectoryValue(delta.x / interval),
-                                            trajectoryValue(delta.y / interval)));
-        if (!std::isfinite(change))
-            throw std::range_error("unrepresentable material velocity correction");
-        maximum_velocity_change = std::max(maximum_velocity_change, change);
+        if (delta.x != 0 || delta.y != 0) {
+            any_velocity_change = true;
+            maximum_velocity_change = std::max(maximum_velocity_change,
+                                               velocityChangeNorm(delta.x / interval, delta.y / interval));
+            if (!std::isfinite(maximum_velocity_change)) return false;
+        }
         if (source.motion) {
             // Half the endpoint-velocity change enters each of Y and K.
             // Consequently (Y-X-K)/elapsed, the initial velocity, is unchanged.

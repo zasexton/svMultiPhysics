@@ -38,7 +38,9 @@ struct PlanarMaterialP1Correction {
 /// Resample a planar vector field on the registered trial. Retain its original
 /// departure and, for motion linear in time, its original initial velocity.
 /// Exact receiving stencils determine the new trajectory before rounding any
-/// coordinates. Every rank receives the same status. A missing vertex trace
+/// coordinates. An overflowing global velocity-change norm or a nonzero
+/// global maximum that rounds to zero raises std::range_error on every rank.
+/// Every rank receives the same status. A missing vertex trace
 /// or a fold rejects the whole proposal; stale chart or field data are errors.
 [[nodiscard]] PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
     std::span<const interfaces::PlanarMaterialTriangle> owned, const interfaces::PlanarMaterialCut& arriving,
