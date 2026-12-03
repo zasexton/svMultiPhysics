@@ -40,7 +40,8 @@ using Words = std::vector<std::uint64_t>;
 using View = std::span<const std::uint64_t>;
 using Comm = systems::CollectiveCommunicator;
 constexpr std::uint64_t first_format = 0x53564d5046525331ull; // SVMPFRS1
-constexpr std::uint64_t current_format = 0x53564d5046525332ull; // SVMPFRS2
+constexpr std::uint64_t lexical_format = 0x53564d5046525332ull; // SVMPFRS2
+constexpr std::uint64_t current_format = 0x53564d5046525333ull; // SVMPFRS3
 
 template <class F>
 void collective(const Comm& comm, const char* operation, F&& work)
@@ -146,7 +147,8 @@ PlanarMaterialRestart decode(View w)
         throw std::invalid_argument("corrupt or incomplete material restart file");
     w = w.first(w.size() - 1);
     const auto format = take(w);
-    if (format != first_format && format != current_format) throw std::invalid_argument("unrecognized material restart format");
+    if (format != first_format && format != lexical_format && format != current_format)
+        throw std::invalid_argument("unrecognized material restart format");
     PlanarMaterialRestart s;
     s.scheme = take(w);
     s.spectral_radius = number(take(w));
@@ -171,9 +173,10 @@ PlanarMaterialRestart decode(View w)
         if (!s.initial_wet_volume.emplace(key, number(take(w))).second)
             throw std::invalid_argument("duplicate initial wet volume in material restart");
     }
-    if (format == current_format) {
+    if (format != first_format) {
         const auto directory = takeString(w);
         if (!directory.empty()) s.output_directory = fs::path(directory);
+        s.legacy_lexical_output_directory = format == lexical_format;
     }
     const auto outputs = take(w);
     for (std::uint64_t i = 0; i < outputs; ++i) {
@@ -386,17 +389,23 @@ std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection& collection,
     collective(comm, "restore material output references", [&] {
         if (comm.rank() != 0) return;
         const auto destination = fs::absolute(collection.pvd_path).parent_path();
-        const auto origin = state.output_directory
-            ? fs::canonical(prefix.string() + "_last.bin").parent_path() / *state.output_directory : destination;
+        std::vector<fs::path> directories;
+        if (state.output_directory) {
+            if (state.legacy_lexical_output_directory)
+                directories.push_back((fs::absolute(prefix).parent_path() / *state.output_directory).lexically_normal());
+            directories.push_back(fs::canonical(prefix.string() + "_last.bin").parent_path() / *state.output_directory);
+        }
+        directories.push_back(destination);
         collection.entries.clear();
         for (auto entry : state.outputs) {
-            auto source = origin / entry.file;
-            if (!fs::is_regular_file(source)) source = destination / entry.file;
-            if (!fs::is_regular_file(source)) {
+            const auto origin = std::ranges::find_if(directories, [&](const auto& directory) {
+                return fs::is_regular_file(directory / entry.file);
+            });
+            if (origin == directories.end()) {
                 ++missing;
                 continue;
             }
-            entry.file = relativeTo(source, destination).generic_string();
+            entry.file = relativeTo(*origin / entry.file, destination).generic_string();
             collection.entries.push_back(std::move(entry));
         }
     });

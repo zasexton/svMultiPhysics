@@ -6,6 +6,7 @@
 #include "Application/Core/LevelSetCutConfiguration.h"
 #include "Application/Core/LevelSetEquationInputSnapshot.h"
 #include "Application/Core/ApplicationDriver.h"
+#include "Application/Core/PlanarMaterialRestart.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "Application/Translators/EquationTranslator.h"
@@ -15,6 +16,7 @@
 #include "FE/Interfaces/LevelSetInterfaceDomain.h"
 #include "FE/Spaces/SpaceFactory.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "Mesh/Core/MeshBase.h"
 #include "Mesh/Fields/MeshFields.h"
@@ -1967,6 +1969,67 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRestartsBackwardEulerWithRedistancing
 TEST(OpenVesselExamples, QuiescentCarriedFreeSurfaceRestoresItsOutputHistory)
 {
   checkCarriedFreeSurfaceOutput("GeneralizedAlpha", true, true, false);
+}
+
+TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfiguredPrefix)
+{
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto temp = fs::temp_directory_path() / ("svmp_v2_output_" + std::to_string(stamp));
+  ASSERT_TRUE(fs::create_directory(temp));
+  struct Cleanup {
+    fs::path directory;
+    ~Cleanup() { std::error_code ec; fs::remove_all(directory, ec); }
+  } cleanup{temp};
+  const auto archive = temp / "deep" / "archive";
+  fs::create_directories(archive);
+  fs::create_directory_symlink(archive, temp / "alias");
+  fs::create_directory(temp / "first");
+  fs::create_directory(temp / "deep" / "first");
+  fs::create_directory(temp / "continued");
+  std::ofstream(temp / "first" / "old.vtu") << "original";
+  std::ofstream(temp / "deep" / "first" / "old.vtu") << "different file";
+  std::ofstream(temp / "deep" / "first" / "physical.vtu") << "canonical V2 writer";
+
+  // V2 wrote the frame directory relative to the configured checkpoint prefix.
+  constexpr std::uint64_t one = 0x3ff0000000000000ull;
+  std::vector<std::uint64_t> words{0x53564d5046525332ull, 0, one, one, one, one, 1, 0, 0, 0,
+                                   1, 1, 1, 1, 1, 1, // one word in each of the three physics/geometry sections
+                                   0};                // no initial wet-volume records
+  const auto append_string = [&](std::string_view text) {
+    words.push_back(text.size());
+    words.insert(words.end(), text.begin(), text.end());
+  };
+  append_string("../first");
+  words.push_back(2);
+  for (const auto file : {"old.vtu", "physical.vtu"}) {
+    words.insert(words.end(), {one, 0});
+    append_string(file);
+  }
+  words.push_back(svmp::FE::systems::planarMaterialWordDigest(words));
+  {
+    std::ofstream out(archive / "state_last.bin", std::ios::binary);
+    for (const auto word : words)
+      for (unsigned byte = 0; byte < 8; ++byte) out.put(static_cast<char>(word >> (8 * byte)));
+    ASSERT_TRUE(out.good());
+  }
+
+  const auto prefix = temp / "alias" / "state";
+  const svmp::FE::systems::CollectiveCommunicator comm;
+  auto state = application::core::readPlanarMaterialRestart(prefix, comm);
+  application::core::VtkTimeSeriesCollection series{temp / "continued" / "result.pvd", {}};
+  EXPECT_EQ(application::core::restoreMaterialOutputCollection(series, state, prefix, comm), 0u);
+  ASSERT_EQ(series.entries.size(), 2u);
+  EXPECT_TRUE(fs::equivalent(series.pvd_path.parent_path() / series.entries[0].file, temp / "first" / "old.vtu"));
+  EXPECT_TRUE(fs::equivalent(series.pvd_path.parent_path() / series.entries[1].file,
+                             temp / "deep" / "first" / "physical.vtu"));
+
+  state.output_directory = temp / "deep" / "first";
+  application::core::writePlanarMaterialRestart(prefix, true, state, comm);
+  const auto current = application::core::readPlanarMaterialRestart(prefix, comm);
+  EXPECT_EQ(application::core::restoreMaterialOutputCollection(series, current, prefix, comm), 0u);
+  ASSERT_EQ(series.entries.size(), 2u);
+  EXPECT_TRUE(fs::equivalent(series.pvd_path.parent_path() / series.entries[0].file,
+                             temp / "deep" / "first" / "old.vtu"));
 }
 
 TEST(OpenVesselExamples,

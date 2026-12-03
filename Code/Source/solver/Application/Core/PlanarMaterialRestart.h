@@ -31,6 +31,8 @@ struct PlanarMaterialRestart {
   std::map<std::string, double> initial_wet_volume;
   std::uint64_t maintenance_sequence{}, energy_sequence{};
   bool energy_history_contiguous{};
+  // V2 frame paths could be relative to the configured, symlinked prefix.
+  bool legacy_lexical_output_directory{};
   std::optional<std::filesystem::path> output_directory;
   std::vector<VtkTimeSeriesCollection::Entry> outputs;
 };
