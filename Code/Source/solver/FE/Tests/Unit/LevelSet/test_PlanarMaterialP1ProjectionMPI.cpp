@@ -50,6 +50,56 @@ interfaces::CutInterfaceDomainRequest projectionRequest(std::uint64_t epoch)
     return r;
 }
 
+TEST(PlanarMaterialCutMPI, FreshSourcesRecoverTheTaggedBoundaryOfATiledRegion)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() > 2) GTEST_SKIP() << "one or two triangle owners";
+    const auto native = projectedSquare(0, comm.rank());
+    assembly::MeshAccess mesh(*native);
+    using Point = std::array<Real, 3>;
+    const auto vertex = [](int i, int j) { return Point{.125 + i / 32., .125 + j / 32., 0}; };
+    std::vector<interfaces::PlanarMaterialTriangle> tiles;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        if (mesh.getCellGlobalId(cell) != 0) return;
+        const auto triangle = [&](Point a, Point b, Point c) {
+            auto& t = tiles.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = 71;
+            t.source_simplex = static_cast<LocalIndex>(tiles.size() - 1);
+            t.source_coordinates = {{{0,0,0}, {1,0,0}, {0,1,0}}};
+            t.departure = t.arrival = {a, b, c};
+            t.interface_edges = {91, 91, 91};
+        };
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j) {
+                triangle(vertex(i,j), vertex(i+1,j), vertex(i+1,j+1));
+                triangle(vertex(i,j), vertex(i+1,j+1), vertex(i,j+1));
+            }
+    });
+    const auto request = projectionRequest(1);
+    const auto cut = buildDistributedPlanarMaterialCut(request, mesh, tiles, comm);
+    const auto packet = packPlanarMaterialCheckpoint(cut, mesh, comm);
+    const auto restored = restorePlanarMaterialCheckpoint(request, mesh, packet, comm);
+    const auto fresh = conformingPlanarMaterialSources(restored, mesh, comm);
+    EXPECT_EQ(collectiveSumSize(fresh.size(), comm), 2u);
+    if (!tiles.empty()) {
+        ASSERT_EQ(fresh.size(), 2u);
+        const interfaces::PlanarTriangleCoordinates lower{vertex(0,0), vertex(8,0), vertex(8,8)};
+        const interfaces::PlanarTriangleCoordinates upper{vertex(0,0), vertex(8,8), vertex(0,8)};
+        EXPECT_EQ(fresh[0].departure, lower);
+        EXPECT_EQ(fresh[1].departure, upper);
+        EXPECT_EQ(fresh[0].interface_edges, (std::array<std::uint64_t,3>{91,91,0}));
+        EXPECT_EQ(fresh[1].interface_edges, (std::array<std::uint64_t,3>{0,91,91}));
+        EXPECT_EQ(fresh[0].source_region, fresh[1].source_region);
+        for (std::size_t i = 0; i < fresh.size(); ++i) {
+            EXPECT_EQ(fresh[i].source_parent_global_id, 0);
+            EXPECT_EQ(fresh[i].source_simplex, i);
+            EXPECT_EQ(fresh[i].source_coordinates, fresh[i].departure);
+            EXPECT_EQ(fresh[i].arrival, fresh[i].departure);
+        }
+    }
+}
+
 TEST(PlanarMaterialP1ProjectionMPI, ChecksVelocityCorrectionRangeAcrossSourceOwners)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);
