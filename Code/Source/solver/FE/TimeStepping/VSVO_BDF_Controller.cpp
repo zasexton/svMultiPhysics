@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace svmp {
@@ -123,7 +125,7 @@ StepDecision VSVO_BDF_Controller::onAccepted(const StepAttemptInfo& info)
         if (!(err_q > 0.0) || !std::isfinite(err_q)) {
             return 1.0;
         }
-        const bool have_prev = (info.step_index > 0) &&
+        const bool have_prev = (info.step_index > 0 || history_restored_) &&
             (prev_error_norm_ > 0.0 && std::isfinite(prev_error_norm_) && prev_order_ == q);
         const double inv_q1 = 1.0 / static_cast<double>(q + 1);
         const double inverse_error = 1.0 / std::max(err_q, 1e-16);
@@ -185,6 +187,8 @@ StepDecision VSVO_BDF_Controller::onAccepted(const StepAttemptInfo& info)
 
     prev_error_norm_ = err;
     prev_order_ = p;
+    resume_order_ = 0;
+    history_restored_ = false;
 
     return d;
 }
@@ -232,6 +236,44 @@ StepDecision VSVO_BDF_Controller::onRejected(const StepAttemptInfo& info, StepRe
         d.message = "rejected: invalid dt after update";
     }
     return d;
+}
+
+namespace {
+std::string exactNumber(double value)
+{
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%a", value);
+    return buffer;
+}
+} // namespace
+
+std::string VSVO_BDF_Controller::checkpointSignature() const
+{
+    const auto& o = options_;
+    return "VSVO_BDF_Controller(abs_tol=" + exactNumber(o.abs_tol) + ",rel_tol=" + exactNumber(o.rel_tol) +
+           ",min_order=" + std::to_string(o.min_order) + ",max_order=" + std::to_string(o.max_order) +
+           ",initial_order=" + std::to_string(o.initial_order) + ",max_retries=" + std::to_string(o.max_retries) +
+           ",safety=" + exactNumber(o.safety) + ",min_factor=" + exactNumber(o.min_factor) +
+           ",max_factor=" + exactNumber(o.max_factor) + ",min_dt=" + exactNumber(o.min_dt) +
+           ",max_dt=" + exactNumber(o.max_dt) + ",pi_alpha=" + exactNumber(o.pi_alpha) +
+           ",pi_beta=" + exactNumber(o.pi_beta) + ",increase_order_threshold=" +
+           exactNumber(o.increase_order_threshold) + ",nonlinear_decrease_factor=" +
+           exactNumber(o.nonlinear_decrease_factor) + ")";
+}
+
+std::vector<double> VSVO_BDF_Controller::checkpointState() const
+{
+    return {prev_error_norm_, static_cast<double>(prev_order_)};
+}
+
+void VSVO_BDF_Controller::restoreCheckpointState(std::span<const double> state, int next_order)
+{
+    FE_THROW_IF(state.size() != 2u, InvalidArgumentException,
+                "VSVO_BDF_Controller: checkpoint state must hold 2 values, got " + std::to_string(state.size()));
+    prev_error_norm_ = state[0];
+    prev_order_ = static_cast<int>(state[1]);
+    resume_order_ = next_order;
+    history_restored_ = true;
 }
 
 } // namespace timestepping

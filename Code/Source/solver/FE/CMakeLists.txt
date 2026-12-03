@@ -1414,6 +1414,7 @@ set(FE_FORMS_SOURCES
 	    TimeStepping/GeneratedState.cpp
 	    TimeStepping/MovingMeshTimeIntegration.cpp
 	    TimeStepping/TimeHistory.cpp
+	    TimeStepping/TimeHistoryCheckpoint.cpp
 	    TimeStepping/MultiStageScheme.cpp
 	    TimeStepping/NewtonSolver.cpp
 	    TimeStepping/StepController.cpp
@@ -3164,6 +3165,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_TimeLoopAcceptedState.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopEndpointPressure.cpp
 		                Tests/Unit/TimeStepping/test_CellLocalFieldTimeIntegration.cpp
+		                Tests/Unit/TimeStepping/test_TimeHistoryCheckpoint.cpp
 		                Tests/Unit/TimeStepping/test_OverlappingFieldInitialization.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopDissipation.cpp
 		                Tests/Unit/TimeStepping/test_DiscreteEnergyIdentity.cpp
