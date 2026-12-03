@@ -1758,6 +1758,11 @@ void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& op
   auto* fluid = deck->FirstChildElement("Add_equation");
   set(fluid, "Force_x", 0.);
   set(fluid->FirstChildElement("Add_BC"), "External_pressure", 0.);
+  if (options.scalars) {
+    auto* output = fluid->InsertNewChildElement("Output");
+    output->SetAttribute("type", "Volume_integral");
+    set(output, "Volume", true);
+  }
   if (options.rcr) {
     auto* face = deck->FirstChildElement("Add_mesh")->InsertNewChildElement("Add_face");
     face->SetAttribute("name", "outlet");
@@ -1850,7 +1855,7 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     run(1, false, "rcr", "state", &fixed);
     const auto last=bytes("rcr/state_last.bin"), archived=bytes("rcr/state_001.bin");
     const auto csv=bytes("rcr/scalar_history.csv");
-    if (root) std::ofstream("outlet.vtp") << R"xml(<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian"><PolyData><Piece NumberOfPoints="2" NumberOfLines="1"><Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">1 0 0 1 1 0</DataArray></Points><Lines><DataArray type="Int32" Name="connectivity" format="ascii">0 1</DataArray><DataArray type="Int32" Name="offsets" format="ascii">2</DataArray></Lines></Piece></PolyData></VTKFile>)xml";
+    if (root) std::ofstream("outlet.vtp") << R"xml(<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian"><PolyData><Piece NumberOfPoints="2" NumberOfVerts="0" NumberOfLines="1" NumberOfStrips="0" NumberOfPolys="0"><Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">1 0 0 1 1 0</DataArray></Points><Lines><DataArray type="Int32" Name="connectivity" format="ascii">0 1</DataArray><DataArray type="Int32" Name="offsets" format="ascii">2</DataArray></Lines></Piece></PolyData></VTKFile>)xml";
     sync();
     auto rcr = fixed; rcr.rcr = true; rcr.resolve = true;
     run(2, false, "rcr", "state", &rcr);
@@ -1874,6 +1879,14 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
       EXPECT_EQ(bytes("rcr/scalar_history.csv"), csv);
       EXPECT_FALSE(fs::exists("rcr/state_002.bin"));
     }
+    // The unsupported persistence boundary is independent of ordinary model setup.
+    rcr.interval=0;
+    try { run(1,false,"rcr_no_persistence","state",&rcr); }
+    catch (const std::exception& error) {
+      EXPECT_EQ(std::string_view(error.what()).find("restart auxiliary state"), std::string_view::npos) << error.what();
+      EXPECT_EQ(std::string_view(error.what()).find("persist auxiliary state"), std::string_view::npos) << error.what();
+    }
+    EXPECT_FALSE(fs::exists("rcr_no_persistence/state_last.bin"));
     return;
   }
   auto adaptive=fixed;
@@ -1900,6 +1913,28 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     auto coarse=fixed; coarse.dt=4*unit;
     run(4, true, "extended", "state", &coarse);
     EXPECT_EQ(rows("extended").back(), (std::pair<int,double>{10,16*unit}));
+
+    stage("short/state_001.bin", "floor");
+    auto floored = adaptive;
+    floored.dt=2*unit; floored.min_dt=3*unit;
+    run(4,true,"floor","state",&floored);
+    ASSERT_GE(rows("floor").size(), 2u);
+    EXPECT_EQ(rows("floor")[1].second, 4*unit);
+
+    stage("adaptive/state_001.bin", "tail");
+    auto capped=bounded; capped.dt=6*unit+unit/128;
+    run(1,true,"tail","state",&capped);
+    const auto tail=rows("tail");
+    ASSERT_EQ(tail.size(), 3u);
+    EXPECT_EQ(tail[1].second, 6*unit);
+    EXPECT_EQ(tail[2].second, 6*unit+unit/128);
+
+    stage("adaptive/state_001.bin", "clipped");
+    auto clipped=fixed; clipped.dt=3*unit;
+    run(2,true,"clipped","state",&clipped);
+    EXPECT_EQ(readPlanarMaterialRestart("clipped/state",fe_comm).next_dt, 3*unit);
+    run(3,true,"clipped","state",&clipped);
+    EXPECT_EQ(rows("clipped").back().second, 9*unit);
     return;
   }
   // Encode the legacy outer layout around a real four-cell mesh, field and history.
