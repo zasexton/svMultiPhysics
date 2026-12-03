@@ -13,14 +13,14 @@
  * A two-quad strip; each rank owns one cell and computes the other as a ghost
  * cell. The shared retained DOFs belong to the lowest rank, so the Schur rows of
  * rank 0's owned retained rows need the complete cell-local blocks of rank 1's
- * cell: the condensed assembly keeps the cell-local rows of the ghost cell
- * (InsertionCapabilities::keeps_selected_unowned_rows). Per rank the matrix and
- * vector go to dense views (each rank inserts its owned rows) and are summed
- * over the ranks; the condensed matrix and right-hand side, the recovered
- * cell-local correction and the full correction must equal the monolithic
- * system's on one rank (the dense Schur complement of the same element blocks).
- * A 4 x 3 grid variant runs at any rank count; a rank without ghost cells is
- * refused on every rank.
+ * cell: a condensed assembly computes each owned cell once, condenses it whole
+ * and sends the rows the rank does not own to their owners. Per rank the matrix
+ * and vector go to dense views (each rank receives its owned rows) and are
+ * summed over the ranks; the condensed matrix and right-hand side, the
+ * recovered cell-local correction and the full correction must equal the
+ * monolithic system's on one rank (the dense Schur complement of the same
+ * element blocks). A 4 x 3 grid variant runs at any rank count; a fall-back
+ * to the monolithic solve seen on one rank is taken on every rank.
  */
 
 #include <gtest/gtest.h>
@@ -551,7 +551,8 @@ private:
     std::vector<GlobalIndex> cell_gids_;
 };
 
-Strip buildGrid(int nx, int ny, const std::vector<int>& owners_in, bool condensed, bool distributed, MPI_Comm comm)
+Strip buildGrid(int nx, int ny, const std::vector<int>& owners_in, bool condensed, bool distributed, MPI_Comm comm,
+                const std::function<void(dofs::MeshTopologyInfo&)>& edit_topology = {})
 {
     const int rank = distributed ? mpiRank(comm) : 0;
     const int size = distributed ? mpiSize(comm) : 1;
@@ -591,6 +592,7 @@ Strip buildGrid(int nx, int ny, const std::vector<int>& owners_in, bool condense
     opts.dof_options.mpi_comm = distributed ? comm : MPI_COMM_SELF;
     systems::SetupInputs inputs;
     inputs.topology_override = mesh->topology(size);
+    if (edit_topology) edit_topology(*inputs.topology_override);
     sys.setup(opts, inputs);
     s.n = static_cast<std::size_t>(sys.dofHandler().getNumDofs());
     return s;
@@ -699,11 +701,42 @@ TEST(CellLocalCondensationMPI, GridCorrectionDoesNotDependOnTheRankCount)
     EXPECT_LE(maxAbs(ddu) / maxAbs(ref), 1e-12);
 }
 
-// The setup refusals read rank-local data and are refused on every rank:
-// here rank 1 holds only its own cell (no ghost layer, so its owned-rows
-// assembly would drop the rows its cell gives to rank 0) while rank 0 holds
-// both cells.
-TEST(CellLocalCondensationMPI, SetupRefusalsAreCollective)
+// The rank that condenses a cell (its owner) must own the cell's cell-local
+// rows.  The DOF handler gives a cell's DOFs to the cell owner of the DOF
+// topology; here the topology names rank 1 as the owner of a cell the mesh
+// gives to rank 0, so rank 0 would condense a cell whose cell-local rows
+// rank 1 owns (and rank 1 owns the rows of a cell it does not condense):
+// refused on both ranks.
+TEST(CellLocalCondensationMPI, CellLocalRowsOwnedAwayFromTheirCellAreRefused)
+{
+    MPI_Comm comm = MPI_COMM_WORLD;
+    if (mpiSize(comm) != 2) {
+        GTEST_SKIP() << "This regression splits one cell between two ranks; run with exactly 2 MPI ranks";
+    }
+    const int rank = mpiRank(comm);
+    const int nx = 4, ny = 3;
+    std::vector<int> owners(static_cast<std::size_t>(nx * ny));
+    for (int cj = 0; cj < ny; ++cj)
+        for (int ci = 0; ci < nx; ++ci) owners[static_cast<std::size_t>(cj * nx + ci)] = (ci * 2) / nx;
+    std::string message;
+    try {
+        (void)buildGrid(nx, ny, owners, /*condensed=*/true, /*distributed=*/true, comm,
+                        [](dofs::MeshTopologyInfo& topology) { topology.cell_owner_ranks[0] = 1; });
+    } catch (const std::exception& e) {
+        message = e.what();
+    }
+    std::printf("[condensation MPI split ownership] rank %d: %s\n", rank,
+                message.substr(0, std::min<std::size_t>(message.size(), 300)).c_str());
+    std::fflush(stdout);
+    EXPECT_NE(message.find("must own the cell's cell-local rows"), std::string::npos) << message;
+    MPI_Barrier(comm);
+}
+
+// A configuration the condensed solve cannot take resolves to the monolithic
+// solve on every rank with the same reason, even when only one rank sees it:
+// here only rank 1 asks for two assembly threads (rank 1 also holds no ghost
+// cell, which a condensed assembly does not need).
+TEST(CellLocalCondensationMPI, SetupFallBackIsCollective)
 {
     MPI_Comm comm = MPI_COMM_WORLD;
     if (mpiSize(comm) != 2) {
@@ -742,21 +775,23 @@ TEST(CellLocalCondensationMPI, SetupRefusalsAreCollective)
     opts.dof_options.my_rank = rank;
     opts.dof_options.world_size = 2;
     opts.dof_options.mpi_comm = comm;
+    if (rank == 1) {
+        opts.assembly_options.num_threads = 2;
+    }
     systems::SetupInputs inputs;
     inputs.topology_override = mesh->topology(2);
-    bool refused = false;
     std::string message;
     try {
         sys.setup(opts, inputs);
     } catch (const std::exception& e) {
-        refused = true;
         message = e.what();
     }
-    EXPECT_TRUE(refused) << "rank " << rank << " did not refuse";
-    EXPECT_NE(message.find(rank == 1 ? "needs a layer of ghost cells" : "refused on another rank"), std::string::npos)
-        << message;
-    std::printf("[condensation MPI refusal] rank %d refused=%d: %s\n", rank, refused ? 1 : 0,
-                message.substr(0, std::min<std::size_t>(message.size(), 400)).c_str());
+    EXPECT_EQ(message, "") << "rank " << rank;
+    EXPECT_EQ(sys.cellLocalCondensation("op"), nullptr) << "rank " << rank << " condenses";
+    const auto reason = sys.cellLocalCondensationFallback("op");
+    EXPECT_NE(reason.find("one assembly thread"), std::string::npos) << "rank " << rank << ": " << reason;
+    std::printf("[condensation MPI fall-back] rank %d condenses=%d: %s\n", rank,
+                sys.cellLocalCondensation("op") != nullptr ? 1 : 0, reason.c_str());
     std::fflush(stdout);
     MPI_Barrier(comm);
 }

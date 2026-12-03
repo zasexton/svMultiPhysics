@@ -2251,6 +2251,18 @@ public:
         bool allow_lagged_jacobian_on_geometry_change = false) const;
     [[nodiscard]] const sparsity::SparsityPattern& sparsity(const OperatorTag& op) const;
     [[nodiscard]] const sparsity::DistributedSparsityPattern* distributedSparsityIfAvailable(const OperatorTag& op) const noexcept;
+    /**
+     * @brief The pattern of the condensed Newton matrix of @p op
+     *
+     * For an operator that condenses cell-local fields: the active pattern of
+     * the operator without the entries of cell-local rows and columns except
+     * their diagonal (same numbering, owned rows and ghost rows), rebuilt
+     * with the sparsity revision.  For any other operator: sparsity(op) and
+     * distributedSparsityIfAvailable(op).
+     */
+    [[nodiscard]] const sparsity::SparsityPattern& condensedSparsity(const OperatorTag& op) const;
+    [[nodiscard]] const sparsity::DistributedSparsityPattern*
+    distributedCondensedSparsityIfAvailable(const OperatorTag& op) const;
     [[nodiscard]] std::shared_ptr<const backends::DofPermutation> dofPermutation() const noexcept { return dof_permutation_; }
 
     /**
@@ -2539,6 +2551,30 @@ public:
      * Other assemblies of @p op (initialization, analysis) stay monolithic.
      */
     void condenseCellLocalFields(const OperatorTag& op, std::vector<FieldId> fields);
+    /**
+     * @brief Keep the cell-local fields of @p op in the monolithic Newton solve
+     *
+     * Before setup: drops the condenseCellLocalFields request of @p op, so the
+     * Newton solver of @p op solves the full system (the reference the
+     * condensed solve is checked against).
+     */
+    void keepCellLocalFieldsMonolithic(const OperatorTag& op);
+    /**
+     * @brief Resolve the condensation of @p op to the monolithic Newton solve
+     *
+     * For a configuration the condensed solve cannot take (a structural
+     * reason, not a field that is not cell-local): drops the condensation of
+     * @p op, records @p reason (cellLocalCondensationFallback) and logs it
+     * once.  Setup resolves the reasons of the system (global kernels or
+     * fields, auxiliary state, interface-face or cut-volume terms, threaded
+     * assembly); a solver resolves its own (separate residual and Jacobian
+     * operators, scaled time-derivative increments) before it binds its
+     * matrix.  Collective in effect: every rank must resolve the same way.
+     */
+    void resolveCellLocalCondensationToMonolithic(const OperatorTag& op, std::string reason);
+    /// Why a requested condensation of @p op resolved to the monolithic
+    /// solve; empty when @p op condenses or no condensation was requested.
+    [[nodiscard]] std::string cellLocalCondensationFallback(const OperatorTag& op) const;
     /// The condensation of @p op after setup, or null.
     [[nodiscard]] CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) noexcept;
     [[nodiscard]] const CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) const noexcept;
@@ -3222,7 +3258,17 @@ private:
     std::vector<backends::RankOneUpdate> last_rank_one_updates_{};
     std::vector<backends::ReducedFieldUpdate> last_reduced_field_updates_{};
     std::map<OperatorTag, std::vector<FieldId>> cell_local_condensation_requests_{};
+    std::map<OperatorTag, std::string> cell_local_condensation_fallbacks_{};
+    std::map<OperatorTag, std::string> cell_local_condensation_fallbacks_logged_{};  ///< kept across setups
     std::map<OperatorTag, std::shared_ptr<CellLocalCondensation>> cell_local_condensations_{};
+    struct CondensedSparsityCache {
+        std::uint64_t revision{0};
+        bool built{false};
+        std::shared_ptr<sparsity::SparsityPattern> serial{};
+        std::shared_ptr<sparsity::DistributedSparsityPattern> distributed{};
+    };
+    mutable std::map<OperatorTag, CondensedSparsityCache> condensed_sparsity_cache_{};
+    const CondensedSparsityCache& condensedSparsityCache_(const OperatorTag& op) const;
     void buildCellLocalCondensations_();
     std::vector<LocalCondensedEntityRecord> last_local_condensed_records_{};
     std::vector<Real> last_local_condensed_rhs_shift_{};

@@ -6799,14 +6799,6 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
             assembly_options.ghost_policy = assembly::GhostPolicy::ReverseScatter;
         }
     }
-    if (!cell_local_condensation_requests_.empty() && !ghost_policy_override.has_value()) {
-        // Cell-local condensation forms the Schur rows of each owned retained
-        // row from the complete blocks of every cell around it, ghost cells
-        // included: every rank computes its local cells and inserts its owned
-        // rows (the views keep the cell-local rows of ghost cells), so no
-        // contribution is routed to another rank after condensation.
-        assembly_options.ghost_policy = assembly::GhostPolicy::OwnedRowsOnly;
-    }
 
     assembly::SystemCharacteristics sys_chars{};
     sys_chars.num_fields = field_registry_.size();
@@ -9029,9 +9021,36 @@ backends::BlockLayout deriveBlockLayout(const FESystem& system, const BlockLayou
     return layout;
 }
 
+namespace {
+
+/// The reason of the lowest rank that has one, on every rank (empty when no
+/// rank has one).
+std::string collectiveFirstReason(const std::string& local, const CollectiveCommunicator& comm)
+{
+#if FE_HAS_MPI
+    if (comm.size() > 1) {
+        const int mine = local.empty() ? comm.size() : comm.rank();
+        int first = mine;
+        MPI_Allreduce(&mine, &first, 1, MPI_INT, MPI_MIN, comm.native());
+        if (first == comm.size()) {
+            return {};
+        }
+        int length = comm.rank() == first ? static_cast<int>(local.size()) : 0;
+        MPI_Bcast(&length, 1, MPI_INT, first, comm.native());
+        std::string out = comm.rank() == first ? local : std::string(static_cast<std::size_t>(length), ' ');
+        MPI_Bcast(out.data(), length, MPI_CHAR, first, comm.native());
+        return out;
+    }
+#endif
+    return local;
+}
+
+} // namespace
+
 void FESystem::buildCellLocalCondensations_()
 {
     cell_local_condensations_.clear();
+    cell_local_condensation_fallbacks_.clear();
     for (const auto& [op, fields] : cell_local_condensation_requests_) {
         const std::string where = "FESystem::setup: cell-local condensation of operator '" + op + "'";
         FE_THROW_IF(!operator_registry_.has(op), InvalidArgumentException, where + ": no such operator");
@@ -9056,12 +9075,20 @@ void FESystem::buildCellLocalCondensations_()
         for (const auto& term : def.cut_volumes) {
             refuse_coupling(term.test_field, term.trial_field, "cut-volume");
         }
-        FE_THROW_IF(!def.global.empty(), NotImplementedException,
-                    where + ": global kernels may couple every cell; not supported with cell-local condensation");
-        FE_THROW_IF(hasBorderedGlobalFields() || hasGlobalFieldRecords(field_registry_), NotImplementedException,
-                    where + ": global fields are not supported with cell-local condensation");
-        FE_THROW_IF(!deployed_aux_entries_.empty(), NotImplementedException,
-                    where + ": auxiliary state deployments are not supported with cell-local condensation");
+        // What the system as configured keeps the condensed solve from (not a
+        // misuse of the field): the request resolves to the monolithic solve.
+        std::string structural;
+        if (!def.global.empty()) {
+            structural = "the operator has global kernels, which may couple every cell";
+        } else if (!def.interface_faces.empty() || !def.cut_volumes.empty()) {
+            // The owned-cell traversal of a condensed assembly would compute a
+            // single-sided interface term on ghost parent cells too.
+            structural = "the operator has interface-face or cut-volume terms";
+        } else if (hasBorderedGlobalFields() || hasGlobalFieldRecords(field_registry_)) {
+            structural = "the system has global fields";
+        } else if (!deployed_aux_entries_.empty()) {
+            structural = "the system deploys auxiliary state";
+        }
 
         // Every cell-local field holds its diagonal cell block.
         std::vector<std::pair<FieldId, FieldId>> blocks;
@@ -9100,9 +9127,6 @@ void FESystem::buildCellLocalCondensations_()
         }
 
         const auto& options = assembler_->getOptions();
-        FE_THROW_IF(options.threading != assembly::ThreadingStrategy::Sequential || options.num_threads > 1 ||
-                        options.use_coloring,
-                    NotImplementedException, where + ": the condensed assembly runs on one assembly thread");
 
         // The checks below read rank-local data: each is refused on every rank
         // when it fails on any (no rank is left alone in a later collective).
@@ -9114,27 +9138,10 @@ void FESystem::buildCellLocalCondensations_()
                          local_failure.empty() ? where + ": refused on another rank" : local_failure);
             }
         };
-        int world_size = 1;
-#if FE_HAS_MPI
-        {
-            int mpi_initialized = 0;
-            MPI_Initialized(&mpi_initialized);
-            if (mpi_initialized) {
-                MPI_Comm_size(dof_handler_.mpiComm(), &world_size);
-            }
+        if (structural.empty() && (options.threading != assembly::ThreadingStrategy::Sequential ||
+                                   options.num_threads > 1 || options.use_coloring)) {
+            structural = "the assembly is threaded (the condensed assembly runs on one assembly thread)";
         }
-#endif
-        const bool has_ghost_cells = meshAccess().numOwnedCells() != meshAccess().numCells();
-        refuseOnEveryRank(options.ghost_policy != assembly::GhostPolicy::OwnedRowsOnly && has_ghost_cells
-                              ? where + ": with ghost cells the condensed assembly needs the owned-rows traversal "
-                                        "(every rank computes its local cells; ghost policy OwnedRowsOnly)"
-                              : std::string{});
-        // Owned rows of every local cell: a rank without ghost cells would
-        // drop the rows its owned cells give to other ranks.
-        refuseOnEveryRank(world_size > 1 && !has_ghost_cells
-                              ? where + ": a distributed condensed assembly needs a layer of ghost cells on every "
-                                        "rank (each rank inserts only its owned rows of the cells it computes)"
-                              : std::string{});
 
         std::vector<std::pair<GlobalIndex, GlobalIndex>> ranges;
         std::string constraint_failure;
@@ -9163,6 +9170,15 @@ void FESystem::buildCellLocalCondensations_()
         }
         const auto row_owner = options.row_owner_rank;
         const auto* dof_map = &dof_handler_.getDofMap();
+        auto owner_of = [row_owner, dof_map](GlobalIndex row) {
+            if (row_owner) {
+                const int owner = row_owner(row);
+                if (owner >= 0) {
+                    return owner;
+                }
+            }
+            return dof_map->getDofOwner(row);
+        };
         auto owns_row = [row_owner, dof_map](GlobalIndex row) {
             if (row_owner) {
                 const int owner = row_owner(row);
@@ -9181,6 +9197,16 @@ void FESystem::buildCellLocalCondensations_()
             construction_failure = e.what();
         }
         refuseOnEveryRank(construction_failure);
+        if (const auto reason = collectiveFirstReason(structural, collective); !reason.empty()) {
+            resolveCellLocalCondensationToMonolithic(op, reason);
+            continue;
+        }
+        // Each cell is condensed by the rank that computes it in a condensed
+        // assembly (its owner); the rows it does not own go to their owners.
+        const auto* mesh = &meshAccess();
+        condensation->setRouting(collective, owner_of, [mesh](std::size_t cell) {
+            return mesh->isOwnedCell(static_cast<GlobalIndex>(cell));
+        });
         cell_local_condensations_[op] = std::move(condensation);
     }
 }

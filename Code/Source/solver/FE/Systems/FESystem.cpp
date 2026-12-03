@@ -69,6 +69,7 @@
 #include "Core/MpiCollectiveTrace.h"
 #include "Spaces/FunctionSpace.h"
 #include "Sparsity/DistributedSparsityPattern.h"
+#include "Sparsity/SparsityPattern.h"
 
 #include "Analysis/ProblemAnalysisContext.h"
 #include "Analysis/ProblemAnalyzer.h"
@@ -6959,6 +6960,7 @@ void FESystem::invalidateSetup() noexcept
 {
     is_setup_ = false;
     cell_local_condensations_.clear();
+    condensed_sparsity_cache_.clear();
     assembler_.reset();
     assembler_selection_report_.clear();
     material_state_provider_.reset();
@@ -14428,6 +14430,37 @@ void FESystem::condenseCellLocalFields(const OperatorTag& op, std::vector<FieldI
     cell_local_condensation_requests_[op] = std::move(fields);
 }
 
+void FESystem::keepCellLocalFieldsMonolithic(const OperatorTag& op)
+{
+    invalidateSetup();
+    cell_local_condensation_requests_.erase(op);
+}
+
+void FESystem::resolveCellLocalCondensationToMonolithic(const OperatorTag& op, std::string reason)
+{
+    if (cell_local_condensations_.erase(op) > 0) {
+        // A solver's Newton matrix binds to the monolithic pattern again.
+        condensed_sparsity_cache_.erase(op);
+        ++sparsity_pattern_revision_;
+    }
+    // One line per operator and reason (a re-setup resolves the same way).
+    auto& logged = cell_local_condensation_fallbacks_logged_[op];
+    if (logged != reason) {
+        logged = reason;
+        if (CollectiveCommunicator(dof_handler_.mpiComm()).rank() == 0) {
+            FE_LOG_INFO("FESystem: the cell-local condensation of operator '" + op +
+                        "' resolves to the monolithic Newton solve: " + reason);
+        }
+    }
+    cell_local_condensation_fallbacks_[op] = std::move(reason);
+}
+
+std::string FESystem::cellLocalCondensationFallback(const OperatorTag& op) const
+{
+    const auto it = cell_local_condensation_fallbacks_.find(op);
+    return it != cell_local_condensation_fallbacks_.end() ? it->second : std::string{};
+}
+
 CellLocalCondensation* FESystem::cellLocalCondensation(const OperatorTag& op) noexcept
 {
     const auto it = cell_local_condensations_.find(op);
@@ -15559,6 +15592,117 @@ FESystem::distributedSparsityIfAvailable(const OperatorTag& op) const noexcept
         return nullptr;
     }
     return it->second.get();
+}
+
+const FESystem::CondensedSparsityCache& FESystem::condensedSparsityCache_(const OperatorTag& op) const
+{
+    requireSetup();
+    const auto* condensation = cellLocalCondensation(op);
+    FE_CHECK_NOT_NULL(condensation, "FESystem::condensedSparsity: no cell-local condensation");
+    auto& cache = condensed_sparsity_cache_[op];
+    if (cache.built && cache.revision == sparsity_pattern_revision_) {
+        return cache;
+    }
+    const auto is_z = [&](GlobalIndex fe_dof) { return fe_dof >= 0 && condensation->isCondensedDof(fe_dof); };
+
+    cache.serial.reset();
+    if (const auto it = sparsity_by_op_.find(op); it != sparsity_by_op_.end() && it->second) {
+        const auto& base = *it->second;
+        auto out = std::make_shared<sparsity::SparsityPattern>(base.numRows(), base.numCols());
+        for (GlobalIndex row = 0; row < base.numRows(); ++row) {
+            if (is_z(row)) {
+                out->addEntry(row, row);
+                continue;
+            }
+            for (const auto col : base.getRowSpan(row)) {
+                if (!is_z(col)) {
+                    out->addEntry(row, col);
+                }
+            }
+        }
+        out->finalize();
+        cache.serial = std::move(out);
+    }
+
+    cache.distributed.reset();
+    if (const auto it = distributed_sparsity_by_op_.find(op); it != distributed_sparsity_by_op_.end() && it->second) {
+        const auto& base = *it->second;
+        const bool nodal = base.dofIndexing() == sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved;
+        const auto to_fe = [&](GlobalIndex backend_dof) -> GlobalIndex {
+            if (!nodal) {
+                return backend_dof;
+            }
+            if (dof_permutation_ == nullptr || backend_dof < 0 ||
+                static_cast<std::size_t>(backend_dof) >= dof_permutation_->inverse.size()) {
+                return INVALID_GLOBAL_INDEX;
+            }
+            return dof_permutation_->inverse[static_cast<std::size_t>(backend_dof)];
+        };
+        auto out = std::make_shared<sparsity::DistributedSparsityPattern>(base.ownedRows(), base.ownedCols(),
+                                                                          base.globalRows(), base.globalCols());
+        out->setDofIndexing(base.dofIndexing());
+        std::vector<GlobalIndex> cols;
+        for (GlobalIndex local = 0; local < base.numOwnedRows(); ++local) {
+            const GlobalIndex row = base.ownedRows().first + local;
+            cols.clear();
+            if (is_z(to_fe(row))) {
+                cols.push_back(row);
+            } else {
+                for (const auto c : base.getRowDiagCols(local)) {
+                    const GlobalIndex col = base.ownedCols().first + c;
+                    if (!is_z(to_fe(col))) cols.push_back(col);
+                }
+                for (const auto c : base.getRowOffdiagCols(local)) {
+                    const GlobalIndex col = base.ghostColToGlobal(c);
+                    if (!is_z(to_fe(col))) cols.push_back(col);
+                }
+            }
+            out->addEntries(row, cols);
+        }
+        out->finalize();  // ghost rows are set on a finalized pattern
+        const auto ghost_rows = base.getGhostRowMap();
+        if (!ghost_rows.empty()) {
+            std::vector<GlobalIndex> rows(ghost_rows.begin(), ghost_rows.end());
+            std::vector<GlobalIndex> ptr{0};
+            std::vector<GlobalIndex> flat;
+            for (GlobalIndex k = 0; k < static_cast<GlobalIndex>(rows.size()); ++k) {
+                const auto row = rows[static_cast<std::size_t>(k)];
+                if (is_z(to_fe(row))) {
+                    flat.push_back(row);
+                } else {
+                    for (const auto col : base.getGhostRowCols(k)) {
+                        if (!is_z(to_fe(col))) flat.push_back(col);
+                    }
+                }
+                ptr.push_back(static_cast<GlobalIndex>(flat.size()));
+            }
+            out->setGhostRows(std::move(rows), std::move(ptr), std::move(flat));
+        }
+        cache.distributed = std::move(out);
+    }
+    cache.revision = sparsity_pattern_revision_;
+    cache.built = true;
+    return cache;
+}
+
+const sparsity::SparsityPattern& FESystem::condensedSparsity(const OperatorTag& op) const
+{
+    if (cellLocalCondensation(op) == nullptr) {
+        return sparsity(op);
+    }
+    const auto& cache = condensedSparsityCache_(op);
+    FE_THROW_IF(!cache.serial, InvalidStateException,
+                "FESystem::condensedSparsity: no serial pattern for operator '" + op + "'");
+    return *cache.serial;
+}
+
+const sparsity::DistributedSparsityPattern*
+FESystem::distributedCondensedSparsityIfAvailable(const OperatorTag& op) const
+{
+    if (cellLocalCondensation(op) == nullptr) {
+        return distributedSparsityIfAvailable(op);
+    }
+    return condensedSparsityCache_(op).distributed.get();
 }
 
 int FESystem::temporalOrder() const noexcept

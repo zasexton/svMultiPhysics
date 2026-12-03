@@ -2425,6 +2425,8 @@ assembly::AssemblyResult assembleOperator(
         }
     }
 
+    CellLocalCondensation* condensation =
+        request.condense_cell_local_fields ? system.cellLocalCondensation(request.op) : nullptr;
     if (request.want_matrix) {
         auto it = system.sparsity_by_op_.find(request.op);
         if (it != system.sparsity_by_op_.end() && it->second) {
@@ -2435,6 +2437,26 @@ assembly::AssemblyResult assembleOperator(
     }
 
     auto& assembler = *system.assembler_;
+    // A condensed assembly computes each owned cell once and gives every row
+    // of it to the condensation, which condenses the cell whole and routes the
+    // rows this rank does not own to their owners: no complete cell star
+    // around an owned row is needed (a face-adjacent ghost layer suffices).
+    struct RestoreAssemblerOptions {
+        assembly::Assembler* assembler{nullptr};
+        std::optional<assembly::AssemblyOptions> saved{};
+        ~RestoreAssemblerOptions()
+        {
+            if (saved.has_value()) {
+                assembler->setOptions(*saved);
+            }
+        }
+    } restore_assembler_options{&assembler, {}};
+    if (condensation != nullptr && !assembler.getOptions().allow_unowned_row_accumulation) {
+        auto options = assembler.getOptions();
+        restore_assembler_options.saved = options;
+        options.allow_unowned_row_accumulation = true;
+        assembler.setOptions(options);
+    }
     assembler.setCurrentSolution(state.u);
     // Coefficient DOFs on an owned cell can include entries in the vector halo.
     std::unique_ptr<assembly::GlobalSystemView> current_solution_view =
@@ -2677,8 +2699,6 @@ assembly::AssemblyResult assembleOperator(
 
     // Cell-local condensation: the entries of cell-local rows and columns go
     // to the operator's cell records; the retained entries to the backend.
-    CellLocalCondensation* condensation =
-        request.condense_cell_local_fields ? system.cellLocalCondensation(request.op) : nullptr;
     std::optional<CellLocalCondensationView> condensation_view;
     assembly::GlobalSystemView* const condensation_matrix_out = matrix_out;
     assembly::GlobalSystemView* const condensation_vector_out = vector_out;
@@ -3393,7 +3413,8 @@ assembly::AssemblyResult assembleOperator(
             condensation->finishMatrix(*condensation_matrix_out);
         }
         if (request.want_vector) {
-            condensation->finishVector();
+            FE_CHECK_NOT_NULL(condensation_vector_out, "assembleOperator: condensed vector");
+            condensation->finishVector(*condensation_vector_out);
         }
         matrix_out = condensation_matrix_out;
         vector_out = condensation_vector_out;

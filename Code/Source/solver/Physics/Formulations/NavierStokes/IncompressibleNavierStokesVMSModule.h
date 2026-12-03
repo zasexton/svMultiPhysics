@@ -391,14 +391,33 @@ struct FreeSurfaceBoundary {
  * stabilization without a lower bound on the step).  Fitted meshes only for
  * now: a cut phase needs the interior facets of its active mesh.
  *
- * DynamicASGS: dynamic algebraic subgrid scales.  The velocity subscale z is a
- * field of its own, a cell-wise discontinuous copy of the velocity space,
- * driven by the full strong momentum residual and integrated in time with the
- * velocity (FE::forms::dynamicSubscaleForms; navierStokesVMSIntegrands states
- * the equations).  Exactly consistent, and its damping holds no time step,
- * so the pressure control does not fade as dt -> 0 (Codina, Principe, Guasch
- * and Badia 2007; Badia and Codina 2009).  Fitted meshes, constant
- * viscosity, a fixed domain and constant steps only for now.
+ * DynamicASGS: dynamic algebraic subgrid scales (Codina, Principe, Guasch
+ * and Badia 2007; Badia and Codina 2009).  The velocity subscale z is a field
+ * of its own, a cell-wise discontinuous vector copy of the velocity space, and
+ * U = u + z is the total velocity.  With the advector a = u, the skew
+ * transport T_a v = rho [(a . grad) v + (div a) v / 2] and D v = div(2 mu
+ * eps(v)), the equations are, for all v, q and cell-wise w,
+ *   (rho dt(U), v) + (T_a u, v) + (2 mu eps(u), eps(v)) - (p, div v)
+ *       - (z, T_a v + D v)_h = (rho f, v)
+ *   (q, div u) - (grad q, z)_h = 0
+ *   (rho dt(U), w)_h + (T_a u - D u + grad p, w)_h + (beta z, w)_h = (rho f, w)_h,
+ * so z obeys rho dt(z) + P(beta z) = -P R with the strong momentum residual
+ * R and the cell L2 projector P, and the coarse correction carries the plus
+ * sign against the adjoint.  The damping
+ *   beta = sqrt((c_nu mu / h^2)^2 + (c_a rho |u| / h)^2)
+ * holds no time step, so the pressure control does not fade as dt -> 0
+ * (c_nu and c_a per cell type and degree: dynamicSubscaleDampingCoefficients).
+ * Each dt() term is its own integral (FE::forms::dynamicSubscaleForms builds
+ * the subscale rows; navierStokesVMSIntegrands states the equations).  With
+ * constant steps the scheme obeys a discrete energy identity (BDF2 G-norm,
+ * carried-rate generalized-alpha), so the option requires constant steps
+ * (FE::timestepping::requireConstantSteps).  The combined mass is singular on
+ * (v, -v); the first step starts from FE overlap initialization
+ * (FE::timestepping::initializeOverlappingFields).  The Newton solves
+ * eliminate z cell by cell (FESystem::condenseCellLocalFields), and keep the
+ * monolithic solve, with the reason logged, where condensation cannot run.
+ * Fitted meshes, constant viscosity, a fixed domain, constant steps and
+ * walls (no open boundary) only for now.
  */
 enum class NavierStokesStabilization : std::uint8_t {
     ResidualVMS,

@@ -48,6 +48,7 @@
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 #include "Tests/Unit/Assembly/DistributedLayoutTestHelpers.h"
+#include "Tests/Unit/TimedLinearSolver.h"
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/OverlappingFieldInitialization.h"
 #include "TimeStepping/StepController.h"
@@ -55,6 +56,8 @@
 #include "TimeStepping/TimeLoop.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 
+#include <chrono>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 
@@ -475,7 +478,7 @@ struct SaddleModel {
 };
 
 SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
-                        const systems::SetupOptions& setup)
+                        const systems::SetupOptions& setup, bool condensed = false)
 {
     SaddleModel m;
     m.sys = std::make_unique<systems::FESystem>(mesh);
@@ -509,6 +512,11 @@ SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
     sys.addOperator("op");
     (void)systems::installFormulation(sys, "op", {m.u, m.p, m.z}, residual, compiledInstall());
     ts::declareOverlappingFields(sys, "op", m.u, m.z, compiledInstall());
+    if (condensed) {
+        // The subscale eliminated cell by cell in the Newton solves
+        // (Systems/CellLocalCondensation.h).
+        sys.condenseCellLocalFields("op", {m.z});
+    }
 
     // Zero values of u on the boundary vertices, p fixed at the origin
     // (vertex gid 0): rank-count independent constraints.
@@ -542,11 +550,22 @@ SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
     return m;
 }
 
-Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_loop)
+double maxOverRanks(double v, bool partitioned)
+{
+    double out = v;
+    if (partitioned) MPI_Allreduce(&v, &out, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    return out;
+}
+
+/// With @p forced_ptc the Newton solves run pseudo-transient continuation from
+/// the first iteration (gamma 1, updated by the residual ratio) and the run
+/// records the accepted state after every step.
+Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_loop, bool condensed = false,
+              int cells = 6, FE::testing::LoopCost* cost = nullptr, bool forced_ptc = false)
 {
     Run out;
-    auto mesh = buildMesh(squareTri3(6), partitioned);
-    auto m = buildSaddle(mesh, partitioned, setup);
+    auto mesh = buildMesh(squareTri3(cells), partitioned);
+    auto m = buildSaddle(mesh, partitioned, setup, condensed);
     auto& sys = *m.sys;
     const auto n = sys.dofHandler().getNumDofs();
     out.interpreted = interpretedCellTerms(sys, "op");
@@ -560,6 +579,14 @@ Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_lo
     const auto keys = keyDofs(sys, *mesh, partitioned, {m.u, m.p}, {m.z});
     auto factory = makeFactory(sys, partitioned, "op");
     auto linear = factory->createLinearSolver(directSolve());
+    if (cost != nullptr) {
+        const auto* dist = condensed ? sys.distributedCondensedSparsityIfAvailable("op")
+                                     : sys.distributedSparsityIfAvailable("op");
+        cost->nnz = partitioned && dist != nullptr
+                        ? sumOverRanks(static_cast<long long>(dist->getLocalNnz()))
+                        : static_cast<long long>(condensed ? sys.condensedSparsity("op").getNnz()
+                                                           : sys.sparsity("op").getNnz());
+    }
     constexpr double t0 = 0.1;
     constexpr double dt = 1e-2;
     auto history = ts::TimeHistory::allocate(*factory, n);
@@ -597,15 +624,37 @@ Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_lo
     loop.newton.residual_op = loop.newton.jacobian_op = "op";
     loop.newton.abs_tolerance = 1e-11;
     loop.newton.rel_tolerance = 1e-10;
+    if (forced_ptc) {
+        loop.newton.pseudo_transient.enabled = true;
+        loop.newton.pseudo_transient.activate_on_linear_failure = false;
+        loop.newton.pseudo_transient.gamma_initial = 1.0;
+    }
     ts::TimeLoopCallbacks callbacks;
     int iterations = 0;
     callbacks.on_nonlinear_done = [&](const ts::TimeHistory&, const ts::NewtonReport& r) { iterations = r.iterations; };
-    callbacks.on_step_accepted = [&](const ts::TimeHistory&) { out.newton.push_back(iterations); };
+    callbacks.on_step_accepted = [&](const ts::TimeHistory&) {
+        out.newton.push_back(iterations);
+        if (forced_ptc) {
+            out.fields["step " + std::to_string(out.newton.size())] = readKeyed(history.u(), keys, partitioned);
+        }
+    };
     callbacks.on_step_rejected = [&](const ts::TimeHistory&, ts::StepRejectReason, const ts::NewtonReport&) {
         ++out.rejected;
     };
+    FE::testing::TimedLinearSolver timed(*linear);
     try {
-        const auto report = ts::TimeLoop(loop).run(transient, *factory, *linear, history, callbacks);
+        MPI_Barrier(partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF);
+        const auto t_start = std::chrono::steady_clock::now();
+        const auto report = ts::TimeLoop(loop).run(transient, *factory, timed, history, callbacks);
+        const double loop_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        if (cost != nullptr) {
+            cost->loop_seconds = maxOverRanks(loop_seconds, partitioned);
+            cost->solve_seconds = maxOverRanks(timed.seconds, partitioned);
+            cost->solves = timed.solves;
+            cost->steps = static_cast<int>(out.newton.size());
+            cost->newton = 0;
+            for (const auto k : out.newton) cost->newton += k;
+        }
         out.success = report.success;
         out.message = report.message;
     } catch (const std::exception& e) {
@@ -647,6 +696,108 @@ TEST(CellLocalFieldDistributedLayoutMPI, SaddlePointSubscaleClosureDoesNotDepend
     EXPECT_EQ(distributed.constrained, 49);
     expectSameStart(distributed, serial, "saddle start");
     expectSameRun(distributed, serial, 1e-10, "saddle GA");
+}
+
+// The production path with the subscale condensed: TimeLoop and Newton with
+// FSILS on the partitioned mesh (the condensed Newton matrix on its own
+// pattern, ghost-cell residuals exchanged point to point) against the serial
+// monolithic run (the reference) and the serial condensed run.
+TEST(CellLocalFieldDistributedLayoutMPI, CondensedSaddlePointClosureDoesNotDependOnTheRankCount)
+{
+    const auto distributed = runSaddle(/*partitioned=*/true, setupOptions(true), /*time_loop=*/true, /*condensed=*/true);
+    const auto serial = runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true);
+    const auto serial_condensed =
+        runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true, /*condensed=*/true);
+    expectSameRun(distributed, serial, 1e-10, "condensed saddle GA vs serial monolithic");
+    expectSameRun(serial_condensed, serial, 1e-10, "serial condensed saddle GA vs serial monolithic");
+}
+
+// Pseudo-transient continuation forced on (gamma from the first iteration):
+// the condensed solve on the distributed layout shifts the cell-local rows
+// inside their blocks (the shifts of rows another rank owns fetched, the
+// Schur differences routed to the owners) and gives the serial monolithic
+// run with the same continuation, step by step.
+TEST(CellLocalFieldDistributedLayoutMPI, CondensedPseudoTransientContinuationDoesNotDependOnTheRankCount)
+{
+    const auto distributed = runSaddle(/*partitioned=*/true, setupOptions(true), /*time_loop=*/true,
+                                       /*condensed=*/true, 6, nullptr, /*forced_ptc=*/true);
+    const auto serial = runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true,
+                                  /*condensed=*/false, 6, nullptr, /*forced_ptc=*/true);
+    const auto plain = runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true);
+    ASSERT_TRUE(plain.success) << plain.message;
+    EXPECT_NE(serial.newton, plain.newton) << "the continuation is not active";
+    expectSameRun(distributed, serial, 1e-10, "condensed PTC vs serial monolithic PTC");
+}
+
+// The cost of the production path, condensed against monolithic: the
+// saddle-point closure on Tri3 24 x 24 and 48 x 48 grids, 10 generalized-alpha
+// steps (the time loop only), FSILS at the ranks of mpiexec and Eigen on one
+// rank.  Measurement (run on demand).
+TEST(CellLocalFieldDistributedLayoutMPI, DISABLED_CondensedSaddlePointClosureCost)
+{
+    // Condensed against monolithic on the same case, alternating, three
+    // repeats each: FSILS on the distributed layout at any rank count, Eigen
+    // on one rank. Per step: the time loop (Newton total), the linear solves,
+    // and the rest (assembly, condensation, vector updates).
+    constexpr int repeats = 3;
+    using Costs = std::vector<FE::testing::LoopCost>;
+    const auto perStep = [](const Costs& c, auto value, bool worst) {
+        double out = worst ? 0.0 : 1e300;
+        for (const auto& k : c) {
+            const double v = value(k) / std::max(1, k.steps);
+            out = worst ? std::max(out, v) : std::min(out, v);
+        }
+        return out;
+    };
+    const auto loop = [](const FE::testing::LoopCost& k) { return k.loop_seconds; };
+    const auto solve = [](const FE::testing::LoopCost& k) { return k.solve_seconds; };
+    const auto rest = [](const FE::testing::LoopCost& k) { return k.loop_seconds - k.solve_seconds; };
+    const auto report = [&](const std::string& label, const Costs& c) {
+        if (worldRank() != 0) return;
+        std::cout << std::setprecision(4) << "[condensed-cost] " << label << ": nnz=" << c.front().nnz
+                  << " steps=" << c.front().steps << " newton=" << c.front().newton << " solves=" << c.front().solves
+                  << " | per step best s (spread):";
+        for (const auto& [name, value] : {std::pair<const char*, std::function<double(const FE::testing::LoopCost&)>>{
+                                              "loop", loop},
+                                          {"solve", solve},
+                                          {"rest", rest}}) {
+            const double best = perStep(c, value, false);
+            std::cout << " " << name << " " << best << " (" << (perStep(c, value, true) - best) / best << ")";
+        }
+        std::cout << "\n";
+    };
+    for (const int cells : {24, 48}) {
+        for (const bool partitioned : {true, false}) {
+            if (!partitioned && worldSize() != 1) continue;
+            const std::string label = std::string(partitioned ? "FSILS" : "Eigen") + " ranks=" +
+                                      std::to_string(worldSize()) + " Tri3 " + std::to_string(cells) + "x" +
+                                      std::to_string(cells) + " 10 GA steps";
+            Costs mono(repeats), cond(repeats);
+            const auto first_mono =
+                runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/false, cells, &mono[0]);
+            const auto first_cond =
+                runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/true, cells, &cond[0]);
+            for (int r = 1; r < repeats; ++r) {
+                (void)runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/false, cells, &mono[r]);
+                (void)runSaddle(partitioned, setupOptions(partitioned), true, /*condensed=*/true, cells, &cond[r]);
+            }
+            // The start is monolithic on both systems; with the Eigen direct solve
+            // its cell-local rate differs by round-off that grows with the
+            // condition number (5e-10 at 24 x 24, 2e-9 at 48 x 48; the FSILS
+            // starts agree exactly).  The loop itself agrees to 2e-11.
+            expectSameRun(first_cond, first_mono, 1e-8, "condensed vs monolithic, " + label);
+            report(label + " monolithic", mono);
+            report(label + " condensed", cond);
+            if (worldRank() == 0) {
+                std::cout << std::setprecision(4) << "[condensed-cost] " << label
+                          << " condensed/monolithic (best per step): loop "
+                          << perStep(cond, loop, false) / perStep(mono, loop, false) << ", solve "
+                          << perStep(cond, solve, false) / perStep(mono, solve, false) << ", rest "
+                          << perStep(cond, rest, false) / perStep(mono, rest, false) << ", nnz "
+                          << static_cast<double>(cond.front().nnz) / static_cast<double>(mono.front().nnz) << "\n";
+            }
+        }
+    }
 }
 
 TEST(CellLocalFieldDistributedLayoutMPI, OverlapStartDoesNotDependOnTheDofNumbering)

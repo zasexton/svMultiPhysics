@@ -36,14 +36,15 @@
  * line search read every row, and the condensed right-hand side and the
  * recovery read r_z from the residual the solver holds (with any residual
  * addition of the scheme, e.g. the old spatial residual of a trapezoidal
- * start), never from a cached kernel output.  The assembler computes every local cell; it inserts only owned rows
- * when the traversal holds ghost cells, but keeps the z rows of every cell it
- * computes (InsertionCapabilities::keeps_selected_unowned_rows), so the Schur
- * rows of an owned x row see the full blocks of a ghost cell.  The Schur rows
- * follow the routing of the x rows of the kernels, the unit diagonal goes to
- * owned z rows only, and recovery runs on the cells whose z DOFs are owned,
- * reading dx through the ghosted read view: no global gather, and every
- * physical contribution is assembled once through the FE ownership.
+ * start), never from a cached kernel output.  A condensed assembly computes
+ * each cell once, on its owner, and gives that rank every row of the cell: the
+ * rank condenses the cell whole and sends every retained row it does not own
+ * (kernel entries, Schur rows, right-hand-side shifts) to its owner through
+ * communicator-wide all-to-all exchanges (setRouting).  The rank that owns a
+ * cell must own its cell-local rows (refused otherwise).  Recovery reads dx
+ * through the ghosted read view of the owned cell.  No global gather and no
+ * complete cell star around an owned row is needed; every physical
+ * contribution is assembled once.
  *
  * H_K is factored by LU with partial pivoting (no inverse is formed).
  *
@@ -52,6 +53,7 @@
 
 #include "Assembly/GlobalSystemView.h"
 #include "Core/Types.h"
+#include "Systems/SystemCollectives.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -101,6 +103,22 @@ public:
 
     [[nodiscard]] std::span<const FieldId> fields() const noexcept { return fields_; }
 
+    /**
+     * @brief Condense each cell on the rank that computes it, route the rest
+     *
+     * A distributed condensed assembly computes every cell once, on the rank
+     * @p condenses_cell names (its owner), and gives that rank every row of
+     * it: the rank condenses the cell whole and sends the retained rows it does
+     * not own (kernel entries, Schur rows, right-hand-side shifts) to their
+     * owners (@p owner_of) through communicator-wide all-to-all exchanges, so
+     * no complete cell star around an owned row is needed.  The rank that
+     * condenses a cell must own its cell-local rows; a layout that splits
+     * them (an explicit row-owner rule, a DOF topology whose cell owners
+     * differ from the mesh's) is refused on every rank.  Collective on @p comm.
+     */
+    void setRouting(const CollectiveCommunicator& comm, std::function<int(GlobalIndex)> owner_of,
+                    const std::function<bool(std::size_t)>& condenses_cell);
+
     /// Whether @p dof (global) belongs to a cell-local field.
     [[nodiscard]] bool isCondensedDof(GlobalIndex dof) const noexcept
     {
@@ -117,14 +135,31 @@ public:
 
     /// Starts a condensed assembly: clears the blocks the request refills.
     void beginAssembly(bool matrix, bool vector);
+    /**
+     * @brief Capture the next condensed matrix assembly without condensing it
+     *
+     * The blocks stay as assembled (no factoring, no Schur rows, no unit
+     * diagonal), the retained entries go to the matrix: with
+     * addCapturedRowSums the row sums of the full matrix of that assembly
+     * (e.g. a lumped mass).  A condensed solve needs a regular condensed
+     * assembly afterwards.
+     */
+    void setCaptureOnly(bool capture_only) noexcept { capture_only_ = capture_only; }
+    /// Adds to @p out the row sums of the captured blocks of the last
+    /// condensed matrix assembly (J_xz on the retained rows, J_zx and H_K on
+    /// the cell-local rows; the rows another rank owns go to it).  With the
+    /// retained matrix's own row sums, the row sums of the full matrix.
+    /// Collective.
+    void addCapturedRowSums(backends::GenericVector& out) const;
 
     /// Factors each H_K and inserts the Schur rows and the unit z diagonal
     /// into @p matrix (still in its assembly phase).  After a matrix assembly.
     /// Collective: a singular cell block on any rank is refused on every rank.
     void finishMatrix(assembly::GlobalSystemView& matrix);
 
-    /// Ends the vector part of a condensed assembly.
-    void finishVector();
+    /// Ends the vector part of a condensed assembly: routes the vector rows
+    /// this rank does not own into @p vector of their owners.  Collective.
+    void finishVector(assembly::GlobalSystemView& vector);
 
     /// Whether the records hold the factored blocks of a condensed matrix assembly.
     [[nodiscard]] bool hasFactorization() const noexcept { return factored_; }
@@ -134,21 +169,39 @@ public:
      *
      * On entry @p rhs holds the residual r of the solve (constrained rows as
      * the solver set them); on exit its x rows hold r_x - J_xz H^-1 r_z and its
-     * owned z rows zero.  r_z of a ghost cell is read through the ghosted
-     * read view.  Collective (ghost updates, vector assembly phases).
+     * owned z rows zero.  The shifts of retained rows other ranks own are
+     * routed to them.  Collective (routing, vector assembly phases).
      */
     void applyToRightHandSide(backends::GenericVector& rhs) const;
 
     /**
-     * @brief Write dz = H^-1 (r_z - J_zx dx) into the owned z rows of @p du
+     * @brief Write dz = H^-1 (r_z - J_zx dx) into the z rows of @p du
      *
      * @p du holds dx from the condensed solve, @p residual the residual r of
-     * that solve.  Collective (ghost updates).
+     * that solve.  Each cell is recovered where it was condensed; dz of rows
+     * another rank owns goes to that rank.  Collective.
      */
     void recover(backends::GenericVector& du, backends::GenericVector& residual) const;
 
-    /// dz of every owned cell for the given r_z and dx (what recover()
-    /// writes), as (global z DOF, value) pairs: for checks.
+    /**
+     * @brief Shift the diagonal of the cell-local rows of the factored blocks
+     *
+     * What a diagonal shift of the full Newton matrix does to its cell-local
+     * rows (e.g. pseudo-transient continuation): H_K + D is refactored from
+     * the assembled block (shifts accumulate until the next condensed matrix
+     * assembly) and the Schur rows in @p matrix change by
+     * -J_xz [(H_K + D)^-1 - H_K^-1] J_zx, so the condensed matrix, right-hand
+     * side and recovery are those of the shifted full matrix.  The shift of
+     * the retained rows is the caller's (they are rows of @p matrix).
+     * @p owned_shift gives the added shift of a cell-local row this rank owns.
+     * Collective.
+     */
+    void shiftCellLocalDiagonal(const std::function<Real(GlobalIndex)>& owned_shift,
+                                assembly::GlobalSystemView& matrix);
+
+    /// dz of every cell condensed here for the given r_z and dx (what
+    /// recover() writes or sends to the owner), as (global z DOF, value)
+    /// pairs: for checks.
     [[nodiscard]] std::vector<std::pair<GlobalIndex, Real>>
     recoveredValues(const std::function<Real(GlobalIndex)>& rz,
                     const std::function<Real(GlobalIndex)>& dx) const;
@@ -167,10 +220,14 @@ public:
 private:
     struct Record {
         std::vector<GlobalIndex> z{};       ///< cell-local DOFs (global)
+        std::size_t cell{0};                ///< local cell index
         bool owned{false};                  ///< z rows owned here
+        bool condensed{false};              ///< condensed here (this rank computes the cell)
         bool matrix_touched{false};
         bool factored{false};
         std::vector<Real> H{};              ///< n x n row-major; LU in place after factoring
+        std::vector<Real> H0{};             ///< H as assembled (the factored block is H0 + diag(shift))
+        std::vector<Real> shift{};          ///< diagonal shift of the cell-local rows (shiftCellLocalDiagonal)
         std::vector<std::size_t> pivots{};
         std::vector<GlobalIndex> x_cols{};  ///< columns of J_zx
         std::vector<Real> Jzx{};            ///< column-major, n values per x column
@@ -188,6 +245,9 @@ private:
     [[nodiscard]] std::size_t columnPosition(Record& rec, GlobalIndex col);
     [[nodiscard]] std::size_t rowPosition(Record& rec, GlobalIndex row);
     void factor(Record& rec) const;
+    /// The Schur rows -J_xz W of a factored record (row-major, x_rows x x_cols).
+    void schurRows(const Record& rec, std::vector<Real>& out) const;
+
     void solve(const Record& rec, std::span<Real> b) const;
 
     std::vector<FieldId> fields_{};
@@ -197,8 +257,32 @@ private:
     std::vector<Record> records_{};
     std::unordered_map<GlobalIndex, Slot> slots_{};
     std::vector<GlobalIndex> owned_dofs_{};
+    // Routing of the rows this rank does not own (per destination rank).
+    struct Routed {
+        std::vector<std::vector<GlobalIndex>> rows{};
+        std::vector<std::vector<GlobalIndex>> cols{};
+        std::vector<std::vector<Real>> values{};
+        std::string failure{}; ///< A row without an owner (refused on every rank at delivery)
+        void reset(int ranks);
+        [[nodiscard]] bool empty() const noexcept;
+    };
+    CollectiveCommunicator comm_{};
+    std::function<int(GlobalIndex)> owner_of_{};
+    Routed routed_matrix_{};
+    Routed routed_vector_{};
+    void routeTo(Routed& routed, GlobalIndex row, GlobalIndex col, Real value) const;
+    /// Adds @p values (rows x_rows, columns x_cols) of @p rec to @p matrix,
+    /// routing the rows this rank does not own.
+    void addRows(const Record& rec, std::span<const Real> values, assembly::GlobalSystemView& matrix,
+                 Routed& routed) const;
+    /// Exchanges @p routed (collective) and adds (or inserts) what this rank
+    /// receives; a routing failure on any rank is refused on every rank.
+    void deliver(Routed& routed, assembly::GlobalSystemView& out, bool matrix,
+                 assembly::AddMode mode = assembly::AddMode::Add) const;
+
     bool factored_{false};
     bool capturing_matrix_{false};
+    bool capture_only_{false};
     bool capturing_vector_{false};
     CellLocalCondensationStatistics statistics_{};
 

@@ -5109,8 +5109,10 @@ void NewtonSolver::allocateWorkspace(const systems::FESystem& system,
     const auto n_dofs = system.dofHandler().getNumDofs();
     FE_THROW_IF(n_dofs <= 0, systems::InvalidStateException, "NewtonSolver::allocateWorkspace: system has no DOFs");
 
+    // The Newton matrix of an operator that condenses cell-local fields holds
+    // only the retained couplings and the cell-local diagonal.
     const auto* dist =
-        system.distributedSparsityIfAvailable(options_.jacobian_op);
+        system.distributedCondensedSparsityIfAvailable(options_.jacobian_op);
     workspace.jacobian.reset();
     workspace.extension_storage.clear();
 
@@ -5146,7 +5148,7 @@ void NewtonSolver::allocateWorkspace(const systems::FESystem& system,
         workspace.jacobian = factory.createMatrix(*dist);
     } else {
         workspace.jacobian =
-            factory.createMatrix(system.sparsity(options_.jacobian_op));
+            factory.createMatrix(system.condensedSparsity(options_.jacobian_op));
     }
     workspace.residual = factory.createVector(n_dofs);
     workspace.delta = factory.createVector(n_dofs);
@@ -5263,7 +5265,7 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
     }
 
     const auto& factory = *workspace.factory;
-    const auto* dist = system.distributedSparsityIfAvailable(options_.jacobian_op);
+    const auto* dist = system.distributedCondensedSparsityIfAvailable(options_.jacobian_op);
     const bool use_distributed =
         dist != nullptr && factory.backendKind() != backends::BackendKind::Eigen;
 
@@ -5271,7 +5273,7 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
         if (use_distributed) {
             return factory.createMatrix(*dist);
         }
-        return factory.createMatrix(system.sparsity(options_.jacobian_op));
+        return factory.createMatrix(system.condensedSparsity(options_.jacobian_op));
     };
 
     const auto installed_extensions = extensions();
@@ -5297,7 +5299,7 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
         in_place = use_distributed
                        ? workspace.jacobian->reinitFromPattern(*dist)
                        : workspace.jacobian->reinitFromPattern(
-                             system.sparsity(options_.jacobian_op));
+                             system.condensedSparsity(options_.jacobian_op));
     }
 #if FE_HAS_MPI
     if (use_distributed) {
@@ -6656,6 +6658,21 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         extension->beginSolve();
     }
 
+    // A cell-local condensation this solve cannot run resolves to the
+    // monolithic solve before the matrices bind (the reallocation below then
+    // binds the monolithic pattern).
+    if (transient.system().cellLocalCondensation(options_.jacobian_op) != nullptr) {
+        std::string reason;
+        if (options_.residual_op != options_.jacobian_op) {
+            reason = "the Newton solve uses different residual and Jacobian operators";
+        } else if (options_.scale_dt_increments) {
+            reason = "the Newton solve scales its time-derivative increments";
+        }
+        if (!reason.empty()) {
+            transient.system().resolveCellLocalCondensationToMonolithic(options_.jacobian_op, reason);
+        }
+    }
+
     // Interface-tracking constraints can re-augment the sparsity patterns at
     // any state-sync point (e.g. the accepted-state cut refresh at the end of
     // the previous solve). The matrix references below bind for the whole
@@ -6952,8 +6969,6 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     if (cell_condensation != nullptr) {
         FE_THROW_IF(!same_op, NotImplementedException,
                     "NewtonSolver: cell-local condensation needs one residual and Jacobian operator");
-        FE_THROW_IF(options_.pseudo_transient.enabled, NotImplementedException,
-                    "NewtonSolver: pseudo-transient continuation with cell-local condensation");
         FE_THROW_IF(options_.scale_dt_increments, NotImplementedException,
                     "NewtonSolver: scaled time-derivative increments with cell-local condensation");
     }
@@ -8437,6 +8452,21 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         J.zero();
         auto J_view = J.createAssemblyView();
         FE_CHECK_NOT_NULL(J_view.get(), "NewtonSolver: PTC dt-only Jacobian view");
+        // A condensed Newton matrix holds no cell-local couplings: the
+        // condensation captures the dt-only cell blocks without condensing
+        // them and adds their row sums below (the physical Jacobian is
+        // reassembled after this).
+        struct CaptureOnlyScope {
+            systems::CellLocalCondensation* condensation;
+            explicit CaptureOnlyScope(systems::CellLocalCondensation* c) : condensation(c)
+            {
+                if (condensation != nullptr) condensation->setCaptureOnly(true);
+            }
+            ~CaptureOnlyScope()
+            {
+                if (condensation != nullptr) condensation->setCaptureOnly(false);
+            }
+        } capture_only(cell_condensation);
         transient.system().beginTimeStep(/*reset_auxiliary_state=*/false,
                                          /*invalidate_auxiliary_inputs=*/false);
         systems::AssemblyRequest req;
@@ -8444,6 +8474,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         req.want_matrix = true;
         req.zero_outputs = true;
         req.suppress_constraint_inhomogeneity = true;
+        req.condense_cell_local_fields = cell_condensation != nullptr;
         const auto ar = transient.system().assemble(req, state_dt, J_view.get(), /*vector_out=*/nullptr);
         FE_THROW_IF(!ar.success, FEException,
                     "NewtonSolver: PTC dt-only Jacobian assembly failed: " + ar.error_message);
@@ -8453,6 +8484,9 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         residual_scratch.updateGhosts();
         mass_lumped->zero();
         J.mult(residual_scratch, *mass_lumped);
+        if (cell_condensation != nullptr) {
+            cell_condensation->addCapturedRowSums(*mass_lumped);
+        }
         ptc_mass_ready = true;
         return true;
     };
@@ -8477,6 +8511,9 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         FE_CHECK_NOT_NULL(J_mod.get(), "NewtonSolver: PTC matrix modify view");
         J_mod->beginAssemblyPhase();
         for (const auto dof : ptc_owned_dofs) {
+            if (cell_condensation != nullptr && cell_condensation->isCondensedDof(dof)) {
+                continue;  // shifted inside its cell block below
+            }
             const Real m = m_view->getVectorEntry(dof);
             const double md = std::abs(static_cast<double>(m));
             if (!(md > 0.0) || !std::isfinite(md)) {
@@ -8487,6 +8524,20 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 continue;
             }
             J_mod->addMatrixEntry(dof, dof, static_cast<Real>(v), assembly::AddMode::Add);
+        }
+        if (cell_condensation != nullptr) {
+            // The same shift of the cell-local rows, inside H_K before the
+            // blocks are refactored (the Schur rows of J follow).
+            cell_condensation->shiftCellLocalDiagonal(
+                [&](GlobalIndex dof) -> Real {
+                    if (!std::binary_search(ptc_owned_dofs.begin(), ptc_owned_dofs.end(), dof)) {
+                        return Real(0.0);
+                    }
+                    const double md = std::abs(static_cast<double>(m_view->getVectorEntry(dof)));
+                    const double v = delta_gamma * md;
+                    return md > 0.0 && std::isfinite(md) && std::isfinite(v) ? static_cast<Real>(v) : Real(0.0);
+                },
+                *J_mod);
         }
         J_mod->finalizeAssembly();
         ptc_gamma_applied = clamped;

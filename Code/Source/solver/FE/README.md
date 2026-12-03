@@ -2197,23 +2197,43 @@ system.setup(...);
 // cell-local correction; every other assembly of "op" stays monolithic.
 ```
 
+A formulation whose field is cell-local requests the condensation itself (e.g. for a
+dynamic subscale); `system.keepCellLocalFieldsMonolithic("op")`
+before setup keeps the field in the monolithic Newton solve, the reference the condensed
+solve is checked against.
+
 The Newton matrix keeps the system's layout: its retained rows hold
 `J_xx - J_xz H^-1 J_zx`, its cell-local rows a unit diagonal; the right-hand side is
 `r_x - J_xz H^-1 r_z` (r_z read from the solver's residual, residual additions included) and
 `dz = H^-1 (r_z - J_zx dx)` is written into the correction before the line search, so
 iterates, decisions, histories and rates are those of the monolithic solve. H_K is
-LU-factored per cell. Only the numeric nonzeros drop: the matrix is allocated on the
-operator's monolithic pattern plus the cell Schur fill, so the stored pattern grows (Quad4
-32x32: 338,505 -> 346,825 entries) and the direct solve is currently slower than the
-monolithic one (Eigen SparseLU, Quad4 32x32, BDF2, 3 steps: linear solve 1.10 -> 1.66 s,
-Newton 1.67 -> 2.22 s); a pattern without the cell-local couplings, or an x-only linear
-system, is not built yet. A distributed condensed system needs a layer of ghost cells on
-every rank (refused otherwise). The capture is a `GlobalSystemView` decorator: the assembler computes
-every local cell and keeps the cell-local rows of ghost cells
-(`InsertionCapabilities::keeps_selected_unowned_rows`), so the Schur rows of owned retained
-rows see complete cell blocks without any global gather. Refused: face, interface,
-cut-volume or global terms on the field, constraints on it, a field without its diagonal
-block, threaded assembly, auxiliary or global unknowns, pseudo-transient continuation.
+LU-factored per cell. The Newton matrix is allocated on its own pattern
+(`FESystem::condensedSparsity`): the operator's pattern (cell Schur fill included) without
+the cell-local rows and columns except their diagonal, in the same numbering, owned rows
+and ghost rows, so a backend layout serves both (Quad4 32x32: 92,873 entries against
+338,505; Eigen direct solve 4-5x faster, a BDF2 run 2.3x faster; assembly 1.15-1.2x slower
+for the capture). The time loop's own monolithic assemblies of the operator (start-up rate
+solve) use a matrix on the monolithic pattern. The capture is a `GlobalSystemView`
+decorator. A condensed assembly computes each cell once on its owner and gives that rank
+every row of the cell; the rank condenses the cell whole and sends the retained rows it does
+not own (kernel entries, Schur rows, right-hand-side shifts) to their owners through
+communicator-wide all-to-all exchanges, so a face-adjacent ghost layer (or none) suffices
+and no global gather is needed. The rank that owns a cell must own its cell-local rows (the
+DOF handler gives the DOFs of a cell to its owner; a layout that splits them is refused).
+Refused (the field is not cell-local): face, interface or cut-volume terms on the field,
+constraints on it, a field without its diagonal block, a DOF on two cells. Resolved to the
+monolithic Newton solve instead (one info line; the reason is
+`FESystem::cellLocalCondensationFallback(op)`): what the system or the solver as configured
+keeps the condensed solve from: global kernels or fields, auxiliary state, interface-face or
+cut-volume terms on any field (the owned-cell traversal would compute single-sided terms on
+ghost parent cells too), threaded assembly (at setup, the same on every rank), and Newton
+solves with separate residual and Jacobian operators or scaled time-derivative increments
+(by the solver, before its matrix binds). Pseudo-transient continuation runs condensed: its
+diagonal shift goes to the retained rows of the reduced matrix and, through
+`CellLocalCondensation::shiftCellLocalDiagonal`, into the cell blocks before they are
+refactored; the dt-only Jacobian that gives its mass is assembled condensed into the Newton
+matrix with the cell blocks captured as assembled (`setCaptureOnly`), and their row sums are
+added by `addCapturedRowSums`. The condensed correction is the monolithic PTC one.
 
 ---
 
@@ -2319,6 +2339,39 @@ public:
 };
 }
 ```
+
+#### Overlapping fields at the first step (`TimeStepping/OverlappingFieldInitialization.h`)
+
+A cell-local field z that copies the space of a differential field u, with rate rows on
+their sum (a dynamic subscale, `Forms/DynamicSubscale.h`), makes the combined mass
+singular: every pair (v, -E v) is in its kernel, and those rows hold an algebraic split
+equation, not a rate. A start-up rate solve from the mass would divide by that kernel.
+Declare the pair once after the residual is installed, and initialize before the first
+step:
+
+```cpp
+timestepping::declareOverlappingFields(system, "op", u_id, z_id);   // before setup
+system.setup(...);
+const auto report = timestepping::initializeOverlappingFields(system, factory, linear, history,
+                                                              {.time = t0});
+// state, every history slot and each field's rate now meet every row of "op";
+// report: structure checks, defects of the given and returned data, round-off floors
+```
+
+It works for every scheme. TimeLoop refuses, before its step loop, a declared pair whose
+rate is not initialized. The scope, the derived operators (`<op>.overlap_split`,
+`<op>.overlap_rows`) and the tests are described in `Forms/VOCABULARY.md` (the paragraph
+"A cell-local field z that copies the space of another differential field u").
+
+#### Constant-step formulations (`TimeStepping/ConstantStepRequirement.h`)
+
+`timestepping::requireConstantSteps(system, owner)` records, before setup, that a
+formulation's statements hold only on steps of one length: for example a discrete energy
+identity of BDF2 or of the carried-rate generalized-alpha scheme, whose weights change
+with the step ratio. `TimeLoop::run` then refuses, before its step loop, a run that
+changes the step by design: a step controller (adaptive steps, retries with another
+step) or the variable-step, variable-order BDF scheme. A fixed step is accepted,
+including a last step shortened to end exactly at t_end.
 
 #### Available Integrators
 

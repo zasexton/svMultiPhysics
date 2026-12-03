@@ -59,6 +59,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <vector>
@@ -94,6 +95,8 @@ struct ModelOptions {
     std::vector<int> condense_fields{}; ///< 0 = u, 1 = p, 2 = z (default: z)
     bool root_reaction{false}; ///< the reaction kappa u / sqrt(1 + |u|^2) instead of kappa u / (1 + |u|^2)
     bool jit{true};            ///< compiled kernels (false: the interpreter)
+    int assembly_threads{1};   ///< AssemblyOptions::num_threads of the setup
+    bool interface_term{false}; ///< add a single-sided interface term on the retained field u
 };
 
 struct Model {
@@ -230,11 +233,18 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
     if (o.face_term) {
         residual = residual + (c(1e-3) * forms::inner(forms::jump(Z.state), forms::jump(w))).dS();
     }
+
     systems::FormInstallOptions install;
     install.compiler_options.jit.enable = o.jit;
     install.compiler_options.use_symbolic_tangent = true;
     sys.addOperator("op");
     (void)systems::installFormulation(sys, "op", {m->u, m->p, m->z}, residual, install);
+    if (o.interface_term) {
+        // A single-sided interface term of u alone (its own install: no block
+        // of the cell-local field).
+        (void)systems::installFormulation(sys, "op", {m->u},
+                                          (c(1e-3) * forms::inner(u.minus(), v.minus())).dI(91), install);
+    }
     if (o.condensed) {
         std::vector<FieldId> condensed;
         for (const int f : o.condense_fields) condensed.push_back(f == 0 ? m->u : (f == 1 ? m->p : m->z));
@@ -243,7 +253,9 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
     }
     systems::SetupInputs inputs;
     inputs.topology_override = m->mesh->topology();
-    sys.setup({}, inputs);
+    systems::SetupOptions setup;
+    setup.assembly_options.num_threads = o.assembly_threads;
+    sys.setup(setup, inputs);
     m->dirichlet = primalBoundaryDofs(sys, *m->mesh, m->u, m->dim);
     sys.addConstraint(std::make_unique<constraints::DirichletBC>(m->dirichlet, 0.0));
     // The multiplier gauge: one multiplier DOF pinned (as a formulation's
@@ -254,7 +266,7 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
         sys.addConstraint(std::make_unique<constraints::DirichletBC>(
             std::vector<GlobalIndex>{sys.fieldDofOffset(m->z)}, 0.0));
     }
-    sys.setup({}, inputs);
+    sys.setup(setup, inputs);
     m->n = static_cast<std::size_t>(sys.dofHandler().getNumDofs());
     return m;
 }
@@ -354,6 +366,64 @@ struct RunControl {
     double rel_tolerance{1e-12};
     double abs_tolerance{1e-13};
     bool line_search{true};
+    bool pseudo_transient{false};  ///< Newton pseudo-transient continuation (on linear failure)
+    bool ptc_forced{false};        ///< ... from the first iteration instead, with ptc_gamma_initial
+    double ptc_gamma_initial{0.0};
+    double ptc_gamma_growth{10.0};
+    std::vector<int> fail_solves{};   ///< time-loop linear solves (call index) reported as failed
+    bool without_rate_state{false};   ///< GA history without a rate state (the time loop's start-up rate solve)
+};
+
+/// Forwards to another solver; the listed calls report a failed solve without
+/// solving (the linear-failure activation of pseudo-transient continuation).
+class InjectedFailureSolver final : public backends::LinearSolver {
+public:
+    InjectedFailureSolver(backends::LinearSolver& inner, std::vector<int> fail) : inner_(&inner), fail_(std::move(fail)) {}
+    [[nodiscard]] backends::BackendKind backendKind() const noexcept override { return inner_->backendKind(); }
+    void setOptions(const backends::SolverOptions& options) override { inner_->setOptions(options); }
+    [[nodiscard]] const backends::SolverOptions& getOptions() const noexcept override { return inner_->getOptions(); }
+    [[nodiscard]] backends::SolverReport solve(const backends::GenericMatrix& A, backends::GenericVector& x,
+                                               const backends::GenericVector& b) override
+    {
+        const int call = calls++;
+        if (std::find(fail_.begin(), fail_.end(), call) != fail_.end()) {
+            ++injected;
+            x.zero();
+            backends::SolverReport r;
+            r.converged = false;
+            r.relative_residual = 1.0;
+            r.message = "injected failure";
+            return r;
+        }
+        return inner_->solve(A, x, b);
+    }
+    void setRankOneUpdates(std::span<const backends::RankOneUpdate> u) override { inner_->setRankOneUpdates(u); }
+    void setReducedFieldUpdates(std::span<const backends::ReducedFieldUpdate> u) override
+    {
+        inner_->setReducedFieldUpdates(u);
+    }
+    void setEffectiveTimeStep(double dt_eff) override { inner_->setEffectiveTimeStep(dt_eff); }
+    void setDirichletDofs(std::span<const GlobalIndex> dofs) override { inner_->setDirichletDofs(dofs); }
+    void setGroupedBorderedFieldCouplings(std::span<const backends::GroupedBorderedFieldCoupling> g) override
+    {
+        inner_->setGroupedBorderedFieldCouplings(g);
+    }
+    [[nodiscard]] bool supportsNativeRankOneUpdates() const noexcept override
+    {
+        return inner_->supportsNativeRankOneUpdates();
+    }
+    [[nodiscard]] bool supportsNativeReducedFieldUpdates() const noexcept override
+    {
+        return inner_->supportsNativeReducedFieldUpdates();
+    }
+    [[nodiscard]] bool supportsNullspace() const noexcept override { return inner_->supportsNullspace(); }
+    void setNullspaceBasis(std::span<const std::vector<double>> basis) override { inner_->setNullspaceBasis(basis); }
+    int calls{0};
+    int injected{0};
+
+private:
+    backends::LinearSolver* inner_{nullptr};
+    std::vector<int> fail_;
 };
 
 struct RunRecord {
@@ -382,12 +452,13 @@ RunRecord run(Model& m, const RunControl& control)
     if (control.start_from != nullptr) {
         history = restore(*control.start_from, *factory);
     } else {
-        history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m.n), 2, carried);
+        const bool rate_state = carried && !control.without_rate_state;
+        history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m.n), 2, rate_state);
         const Vec zero(m.n, 0.0);
         const auto x0 = initialState(m, control.initial_amplitude);
         setVectorByDof(history.uPrev(), x0);
         setVectorByDof(history.uPrev2(), x0);
-        if (carried) setVectorByDof(history.uDot(), zero);
+        if (rate_state) setVectorByDof(history.uDot(), zero);
         history.resetCurrentToPrevious();
         history.setPrevDt(control.dt);
     }
@@ -406,6 +477,12 @@ RunRecord run(Model& m, const RunControl& control)
     opts.newton.abs_tolerance = control.abs_tolerance;
     opts.newton.rel_tolerance = control.rel_tolerance;
     opts.newton.use_line_search = control.line_search;
+    opts.newton.pseudo_transient.enabled = control.pseudo_transient;
+    opts.newton.pseudo_transient.gamma_growth = control.ptc_gamma_growth;
+    if (control.ptc_forced) {
+        opts.newton.pseudo_transient.activate_on_linear_failure = false;
+        opts.newton.pseudo_transient.gamma_initial = control.ptc_gamma_initial;
+    }
     opts.newton.extensions.observers.push_back(observer);
     if (control.reject_step) opts.step_controller = std::make_shared<RetrySameStep>();
 
@@ -433,10 +510,16 @@ RunRecord run(Model& m, const RunControl& control)
         };
     }
     systems::TransientSystem transient(*m.sys, std::make_shared<systems::BackwardDifferenceIntegrator>());
+    InjectedFailureSolver injecting(*linear, control.fail_solves);
+    backends::LinearSolver& solver = control.fail_solves.empty() ? *linear : injecting;
     try {
-        const auto report = TimeLoop(opts).run(transient, *factory, *linear, history, callbacks);
+        const auto report = TimeLoop(opts).run(transient, *factory, solver, history, callbacks);
         rec.success = report.success;
         rec.message = report.message;
+        if (!control.fail_solves.empty()) {
+            std::printf("[condensed PTC on failure] %d of %d linear solves reported failed\n", injecting.injected,
+                        injecting.calls);
+        }
     } catch (const std::exception& e) {
         rec.message = e.what();
     }
@@ -1015,7 +1098,10 @@ TEST(CellLocalCondensation, CondensedCorrectionKeepsItsDigitsAtSmallSteps)
                     const double floor = rel(split_oracle, *split_mono, oracle, *total_mono, fm, ft);
                     SCOPED_TRACE(std::string(field == 0 ? "u" : "p") + " dt=" + std::to_string(dt));
                     EXPECT_LE(e_cond, 5.0 * std::max({e_total, floor, 1e-14}));
-                    EXPECT_LE(e_cond, std::max(e_mono, 1e-14));
+                    // Below 1e-12 both are round-off (the two direct solves
+                    // factor different patterns), so the comparison bites at
+                    // the small steps, where the monolithic solve loses digits.
+                    EXPECT_LE(e_cond, std::max(e_mono, 1e-12));
                     EXPECT_LE(rel(cond.first_correction, *split_cond, ref_c.first_correction, *total_cond, fs, fc), 1e-10);
                 }
                 std::printf("[small-step digits] BDF1 dt=%.0e from rest, first correction vs the extended-precision "
@@ -1094,14 +1180,13 @@ TEST(CellLocalCondensation, CondensedCorrectionKeepsItsDigitsAtSmallSteps)
 }
 
 
-// Nonzeros and assembly time of the condensed Newton matrix against the
-// monolithic one.  Only the numeric nonzeros drop: the matrix is allocated on
-// the monolithic pattern plus the cell Schur fill, so the stored pattern the
-// linear solver factorizes grows (Quad4 32x32: 338,505 -> 346,825 entries) and
-// the direct solve is currently slower (Quad4 32x32, BDF2, 3 steps, Eigen
-// SparseLU: linear solve 1.10 -> 1.66 s, Newton 1.67 -> 2.22 s).  Printed;
-// asserted: the condensed matrix holds no cell-local coupling but its unit
-// diagonal, and fewer numeric nonzeros.
+// Nonzeros, assembly and direct-solve time of the condensed Newton matrix
+// against the monolithic one.  The condensed matrix is allocated on its own
+// pattern (FESystem::condensedSparsity): the operator's pattern without the
+// cell-local rows and columns except their diagonal.  Printed; asserted: the
+// condensed matrix holds no cell-local coupling but its unit diagonal, its
+// pattern is exactly the retained couplings plus that diagonal, and it is
+// smaller than the monolithic pattern.
 TEST(CellLocalCondensation, CondensedMatrixHoldsOnlyRetainedCouplingsAndTheUnitDiagonal)
 {
     for (const auto type : {ElementType::Triangle3, ElementType::Quad4}) {
@@ -1116,11 +1201,16 @@ TEST(CellLocalCondensation, CondensedMatrixHoldsOnlyRetainedCouplingsAndTheUnitD
             ASSERT_TRUE(factory);
             const auto x0 = initialState(*mono, 1.0);
             Vec prev = initialState(*mono, 0.8);
-            const auto measure = [&](Model& m, bool condense, double* seconds, std::size_t* numeric_nnz,
-                                     std::size_t* z_offdiagonal, std::size_t* structural) {
-                const auto& pattern = m.sys->sparsity("op");
+            struct Measured {
+                double assembly{0.0}, solve{0.0};
+                std::size_t pattern{0}, numeric{0}, z_offdiagonal{0}, retained_plus_diagonal{0};
+            };
+            const auto measure = [&](Model& m, bool condense) {
+                Measured out;
+                const auto& pattern = m.sys->condensedSparsity("op");
                 auto J = factory->createMatrix(pattern);
                 auto r = factory->createVector(static_cast<GlobalIndex>(m.n));
+                auto x = factory->createVector(static_cast<GlobalIndex>(m.n));
                 auto integrator = std::make_shared<systems::BackwardDifferenceIntegrator>();
                 systems::TransientSystem transient(*m.sys, integrator);
                 const std::vector<std::span<const Real>> history(4, std::span<const Real>(prev));
@@ -1152,46 +1242,330 @@ TEST(CellLocalCondensation, CondensedMatrixHoldsOnlyRetainedCouplingsAndTheUnitD
                     Jv->finalizeAssembly();
                     rv->finalizeAssembly();
                     times.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-                    ASSERT_TRUE(result.success) << result.error_message;
+                    EXPECT_TRUE(result.success) << result.error_message;
                 }
                 std::sort(times.begin(), times.end());
-                *seconds = times[times.size() / 2];
+                out.assembly = times[times.size() / 2];
+                // The constrained rows as the solver leaves them (unit rows).
+                {
+                    std::vector<GlobalIndex> constrained;
+                    for (GlobalIndex i = 0; i < static_cast<GlobalIndex>(m.n); ++i)
+                        if (m.sys->constraints().isConstrained(i)) constrained.push_back(i);
+                    auto Jv = J->createAssemblyView();
+                    Jv->beginAssemblyPhase();
+                    Jv->zeroRows(constrained, true);
+                    Jv->finalizeAssembly();
+                }
+                auto linear = factory->createLinearSolver(directSolve());
+                times.clear();
+                for (int rep = 0; rep < 5; ++rep) {
+                    x->zero();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    (void)linear->solve(*J, *x, *r);
+                    times.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                }
+                std::sort(times.begin(), times.end());
+                out.solve = times[times.size() / 2];
                 const auto zdofs = sub::fieldDofs(*m.sys, m.z);
                 std::vector<bool> is_z(m.n, false);
                 for (const auto i : zdofs) is_z[i] = true;
-                *numeric_nnz = 0;
-                *z_offdiagonal = 0;
-                *structural = 0;
+                out.pattern = static_cast<std::size_t>(pattern.getNnz());
+                const auto& full = m.sys->sparsity("op");
                 for (GlobalIndex row = 0; row < static_cast<GlobalIndex>(m.n); ++row) {
+                    for (const auto col : full.getRowSpan(row)) {
+                        const bool zz = is_z[static_cast<std::size_t>(row)] || is_z[static_cast<std::size_t>(col)];
+                        if (!zz || row == col) ++out.retained_plus_diagonal;
+                    }
                     for (const auto col : pattern.getRowSpan(row)) {
                         const bool zz = is_z[static_cast<std::size_t>(row)] || is_z[static_cast<std::size_t>(col)];
-                        if (!zz || row == col) ++*structural;
                         if (J->getEntry(row, col) == 0.0) continue;
-                        ++*numeric_nnz;
-                        if (zz && row != col) ++*z_offdiagonal;
+                        ++out.numeric;
+                        if (zz && row != col) ++out.z_offdiagonal;
                     }
                 }
+                return out;
             };
-            double tm = 0.0, tc = 0.0;
-            std::size_t nm = 0, nc = 0, zm = 0, zc = 0, sm = 0, sc = 0;
-            measure(*mono, false, &tm, &nm, &zm, &sm);
-            measure(*cond, true, &tc, &nc, &zc, &sc);
+            const auto m0 = measure(*mono, false);
+            const auto c0 = measure(*cond, true);
             const auto& stats = cond->sys->cellLocalCondensation("op")->statistics();
-            std::printf("[condensed-matrix] %s %dx%d n=%zu pattern nnz=%lld (retained couplings + cell-local diagonal: "
-                        "%zu) | numeric nnz monolithic %zu, condensed %zu (cell-local off-diagonal %zu, %zu) | assembly "
-                        "median monolithic %.3e s, condensed %.3e s (ratio %.2f; per-cell factor+Schur %.3e s, %zu cells)\n",
-                        type == ElementType::Triangle3 ? "Tri3" : "Quad4", cells, cells, cond->n,
-                        static_cast<long long>(cond->sys->sparsity("op").getNnz()), sc, nm, nc, zm, zc, tm, tc, tc / tm,
-                        stats.condensation_seconds, stats.factored_cells);
-            EXPECT_EQ(zc, 0u);
-            EXPECT_GT(zm, 0u);
-            EXPECT_LT(nc, nm);
+            std::printf("[condensed-matrix] %s %dx%d n=%zu | pattern monolithic %zu, condensed %zu | numeric nnz "
+                        "monolithic %zu, condensed %zu (cell-local off-diagonal %zu, %zu) | assembly median "
+                        "monolithic %.3e s, condensed %.3e s (ratio %.2f; per-cell factor+Schur %.3e s) | direct "
+                        "solve median monolithic %.3e s, condensed %.3e s (ratio %.2f)\n",
+                        type == ElementType::Triangle3 ? "Tri3" : "Quad4", cells, cells, cond->n, m0.pattern,
+                        c0.pattern, m0.numeric, c0.numeric, m0.z_offdiagonal, c0.z_offdiagonal, m0.assembly,
+                        c0.assembly, c0.assembly / m0.assembly, stats.condensation_seconds, m0.solve, c0.solve,
+                        c0.solve / m0.solve);
+            EXPECT_EQ(c0.z_offdiagonal, 0u);
+            EXPECT_GT(m0.z_offdiagonal, 0u);
+            EXPECT_EQ(c0.pattern, c0.retained_plus_diagonal);
+            EXPECT_LT(c0.pattern, m0.pattern);
+            EXPECT_LT(c0.numeric, m0.numeric);
         }
     }
 }
 
-// What is not cell-local is refused at setup; the Newton solve refuses what
-// the condensed solve does not cover.
+// The cost of whole runs (assembly, linear solves, Newton) on a larger grid,
+// condensed against monolithic: Quad4 32 x 32, BDF2, 3 steps, Eigen direct.
+// Measurement (run on demand).
+TEST(CellLocalCondensation, DISABLED_CondensedRunCostAgainstMonolithic)
+{
+    for (const int cells : {16, 32}) {
+        ModelOptions o;
+        o.load = 50.0;
+        o.kappa = 300.0;
+        auto mono = build(sub::structuredGrid(ElementType::Quad4, {.cells = cells, .perturbation = 0.15}), o);
+        o.condensed = true;
+        auto cond = build(sub::structuredGrid(ElementType::Quad4, {.cells = cells, .perturbation = 0.15}), o);
+        RunControl control;
+        control.scheme = SchemeKind::BDF2;
+        control.dt = 0.05;
+        control.steps = 3;
+        control.initial_amplitude = 1.0;
+        // The direct solves pass their own residual check at 1e-10 (the
+        // monolithic one misses 1e-14 on these grids).
+        control.linear_rel_tolerance = 1e-10;
+        const auto timed = [&](Model& m) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto r = run(m, control);
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            EXPECT_TRUE(r.success) << r.message;
+            return std::pair{seconds, r};
+        };
+        const auto [tm, rm] = timed(*mono);
+        const auto [tc, rc] = timed(*cond);
+        std::printf("[condensed-run] Quad4 %dx%d n=%zu BDF2 3 steps: Newton solves %zu / %zu, iterations equal %d | "
+                    "pattern monolithic %lld, condensed %lld | run monolithic %.3f s, condensed %.3f s (ratio %.2f)\n",
+                    cells, cells, cond->n, rm.newton.size(), rc.newton.size(), rm.newton == rc.newton ? 1 : 0,
+                    static_cast<long long>(mono->sys->sparsity("op").getNnz()),
+                    static_cast<long long>(cond->sys->condensedSparsity("op").getNnz()), tm, tc, tc / tm);
+    }
+}
+
+// Pseudo-transient continuation shifts the diagonal of the Newton matrix by
+// gamma |m_i| on the rows of time-derivative fields (m the row sums of the
+// dt-only Jacobian).  The condensed solve shifts the retained rows of its
+// matrix and the cell-local rows inside their blocks before refactoring: its
+// corrections are those of the shifted monolithic matrix.  Forced activation
+// (gamma from the first iteration, updated by the residual ratio).
+TEST(CellLocalCondensation, CondensedPseudoTransientContinuationEqualsTheMonolithicOne)
+{
+    struct Case {
+        const char* label;
+        ElementType type;
+        sub::GridOptions grid;
+    };
+    const std::vector<Case> cases{
+        {"Tri3 4x4", ElementType::Triangle3, {.cells = 4}},
+        {"Quad4 4x4 perturbed", ElementType::Quad4, {.cells = 4, .perturbation = 0.2}},
+    };
+    for (const auto& k : cases) {
+        ModelOptions o;
+        o.kappa = 300.0;
+        o.load = 50.0;
+        auto mono = build(sub::structuredGrid(k.type, k.grid), o);
+        o.condensed = true;
+        auto cond = build(sub::structuredGrid(k.type, k.grid), o);
+        for (const auto scheme : {SchemeKind::BDF2, SchemeKind::GeneralizedAlpha}) {
+            const char* name = scheme == SchemeKind::BDF2 ? "BDF2+CN" : "GA(0.5)";
+            SCOPED_TRACE(std::string(k.label) + " " + name);
+            RunControl control;
+            control.scheme = scheme;
+            control.dt = 0.05;
+            control.steps = 4;
+            control.initial_amplitude = 4.0;
+            control.max_newton = 60;
+            const auto plain = run(*mono, control);
+            control.pseudo_transient = true;
+            control.ptc_forced = true;
+            control.ptc_gamma_initial = 1.0;
+            const auto rm = run(*mono, control);
+            const auto rc = run(*cond, control);
+            ASSERT_TRUE(plain.success) << plain.message;
+            ASSERT_TRUE(rm.success) << rm.message;
+            ASSERT_TRUE(rc.success) << rc.message;
+            ASSERT_NE(cond->sys->cellLocalCondensation("op"), nullptr);
+            EXPECT_EQ(cond->sys->cellLocalCondensationFallback("op"), "");
+            // The shift is active: the first correction is not the plain one.
+            std::vector<std::size_t> all(mono->n);
+            std::iota(all.begin(), all.end(), std::size_t{0});
+            const double active = relDiff(corrections(rm).front(), corrections(plain).front(), all);
+            EXPECT_GT(active, 1e-3);
+            EXPECT_EQ(rc.newton, rm.newton);
+            EXPECT_EQ(rc.rejections, rm.rejections);
+            ASSERT_EQ(rc.observations.size(), rm.observations.size());
+            const auto correction = sequenceDiff(*mono, corrections(rc), corrections(rm));
+            const auto iterates = sequenceDiff(*mono, observationVectors(rc, false), observationVectors(rm, false));
+            const auto endpoints = sequenceDiff(*mono, rc.endpoints, rm.endpoints);
+            EXPECT_LE(correction.max(), 1e-10) << "u " << correction.u << " p " << correction.p << " z " << correction.z;
+            EXPECT_LE(iterates.max(), 1e-10);
+            EXPECT_LE(endpoints.max(), 1e-10);
+            int newton_ptc = 0, newton_plain = 0;
+            for (const auto n : rm.newton) newton_ptc += n;
+            for (const auto n : plain.newton) newton_plain += n;
+            std::printf("[condensed PTC] %s %s: newton %d (plain %d), first correction vs plain %.2e | condensed vs "
+                        "monolithic PTC: correction u %.2e p %.2e z %.2e, iterates %.2e, endpoints %.2e\n",
+                        k.label, name, newton_ptc, newton_plain, active, correction.u, correction.p, correction.z,
+                        iterates.max(), endpoints.max());
+        }
+    }
+}
+
+// Pseudo-transient continuation as the Application driver runs it (activated
+// by a failed linear solve): the dt-only blocks are captured after a
+// condensed Jacobian, the Jacobian is reassembled, the shift grows on a second
+// failure (two retries in one Newton iteration), and the condensed right-hand
+// side is formed again from the shifted blocks on each retry.
+TEST(CellLocalCondensation, PseudoTransientOnLinearFailureEqualsTheMonolithicOne)
+{
+    for (const auto type : {ElementType::Triangle3, ElementType::Quad4}) {
+        ModelOptions o;
+        o.kappa = 300.0;
+        o.load = 50.0;
+        const sub::GridOptions grid{.cells = 4, .perturbation = type == ElementType::Quad4 ? 0.2 : 0.0};
+        auto mono = build(sub::structuredGrid(type, grid), o);
+        o.condensed = true;
+        auto cond = build(sub::structuredGrid(type, grid), o);
+        for (const auto scheme : {SchemeKind::BDF2, SchemeKind::GeneralizedAlpha}) {
+            const char* label = type == ElementType::Triangle3 ? "Tri3" : "Quad4";
+            const char* name = scheme == SchemeKind::BDF2 ? "BDF2" : "GA";
+            SCOPED_TRACE(std::string(label) + " " + name);
+            RunControl control;
+            control.scheme = scheme;
+            control.dt = 0.05;
+            control.steps = 4;
+            control.initial_amplitude = 4.0;
+            control.max_newton = 60;
+            const auto plain = run(*mono, control);
+            // The shifted direct solves pass their own residual check at 1e-10.
+            control.linear_rel_tolerance = 1e-10;
+            control.pseudo_transient = true;
+            control.fail_solves = {0, 1, 25};
+            control.ptc_gamma_growth = 1.5;
+            const auto rm = run(*mono, control);
+            const auto rc = run(*cond, control);
+            ASSERT_TRUE(plain.success) << plain.message;
+            ASSERT_TRUE(rm.success) << rm.message;
+            ASSERT_TRUE(rc.success) << rc.message;
+            ASSERT_NE(cond->sys->cellLocalCondensation("op"), nullptr);
+            std::vector<std::size_t> all(mono->n);
+            std::iota(all.begin(), all.end(), std::size_t{0});
+            const double active = relDiff(corrections(rm).front(), corrections(plain).front(), all);
+            EXPECT_GT(active, 1e-3) << "the continuation is not active";
+            EXPECT_EQ(rc.newton, rm.newton);
+            EXPECT_EQ(rc.rejections, rm.rejections);
+            ASSERT_EQ(rc.observations.size(), rm.observations.size());
+            const auto correction = sequenceDiff(*mono, corrections(rc), corrections(rm));
+            const auto iterates = sequenceDiff(*mono, observationVectors(rc, false), observationVectors(rm, false));
+            const auto endpoints = sequenceDiff(*mono, rc.endpoints, rm.endpoints);
+            EXPECT_LE(correction.max(), 1e-10) << "u " << correction.u << " p " << correction.p << " z " << correction.z;
+            EXPECT_LE(iterates.max(), 1e-10);
+            EXPECT_LE(endpoints.max(), 1e-10);
+            int newton_ptc = 0, newton_plain = 0;
+            for (const auto n : rm.newton) newton_ptc += n;
+            for (const auto n : plain.newton) newton_plain += n;
+            std::printf("[condensed PTC on failure] %s %s: newton %d (plain %d), first correction vs plain %.2e | "
+                        "condensed vs monolithic: correction u %.2e p %.2e z %.2e, iterates %.2e, endpoints %.2e\n",
+                        label, name, newton_ptc, newton_plain, active, correction.u, correction.p, correction.z,
+                        iterates.max(), endpoints.max());
+        }
+    }
+}
+
+// The time loop's own start-up rate solve (generalized alpha without a rate
+// state) assembles the condensing operator monolithically on a matrix of the
+// monolithic pattern; the condensed run equals the monolithic one.
+TEST(CellLocalCondensation, StartUpRateSolveOfACondensingOperator)
+{
+    ModelOptions o;
+    o.kappa = 300.0;
+    o.load = 50.0;
+    auto mono = build(sub::structuredGrid(ElementType::Triangle3, {.cells = 4}), o);
+    o.condensed = true;
+    auto cond = build(sub::structuredGrid(ElementType::Triangle3, {.cells = 4}), o);
+    RunControl control;
+    control.scheme = SchemeKind::GeneralizedAlpha;
+    control.dt = 0.05;
+    control.steps = 3;
+    control.initial_amplitude = 1.0;
+    control.without_rate_state = true;
+    const auto rm = run(*mono, control);
+    const auto rc = run(*cond, control);
+    ASSERT_TRUE(rm.success) << rm.message;
+    ASSERT_TRUE(rc.success) << rc.message;
+    ASSERT_NE(cond->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_EQ(rc.newton, rm.newton);
+    const auto endpoints = sequenceDiff(*mono, rc.endpoints, rm.endpoints);
+    const auto rates = sequenceDiff(*mono, rc.rates, rm.rates);
+    std::printf("[condensed start-up rate] endpoints u %.2e p %.2e z %.2e, rates %.2e\n", endpoints.u, endpoints.p,
+                endpoints.z, rates.max());
+    EXPECT_LE(endpoints.max(), 1e-10);
+    EXPECT_LE(rates.max(), 1e-10);
+}
+
+// A configuration the condensed solve cannot take keeps the monolithic solve
+// instead of refusing: threaded assembly and an interface term on a retained
+// field (resolved at setup).  An eligible
+// configuration condenses, with pseudo-transient continuation enabled too
+// (CondensedPseudoTransientContinuationEqualsTheMonolithicOne).  Each run
+// records which path ran and why; the fall-back gives the monolithic results.
+TEST(CellLocalCondensation, IneligibleConfigurationsKeepTheMonolithicSolve)
+{
+    const auto grid = [] { return sub::structuredGrid(ElementType::Triangle3, {.cells = 4}); };
+    ModelOptions o;
+    o.kappa = 300.0;
+    o.load = 50.0;
+    auto mono = build(grid(), o);
+    o.condensed = true;
+    auto eligible = build(grid(), o);
+    auto ptc = build(grid(), o);
+    auto threaded_options = o;
+    threaded_options.assembly_threads = 2;
+    auto threaded = build(grid(), threaded_options);
+    ASSERT_NE(eligible->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_EQ(eligible->sys->cellLocalCondensationFallback("op"), "");
+    EXPECT_EQ(threaded->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_NE(threaded->sys->cellLocalCondensationFallback("op").find("one assembly thread"), std::string::npos)
+        << threaded->sys->cellLocalCondensationFallback("op");
+    ASSERT_NE(ptc->sys->cellLocalCondensation("op"), nullptr);
+    auto interface_options = o;
+    interface_options.interface_term = true;
+    auto interface = build(grid(), interface_options);
+    EXPECT_EQ(interface->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_NE(interface->sys->cellLocalCondensationFallback("op").find("interface-face or cut-volume"),
+              std::string::npos)
+        << interface->sys->cellLocalCondensationFallback("op");
+
+    RunControl control;
+    control.steps = 3;
+    control.initial_amplitude = 4.0;
+    auto ptc_control = control;
+    ptc_control.pseudo_transient = true;
+    const auto rm = run(*mono, control);
+    const auto re = run(*eligible, control);
+    const auto rt = run(*threaded, control);
+    const auto rp = run(*ptc, ptc_control);
+    for (const auto* r : {&rm, &re, &rt, &rp}) ASSERT_TRUE(r->success) << r->message;
+    EXPECT_NE(eligible->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_NE(ptc->sys->cellLocalCondensation("op"), nullptr);
+    EXPECT_EQ(ptc->sys->cellLocalCondensationFallback("op"), "");
+    // The condensed runs agree with the monolithic one; the fall-back is it.
+    EXPECT_LE(sequenceDiff(*mono, re.endpoints, rm.endpoints).max(), 1e-10);
+    EXPECT_LE(sequenceDiff(*mono, rp.endpoints, rm.endpoints).max(), 1e-10);
+    EXPECT_EQ(rt.newton, rm.newton);
+    EXPECT_EQ(rp.newton, rm.newton);
+    EXPECT_LE(sequenceDiff(*mono, rt.endpoints, rm.endpoints).max(), 1e-14);
+    std::printf("[condensation fall-back] eligible condenses (endpoint %.2e); threaded: %s (endpoint %.2e); "
+                "pseudo-transient enabled condenses (endpoint %.2e)\n",
+                sequenceDiff(*mono, re.endpoints, rm.endpoints).max(),
+                threaded->sys->cellLocalCondensationFallback("op").c_str(),
+                sequenceDiff(*mono, rt.endpoints, rm.endpoints).max(),
+                sequenceDiff(*mono, rp.endpoints, rm.endpoints).max());
+}
+
+// What is not cell-local is refused at setup (a configuration the condensed
+// solve cannot take falls back instead: IneligibleConfigurationsKeepThe
+// MonolithicSolve).
 TEST(CellLocalCondensation, RefusesFieldsThatAreNotCellLocal)
 {
     const auto mesh = [] { return sub::structuredGrid(ElementType::Triangle3, {.cells = 2}); };
@@ -1224,33 +1598,6 @@ TEST(CellLocalCondensation, RefusesFieldsThatAreNotCellLocal)
         auto bad = o;
         bad.condense_fields = {0};   // u is continuous: its DOFs are shared by cells
         expectRefused([&] { (void)build(mesh(), bad); }, "is not cell-local");
-    }
-    {
-        auto m = build(mesh(), o);
-        RunControl control;
-        control.steps = 1;
-        auto factory = createTestFactory();
-        // Pseudo-transient continuation shifts the cell blocks; refused.
-        TimeLoopOptions opts;
-        opts.dt = 0.05;
-        opts.t_end = 0.05;
-        opts.max_steps = 2;
-        opts.scheme = SchemeKind::BackwardEuler;
-        opts.newton.residual_op = opts.newton.jacobian_op = "op";
-        opts.newton.pseudo_transient.enabled = true;
-        auto linear = factory->createLinearSolver(directSolve());
-        auto history = TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m->n), 2);
-        history.setPrevDt(0.05);
-        systems::TransientSystem transient(*m->sys, std::make_shared<systems::BackwardDifferenceIntegrator>());
-        std::string message;
-        try {
-            const auto report = TimeLoop(opts).run(transient, *factory, *linear, history, {});
-            message = report.message;
-        } catch (const std::exception& e) {
-            message = e.what();
-        }
-        EXPECT_NE(message.find("pseudo-transient continuation with cell-local condensation"), std::string::npos)
-            << message;
     }
 }
 
