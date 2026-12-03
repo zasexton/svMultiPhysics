@@ -35,6 +35,11 @@ namespace ns = formulations::navier_stokes;
 namespace ts = FE::timestepping;
 
 enum class WettedWalls { None, ClampedCorner, ClampedCornerWithPressure, ClampedCornerWithAffinePressure, SingleNormal };
+enum class PackedOutput { None, Named, Bound, BoundAndNamed };
+struct FlowCaseOptions {
+    bool retry = false;
+    PackedOutput packed = PackedOutput::None;
+};
 enum class ExteriorLoad {
     Constant, Pressure, PressureAndVelocity, Velocity, SpaceTimeLaw, CapturedFrozenPressure, PressureBodyForce,
     PressureNaturalTraction, PressureRobinTraction, PressureViscosity,
@@ -199,8 +204,9 @@ void checkPressureShift(FE::systems::FESystem& system, std::span<const std::size
 
 void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
                        WettedWalls walls = WettedWalls::None, bool add_ordinary_field = false,
-                       ExteriorLoad load = ExteriorLoad::Constant, bool retry = false)
+                       ExteriorLoad load = ExteriorLoad::Constant, FlowCaseOptions options = {})
 {
+    const auto [retry, packed] = options;
     constexpr double dt = .0125, applied_pressure = 1.75;
     const CellShape tri{CellFamily::Triangle, 3, 1};
     std::vector<FE::Real> coordinates{0, 0, 1, 0, 0, 1, 1, 1};
@@ -332,8 +338,10 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     const bool separate_parent_drop = uses_reduction && comm.isParallel();
     const bool missing_dependency = load == ExteriorLoad::MissingAuxiliaryDependency;
     const bool cyclic_dependency = load == ExteriorLoad::CyclicAuxiliaryDependency;
+    const bool lowered_pressure_output = packed == PackedOutput::Named || packed == PackedOutput::BoundAndNamed;
     const bool cancels_pressure_work = load == ExteriorLoad::Pressure || load == ExteriorLoad::PressureAndVelocity ||
-                                       frozen_exterior || pressure_body_force || pressure_reduction || pressure_output;
+                                       frozen_exterior || pressure_body_force || pressure_reduction || pressure_output ||
+                                       lowered_pressure_output;
     const bool pressure_dependent_load = cancels_pressure_work || pressure_natural_traction ||
                                          pressure_robin_traction || pressure_viscosity;
     if (load != ExteriorLoad::Constant) {
@@ -392,6 +400,8 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
                                            load == ExteriorLoad::AlgebraicVelocityOutput;
                     const bool differential = load == ExteriorLoad::DifferentialVelocityOutput;
                     const auto model = aux::model("wall_datum_model", [=](ModelFacade& m) {
+                        if (packed != PackedOutput::None)
+                            (void)m.optionalInput("offset", 0., 2);
                         const auto measurement = m.input("measurement");
                         const auto other_measurement = m.input("other_measurement");
                         if (algebraic) {
@@ -417,11 +427,19 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
                     const auto instance = system.deploy(use(model).name("wall_datum").global()
                         .partitioned("BackwardEuler")
                         .bind("measurement", pressure_output ? "wet_wall_pressure" : "velocity_ambient_pressure")
-                        .bind("other_measurement", "wet_wall_pressure")
+                        .bind("other_measurement", pressure_output && packed == PackedOutput::Bound
+                            ? "velocity_ambient_pressure" : "wet_wall_pressure")
                         .initialize(differential ? std::vector<FE::Real>{applied_pressure, applied_pressure, 0.}
                                                  : std::vector<FE::Real>{0.}));
-                    free_surface.external_pressure = instance.output("datum");
-                    if (algebraic) free_surface.external_pressure = instance.output("datum") + ux;
+                    const auto named = instance.output("datum");
+                    auto datum = named;
+                    if (packed == PackedOutput::Bound || packed == PackedOutput::BoundAndNamed) {
+                        const auto id = system.auxiliaryOutputIdOf("wall_datum", "datum");
+                        datum = FormExpr::auxiliaryOutputRef(static_cast<std::uint32_t>(id));
+                        if (packed == PackedOutput::BoundAndNamed)
+                            datum = datum + named - applied_pressure;
+                    }
+                    free_surface.external_pressure = algebraic ? datum + ux : datum;
                 } else if (derived_pressure_reduction) {
                     const auto slot = system.auxiliaryInputRegistry().slotOf("wet_wall_pressure");
                     (void)system.derivedInput("pressure_ambient", FormExpr::auxiliaryInputRef(static_cast<std::uint32_t>(slot)),
@@ -493,6 +511,8 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
             return;
         }
         ASSERT_TRUE(pressure_dependent_load) << error.what();
+        if (pressure_output || lowered_pressure_output)
+            EXPECT_NE(std::string_view(error.what()).find("wet_wall_pressure"), std::string_view::npos) << error.what();
         if (!pressure_viscosity) EXPECT_FALSE(system.hasOperator("equations"));
         std::string_view subject = "exterior pressure";
         if (pressure_body_force) subject = "body force";
@@ -664,10 +684,13 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
         EXPECT_FALSE(system.hasBorderedGlobalFields());
         EXPECT_EQ(system.fieldMap().totalDofs(), system.dofHandler().getNumDofs());
     }
+    if (packed != PackedOutput::None)
+        ASSERT_EQ(system.dofHandler().getNumDofs(), 9); // six velocity rows and three pressure rows
     if (pressure_dependent_load) {
         if (!comm.isParallel() && cancels_pressure_work)
             checkPressureShift(system, wedge_rows, std::nullopt, 0., dt, applied_pressure,
-                               frozen_exterior || pressure_reduction || pressure_output, pressure_reduction || pressure_output);
+                               frozen_exterior || pressure_reduction || pressure_output || lowered_pressure_output,
+                               uses_reduction);
         ADD_FAILURE() << "a pressure-dependent residual coefficient was certified";
         return;
     }
@@ -856,6 +879,28 @@ TEST(PlanarMaterialFlow, VelocityFedOutputsRetainAbsolutePressure)
     checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::DifferentialVelocityOutput);
 }
 
+TEST(PlanarMaterialFlow, BoundVelocityOutputsRetainPressureWorkAfterVectorPort)
+{
+    for (const auto load : {ExteriorLoad::VelocityOutput, ExteriorLoad::AlgebraicVelocityOutput}) {
+        SCOPED_TRACE(load == ExteriorLoad::VelocityOutput ? "direct output" : "algebraic state output");
+        checkNativeNewton({}, WettedWalls::SingleNormal, false, load, {.packed=PackedOutput::Bound});
+    }
+}
+
+TEST(PlanarMaterialFlow, BoundPressureOutputsRejectCurrentPressureAfterVectorPort)
+{
+    for (const auto load : {ExteriorLoad::PressureOutput, ExteriorLoad::AlgebraicPressureOutput}) {
+        SCOPED_TRACE(load == ExteriorLoad::PressureOutput ? "direct output" : "algebraic state output");
+        checkNativeNewton({}, WettedWalls::SingleNormal, false, load, {.packed=PackedOutput::Bound});
+    }
+}
+
+TEST(PlanarMaterialFlow, NamedOutputLoweringReadsPressureAfterVectorPort)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityOutput, {.packed=PackedOutput::Named});
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityOutput, {.packed=PackedOutput::BoundAndNamed});
+}
+
 TEST(PlanarMaterialFlow, RejectsOpaqueAndCyclicDeployedOutputDependencies)
 {
     checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::OpaqueOutput);
@@ -897,7 +942,7 @@ TEST(PlanarMaterialFlow, AffinePressureDatumFixesTheClampedWetWedge)
 
 TEST(PlanarMaterialFlow, RetriedConstraintLayoutRechecksPressureWork)
 {
-    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::Constant, true);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::Constant, {.retry=true});
 }
 
 TEST(PlanarMaterialFlow, OrdinaryGaugeUsesPhysicalRegionsAlongsideRestrictedFields)
@@ -972,7 +1017,7 @@ TEST(PlanarMaterialFlowMPI, RetriedConstraintLayoutRechecksPressureWork)
     const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
     if (comm.size() != 2)
         GTEST_SKIP() << "requires two cell owners";
-    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::Constant, true);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::Constant, {.retry=true});
 }
 
 TEST(PlanarMaterialFlowMPI, RejectsTheClampedWetWedgeCollectively)

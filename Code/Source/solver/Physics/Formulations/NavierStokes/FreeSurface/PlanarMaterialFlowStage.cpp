@@ -379,6 +379,12 @@ private:
             throw std::invalid_argument(prefix_ + " has an unresolved auxiliary output '" +
                                         std::string(name.value_or("<slot>")) + "'");
         checkModel(output->instance_name + "/" + output->output_name, ModelValue::Output);
+        // Only output symbols are substituted by name in the installed residual.
+        // A coefficient can also read the same deployed output by stable ID.
+        if (name && checked_output_symbols_.emplace(*name).second) {
+            if (const auto lowered = system_.loweredAuxiliaryOutputExpr(*name))
+                check(*lowered * pressure_test_, "auxiliary output '" + std::string(*name) + "'");
+        }
     }
 
     void checkModel(std::string_view qualified_name, ModelValue kind)
@@ -400,12 +406,6 @@ private:
             checkInput(input);
         for (const auto& expression : dependencies.coupled_expressions)
             check(expression * pressure_test_, source);
-        if (kind == ModelValue::Output) {
-            // The form installer can inline a named output before the
-            // runtime output buffers and ID cache exist. Audit that route too.
-            if (const auto lowered = system_.loweredAuxiliaryOutputExpr(qualified_name))
-                check(*lowered * pressure_test_, source);
-        }
     }
 
     enum class Visit { Active, Checked };
@@ -417,6 +417,7 @@ private:
     const FE::forms::FormExprNode* intrinsic_pressure_;
     std::map<std::string, Visit> input_visits_;
     std::set<std::pair<ModelValue, std::string>> checked_models_;
+    std::set<std::string> checked_output_symbols_;
 };
 } // namespace
 
