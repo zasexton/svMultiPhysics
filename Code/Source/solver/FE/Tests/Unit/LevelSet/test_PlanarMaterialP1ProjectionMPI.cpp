@@ -3,6 +3,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
 #include "Mesh/Mesh.h"
@@ -46,6 +48,53 @@ interfaces::CutInterfaceDomainRequest projectionRequest(std::uint64_t epoch)
     r.interface_marker = 92;
     r.quadrature_order = 2;
     return r;
+}
+
+TEST(PlanarMaterialP1ProjectionMPI, ChecksVelocityCorrectionRangeAcrossSourceOwners)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two receiving cells";
+    const auto native = projectedSquare(0, comm.rank());
+    const assembly::MeshAccess mesh(*native);
+    // Detached patches let each owner supply an independent velocity while
+    // the field itself is replicated in the canonical receiving layout.
+    for (bool two_sources : {false, true}) {
+        std::vector<interfaces::PlanarMaterialTriangle> owned;
+        mesh.forEachOwnedCell([&](GlobalIndex c) {
+            const auto id = mesh.getCellGlobalId(c);
+            if (id == 1 && !two_sources) return;
+            auto& t = owned.emplace_back();
+            t.source_parent_global_id = id;
+            t.source_region = 1 + id;
+            t.source_coordinates = {{{.125,.125,0}, {.25,.125,0}, {.125,.25,0}}};
+            t.arrival = t.departure = id == 0 ? t.source_coordinates :
+                interfaces::PlanarTriangleCoordinates{{{.875,.875,0}, {.75,.875,0}, {.875,.75,0}}};
+            t.interface_edges = {1,2,3};
+        });
+        const auto cut = buildDistributedPlanarMaterialCut(projectionRequest(1), mesh, owned, comm);
+        const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
+        const auto unit = std::numeric_limits<Real>::denorm_min();
+        std::vector<Real> field(2 * layout.numRows());
+        const auto correct = [&](Real elapsed = 1.) {
+            return correctPlanarMaterialP1Trajectories(owned, cut, layout, mesh, field, elapsed, comm);
+        };
+        for (GlobalIndex row = 0; row < layout.numRows(); ++row) {
+            const auto& key = layout.key(row);
+            // Node 1 has barycentric weight below 1/2 in both patches.
+            if (key.vertex_global_id == 1) field[2 * row] = unit;
+        }
+        EXPECT_THROW((void)correct(), std::range_error);
+        if (two_sources) {
+            for (GlobalIndex row = 0; row < layout.numRows(); ++row)
+                if (layout.key(row).anchor_parent_global_id == 1) field[2 * row] = .25;
+            const auto mixed = correct();
+            EXPECT_EQ(mixed.status, PlanarMaterialCorrectionStatus::Ready);
+            EXPECT_EQ(mixed.maximum_velocity_change, .25);
+            EXPECT_EQ(mixed.trajectories.size(), owned.size());
+        }
+        for (auto& entry : field) entry = std::numeric_limits<Real>::max();
+        EXPECT_THROW((void)correct(unit), std::range_error);
+    }
 }
 
 #if defined(FE_HAS_EIGEN)
@@ -348,6 +397,12 @@ TEST(PlanarMaterialP1VertexTraceMPI, ReturnsTheReceivingTraceToTheOriginalOwner)
                 ++stale.front().interface_edges[2];
             EXPECT_THROW((void)samplePlanarMaterialP1Vertices(stale, cut, layout, mesh, field, 3, comm),
                          std::exception);
+            std::vector<Real> velocity(2 * layout.numRows());
+            const auto corrected = correctPlanarMaterialP1Trajectories(owned, cut, layout, mesh, velocity, 1., comm);
+            EXPECT_EQ(corrected.status, PlanarMaterialCorrectionStatus::Ready);
+            EXPECT_EQ(corrected.trajectories.size(), owned.size());
+            EXPECT_THROW((void)correctPlanarMaterialP1Trajectories(stale, cut, layout, mesh, velocity, 1., comm),
+                         std::exception);
             EXPECT_THROW((void)samplePlanarMaterialP1Vertices({}, cut, layout, mesh, field, 3, comm),
                          std::exception);
             auto inconsistent = field;
@@ -363,6 +418,9 @@ TEST(PlanarMaterialP1VertexTraceMPI, ReturnsTheReceivingTraceToTheOriginalOwner)
                 const auto missed = buildDistributedPlanarMaterialCut(projectionRequest(6), mesh, exterior, comm);
                 const auto empty = dofs::buildPlanarMaterialP1Layout(missed, mesh, comm);
                 ASSERT_FALSE(collectiveAnyTrue(!missed.overlaps.empty() || empty.numRows() != 0, comm));
+                const auto unsupported = correctPlanarMaterialP1Trajectories(exterior, missed, empty, mesh, {}, 1., comm);
+                EXPECT_EQ(unsupported.status, PlanarMaterialCorrectionStatus::MissingTrace);
+                EXPECT_TRUE(unsupported.trajectories.empty());
                 try {
                     (void)samplePlanarMaterialP1Vertices(exterior, missed, empty, mesh, {}, 3, comm);
                     ADD_FAILURE() << "an exterior triangle acquired a receiving trace";

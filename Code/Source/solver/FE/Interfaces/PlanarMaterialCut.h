@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace svmp::FE::interfaces
@@ -19,6 +20,12 @@ namespace svmp::FE::interfaces
 namespace detail { struct PlanarMaterialCutBuilder; }
 
 using PlanarTriangleCoordinates = std::array<std::array<Real, 3>, 3>;
+
+/// Individually valid incoming images overlap or leave an unpaired material seam.
+class PlanarMaterialImageConflict : public std::invalid_argument {
+  public:
+    using std::invalid_argument::invalid_argument;
+};
 
 /// One affine trajectory of a material triangle. The three arrays use the
 /// same vertex order. Departure and arrival are physical positions; the
@@ -171,6 +178,11 @@ class PlanarMaterialCut
     [[nodiscard]] Real maximumP1TrajectoryVelocityMismatch(
         Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity) const;
 
+    /// Receiving-facet segments in their source charts and shared departure knots
+    /// on poorly resolved owner overlaps, in a stream concatenable across ranks.
+    [[nodiscard]] std::vector<std::uint64_t> trajectoryCorrectionKnots(
+        Real elapsed, Real velocity_tolerance, const PlanarMaterialP1Coefficients& receiving_velocity) const;
+
     /// Exact wet intervals along Triangle3 edge facet -> (facet+1)%3.
     /// Set reversed to express both incident cells in a common edge orientation.
     [[nodiscard]] std::vector<PlanarMaterialFacetInterval>
@@ -197,11 +209,20 @@ class PlanarMaterialCut
         const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const;
 
   private:
+    Real measureTrajectoryMismatch(Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity,
+                                   Real velocity_tolerance, std::vector<std::uint64_t>* knots) const;
     struct Storage;
     std::shared_ptr<const Storage> geometry_;
     explicit PlanarMaterialCut(CutInterfaceDomainRequest r) : domain(std::move(r)) {}
     friend struct detail::PlanarMaterialCutBuilder;
 };
+
+/// Insert exact departure knots into every incident source triangle and fit
+/// marked receiving-facet segments within the source that produced them. Supply
+/// all the trajectories of each locally owned source parent and a common
+/// knot stream across owners. Children preserve the entire space-time map.
+[[nodiscard]] std::vector<PlanarMaterialTriangle> refinePlanarMaterialTrajectories(
+    std::span<const PlanarMaterialTriangle> trajectories, std::span<const std::uint64_t> knots);
 
 /// Trace the vertices of each owned, accepted negative region with its own
 /// one-sided field. An initial nodal cut seeds identities from its published
