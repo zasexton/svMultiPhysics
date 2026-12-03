@@ -41,6 +41,7 @@
 #include "Forms/JIT/JITKernelWrapper.h"
 #include "Forms/JIT/LLVMGen.h"
 #include "Forms/JIT/LLVMJITBuildInfo.h"
+#include "Forms/MixedBlockKernelSet.h"
 #include "Forms/StandardBCs.h"
 #include "Forms/Vocabulary.h"
 
@@ -5975,6 +5976,113 @@ TEST(FormsInstaller, FormsInstaller_MixedResidualNegativeBoundaryTermCompiles)
 
     const auto result = sys.assemble(req, state, &J, &R);
     EXPECT_TRUE(result.success);
+}
+
+// A block whose planning tangent is identically zero (the derivative of sign(p)
+// in the row of u) keeps a multi-field install off the fused cell kernel: its
+// cell kernel is a mixed block set, whose blocks' tangent kernels are
+// colocated. The compiled Jacobian is still the derivative of the residual: it
+// equals the interpreted Jacobian and the central difference, and every block
+// assembles compiled. (The colocated tangent kernels once took an argument
+// convention their wrappers do not call: the compiled Jacobian was zero.)
+TEST(FormsInstaller, FormsInstaller_MixedBlockSetCompiledTangentIsTheDerivativeOfTheResidual)
+{
+    requireLLVMJITOrSkip();
+
+    struct Assembled {
+        std::vector<Real> matrix{};
+        std::vector<Real> vector{};
+    };
+    const auto make_system = [](bool jit) {
+        auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+        auto space = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+        auto sys = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+        const auto u_field = sys->addField(svmp::FE::systems::FieldSpec{.name = "u", .space = space, .components = 1});
+        const auto p_field = sys->addField(svmp::FE::systems::FieldSpec{.name = "p", .space = space, .components = 1});
+        sys->addOperator("op");
+        const auto u = svmp::FE::forms::FormExpr::stateField(u_field, *space, "u");
+        const auto p = svmp::FE::forms::FormExpr::stateField(p_field, *space, "p");
+        const auto v = svmp::FE::forms::FormExpr::testFunction(u_field, *space, "v");
+        const auto q = svmp::FE::forms::FormExpr::testFunction(p_field, *space, "q");
+        const auto residual = svmp::FE::forms::inner(svmp::FE::forms::grad(u), svmp::FE::forms::grad(v)).dx() +
+                              (u * u * u * v).dx() + (p.sign() * v).dx() +
+                              svmp::FE::forms::inner(svmp::FE::forms::grad(p), svmp::FE::forms::grad(q)).dx() +
+                              (u * p * q).dx();
+        svmp::FE::systems::FormInstallOptions opts;
+        opts.compiler_options.jit.enable = jit;
+        opts.compiler_options.use_symbolic_tangent = true;
+        (void)svmp::FE::systems::installFormulation(*sys, "op", {u_field, p_field}, residual, opts);
+        svmp::FE::systems::SetupInputs inputs;
+        inputs.topology_override = singleTetraTopology();
+        sys->setup({}, inputs);
+        return sys;
+    };
+    const auto assemble = [](svmp::FE::systems::FESystem& sys, const std::vector<Real>& U) {
+        const auto n = sys.dofHandler().getNumDofs();
+        svmp::FE::systems::SystemStateView state;
+        state.u = U;
+        svmp::FE::systems::AssemblyRequest req;
+        req.op = "op";
+        req.want_matrix = true;
+        req.want_vector = true;
+        svmp::FE::assembly::DenseMatrixView J(n);
+        svmp::FE::assembly::DenseVectorView R(n);
+        J.zero();
+        R.zero();
+        const auto result = sys.assemble(req, state, &J, &R);
+        EXPECT_TRUE(result.success) << result.error_message;
+        Assembled out;
+        out.matrix.assign(J.data().begin(), J.data().end());
+        for (GlobalIndex i = 0; i < n; ++i) {
+            out.vector.push_back(R.getVectorEntry(i));
+        }
+        return out;
+    };
+
+    auto compiled = make_system(true);
+    auto interpreted = make_system(false);
+
+    const auto& cells = compiled->operatorDefinition("op").cells;
+    ASSERT_EQ(cells.size(), 1u);
+    const auto* mixed = dynamic_cast<const svmp::FE::forms::MixedBlockKernelSet*>(cells[0].kernel.get());
+    ASSERT_NE(mixed, nullptr) << "the install did not take a mixed block set: " << cells[0].kernel->name();
+    ASSERT_GE(mixed->numBlocks(), 2u);
+    for (std::size_t b = 0; b < mixed->numBlocks(); ++b) {
+        const auto* jit = dynamic_cast<const svmp::FE::forms::jit::JITKernelWrapper*>(
+            mixed->blockSpec(b).fallback_kernel.get());
+        ASSERT_NE(jit, nullptr);
+        EXPECT_TRUE(jit->hasCompiledTangentDispatch(svmp::FE::forms::IntegralDomain::Cell)) << "block " << b;
+    }
+
+    const auto n = static_cast<std::size_t>(compiled->dofHandler().getNumDofs());
+    std::vector<Real> U(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        U[i] = 0.8 * std::sin(1.1 * static_cast<Real>(i) + 0.3);
+    }
+    const auto got = assemble(*compiled, U);
+    const auto want = assemble(*interpreted, U);
+    Real scale = 0.0;
+    for (const auto a : want.matrix) {
+        scale = std::max(scale, std::abs(a));
+    }
+    ASSERT_GT(scale, 0.0);
+    for (std::size_t k = 0; k < n * n; ++k) {
+        EXPECT_NEAR(got.matrix[k], want.matrix[k], 1e-12 * scale) << "entry (" << k / n << "," << k % n << ")";
+    }
+
+    const Real eps = 1e-6;
+    for (std::size_t j = 0; j < n; ++j) {
+        auto plus = U;
+        auto minus = U;
+        plus[j] += eps;
+        minus[j] -= eps;
+        const auto rp = assemble(*compiled, plus).vector;
+        const auto rm = assemble(*compiled, minus).vector;
+        for (std::size_t i = 0; i < n; ++i) {
+            EXPECT_NEAR(got.matrix[i * n + j], (rp[i] - rm[i]) / (2.0 * eps), 1e-7 * scale)
+                << "entry (" << i << "," << j << ")";
+        }
+    }
 }
 
 TEST(FormsInstaller, FormsInstaller_InstallCoupledResidual_StateFieldsTracked)
