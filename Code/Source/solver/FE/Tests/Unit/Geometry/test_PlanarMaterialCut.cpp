@@ -550,6 +550,27 @@ TEST(PlanarMaterialCut, TrajectoryQuadratureUsesTheExactImageWhenItsRoundedChart
     EXPECT_THROW((void)I::buildPlanarMaterialCut(request(), mesh, unresolved), std::invalid_argument);
 }
 
+TEST(PlanarMaterialCut, ObliqueWallCrossingRetainsRationalEndpointsInEitherWinding)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    Triangle departure{{{.125, .0625, 0}, {.375, .1875, 0}, {.1875, .3125, 0}}};
+    for (int winding = 0; winding < 2; ++winding) {
+        const auto source = material(departure, 11);
+        Triangle shift{};
+        for (auto& dx : shift) dx[0] = -.25;
+        const auto moved = source.withVertexDisplacements(shift);
+        const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&moved, 1});
+        ASSERT_EQ(cut.overlaps.size(), 1u);
+        const auto& overlap = cut.overlaps.front();
+        EXPECT_DOUBLE_EQ(overlap.source_measure, 7. / 768.);
+        auto corners = overlap.target_coordinates;
+        std::sort(corners.begin(), corners.end());
+        const Triangle expected{{{0, .125, 0}, {0, 13. / 48., 0}, {.125, .1875, 0}}};
+        EXPECT_EQ(corners, expected);
+        std::swap(departure[0], departure[1]);
+    }
+}
+
 TEST(PlanarMaterialCut, ZeroAreaContactCarriesNoVolumeTrajectory)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
