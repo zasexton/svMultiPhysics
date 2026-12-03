@@ -45,51 +45,192 @@ void collectivePreparation(const CollectiveCommunicator& comm, const char* phase
 #if FE_HAS_MPI
 using Builder = interfaces::detail::PlanarMaterialCutBuilder;
 #if SVMP_FE_WITH_MESH
-// A globally unique physical edge has no neighboring triangle even when
-// vertex numbering is incomplete. Coincident edges still require topology.
-void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
-                               Builder::UnnumberedExterior& result)
+using Word = std::uint64_t;
+constexpr Word missing_id = std::numeric_limits<Word>::max();
+using EdgePoints = std::array<std::array<Word, 3>, 2>;
+using EndpointIds = std::array<Word, 2>;
+
+// One parent side, potentially observed in several halo charts. Endpoint
+// identities follow the physical endpoints in canonical coordinate order.
+struct SideTopology {
+    bool has_owner = false;
+    Word face = missing_id;
+    EndpointIds vertices{missing_id, missing_id};
+    std::map<Word, EndpointIds> local_nodes;
+};
+
+bool couldShareSide(const SideTopology& a, const SideTopology& b)
 {
-    using Corners = std::array<std::array<std::uint64_t, 3>, 3>;
-    using Edge = std::array<Corners::value_type, 2>;
-    const auto edge = [](const Corners& points, std::size_t i) {
-        Edge endpoints{points[i], points[(i + 1) % 3]};
-        if (endpoints[1] < endpoints[0]) std::swap(endpoints[0], endpoints[1]);
-        return endpoints;
+    bool same = false, distinct = false;
+    if (a.face != missing_id && b.face != missing_id) {
+        same = a.face == b.face;
+        distinct = a.face != b.face;
+    }
+    same |= a.vertices == b.vertices && a.vertices[0] != missing_id && a.vertices[1] != missing_id;
+    for (unsigned k = 0; k < 2; ++k)
+        distinct |= a.vertices[k] != missing_id && b.vertices[k] != missing_id && a.vertices[k] != b.vertices[k];
+    for (const auto& [rank, nodes] : a.local_nodes) {
+        if (const auto it = b.local_nodes.find(rank); it != b.local_nodes.end()) {
+            same |= nodes == it->second;
+            distinct |= nodes != it->second;
+        }
+    }
+    if (same && distinct)
+        throw std::invalid_argument("conflicting planar face and endpoint identities");
+    // With no distinguishing evidence a coincident side might be a seam.
+    // Checkpoint capture checks this frozen classification on every wet facet.
+    return !distinct;
+}
+
+// All wire fields are 64-bit words. Publish each vertex once per visible
+// triangle; the same parent may have a different corner order in a halo.
+struct PartialParent {
+    struct Corner {
+        EdgePoints::value_type point;
+        Word vertex, node;
     };
-    std::vector<std::uint64_t> published;
-    std::map<GlobalIndex, Corners> visible;
-    std::set<std::uint64_t> visible_parents;
+    Word rank, id, ordinal_faces, owned;
+    std::array<Corner, 3> corners;
+    std::array<Word, 3> faces;
+
+    std::array<Corner, 2> side(std::size_t i) const
+    {
+        const auto& a = corners[i];
+        const auto& b = corners[(i + 1) % 3];
+        return a.point < b.point ? std::array{a, b} : std::array{b, a};
+    }
+
+    EdgePoints points(std::size_t i) const
+    {
+        const auto [a, b] = side(i);
+        return {a.point, b.point};
+    }
+};
+using ParentWords = std::array<Word, 4 + 3 * 5 + 3>;
+static_assert(sizeof(PartialParent) == sizeof(ParentWords));
+
+// MeshBase can initialize face IDs to local ordinals. If such a table
+// reuses an ID seen on another physical edge it cannot identify faces.
+std::set<Word> ranksWithLocalFaceIds(std::span<const PartialParent> parents)
+{
+    std::map<Word, EdgePoints> face_points;
+    std::set<Word> reused, local_tables;
+    for (const auto& parent : parents) {
+        for (unsigned i = 0; i < 3; ++i) {
+            const Word face = parent.faces[i];
+            if (face == missing_id) continue;
+            const auto points = parent.points(i);
+            if (face_points.emplace(face, points).first->second != points) reused.insert(face);
+        }
+    }
+    for (const auto& parent : parents) {
+        if (parent.ordinal_faces && std::ranges::any_of(parent.faces, [&](Word face) { return reused.contains(face); }))
+            local_tables.insert(parent.rank);
+    }
+    return local_tables;
+}
+
+void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
+                               Builder::UnnumberedExterior& exterior)
+{
+    const auto* native = dynamic_cast<const assembly::MeshAccess*>(&mesh);
+    using Facet = Builder::UnnumberedExterior::value_type;
+    std::map<Word, GlobalIndex> local_cells;
+    std::vector<Word> published;
     collectivePreparation(comm, "identify unnumbered planar mesh coverage", [&] {
+        std::map<Facet, Word> faces;
+        bool ordinal_faces = native != nullptr;
+        const auto record_face = [&](GlobalIndex face, GlobalIndex cell) {
+            const auto id = mesh.getBoundaryFaceGlobalId(face);
+            ordinal_faces &= id == face;
+            faces.emplace(Facet{cell, mesh.getLocalFaceIndex(face, cell)}, static_cast<Word>(id));
+        };
+        mesh.forEachBoundaryFace(-1, record_face);
+        if (native) mesh.forEachInteriorFace([&](GlobalIndex face, GlobalIndex a, GlobalIndex b) {
+            record_face(face, a);
+            record_face(face, b);
+        });
         std::vector<Point> x;
+        std::vector<GlobalIndex> nodes;
         mesh.forEachCell([&](GlobalIndex cell) {
             mesh.getCellCoordinates(cell, x);
-            if (x.size() != 3) throw std::invalid_argument("planar material requires three background vertices");
-            auto& points = visible[cell];
-            for (std::size_t i = 0; i < 3; ++i)
-                for (std::size_t d = 0; d < 3; ++d)
-                    points[i][d] = std::bit_cast<std::uint64_t>(x[i][d] == 0 ? Real{0} : x[i][d]);
-            const auto id = static_cast<std::uint64_t>(mesh.getCellGlobalId(cell));
-            visible_parents.insert(id);
-            if (!mesh.isOwnedCell(cell)) return;
-            published.push_back(id);
-            for (const auto& point : points) published.insert(published.end(), point.begin(), point.end());
+            mesh.getCellNodes(cell, nodes);
+            if (x.size() != 3 || nodes.size() != 3)
+                throw std::invalid_argument("planar material requires three background vertices");
+            PartialParent record{};
+            record.rank = static_cast<Word>(comm.rank());
+            record.id = static_cast<Word>(mesh.getCellGlobalId(cell));
+            record.ordinal_faces = ordinal_faces;
+            record.owned = mesh.isOwnedCell(cell);
+            local_cells.emplace(record.id, cell);
+            for (LocalIndex k = 0; k < 3; ++k) {
+                auto& corner = record.corners[k];
+                for (unsigned d = 0; d < 3; ++d)
+                    corner.point[d] = std::bit_cast<Word>(x[k][d] == 0 ? Real{0} : x[k][d]);
+                const auto id = native ? native->assignedVertexGlobalId(nodes[k]) : std::nullopt;
+                corner.vertex = id ? static_cast<Word>(*id) : missing_id;
+                corner.node = static_cast<Word>(nodes[k]);
+                const auto face = faces.find({cell, k});
+                record.faces[k] = face == faces.end() ? missing_id : face->second;
+            }
+            const auto words = std::bit_cast<ParentWords>(record);
+            published.insert(published.end(), words.begin(), words.end());
         });
     });
-    const auto parents = collectiveGatherWords(published, comm, "match unnumbered planar edges");
+    const auto all = collectiveGatherWords(published, comm, "match unnumbered planar edges");
     collectivePreparation(comm, "resolve unnumbered planar exterior", [&] {
-        std::map<Edge, std::size_t> incidence;
-        result.complete_background = true;
-        for (std::size_t i = 0; i < parents.size(); i += 10) {
-            result.complete_background &= visible_parents.contains(parents[i]);
-            Corners points;
-            for (std::size_t j = 0; j < 3; ++j) std::copy_n(parents.data() + i + 1 + 3*j, 3, points[j].begin());
-            for (std::size_t j = 0; j < 3; ++j) ++incidence[edge(points, j)];
+        std::vector<PartialParent> parents;
+        ParentWords words;
+        parents.reserve(all.size() / words.size());
+        for (std::size_t i = 0; i < all.size(); i += words.size()) {
+            std::copy_n(all.data() + i, words.size(), words.begin());
+            parents.push_back(std::bit_cast<PartialParent>(words));
         }
-        if (result.complete_background) return;
-        for (const auto& [cell, points] : visible)
-            for (LocalIndex j = 0; j < 3; ++j)
-                if (incidence.at(edge(points, j)) == 1) result.unique_facets.emplace(cell, j);
+        const auto local_tables = ranksWithLocalFaceIds(parents);
+        std::map<EdgePoints, std::map<Word, SideTopology>> candidates;
+        std::map<Word, EdgePoints> face_points;
+        std::map<Word, EdgePoints::value_type> vertex_points;
+        const auto merge_id = [](Word& current, Word observation) {
+            if (observation == missing_id) return;
+            if (current != missing_id && current != observation)
+                throw std::invalid_argument("conflicting planar parent side identities across halo copies");
+            current = observation;
+        };
+        for (const auto& parent : parents) {
+            for (const auto& corner : parent.corners) {
+                if (corner.vertex != missing_id &&
+                    vertex_points.emplace(corner.vertex, corner.point).first->second != corner.point)
+                    throw std::invalid_argument("conflicting coordinates for planar vertex ID");
+            }
+            for (unsigned i = 0; i < 3; ++i) {
+                const auto [a, b] = parent.side(i);
+                const EdgePoints points{a.point, b.point};
+                const Word face = local_tables.contains(parent.rank) ? missing_id : parent.faces[i];
+                if (face != missing_id && face_points.emplace(face, points).first->second != points)
+                    throw std::invalid_argument("conflicting coordinates for planar face ID");
+                auto& topology = candidates[points][parent.id];
+                if (parent.owned) {
+                    if (topology.has_owner) throw std::invalid_argument("multiple owners of planar parent side");
+                    topology.has_owner = true;
+                }
+                merge_id(topology.face, face);
+                merge_id(topology.vertices[0], a.vertex);
+                merge_id(topology.vertices[1], b.vertex);
+                topology.local_nodes.emplace(parent.rank, EndpointIds{a.node, b.node});
+            }
+        }
+        for (const auto& parent : parents) {
+            if (parent.rank != static_cast<Word>(comm.rank())) continue;
+            for (LocalIndex i = 0; i < 3; ++i) {
+                const auto& sides = candidates.at(parent.points(i));
+                const auto& topology = sides.at(parent.id);
+                if (!topology.has_owner) throw std::invalid_argument("planar halo side has no matching owner chart");
+                bool boundary = true;
+                for (const auto& [other, evidence] : sides)
+                    if (other != parent.id && couldShareSide(topology, evidence)) boundary = false;
+                if (boundary) exterior.emplace(local_cells.at(parent.id), i);
+            }
+        }
     });
 }
 #endif
@@ -97,7 +238,7 @@ void resolveUnnumberedExterior(const assembly::IMeshAccess& mesh, const Collecti
 // excludes interior seams and works with zero halo or omitted face tables.
 std::optional<interfaces::detail::PlanarMaterialCutBuilder::ExteriorEdges>
 physicalExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
-                 Builder::UnnumberedExterior* fallback = nullptr)
+                 std::optional<Builder::UnnumberedExterior>* fallback = nullptr)
 {
 #if SVMP_FE_WITH_MESH
     using Edges = interfaces::detail::PlanarMaterialCutBuilder::ExteriorEdges;
@@ -130,7 +271,7 @@ physicalExterior(const assembly::IMeshAccess& mesh, const CollectiveCommunicator
         }
     });
     if (collectiveAnyTrue(!numbered, comm)) {
-        if (fallback) resolveUnnumberedExterior(mesh, comm, *fallback);
+        if (fallback) resolveUnnumberedExterior(mesh, comm, fallback->emplace());
         return std::nullopt;
     }
     const auto all = collectiveGatherWords(rim, comm, "match planar partition edges");
@@ -386,7 +527,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     MPI_Alltoallv(send->words.data(), send->counts.data(), send->offsets.data(), MPI_UINT64_T,
                   recv->words.data(), recv->counts.data(), recv->offsets.data(), MPI_UINT64_T, comm.native());
     std::optional<interfaces::PlanarMaterialCut> result;
-    Builder::UnnumberedExterior fallback;
+    std::optional<Builder::UnnumberedExterior> fallback;
     const auto exterior = physicalExterior(mesh, comm, &fallback);
     collectivePreparation(comm, "intersect received planar material", [&] {
         std::vector<PlanarMaterialTriangle> visible;
@@ -397,7 +538,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
                 visible.push_back(unpack(records));
         }
         result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures), owned,
-                                      exterior ? &*exterior : nullptr, &fallback));
+                                      exterior ? &*exterior : nullptr, fallback ? &*fallback : nullptr));
     });
     return std::move(*result);
 #else

@@ -80,10 +80,7 @@ struct PlanarMaterialOverlapMeasures;
 struct PlanarMaterialCutBuilder {
     using SourceSignatures = std::map<PlanarMaterialSourceId, std::uint64_t>;
     using ExteriorEdges = std::set<std::pair<GlobalIndex, GlobalIndex>>;
-    struct UnnumberedExterior {
-        bool complete_background{};
-        std::set<std::pair<GlobalIndex, LocalIndex>> unique_facets;
-    };
+    using UnnumberedExterior = std::set<std::pair<GlobalIndex, LocalIndex>>;
     using RegionalIndices = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
     /// Prepare compact owner charts and serialize knots on the partition rim.
     static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
