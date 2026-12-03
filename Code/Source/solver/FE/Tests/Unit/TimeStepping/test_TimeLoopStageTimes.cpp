@@ -188,7 +188,8 @@ RunResult runOneStep(svmp::FE::timestepping::SchemeKind scheme,
                      std::function<void(svmp::FE::timestepping::TimeLoopOptions&)> configure_opts = {},
                      std::optional<double> previous_step = std::nullopt,
                      const svmp::FE::timestepping::TimeLoopCallbacks& callbacks = {},
-                     std::function<void(svmp::FE::systems::FESystem&)> add_constraints = {})
+                     std::function<void(svmp::FE::systems::FESystem&)> add_constraints = {},
+                     std::vector<Real> u0 = {1.0, -0.5, 0.25, 2.0})
 {
     RunResult out;
 
@@ -228,7 +229,6 @@ RunResult runOneStep(svmp::FE::timestepping::SchemeKind scheme,
 
     const auto n_dofs = sys.dofHandler().getNumDofs();
     auto history = svmp::FE::timestepping::TimeHistory::allocate(*factory, n_dofs, /*history_depth=*/3);
-    const std::vector<Real> u0 = {1.0, -0.5, 0.25, 2.0};
     for (int k = 1; k <= history.historyDepth(); ++k) {
         ts_test::setVectorByDof(history.uPrevK(k), u0);
     }
@@ -304,7 +304,7 @@ TEST(TimeLoopStageTimes, RadauCollocationAssemblesAndConstrainsAtTheSelectedTerm
         const auto configure = [&](auto& opts) {
             opts.t_end = end;
             opts.collocation_solve = strategy;
-            opts.collocation_max_outer_iterations = 80;
+            opts.collocation_max_outer_iterations = 4;
             opts.step_controller = std::make_shared<ts::SimpleStepController>(
                 ts::SimpleStepControllerOptions{.max_dt = end, .increase_factor = 10., .target_newton_iterations = 100});
         };
@@ -316,7 +316,7 @@ TEST(TimeLoopStageTimes, RadauCollocationAssemblesAndConstrainsAtTheSelectedTerm
                     return time > end ? 1.0 : 0.0;
                 }, 0.));
         };
-        const auto result = runOneStep(ts::SchemeKind::DG1, start, 1., configure, {}, callbacks, constrain);
+        const auto result = runOneStep(ts::SchemeKind::DG1, start, 1., configure, {}, callbacks, constrain, {0., 0., 0., 0.});
         EXPECT_EQ(solve_times, (std::vector<double>{start, end}));
         EXPECT_EQ(accepted_times, solve_times);
         EXPECT_NE(std::find(constraint_times.begin(), constraint_times.end(), end), constraint_times.end());
@@ -328,6 +328,8 @@ TEST(TimeLoopStageTimes, RadauCollocationAssemblesAndConstrainsAtTheSelectedTerm
             bool residual = false, jacobian = false;
             for (const auto& stage : result.ctxs.snapshots) {
                 if (stage.dt != dt) continue;
+                ASSERT_EQ(stage.dt1.size(), 1u);
+                EXPECT_EQ(stage.dt1.front(), 1. / dt);
                 EXPECT_TRUE(stage.time == end || stage.time == interior) << stage.time;
                 if (stage.time == expected_time) {
                     residual |= stage.vector;

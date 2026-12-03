@@ -2008,24 +2008,10 @@ void writeAcceptedConservativePhaseArtifacts(
                 accepted_time) &&
             sameConservativePhaseStageRealBits(
                 candidate.maintenance_ledgers[index]
-                    .split_stage_provenance->velocity_state_time,
-                accepted_time) &&
-            sameConservativePhaseStageRealBits(
-                candidate.maintenance_ledgers[index]
                     .split_stage_provenance->time_step,
                 time_step) &&
-            sameConservativePhaseStageRealBits(
-                candidate.maintenance_ledgers[index]
-                    .split_stage_provenance->q_input_time,
-                candidate.maintenance_ledgers[index]
-                    .split_stage_provenance->step_start_time) &&
-            sameConservativePhaseStageRealBits(
-                candidate.maintenance_ledgers[index]
-                    .split_stage_provenance->step_end_time,
-                candidate.maintenance_ledgers[index]
-                        .split_stage_provenance->step_start_time +
-                    candidate.maintenance_ledgers[index]
-                        .split_stage_provenance->time_step) &&
+            candidate.maintenance_ledgers[index]
+                .split_stage_provenance->hasConsistentStepTimes() &&
             live_graph_identity.dimension ==
                 candidate.maintenance_ledgers[index]
                     .split_stage_provenance->operator_graph_identity

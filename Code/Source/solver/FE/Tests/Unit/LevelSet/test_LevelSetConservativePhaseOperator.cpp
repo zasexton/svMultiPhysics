@@ -683,6 +683,12 @@ TEST(LevelSetConservativePhaseOperator,
     provenance.step_end_time = provenance.velocity_state_time = end;
     provenance.q_input_time = std::nextafter(start, end);
     EXPECT_FALSE(validate().valid);
+
+    // An ordinary increment selected first has the opposite rounding direction.
+    provenance.step_start_time = provenance.q_input_time = 1.;
+    provenance.step_end_time = provenance.velocity_state_time = 1. + dt;
+    ASSERT_NE(provenance.step_end_time - 1., dt);
+    EXPECT_TRUE(validate().valid);
 }
 
 TEST(LevelSetConservativePhaseOperator,

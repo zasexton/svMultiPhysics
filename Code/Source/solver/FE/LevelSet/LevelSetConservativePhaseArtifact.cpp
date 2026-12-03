@@ -480,14 +480,7 @@ template <typename... Values>
             provenance.time_step, context.time_step) ||
         !sameArtifactRealBits(
             provenance.time_step, stage.time_step) ||
-        !sameArtifactRealBits(
-            provenance.q_input_time, provenance.step_start_time) ||
-        !sameArtifactRealBits(
-            provenance.velocity_state_time,
-            provenance.step_end_time) ||
-        !sameArtifactRealBits(
-            provenance.step_start_time + provenance.time_step,
-            provenance.step_end_time) ||
+        !provenance.hasConsistentStepTimes() ||
         !sameArtifactStageOptions(
             provenance.stage_options, stage.executed_options) ||
         !graphIdentitiesEqual(

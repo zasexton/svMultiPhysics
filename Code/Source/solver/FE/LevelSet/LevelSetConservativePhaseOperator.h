@@ -244,9 +244,10 @@ enum class LevelSetP1PhaseTransportMeshPolicy : std::uint8_t {
  * @brief Bit-exact metadata and content provenance for one BE split stage.
  *
  * A valid record has q_input_time == step_start_time, velocity_state_time ==
- * step_end_time, and step_end_time == step_start_time + time_step by exact
- * `Real` object bits. Both graph identities must agree exactly on the local
- * rank. Operator state, q, velocity, graph content, and ledger provenance use
+ * step_end_time by exact `Real` object bits. The step either advances by the
+ * selected increment (end = start + dt) or lands on a selected absolute
+ * endpoint (dt = end - start). Both graph identities must agree exactly on
+ * the local rank. Operator state, q, velocity, graph and ledger provenance use
  * nonzero 64-bit revisions or versioned fingerprints, so content fingerprints
  * retain the usual probabilistic collision risk of a fixed-width digest. The
  * fixed-background policy is mandatory because this operator has no ALE
@@ -274,6 +275,8 @@ struct LevelSetP1PhaseSplitStageProvenance {
     std::uint64_t final_flux_ledger_digest{0u};
     /// Exact policy and thresholds claimed for the executed stage.
     LevelSetP1PhaseStageOptions stage_options{};
+
+    [[nodiscard]] bool hasConsistentStepTimes() const noexcept;
 };
 
 struct LevelSetP1PhaseSplitStageValidationResult {
