@@ -43,7 +43,9 @@ struct PlanarMaterialFlowStep {
 
 /// Run the configured transient schedule. Observers see the active stage or
 /// transferred endpoint in the host's history and backend. A rejected physical
-/// interval returns to the committed geometry before the configured retry.
+/// interval returns to the committed geometry before retry. A representable
+/// shared boundary span caps the physical interval independently of an error
+/// controller. The shortened solve recomputes both stage and endpoint maps.
 [[nodiscard]] FE::timestepping::TimeLoopReport runPlanarMaterialFlow(
     FE::systems::TransientSystem&, FE::level_set::LevelSetGeometryService&,
     FE::timestepping::TimeHistory&, std::unique_ptr<FE::backends::BackendFactory>&,

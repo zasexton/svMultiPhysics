@@ -1,7 +1,10 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
+ */
 #include <gtest/gtest.h>
 #if SVMP_FE_WITH_MESH && FE_HAS_MPI && FE_HAS_FSILS
-#include "Assembly/MeshAccess.h"
-#include "Geometry/CutQuadratureMapping.h"
+#include "FE/Assembly/MeshAccess.h"
+#include "FE/Geometry/CutQuadratureMapping.h"
 #include "FE/Assembly/CutIntegrationContext.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Spaces/H1Space.h"
@@ -17,98 +20,145 @@
 
 namespace svmp::Physics::test {
 namespace {
-namespace F=svmp::FE;
-namespace ns=formulations::navier_stokes;
-namespace flow=ns::free_surface;
-namespace ts=F::timestepping;
-using P=std::array<double,3>;
-using T=F::interfaces::PlanarMaterialTriangle;
-using Cut=F::interfaces::PlanarMaterialCut;
-using Layout=F::dofs::PlanarMaterialP1Layout;
-constexpr double h=1./32, rho=2., v0=5./8, v1=-3./8;
+namespace F = svmp::FE;
+namespace ns = formulations::navier_stokes;
+namespace flow = ns::free_surface;
+namespace ts = F::timestepping;
+using P = std::array<double, 3>;
+using T = F::interfaces::PlanarMaterialTriangle;
+using Cut = F::interfaces::PlanarMaterialCut;
+constexpr double h = 1./32, rho = 2., v0 = 5./8, v1 = -3./8;
 
-void firstContact(double dt, bool graze, bool reverse=false, double right_v=v1, bool unresolved=false, bool adaptive=false)
+struct Encounter {
+    bool graze{};
+    bool reverse{};
+    double right_v{v1};
+    bool unresolved{};
+    bool adaptive{};
+    bool resume{};
+};
+
+void firstContact(double dt, Encounter options = {})
 {
+    const auto [graze, reverse, right_v, unresolved, adaptive, resume] = options;
     const F::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
-    if (comm.size()!=2) GTEST_SKIP() << "two native owners";
-    auto mesh=std::make_shared<Mesh>(MeshComm(comm.native()));
-    const CellShape tri{CellFamily::Triangle,3,1};
-    const std::vector<index_t> cells=reverse?std::vector<index_t>{1,3,2,0,1,2}:std::vector<index_t>{0,1,2,1,3,2};
-    mesh->build_from_arrays_global_and_partition(2, {0,0,1,0,0,1,1,1}, {0,3,6},
-        cells, {tri,tri}, PartitionHint::Cells,1,{{"partition_method","block"}});
-    if(reverse){
-        auto ids=mesh->cell_gids();
-        for(auto& id:ids) id=1-id;
+    if (comm.size() != 2) GTEST_SKIP() << "two native owners";
+    auto mesh = std::make_shared<Mesh>(MeshComm(comm.native()));
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    const std::vector<index_t> cells = reverse?std::vector<index_t>{1, 3, 2, 0, 1, 2}:std::vector<index_t>{0, 1, 2, 1, 3, 2};
+    mesh->build_from_arrays_global_and_partition(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6},
+        cells, {tri, tri}, PartitionHint::Cells, 1, {{"partition_method","block"}});
+    if (reverse) {
+        auto ids = mesh->cell_gids();
+        for (auto& id:ids) id = 1-id;
         mesh->set_cell_gids(ids);
     }
     F::assembly::MeshAccess access(*mesh);
     F::systems::FESystem system(mesh);
-    auto p1=std::make_shared<F::spaces::H1Space>(F::ElementType::Triangle3,1);
-    auto vec=std::make_shared<F::spaces::ProductSpace>(p1,2);
-    const auto phi=system.addField({.name="phi",.space=p1,.source_kind=F::systems::FieldSourceKind::PrescribedData});
-    auto geometry=F::level_set::cutGeometry(system,*mesh,{.level_set_field_name="phi",.domain_id="swept",.interface_marker=92});
+    // Two independent negative regions occupy different Triangle3 owners.
+    // The opposite incoming momenta leave a nonzero total after coalescence.
+    auto p1 = std::make_shared<F::spaces::H1Space>(F::ElementType::Triangle3, 1);
+    auto vec = std::make_shared<F::spaces::ProductSpace>(p1, 2);
+    const auto phi = system.addField({.name = "phi", .space = p1, .source_kind = F::systems::FieldSourceKind::PrescribedData});
+    auto geometry = F::level_set::cutGeometry(system, *mesh, {.level_set_field_name = "phi", .domain_id = "swept", .interface_marker = 92});
     (void)geometry.side(F::forms::CutVolumeSide::Negative);
     ns::IncompressibleNavierStokesVMSOptions physics;
-    physics.density=rho; physics.viscosity=.02; physics.jit_policy.enable=false; physics.jit_policy.enable_was_explicitly_set=true;
+    physics.density = rho;
+    physics.viscosity = .02;
+    physics.jit_policy.enable = false;
+    physics.jit_policy.enable_was_explicitly_set = true;
     ns::FreeSurfaceBoundary liquid;
-    liquid.implementation=ns::FreeSurfaceImplementation::UnfittedLevelSet;
-    liquid.interface_marker=92; liquid.level_set_field_name="phi"; liquid.generated_interface_domain_id="swept";
-    liquid.active_domain=ns::FreeSurfaceActiveDomain::LevelSetNegative; liquid.external_pressure=0.; liquid.carry_material_interface=true;
+    liquid.implementation = ns::FreeSurfaceImplementation::UnfittedLevelSet;
+    liquid.interface_marker = 92;
+    liquid.level_set_field_name = "phi";
+    liquid.generated_interface_domain_id = "swept";
+    liquid.active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative;
+    liquid.external_pressure = 0.;
+    liquid.carry_material_interface = true;
     physics.free_surface.push_back(liquid);
-    ns::IncompressibleNavierStokesVMSModule(vec,p1,physics).registerOn(system);
+    ns::IncompressibleNavierStokesVMSModule(vec, p1, physics).registerOn(system);
     system.setup();
     std::vector<double> seed_values(mesh->n_vertices()), coeff(system.fieldDofHandler(phi).getNumDofs());
-    for(std::size_t i=0;i<seed_values.size();++i) { auto x=mesh->get_vertex_coords(i);seed_values[i]=x[0]+x[1]-.25; }
-    (void)system.projectMeshVertexValuesToFieldCoefficients(phi,seed_values,1,coeff);
-    system.setPrescribedFieldCoefficients(phi,coeff); (void)geometry.refresh();
-    auto service=geometry.service();
-    auto req=service->captureMaterialSource("swept")->domain.request(); ++req.source.value_revision;
+    for (std::size_t i = 0; i<seed_values.size(); ++i) {
+        auto x = mesh->get_vertex_coords(i);
+        seed_values[i] = x[0]+x[1]-.25;
+    }
+    (void)system.projectMeshVertexValuesToFieldCoefficients(phi, seed_values, 1, coeff);
+    system.setPrescribedFieldCoefficients(phi, coeff);
+    (void)geometry.refresh();
+    auto service = geometry.service();
+    auto req = service->captureMaterialSource("swept")->domain.request(); ++req.source.value_revision;
     std::vector<T> seeds;
-    access.forEachOwnedCell([&](F::GlobalIndex local){
-        const auto id=access.getCellGlobalId(local);
-        const bool left=id==0; const double x=left?3./8:5./8, y=.5+(graze?(left?-h:h):0);
-        T a; a.source_parent_global_id=id; a.source_region=11+id;
-        if(left) a.departure={P{x-h,y,0},P{x,y-h,0},P{x,y+h,0}};
-        else a.departure={P{x+h,y,0},P{x,y+h,0},P{x,y-h,0}};
-        a.interface_edges={std::uint64_t(1+id*3),std::uint64_t(2+id*3),std::uint64_t(3+id*3)};
-        a.arrival=a.source_coordinates=a.departure;
-        if(!left) for(auto& p:a.source_coordinates) p={p[0]+p[1]-1,1-p[0],0};
+    access.forEachOwnedCell([&](F::GlobalIndex local) {
+        const auto id = access.getCellGlobalId(local);
+        const bool left = id == 0;
+        const double x = left?3./8:5./8, y = (resume ? 15./32 : .5)+(graze?(left?-h:h):0);
+        T a;
+        a.source_parent_global_id = id;
+        a.source_region = 11+id;
+        if (left) a.departure = {P{x-h, y, 0}, P{x, y-h, 0}, P{x, y+h, 0}};
+        else a.departure = {P{x+h, y, 0}, P{x, y+h, 0}, P{x, y-h, 0}};
+        a.interface_edges = {std::uint64_t(1+id*3), std::uint64_t(2+id*3), std::uint64_t(3+id*3)};
+        a.arrival = a.source_coordinates = a.departure;
+        if (!left) for (auto& p:a.source_coordinates) p = {p[0]+p[1]-1, 1-p[0], 0};
         seeds.push_back(a);
     });
-    auto accepted=std::make_shared<Cut>(F::systems::buildDistributedPlanarMaterialCut(req,access,seeds,comm));
-    service->setMaterialSource("swept",accepted);(void)geometry.refresh();
-    const auto frozen=flow::preparePlanarMaterialFlowStage(system,*accepted,dt,dt);
-    system.setCutIntegrationContext(frozen.context); system.rebindCutFieldLayout();
-    const auto prior_context=system.cutIntegrationContext();
-    const auto uf=system.fieldMap().getFieldIndex("u");
-    const auto backend=[&]{
-        F::backends::BackendFactory::CreateOptions o; o.dof_per_node=3;o.dof_permutation=system.dofPermutation();o.mpi_comm=comm.native();
-        auto f=F::backends::BackendFactory::create(F::backends::BackendKind::FSILS,o);
-        (void)f->createMatrix(*system.distributedSparsityIfAvailable("equations"));
-        F::backends::SolverOptions lo; lo.method=F::backends::SolverMethod::GMRES;
-        lo.preconditioner=F::backends::PreconditionerType::RowColumnScaling;lo.rel_tol=1e-10;lo.abs_tol=1e-13;lo.max_iter=100;lo.krylov_dim=40;
-        auto l=f->createLinearSolver(lo);return flow::PlanarMaterialFlowSolvers{std::move(f),std::move(l)};
+    auto accepted = std::make_shared<Cut>(F::systems::buildDistributedPlanarMaterialCut(req, access, seeds, comm));
+    service->setMaterialSource("swept", accepted);
+    (void)geometry.refresh();
+    const auto frozen = flow::preparePlanarMaterialFlowStage(system, *accepted, dt, dt);
+    system.setCutIntegrationContext(frozen.context);
+    system.rebindCutFieldLayout();
+    const auto prior_context = system.cutIntegrationContext();
+    const auto uf = system.fieldMap().getFieldIndex("u");
+    const auto make_backend = [&](F::systems::FESystem& active) {
+        F::backends::BackendFactory::CreateOptions backend;
+        backend.dof_per_node = 3;
+        backend.dof_permutation = active.dofPermutation();
+        backend.mpi_comm = comm.native();
+        auto factory = F::backends::BackendFactory::create(F::backends::BackendKind::FSILS, backend);
+        (void)factory->createMatrix(*active.distributedSparsityIfAvailable("equations"));
+        F::backends::SolverOptions solver;
+        solver.method = F::backends::SolverMethod::GMRES;
+        solver.preconditioner = F::backends::PreconditionerType::RowColumnScaling;
+        solver.rel_tol = 1e-10;
+        solver.abs_tol = 1e-13;
+        solver.max_iter = 100;
+        solver.krylov_dim = 40;
+        auto linear = factory->createLinearSolver(solver);
+        return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
     };
-    auto sol=backend();auto history=ts::TimeHistory::allocate(*sol.factory,system.dofHandler().getNumDofs(),2,true);
-    std::vector<double> initial(system.dofHandler().getNumDofs()),zero(initial.size(),0.);
-    for(F::GlobalIndex row=0;row<frozen.layout->numRows();++row)
-        initial.at(system.fieldMap().componentToGlobal(uf,0,row))=frozen.layout->key(row).anchor_parent_global_id==0?v0:right_v;
-    F::systems::assignFeOrderedVectorCollectively(history.u(),initial,comm);
-    F::systems::assignFeOrderedVectorCollectively(history.uDot(),zero,comm);
-    for(int k=1;k<=history.historyDepth();++k) history.uPrevK(k).copyFrom(history.u());
-    history.setDt(dt);history.setPrevDt(dt);history.primeDtHistory(dt);
-    ts::TimeLoopOptions opts;opts.dt=opts.t_end=dt;opts.max_steps=1;opts.scheme=ts::SchemeKind::GeneralizedAlpha;
-    if(adaptive) opts.step_controller=std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
-        .min_dt=dt/8,.max_dt=dt,.max_retries=3,.increase_factor=1.});
-    opts.generalized_alpha_rho_inf=1.;opts.newton.abs_tolerance=1e-11;opts.newton.rel_tolerance=1e-10;opts.newton.max_iterations=12;
-    opts.newton.residual_op=opts.newton.jacobian_op="equations";
-    const auto a=ts::utils::generalizedAlphaFirstOrderForStep(1.,dt,dt);
-    auto inte=std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(ts::GeneralizedAlphaFirstOrderIntegratorOptions{a.alpha_m,a.alpha_f,a.gamma,0});
-    F::systems::TransientSystem transient(system,inte);
-    ts::TimeLoopCallbacks cb;int starts=0,accepted_steps=0,stages=0,intervals=0;
-    cb.on_step_start=[&](const auto&){++starts;};
-    cb.on_step_accepted=[&](auto&){++accepted_steps;};
-    cb.on_candidate_stage=[&](const auto&){++stages;};
+    const auto backend = [&]{ return make_backend(system); };
+    auto sol = backend();
+    auto history = ts::TimeHistory::allocate(*sol.factory, system.dofHandler().getNumDofs(), 2, true);
+    std::vector<double> initial(system.dofHandler().getNumDofs()), zero(initial.size(), 0.);
+    for (F::GlobalIndex row = 0; row<frozen.layout->numRows(); ++row)
+        initial.at(system.fieldMap().componentToGlobal(uf, 0, row)) = frozen.layout->key(row).anchor_parent_global_id == 0?v0:right_v;
+    F::systems::assignFeOrderedVectorCollectively(history.u(), initial, comm);
+    F::systems::assignFeOrderedVectorCollectively(history.uDot(), zero, comm);
+    for (int k = 1; k <= history.historyDepth(); ++k) history.uPrevK(k).copyFrom(history.u());
+    history.setDt(dt);
+    history.setPrevDt(dt);
+    history.primeDtHistory(dt);
+    ts::TimeLoopOptions opts;
+    opts.dt = opts.t_end = dt;
+    opts.max_steps = 1;
+    opts.scheme = ts::SchemeKind::GeneralizedAlpha;
+    if (adaptive) opts.step_controller = std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
+        .min_dt = dt/8, .max_dt = dt, .max_retries = 3, .increase_factor = 1.});
+    opts.generalized_alpha_rho_inf = 1.;
+    opts.newton.abs_tolerance = 1e-11;
+    opts.newton.rel_tolerance = 1e-10;
+    opts.newton.max_iterations = 12;
+    opts.newton.residual_op = opts.newton.jacobian_op = "equations";
+    const auto a = ts::utils::generalizedAlphaFirstOrderForStep(1., dt, dt);
+    auto inte = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(ts::GeneralizedAlphaFirstOrderIntegratorOptions{a.alpha_m, a.alpha_f, a.gamma, 0});
+    F::systems::TransientSystem transient(system, inte);
+    ts::TimeLoopCallbacks cb;
+    int starts = 0, accepted_steps = 0, stages = 0, intervals = 0;
+    cb.on_step_start = [&](const auto&) {++starts; };
+    cb.on_step_accepted = [&](auto&) {++accepted_steps; };
+    cb.on_candidate_stage = [&](const auto&) {++stages; };
 
     const bool joins = !graze && right_v == v1;
     const double accepted_time = joins ? .25 : dt;
@@ -152,12 +202,18 @@ void firstContact(double dt, bool graze, bool reverse=false, double right_v=v1, 
         }
     };
     double next_dt = 0.;
-    const auto record = [&](const auto&, const auto&, double elapsed, double next) {
+    std::vector<std::uint64_t> checkpoint, history_words;
+    const auto record = [&](const auto& cut, const auto& layout, double elapsed, double next) {
         EXPECT_EQ(elapsed, accepted_time / 2);
         next_dt = next;
+        if (localized && !adaptive) {
+            checkpoint = F::systems::packPlanarMaterialCheckpoint(cut, access, comm);
+            history_words = flow::packPlanarMaterialTimeHistory(system, history,
+                system.findFieldByName("u"), system.findFieldByName("p"), layout, cut);
+        }
     };
     const auto report = flow::runPlanarMaterialFlow(transient, *service, history, sol.factory, sol.linear,
-        opts, 8, 1e-9, backend, [&](const auto&){(void)geometry.refresh();}, cb, record, observe);
+        opts, 8, 1e-9, backend, [&](const auto&) {(void)geometry.refresh(); }, cb, record, observe);
     if (unresolved) {
         EXPECT_FALSE(report.success);
         EXPECT_NE(report.message.find("contact"), std::string::npos) << report.message;
@@ -168,10 +224,10 @@ void firstContact(double dt, bool graze, bool reverse=false, double right_v=v1, 
         EXPECT_EQ(rejections, 1);
         EXPECT_EQ(service->captureMaterialSource("swept"), accepted);
         EXPECT_EQ(system.cutIntegrationContext(), prior_context);
-        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.u(),comm), initial);
-        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev(),comm), initial);
-        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev2(),comm), initial);
-        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uDot(),comm), zero);
+        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.u(), comm), initial);
+        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev(), comm), initial);
+        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev2(), comm), initial);
+        EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uDot(), comm), zero);
         return;
     }
     EXPECT_EQ(report.success, !localized) << report.message;
@@ -183,17 +239,83 @@ void firstContact(double dt, bool graze, bool reverse=false, double right_v=v1, 
     EXPECT_EQ(starts, rejections + 1);
     EXPECT_GE(stages, 1);
     if (!adaptive) EXPECT_EQ(next_dt, dt);
+    if (localized && !adaptive) {
+        F::systems::FESystem restarted_system(mesh);
+        const auto restarted_phi = restarted_system.addField({.name = "phi", .space = p1,
+            .source_kind = F::systems::FieldSourceKind::PrescribedData});
+        auto restarted_geometry = F::level_set::cutGeometry(restarted_system, *mesh,
+            {.level_set_field_name = "phi", .domain_id = "swept", .interface_marker = 92});
+        (void)restarted_geometry.side(F::forms::CutVolumeSide::Negative);
+        ns::IncompressibleNavierStokesVMSModule(vec, p1, physics).registerOn(restarted_system);
+        restarted_system.setup();
+        restarted_system.setPrescribedFieldCoefficients(restarted_phi, coeff);
+        (void)restarted_geometry.refresh();
+        auto restarted_service = restarted_geometry.service();
+        const auto cut = std::make_shared<Cut>(F::systems::restorePlanarMaterialCheckpoint(
+            restarted_service->captureMaterialSource("swept")->domain.request(), access, checkpoint, comm));
+        restarted_service->setMaterialSource("swept", cut);
+        (void)restarted_geometry.refresh();
+        const auto restored = flow::preparePlanarMaterialFlowStage(restarted_system, *cut, accepted_time/2, accepted_time/2);
+        restarted_system.setCutIntegrationContext(restored.context);
+        restarted_system.rebindCutFieldLayout();
+        auto restored_backend = make_backend(restarted_system);
+        const auto velocity = restarted_system.findFieldByName("u"), pressure = restarted_system.findFieldByName("p");
+        auto restart = flow::restorePlanarMaterialTimeHistory(restarted_system, *restored_backend.factory,
+            velocity, pressure, *restored.layout, *cut, history_words);
+        EXPECT_EQ(flow::packPlanarMaterialTimeHistory(restarted_system, restart, velocity, pressure, *restored.layout, *cut),
+                  history_words);
+        EXPECT_EQ(restart.time(), accepted_time);
+        EXPECT_EQ(restart.dtPrev(), accepted_time);
+        EXPECT_EQ(restart.stepIndex(), 1);
+        if (resume) {
+            // This position leaves wet material on both owners after merger.
+            // A short physical interval resolves the nonuniform projected velocity.
+            opts.t0 = accepted_time;
+            opts.dt = 0x1p-25;
+            opts.t_end = opts.t0 + opts.dt;
+            const auto next_interval = [&](auto& active, auto& domain, auto& h, auto& solvers) {
+                const auto alpha = ts::utils::generalizedAlphaFirstOrderForStep(1., h.dtPrev(), opts.dt);
+                auto time_integrator = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
+                    ts::GeneralizedAlphaFirstOrderIntegratorOptions{alpha.alpha_m, alpha.alpha_f, alpha.gamma, 0});
+                F::systems::TransientSystem next(active, time_integrator);
+                std::pair<std::vector<std::uint64_t>, std::vector<std::uint64_t>> packets;
+                const auto report = flow::runPlanarMaterialFlow(next, *domain.service(), h, solvers.factory, solvers.linear,
+                    opts, 8, 1e-9, [&]{ return make_backend(active); }, [&](const auto&) { (void)domain.refresh(); }, {},
+                    [&](const auto& cut, const auto& layout, double, double) {
+                        packets.first = F::systems::packPlanarMaterialCheckpoint(cut, access, comm);
+                        packets.second = flow::packPlanarMaterialTimeHistory(active, h, active.findFieldByName("u"),
+                                                                             active.findFieldByName("p"), layout, cut);
+                    });
+                EXPECT_TRUE(report.success) << report.message;
+                EXPECT_EQ(h.stepIndex(), 2);
+                EXPECT_EQ(h.time(), opts.t_end);
+                return packets;
+            };
+            const auto uninterrupted = next_interval(system, geometry, history, sol);
+            const auto resumed = next_interval(restarted_system, restarted_geometry, restart, restored_backend);
+            EXPECT_EQ(uninterrupted, resumed);
+        }
+    }
 }
 
-TEST(PlanarMaterialFlowMPI, LocalizeContactBetweenStageSamples) { firstContact(.75, false); }
-TEST(PlanarMaterialFlowMPI, LocalizeSecondLegContactWithReversedOwners) { firstContact(.375, false, true); }
-TEST(PlanarMaterialFlowMPI, LocalizeContactWithController) { firstContact(.75, false, false, v1, false, true); }
-TEST(PlanarMaterialFlowMPI, LandOnExistingContactEndpoint) { firstContact(.25, false); }
-TEST(PlanarMaterialFlowMPI, PreserveGrazingContactEndpoint) { firstContact(.25, true); }
-TEST(PlanarMaterialFlowMPI, PassThroughIsolatedGrazingContact) { firstContact(.75, true); }
-TEST(PlanarMaterialFlowMPI, AcceptClockImmediatelyBeforeContact) { firstContact(1./3, false, false, -1./8); }
+TEST(PlanarMaterialFlowMPI, LocalizeContactBetweenStageSamples) { firstContact(.75); }
+TEST(PlanarMaterialFlowMPI, LocalizeSecondLegContactWithReversedOwners) { firstContact(.375, {.reverse = true}); }
+TEST(PlanarMaterialFlowMPI, ContactImmediatelyBeforeTerminalClockStillEndsAtContact) {
+    firstContact(std::nextafter(.25, 1.));
+}
+TEST(PlanarMaterialFlowMPI, LocalizeAContactAtTheOperatorStage) { firstContact(.5); }
+TEST(PlanarMaterialFlowMPI, RestoreAndLocalizeAnOverlappingEndpoint) { firstContact(9./32); }
+TEST(PlanarMaterialFlowMPI, RestoreAndLocalizeAnOverlappingPredictor) { firstContact(9./16); }
+TEST(PlanarMaterialFlowMPI, RestartAndAdvanceFromConservativeContact) {
+    firstContact(.75, {.resume = true});
+}
+TEST(PlanarMaterialFlowMPI, LocalizeContactWithController) { firstContact(.75, {.adaptive = true}); }
+TEST(PlanarMaterialFlowMPI, LandOnExistingContactEndpoint) { firstContact(.25); }
+TEST(PlanarMaterialFlowMPI, PreserveGrazingContactEndpoint) { firstContact(.25, {.graze = true}); }
+TEST(PlanarMaterialFlowMPI, PassThroughIsolatedGrazingContact) { firstContact(.75, {.graze = true}); }
+TEST(PlanarMaterialFlowMPI, AcceptClockImmediatelyBeforeContact) { firstContact(1./3, {.right_v = -1./8}); }
 TEST(PlanarMaterialFlowMPI, RestoreClockBracketingUnrepresentableContact) {
-    firstContact(std::nextafter(1./3, 1.), false, false, -1./8, true);
+    firstContact(std::nextafter(1./3, 1.), {.right_v = -1./8, .unresolved = true});
 }
 }
 }
