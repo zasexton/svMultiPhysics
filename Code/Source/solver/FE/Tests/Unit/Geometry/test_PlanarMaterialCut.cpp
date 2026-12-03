@@ -894,6 +894,20 @@ TEST(PlanarMaterialCut, RejectsFoldedMapsAndOverlappingMaterial)
                  std::invalid_argument);
 }
 
+TEST(PlanarMaterialCut, ClassifiesBothSidesOfAFullyWetParentAtItsRoundedHypotenuse)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto full = material({{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}}, 11);
+    full.interface_edges = {};
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&full, 1});
+    const auto offset = std::ldexp(1., -54);
+    ASSERT_EQ(1. + offset, 1.);
+    EXPECT_EQ(cut.evaluator.value(0, {1., 0., 0.}, {}), -1.);
+    EXPECT_EQ(cut.evaluator.value(0, {1., offset, 0.}, {}), 1.);
+    EXPECT_EQ(cut.evaluator.value(0, {offset, 1., 0.}, {}), 1.);
+    EXPECT_EQ(cut.evaluator.value(0, {.5, .5, 0.}, {}), -1.);
+}
+
 TEST(PlanarMaterialCut, KeepsADryPocketInTheComplementOfAConnectedRegion)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
@@ -907,6 +921,9 @@ TEST(PlanarMaterialCut, KeepsADryPocketInTheComplementOfAConnectedRegion)
     rectangle(.125, .1875, .1875, .3125);
     rectangle(.3125, .1875, .375, .3125);
     const auto cut = I::buildPlanarMaterialCut(request(), mesh, sources);
+    EXPECT_DOUBLE_EQ(cut.evaluator.value(0, {.25, .25, 0.}, {}), .0625);
+    EXPECT_DOUBLE_EQ(cut.evaluator.value(0, {.25, .15625, 0.}, {}), -.03125);
+    EXPECT_DOUBLE_EQ(cut.evaluator.value(0, {.1875, .25, 0.}, {}), 0.);
     std::vector<double> dry;
     for (const auto& r : cut.domain.volumeRegions()) {
         if (r.side == Side::Positive)

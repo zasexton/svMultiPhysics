@@ -940,6 +940,52 @@ struct OriginalVertex {
     GlobalIndex parent_global;
 };
 
+// Positive homogeneous weights let repeated point-in-polygon tests use just
+// integer products. A zero edge evaluation includes the polygon boundary.
+struct HomogeneousPoint {
+    Integer x, y, weight;
+    explicit HomogeneousPoint(const Vertex& p)
+    {
+        const auto wx = denominator(p.x), wy = denominator(p.y);
+        if (wx == wy) {
+            x = numerator(p.x);
+            y = numerator(p.y);
+            weight = wx;
+        } else {
+            x = numerator(p.x) * wy;
+            y = numerator(p.y) * wx;
+            weight = wx * wy;
+        }
+    }
+};
+
+struct DirectedHalfPlane {
+    Integer x, y, constant;
+    DirectedHalfPlane(const HomogeneousPoint& a, const HomogeneousPoint& b)
+        : x(a.y * b.weight - a.weight * b.y), y(a.weight * b.x - a.x * b.weight),
+          constant(a.x * b.y - a.y * b.x)
+    {
+    }
+    bool contains(const HomogeneousPoint& p) const
+    {
+        return x * p.x + y * p.y + constant * p.weight >= 0;
+    }
+};
+
+struct DistanceSegment {
+    Point a;
+    Real length, tx, ty;
+    explicit DistanceSegment(const Segment& segment)
+        : a(rounded(segment.a))
+    {
+        const auto b = rounded(segment.b);
+        const Real dx = b[0] - a[0], dy = b[1] - a[1];
+        length = std::hypot(dx, dy);
+        tx = length == 0 ? 0 : dx / length;
+        ty = length == 0 ? 0 : dy / length;
+    }
+};
+
 struct RepresentedCell {
     bool owned{false};
     bool clockwise_parent{false};
@@ -955,20 +1001,40 @@ struct RepresentedCell {
     std::vector<Segment> segments;
     std::map<std::uint64_t, Point> surface_normals;
 
-    bool contains(const Vertex& x) const
+    bool fully_wet{};
+    std::vector<std::vector<DirectedHalfPlane>> wet_boundaries;
+    std::vector<DistanceSegment> distance_segments;
+
+    void prepareDistanceQueries(bool dry_complement_empty)
     {
-        for (const auto& p : material) {
-            bool inside = true;
-            for (std::size_t i = 0; i < p.size(); ++i) {
-                if (orient(p[i], p[(i + 1) % p.size()], x) < 0) {
-                    inside = false;
-                    break;
+        fully_wet = dry_complement_empty;
+        if (!fully_wet) {
+            wet_boundaries.reserve(material.size());
+            for (const auto& polygon : material) {
+                auto& boundary = wet_boundaries.emplace_back();
+                boundary.reserve(polygon.size());
+                HomogeneousPoint previous(polygon.back());
+                for (const auto& v : polygon) {
+                    HomogeneousPoint current(v);
+                    boundary.emplace_back(previous, current);
+                    previous = std::move(current);
                 }
             }
-            if (inside)
-                return true;
         }
-        return false;
+        distance_segments.reserve(segments.size());
+        for (const auto& segment : segments)
+            distance_segments.emplace_back(segment);
+    }
+
+    bool contains(const Vertex& x) const
+    {
+        if (material.empty()) return false;
+        const HomogeneousPoint p(x);
+        if (fully_wet)
+            return p.x >= 0 && p.y >= 0 && p.x + p.y <= p.weight;
+        return std::any_of(wet_boundaries.begin(), wet_boundaries.end(), [&](const auto& boundary) {
+            return std::all_of(boundary.begin(), boundary.end(), [&](const auto& edge) { return edge.contains(p); });
+        });
     }
 
     // Reference-chart signed distance to the represented segments. Region
@@ -978,11 +1044,8 @@ struct RepresentedCell {
         const bool inside = contains(exact(x));
         Real distance = std::numeric_limits<Real>::infinity();
         Point normal{};
-        for (const auto& segment : segments) {
-            const auto a = rounded(segment.a), b = rounded(segment.b);
-            const Real dx = b[0] - a[0], dy = b[1] - a[1];
-            const Real length = std::hypot(dx, dy);
-            const Real tx = dx / length, ty = dy / length;
+        for (const auto& [a, length, tx, ty] : distance_segments) {
+            if (length == 0) continue;
             const Real rx = x[0] - a[0], ry = x[1] - a[1];
             const Real t = std::clamp(rx * tx + ry * ty, Real(0), length);
             const Real d = std::hypot(rx - t * tx, ry - t * ty);
@@ -1250,6 +1313,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
         if (parent.owned)
             field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure, piece.source->motion});
     }
+    field.prepareDistanceQueries(dry.empty());
     LevelSetCellCutInput corners;
     corners.parent_cell = parent.local;
     corners.element_type = ElementType::Triangle3;
