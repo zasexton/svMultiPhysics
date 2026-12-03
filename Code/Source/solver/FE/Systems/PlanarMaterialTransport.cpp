@@ -19,6 +19,13 @@
 
 namespace svmp::FE::systems
 {
+std::uint64_t planarMaterialWordDigest(std::span<const std::uint64_t> words)
+{
+    interfaces::detail::PlanarMaterialWordDigest digest;
+    for (const auto word : words) digest.append(word);
+    return digest.value();
+}
+
 namespace
 {
 using interfaces::PlanarMaterialTriangle;
@@ -33,6 +40,82 @@ void collectivePreparation(const CollectiveCommunicator& comm, const char* phase
         failure = std::current_exception();
     }
     requireCollectivePhasePreparation(failure, comm, phase);
+}
+
+// The request's mesh revision counters are rank-local. The distributed
+// producer registers its complete receiving charts and source trajectories
+// before routing, including on receivers with no material.
+std::vector<std::uint64_t> conformingSourceEpoch(const interfaces::PlanarMaterialCut& cut,
+                                                std::optional<std::uint64_t> distributed_mesh)
+{
+    using Word = std::uint64_t;
+    const auto& r = cut.domain.request();
+    const interfaces::GeneratedInterfaceMarkerKey key{r.source, r.generated_domain_id, r.isovalue, r.interface_marker};
+    std::vector<Word> words{
+        distributed_mesh.has_value(), distributed_mesh.value_or(0), distributed_mesh ? cut.trajectorySourceDigest() : 0,
+        static_cast<Word>(r.interface_marker), r.source.layout_revision, r.source.value_revision,
+        r.quadrature_policy_key, static_cast<Word>(r.resolvedInterfaceQuadratureOrder()),
+        static_cast<Word>(r.resolvedVolumeQuadratureOrder()), static_cast<Word>(r.resolvedClippedVolumeQuadratureOrder()),
+        std::bit_cast<Word>(r.tolerance), static_cast<Word>(r.coefficient_classification_policy),
+        static_cast<Word>(r.achieved_interface_quadrature_order), static_cast<Word>(r.achieved_volume_quadrature_order),
+        r.keep_degenerate_fragments, std::bit_cast<Word>(r.implicit_cut_root_tolerance),
+        std::bit_cast<Word>(r.implicit_cut_root_coordinate_tolerance), static_cast<Word>(r.implicit_cut_root_max_iterations),
+        static_cast<Word>(r.implicit_cut_max_subdivision_depth)};
+    const auto append = [&](const std::string& value) {
+        words.push_back(value.size());
+        words.insert(words.end(), value.begin(), value.end());
+    };
+    append(key.stableKey());
+    append(r.implicit_fallback_policy);
+    append(r.implicit_fallback_status);
+    append(r.required_implicit_cut_backend_qualification);
+    append(r.geometry_tangent_policy);
+    return words;
+}
+
+// Caller-routed cuts can hold different visible subsets. Check matching
+// trajectories, then ask one publisher of each partially replicated source
+// to provide its exact arrival for the receivers that omitted it.
+void validateCallerRoutedSources(const interfaces::PlanarMaterialCut& cut, const CollectiveCommunicator& comm)
+{
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    using SourceId = interfaces::detail::PlanarMaterialSourceId;
+    std::vector<std::uint64_t> local;
+    collectivePreparation(comm, "prepare caller-routed material identities", [&] {
+        for (const auto& [key, signature] : Builder::ownedSources(cut))
+            local.insert(local.end(), {static_cast<std::uint64_t>(key.parent), key.region,
+                                       static_cast<std::uint64_t>(key.simplex), signature,
+                                       static_cast<std::uint64_t>(comm.rank())});
+    });
+    const auto all = collectiveGatherWords(local, comm, "exchange caller-routed material identities");
+    bool partial = false;
+    std::vector<std::uint64_t> images;
+    collectivePreparation(comm, "validate caller-routed material identities", [&] {
+        struct Registration {
+            std::uint64_t signature;
+            int publisher, receivers;
+        };
+        std::map<SourceId, Registration> sources;
+        for (std::size_t i = 0; i < all.size(); i += 5) {
+            const SourceId key{static_cast<GlobalIndex>(all[i]), all[i + 1], static_cast<LocalIndex>(all[i + 2])};
+            const auto signature = all[i + 3];
+            auto [it, inserted] = sources.try_emplace(key, Registration{signature, static_cast<int>(all[i + 4]), 0});
+            if (!inserted && it->second.signature != signature)
+                throw std::invalid_argument("caller-routed material differs between receivers for " + key.description());
+            ++it->second.receivers;
+        }
+        for (const auto& [key, registration] : sources) {
+            if (registration.receivers == comm.size()) continue;
+            partial = true;
+            if (registration.publisher == comm.rank()) Builder::appendCallerRoutedArrival(cut, key, images);
+        }
+    });
+    if (partial) {
+        const auto arrivals = collectiveGatherWords(images, comm, "exchange partially registered material arrivals");
+        collectivePreparation(comm, "validate caller-routed material visibility", [&] {
+            Builder::validateCallerRoutedVisibility(cut, arrivals);
+        });
+    }
 }
 
 #if FE_HAS_MPI
@@ -323,13 +406,6 @@ PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& records)
 using WordDigest = interfaces::detail::PlanarMaterialWordDigest;
 constexpr std::uint64_t checkpoint_magic = 0x5356504d43555431ull; // SVPMCUT1
 
-std::uint64_t wordDigest(std::span<const std::uint64_t> words)
-{
-    WordDigest digest;
-    for (const auto word : words) digest.append(word);
-    return digest.value();
-}
-
 std::uint64_t checkpointDomain(const interfaces::CutInterfaceDomainRequest& request)
 {
     WordDigest digest;
@@ -414,6 +490,33 @@ struct WireBuffer {
 #endif
 } // namespace
 
+std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interfaces::PlanarMaterialCut& cut,
+    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm)
+{
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    std::shared_ptr<interfaces::detail::PlanarMaterialSourcePartition> partition;
+    std::vector<std::uint64_t> local, epoch;
+    std::optional<std::uint64_t> distributed_mesh;
+    collectivePreparation(comm, "prepare conforming material sources", [&] {
+        if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
+            throw std::invalid_argument("planar material mesh and communicator disagree");
+        partition = Builder::prepareConformingSources(cut, mesh, local);
+        if (comm.isParallel()) {
+            distributed_mesh = Builder::distributedMeshDigest(cut);
+            epoch = conformingSourceEpoch(cut, distributed_mesh);
+        }
+    });
+    if (!collectiveCanonicalWordsAgree(epoch, comm, "conforming material producer"))
+        throw std::invalid_argument("conforming material sources require the same accepted producer and epoch");
+    if (comm.isParallel() && !distributed_mesh) validateCallerRoutedSources(cut, comm);
+    const auto knots = collectiveGatherWords(local, comm, "exchange material source edge knots");
+    std::vector<PlanarMaterialTriangle> result;
+    collectivePreparation(comm, "split conforming material sources", [&] {
+        result = Builder::conformingSources(*partition, knots);
+    });
+    return result;
+}
+
 interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutInterfaceDomainRequest request,
                                                                 const assembly::IMeshAccess& mesh,
                                                                 std::span<const PlanarMaterialTriangle> owned,
@@ -421,25 +524,28 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
 {
     using Builder = interfaces::detail::PlanarMaterialCutBuilder;
     Builder::SourceSignatures signatures;
-    std::uint64_t owned_digest = 0;
+    std::array<std::uint64_t, 2> owned_digests{}; // source trajectories and receiving parent charts
     collectivePreparation(comm, "planar material source ownership", [&] {
         if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
             throw std::invalid_argument("planar material mesh and communicator disagree");
         std::set<GlobalIndex> owned_parents;
-        mesh.forEachOwnedCell([&](GlobalIndex cell) { owned_parents.insert(mesh.getCellGlobalId(cell)); });
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            owned_parents.insert(mesh.getCellGlobalId(cell));
+            if (comm.isParallel()) owned_digests[1] += Builder::receivingParentDigest(mesh, cell);
+        });
         for (const auto& t : owned) {
             if (!owned_parents.contains(t.source_parent_global_id))
                 throw std::invalid_argument("planar material must be sent by its accepted parent owner");
         }
-        owned_digest = Builder::sourceDigest(owned, &signatures);
+        owned_digests[0] = Builder::sourceDigest(owned, &signatures);
     });
     if (!comm.isParallel())
-        return Builder::build(std::move(request), mesh, owned, owned_digest, std::move(signatures), owned);
+        return Builder::build(std::move(request), mesh, owned, owned_digests[0], std::move(signatures), owned, std::nullopt);
 #if FE_HAS_MPI
     // Reduce original owned sources once, before routing can replicate them or
     // drop an image that misses a receiver. Dry receivers take the same identity.
-    std::uint64_t source_digest = 0;
-    MPI_Allreduce(&owned_digest, &source_digest, 1, MPI_UINT64_T, MPI_SUM, comm.native());
+    std::array<std::uint64_t, 2> digests{};
+    MPI_Allreduce(owned_digests.data(), digests.data(), 2, MPI_UINT64_T, MPI_SUM, comm.native());
     Box local = emptyBox();
     std::vector<Box> destinations;
     std::optional<WireBuffer> send, recv;
@@ -493,7 +599,7 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
             while (!records.empty())
                 visible.push_back(unpack(records));
         }
-        result.emplace(Builder::build(std::move(request), mesh, visible, source_digest, std::move(signatures), owned,
+        result.emplace(Builder::build(std::move(request), mesh, visible, digests[0], std::move(signatures), owned, digests[1],
                                       exterior ? &*exterior : nullptr, fallback ? &*fallback : nullptr));
     });
     return std::move(*result);
@@ -540,7 +646,7 @@ std::vector<std::uint64_t> packPlanarMaterialCheckpoint(const interfaces::Planar
                   req.source.value_revision, cut.trajectorySourceDigest(), ordered.size()};
         for (const auto& [id, record] : ordered)
             result.insert(result.end(), record.begin(), record.end());
-        result.push_back(wordDigest(result));
+        result.push_back(planarMaterialWordDigest(result));
     });
     if (!collectiveCanonicalWordsAgree(result, comm, "capture material checkpoint"))
         throw std::invalid_argument("different material checkpoint domains on the active ranks");
@@ -556,7 +662,7 @@ interfaces::PlanarMaterialCut restorePlanarMaterialCheckpoint(interfaces::CutInt
     std::vector<PlanarMaterialTriangle> local;
     collectivePreparation(comm, "restore material checkpoint", [&] {
         if (words.size() < 8 || words[0] != checkpoint_magic || words[1] != background ||
-            words[2] != checkpointDomain(request) || words.back() != wordDigest(words.first(words.size() - 1)))
+            words[2] != checkpointDomain(request) || words.back() != planarMaterialWordDigest(words.first(words.size() - 1)))
             throw std::invalid_argument("material checkpoint is corrupt or belongs to a different mesh or domain");
         if (request.source.kind != interfaces::CutInterfaceSourceKind::Field)
             request.source.layout_revision = words[3];

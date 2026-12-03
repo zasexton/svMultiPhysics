@@ -11,6 +11,9 @@ namespace svmp::FE::assembly { class MeshAccess; }
 
 namespace svmp::FE::systems
 {
+/// Content checksum of an ordered material checkpoint word stream.
+[[nodiscard]] std::uint64_t planarMaterialWordDigest(std::span<const std::uint64_t> words);
+
 /// Collectively intersect material traced by each source owner with the
 /// visible fixed parents on each destination rank. An image merely touching
 /// a parent face still contributes to its seam and phase classification.
@@ -18,6 +21,17 @@ namespace svmp::FE::systems
 [[nodiscard]] interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(
     interfaces::CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
     std::span<const interfaces::PlanarMaterialTriangle> owned, const CollectiveCommunicator& comm);
+
+/// Initial stationary source charts for independent per-vertex updates. Every
+/// positive-length shared material edge has the same exact partition on both
+/// sides, including at a rank boundary with no halo. Only owners emit sources.
+/// Distributed wet parents require globally numbered background vertices.
+/// All ranks supply one accepted producer and field epoch. Caller-routed cuts
+/// may have different visible subsets. Each must include every positive-area
+/// image or positive-length material trace reaching a locally visible parent.
+[[nodiscard]] std::vector<interfaces::PlanarMaterialTriangle> conformingPlanarMaterialSources(
+    const interfaces::PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
+    const CollectiveCommunicator& comm);
 
 #if SVMP_FE_WITH_MESH
 /// Versioned geometry checkpoint on the fixed native mesh. All ranks receive

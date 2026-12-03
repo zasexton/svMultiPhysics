@@ -7,6 +7,7 @@
 #include "Dofs/PlanarMaterialP1Layout.h"
 #include "Interfaces/PlanarMaterialCut.h"
 
+#include <functional>
 #include <map>
 
 namespace svmp::FE::systems
@@ -40,6 +41,21 @@ struct PlanarMaterialComponentBalance {
     bool operator==(const PlanarMaterialComponentBalance&) const = default;
 };
 
+/// Owner P1 coefficients for any number of scalar channels on the two layouts.
+struct PlanarMaterialTransferFields {
+    std::size_t channels{};
+    Real scale{1};
+    using Value = std::function<Real(GlobalIndex row, std::size_t channel)>;
+    Value source, target;
+};
+
+struct PlanarMaterialFieldBalance {
+    PlanarMaterialComponentBalance geometry;
+    // Each channel integrates its source and receiving field in the corresponding
+    // physical area on the same retained material, in that order.
+    std::map<std::pair<GlobalIndex, GlobalIndex>, std::vector<std::array<Real, 2>>> integrals;
+};
+
 /// Collective over the fixed planar Triangle3 mesh. Every rank receives the same ledger
 /// using its two collective cuts/layouts and the motion registered on the arriving publisher.
 /// Source and target can have different partitions of the same physical domain. Motion
@@ -65,5 +81,16 @@ struct PlanarMaterialComponentBalance {
     std::span<const interfaces::PlanarMaterialTriangle> owned_motion,
     const assembly::IMeshAccess& source_mesh, const assembly::IMeshAccess& target_mesh,
     Real elapsed, const CollectiveCommunicator& comm = {});
+
+/// Compute the same geometric balance and integrate regional P1 fields on each
+/// transfer. The affine fields and the supplied scale act on exact physical
+/// moments before a completed component integral is rounded to Real. Only a
+/// region's owner supplies that region's coefficients in its native row order.
+[[nodiscard]] PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
+    const interfaces::PlanarMaterialCut& accepted, const dofs::PlanarMaterialP1Layout& source,
+    const interfaces::PlanarMaterialCut& arriving, const dofs::PlanarMaterialP1Layout& target,
+    std::span<const interfaces::PlanarMaterialTriangle> owned_motion,
+    const assembly::IMeshAccess& source_mesh, const assembly::IMeshAccess& target_mesh,
+    Real elapsed, const PlanarMaterialTransferFields& fields, const CollectiveCommunicator& comm = {});
 } // namespace svmp::FE::systems
 #endif

@@ -9,6 +9,7 @@
 #include <bit>
 #include <compare>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -72,6 +73,7 @@ inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
     return {t.source_parent_global_id, t.source_region, t.source_simplex};
 }
 
+struct PlanarMaterialSourcePartition;
 struct PlanarMaterialChartMeasures;
 struct PlanarMaterialRegionMeasures;
 struct PlanarMaterialOverlapMeasures;
@@ -81,6 +83,11 @@ struct PlanarMaterialCutBuilder {
     using ExteriorEdges = std::set<std::pair<GlobalIndex, GlobalIndex>>;
     using UnnumberedExterior = std::set<std::pair<GlobalIndex, LocalIndex>>;
     using RegionalIndices = std::function<std::array<GlobalIndex, 3>(GlobalIndex, std::uint64_t)>;
+    /// Prepare compact owner charts and serialize knots on the partition rim.
+    static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
+        const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words);
+    static std::vector<PlanarMaterialTriangle> conformingSources(
+        PlanarMaterialSourcePartition& partition, std::span<const std::uint64_t> rim_words);
     /// Keep balance integrals and departure chart witnesses exact across owners.
     static PlanarMaterialChartMeasures chartMeasures(const PlanarMaterialTriangle& triangle, Real elapsed,
         std::span<const std::array<Real, 3>> publisher_corners, std::vector<std::uint64_t>& departure_words);
@@ -104,10 +111,18 @@ struct PlanarMaterialCutBuilder {
     static void validateVertexCharts(const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
                                      const RegionalIndices& layout_vertices);
     static std::shared_ptr<const void> producer(const PlanarMaterialCut& cut);
+    /// Source-owner records for distributed transport, or the caller's supplied visible set.
     static const SourceSignatures& ownedSources(const PlanarMaterialCut& cut);
     static std::span<const std::uint64_t> ownedTrajectoryWords(const PlanarMaterialCut& cut,
                                                                const assembly::IMeshAccess& mesh,
                                                                const ExteriorEdges* exterior);
+    /// Exact image of one published trajectory, used only for unequal caller-routed visibility.
+    static void appendCallerRoutedArrival(const PlanarMaterialCut& cut, const PlanarMaterialSourceId& source,
+                                          std::vector<std::uint64_t>& words);
+    static void validateCallerRoutedVisibility(const PlanarMaterialCut& cut, std::span<const std::uint64_t> arrivals);
+    static std::uint64_t receivingParentDigest(const assembly::IMeshAccess& mesh, GlobalIndex cell);
+    /// Present only when the producer registered charts over all receiving owners.
+    static std::optional<std::uint64_t> distributedMeshDigest(const PlanarMaterialCut& cut);
     /// One record per exact original vertex incident on a positive-area owner piece.
     /// Header words are parent, region, simplex, vertex and stencil length.
     /// The stencil encodes just the nonzero rational weights, sorted by global row.
@@ -121,7 +136,7 @@ struct PlanarMaterialCutBuilder {
     static PlanarMaterialCut build(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                    std::span<const PlanarMaterialTriangle> visible, std::uint64_t source_digest,
                                    SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned,
-                                   const ExteriorEdges* exterior = nullptr, const UnnumberedExterior* fallback = nullptr);
+                                   std::optional<std::uint64_t> distributed_mesh_digest, const ExteriorEdges* exterior = nullptr, const UnnumberedExterior* fallback = nullptr);
 };
 
 } // namespace svmp::FE::interfaces::detail
