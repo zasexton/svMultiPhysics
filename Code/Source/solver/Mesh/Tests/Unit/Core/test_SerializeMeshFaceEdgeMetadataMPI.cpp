@@ -551,6 +551,45 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Reordered edge and face rows may carry numbers unrelated to their canonical hashes.
+  {
+    auto numbered = svmp::test::make_mesh();
+    auto edges = numbered.edge_gids();
+    auto faces = numbered.face_gids();
+    std::vector<std::uint8_t> sources(faces.size(), svmp::MeshBase::InheritedFaceGid);
+    for (size_t e = 0; e < edges.size(); ++e) edges[e] = 200 + static_cast<svmp::gid_t>(e);
+    for (size_t f = 0; f < faces.size(); ++f) faces[f] = 90 + static_cast<svmp::gid_t>(f);
+    sources[0] = svmp::MeshBase::LocalFaceGid;
+    numbered.set_edge_gids(edges);
+    numbered.set_rebuilt_face_gids(faces, sources);
+    std::vector<char> packet;
+    svmp::test::internal::serialize_mesh_for_test(numbered, packet);
+    svmp::MeshBase decoded;
+    svmp::test::internal::deserialize_mesh_for_test(packet, decoded);
+    for (size_t e = 0; e < edges.size(); ++e) {
+      const auto row = decoded.global_to_local_edge(edges[e]);
+      ASSERT(row != svmp::INVALID_INDEX);
+      ASSERT_EQ(svmp::test::edge_key(decoded, row), svmp::test::edge_key(numbered, e));
+      ASSERT_EQ(decoded.edge_label(row), numbered.edge_label(e));
+    }
+    for (size_t f = 0; f < faces.size(); ++f) {
+      const auto row = decoded.global_to_local_face(faces[f]);
+      ASSERT(row != svmp::INVALID_INDEX);
+      ASSERT_EQ(svmp::test::face_key(decoded, row), svmp::test::face_key(numbered, f));
+      ASSERT_EQ(decoded.face_gid_source(row), sources[f]);
+    }
+    // A prefix supplies one edge. The other complete endpoint pairs still have canonical IDs.
+    numbered.set_edge_gids({200});
+    svmp::test::internal::serialize_mesh_for_test(numbered, packet);
+    svmp::test::internal::deserialize_mesh_for_test(packet, decoded);
+    const auto first = decoded.global_to_local_edge(200);
+    ASSERT(first != svmp::INVALID_INDEX);
+    ASSERT_EQ(svmp::test::edge_key(decoded, first), svmp::test::edge_key(numbered, 0));
+    const auto values = decoded.field_data_as<svmp::real_t>(decoded.field_handle(svmp::EntityKind::Edge, "eval"));
+    for (svmp::index_t e = 0; e < static_cast<svmp::index_t>(decoded.n_edges()); ++e)
+      ASSERT_NEAR(values[e], svmp::test::expected_edge_value(svmp::test::edge_key(decoded, e)), 1e-12);
+  }
+
   // Meshes distributed during memory-minimal startup may intentionally carry
   // no codimension topology. Deserialization must preserve that storage plan
   // instead of reconstructing full faces/edges by default.
