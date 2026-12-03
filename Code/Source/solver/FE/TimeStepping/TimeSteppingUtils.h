@@ -18,8 +18,12 @@
 
 namespace svmp {
 namespace FE {
+namespace systems { class FESystem; }
 namespace timestepping {
 namespace utils {
+
+/// Project the accepted solution and rates on refreshed master-bearing constraints.
+void distributeAcceptedMasterBearingState(systems::FESystem& system, TimeHistory& history);
 
 [[nodiscard]] inline double clampDt(double dt, double min_dt, double max_dt) noexcept
 {

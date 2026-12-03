@@ -29,6 +29,7 @@ namespace ts = FE::timestepping;
 // stage and endpoint. A time-dependent value distinguishes the two clocks.
 class EndpointVelocityCondition final : public FE::constraints::ISystemConstraint {
 public:
+    explicit EndpointVelocityCondition(bool tie_transverse = false) : tie_transverse_(tie_transverse) {}
     void apply(const FE::systems::FESystem& system, FE::constraints::AffineConstraints& constraints) override
     {
         const auto* context = system.cutIntegrationContext();
@@ -38,6 +39,13 @@ public:
                 if (r.side == FE::geometry::CutIntegrationSide::Negative && r.centroid[0] > .284) {
                     constraints.addLine(row(system));
                     constraints.setInhomogeneity(row(system), .65);
+                    if (tie_transverse_) {
+                        const auto& map = system.fieldMap();
+                        const auto u = map.getFieldIndex("u");
+                        const auto slave = map.componentToGlobal(u, 1, 1);
+                        constraints.addLine(slave);
+                        constraints.addEntry(slave, map.componentToGlobal(u, 1, 2), 1.);
+                    }
                     return;
                 }
             }
@@ -55,6 +63,7 @@ public:
     FE::systems::SetupStorageRequirements storageRequirements() const noexcept override { return {}; }
 
 private:
+    bool tie_transverse_;
     static FE::GlobalIndex row(const FE::systems::FESystem& system)
     {
         return system.fieldDofOffset(system.findFieldByName("u"));
@@ -93,7 +102,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
     bc.carry_material_interface = true;
     physics.free_surface.push_back(bc);
     ns::IncompressibleNavierStokesVMSModule(vec, p1, physics).registerOn(system);
-    if (constrain_endpoint) system.addSystemConstraint(std::make_unique<EndpointVelocityCondition>());
+    if (constrain_endpoint) system.addSystemConstraint(std::make_unique<EndpointVelocityCondition>(run_interval));
     system.setup();
     system.setPrescribedFieldCoefficients(phi, std::vector<FE::Real>{-.2,.8,.8});
     (void)geometry.refresh();
@@ -177,8 +186,11 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
         options.t_end = input.time() + dt;
         options.max_steps = 3;
         options.step_controller = std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
-            .min_dt = dt/2, .max_dt = dt, .max_retries = 2, .decrease_factor = .5, .increase_factor = 1.});
+            .min_dt = dt/2, .max_dt = dt, .max_retries = 2, .decrease_factor = .5, .increase_factor = 1.5});
         int gates = 0, accepted = 0, last_step = -1, attempt = -1, stages = 0;
+        int completed = 0, material_published = 0;
+        double next_dt = 0;
+        const FE::backends::BackendFactory* endpoint_factory = nullptr;
         ts::TimeLoopCallbacks observers;
         observers.on_step_start = [&](const ts::TimeHistory& h) {
             if (h.stepIndex() != last_step) {
@@ -195,6 +207,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
         };
         observers.on_step_candidate_ready = [&](ts::TimeHistory& pending, const ts::NewtonReport&) {
             EXPECT_EQ(&input, &pending);
+            endpoint_factory = initial_solvers.factory.get();
             ++gates;
             if (gates == 1) {
                 EXPECT_NEAR(pending.time(), .2, 1.e-14);
@@ -208,6 +221,40 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
             EXPECT_EQ(&input, &h);
             EXPECT_EQ(h.stepIndex(), 2 + accepted);
             EXPECT_NEAR(h.time(), .2 + accepted*dt/2, 1.e-14);
+            if (h.stepIndex() == 4) {
+                // Exercise the checkpoint projection after accepted observers.
+                const auto slave = map.componentToGlobal(u_field, 1, 1);
+                ASSERT_TRUE(system.constraints().hasMasterBearingLines());
+                for (auto* vector : {&h.u(), &h.uPrev(), &h.uDot()}) {
+                    auto values = FE::systems::captureFeOrderedVectorCollectively(*vector, {});
+                    values[slave] = 17.;
+                    FE::systems::assignFeOrderedVectorCollectively(*vector, values, {});
+                }
+            }
+        };
+        const auto publish_material = [&](const auto& cut, const auto&, double, double next) {
+            EXPECT_EQ(&cut, service->captureMaterialSource("drop").get());
+            ++material_published;
+            next_dt = next;
+        };
+        observers.on_step_completed = [&](const ts::TimeHistory& h, const ts::StepResume& resume) {
+            ++completed;
+            EXPECT_EQ(&h, &input);
+            EXPECT_EQ(completed, accepted);
+            EXPECT_EQ(completed, material_published);
+            EXPECT_EQ(resume.step_index, h.stepIndex());
+            EXPECT_EQ(resume.next_order, 0);
+            EXPECT_EQ(resume.next_dt, next_dt);
+            EXPECT_GT(resume.next_dt, dt/2);
+            EXPECT_EQ(initial_solvers.factory.get(), endpoint_factory);
+            if (h.stepIndex() == 4) {
+                const auto slave = map.componentToGlobal(u_field, 1, 1);
+                const auto master = map.componentToGlobal(u_field, 1, 2);
+                for (const auto* vector : {&h.u(), &h.uPrev(), &h.uDot()}) {
+                    const auto values = vector->localSpan();
+                    EXPECT_EQ(values[slave], values[master]);
+                }
+            }
         };
         int measured = 0;
         std::array<double, 2> preceding_momentum{physics.density * .02 * speed, 0.};
@@ -235,11 +282,12 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
             }
         };
         const auto report = flow::runPlanarMaterialFlow(transient, *service, input, initial_solvers.factory,
-            initial_solvers.linear, options, 4, 1.e-11, make_solvers, refresh, observers, {}, measure);
+            initial_solvers.linear, options, 4, 1.e-11, make_solvers, refresh, observers, publish_material, measure);
         EXPECT_TRUE(report.success) << report.message;
         EXPECT_EQ(report.steps_taken, 2);
         EXPECT_EQ(gates, 3);
         EXPECT_EQ(accepted, 2);
+        EXPECT_EQ(completed, 2);
         EXPECT_EQ(measured, 2);
         EXPECT_GT(stages, accepted + 1);
         EXPECT_EQ(input.stepIndex(), 4);
@@ -294,6 +342,273 @@ TEST(PlanarMaterialFlow, RetriesTheProjectedEndpointAndPublishesOnlyAcceptedInte
 {
     checkAcceleratingDrop(true, true);
 }
+
+class PredictorController final : public ts::StepController {
+public:
+    explicit PredictorController(int retries) : retries_(retries) {}
+    int maxRetries() const noexcept override { return retries_; }
+    ts::StepDecision onRejected(const ts::StepAttemptInfo& info, ts::StepRejectReason reason) override
+    {
+        rejected.push_back(info);
+        EXPECT_EQ(reason, ts::StepRejectReason::CutTopologyChanged);
+        return {.accept = false, .retry = true, .next_dt = info.dt/2};
+    }
+    ts::StepDecision onAccepted(const ts::StepAttemptInfo& info) override
+    {
+        accepted.push_back(info);
+        return {.accept = true, .next_dt = 3*info.dt/2};
+    }
+    std::vector<ts::StepAttemptInfo> rejected, accepted;
+
+private:
+    int retries_;
+};
+
+enum class ConflictRun { Direct, Adaptive, Exhausted, Fixed, Invalid, Shortened, CompletionError, DirectEndpoint, Endpoint };
+
+void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
+{
+    constexpr double dt = .125, start = .25, last_dt = .03125;
+    using Triangle = FE::interfaces::PlanarMaterialTriangle;
+    std::vector<double> reference_state;
+    std::uint64_t reference_geometry{};
+    for (const auto mode : {ConflictRun::Direct, ConflictRun::Adaptive, ConflictRun::Exhausted, ConflictRun::Fixed,
+                            ConflictRun::Invalid, ConflictRun::Shortened, ConflictRun::CompletionError,
+                            ConflictRun::DirectEndpoint, ConflictRun::Endpoint}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        const bool direct = mode == ConflictRun::Direct || mode == ConflictRun::DirectEndpoint;
+        const bool adaptive = mode == ConflictRun::Adaptive || mode == ConflictRun::Endpoint;
+        const bool endpoint = mode == ConflictRun::DirectEndpoint || mode == ConflictRun::Endpoint;
+        const bool shortened = mode == ConflictRun::Shortened;
+        const bool completion_error = mode == ConflictRun::CompletionError;
+        const CellShape tri{CellFamily::Triangle, 3, 1};
+        const std::vector<double> coordinates{0, 0, 1, 0, 0, 1, 1, 1};
+        const std::vector<offset_t> offsets{0, 3, 6};
+        const std::vector<index_t> vertices{0, 1, 2, 1, 3, 2};
+        std::shared_ptr<Mesh> mesh;
+#if FE_HAS_MPI
+        if (comm.isParallel()) {
+            mesh = std::make_shared<Mesh>(MeshComm(comm.native()));
+            mesh->build_from_arrays_global_and_partition(2, coordinates, offsets, vertices, {tri, tri},
+                PartitionHint::Cells, 1, {{"partition_method", "block"}});
+        } else
+#endif
+        {
+            auto base = std::make_shared<MeshBase>();
+            base->build_from_arrays(2, coordinates, offsets, vertices, {tri, tri});
+            base->finalize();
+            mesh = create_mesh(base);
+        }
+        FE::systems::FESystem system(mesh);
+        const auto p1 = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
+        const auto vec = std::make_shared<FE::spaces::ProductSpace>(p1, 2);
+        const auto phi = system.addField({.name = "phi", .space = p1, .source_kind = FE::systems::FieldSourceKind::PrescribedData});
+        auto geometry = FE::level_set::cutGeometry(system, *mesh,
+            {.level_set_field_name = "phi", .domain_id = "drops", .interface_marker = 19328});
+        (void)geometry.side(FE::forms::CutVolumeSide::Negative);
+        ns::IncompressibleNavierStokesVMSOptions physics;
+        physics.density = 1.;
+        physics.viscosity = .02;
+        physics.jit_policy.enable = false;
+        physics.jit_policy.enable_was_explicitly_set = true;
+        ns::FreeSurfaceBoundary surface;
+        surface.implementation = ns::FreeSurfaceImplementation::UnfittedLevelSet;
+        surface.interface_marker = 19328;
+        surface.generated_interface_domain_id = "drops";
+        surface.level_set_field_name = "phi";
+        surface.active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative;
+        surface.carry_material_interface = true;
+        physics.free_surface.push_back(surface);
+        ns::IncompressibleNavierStokesVMSModule(vec, p1, physics).registerOn(system);
+        system.setup();
+        std::vector<double> values(mesh->n_vertices()), coefficients(system.fieldDofHandler(phi).getNumDofs());
+        for (std::size_t v = 0; v < values.size(); ++v) {
+            const auto x = mesh->get_vertex_coords(static_cast<index_t>(v));
+            values[v] = x[0] + x[1] - .25;
+        }
+        (void)system.projectMeshVertexValuesToFieldCoefficients(phi, values, 1, coefficients);
+        system.setPrescribedFieldCoefficients(phi, coefficients);
+        (void)geometry.refresh();
+        auto request = system.cutIntegrationContext()->levelSetGeometrySnapshots().front()->interfaceDomain().request();
+        ++request.source.value_revision;
+        // Opposing translations leave a positive gap at dt/2 and overlap at dt.
+        // For generalized-alpha with rho = 1, the full step first overlaps at the endpoint.
+        std::array<Triangle, 2> initial;
+        for (std::size_t i = 0; i < initial.size(); ++i) {
+            const double x = i == 0 ? .125 : .375;
+            auto& t = initial[i];
+            t.source_parent_global_id = 0;
+            t.source_region = i+1;
+            t.source_coordinates = t.departure = t.arrival = {{{x, .125, 0}, {x+.125, .125, 0}, {x, .25, 0}}};
+            t.interface_edges = {3*i+1, 3*i+2, 3*i+3};
+        }
+        std::vector<Triangle> owned;
+        system.meshAccess().forEachOwnedCell([&](auto cell) {
+            if (system.meshAccess().getCellGlobalId(cell) == 0) owned.assign(initial.begin(), initial.end());
+        });
+        const auto source = std::make_shared<FE::interfaces::PlanarMaterialCut>(
+            FE::systems::buildDistributedPlanarMaterialCut(request, system.meshAccess(), owned, comm));
+        const auto service = geometry.service();
+        service->setMaterialSource("drops", source);
+        (void)geometry.refresh();
+        const auto original = flow::preparePlanarMaterialFlowStage(system, *source, dt, dt);
+        system.setCutIntegrationContext(original.context);
+        system.rebindCutFieldLayout();
+        const auto* accepted_context = system.cutIntegrationContext();
+        auto solvers = [&] {
+            auto kind = FE::backends::BackendKind::Eigen;
+            FE::backends::BackendFactory::CreateOptions backend;
+            FE::backends::SolverOptions options;
+            options.method = FE::backends::SolverMethod::Direct;
+#if FE_HAS_MPI && defined(FE_HAS_FSILS)
+            if (comm.isParallel()) {
+                kind = FE::backends::BackendKind::FSILS;
+                backend.mpi_comm = comm.native();
+                backend.dof_permutation = system.dofPermutation();
+                options.method = FE::backends::SolverMethod::GMRES;
+                options.preconditioner = FE::backends::PreconditionerType::RowColumnScaling;
+            }
+#endif
+            auto factory = FE::backends::BackendFactory::create(kind, backend);
+            if (comm.isParallel()) (void)factory->createMatrix(*system.distributedSparsityIfAvailable("equations"));
+            auto linear = factory->createLinearSolver(options);
+            return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
+        };
+        auto host = solvers();
+        const auto* accepted_factory = host.factory.get();
+        const auto n = system.dofHandler().getNumDofs();
+        auto h = ts::TimeHistory::allocate(*host.factory, n, 2, true);
+        const auto& map = system.fieldMap();
+        const auto u = map.getFieldIndex("u");
+        std::vector<double> state(n);
+        std::vector<std::uint64_t> left;
+        for (const auto& piece : source->overlaps) {
+            if (piece.source_region == initial[0].source_region) {
+                const auto rows = original.layout->volumeRows(0, piece.target_region);
+                left.insert(left.end(), rows.begin(), rows.end());
+            }
+        }
+        left = FE::systems::collectiveGatherWords(left, comm, "find the left material component");
+        for (FE::GlobalIndex row = 0; row < original.layout->numRows(); ++row)
+            state[map.componentToGlobal(u, 0, row)] = std::ranges::find(left, row) == left.end() ? -.75 : .75;
+        FE::systems::assignFeOrderedVectorCollectively(h.u(), state, comm);
+        for (int k = 1; k <= h.historyDepth(); ++k) h.uPrevK(k).copyFrom(h.u());
+        h.uDot().zero();
+        h.setTime(start);
+        h.setStepIndex(3);
+        h.setDt(last_dt);
+        h.setPrevDt(last_dt);
+        h.primeDtHistory(last_dt);
+        std::shared_ptr<FE::systems::TimeIntegrator> integrator = std::make_shared<FE::systems::BackwardDifferenceIntegrator>();
+        if (endpoint) {
+            const auto alpha = ts::utils::generalizedAlphaFirstOrderForStep(1., last_dt, dt);
+            integrator = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
+                ts::GeneralizedAlphaFirstOrderIntegratorOptions{alpha.alpha_m, alpha.alpha_f, alpha.gamma, 0});
+        }
+        FE::systems::TransientSystem transient(system, integrator);
+        ts::TimeLoopOptions options;
+        options.t0 = start;
+        options.t_end = start+dt/2;
+        options.dt = direct || completion_error ? dt/2 : dt;
+        options.max_steps = 1;
+        options.adjust_last_step = shortened;
+        options.scheme = endpoint ? ts::SchemeKind::GeneralizedAlpha : ts::SchemeKind::BackwardEuler;
+        options.generalized_alpha_rho_inf = 1.;
+        options.newton.residual_op = options.newton.jacobian_op = "equations";
+        const auto controller = std::make_shared<PredictorController>(mode == ConflictRun::Exhausted ? 0 : 1);
+        if (adaptive || mode == ConflictRun::Exhausted || mode == ConflictRun::Invalid) options.step_controller = controller;
+        int rejected = 0, completed = 0;
+        ts::TimeLoopCallbacks callbacks;
+        callbacks.on_step_rejected = [&](const ts::TimeHistory& history, auto reason, const auto&) {
+            ++rejected;
+            EXPECT_EQ(reason, ts::StepRejectReason::CutTopologyChanged);
+            EXPECT_EQ(history.time(), start);
+            EXPECT_EQ(history.stepIndex(), 3);
+            EXPECT_EQ(host.factory.get(), accepted_factory);
+            EXPECT_EQ(service->captureMaterialSource("drops"), source);
+            EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+            EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.u(), comm), state);
+            EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uPrev(), comm), state);
+            EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uPrev2(), comm), state);
+            EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uDot(), comm), std::vector<double>(state.size()));
+        };
+        callbacks.on_step_completed = [&](const auto& history, const auto& resume) {
+            ++completed;
+            EXPECT_EQ(history.time(), start+dt/2);
+            EXPECT_EQ(resume.step_index, 4);
+            const auto expected = shortened ? dt : (adaptive ? 3*dt/4 : dt/2);
+            EXPECT_EQ(resume.next_dt, expected);
+            if (completion_error) throw std::runtime_error("checkpoint observer failure");
+        };
+        const auto run = [&] {
+            return flow::runPlanarMaterialFlow(transient, *service, h, host.factory, host.linear, options, 4,
+                mode == ConflictRun::Invalid ? -1. : 1.e-10, solvers, [&](const auto&) { (void)geometry.refresh(); }, callbacks);
+        };
+        if (mode == ConflictRun::Invalid) {
+            EXPECT_THROW((void)run(), std::invalid_argument);
+            if (comm.isParallel()) {
+                options.max_steps += comm.rank();
+                EXPECT_THROW((void)run(), std::invalid_argument);
+            }
+            EXPECT_TRUE(controller->rejected.empty());
+            EXPECT_EQ(rejected, 0);
+            EXPECT_EQ(completed, 0);
+            continue;
+        }
+        if (completion_error) {
+            EXPECT_THROW((void)run(), std::runtime_error);
+            EXPECT_EQ(completed, 1);
+            EXPECT_EQ(rejected, 0);
+            EXPECT_EQ(h.time(), start + dt/2);
+            EXPECT_EQ(h.stepIndex(), 4);
+            EXPECT_EQ(service->captureMaterialSource("drops")->trajectorySourceDigest(), reference_geometry);
+            continue;
+        }
+        const auto report = run();
+        EXPECT_EQ(report.success, direct || adaptive || shortened) << report.message;
+        EXPECT_EQ(completed, direct || adaptive || shortened ? 1 : 0);
+        EXPECT_EQ(rejected, direct || shortened ? 0 : 1);
+        if (adaptive || mode == ConflictRun::Exhausted) {
+            ASSERT_EQ(controller->rejected.size(), 1u);
+            const auto& info = controller->rejected.front();
+            EXPECT_EQ(info.step_index, 3);
+            EXPECT_EQ(info.attempt_index, 0);
+            EXPECT_EQ(info.time, start);
+            EXPECT_EQ(info.t_end, start+dt/2);
+            EXPECT_EQ(info.dt, dt);
+            EXPECT_EQ(info.dt_prev, last_dt);
+            EXPECT_EQ(info.nonlinear_converged, endpoint);
+        }
+        if (direct) {
+            reference_state = FE::systems::captureFeOrderedVectorCollectively(h.uPrev(), comm);
+            reference_geometry = service->captureMaterialSource("drops")->trajectorySourceDigest();
+        } else if (adaptive) {
+            ASSERT_EQ(controller->accepted.size(), 1u);
+            EXPECT_EQ(controller->accepted.front().attempt_index, 1);
+            EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uPrev(), comm), reference_state);
+            EXPECT_EQ(service->captureMaterialSource("drops")->trajectorySourceDigest(), reference_geometry);
+        } else if (!shortened) {
+            EXPECT_EQ(h.time(), start);
+            EXPECT_EQ(h.stepIndex(), 3);
+            EXPECT_EQ(service->captureMaterialSource("drops"), source);
+        }
+    }
+}
+
+TEST(PlanarMaterialFlow, RetriesOverlappingPositivePredictorFromTheCommittedState)
+{
+    checkImageConflict({});
+}
+
+
+#if FE_HAS_MPI && defined(FE_HAS_FSILS)
+TEST(PlanarMaterialFlowMPI, CoordinatesImageConflictAndCompletionOnAnEmptyReceiver)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "requires two owners";
+    checkImageConflict(comm);
+}
+#endif
 
 TEST(PlanarMaterialFlow, MeasuresIndependentAffineMomentaInTheOldAndNewPhysicalAreas)
 {

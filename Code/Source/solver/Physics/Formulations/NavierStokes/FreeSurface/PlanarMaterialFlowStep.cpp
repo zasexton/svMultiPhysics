@@ -127,6 +127,11 @@ struct RejectedMaterialStep : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Only conflicts reported by materializing a trial image use the physical retry.
+struct RejectedMaterialImage : RejectedMaterialStep {
+    using RejectedMaterialStep::RejectedMaterialStep;
+    ts::NewtonReport newton;
+};
 
 PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     FE::level_set::LevelSetGeometryService& geometry, const ts::TimeHistory& committed,
@@ -164,6 +169,13 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
         throw std::invalid_argument("ranks selected different material fluid step policies");
 
     const auto source = geometry.captureMaterialSource(fluid->domain_id);
+    const auto stage_images = [&](const PlanarMaterialCut& from, std::span<const PlanarMaterialTriangle> trial) {
+        try {
+            return geometry.stageMaterialImages(from, trial);
+        } catch (const FE::interfaces::PlanarMaterialImageConflict& conflict) {
+            throw RejectedMaterialImage(conflict.what());
+        }
+    };
     const auto source_layout = FE::dofs::buildPlanarMaterialP1Layout(*source, mesh, comm);
     const auto saved = capturePlanarMaterialFlowHistory(system, committed, fluid->velocity, fluid->pressure, source_layout, *source);
     const FE::systems::PlanarMaterialSourceDensity density = [rho = fluid->density](auto, auto, const auto&) { return rho; };
@@ -228,7 +240,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     }
                 }
             });
-            auto arriving = geometry.stageMaterialImages(*source, trial);
+            auto arriving = stage_images(*source, trial);
             auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
                 prepareCollectively(comm, "refresh material geometry", [&] { refresh_geometry(previous); });
                 auto stage = preparePlanarMaterialFlowStage(system, cut, elapsed, elapsed);
@@ -242,6 +254,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                                                                system, *solvers.factory, 3, density);
             bool correction_requested = false;
             bool endpoint_install_started = false;
+            std::optional<RejectedMaterialImage> endpoint_conflict;
             std::optional<ts::TimeHistory> transferred;
             std::vector<PlanarMaterialTriangle> endpoint_motion;
             std::vector<Real> measured_stage_velocity;
@@ -271,6 +284,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             // Publish only after the accepted history, solver and cut have
             // all been adopted by the host.
             callbacks.on_step_accepted = {};
+            callbacks.on_step_completed = {};
             callbacks.on_dt_updated = {};
             const auto restore_stage = [&] {
                 if (!endpoint_install_started) return;
@@ -341,7 +355,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                         continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt);
                     });
                     endpoint_install_started = true;
-                    auto cut = geometry.stageMaterialImages(*arriving, continuation);
+                    auto cut = stage_images(*arriving, continuation);
                     if (run && run->balances) endpoint_motion = std::move(continuation);
                     auto endpoint = install(*cut, dt - stage_elapsed, pending);
                     system.updateConstraints(start_time + dt, dt);
@@ -367,7 +381,13 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     correction_requested = true;
                     return ts::StepRejectReason::ErrorTooLarge;
                 }
-                prepare_endpoint(pending);
+                try {
+                    prepare_endpoint(pending);
+                } catch (const RejectedMaterialImage& conflict) {
+                    endpoint_conflict = conflict;
+                    endpoint_conflict->newton = nr;
+                    return ts::StepRejectReason::CutTopologyChanged;
+                }
                 if (!observers.on_step_candidate_ready) return {};
                 return on_endpoint(pending, [&](auto& end) { return observers.on_step_candidate_ready(end, nr); });
             };
@@ -400,6 +420,9 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 if (transferred) pending = std::move(*transferred);
             };
             callbacks.on_step_rejected = [&](const auto& h, auto reason, const auto& nr) {
+                // The native gate has discarded the endpoint. Unwind the
+                // stage transaction before reporting this physical rejection.
+                if (endpoint_conflict) throw *endpoint_conflict;
                 if (observers.on_step_rejected) observers.on_step_rejected(h, reason, nr);
                 // The fixed-step native loop otherwise raises a generic final
                 // gate error. Only our own completed rejection is a geometry iteration.
@@ -521,21 +544,37 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     const std::function<void(const PlanarMaterialCut&, const PlanarMaterialP1Layout&, Real, Real)>& on_material_accepted,
     const PlanarMaterialFlowBalanceObserver& on_component_balance)
 {
-    const ts::TimeLoop validated(schedule);
     const auto comm = flowCommunicator(transient.system());
+    prepareCollectively(comm, "validate carried flow schedule", [&] {
+        const ts::TimeLoop validated(schedule);
+    });
+    const std::array<std::uint64_t, 11> schedule_words{
+        std::bit_cast<std::uint64_t>(schedule.t0), std::bit_cast<std::uint64_t>(schedule.t_end), std::bit_cast<std::uint64_t>(schedule.dt),
+        static_cast<std::uint64_t>(schedule.max_steps), schedule.adjust_last_step,
+        std::bit_cast<std::uint64_t>(schedule.last_step_absorb_fraction), bool(schedule.step_controller),
+        std::bit_cast<std::uint64_t>(committed.time()), std::bit_cast<std::uint64_t>(committed.dtPrev()),
+        static_cast<std::uint64_t>(committed.stepIndex()),
+        bool(observers.on_step_completed)};
+    if (!FE::systems::collectiveCanonicalWordsAgree(schedule_words, comm, "carried flow schedule"))
+        throw std::invalid_argument("ranks selected different physical carried flow schedules");
+    const bool refresh_after_accept = FE::systems::collectiveAnyTrue(bool(observers.on_step_accepted), comm);
     const bool measure_components = FE::systems::collectiveAnyTrue(static_cast<bool>(on_component_balance), comm);
     const Real time_tol = 1000 * std::numeric_limits<Real>::epsilon() *
         std::max({1., std::abs(schedule.t_end), std::abs(schedule.t0), std::abs(schedule.t_end-schedule.t0),
                   schedule.max_steps * schedule.dt});
     ts::TimeLoopReport report;
-    Real dt = schedule.dt;
+    Real next_dt = schedule.dt;
     while (schedule.t_end - committed.time() > time_tol && report.steps_taken < schedule.max_steps) {
         const int physical_step = committed.stepIndex();
         const auto retries = schedule.step_controller ? schedule.step_controller->maxRetries() : 0;
+        const auto bounds = FE::systems::collectiveMinMaxUint64(static_cast<std::uint64_t>(retries), comm);
+        if (bounds.first != bounds.second || retries < 0)
+            throw std::invalid_argument("invalid or inconsistent physical retry limit for carried flow");
         // Observers open a transaction on each native solve, including a
         // correction at the same physical dt. The controller counts dt retries.
         int next_observation_attempt = 0;
         for (int attempt = 0; ; ++attempt) {
+            Real dt = next_dt;
             const auto remaining = schedule.t_end - committed.time();
             if (schedule.adjust_last_step && remaining <= dt * (1 + schedule.last_step_absorb_fraction))
                 dt = remaining;
@@ -549,25 +588,48 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt,
                            measure_components ? &balances : nullptr};
             PlanarMaterialFlowStep step;
+            std::optional<std::string> rejection;
             try {
                 step = advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
                                        make_solvers, refresh, &run);
-                committed = std::move(step.history);
-                linear = std::move(step.solvers.linear);
-                factory = std::move(step.solvers.factory);
+            } catch (const RejectedMaterialImage& conflict) {
+                constexpr auto reason = ts::StepRejectReason::CutTopologyChanged;
+                prepareCollectively(comm, "observe rejected material image", [&] {
+                    if (observers.on_step_rejected) observers.on_step_rejected(committed, reason, conflict.newton);
+                });
+                if (!policy) return {false, report.steps_taken, committed.time(), conflict.what()};
+                policy->onRejected({.time=committed.time(), .dt=dt, .dt_prev=committed.dtPrev(),
+                                    .nonlinear_converged=conflict.newton.converged, .newton=conflict.newton}, reason);
+                rejection = conflict.what();
             } catch (const RejectedMaterialStep& e) {
                 if (!policy || !policy->reason) throw;
-                const auto decision = policy->decision ? *policy->decision
-                    : schedule.step_controller->onRejected(policy->info, *policy->reason);
+                rejection = e.what();
+            }
+            if (rejection) {
+                ts::StepDecision decision;
+                prepareCollectively(comm, "decide physical carried flow retry", [&] {
+                    decision = policy->decision ? *policy->decision
+                        : schedule.step_controller->onRejected(policy->info, *policy->reason);
+                });
+                const std::array<std::uint64_t, 2> decision_words{
+                    decision.retry, decision.retry ? std::bit_cast<std::uint64_t>(decision.next_dt) : 0};
+                if (!FE::systems::collectiveCanonicalWordsAgree(decision_words, comm, "carried flow retry"))
+                    throw std::invalid_argument("ranks selected different physical carried flow retries");
                 if (!decision.retry || attempt >= retries)
-                    return {false, report.steps_taken, committed.time(), decision.message.empty() ? e.what() : decision.message};
+                    return {false, report.steps_taken, committed.time(), decision.message.empty() ? *rejection : decision.message};
                 if (!std::isfinite(decision.next_dt) || decision.next_dt <= 0)
                     throw std::invalid_argument("invalid physical retry interval for carried flow");
                 if (observers.on_dt_updated) observers.on_dt_updated(dt, decision.next_dt, physical_step, attempt);
-                dt = decision.next_dt;
+                next_dt = decision.next_dt;
                 continue;
             }
+            committed = std::move(step.history);
+            linear = std::move(step.solvers.linear);
+            factory = std::move(step.solvers.factory);
             if (observers.on_step_accepted) observers.on_step_accepted(committed);
+            if (schedule.adjust_last_step && committed.time() + time_tol >= schedule.t_end)
+                committed.setTime(schedule.t_end);
+            if (refresh_after_accept) ts::utils::distributeAcceptedMasterBearingState(transient.system(), committed);
             if (measure_components)
                 prepareCollectively(comm, "publish accepted material component balance", [&] {
                     if (on_component_balance) on_component_balance(committed.stepIndex(), balances);
@@ -577,16 +639,18 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 if (!std::isfinite(next)) throw std::invalid_argument("invalid next carried flow interval");
                 if (observers.on_dt_updated && next != dt)
                     observers.on_dt_updated(dt, next, physical_step, attempt);
-                dt = next;
+                next_dt = next;
             }
             if (on_material_accepted)
-                on_material_accepted(*step.material, *step.layout, step.map_elapsed, dt);
+                on_material_accepted(*step.material, *step.layout, step.map_elapsed, next_dt);
+            if (observers.on_step_completed)
+                observers.on_step_completed(committed, {.next_dt=next_dt, .next_order=0, .step_index=committed.stepIndex()});
             ++report.steps_taken;
             break;
         }
     }
     report.success = committed.time() + time_tol >= schedule.t_end;
-    if (report.success && schedule.adjust_last_step) committed.setTime(schedule.t_end);
+    if (report.steps_taken == 0 && report.success && schedule.adjust_last_step) committed.setTime(schedule.t_end);
     report.final_time = committed.time();
     if (!report.success) report.message = "carried flow reached its step limit";
     return report;

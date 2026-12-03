@@ -1182,6 +1182,50 @@ private:
 
 } // namespace
 
+void utils::distributeAcceptedMasterBearingState(systems::FESystem& system, TimeHistory& history)
+{
+    // Interface-tracking MPC constraints (e.g. small-cut
+    // aggregation) re-classify their slave sets in the
+    // accepted-step refresh, which runs inside the
+    // accepted-step callback. A DOF that changed
+    // status during this step carries a finite-difference rate
+    // polluted by the jump between its free trajectory and the
+    // extension trajectory scaled by 1/(gamma*dt); the
+    // alpha_m-weighted mass term broadcasts that pulse into
+    // neighboring momentum rows on the next stage solve, which
+    // shows up as a band-localized velocity-error floor under
+    // h- and dt-refinement (open-vessel MMS). Re-impose the
+    // constraint-consistent state on master-bearing lines
+    // only: values follow the extension, rates follow the
+    // masters' rates (the exact derivative of a constraint
+    // with time-constant coefficients). Dirichlet lines are
+    // untouched so their finite-difference rates keep carrying
+    // g_dot (see zeroConstrainedRatesRequested above).
+    if (!mpcAcceptedStateDistributeDisabled()) {
+        const auto& accepted_constraints =
+            system.constraints();
+        // Constraint lines are rank-local; updateGhosts() is
+        // collective, so the decision must be communicator-wide.
+        if (candidateStageBooleanMinMax(
+                system,
+                !accepted_constraints.empty() &&
+                    accepted_constraints.hasMasterBearingLines())
+                .second) {
+            history.updateGhosts();
+            accepted_constraints.distributeMasterBearing(history.u());
+            accepted_constraints.distributeMasterBearing(history.uPrev());
+            if (history.hasUDotState()) {
+                accepted_constraints.distributeMasterBearingHomogeneous(
+                    history.uDot());
+            }
+            if (history.hasUDDotState()) {
+                accepted_constraints.distributeMasterBearingHomogeneous(
+                    history.uDDot());
+            }
+        }
+    }
+}
+
 void distributeTransferredGeneralizedAlphaEndpoint(systems::FESystem& system, TimeHistory& history,
                                                    const systems::OperatorTag& residual_op, double gamma_dt)
 {
@@ -4901,46 +4945,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     callbacks.on_step_accepted(history);
                 }
 
-                // Interface-tracking MPC constraints (e.g. small-cut
-                // aggregation) re-classify their slave sets in the
-                // accepted-step refresh, which runs inside the
-                // on_step_accepted callback above. A DOF that changed
-                // status during this step carries a finite-difference rate
-                // polluted by the jump between its free trajectory and the
-                // extension trajectory scaled by 1/(gamma*dt); the
-                // alpha_m-weighted mass term broadcasts that pulse into
-                // neighboring momentum rows on the next stage solve, which
-                // shows up as a band-localized velocity-error floor under
-                // h- and dt-refinement (open-vessel MMS). Re-impose the
-                // constraint-consistent state on master-bearing lines
-                // only: values follow the extension, rates follow the
-                // masters' rates (the exact derivative of a constraint
-                // with time-constant coefficients). Dirichlet lines are
-                // untouched so their finite-difference rates keep carrying
-                // g_dot (see zeroConstrainedRatesRequested above).
-                if (!mpcAcceptedStateDistributeDisabled()) {
-                    const auto& accepted_constraints =
-                        transient.system().constraints();
-                    // Constraint lines are rank-local; updateGhosts() is
-                    // collective, so the decision must be communicator-wide.
-                    if (candidateStageBooleanMinMax(
-                            transient.system(),
-                            !accepted_constraints.empty() &&
-                                accepted_constraints.hasMasterBearingLines())
-                            .second) {
-                        history.updateGhosts();
-                        accepted_constraints.distributeMasterBearing(history.u());
-                        accepted_constraints.distributeMasterBearing(history.uPrev());
-                        if (history.hasUDotState()) {
-                            accepted_constraints.distributeMasterBearingHomogeneous(
-                                history.uDot());
-                        }
-                        if (history.hasUDDotState()) {
-                            accepted_constraints.distributeMasterBearingHomogeneous(
-                                history.uDDot());
-                        }
-                    }
-                }
+                utils::distributeAcceptedMasterBearingState(transient.system(), history);
                 if (callbacks.on_step_completed) {
                     callbacks.on_step_completed(
                         history,
