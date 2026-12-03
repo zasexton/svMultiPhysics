@@ -717,7 +717,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
       .transaction_id = transaction_id,
       .step = after.accepted_step,
       .attempt = attempt,
-      .time_before = expected_time_before,
+      .time_before = before.accepted_time,
       .time_after = after.accepted_time,
       .dt = after.dt,
       .temporal_scheme =
@@ -959,6 +959,15 @@ buildUnstagedFreeSurfaceEnergyAttemptMetadata(
     double dt,
     const FreeSurfaceAcceptedEnergyGroup& before)
 {
+  return buildUnstagedFreeSurfaceEnergyAttemptMetadata(
+      transaction_id, prospective_step, attempt, time_before, dt, before, time_before + dt);
+}
+
+EnergyBalanceAttemptMetadata
+buildUnstagedFreeSurfaceEnergyAttemptMetadata(
+    std::uint64_t transaction_id, std::uint64_t prospective_step, std::uint64_t attempt,
+    double time_before, double dt, const FreeSurfaceAcceptedEnergyGroup& before, double time_after)
+{
   const double time_scale = std::max(
       {1.0, std::abs(time_before), std::abs(before.accepted_time)});
   const double time_tolerance =
@@ -981,8 +990,8 @@ buildUnstagedFreeSurfaceEnergyAttemptMetadata(
     throw std::invalid_argument(
         "An unstaged free-surface energy attempt requires one complete matching accepted starting endpoint.");
   }
-  const double time_after = time_before + dt;
-  if (!std::isfinite(time_after) || time_after <= time_before) {
+  if (!std::isfinite(time_after) || time_after <= time_before ||
+      (time_after != time_before + dt && time_after - time_before != dt)) {
     throw std::invalid_argument(
         "An unstaged free-surface energy attempt requires one finite positive time interval.");
   }

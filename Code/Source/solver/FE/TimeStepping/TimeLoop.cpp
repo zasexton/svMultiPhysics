@@ -442,7 +442,7 @@ void updateGhostsAndDistributeAcceptedState(const constraints::AffineConstraints
 void addConstraintInhomogeneityRates(systems::FESystem& system,
                                      backends::GenericVector& rate,
                                      double t,
-                                     double dt)
+                                     double dt, double end_time)
 {
     if (!candidateStageBooleanMinMax(system, system.constraintDependencyDeclaration().value.time).second) {
         return;
@@ -456,7 +456,7 @@ void addConstraintInhomogeneityRates(systems::FESystem& system,
         std::sort(values.begin(), values.end());
         return values;
     };
-    const auto g_end = values_at(t + dt);
+    const auto g_end = values_at(end_time);
     const auto g_mid = values_at(t + 0.5 * dt);
     const auto g_begin = values_at(t);
     FE_THROW_IF(g_end.size() != g_begin.size() || g_mid.size() != g_begin.size(),
@@ -484,11 +484,12 @@ void addConstraintInhomogeneityRates(systems::FESystem& system,
 /// columns. For a mass operator this adds M_fc g_dot to the free equations.
 void addPrescribedRateResidual(systems::FESystem& system, const backends::BackendFactory& factory,
                                const systems::AssemblyRequest& request, const systems::SystemStateView& initial,
-                               const assembly::TimeIntegrationContext& mass_context, backends::GenericVector& residual)
+                               const assembly::TimeIntegrationContext& mass_context, backends::GenericVector& residual,
+                               double end_time)
 {
     auto lift = factory.createVector(residual.size());
     lift->zero();
-    addConstraintInhomogeneityRates(system, *lift, initial.time, initial.dt);
+    addConstraintInhomogeneityRates(system, *lift, initial.time, initial.dt, end_time);
     if (lift->norm() == 0.0) {
         return;
     }
@@ -532,12 +533,12 @@ public:
     StageConstraintInterpolationScope(systems::FESystem& system,
                                       double stage_time,
                                       double t,
-                                      double dt,
+                                      double end_time,
                                       double alpha_f)
         : system_(system)
     {
         system_.setConstraintStageInterpolation(systems::FESystem::ConstraintStageInterpolation{
-            .stage_time = stage_time, .begin_time = t, .end_time = t + dt, .end_weight = alpha_f});
+            .stage_time = stage_time, .begin_time = t, .end_time = end_time, .end_weight = alpha_f});
     }
     StageConstraintInterpolationScope(const StageConstraintInterpolationScope&) = delete;
     StageConstraintInterpolationScope& operator=(const StageConstraintInterpolationScope&) = delete;
@@ -2817,7 +2818,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 dt = adjustStepToFinalInterval(t, dt);
             }
 
-            history.setDt(dt);
+            const double solve_time = options_.adjust_last_step && dt == remaining ? t_end : t + dt;
+            history.setAttemptInterval(dt, solve_time);
             history.resetCurrentToPrevious();
             if (callbacks.on_step_start) {
                 callbacks.on_step_start(history);
@@ -2838,7 +2840,6 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 (void)systems::agreeOnLocalPhase(transient.system(), failure, true,
                                                  "attempt_history", "TimeLoop");
             }
-            const double solve_time = t + dt;
             if (callbacks.on_before_physics_solve) {
                 const bool moving_domain_ok = callbacks.on_before_physics_solve(history, solve_time, dt);
                 FE_THROW_IF(!moving_domain_ok, FEException,
@@ -3225,7 +3226,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                     ctx_dt_only.non_time_derivative_term_weight = 0.0;
                                     if (!zeroConstrainedRatesRequested() &&
                                         candidateStageBooleanMinMax(sys, sys.constraintDependencyDeclaration().value.time).second) {
-                                        addPrescribedRateResidual(sys, factory, req_r, init_state, ctx_dt_only, r_non_dt);
+                                        addPrescribedRateResidual(sys, factory, req_r, init_state, ctx_dt_only, r_non_dt, solve_time);
                                     }
 
                                     auto& A = *workspace.jacobian;
@@ -3450,7 +3451,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 	                            constraints.distributeHomogeneous(history.uDot());
 	                        }
 	                        if (!had_u_dot && !zeroConstrainedRatesRequested()) {
-	                            addConstraintInhomogeneityRates(sys, history.uDot(), t, dt);
+	                            addConstraintInhomogeneityRates(sys, history.uDot(), t, dt, solve_time);
 	                            ensure_workspace_matches_sparsity();
 	                            if (!nondt_dofs.empty()) {
 	                                zeroVectorEntries(nondt_dofs, history.uDot());
@@ -3480,7 +3481,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         BorderedRateInSecondSlot bordered_rate_slot(sys);
 
                         systems::TransientSystem transient_stage(transient.system(), generalized_alpha_fo);
-                        const double stage_time = t + ga1_params->alpha_f * dt;
+                        const double stage_time = ga1_params->alpha_f == 1.0 ? solve_time : t + ga1_params->alpha_f * dt;
                         // The stage-to-endpoint map of this step, applied to the fields
                         // here and by the system to the state it owns.
                         const auto stage_endpoint = generalizedAlphaStageEndpointMap(
@@ -3503,14 +3504,14 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
                         {
                             const StageConstraintInterpolationScope stage_constraints(
-                                sys, stage_time, t, dt, ga1_params->alpha_f);
+                                sys, stage_time, t, solve_time, ga1_params->alpha_f);
                             nr = newton.solveStep(transient_stage, linear, stage_time, history, workspace);
                         }
                         if (nr.converged) {
                             prepareCandidateStageObservation(
                                 *generalized_alpha_fo,
                                 stage_time,
-                                t + ga1_params->alpha_m * dt,
+                                ga1_params->alpha_m == 1.0 ? solve_time : t + ga1_params->alpha_m * dt,
                                 GeneralizedAlphaStageMetadata{
                                     .alpha_f = ga1_params->alpha_f,
                                     .alpha_m = ga1_params->alpha_m,
@@ -3624,10 +3625,10 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                                        history.uPrev2().localSpan());
 
                         systems::TransientSystem transient_stage(transient.system(), generalized_alpha_so);
-                        const double stage_time = t + ga2_params->alpha_f * dt;
+                        const double stage_time = ga2_params->alpha_f == 1.0 ? solve_time : t + ga2_params->alpha_f * dt;
                         {
                             const StageConstraintInterpolationScope stage_constraints(
-                                transient.system(), stage_time, t, dt, ga2_params->alpha_f);
+                                transient.system(), stage_time, t, solve_time, ga2_params->alpha_f);
                             nr = newton.solveStep(transient_stage, linear, stage_time, history, workspace);
                         }
                         if (nr.converged) {
@@ -3954,7 +3955,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     bool restore_on_exit = true;
                     struct RestoreGuard {
                         TimeHistory& history;
-                        double dt_saved;
+                        double dt_saved, end_time_saved;
                         double dt_prev_saved;
                         backends::GenericVector& saved_prev;
                         backends::GenericVector& saved_prev2;
@@ -3966,7 +3967,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                 return;
                             }
                             try {
-                                history.setDt(dt_saved);
+                                history.setAttemptInterval(dt_saved, end_time_saved);
                                 history.setPrevDt(dt_prev_saved);
                                 copyVector(history.uPrev(), saved_prev);
                                 copyVector(history.uPrev2(), saved_prev2);
@@ -3975,7 +3976,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                 // Best-effort restoration: never throw from destructor.
                             }
                         }
-                    } restore_guard{history, dt_saved, dt_prev_saved, *scratch_vec1, *scratch_vec2, restore_on_exit};
+                    } restore_guard{history, dt_saved, solve_time, dt_prev_saved, *scratch_vec1, *scratch_vec2, restore_on_exit};
 
                     const double gamma = options_.trbdf2_gamma;
                     const double dt1 = gamma * dt;
@@ -4035,7 +4036,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         copyVector(history.uPrev2(), *scratch_vec2);
 
                         // Only full accepted steps belong in the history used by subsequent stencils.
-                        history.setDt(dt_saved);
+                        history.setAttemptInterval(dt_saved, solve_time);
                         history.setPrevDt(dt_prev_saved);
                         restore_on_exit = false;
                     }
@@ -4573,7 +4574,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     bool inadmissible = false;
                     if (options_.newton.synchronize_state) {
                         try {
-                            const auto endpoint = makeAcceptedTimeStepStateView(history, t + dt);
+                            const auto endpoint = makeAcceptedTimeStepStateView(history, solve_time);
                             options_.newton.synchronize_state(endpoint, point);
                         } catch (const InadmissibleGeneratedGeometry&) {
                             local_failure = std::current_exception();
@@ -4616,7 +4617,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     // and before the adaptive controller records acceptance,
                     // so a topology-sensitive gate can still restore and
                     // retry the projected endpoint transactionally.
-                    transient.system().updateConstraints(t + dt, dt);
+                    transient.system().updateConstraints(solve_time, dt);
                     ensure_workspace_matches_sparsity();
                     history.updateGhosts();
                     // Do not apply endpoint-time inhomogeneities to
@@ -4887,7 +4888,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     transient.system().finalizeMonolithicAuxiliaryStageState(
                         generalizedAlphaStageEndpointMap(*monolithic_aux_stage_alpha_f, gamma, dt),
                         static_cast<Real>(dt),
-                        static_cast<Real>(t + dt));
+                        static_cast<Real>(solve_time));
                 }
                 // A commit-ready callback may itself cross an external
                 // publication boundary.  It signals that recovery is no
@@ -4927,6 +4928,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     accepted_time_step_state,
                     systems::GeometricNonlinearityUpdatePoint::AcceptedTimeStep);
                 transient.system().commitTimeStep();
+                history.setAttemptInterval(dt, solve_time);
                 history.acceptStep(dt);
                 if (temporal_order == 2 && options_.scheme == SchemeKind::VSVO_BDF && history.hasSecondOrderState()) {
                     (void)utils::initializeSecondOrderStateFromDisplacementHistory(

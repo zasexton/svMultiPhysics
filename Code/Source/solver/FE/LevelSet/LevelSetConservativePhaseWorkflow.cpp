@@ -1387,7 +1387,7 @@ buildConservativePhaseCandidateStageSnapshot(
   std::exception_ptr local_observation_failure;
   try {
     const auto& mesh = host.fe_system->meshAccess();
-    const auto expected_end_time = history.time() + history.dt();
+    const auto expected_end_time = history.attemptEndTime();
     local_observation_ready =
         observation.scheme ==
             svmp::FE::timestepping::SchemeKind::BackwardEuler &&
@@ -2385,12 +2385,12 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       sameConservativePhaseStageRealBits(
           temporal_stage.step_start_time, history.time()) &&
       sameConservativePhaseStageRealBits(
-          temporal_stage.step_end_time, history.time() + history.dt()) &&
+          temporal_stage.step_end_time, history.attemptEndTime()) &&
       sameConservativePhaseStageRealBits(
           temporal_stage.q_input_time, history.time()) &&
       sameConservativePhaseStageRealBits(
           temporal_stage.velocity_state_time,
-          history.time() + history.dt()) &&
+          history.attemptEndTime()) &&
       sameConservativePhaseStageRealBits(
           temporal_stage.time_step, history.dt());
   std::exception_ptr local_request_schedule_failure;
@@ -2942,7 +2942,7 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       const auto wall_contact_constraints = host.wall_contact_constraints(
           history,
           field,
-          static_cast<svmp::FE::Real>(history.time() + history.dt()));
+          static_cast<svmp::FE::Real>(history.attemptEndTime()));
       auto& graph = requireCurrentConservativePhaseGraph(
           system, request, /*allow_graph_rebuild=*/false);
       contact_protected_nodes[request_index] =

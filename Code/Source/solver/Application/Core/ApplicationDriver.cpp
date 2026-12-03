@@ -7785,6 +7785,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     if (steps_left <= 0 && restored.time() + time_tolerance < opts.t_end)
       throw std::invalid_argument("Carried material continuation exhausted its physical step budget");
     opts.max_steps = std::max(1, steps_left);
+    // Historical packets may have rounded their accepted endpoint just beyond
+    // the requested horizon. Their stored epoch is the no-op continuation.
+    opts.t_end = std::max(opts.t_end, restored.time());
     opts.t0 = restored.time();
     if (same_policy) {
       opts.dt = restart->next_dt;
@@ -8365,7 +8368,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                 ProspectiveAcceptedEndpoint,
             h.stepIndex() + 1,
             velocity_extension_artifact_comm);
-        const auto maintenance_work_rows = maintenance_rows_at(h.time() + h.dt(), h.dt());
+        const auto maintenance_work_rows = maintenance_rows_at(h.attemptEndTime(), h.dt());
         (void)nr;
         std::optional<ConservativePhaseCandidateStageSnapshot>
             consumed_conservative_phase_stage;
@@ -8429,7 +8432,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     .step = static_cast<std::uint64_t>(
                         h.stepIndex() + 1),
                     .attempt = step_acceptance_attempt,
-                    .time = h.time() + h.dt(),
+                    .time = h.attemptEndTime(),
                     .dt = h.dt(),
                     .declared_stage =
                         application::core::
@@ -8992,12 +8995,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                       provenance->step_start_time, h.time()) &&
                   sameConservativePhaseStageRealBits(
                       provenance->step_end_time,
-                      h.time() + h.dt()) &&
+                      h.attemptEndTime()) &&
                   sameConservativePhaseStageRealBits(
                       provenance->q_input_time, h.time()) &&
                   sameConservativePhaseStageRealBits(
                       provenance->velocity_state_time,
-                      h.time() + h.dt()) &&
+                      h.attemptEndTime()) &&
                   sameConservativePhaseStageRealBits(
                       provenance->time_step, h.dt()) &&
                   sameConservativePhaseStageRealBits(
@@ -10376,6 +10379,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   // participant of an accepted step.
   const auto scalar_history = makeScalarHistoryWriter(sim, params, restart ? &*restart : nullptr,
       restart_prefix, carried_flow && restart_interval > 0);
+  RetainedMaterialScalarHistory retained_scalars;
+  if (restart && restart_interval > 0 && !scalar_history)
+    retained_scalars = retainMaterialScalarHistory(restart_directory / "scalar_history.csv", *restart,
+        restart_prefix, sim.time_history->time(), material_comm);
   if (scalar_history) {
     svmp::FE::timestepping::StepParticipantList scalar_history_participants;
     scalar_history_participants.add(
@@ -10430,7 +10437,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           accepted.energy_history_contiguous = energy.free_surface_energy_history_contiguous;
           if (scalar_history) {
             accepted.scalar_history = scalar_history->acceptedPrefix().value();
+            accepted.scalar_endpoint = PlanarMaterialStepTime{history.stepIndex(), history.time()};
             accepted.output_directory = restart_directory.empty() ? std::filesystem::path{"."} : restart_directory;
+          } else {
+            accepted.scalar_history = retained_scalars.bytes;
+            accepted.scalar_endpoint = retained_scalars.endpoint;
           }
           if (pvd) {
             accepted.outputs = pvd->entries;

@@ -488,8 +488,9 @@ void TimeHistory::acceptStep(double accepted_dt)
         }
         dt_history_[0] = accepted_dt;
     }
+    const double end_time = accepted_dt == dt_ ? attemptEndTime() : time_ + accepted_dt;
     dt_ = accepted_dt;
-    time_ += accepted_dt;
+    setTime(end_time);
     step_index_ += 1;
 }
 

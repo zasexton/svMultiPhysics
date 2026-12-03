@@ -154,10 +154,16 @@ public:
      */
     [[nodiscard]] bool dtHistoryIsValid(int required_entries) const noexcept;
 
-    void setTime(double t) noexcept { time_ = t; }
+    void setTime(double t) noexcept { time_ = t; attempt_end_time_ = time_ + dt_; }
     [[nodiscard]] double time() const noexcept { return time_; }
 
-    void setDt(double dt) noexcept { dt_ = dt; }
+    void setDt(double dt) noexcept
+    {
+        if (dt != dt_) setAttemptInterval(dt, time_ + dt);
+    }
+    /// The selected absolute endpoint can differ from time() + dt() by roundoff.
+    void setAttemptInterval(double dt, double end_time) noexcept { dt_ = dt; attempt_end_time_ = end_time; }
+    [[nodiscard]] double attemptEndTime() const noexcept { return attempt_end_time_; }
     [[nodiscard]] double dt() const noexcept { return dt_; }
 
     void setPrevDt(double dt_prev) noexcept
@@ -219,6 +225,7 @@ private:
     double dt_prev_{0.0};
     std::vector<double> dt_history_{};
     int step_index_{0};
+    double attempt_end_time_{0.0};
 };
 
 } // namespace timestepping

@@ -776,7 +776,7 @@ resolveFreeSurfaceContactStageTemporalCoordinates(
     }
     return FreeSurfaceContactStageTemporalCoordinates{
         .stage_time = static_cast<svmp::FE::Real>(
-            history.time() + history.dt()),
+            history.attemptEndTime()),
         .stage_alpha_f = svmp::FE::Real{1.0},
     };
   }
@@ -796,7 +796,7 @@ resolveFreeSurfaceContactStageTemporalCoordinates(
           observation.step_start_time, expected_start) ||
       !contactStageRealValuesMatch(observation.provenance.dt, expected_dt) ||
       !contactStageRealValuesMatch(
-          observation.step_end_time, expected_start + expected_dt)) {
+          observation.step_end_time, history.attemptEndTime())) {
     throw std::logic_error(
         "Dynamic-contact generalized-alpha stage provenance is stale for the "
         "current candidate step.");
