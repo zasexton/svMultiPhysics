@@ -112,6 +112,10 @@ struct PlanarMaterialCutBuilder {
     static std::shared_ptr<const void> producer(const PlanarMaterialCut& cut);
     /// Source-owner records for distributed transport, or the caller's supplied visible set.
     static const SourceSignatures& ownedSources(const PlanarMaterialCut& cut);
+    /// Exact image of one published trajectory, used only for unequal caller-routed visibility.
+    static void appendCallerRoutedArrival(const PlanarMaterialCut& cut, const PlanarMaterialSourceId& source,
+                                          std::vector<std::uint64_t>& words);
+    static void validateCallerRoutedVisibility(const PlanarMaterialCut& cut, std::span<const std::uint64_t> arrivals);
     static std::uint64_t receivingParentDigest(const assembly::IMeshAccess& mesh, GlobalIndex cell);
     /// Present only when the producer registered charts over all receiving owners.
     static std::optional<std::uint64_t> distributedMeshDigest(const PlanarMaterialCut& cut);
