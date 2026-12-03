@@ -8,6 +8,7 @@
 
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace svmp::FE::systems
@@ -41,8 +42,24 @@ using Records = std::map<Key, Contribution>;
 
 Real representable(const Rational& value)
 {
-    const auto result = static_cast<Real>(value);
-    if (!std::isfinite(result) || (result == 0 && value != 0))
+    if (value == 0) return 0;
+    auto result = static_cast<Real>(value);
+    if (std::abs(result) <= std::numeric_limits<Real>::min()) {
+        // Rounding to a full significand and then scaling into the subnormal
+        // range can round twice. Divide directly in units of the least Real.
+        constexpr int shift = std::numeric_limits<Real>::digits - std::numeric_limits<Real>::min_exponent;
+        boost::multiprecision::cpp_int magnitude = abs(numerator(value));
+        magnitude <<= shift;
+        const auto divisor = denominator(value);
+        boost::multiprecision::cpp_int units, remainder;
+        divide_qr(magnitude, divisor, units, remainder);
+        remainder <<= 1;
+        const int midpoint = remainder.compare(divisor);
+        if (midpoint > 0 || (midpoint == 0 && bit_test(units, 0))) ++units;
+        result = std::ldexp(units.convert_to<Real>(), -shift);
+        if (value < 0) result = -result;
+    }
+    if (!std::isfinite(result) || result == 0)
         throw std::range_error("unrepresentable planar component balance integral");
     return result;
 }

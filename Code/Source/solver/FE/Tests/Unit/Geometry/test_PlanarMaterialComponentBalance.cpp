@@ -498,19 +498,28 @@ TEST(PlanarMaterialComponentBalance, IntegratesRegionalFieldsBeforeRoundingClipp
             return id == 1 || id == 3 ? 1 : 0;
         };
         // A tip of width eps lies at x=3/4 in the old frame and x=1 in the new.
-        const PlanarMaterialTransferFields fields{2, .5,
-            [&](GlobalIndex row, std::size_t c) { return c ? std::ldexp(1., -962) : 2 * (x(source, row) - .75); },
+        const PlanarMaterialTransferFields fields{4, .5,
+            [&](GlobalIndex row, std::size_t c) {
+                const Real old_x = x(source, row);
+                if (c == 0) return 2 * (old_x - .75);
+                if (c == 1) return std::ldexp(1., -962);
+                return std::ldexp(c == 2 ? .25 + old_x : old_x - 3.75, -963);
+            },
             [&](GlobalIndex row, std::size_t c) { return c ? -std::ldexp(1., -962) : 2 * (1 - x(target, row)); }};
         const auto balance = measurePlanarMaterialFieldBalance(old, source, now, target, motion,
                                                                old_mesh, new_mesh, 1., fields, comm);
         ASSERT_EQ(balance.integrals.size(), 1u);
         const auto& [ids, integrals] = *balance.integrals.begin();
         EXPECT_EQ(balance.geometry.transfers.at(ids).arrival.area, eps * eps / 2);
-        ASSERT_EQ(integrals.size(), 2u);
+        ASSERT_EQ(integrals.size(), 4u);
         EXPECT_EQ(integrals[0][0], eps * eps * eps / 3);
         EXPECT_EQ(integrals[0][1], eps * eps * eps / 6);
         EXPECT_EQ(integrals[1][0], std::numeric_limits<Real>::denorm_min());
         EXPECT_EQ(integrals[1][1], -std::numeric_limits<Real>::denorm_min());
+        // In units of denorm_min the last two source integrals are just
+        // above +1/2 and just above -3/2, by amounts below a binary64 ulp.
+        EXPECT_EQ(integrals[2][0], std::numeric_limits<Real>::denorm_min());
+        EXPECT_EQ(integrals[3][0], -std::numeric_limits<Real>::denorm_min());
     }
 }
 
