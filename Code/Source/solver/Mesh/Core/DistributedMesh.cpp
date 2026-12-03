@@ -259,36 +259,61 @@ namespace {
         return static_cast<svmp::gid_t>(h & 0x7fffffffffffffffULL);
     }
 
+    svmp::gid_t canonical_face_gid(const svmp::MeshBase& mesh, svmp::index_t face) {
+        const auto& vg = mesh.vertex_gids();
+        auto [verts, n] = mesh.face_vertices_span(face);
+        if (!verts || n == 0 || vg.size() != mesh.n_vertices()) return svmp::INVALID_GID;
+
+        std::vector<svmp::gid_t> face_vertices;
+        face_vertices.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const auto v = verts[i];
+            if (v < 0 || static_cast<size_t>(v) >= vg.size() ||
+                vg[static_cast<size_t>(v)] == svmp::INVALID_GID) return svmp::INVALID_GID;
+            face_vertices.push_back(vg[static_cast<size_t>(v)]);
+        }
+        std::sort(face_vertices.begin(), face_vertices.end());
+        face_vertices.erase(std::unique(face_vertices.begin(), face_vertices.end()), face_vertices.end());
+        return stable_gid_from_sorted_vertex_gids(face_vertices);
+    }
+
+    // A packet and its receiver, or a mesh and its retained submesh, know how
+    // their vertex rows correspond even before every vertex has a global ID.
+    // Negative keys use that correspondence only within the transfer.
+    std::vector<svmp::gid_t> face_transfer_keys(const svmp::MeshBase& mesh,
+                                                const std::vector<svmp::index_t>* vertex_rows = nullptr) {
+        std::vector<svmp::gid_t> keys(mesh.n_faces());
+        for (size_t f = 0; f < keys.size(); ++f) {
+            const auto face = static_cast<svmp::index_t>(f);
+            keys[f] = canonical_face_gid(mesh, face);
+            if (keys[f] != svmp::INVALID_GID) continue;
+
+            const auto [vertices, n] = mesh.face_vertices_span(face);
+            if (!n) continue;
+            std::vector<svmp::gid_t> rows;
+            rows.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                rows.push_back(vertex_rows ? vertex_rows->at(static_cast<size_t>(vertices[i])) : vertices[i]);
+            }
+            std::sort(rows.begin(), rows.end());
+            // Reserve -1 for unavailable keys. This local key stays in transfer maps.
+            keys[f] = -2 - (stable_gid_from_sorted_vertex_gids(rows) >> 1);
+        }
+        return keys;
+    }
+
     void ensure_canonical_face_gids(svmp::MeshBase& mesh) {
         // Replace only topology-generated ordinals. Supplied IDs may have the
         // same values, even for a whole table explicitly numbered from zero.
         const auto local_count = mesh.local_face_gid_count();
         if (local_count == 0) return;
 
-        const auto& vertex_gids = mesh.vertex_gids();
-        if (vertex_gids.size() != mesh.n_vertices()) return;
-
         auto new_face_gids = mesh.face_gids();
         std::unordered_set<svmp::gid_t> seen(new_face_gids.begin() + local_count, new_face_gids.end());
         seen.reserve(mesh.n_faces());
-
         for (size_t f = 0; f < local_count; ++f) {
-            auto [verts, nverts] = mesh.face_vertices_span(f);
-            if (!verts || nverts == 0) return;
-
-            std::vector<svmp::gid_t> face_vertices;
-            face_vertices.reserve(nverts);
-            for (size_t i = 0; i < nverts; ++i) {
-                const auto v = verts[i];
-                if (v < 0 || static_cast<size_t>(v) >= vertex_gids.size()) return;
-                const auto gid = vertex_gids[static_cast<size_t>(v)];
-                if (gid == svmp::INVALID_GID) return;
-                face_vertices.push_back(gid);
-            }
-
-            std::sort(face_vertices.begin(), face_vertices.end());
-            face_vertices.erase(std::unique(face_vertices.begin(), face_vertices.end()), face_vertices.end());
-            const auto gid = stable_gid_from_sorted_vertex_gids(face_vertices);
+            const auto gid = canonical_face_gid(mesh, static_cast<svmp::index_t>(f));
+            if (gid == svmp::INVALID_GID) return;
             if (!seen.insert(gid).second)
                 throw std::runtime_error("DistributedMesh: canonical face GID collision detected");
             new_face_gids[f] = gid;
@@ -297,6 +322,59 @@ namespace {
         // Publish only after all local ordinals could be replaced.
         mesh.set_face_gids(std::move(new_face_gids));
     }
+
+    struct FaceGidAssignment {
+        svmp::gid_t key;
+        svmp::gid_t assigned_gid;
+    };
+
+    void collect_face_gid_assignments(const svmp::MeshBase& mesh,
+                                      const std::vector<svmp::gid_t>& keys,
+                                      std::vector<FaceGidAssignment>& assignments) {
+        for (size_t f = mesh.local_face_gid_count(); f < keys.size(); ++f) {
+            const auto gid = mesh.assigned_face_gid(f);
+            if (gid != svmp::INVALID_GID && keys[f] != svmp::INVALID_GID &&
+                (keys[f] < 0 || gid != keys[f])) {
+                assignments.push_back({keys[f], gid});
+            }
+        }
+    }
+
+    struct FaceTopologyIndex {
+        explicit FaceTopologyIndex(const svmp::MeshBase& mesh,
+                              const std::vector<svmp::index_t>* vertex_rows = nullptr)
+            : keys(face_transfer_keys(mesh, vertex_rows)) {
+            rows.reserve(keys.size());
+            for (size_t f = 0; f < keys.size(); ++f) {
+                if (keys[f] != svmp::INVALID_GID &&
+                    !rows.emplace(keys[f], static_cast<svmp::index_t>(f)).second) {
+                    throw std::runtime_error("DistributedMesh: face topology key collision during rebuild");
+                }
+            }
+        }
+
+        svmp::index_t find(svmp::gid_t key) const {
+            const auto found = rows.find(key);
+            return found == rows.end() ? svmp::INVALID_INDEX : found->second;
+        }
+
+        void install_gids(svmp::MeshBase& mesh, const std::vector<FaceGidAssignment>& assignments) {
+            // Only a canonical vertex-derived ID or a supplied assignment can
+            // become public. Remap every assignment before publishing the table.
+            for (auto& key : keys) {
+                if (key < 0) key = svmp::INVALID_GID;
+            }
+            for (const auto& [key, gid] : assignments) {
+                const auto f = find(key);
+                if (f != svmp::INVALID_INDEX) keys[static_cast<size_t>(f)] = gid;
+            }
+            mesh.set_face_gids(std::move(keys));
+        }
+
+        std::vector<svmp::gid_t> keys;
+    private:
+        std::unordered_map<svmp::gid_t, svmp::index_t> rows;
+    };
 
     void ensure_canonical_edge_gids(svmp::MeshBase& mesh) {
         // In serial, MeshBase assigns edge GIDs as local iota. In MPI builds we need edge
@@ -716,47 +794,8 @@ static MeshBase extract_submesh(const MeshBase& global_mesh,
 
     // ---- Copy codimension metadata (faces/edges) by canonical GID
     // These are required for production boundary-condition fidelity.
-    ensure_canonical_face_gids(submesh);
+    FaceTopologyIndex faces(submesh, &local_vertices);
     ensure_canonical_edge_gids(submesh);
-
-    auto compute_canonical_face_gids = [&](const MeshBase& mesh) -> std::vector<gid_t> {
-        std::vector<gid_t> gids(mesh.n_faces(), INVALID_GID);
-        if (mesh.n_faces() == 0) {
-            return gids;
-        }
-        const auto& vg = mesh.vertex_gids();
-        if (vg.size() != mesh.n_vertices()) {
-            return gids;
-        }
-
-        for (index_t f = 0; f < static_cast<index_t>(mesh.n_faces()); ++f) {
-            auto [verts, n] = mesh.face_vertices_span(f);
-            if (!verts || n == 0) continue;
-
-            std::vector<gid_t> face_vertices;
-            face_vertices.reserve(n);
-            bool valid = true;
-            for (size_t i = 0; i < n; ++i) {
-                const auto v = verts[i];
-                if (v < 0 || static_cast<size_t>(v) >= vg.size()) {
-                    valid = false;
-                    break;
-                }
-                const gid_t gid = vg[static_cast<size_t>(v)];
-                if (gid == INVALID_GID) {
-                    valid = false;
-                    break;
-                }
-                face_vertices.push_back(gid);
-            }
-            if (!valid) continue;
-
-            std::sort(face_vertices.begin(), face_vertices.end());
-            face_vertices.erase(std::unique(face_vertices.begin(), face_vertices.end()), face_vertices.end());
-            gids[static_cast<size_t>(f)] = stable_gid_from_sorted_vertex_gids(face_vertices);
-        }
-        return gids;
-    };
 
     auto compute_canonical_edge_gids = [&](const MeshBase& mesh) -> std::vector<gid_t> {
         std::vector<gid_t> gids(mesh.n_edges(), INVALID_GID);
@@ -790,7 +829,7 @@ static MeshBase extract_submesh(const MeshBase& global_mesh,
         return gids;
     };
 
-    const auto global_face_gids = compute_canonical_face_gids(global_mesh);
+    const auto global_face_gids = face_transfer_keys(global_mesh);
     const auto global_edge_gids = compute_canonical_edge_gids(global_mesh);
 
     // Boundary face labels by canonical face GID.
@@ -806,7 +845,7 @@ static MeshBase extract_submesh(const MeshBase& global_mesh,
         }
 
         for (index_t f = 0; f < static_cast<index_t>(submesh.n_faces()); ++f) {
-            const gid_t gid = submesh.face_gids()[static_cast<size_t>(f)];
+            const gid_t gid = faces.keys[static_cast<size_t>(f)];
             const auto it = gid_to_global_face.find(gid);
             if (it == gid_to_global_face.end()) continue;
             const label_t label = global_mesh.face_boundary_ids()[static_cast<size_t>(it->second)];
@@ -845,7 +884,7 @@ static MeshBase extract_submesh(const MeshBase& global_mesh,
                 if (fid < 0 || static_cast<size_t>(fid) >= global_face_gids.size()) continue;
                 const gid_t gid = global_face_gids[static_cast<size_t>(fid)];
                 if (gid == INVALID_GID) continue;
-                const index_t local_f = submesh.global_to_local_face(gid);
+                const index_t local_f = faces.find(gid);
                 if (local_f == INVALID_INDEX) continue;
                 submesh.add_to_set(EntityKind::Face, set_name, local_f);
             }
@@ -918,11 +957,16 @@ static MeshBase extract_submesh(const MeshBase& global_mesh,
         }
     };
 
-    copy_gid_fields(EntityKind::Face, global_face_gids, submesh.face_gids());
+    copy_gid_fields(EntityKind::Face, global_face_gids, faces.keys);
     copy_gid_fields(EntityKind::Edge, global_edge_gids, submesh.edge_gids());
 
+    std::vector<FaceGidAssignment> face_assignments;
+    collect_face_gid_assignments(global_mesh, global_face_gids, face_assignments);
+    faces.install_gids(submesh, face_assignments);
     return submesh;
 }
+
+constexpr std::uint64_t face_assignments_magic = 0x53564d5046494453ULL; // "SVMPFIDS"
 
 // Serialize a mesh into a byte buffer for MPI communication
 static void serialize_mesh(const MeshBase& mesh, std::vector<char>& buffer) {
@@ -1165,45 +1209,7 @@ static void serialize_mesh(const MeshBase& mesh, std::vector<char>& buffer) {
     // Codimension entities: faces/edges (boundary labels, sets, fields)
     // =====================================================
     // These entities are reconstructed on the receiver by MeshBase::finalize().
-    // Do not serialize by local index alone; key metadata by stable canonical GIDs.
-
-    const auto compute_canonical_face_gids = [&]() -> std::vector<gid_t> {
-        std::vector<gid_t> gids(mesh.n_faces(), INVALID_GID);
-        if (mesh.n_faces() == 0) {
-            return gids;
-        }
-        const auto& vg = mesh.vertex_gids();
-        if (vg.size() != mesh.n_vertices()) {
-            return gids;
-        }
-
-        for (index_t f = 0; f < static_cast<index_t>(mesh.n_faces()); ++f) {
-            auto [verts, n] = mesh.face_vertices_span(f);
-            if (!verts || n == 0) continue;
-            std::vector<gid_t> face_vertices;
-            face_vertices.reserve(n);
-            bool valid = true;
-            for (size_t i = 0; i < n; ++i) {
-                const auto v = verts[i];
-                if (v < 0 || static_cast<size_t>(v) >= vg.size()) {
-                    valid = false;
-                    break;
-                }
-                const auto gid = vg[static_cast<size_t>(v)];
-                if (gid == INVALID_GID) {
-                    valid = false;
-                    break;
-                }
-                face_vertices.push_back(gid);
-            }
-            if (!valid) continue;
-            std::sort(face_vertices.begin(), face_vertices.end());
-            face_vertices.erase(std::unique(face_vertices.begin(), face_vertices.end()),
-                                face_vertices.end());
-            gids[static_cast<size_t>(f)] = stable_gid_from_sorted_vertex_gids(face_vertices);
-        }
-        return gids;
-    };
+    // Face metadata follows the vertex connectivity in the packet. Edge metadata uses canonical GIDs.
 
     const auto compute_canonical_edge_gids = [&]() -> std::vector<gid_t> {
         std::vector<gid_t> gids(mesh.n_edges(), INVALID_GID);
@@ -1233,7 +1239,7 @@ static void serialize_mesh(const MeshBase& mesh, std::vector<char>& buffer) {
         return gids;
     };
 
-    const auto face_gids = compute_canonical_face_gids();
+    const auto face_gids = face_transfer_keys(mesh);
     const auto edge_gids = compute_canonical_edge_gids();
 
     const int codim1_storage_mode = static_cast<int>(mesh.codim1_storage_mode());
@@ -1394,6 +1400,15 @@ static void serialize_mesh(const MeshBase& mesh, std::vector<char>& buffer) {
                 "serialize_mesh: current-coordinate count does not match vertices");
         }
         append_data(current.data(), current.size() * sizeof(real_t));
+    }
+
+    std::vector<FaceGidAssignment> assignments;
+    collect_face_gid_assignments(mesh, face_gids, assignments);
+    if (!assignments.empty()) {
+        append_data(&face_assignments_magic, sizeof(face_assignments_magic));
+        const std::uint64_t count = assignments.size();
+        append_data(&count, sizeof(count));
+        append_data(assignments.data(), assignments.size() * sizeof(FaceGidAssignment));
     }
 }
 
@@ -1671,8 +1686,8 @@ static void deserialize_mesh(const std::vector<char>& buffer, MeshBase& mesh) {
     finalize_options.edge_storage = (edge_storage_enabled != 0);
     mesh.finalize(finalize_options);
 
-    // Ensure face/edge GIDs are stable so we can map by canonical ID.
-    ensure_canonical_face_gids(mesh);
+    // The packet retains its vertex order even when face enumeration changes.
+    FaceTopologyIndex faces(mesh);
     ensure_canonical_edge_gids(mesh);
 
     if (n_faces != static_cast<std::uint64_t>(mesh.n_faces())) {
@@ -1691,7 +1706,7 @@ static void deserialize_mesh(const std::vector<char>& buffer, MeshBase& mesh) {
         label_t label = INVALID_LABEL;
         read_data(&gid, sizeof(gid_t));
         read_data(&label, sizeof(label_t));
-        const index_t f = mesh.global_to_local_face(gid);
+        const index_t f = faces.find(gid);
         if (f == INVALID_INDEX) continue;
         mesh.set_boundary_label(f, label);
     }
@@ -1728,7 +1743,7 @@ static void deserialize_mesh(const std::vector<char>& buffer, MeshBase& mesh) {
             }
         }
     };
-    read_gid_sets(EntityKind::Face, [&](gid_t gid) { return mesh.global_to_local_face(gid); });
+    read_gid_sets(EntityKind::Face, [&](gid_t gid) { return faces.find(gid); });
     read_gid_sets(EntityKind::Edge, [&](gid_t gid) { return mesh.global_to_local_edge(gid); });
 
     // Fields (Face + Edge) stored as raw bytes in sender index order, remapped by canonical GIDs.
@@ -1787,6 +1802,7 @@ static void deserialize_mesh(const std::vector<char>& buffer, MeshBase& mesh) {
 
             for (size_t i = 0; i < gids.size(); ++i) {
                 const auto gid = gids[i];
+                if (gid == INVALID_GID) continue;
                 const index_t local = gid_to_local(gid);
                 if (local == INVALID_INDEX) continue;
                 const size_t lid = static_cast<size_t>(local);
@@ -1802,9 +1818,10 @@ static void deserialize_mesh(const std::vector<char>& buffer, MeshBase& mesh) {
         }
     };
 
-    read_gid_fields(EntityKind::Face, face_gids, [&](gid_t gid) { return mesh.global_to_local_face(gid); });
+    read_gid_fields(EntityKind::Face, face_gids, [&](gid_t gid) { return faces.find(gid); });
     read_gid_fields(EntityKind::Edge, edge_gids, [&](gid_t gid) { return mesh.global_to_local_edge(gid); });
 
+    std::vector<FaceGidAssignment> assignments;
     if (offset < buffer.size()) {
         constexpr std::uint64_t current_coords_magic = 0x53564d5058435552ULL; // "SVMPXCUR"
         std::uint64_t magic = 0;
@@ -1828,10 +1845,19 @@ static void deserialize_mesh(const std::vector<char>& buffer, MeshBase& mesh) {
                 mesh.use_current_configuration();
             }
         }
-        if (offset != buffer.size()) {
-            throw std::runtime_error("deserialize_mesh: trailing bytes after packet trailer");
+        if (offset < buffer.size()) {
+            std::uint64_t count = 0;
+            read_data(&magic, sizeof(magic));
+            read_data(&count, sizeof(count));
+            if (magic != face_assignments_magic || count > n_faces ||
+                buffer.size() - offset != count * sizeof(FaceGidAssignment)) {
+                throw std::runtime_error("deserialize_mesh: invalid face assignments trailer");
+            }
+            assignments.resize(static_cast<size_t>(count));
+            if (count > 0) read_data(assignments.data(), count * sizeof(FaceGidAssignment));
         }
     }
+    faces.install_gids(mesh, assignments);
 }
 
 #if defined(MESH_BUILD_TESTS)
@@ -2586,7 +2612,9 @@ inline FaceKey make_face_key(const MeshBase& mesh, index_t face_id) {
     key.n = static_cast<int8_t>(n);
     const auto& vg = mesh.vertex_gids();
     for (size_t i = 0; i < n; ++i) {
+        if (verts[i] < 0 || static_cast<size_t>(verts[i]) >= vg.size()) return {};
         key.v[i] = vg[static_cast<size_t>(verts[i])];
+        if (key.v[i] == INVALID_GID) return {};
     }
     std::sort(key.v.begin(), key.v.begin() + n);
     return key;
@@ -2658,7 +2686,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 
     ghost_levels_ = levels;
 
-	    auto rebuild_with_ghost_meshes = [&](const std::vector<std::pair<rank_t, MeshBase>>& incoming) -> std::vector<gid_t> {
+    auto rebuild_with_ghost_meshes = [&](const std::vector<std::pair<rank_t, MeshBase>>& incoming) -> std::vector<gid_t> {
         // Ghost-layer construction is a collective operation. Even ranks that do not
         // receive any new ghost entities in a given layer must still participate in
         // the shared-entity detection collectives to avoid deadlocks.
@@ -2759,9 +2787,10 @@ void DistributedMesh::build_ghost_layer(int levels) {
         };
 
 	        // Ensure codim-1/codim-2 GIDs are stable before snapshotting face/edge fields.
-	        ensure_canonical_face_gids(*local_mesh_);
 	        ensure_canonical_edge_gids(*local_mesh_);
-	        auto face_gid_snapshot = std::make_shared<std::vector<gid_t>>(local_mesh_->face_gids());
+	        auto face_gid_snapshot = std::make_shared<std::vector<gid_t>>(face_transfer_keys(*local_mesh_));
+	        std::vector<FaceGidAssignment> face_assignments;
+	        collect_face_gid_assignments(*local_mesh_, *face_gid_snapshot, face_assignments);
 	        auto edge_gid_snapshot = std::make_shared<std::vector<gid_t>>(local_mesh_->edge_gids());
 
 	        // Preserve entity sets (Vertex/Volume by index; Face/Edge by canonical GID).
@@ -2822,29 +2851,39 @@ void DistributedMesh::build_ghost_layer(int levels) {
         std::unordered_map<gid_t, index_t> gid_to_new_vertex;
         gid_to_new_vertex.reserve(new_vertex_gids.size() + 1024);
         for (index_t v = 0; v < static_cast<index_t>(new_vertex_gids.size()); ++v) {
-            gid_to_new_vertex[new_vertex_gids[static_cast<size_t>(v)]] = v;
+            const auto gid = new_vertex_gids[static_cast<size_t>(v)];
+            if (gid != INVALID_GID) gid_to_new_vertex[gid] = v;
         }
 
         // Track owner ranks for newly created vertices (best-effort).
-        std::unordered_map<gid_t, rank_t> new_vertex_owner;
-        std::unordered_map<gid_t, std::vector<real_t>> new_vertex_current_coords;
+        std::vector<rank_t> new_vertex_owners;
+        std::unordered_map<index_t, std::vector<real_t>> new_vertex_current_coords;
+        std::map<rank_t, std::vector<index_t>> incoming_vertex_rows;
+        std::map<rank_t, std::vector<gid_t>> incoming_face_keys;
 
         // Add new vertices from incoming meshes.
         for (const auto& [owner_rank, m] : incoming) {
             const auto& vg = m.vertex_gids();
             const auto& X = m.X_ref();
             const int dim = m.dim();
+            auto& rows = incoming_vertex_rows[owner_rank];
+            rows.reserve(vg.size());
 
             for (index_t v = 0; v < static_cast<index_t>(vg.size()); ++v) {
                 const gid_t gid = vg[static_cast<size_t>(v)];
-                if (gid_to_new_vertex.find(gid) != gid_to_new_vertex.end()) continue;
+                const auto existing = gid_to_new_vertex.find(gid);
+                if (existing != gid_to_new_vertex.end()) {
+                    rows.push_back(existing->second);
+                    continue;
+                }
                 const index_t new_id = static_cast<index_t>(new_vertex_gids.size());
-                gid_to_new_vertex[gid] = new_id;
+                rows.push_back(new_id);
+                if (gid != INVALID_GID) gid_to_new_vertex[gid] = new_id;
                 new_vertex_gids.push_back(gid);
                 for (int d = 0; d < dim; ++d) {
                     new_coords.push_back(X[static_cast<size_t>(v) * dim + d]);
                 }
-                new_vertex_owner[gid] = owner_rank;
+                new_vertex_owners.push_back(owner_rank);
                 if (m.has_current_coords()) {
                     const auto& current = m.X_cur();
                     std::vector<real_t> vertex_current(static_cast<size_t>(dim));
@@ -2853,9 +2892,12 @@ void DistributedMesh::build_ghost_layer(int levels) {
                             current[static_cast<size_t>(v) * static_cast<size_t>(dim) +
                                     static_cast<size_t>(d)];
                     }
-                    new_vertex_current_coords.emplace(gid, std::move(vertex_current));
+                    new_vertex_current_coords.emplace(new_id, std::move(vertex_current));
                 }
             }
+            auto& keys = incoming_face_keys[owner_rank];
+            keys = face_transfer_keys(m, &rows);
+            collect_face_gid_assignments(m, keys, face_assignments);
         }
 
         std::vector<CellShape> new_cell_shapes = local_mesh_->cell_shapes();
@@ -2872,7 +2914,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
         // Append incoming ghost cells.
         for (const auto& [owner_rank, m] : incoming) {
             const auto& cell_gids = m.cell_gids();
-            const auto& vg = m.vertex_gids();
+            const auto& vertex_rows = incoming_vertex_rows.at(owner_rank);
 
             for (index_t c = 0; c < static_cast<index_t>(cell_gids.size()); ++c) {
                 const gid_t cg = cell_gids[static_cast<size_t>(c)];
@@ -2885,8 +2927,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 
                 auto [cverts, nverts] = m.cell_vertices_span(c);
                 for (size_t i = 0; i < nverts; ++i) {
-                    const gid_t vgid = vg[static_cast<size_t>(cverts[i])];
-                    new_conn.push_back(gid_to_new_vertex.at(vgid));
+                    new_conn.push_back(vertex_rows[static_cast<size_t>(cverts[i])]);
                 }
                 new_offsets.push_back(static_cast<offset_t>(new_conn.size()));
             }
@@ -2907,7 +2948,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	        rebuilt_topology_options.edge_storage = old_n_edges > 0;
 	        local_mesh_->finalize(rebuilt_topology_options);
 
-	        ensure_canonical_face_gids(*local_mesh_);
+	        FaceTopologyIndex faces(*local_mesh_);
 	        ensure_canonical_edge_gids(*local_mesh_);
 
 	        // Restore communicator-wide label registry (name <-> id).
@@ -2932,13 +2973,11 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	        // Restore current coordinates and active configuration.
 	        if (old_has_current_coords) {
 	            const auto& rebuilt_coords = local_mesh_->X_ref();
-	            const auto& rebuilt_vertex_gids = local_mesh_->vertex_gids();
 	            std::vector<real_t> new_current_coords;
 	            new_current_coords.reserve(rebuilt_coords.size());
 	            new_current_coords.insert(new_current_coords.end(), old_current_coords.begin(), old_current_coords.end());
 	            for (size_t v = old_n_vertices; v < local_mesh_->n_vertices(); ++v) {
-	                const auto gid = rebuilt_vertex_gids[v];
-	                const auto current_it = new_vertex_current_coords.find(gid);
+	                const auto current_it = new_vertex_current_coords.find(static_cast<index_t>(v));
 	                for (int d = 0; d < dim; ++d) {
 	                    if (current_it != new_vertex_current_coords.end() &&
 	                        current_it->second.size() == static_cast<size_t>(dim)) {
@@ -2995,13 +3034,11 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	            merged_refinement_levels.assign(local_mesh_->n_cells(), 0);
 	        }
 	        for (const auto& [owner_rank, incoming_mesh] : incoming) {
-	            (void)owner_rank;
-	            const auto& incoming_vertex_gids = incoming_mesh.vertex_gids();
+	            const auto& vertex_rows = incoming_vertex_rows.at(owner_rank);
 	            const auto& incoming_vertex_labels = incoming_mesh.vertex_label_ids();
 	            if (incoming_vertex_labels.size() == incoming_mesh.n_vertices()) {
 	                for (size_t v = 0; v < incoming_mesh.n_vertices(); ++v) {
-	                    const auto local_vertex =
-	                        local_mesh_->global_to_local_vertex(incoming_vertex_gids[v]);
+	                    const auto local_vertex = vertex_rows[v];
 	                    if (local_vertex == INVALID_INDEX ||
 	                        static_cast<size_t>(local_vertex) < old_n_vertices) {
 	                        continue;
@@ -3037,7 +3074,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                std::move(merged_refinement_levels));
 	        }
 
-	        // Preserve face boundary labels / edge labels by canonical GID.
+	        // Restore face and edge labels on the corresponding rebuilt entities.
 	        if (!old_face_boundary_labels.empty() && face_gid_snapshot && !face_gid_snapshot->empty()) {
 	            const size_t n = std::min(old_face_boundary_labels.size(), face_gid_snapshot->size());
 	            for (size_t i = 0; i < n; ++i) {
@@ -3045,7 +3082,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                if (label == INVALID_LABEL) continue;
 	                const gid_t gid = (*face_gid_snapshot)[i];
 	                if (gid == INVALID_GID) continue;
-	                const index_t f = local_mesh_->global_to_local_face(gid);
+	                const index_t f = faces.find(gid);
 	                if (f == INVALID_INDEX) continue;
 	                local_mesh_->set_boundary_label(f, label);
 	            }
@@ -3075,8 +3112,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	            old_edge_gid_set.erase(INVALID_GID);
 	        }
 	        for (const auto& [owner_rank, incoming_mesh] : incoming) {
-	            (void)owner_rank;
-	            const auto& incoming_face_gids = incoming_mesh.face_gids();
+	            const auto& incoming_face_gids = incoming_face_keys.at(owner_rank);
 	            const auto& incoming_face_labels = incoming_mesh.face_boundary_ids();
 	            if (incoming_face_gids.size() == incoming_mesh.n_faces() &&
 	                incoming_face_labels.size() == incoming_mesh.n_faces()) {
@@ -3087,7 +3123,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                        old_face_gid_set.count(gid) != 0) {
 	                        continue;
 	                    }
-	                    const auto local_face = local_mesh_->global_to_local_face(gid);
+	                    const auto local_face = faces.find(gid);
 	                    if (local_face != INVALID_INDEX) {
 	                        local_mesh_->set_boundary_label(local_face, label);
 	                    }
@@ -3121,7 +3157,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                }
 	            } else if (set.kind == EntityKind::Face) {
 	                for (const auto gid : set.gids) {
-	                    const index_t f = local_mesh_->global_to_local_face(gid);
+	                    const index_t f = faces.find(gid);
 	                    if (f == INVALID_INDEX) continue;
 	                    local_mesh_->add_to_set(EntityKind::Face, set.name, f);
 	                }
@@ -3134,9 +3170,9 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	            }
 	        }
 	        for (const auto& [owner_rank, incoming_mesh] : incoming) {
-	            (void)owner_rank;
+	            const auto& vertex_rows = incoming_vertex_rows.at(owner_rank);
 	            const MeshBase* incoming_mesh_ptr = &incoming_mesh;
-	            auto merge_index_sets_by_gid = [this, incoming_mesh_ptr](EntityKind kind,
+	            auto merge_index_sets_by_gid = [this, incoming_mesh_ptr, &vertex_rows](EntityKind kind,
 	                                               const std::vector<gid_t>& gids) {
 	                for (const auto& set_name : incoming_mesh_ptr->list_sets(kind)) {
 	                    for (const auto incoming_id :
@@ -3148,7 +3184,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                        const auto gid = gids[static_cast<size_t>(incoming_id)];
 	                        const auto local_id =
 	                            kind == EntityKind::Vertex
-	                                ? local_mesh_->global_to_local_vertex(gid)
+	                                ? vertex_rows[static_cast<size_t>(incoming_id)]
 	                                : local_mesh_->global_to_local_cell(gid);
 	                        if (local_id != INVALID_INDEX) {
 	                            local_mesh_->add_to_set(kind, set_name, local_id);
@@ -3161,7 +3197,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	            merge_index_sets_by_gid(EntityKind::Volume,
 	                                    incoming_mesh.cell_gids());
 
-	            auto merge_codim_sets_by_gid = [this, incoming_mesh_ptr](EntityKind kind,
+	            auto merge_codim_sets_by_gid = [this, incoming_mesh_ptr, &faces](EntityKind kind,
 	                                               const std::vector<gid_t>& gids) {
 	                for (const auto& set_name : incoming_mesh_ptr->list_sets(kind)) {
 	                    for (const auto incoming_id :
@@ -3173,7 +3209,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                        const auto gid = gids[static_cast<size_t>(incoming_id)];
 	                        const auto local_id =
 	                            kind == EntityKind::Face
-	                                ? local_mesh_->global_to_local_face(gid)
+	                                ? faces.find(gid)
 	                                : local_mesh_->global_to_local_edge(gid);
 	                        if (local_id != INVALID_INDEX) {
 	                            local_mesh_->add_to_set(kind, set_name, local_id);
@@ -3182,7 +3218,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
 	                }
 	            };
 	            merge_codim_sets_by_gid(EntityKind::Face,
-	                                    incoming_mesh.face_gids());
+	                                    incoming_face_keys.at(owner_rank));
 	            merge_codim_sets_by_gid(EntityKind::Edge,
 	                                    incoming_mesh.edge_gids());
 	        }
@@ -3206,9 +3242,10 @@ void DistributedMesh::build_ghost_layer(int levels) {
                 const size_t n_old = std::min(gids.size(), snap.data.size() / bpe);
                 for (size_t i = 0; i < n_old; ++i) {
                     const gid_t gid = gids[i];
+                    if (gid == INVALID_GID) continue;
                     const index_t new_id =
                         (snap.kind == EntityKind::Face)
-                            ? local_mesh_->global_to_local_face(gid)
+                            ? faces.find(gid)
                             : local_mesh_->global_to_local_edge(gid);
                     if (new_id == INVALID_INDEX || new_id < 0 || static_cast<size_t>(new_id) >= new_count) {
                         continue;
@@ -3224,7 +3261,6 @@ void DistributedMesh::build_ghost_layer(int levels) {
             // partition; without this GID remap, new VTU point/cell fields are
             // silently left at the zero fill above.
             for (const auto& [owner_rank, incoming_mesh] : incoming) {
-                (void)owner_rank;
                 const auto incoming_handle =
                     incoming_mesh.field_handle(snap.kind, snap.name);
                 if (incoming_handle.id == 0) {
@@ -3260,7 +3296,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
                         break;
                     case EntityKind::Face:
                         incoming_count = incoming_mesh.n_faces();
-                        incoming_gids = &incoming_mesh.face_gids();
+                        incoming_gids = &incoming_face_keys.at(owner_rank);
                         break;
                     case EntityKind::Edge:
                         incoming_count = incoming_mesh.n_edges();
@@ -3274,11 +3310,12 @@ void DistributedMesh::build_ghost_layer(int levels) {
                 for (size_t incoming_id = 0; incoming_id < incoming_count;
                      ++incoming_id) {
                     const auto gid = (*incoming_gids)[incoming_id];
+                    if (gid == INVALID_GID && snap.kind != EntityKind::Vertex) continue;
                     index_t local_id = INVALID_INDEX;
                     bool copy_value = false;
                     switch (snap.kind) {
                         case EntityKind::Vertex:
-                            local_id = local_mesh_->global_to_local_vertex(gid);
+                            local_id = incoming_vertex_rows.at(owner_rank)[incoming_id];
                             copy_value = local_id != INVALID_INDEX &&
                                          static_cast<size_t>(local_id) >=
                                              old_n_vertices;
@@ -3289,7 +3326,7 @@ void DistributedMesh::build_ghost_layer(int levels) {
                                          static_cast<size_t>(local_id) >= old_n_cells;
                             break;
                         case EntityKind::Face:
-                            local_id = local_mesh_->global_to_local_face(gid);
+                            local_id = faces.find(gid);
                             copy_value = local_id != INVALID_INDEX &&
                                          old_face_gid_set.count(gid) == 0;
                             break;
@@ -3314,6 +3351,8 @@ void DistributedMesh::build_ghost_layer(int levels) {
             }
         }
 
+        faces.install_gids(*local_mesh_, face_assignments);
+
         // Resize ownership arrays.
         vertex_owner_.resize(local_mesh_->n_vertices(), Ownership::Owned);
         vertex_owner_rank_.resize(local_mesh_->n_vertices(), my_rank_);
@@ -3331,11 +3370,9 @@ void DistributedMesh::build_ghost_layer(int levels) {
         }
 
         // Mark newly appended vertices as ghosts (best-effort owner rank).
-        const auto& vg_final = local_mesh_->vertex_gids();
         for (index_t v = static_cast<index_t>(old_n_vertices); v < static_cast<index_t>(local_mesh_->n_vertices()); ++v) {
             vertex_owner_[v] = Ownership::Ghost;
-            auto it = new_vertex_owner.find(vg_final[static_cast<size_t>(v)]);
-            vertex_owner_rank_[v] = (it != new_vertex_owner.end()) ? it->second : -1;
+            vertex_owner_rank_[v] = new_vertex_owners[static_cast<size_t>(v) - old_n_vertices];
         }
 
         // Mark newly appended cells as ghosts with the sending owner rank.
@@ -4881,9 +4918,10 @@ void DistributedMesh::clear_ghosts() {
     std::vector<FieldSnapshot> saved_fields;
 
 	    // Ensure codim-1/codim-2 GIDs are stable before snapshotting face/edge fields.
-	    ensure_canonical_face_gids(*local_mesh_);
 	    ensure_canonical_edge_gids(*local_mesh_);
-	    auto face_gid_snapshot = std::make_shared<std::vector<gid_t>>(local_mesh_->face_gids());
+	    auto face_gid_snapshot = std::make_shared<std::vector<gid_t>>(face_transfer_keys(*local_mesh_));
+	    std::vector<FaceGidAssignment> face_assignments;
+	    collect_face_gid_assignments(*local_mesh_, *face_gid_snapshot, face_assignments);
 	    auto edge_gid_snapshot = std::make_shared<std::vector<gid_t>>(local_mesh_->edge_gids());
 	    const auto old_face_boundary_labels = local_mesh_->face_boundary_ids();
 	    const auto old_edge_labels = local_mesh_->edge_label_ids();
@@ -5037,7 +5075,7 @@ void DistributedMesh::clear_ghosts() {
 	    local_mesh_->set_cell_gids(std::move(new_cell_gids));
 	    local_mesh_->finalize();
 
-	    ensure_canonical_face_gids(*local_mesh_);
+	    FaceTopologyIndex faces(*local_mesh_, &keep_vertices);
 	    ensure_canonical_edge_gids(*local_mesh_);
 
 	    // Restore label registry (name <-> id).
@@ -5079,7 +5117,7 @@ void DistributedMesh::clear_ghosts() {
 	            if (label == INVALID_LABEL) continue;
 	            const gid_t gid = gids[i];
 	            if (gid == INVALID_GID) continue;
-	            const index_t f = local_mesh_->global_to_local_face(gid);
+	            const index_t f = faces.find(gid);
 	            if (f == INVALID_INDEX) continue;
 	            local_mesh_->set_boundary_label(f, label);
 	        }
@@ -5107,7 +5145,7 @@ void DistributedMesh::clear_ghosts() {
 	            }
 	        } else if (set.kind == EntityKind::Face) {
 	            for (const auto gid : set.gids) {
-	                const index_t f = local_mesh_->global_to_local_face(gid);
+	                const index_t f = faces.find(gid);
 	                if (f == INVALID_INDEX) continue;
 	                local_mesh_->add_to_set(EntityKind::Face, set.name, f);
 	            }
@@ -5141,7 +5179,7 @@ void DistributedMesh::clear_ghosts() {
                 const gid_t gid = gids[i];
                 const index_t new_id =
                     (snap.kind == EntityKind::Face)
-                        ? local_mesh_->global_to_local_face(gid)
+                        ? faces.find(gid)
                         : local_mesh_->global_to_local_edge(gid);
                 if (new_id == INVALID_INDEX || new_id < 0 || static_cast<size_t>(new_id) >= new_count) {
                     continue;
@@ -5156,6 +5194,8 @@ void DistributedMesh::clear_ghosts() {
             local_mesh_->set_field_descriptor(h, snap.descriptor);
         }
     }
+
+    faces.install_gids(*local_mesh_, face_assignments);
 
     // Reset ownership for base mesh and recompute shared entities.
     vertex_owner_.assign(local_mesh_->n_vertices(), Ownership::Owned);
@@ -5699,7 +5739,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
     const auto label_registry = local_mesh_->list_label_names();
 
     // Ensure codimension IDs are stable before packing face/edge metadata.
-    ensure_canonical_face_gids(*local_mesh_);
+    FaceTopologyIndex source_faces(*local_mesh_);
     ensure_canonical_edge_gids(*local_mesh_);
 
     // ========================================
@@ -5709,7 +5749,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
 	    struct MeshPacket {
 	        enum : std::uint32_t {
 	            kMagic = 0x53564d50u, // 'SVMP'
-	            kVersion = 3u,
+	            kVersion = 4u,
 	        };
 
 	        // Header information
@@ -5736,6 +5776,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
 
         // Codim-1/codim-2 canonical GIDs for remapping metadata and fields.
         std::vector<gid_t> face_gids;
+        std::vector<FaceGidAssignment> face_assignments;
         std::vector<gid_t> edge_gids;
 
         // Sparse labels keyed by canonical GID.
@@ -5805,6 +5846,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             size += cell_refinement_levels.size() * sizeof(std::uint64_t);
 
             size += face_gids.size() * sizeof(gid_t);
+            size += sizeof(std::uint64_t) + face_assignments.size() * sizeof(FaceGidAssignment);
             size += edge_gids.size() * sizeof(gid_t);
 
             size += sizeof(std::uint64_t); // face_boundary_labels count
@@ -5938,6 +5980,11 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
                 append(edge_gids.data(), edge_gids.size() * sizeof(gid_t));
             }
 
+            append_u64(static_cast<std::uint64_t>(face_assignments.size()));
+            if (!face_assignments.empty()) {
+                append(face_assignments.data(), face_assignments.size() * sizeof(FaceGidAssignment));
+            }
+
             // Serialize sparse labels
             append_u64(static_cast<std::uint64_t>(face_boundary_labels.size()));
             for (const auto& [gid, label] : face_boundary_labels) {
@@ -6056,7 +6103,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             if (magic != kMagic) {
                 throw std::runtime_error("MeshPacket::deserialize: bad magic");
             }
-            if (version != kVersion) {
+            if (version != 3u && version != kVersion) {
                 throw std::runtime_error("MeshPacket::deserialize: unsupported version");
             }
 
@@ -6138,6 +6185,13 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             edge_gids.resize(static_cast<size_t>(n_edges));
             if (n_edges > 0) {
                 read(edge_gids.data(), static_cast<size_t>(n_edges) * sizeof(gid_t));
+            }
+
+            if (version >= 4u) {
+                const auto count = read_u64();
+                if (count > n_faces) throw std::runtime_error("MeshPacket::deserialize: too many face assignments");
+                face_assignments.resize(static_cast<size_t>(count));
+                if (count > 0) read(face_assignments.data(), count * sizeof(FaceGidAssignment));
             }
 
             // Deserialize sparse labels
@@ -6309,21 +6363,24 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         tmp.set_cell_gids(packet.cell_gids);
         tmp.finalize();
 
-        ensure_canonical_face_gids(tmp);
         ensure_canonical_edge_gids(tmp);
 
-        packet.face_gids = tmp.face_gids();
+        packet.face_gids = face_transfer_keys(tmp, &vertices_for_packet);
         packet.edge_gids = tmp.edge_gids();
         packet.n_faces = static_cast<std::uint64_t>(packet.face_gids.size());
         packet.n_edges = static_cast<std::uint64_t>(packet.edge_gids.size());
 
-        // Sparse face boundary labels.
+        // Select the assignments and boundary labels belonging to these packet faces.
         packet.face_boundary_labels.clear();
         packet.face_boundary_labels.reserve(tmp.n_faces());
         for (size_t f = 0; f < tmp.n_faces(); ++f) {
             const gid_t gid = packet.face_gids[f];
-            const index_t orig = local_mesh_->global_to_local_face(gid);
+            const index_t orig = source_faces.find(gid);
             if (orig == INVALID_INDEX) continue;
+            const auto assigned = local_mesh_->assigned_face_gid(static_cast<size_t>(orig));
+            if (assigned != INVALID_GID && assigned != gid) {
+                packet.face_assignments.push_back({gid, assigned});
+            }
             const label_t label = local_mesh_->boundary_label(orig);
             if (label != INVALID_LABEL) {
                 packet.face_boundary_labels.push_back({gid, label});
@@ -6382,7 +6439,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             std::vector<gid_t> members;
             for (const auto f : local_mesh_->get_set(EntityKind::Face, set_name)) {
                 if (f < 0 || static_cast<size_t>(f) >= local_mesh_->n_faces()) continue;
-                const gid_t gid = local_mesh_->face_gids()[static_cast<size_t>(f)];
+                const gid_t gid = source_faces.keys[static_cast<size_t>(f)];
                 if (face_set.find(gid) == face_set.end()) continue;
                 members.push_back(gid);
             }
@@ -6486,7 +6543,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
                     const gid_t gid = gids_in_packet[i];
                     const index_t orig =
                         (kind == EntityKind::Face)
-                            ? local_mesh_->global_to_local_face(gid)
+                            ? source_faces.find(gid)
                             : local_mesh_->global_to_local_edge(gid);
                     if (orig == INVALID_INDEX) continue;
                     std::memcpy(fp.data.data() + i * bpe,
@@ -6732,8 +6789,8 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
         local_mesh_->register_label(name, label);
     }
 
-    // Ensure stable codim GIDs so face/edge metadata can be restored by canonical GID.
-    ensure_canonical_face_gids(*local_mesh_);
+    // Match incoming metadata to the rebuilt faces and edges before installing supplied face IDs.
+    FaceTopologyIndex faces(*local_mesh_);
     ensure_canonical_edge_gids(*local_mesh_);
 
     // Restore vertex labels by GID mapping.
@@ -6758,7 +6815,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
     auto restore_face_labels = [&](const MeshPacket& packet) {
         for (const auto& [gid, label] : packet.face_boundary_labels) {
             if (label == INVALID_LABEL) continue;
-            const index_t f = local_mesh_->global_to_local_face(gid);
+            const index_t f = faces.find(gid);
             if (f == INVALID_INDEX) continue;
             local_mesh_->set_boundary_label(f, label);
         }
@@ -6786,7 +6843,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
                 switch (set.kind) {
                     case EntityKind::Vertex: id = local_mesh_->global_to_local_vertex(gid); break;
                     case EntityKind::Volume: id = local_mesh_->global_to_local_cell(gid); break;
-                    case EntityKind::Face: id = local_mesh_->global_to_local_face(gid); break;
+                    case EntityKind::Face: id = faces.find(gid); break;
                     case EntityKind::Edge: id = local_mesh_->global_to_local_edge(gid); break;
                 }
                 if (id == INVALID_INDEX) continue;
@@ -6846,7 +6903,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             switch (kind) {
                 case EntityKind::Vertex: return local_mesh_->global_to_local_vertex(gid);
                 case EntityKind::Volume: return local_mesh_->global_to_local_cell(gid);
-                case EntityKind::Face: return local_mesh_->global_to_local_face(gid);
+                case EntityKind::Face: return faces.find(gid);
                 case EntityKind::Edge: return local_mesh_->global_to_local_edge(gid);
             }
             return INVALID_INDEX;
@@ -6881,6 +6938,12 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
             }
         }
     }
+
+    auto assignments = std::move(keep_packet.face_assignments);
+    for (const auto& packet : recv_packets) {
+        assignments.insert(assignments.end(), packet.face_assignments.begin(), packet.face_assignments.end());
+    }
+    faces.install_gids(*local_mesh_, assignments);
 
     // Update ownership arrays
     vertex_owner_.clear();
