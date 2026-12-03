@@ -13412,7 +13412,10 @@ AssemblyResult StandardAssembler::assembleCellsFused(
         if (requiresMovingDomainData(t.kernel->getRequiredData())) return assemble_per_term();
         bool needs_block_rules = false;
         visitResolvedCellContainer(*t.kernel, [&](const auto& container) {
-            needs_block_rules = terms.size() > 1;
+            // Without batching the fused loops call the container's own cell
+            // kernel, which has no block layout (it evaluates one block):
+            // assemble per block.
+            needs_block_rules = terms.size() > 1 || !(options_.use_batching && options_.batch_size > 1);
             for (std::size_t b = 0; !needs_block_rules && b < container.numBlocks(); ++b) {
                 const auto& block = container.blockSpec(b);
                 needs_block_rules = (block.test_space && block.test_space->space_type() == spaces::SpaceType::Adaptive) ||

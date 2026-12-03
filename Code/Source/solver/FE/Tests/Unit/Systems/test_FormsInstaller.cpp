@@ -6085,6 +6085,109 @@ TEST(FormsInstaller, FormsInstaller_MixedBlockSetCompiledTangentIsTheDerivativeO
     }
 }
 
+// A multi-field install keeps its cell blocks in one kernel: a mixed block set
+// (here when the (u, p) block's derivative is identically zero, from sign(p))
+// or a fused cell kernel. Assembled without batching, every block still
+// contributes with its own layout: J and R equal the batched assembly, with
+// JIT on and off. (Unbatched, the assembler once called the container's own
+// cell kernel, which evaluates one block: a mixed block set lost every other
+// block and a fused cell kernel crashed.)
+TEST(FormsInstaller, FormsInstaller_BlockKernelSetAssembledWithoutBatchingEqualsTheBatchedAssembly)
+{
+    struct Assembled {
+        std::vector<Real> matrix{};
+        std::vector<Real> vector{};
+        std::string kernel{};
+    };
+    const auto assemble = [](bool jit, bool zero_derivative_coupling, bool batching) {
+        auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+        auto space = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+        svmp::FE::systems::FESystem sys(mesh);
+        const auto u_field = sys.addField(svmp::FE::systems::FieldSpec{.name = "u", .space = space, .components = 1});
+        const auto p_field = sys.addField(svmp::FE::systems::FieldSpec{.name = "p", .space = space, .components = 1});
+        sys.addOperator("op");
+        const auto u = svmp::FE::forms::FormExpr::stateField(u_field, *space, "u");
+        const auto p = svmp::FE::forms::FormExpr::stateField(p_field, *space, "p");
+        const auto v = svmp::FE::forms::FormExpr::testFunction(u_field, *space, "v");
+        const auto q = svmp::FE::forms::FormExpr::testFunction(p_field, *space, "q");
+        const auto coupling = zero_derivative_coupling ? p.sign() * v : p * v;
+        const auto residual = svmp::FE::forms::inner(svmp::FE::forms::grad(u), svmp::FE::forms::grad(v)).dx() +
+                              (u * u * u * v).dx() + coupling.dx() +
+                              svmp::FE::forms::inner(svmp::FE::forms::grad(p), svmp::FE::forms::grad(q)).dx() +
+                              (u * p * q).dx();
+        svmp::FE::systems::FormInstallOptions opts;
+        opts.compiler_options.jit.enable = jit;
+        opts.compiler_options.use_symbolic_tangent = true;
+        (void)svmp::FE::systems::installFormulation(sys, "op", {u_field, p_field}, residual, opts);
+        svmp::FE::systems::SetupOptions setup;
+        setup.assembly_options.use_batching = batching;
+        svmp::FE::systems::SetupInputs inputs;
+        inputs.topology_override = singleTetraTopology();
+        sys.setup(setup, inputs);
+
+        const auto n = sys.dofHandler().getNumDofs();
+        std::vector<Real> U(static_cast<std::size_t>(n));
+        for (std::size_t i = 0; i < U.size(); ++i) {
+            U[i] = 0.8 * std::sin(1.1 * static_cast<Real>(i) + 0.3);
+        }
+        svmp::FE::systems::SystemStateView state;
+        state.u = U;
+        svmp::FE::systems::AssemblyRequest req;
+        req.op = "op";
+        req.want_matrix = true;
+        req.want_vector = true;
+        svmp::FE::assembly::DenseMatrixView J(n);
+        svmp::FE::assembly::DenseVectorView R(n);
+        J.zero();
+        R.zero();
+        const auto result = sys.assemble(req, state, &J, &R);
+        EXPECT_TRUE(result.success) << result.error_message;
+        Assembled out;
+        out.matrix.assign(J.data().begin(), J.data().end());
+        for (GlobalIndex i = 0; i < n; ++i) {
+            out.vector.push_back(R.getVectorEntry(i));
+        }
+        const auto& cells = sys.operatorDefinition("op").cells;
+        out.kernel = cells.size() == 1u ? cells[0].kernel->name() : std::string("several cell terms");
+        return out;
+    };
+
+    for (const bool jit : {true, false}) {
+        if (jit && !svmp::FE::forms::jit::llvmJITEnabled()) {
+            continue;
+        }
+        for (const bool zero_derivative_coupling : {true, false}) {
+            const auto batched = assemble(jit, zero_derivative_coupling, /*batching=*/true);
+            SCOPED_TRACE(std::string(jit ? "JIT on, " : "JIT off, ") + batched.kernel);
+            // JIT on: the zero (u, p) derivative keeps the install off the fused
+            // cell kernel. JIT off: every multi-field install is a mixed block set.
+            const bool fused = jit && !zero_derivative_coupling;
+            EXPECT_EQ(batched.kernel.rfind(fused ? "MonolithicCellKernel" : "MixedBlockKernelSet", 0), 0u);
+            const auto unbatched = assemble(jit, zero_derivative_coupling, /*batching=*/false);
+            ASSERT_EQ(unbatched.matrix.size(), batched.matrix.size());
+            Real scale = 0.0;
+            std::size_t nonzeros = 0;
+            std::size_t batched_nonzeros = 0;
+            for (std::size_t k = 0; k < batched.matrix.size(); ++k) {
+                scale = std::max(scale, std::abs(batched.matrix[k]));
+                nonzeros += unbatched.matrix[k] != 0.0 ? 1u : 0u;
+                batched_nonzeros += batched.matrix[k] != 0.0 ? 1u : 0u;
+            }
+            EXPECT_EQ(nonzeros, batched_nonzeros);
+            for (std::size_t k = 0; k < batched.matrix.size(); ++k) {
+                EXPECT_NEAR(unbatched.matrix[k], batched.matrix[k], 1e-12 * scale) << "J entry " << k;
+            }
+            Real residual_scale = 0.0;
+            for (const auto r : batched.vector) {
+                residual_scale = std::max(residual_scale, std::abs(r));
+            }
+            for (std::size_t i = 0; i < batched.vector.size(); ++i) {
+                EXPECT_NEAR(unbatched.vector[i], batched.vector[i], 1e-12 * residual_scale) << "R entry " << i;
+            }
+        }
+    }
+}
+
 TEST(FormsInstaller, FormsInstaller_InstallCoupledResidual_StateFieldsTracked)
 {
     auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
