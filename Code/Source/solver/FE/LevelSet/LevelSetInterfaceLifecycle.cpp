@@ -2210,7 +2210,7 @@ template <std::size_t N>
 // compile until it is compared too.
 static_assert(sizeof(interfaces::CutInterfaceVertex) == 72u);
 static_assert(sizeof(interfaces::CutInterfaceQuadraturePoint) == 104u);
-static_assert(sizeof(interfaces::CutInterfaceReferenceSimplex) == 160u);
+static_assert(sizeof(interfaces::CutInterfaceReferenceSimplex) == 176u);
 static_assert(sizeof(geometry::CutQuadraturePoint) == 152u);
 static_assert(sizeof(interfaces::CutInterfaceFragment) == 456u);
 static_assert(sizeof(interfaces::CutInterfaceVolumeRegion) == 304u);
@@ -2256,6 +2256,8 @@ static_assert(sizeof(GeneratedInterfaceCellDiagnostics) == 144u);
 {
     if (a.vertex_count != b.vertex_count ||
         a.parent_facet_masks != b.parent_facet_masks ||
+        a.reference_jacobian.has_value() != b.reference_jacobian.has_value() ||
+        (a.reference_jacobian && !sameBits(*a.reference_jacobian, *b.reference_jacobian)) ||
         a.has_represented_signed_values != b.has_represented_signed_values ||
         !sameBits(a.represented_signed_values, b.represented_signed_values) ||
         !sameBits(a.measure_scale, b.measure_scale)) {

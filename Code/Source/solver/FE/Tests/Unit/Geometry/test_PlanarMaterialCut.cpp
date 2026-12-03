@@ -308,6 +308,165 @@ TEST(PlanarMaterialCut, TrajectoryQuadratureResolvesBothAffineMapsOfAFullWetPare
     EXPECT_THROW((void)cut.trajectoryQuadrature(dt, dt), std::invalid_argument);
 }
 
+TEST(PlanarMaterialCut, SnapshotCertifiesASubUlpDrySliverOnItsOwnMeasureScale)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto seed = material({{{0., 0., 0.}, {1., 0., 0.}, {0., 1., 0.}}}, 11);
+    const auto accepted = I::buildPlanarMaterialCut(request(), mesh, {&seed, 1});
+    const auto delta = std::ldexp(1., -55);
+    const auto images = accepted.mapP1Displacement(mesh, [=](const auto&) {
+        return Triangle{{{0., 0., 0.}, {0., 0., 0.}, {0., -delta, 0.}}};
+    });
+    ASSERT_EQ(images.size(), 1u);
+    EXPECT_EQ(images.front().arrival, images.front().departure);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, images);
+    const auto& regions = cut.domain.volumeRegions();
+    const auto dry = std::find_if(regions.begin(), regions.end(), [](const auto& r) { return r.side == Side::Positive; });
+    ASSERT_NE(dry, regions.end());
+    EXPECT_DOUBLE_EQ(dry->measure, delta / 2);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    const auto& rules = snapshot->rules();
+    const auto saved = std::find_if(rules.begin(), rules.end(), [](const auto& r) {
+        return r.reference_rule.kind == FE::geometry::CutQuadratureKind::Volume &&
+               r.reference_rule.side == Side::Positive;
+    });
+    ASSERT_NE(saved, rules.end());
+    const auto& moments = saved->moment_certificate.moments;
+    for (const auto& [powers, normalized] : std::vector<std::pair<std::array<int, 3>, double>>{
+             {{0, 0, 0}, 1.}, {{1, 0, 0}, 1./3}, {{0, 1, 0}, (2.-delta)/3}, {{2, 0, 0}, 1./6}}) {
+        const auto moment = std::find_if(moments.begin(), moments.end(), [&](const auto& m) { return m.exponents == powers; });
+        ASSERT_NE(moment, moments.end());
+        EXPECT_NEAR(moment->value / dry->measure, normalized, 2.e-14);
+    }
+
+    I::LevelSetInterfaceDomain corrupt(cut.domain.request());
+    for (const auto& f : cut.domain.fragments()) corrupt.addFragment(f);
+    for (auto r : regions) {
+        if (r.side == Side::Positive) {
+            for (auto& q : r.quadrature_points.mutate()) q.parent_coordinate = q.point = {.5, .5, 0.};
+        }
+        corrupt.addVolumeRegion(std::move(r));
+    }
+    try {
+        (void)I::buildLevelSetGeometrySnapshot(corrupt, {}, {}, mesh, {}, cut.evaluator);
+        FAIL() << "accepted dry quadrature with the correct area and the wrong first moment";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string_view(error.what()).find("polynomial-moment certificate"), std::string_view::npos) << error.what();
+    }
+}
+
+TEST(PlanarMaterialCut, CertifiesATinyTriangleWithinALargerWetRegionIndependently)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const Point a{.125,.25,0}, b{.625,.25,0}, c{.125,.625,0};
+    const double height = std::ldexp(1., -48);
+    const auto upper = material({a,b,c}, 1);
+    const auto lower = material({a,{.125,.25-height,0},b}, 2);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, std::array{upper, lower});
+    EXPECT_NO_THROW((void)I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator));
+    I::LevelSetInterfaceDomain altered(cut.domain.request());
+    for (const auto& f : cut.domain.fragments()) altered.addFragment(f);
+    std::size_t changed = 0;
+    for (auto r : cut.domain.volumeRegions()) {
+        if (r.side == Side::Negative) {
+            ASSERT_EQ(r.reference_subcells.size(), 2u);
+            for (auto& q : r.quadrature_points.mutate()) {
+                if (q.reference_measure_factor == height / 4) {
+                    // All points at the triangle centroid retain constants and
+                    // linear moments. Its x-squared moment changes.
+                    q.point = q.parent_coordinate = {.125 + 1./6, .25 - height/3, 0.};
+                    ++changed;
+                }
+            }
+        }
+        altered.addVolumeRegion(std::move(r));
+    }
+    ASSERT_GT(changed, 0u);
+    try {
+        (void)I::buildLevelSetGeometrySnapshot(altered, {}, {}, mesh, {}, cut.evaluator);
+        FAIL() << "accepted a corrupt small simplex inside a larger region";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string_view(error.what()).find("polynomial-moment certificate"), std::string_view::npos) << error.what();
+    }
+}
+
+TEST(PlanarMaterialCut, RejectsInvalidReferenceJacobiansFromAnAffineTriangleProducer)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto seed = material({{{.125,.125,0.}, {.375,.125,0.}, {.125,.375,0.}}}, 11);
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&seed, 1});
+    for (const double bad : {0., -1., std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN(), .25}) {
+        I::LevelSetInterfaceDomain altered(cut.domain.request());
+        for (const auto& f : cut.domain.fragments()) altered.addFragment(f);
+        for (auto r : cut.domain.volumeRegions()) {
+            if (r.side == Side::Negative) {
+                ASSERT_EQ(r.reference_subcells.size(), 1u);
+                ASSERT_TRUE(r.reference_subcells.front().reference_jacobian.has_value());
+                r.reference_subcells.front().reference_jacobian = bad;
+            }
+            altered.addVolumeRegion(std::move(r));
+        }
+        EXPECT_THROW((void)I::buildLevelSetGeometrySnapshot(altered, {}, {}, mesh, {}, cut.evaluator), std::invalid_argument);
+    }
+}
+
+TEST(PlanarMaterialCut, SubnormalDryAreaRetainsItsRepresentableGeometricMoments)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    const auto seed = material({{{0.,0.,0.},{1.,0.,0.},{0.,1.,0.}}}, 11);
+    const auto full = I::buildPlanarMaterialCut(request(), mesh, {&seed, 1});
+    const auto delta = std::ldexp(1., -1066);
+    const auto images = full.mapP1Displacement(mesh, [=](const auto&) {
+        return Triangle{{{0.,0.,0.}, {0.,0.,0.}, {0.,-delta,0.}}};
+    });
+    const auto cut = I::buildPlanarMaterialCut(request(), mesh, images);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    for (const auto& r : snapshot->rules()) {
+        if (r.reference_rule.kind != FE::geometry::CutQuadratureKind::Volume ||
+            r.reference_rule.side != Side::Positive) continue;
+        const auto& moments = r.moment_certificate.moments;
+        ASSERT_EQ(moments.size(), 6u);
+        for (const auto& m : moments) {
+            if (m.exponents == std::array{0,0,0}) { EXPECT_EQ(m.value, delta / 2); }
+            if (m.exponents == std::array{1,0,0}) { EXPECT_EQ(m.value, delta / 6); }
+            if (m.exponents == std::array{2,0,0}) { EXPECT_EQ(m.value, delta / 12); }
+        }
+        return;
+    }
+    FAIL() << "missing subnormal dry volume rule";
+}
+
+TEST(PlanarMaterialCut, OrdinaryAffineVolumeCertificatesRejectCollapsedSourceVertices)
+{
+    FE::forms::test::SingleTriangleMeshAccess mesh;
+    auto req = request();
+    req.implicit_quadrature_backend = "LinearCorner";
+    req.implicit_geometry_mode = "LinearCorner";
+    I::LevelSetInterfaceDomain valid(req);
+    I::appendLinearLevelSetCellCut2D(valid, {.parent_cell = 0, .element_type = FE::ElementType::Triangle3,
+        .node_coordinates = {{0.,0.,0.},{1.,0.,0.},{0.,1.,0.}}, .level_set_values = {-.5,.5,.5}});
+    I::LevelSetGeometryScalarEvaluator field;
+    field.value = [](auto, const Point& x, const auto&) { return x[0] + x[1] - .5; };
+    field.reference_gradient = [](auto, const Point&, const auto&) { return Point{1., 1., 0.}; };
+    EXPECT_NO_THROW((void)I::buildLevelSetGeometrySnapshot(valid, {}, {}, mesh, {}, field));
+    I::LevelSetInterfaceDomain collapsed(req);
+    for (const auto& f : valid.fragments()) collapsed.addFragment(f);
+    for (auto r : valid.volumeRegions()) {
+        if (r.side == Side::Negative) {
+            ASSERT_EQ(r.reference_subcells.size(), 1u);
+            r.reference_subcells[0].vertices[1] = r.reference_subcells[0].vertices[0];
+        }
+        collapsed.addVolumeRegion(std::move(r));
+    }
+    try {
+        (void)I::buildLevelSetGeometrySnapshot(collapsed, {}, {}, mesh, {}, field);
+        FAIL() << "accepted a collapsed ordinary source triangle";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_NE(std::string_view(error.what()).find("degenerate reference simplex"), std::string_view::npos) << error.what();
+    }
+}
+
 TEST(PlanarMaterialCut, TrajectoryQuadratureUsesTheExactImageWhenItsRoundedChartIsSingular)
 {
     FE::forms::test::SingleTriangleMeshAccess mesh;
@@ -346,6 +505,20 @@ TEST(PlanarMaterialCut, TrajectoryQuadratureUsesTheExactImageWhenItsRoundedChart
     }
     EXPECT_NEAR(old_measure, .03125, 1e-15);
     EXPECT_NEAR(new_measure / scale, .03125, 1e-15);
+    const auto snapshot = I::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator);
+    const auto wet = std::find_if(snapshot->rules().begin(), snapshot->rules().end(), [](const auto& r) {
+        return r.reference_rule.kind == FE::geometry::CutQuadratureKind::Volume && r.reference_rule.side == Side::Negative;
+    });
+    ASSERT_NE(wet, snapshot->rules().end());
+    EXPECT_NEAR(snapshot->ledger().owned_unpruned_negative_physical_volume / scale, .03125, 2.e-16);
+    for (const auto& moment : wet->moment_certificate.moments) {
+        if (moment.exponents == std::array{1, 0, 0}) {
+            EXPECT_NEAR(moment.value / (scale * .03125), .5, 2.e-15);
+        }
+        if (moment.exponents == std::array{0, 1, 0}) {
+            EXPECT_NEAR(moment.value / (scale * .03125), 11./48, 2.e-15);
+        }
+    }
     auto unresolved = moved;
     unresolved.front().source_chart_words.clear();
     EXPECT_THROW((void)I::buildPlanarMaterialCut(request(), mesh, unresolved), std::invalid_argument);

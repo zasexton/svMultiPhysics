@@ -928,11 +928,12 @@ struct RepresentedCell {
 
 using RepresentedDomain = std::map<MeshIndex, RepresentedCell>;
 
-void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, Real area,
+void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, Real area, Real jacobian,
                     const quadrature::QuadratureRule& rule)
 {
     CutInterfaceReferenceSimplex simplex;
     simplex.vertex_count = 3;
+    simplex.reference_jacobian = jacobian;
     for (std::size_t i = 0; i < 3; ++i) {
         simplex.vertices[i] = referencePoint(vertices[i]);
         simplex.parent_facet_masks[i] = parentFacetMask(vertices[i]);
@@ -947,7 +948,7 @@ void appendTriangle(CutInterfaceVolumeRegion& region, const Triangle& vertices, 
                     a[1] + xi[0] * (b[1] - a[1]) + xi[1] * (c[1] - a[1]), 0};
         region.quadrature_points.push_back({.point = point,
                                             .normal = region.normal,
-                                            .weight = Real(2) * area * rule.weight(q),
+                                            .weight = jacobian * rule.weight(q),
                                             .parent_coordinate = point,
                                             .reference_measure_factor = area});
     }
@@ -1037,7 +1038,7 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
         if (region.full_cell_equivalent) {
             const auto full_rule = quadrature::QuadratureFactory::create_pinned(
                 ElementType::Triangle3, std::max(1, req.resolvedVolumeQuadratureOrder()));
-            appendTriangle(region, reference, .5, *full_rule);
+            appendTriangle(region, reference, .5, 1., *full_rule);
         }
         region.achieved_quadrature_order = region.full_cell_equivalent
                                                ? req.resolvedVolumeQuadratureOrder()
@@ -1067,7 +1068,7 @@ void appendRegions(PlanarMaterialCut& result, const Parent& parent, const std::v
                 moment_x += det * (vertices[0].x + vertices[1].x + vertices[2].x);
                 moment_y += det * (vertices[0].y + vertices[1].y + vertices[2].y);
                 if (!region.full_cell_equivalent)
-                    appendTriangle(region, vertices, area, rule);
+                    appendTriangle(region, vertices, area, Real(det), rule);
                 if (!piece.source)
                     continue;
                 const auto& source = *piece.source;

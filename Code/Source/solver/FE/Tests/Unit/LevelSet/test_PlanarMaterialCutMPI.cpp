@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <set>
 
 #include <mpi.h>
@@ -51,6 +52,54 @@ CutInterfaceDomainRequest materialRequest()
     r.generated_domain_id = "carried";
     r.quadrature_order = 2;
     return r;
+}
+
+TEST(PlanarMaterialCutMPI, SnapshotCertifiesTheSameSubUlpSliverOnItsOwnerAndHalo)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP();
+    const double delta = std::ldexp(1., -55);
+    for (bool reverse : {false, true}) {
+        for (int halo : {0, 1}) {
+            const auto mesh = twoTriangles(reverse, halo);
+            assembly::MeshAccess access(*mesh);
+            std::vector<PlanarMaterialTriangle> owned;
+            access.forEachOwnedCell([&](GlobalIndex cell) {
+                std::vector<Point> x;
+                access.getCellCoordinates(cell, x);
+                if (std::find(x.begin(), x.end(), Point{0,0,0}) == x.end()) return;
+                auto& t = owned.emplace_back();
+                t.source_parent_global_id = access.getCellGlobalId(cell);
+                t.source_region = 11;
+                t.source_coordinates = t.arrival = t.departure = {{{0.,0.,0.}, {1.,0.,0.}, {0.,1.,0.}}};
+                t.interface_edges = {11,12,13};
+            });
+            auto req = materialRequest();
+            const auto full = systems::buildDistributedPlanarMaterialCut(req, access, owned, comm);
+            const auto images = full.mapP1Displacement(access, [=](const auto&) {
+                return PlanarTriangleCoordinates{{{0.,0.,0.}, {0.,0.,0.}, {0.,-delta,0.}}};
+            });
+            ++req.source.value_revision;
+            const auto cut = systems::buildDistributedPlanarMaterialCut(req, access, images, comm);
+            const auto snapshot = buildLevelSetGeometrySnapshot(cut.domain, {}, {}, access, {}, cut.evaluator,
+                req.generated_domain_id, systems::ownershipCollective(comm));
+            std::size_t visible = 0, owned_slivers = 0;
+            for (const auto& r : snapshot->rules()) {
+                if (r.reference_rule.kind != geometry::CutQuadratureKind::Volume ||
+                    r.reference_rule.side != geometry::CutIntegrationSide::Positive ||
+                    r.reference_rule.full_cell_equivalent) continue;
+                ++visible;
+                if (r.locally_owned) ++owned_slivers;
+                EXPECT_DOUBLE_EQ(r.reference_rule.measure, delta / 2);
+                for (const auto& moment : r.moment_certificate.moments)
+                    if (moment.exponents == std::array{1, 0, 0}) {
+                        EXPECT_NEAR(moment.value / r.reference_rule.measure, 1./3, 2.e-14);
+                    }
+            }
+            EXPECT_EQ(systems::collectiveSumSize(visible, comm), halo ? 2u : 1u);
+            EXPECT_EQ(systems::collectiveSumSize(owned_slivers, comm), 1u);
+        }
+    }
 }
 
 TEST(PlanarMaterialCutMPI, GeometryRefreshRetainsTheFrozenTrajectoryOnGhostParents)
