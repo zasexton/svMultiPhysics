@@ -74,6 +74,29 @@ inline GridArrays squareTri3(int n)
     return g;
 }
 
+inline GridArrays squareQuad4(int n)
+{
+    GridArrays g;
+    g.dim = 2;
+    g.type = ElementType::Quad4;
+    for (int j = 0; j <= n; ++j) {
+        for (int i = 0; i <= n; ++i) {
+            g.X.push_back(static_cast<svmp::real_t>(i) / n);
+            g.X.push_back(static_cast<svmp::real_t>(j) / n);
+        }
+    }
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            const svmp::index_t sw = j * (n + 1) + i;
+            const svmp::index_t nw = sw + n + 1;
+            for (const auto v : {sw, sw + 1, nw + 1, nw}) g.cells.push_back(v);
+            g.offsets.push_back(static_cast<svmp::offset_t>(g.cells.size()));
+            g.shapes.push_back(svmp::CellShape{svmp::CellFamily::Quad, 4, 1});
+        }
+    }
+    return g;
+}
+
 inline GridArrays cubeHex8(int n)
 {
     GridArrays g;

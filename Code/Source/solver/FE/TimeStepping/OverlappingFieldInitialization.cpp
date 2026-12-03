@@ -247,11 +247,24 @@ std::uint64_t persistentDofKey(const systems::FESystem& system, GlobalIndex dof)
                     identity.push_back(static_cast<std::uint64_t>(local.cell_gids()[static_cast<std::size_t>(id)]));
                 }
                 break;
-            case dofs::EntityKind::Edge:
-                if (static_cast<std::size_t>(id) < local.n_edges()) {
+            case dofs::EntityKind::Edge: {
+                // The entity the DOF handler numbered the edge DOFs on
+                // (DofHandler::distributeDofs(Mesh)): on a 2D mesh that stores
+                // its codim-1 entities (a finalized mesh does) the edges are
+                // those faces, with the faces' ids; otherwise the mesh edges.
+                const bool edges_are_faces = local.dim() == 2 &&
+                                             local.codim1_storage_mode() == svmp::MeshCodim1StorageMode::Full &&
+                                             local.n_faces() > 0 && !local.face2vertex_offsets().empty() &&
+                                             !local.face2vertex().empty();
+                if (edges_are_faces) {
+                    if (static_cast<std::size_t>(id) < local.n_faces()) {
+                        for (const auto v : local.face_vertices(id)) identity.push_back(vertex_gid(v));
+                    }
+                } else if (static_cast<std::size_t>(id) < local.n_edges()) {
                     for (const auto v : local.edge_vertices(id)) identity.push_back(vertex_gid(v));
                 }
                 break;
+            }
             case dofs::EntityKind::Face:
                 if (static_cast<std::size_t>(id) < local.n_faces()) {
                     for (const auto v : local.face_vertices(id)) identity.push_back(vertex_gid(v));
@@ -288,6 +301,7 @@ void setProbe(backends::GenericVector& vec, const systems::FESystem& system, std
     view->beginAssemblyPhase();
     for (const auto dof : dofs) {
         if (owned.contains(dof)) {
+            // The key reduced to a moderate argument for the sines below.
             const double x = static_cast<double>(persistentDofKey(system, dof) % 1000003u);
             const double value = std::sin(1.2345 * x + phase) + 0.3 * std::cos(0.731 * x + 2.0 * phase) + 0.05;
             view->addVectorEntry(dof, static_cast<Real>(value), assembly::AddMode::Insert);

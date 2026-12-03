@@ -22,7 +22,9 @@
  *    multiplier, cell-local copy of the constrained field's space): the
  *    declared overlap start, its round-off floors and decisions, then
  *    generalized-alpha steps: Newton counts, accepted states, rates and
- *    every history level.
+ *    every history level;
+ *  - the same start with edge DOFs (second-order spaces on Triangle3 and
+ *    Quad4 cells): probe gains, start rate and floors.
  */
 
 #include <gtest/gtest.h>
@@ -668,6 +670,176 @@ TEST(CellLocalFieldDistributedLayoutMPI, OverlapStartDoesNotDependOnTheDofNumber
         for (const auto& [field, worst] : relativeDifferences(b.fields.at(name), values)) {
             EXPECT_LE(worst, 1e-12) << name << " of field " << field;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The overlap start with edge DOFs: the saddle point with the dynamic subscale
+// closure in second-order spaces (u order 2, p order 1, z the order-2 copy) on
+// Triangle3 and Quad4 cells.  At a zero state the floors are eps |M| |psi| and
+// eps |J| |psi| (|psi| the start rate), so their ratio |J| / |M| depends on the
+// probe only; the rate and the floors are compared too.
+// ---------------------------------------------------------------------------
+
+struct EdgeStart {
+    bool ok{false};
+    std::string message;
+    ts::OverlapInitializationReport report{};
+    double rate_norm{0.0};
+    long long constrained{0};
+    long long misplaced_edge_dofs{0};
+};
+
+EdgeStart runEdgeStart(const GridArrays& grid, bool partitioned, const systems::SetupOptions& setup)
+{
+    EdgeStart out;
+    auto mesh = buildMesh(grid, partitioned);
+    systems::FESystem sys(mesh);
+    systems::FieldBinding fields(sys, "cell-local layout test");
+    const auto U = fields.unknown("u", spaces::Space(spaces::SpaceType::H1, grid.type, 2, 2));
+    const auto P = fields.unknown("p", spaces::Space(spaces::SpaceType::H1, grid.type, 1, 1));
+    const auto Z = fields.unknown("z", spaces::Space(spaces::SpaceType::L2, grid.type, 2, 2));
+    const auto x = forms::component(forms::x(), 0);
+    const auto y = forms::component(forms::x(), 1);
+    const auto t = forms::t();
+    const auto f = forms::as_vector({t * (c(1.0) + y * y), t * x * (c(1.0) - x)});
+    const auto symDiv = [&](const forms::FormExpr& s) { return forms::div(c(2.0) * forms::symgrad(s)); };
+    forms::FormExpr residual = forms::inner(forms::dt(U.state), U.test).dx() +
+                               (c(2.0) * forms::inner(forms::symgrad(U.state), forms::symgrad(U.test))).dx() -
+                               (P.state * forms::div(U.test)).dx() + (P.test * forms::div(U.state)).dx() -
+                               forms::inner(f, U.test).dx();
+    forms::DynamicSubscaleInput in;
+    in.resolved = U.state;
+    in.resolved_test = U.test;
+    in.subscale = Z.state;
+    in.subscale_test = Z.test;
+    in.rate_weight = c(1.0);
+    in.spatial_residual = -symDiv(U.state) + forms::grad(P.state) - f;
+    in.adjoint = {-symDiv(U.test), -forms::grad(P.test)};
+    in.damping = c(16.0) / (forms::h() * forms::h());
+    residual = residual + forms::dynamicSubscaleForms(in).residual();
+    sys.addOperator("op");
+    (void)systems::installFormulation(sys, "op", {U.id, P.id, Z.id}, residual, compiledInstall());
+    ts::declareOverlappingFields(sys, "op", U.id, Z.id, compiledInstall());
+    sys.setup(setup);
+
+    // The edges of the 2D mesh carry the edge DOFs under the ids of its
+    // codim-1 faces: every cell that holds an edge DOF is a cell of that face.
+    const auto& local = mesh->local_mesh();
+    const auto& handler = sys.fieldDofHandler(U.id);
+    const auto* entities = handler.getEntityDofMap();
+    for (svmp::index_t cell = 0; cell < static_cast<svmp::index_t>(local.n_cells()); ++cell) {
+        for (const auto d : handler.getCellDofs(static_cast<GlobalIndex>(cell))) {
+            const auto entity = entities->getDofEntity(d);
+            if (!entity || entity->kind != dofs::EntityKind::Edge) continue;
+            const auto cells = local.face_cells(static_cast<svmp::index_t>(entity->id));
+            if (cells[0] != cell && cells[1] != cell) ++out.misplaced_edge_dofs;
+        }
+    }
+
+    // Zero values of u on every boundary DOF (vertex and edge DOFs on a side
+    // of the square), p fixed at the vertex at the origin.
+    const auto& X = local.X_ref();
+    const auto on_one_side = [&](const std::vector<svmp::index_t>& verts) {
+        for (int a = 0; a < 2; ++a) {
+            for (const double side : {0.0, 1.0}) {
+                bool all = true;
+                for (const auto v : verts) all = all && std::abs(X[2 * static_cast<std::size_t>(v) + static_cast<std::size_t>(a)] - side) < 1e-12;
+                if (all) return true;
+            }
+        }
+        return false;
+    };
+    const auto u_offset = sys.fieldDofOffset(U.id);
+    const auto p_offset = sys.fieldDofOffset(P.id);
+    std::vector<GlobalIndex> walls;
+    std::vector<GlobalIndex> pin;
+    for (svmp::index_t v = 0; v < static_cast<svmp::index_t>(local.n_vertices()); ++v) {
+        if (on_one_side({v})) {
+            for (const auto d : entities->getVertexDofs(static_cast<GlobalIndex>(v))) walls.push_back(u_offset + d);
+        }
+        if (local.vertex_gids()[static_cast<std::size_t>(v)] == 0) {
+            for (const auto d : sys.fieldDofHandler(P.id).getEntityDofMap()->getVertexDofs(static_cast<GlobalIndex>(v))) {
+                pin.push_back(p_offset + d);
+            }
+        }
+    }
+    for (GlobalIndex e = 0; e < entities->numEdges(); ++e) {
+        if (e >= static_cast<GlobalIndex>(local.n_faces())) continue;
+        const auto face = local.face_vertices(static_cast<svmp::index_t>(e));
+        if (on_one_side(std::vector<svmp::index_t>(face.begin(), face.end()))) {
+            for (const auto d : entities->getEdgeDofs(e)) walls.push_back(u_offset + d);
+        }
+    }
+    sys.addConstraint(std::make_unique<constraints::DirichletBC>(std::move(walls), 0.0));
+    sys.addConstraint(std::make_unique<constraints::DirichletBC>(std::move(pin), 0.0));
+    sys.setup(setup);
+    long long constrained = 0;
+    for (const auto row : sys.dofHandler().getPartition().locallyOwned().toVector()) {
+        if (sys.constraints().isConstrained(row)) ++constrained;
+    }
+    out.constrained = partitioned ? sumOverRanks(constrained) : constrained;
+    if (partitioned) out.misplaced_edge_dofs = sumOverRanks(out.misplaced_edge_dofs);
+
+    const auto n = sys.dofHandler().getNumDofs();
+    auto factory = makeFactory(sys, partitioned, "op");
+    auto linear = factory->createLinearSolver(directSolve());
+    constexpr double t0 = 0.1;
+    constexpr double dt = 1e-2;
+    auto history = ts::TimeHistory::allocate(*factory, n);
+    history.u().zero();
+    history.setTime(t0);
+    sys.updateConstraints(t0, dt);
+    sys.constraints().distribute(history.u());
+    history.u().updateGhosts();
+    for (int k = 1; k <= history.historyDepth(); ++k) history.uPrevK(k).copyFrom(history.u());
+    history.primeDtHistory(dt);
+    try {
+        out.report = ts::initializeOverlappingFields(sys, *factory, *linear, history, {.time = t0});
+        out.ok = true;
+        if (history.hasUDotState()) out.rate_norm = static_cast<double>(history.uDot().norm());
+    } catch (const std::exception& e) {
+        out.message = e.what();
+    }
+    return out;
+}
+
+/// The probe gains, the decisions, the start rate and the floors agree.
+void expectSameEdgeStart(const EdgeStart& a, const EdgeStart& b, const std::string& label)
+{
+    ASSERT_TRUE(a.ok) << label << ": " << a.message;
+    ASSERT_TRUE(b.ok) << label << ": " << b.message;
+    EXPECT_EQ(a.misplaced_edge_dofs, 0) << label << ": edge DOFs off the mesh face of their id";
+    EXPECT_EQ(a.constrained, b.constrained) << label;
+    const auto rel = [](double x, double y) { return std::abs(x - y) / std::max({std::abs(x), std::abs(y), 1e-300}); };
+    const double ratio_a = a.report.rate_roundoff / a.report.residual_roundoff;
+    const double ratio_b = b.report.rate_roundoff / b.report.residual_roundoff;
+    if (worldRank() == 0) {
+        std::cout << std::setprecision(17) << label << " ranks=" << worldSize() << " constrained=" << a.constrained
+                  << " iterations=" << a.report.projection_iterations << '/' << a.report.split_iterations
+                  << " gain_ratio=" << ratio_a << " vs " << ratio_b << " (rel " << std::setprecision(3)
+                  << rel(ratio_a, ratio_b) << ") residual_roundoff rel " << rel(a.report.residual_roundoff, b.report.residual_roundoff)
+                  << " rate_roundoff rel " << rel(a.report.rate_roundoff, b.report.rate_roundoff) << std::setprecision(17)
+                  << " rate_norm=" << a.rate_norm << " vs " << b.rate_norm << '\n';
+    }
+    EXPECT_GT(a.report.residual_roundoff, 0.0) << label;
+    EXPECT_LE(rel(ratio_a, ratio_b), 1e-10) << label << ": probe gains";
+    EXPECT_EQ(a.report.projection_iterations, b.report.projection_iterations) << label;
+    EXPECT_EQ(a.report.split_iterations, b.report.split_iterations) << label;
+    EXPECT_LE(rel(a.rate_norm, b.rate_norm), 1e-10) << label << ": start rate";
+    EXPECT_LE(rel(a.report.residual_roundoff, b.report.residual_roundoff), 1e-10) << label << ": residual floor";
+    EXPECT_LE(rel(a.report.rate_roundoff, b.report.rate_roundoff), 1e-10) << label << ": rate floor";
+}
+
+TEST(CellLocalFieldDistributedLayoutMPI, EdgeDofStartDoesNotDependOnTheRankCount)
+{
+    for (const auto& grid : {squareTri3(4), squareQuad4(4)}) {
+        const std::string label = grid.type == ElementType::Triangle3 ? "Tri3 P2 start" : "Quad4 Q2 start";
+        const auto serial = runEdgeStart(grid, /*partitioned=*/false, setupOptions(false));
+        auto plain = setupOptions(false);
+        plain.dof_options.enable_spatial_locality_ordering = false;
+        expectSameEdgeStart(runEdgeStart(grid, false, plain), serial, label + " (numbering)");
+        expectSameEdgeStart(runEdgeStart(grid, true, setupOptions(true)), serial, label + " (partitioned)");
     }
 }
 
