@@ -12,12 +12,24 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace application::core {
 namespace {
@@ -27,7 +39,8 @@ namespace fs = std::filesystem;
 using Words = std::vector<std::uint64_t>;
 using View = std::span<const std::uint64_t>;
 using Comm = systems::CollectiveCommunicator;
-constexpr std::uint64_t magic = 0x53564d5046525331ull; // SVMPFRS1
+constexpr std::uint64_t first_format = 0x53564d5046525331ull; // SVMPFRS1
+constexpr std::uint64_t current_format = 0x53564d5046525332ull; // SVMPFRS2
 
 template <class F>
 void collective(const Comm& comm, const char* operation, F&& work)
@@ -96,10 +109,16 @@ void validate(const PlanarMaterialRestart& s)
             throw std::invalid_argument("invalid time-series entry in material restart");
 }
 
-Words encode(const PlanarMaterialRestart& s)
+fs::path relativeTo(const fs::path& absolute_path, const fs::path& directory)
+{
+    const auto relative = absolute_path.lexically_normal().lexically_relative(directory.lexically_normal());
+    return relative.empty() ? absolute_path : relative;
+}
+
+Words encode(const PlanarMaterialRestart& s, const fs::path& prefix)
 {
     validate(s);
-    Words w{magic, s.scheme, bits(s.spectral_radius), bits(s.density), bits(s.map_elapsed), bits(s.next_dt),
+    Words w{current_format, s.scheme, bits(s.spectral_radius), bits(s.density), bits(s.map_elapsed), bits(s.next_dt),
             static_cast<std::uint64_t>(s.accepted_step), s.maintenance_sequence, s.energy_sequence,
             s.energy_history_contiguous};
     for (const auto* block : {&s.geometry, &s.history, &s.background}) append(w, *block);
@@ -108,6 +127,8 @@ Words encode(const PlanarMaterialRestart& s)
         append(w, key);
         w.push_back(bits(volume));
     }
+    append(w, s.output_directory ? relativeTo(fs::absolute(*s.output_directory), fs::absolute(prefix).parent_path()).generic_string()
+                                 : std::string{});
     w.push_back(s.outputs.size());
     for (const auto& output : s.outputs) {
         w.push_back(bits(output.time));
@@ -118,12 +139,13 @@ Words encode(const PlanarMaterialRestart& s)
     return w;
 }
 
-PlanarMaterialRestart decode(View w)
+PlanarMaterialRestart decode(View w, const fs::path& prefix)
 {
     if (w.size() < 16 || w.back() != systems::planarMaterialWordDigest(w.first(w.size() - 1)))
         throw std::invalid_argument("corrupt or incomplete material restart file");
     w = w.first(w.size() - 1);
-    if (take(w) != magic) throw std::invalid_argument("unrecognized material restart format");
+    const auto format = take(w);
+    if (format != first_format && format != current_format) throw std::invalid_argument("unrecognized material restart format");
     PlanarMaterialRestart s;
     s.scheme = take(w);
     s.spectral_radius = number(take(w));
@@ -147,6 +169,10 @@ PlanarMaterialRestart decode(View w)
         const auto key = takeString(w);
         if (!s.initial_wet_volume.emplace(key, number(take(w))).second)
             throw std::invalid_argument("duplicate initial wet volume in material restart");
+    }
+    if (format == current_format) {
+        const auto directory = takeString(w);
+        if (!directory.empty()) s.output_directory = (fs::absolute(prefix).parent_path() / directory).lexically_normal();
     }
     const auto outputs = take(w);
     for (std::uint64_t i = 0; i < outputs; ++i) {
@@ -185,10 +211,59 @@ Words readFile(const fs::path& path)
     return words;
 }
 
+#ifndef _WIN32
+void syncPath(const fs::path& path, bool directory)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | (directory ? O_DIRECTORY : 0));
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), path.string());
+    int result;
+    do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
+    const int sync_error = errno;
+    const int closed = ::close(fd);
+    if (result < 0) throw std::system_error(sync_error, std::generic_category(), path.string());
+    if (closed < 0) throw std::system_error(errno, std::generic_category(), path.string());
+}
+#endif
+
+void syncFile(const fs::path& path)
+{
+#ifdef _WIN32
+    const auto handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) throw std::system_error(GetLastError(), std::system_category(), path.string());
+    const bool flushed = FlushFileBuffers(handle);
+    const auto error = GetLastError();
+    CloseHandle(handle);
+    if (!flushed) throw std::system_error(error, std::system_category(), path.string());
+#else
+    syncPath(path, false);
+#endif
+}
+
+void publishName(const fs::path& temporary, const fs::path& final)
+{
+#ifdef _WIN32
+    if (!MoveFileExW(temporary.c_str(), final.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw std::system_error(GetLastError(), std::system_category(), final.string());
+#else
+    fs::rename(temporary, final);
+#endif
+}
+
+void createRestartDirectory(const fs::path& directory)
+{
+    if (directory.empty() || fs::is_directory(directory)) return;
+    createRestartDirectory(directory.parent_path());
+    fs::create_directory(directory);
+#ifndef _WIN32
+    syncPath(fs::absolute(directory).parent_path(), true);
+#endif
+}
+
 void publish(const fs::path& prefix, bool overwrite, int step, Words words)
 {
     if (prefix.filename().empty()) throw std::invalid_argument("material restart requires a filename prefix");
-    if (!prefix.parent_path().empty()) fs::create_directories(prefix.parent_path());
+    createRestartDirectory(prefix.parent_path());
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     fs::path tmp;
     for (std::size_t attempt = 0; ; ++attempt) {
@@ -205,16 +280,23 @@ void publish(const fs::path& prefix, bool overwrite, int step, Words words)
     stream.exceptions(std::ios::badbit | std::ios::failbit);
     stream.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 8));
     stream.close();
+    syncFile(data);
     if (!overwrite) {
         std::ostringstream suffix;
         suffix << '_' << std::setfill('0') << std::setw(3) << step << ".bin";
         const auto numbered = tmp / "numbered";
         std::error_code ec;
         fs::create_hard_link(data, numbered, ec);
-        if (ec) fs::copy_file(data, numbered);
-        fs::rename(numbered, prefix.string() + suffix.str());
+        if (ec) {
+            fs::copy_file(data, numbered);
+            syncFile(numbered);
+        }
+        publishName(numbered, prefix.string() + suffix.str());
     }
-    fs::rename(data, prefix.string() + "_last.bin");
+    publishName(data, prefix.string() + "_last.bin");
+#ifndef _WIN32
+    syncPath(fs::absolute(prefix).parent_path(), true);
+#endif
 }
 
 struct BackgroundVertices {
@@ -273,7 +355,7 @@ void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwr
                                const PlanarMaterialRestart& state, const Comm& comm)
 {
     collective(comm, "publish accepted material restart file", [&] {
-        if (comm.rank() == 0) publish(prefix, overwrite, state.accepted_step, encode(state));
+        if (comm.rank() == 0) publish(prefix, overwrite, state.accepted_step, encode(state, prefix));
     });
 }
 
@@ -285,8 +367,31 @@ PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& pre
     });
     const auto words = systems::collectiveGatherWords(root, comm, "distribute accepted material restart");
     PlanarMaterialRestart state;
-    collective(comm, "decode accepted material restart", [&] { state = decode(words); });
+    collective(comm, "decode accepted material restart", [&] { state = decode(words, prefix); });
     return state;
+}
+
+std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection& collection, const PlanarMaterialRestart& state,
+                                           const Comm& comm)
+{
+    std::size_t missing = 0;
+    collective(comm, "restore material output references", [&] {
+        if (comm.rank() != 0) return;
+        const auto destination = fs::absolute(collection.pvd_path).parent_path();
+        const auto origin = state.output_directory.value_or(destination);
+        collection.entries.clear();
+        for (auto entry : state.outputs) {
+            auto source = origin / entry.file;
+            if (!fs::is_regular_file(source)) source = destination / entry.file;
+            if (!fs::is_regular_file(source)) {
+                ++missing;
+                continue;
+            }
+            entry.file = relativeTo(source, destination).generic_string();
+            collection.entries.push_back(std::move(entry));
+        }
+    });
+    return missing;
 }
 
 std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponents& sim, FieldId phi)

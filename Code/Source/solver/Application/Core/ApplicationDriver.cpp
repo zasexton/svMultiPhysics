@@ -7303,7 +7303,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   const auto restart_interval = restart_options.increment_in_saving_restart_files.value();
   if (carried_flow && restart_interval < 0)
     throw std::invalid_argument("A carried material restart interval must be nonnegative");
-  const std::filesystem::path restart_prefix = restart_options.restart_file_name.value();
+  const std::filesystem::path restart_directory =
+      restart_options.save_results_in_folder.defined() ? restart_options.save_results_in_folder.value() : "";
+  const auto restart_prefix = restart_directory / restart_options.restart_file_name.value();
   std::optional<PlanarMaterialRestart> restart;
   if (continuing)
     restart = readPlanarMaterialRestart(restart_prefix, material_comm);
@@ -7706,7 +7708,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     sim.backend = std::move(solvers.backend);
     sim.linear_solver = std::move(solvers.linear_solver);
     initial_wet_volume_by_key = restart->initial_wet_volume;
-    if (pvd) pvd->entries = restart->outputs;
+    if (pvd) {
+      const auto missing = restoreMaterialOutputCollection(*pvd, *restart, material_comm);
+      if (missing)
+        oopCout() << "[svMultiPhysics::Application] " << missing
+                  << " previous VTK outputs are unavailable for the resumed PVD collection." << std::endl;
+    }
   } else if (initializeDiscreteStaticCapillaryEquilibrium(
           sim,
           params,
@@ -10284,7 +10291,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       const auto save = [&](const svmp::FE::interfaces::PlanarMaterialCut& cut,
                             const svmp::FE::dofs::PlanarMaterialP1Layout& layout, double map_elapsed, double next_dt) {
         const auto& history = *sim.time_history;
-        if (restart_interval == 0 || history.stepIndex() % restart_interval != 0) return;
+        const auto time_tolerance = 1000 * std::numeric_limits<double>::epsilon() *
+            std::max({1., std::abs(opts.t_end), std::abs(opts.t0), opts.max_steps * opts.dt});
+        if (restart_interval == 0 || (history.stepIndex() % restart_interval != 0 &&
+                                     history.time() + time_tolerance < opts.t_end)) return;
         const svmp::FE::assembly::MeshAccess mesh(*sim.primary_mesh);
         PlanarMaterialRestart accepted;
         accepted.scheme = static_cast<std::uint64_t>(opts.scheme);
@@ -10301,7 +10311,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         accepted.maintenance_sequence = level_set_maintenance_transaction_sequence;
         accepted.energy_sequence = energy.free_surface_energy_transaction_sequence;
         accepted.energy_history_contiguous = energy.free_surface_energy_history_contiguous;
-        if (pvd && material_comm.rank() == 0) accepted.outputs = pvd->entries;
+        if (pvd && material_comm.rank() == 0) {
+          accepted.outputs = pvd->entries;
+          accepted.output_directory = pvd->pvd_path.has_parent_path() ? pvd->pvd_path.parent_path() : std::filesystem::path{"."};
+        }
         writePlanarMaterialRestart(restart_prefix, restart_options.overwrite_restart_file.value(), accepted, material_comm);
       };
       energy.recordInitialBaseline(*sim.time_history);

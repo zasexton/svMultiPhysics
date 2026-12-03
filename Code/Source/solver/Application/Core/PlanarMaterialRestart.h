@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@ struct PlanarMaterialRestart {
   std::map<std::string, double> initial_wet_volume;
   std::uint64_t maintenance_sequence{}, energy_sequence{};
   bool energy_history_contiguous{};
+  std::optional<std::filesystem::path> output_directory;
   std::vector<VtkTimeSeriesCollection::Entry> outputs;
 };
 
@@ -38,6 +40,8 @@ struct PlanarMaterialRestart {
 void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwrite,
     const PlanarMaterialRestart&, const svmp::FE::systems::CollectiveCommunicator&);
 PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& prefix,
+    const svmp::FE::systems::CollectiveCommunicator&);
+std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection&, const PlanarMaterialRestart&,
     const svmp::FE::systems::CollectiveCommunicator&);
 
 /// Preserve both the prescribed P1 field and all vertex output components.

@@ -1882,7 +1882,8 @@ void SimulationBuilder::allocateHistory()
 
   auto history = svmp::FE::timestepping::TimeHistory::allocate(*components_.backend, ndofs, history_depth,
                                                                /*allocate_second_order_state=*/false);
-  history.setTime(0.0);
+  const auto& start_time = params_.general_simulation_parameters.start_time;
+  history.setTime(start_time.defined() ? start_time.value() : 0.0);
   double dt = params_.general_simulation_parameters.time_step_size.value();
   if (!(dt > 0.0)) {
     dt = 1.0;

@@ -1778,7 +1778,8 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
     << R"xml(</Continue_previous_simulation><Restart_file_name>)xml" << restart_prefix << R"xml(</Restart_file_name>
 <Number_of_spatial_dimensions>2</Number_of_spatial_dimensions><Searched_file_name_to_trigger_stop>STOP_SIM</Searched_file_name_to_trigger_stop>
 <Combine_time_series>true</Combine_time_series><Name_prefix_of_saved_VTK_files>result</Name_prefix_of_saved_VTK_files>
-<Start_saving_after_time_step>1</Start_saving_after_time_step><Increment_in_saving_restart_files>)xml" << (restart ? 1 : 10000) << R"xml(</Increment_in_saving_restart_files>
+<Start_time>)xml" << (restart && !driven ? .01 : 0.) << R"xml(</Start_time>
+<Start_saving_after_time_step>1</Start_saving_after_time_step><Increment_in_saving_restart_files>)xml" << (restart ? (driven ? 1 : 3) : 10000) << R"xml(</Increment_in_saving_restart_files>
 <Convert_BIN_to_VTK_format>0</Convert_BIN_to_VTK_format><Verbose>0</Verbose><Warning>0</Warning><Debug>0</Debug>
 <Number_of_time_steps>)xml" << steps << R"xml(</Number_of_time_steps><Time_step_size>0.002</Time_step_size>
 <Transient_time_integration_scheme>)xml" << scheme << R"xml(</Transient_time_integration_scheme>
@@ -1805,12 +1806,13 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
   };
   if (restart) {
     ASSERT_NO_THROW(run(1, false, "results", "state"));
-    ASSERT_TRUE(fs::exists(temp / "state_last.bin"));
-    ASSERT_TRUE(fs::exists(temp / "state_001.bin"));
+    const auto initial_output = temp / "results";
+    ASSERT_TRUE(fs::exists(initial_output / "state_last.bin"));
+    ASSERT_TRUE(fs::exists(initial_output / "state_001.bin"));
     if (!driven) {
       if (root) {
-        fs::copy_file(temp / "state_last.bin", temp / "damaged_last.bin");
-        std::fstream file(temp / "damaged_last.bin", std::ios::in | std::ios::out | std::ios::binary);
+        fs::copy_file(initial_output / "state_last.bin", initial_output / "damaged_last.bin");
+        std::fstream file(initial_output / "damaged_last.bin", std::ios::in | std::ios::out | std::ios::binary);
         char first{};
         file.read(&first, 1);
         first ^= 1;
@@ -1825,22 +1827,41 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
                   std::string_view::npos) << error.what();
       }
     }
-    ASSERT_NO_THROW(run(2, true, "results", "state"));
+    const auto resumed_folder = driven ? "results" : "continued";
+    ASSERT_NO_THROW(run(2, true, resumed_folder, driven ? "state" : "../results/state"));
+    ASSERT_TRUE(fs::exists(initial_output / "state_002.bin"));
     ASSERT_NO_THROW(run(2, false, "continuous", "reference"));
     if (!root) return;
-    const auto pvd = temp / "results/result.pvd";
+    const auto results = temp / resumed_folder;
+    const auto pvd = results / "result.pvd";
     for (const auto& entry : {"result_001_material", "result_002_material"})
       EXPECT_TRUE(fileContains(pvd, entry));
+    if (!driven) {
+      tinyxml2::XMLDocument series;
+      ASSERT_EQ(series.LoadFile(pvd.string().c_str()), tinyxml2::XML_SUCCESS);
+      const auto* collection = series.RootElement()->FirstChildElement("Collection");
+      ASSERT_NE(collection, nullptr);
+      std::vector<double> frame_times;
+      for (const auto* frame = collection->FirstChildElement("DataSet"); frame; frame = frame->NextSiblingElement("DataSet")) {
+        ASSERT_NE(frame->Attribute("file"), nullptr);
+        EXPECT_TRUE(fs::is_regular_file(results / frame->Attribute("file"))) << frame->Attribute("file");
+        const auto time = frame->DoubleAttribute("timestep");
+        if (frame_times.empty() || frame_times.back() != time) frame_times.push_back(time);
+      }
+      ASSERT_EQ(frame_times.size(), 2u);
+      EXPECT_NEAR(frame_times[0], .012, 1.e-14);
+      EXPECT_NEAR(frame_times[1], .014, 1.e-14);
+    }
     double max_speed = 0;
     for (int rank = 0; rank < comm.size(); ++rank) {
       const auto suffix = (comm.is_parallel() ? "_p" + std::to_string(rank) : std::string{}) + ".vtu";
       const auto name = "result_002_material" + suffix;
       if (fileContains(temp / "continuous" / name, "NumberOfCells=\"0\"")) {
-        EXPECT_TRUE(fileContains(temp / "results" / name, "NumberOfCells=\"0\""));
+        EXPECT_TRUE(fileContains(results / name, "NumberOfCells=\"0\""));
         continue;
       }
       const auto control = svmp::MeshBase::load({.format="vtu", .path=(temp / "continuous" / name).string()});
-      const auto resumed = svmp::MeshBase::load({.format="vtu", .path=(temp / "results" / name).string()});
+      const auto resumed = svmp::MeshBase::load({.format="vtu", .path=(results / name).string()});
       ASSERT_EQ(control.X_ref().size(), resumed.X_ref().size());
       for (std::size_t i = 0; i < control.X_ref().size(); ++i)
         EXPECT_NEAR(resumed.X_ref()[i], control.X_ref()[i], 1.e-14);
