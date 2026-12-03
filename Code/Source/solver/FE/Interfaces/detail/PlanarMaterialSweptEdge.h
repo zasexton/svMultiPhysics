@@ -16,10 +16,25 @@ struct PlanarMaterialSweptEdge {
     Real elevation;
     std::array<PlanarVertexPath, 2> vertices;
     std::array<Real, 4> bounds;
+    std::uint64_t edge_id{};
 };
 
 void appendPlanarMaterialSweptEdges(const PlanarMaterialTriangle& triangle, Real elapsed,
                                      std::vector<PlanarMaterialSweptEdge>& edges);
+
+struct PlanarContactSpan {
+    std::array<PlanarMaterialSourceId, 2> sources; // current leg only
+    std::array<std::uint64_t, 2> edges;
+    Real elevation;
+    std::array<ExactPlanarPoint, 2> location;
+    // For each incoming edge, the material coordinates of the two span
+    // endpoints at physical step start, including a GA continuation's pullback.
+    std::array<std::array<ExactPlanarPoint, 2>, 2> departure;
+};
+struct PlanarMaterialContactEvidence {
+    std::vector<PlanarContactSpan> spans;
+    [[nodiscard]] std::optional<std::size_t> firstUnsupportedSpan(const std::vector<bool>& joined) const;
+};
 
 struct SweptContactFinding {
     PlanarMaterialContact event;
@@ -29,6 +44,8 @@ struct SweptContactFinding {
     std::array<boost::multiprecision::cpp_rational, 2> isolation;
     // For exact native clocks, the common point or both endpoints of the span.
     std::vector<ExactPlanarPoint> geometry;
+    // A point incidence stores its one material point twice on each side.
+    std::optional<PlanarContactSpan> material;
 };
 
 void appendSweptContact(std::vector<std::uint64_t>& words, const SweptContactFinding&);

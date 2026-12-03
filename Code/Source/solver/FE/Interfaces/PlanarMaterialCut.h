@@ -20,7 +20,7 @@
 namespace svmp::FE::interfaces
 {
 
-namespace detail { struct PlanarMaterialCutBuilder; }
+namespace detail { struct PlanarMaterialCutBuilder; struct PlanarMaterialContactEvidence; }
 
 using PlanarTriangleCoordinates = std::array<std::array<Real, 3>, 3>;
 
@@ -47,6 +47,10 @@ struct PlanarMaterialContact {
     bool positive_span, at_leg_end;
     std::array<PlanarMaterialSourceId, 2> sources;
     std::array<Real, 4> bounds; // common swept xy bounding box
+    std::shared_ptr<const detail::PlanarMaterialContactEvidence> evidence;
+    /// Compare all localized spans in physical and original material coordinates,
+    /// independently of which GA leg, source parent or subdivision emitted them.
+    [[nodiscard]] bool sameMaterialEvent(const PlanarMaterialContact& other) const;
 };
 
 /// One affine trajectory of a material triangle. The three arrays use the

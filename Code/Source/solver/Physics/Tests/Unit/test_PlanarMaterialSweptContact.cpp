@@ -168,8 +168,21 @@ void firstContact(double dt, Encounter options = {})
     opts.dt = opts.t_end = dt;
     opts.max_steps = 1;
     opts.scheme = ts::SchemeKind::GeneralizedAlpha;
-    if (adaptive) opts.step_controller = std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
-        .min_dt = dt/8, .max_dt = dt, .max_retries = 3, .increase_factor = 1.});
+    struct ObservedController final : ts::StepController {
+        explicit ObservedController(double proposed) : policy(ts::SimpleStepControllerOptions{
+            .min_dt=proposed/8, .max_dt=proposed, .max_retries=3, .increase_factor=1.}) {}
+        ts::SimpleStepController policy;
+        std::vector<std::pair<double,ts::StepRejectReason>> rejected;
+        int maxRetries() const noexcept override { return policy.maxRetries(); }
+        ts::StepDecision onAccepted(const ts::StepAttemptInfo& info) override { return policy.onAccepted(info); }
+        ts::StepDecision onRejected(const ts::StepAttemptInfo& info, ts::StepRejectReason reason) override
+        {
+            rejected.emplace_back(info.dt,reason);
+            return policy.onRejected(info,reason);
+        }
+    };
+    auto controller = std::make_shared<ObservedController>(dt);
+    if (adaptive) opts.step_controller = controller;
     opts.generalized_alpha_rho_inf = 1.;
     opts.newton.abs_tolerance = 1e-11;
     opts.newton.rel_tolerance = 1e-10;
@@ -194,7 +207,16 @@ void firstContact(double dt, Encounter options = {})
             EXPECT_EQ(history.time(),0.);
             EXPECT_EQ(accepted_steps,0);
             EXPECT_EQ(service->captureMaterialSource("swept"),accepted);
+            EXPECT_EQ(system.cutIntegrationContext(),prior_context);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.u(),comm),initial);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev(),comm),initial);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uPrev2(),comm),initial);
+            EXPECT_EQ(F::systems::captureFeOrderedVectorCollectively(history.uDot(),comm),zero);
+            EXPECT_NE(result.message.find("corrected endpoint"),std::string::npos) << result.message;
         } else {
+            ASSERT_EQ(controller->rejected.size(),1u);
+            EXPECT_EQ(controller->rejected.front().first,.25);
+            EXPECT_EQ(controller->rejected.front().second,ts::StepRejectReason::CutTopologyChanged);
             EXPECT_EQ(history.time(),.125);
             EXPECT_EQ(accepted_steps,1);
         }
@@ -329,7 +351,10 @@ void firstContact(double dt, Encounter options = {})
                 if (tiny_remainder && !report.success) {
                     EXPECT_EQ(h.time(),accepted_time);
                     EXPECT_EQ(h.stepIndex(),1);
-                    EXPECT_FALSE(report.message.empty());
+                    EXPECT_EQ(report.steps_taken,0);
+                    EXPECT_EQ(report.final_time,accepted_time);
+                    EXPECT_NE(report.message.find("unresolved native flow clock"),std::string::npos) << report.message;
+                    EXPECT_TRUE(packets.first.empty() && packets.second.empty());
                     return packets;
                 }
                 EXPECT_TRUE(report.success) << report.message;

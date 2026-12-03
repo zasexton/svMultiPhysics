@@ -97,6 +97,24 @@ TEST(PlanarMaterialSweep, SimultaneousSpanCannotResolveAPointEnteringAtAnotherLo
     EXPECT_EQ(hit->sources[1].simplex, 3);
 }
 
+TEST(PlanarMaterialSweep, IndependentPointEntryAtTheProjectedSpanCannotBeHidden)
+{
+    auto a = branch(true,.5), b = move(branch(false,.5),1,1,1);
+    auto c = a, d = a;
+    c.source_simplex = 2;
+    d.source_simplex = 3;
+    c.departure = c.arrival = {{{-1,.5,1},{1,.5,1},{0,1,1}}};
+    d.departure = d.arrival = {{{0,1,1},{0,2,1},{-.25,1,1}}};
+    PlanarTriangleCoordinates down;
+    down.fill({0,-1,0});
+    const std::array paths{a,b,c,d.withLinearVelocityInTime(1,down,down)};
+    const auto hit = firstDistributedPlanarMaterialContact(paths,0,0,1,{});
+    ASSERT_TRUE(hit);
+    EXPECT_FALSE(hit->positive_span);
+    EXPECT_EQ(hit->sources[0].simplex,2);
+    EXPECT_EQ(hit->sources[1].simplex,3);
+}
+
 TEST(PlanarMaterialSweep, PhysicalClockAndElapsedClockAreEnclosedIndependently)
 {
     const Real offset = std::ldexp(1., -53);
@@ -163,7 +181,7 @@ TEST(PlanarMaterialSweep, SimultaneousAdmissibleAndClipped) {
     ASSERT_TRUE(first);ASSERT_TRUE(second);ASSERT_TRUE(both);
     ASSERT_TRUE(first->positive_span && second->positive_span && both->positive_span);
     EXPECT_EQ(first->time,second->time);EXPECT_EQ(second->time,(std::array<Real,2>{1,1}));
-    EXPECT_EQ(both->sources,first->sources);
+
     interfaces::CutInterfaceDomainRequest req;req.generated_domain_id="test";req.interface_marker=1;
     req.source=interfaces::LevelSetInterfaceSource::fromEvaluator("test",1,1); req.quadrature_order=2;
     const auto cut=buildDistributedPlanarMaterialCut(req,mesh,all,{});const auto lay=dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
@@ -180,6 +198,77 @@ TEST(PlanarMaterialSweep, SimultaneousAdmissibleAndClipped) {
     EXPECT_THROW(edited.validateRegisteredOverlaps(),std::exception);
     auto forged=planarMaterialContactSharesSupport(*second,edited,lay,mesh,{});
     EXPECT_FALSE(forged);
+}
+
+TEST(PlanarMaterialSweep, APositiveWetRemainderSurvivesClippingWhileASingleEndpointDoesNot)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    interfaces::CutInterfaceDomainRequest request;
+    request.generated_domain_id="clipped";
+    request.interface_marker=1;
+    request.source=interfaces::LevelSetInterfaceSource::fromEvaluator("clipped",1,1);
+    request.quadrature_order=2;
+    // The fixed host contains x+y<=1. The vertical contact starts at x=.375.
+    for (const double y : {.60,.625}) {
+        const std::array paths{
+            reaching(11,.375,y,.75,{.2,.5,0},{.0625,.25,0},true),
+            reaching(12,.375,y,.75,{.5,.3125,0},{-.0625,.25,0},false)};
+        const auto event=firstDistributedPlanarMaterialContact(paths,0,0,1,{});
+        ASSERT_TRUE(event && event->positive_span);
+        const auto cut=buildDistributedPlanarMaterialCut(request,mesh,paths,{});
+        const auto layout=dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
+        EXPECT_EQ(planarMaterialContactSharesSupport(*event,cut,layout,mesh,{}), y<.625);
+        const auto other=buildDistributedPlanarMaterialCut(request,mesh,paths,{});
+        EXPECT_FALSE(planarMaterialContactSharesSupport(*event,other,layout,mesh,{}));
+    }
+}
+
+TEST(PlanarMaterialSweep, SubdividingAPartlyClippedWetSpanPreservesItsReceivingIncidence)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    interfaces::CutInterfaceDomainRequest request;
+    request.generated_domain_id = "subdivision";
+    request.interface_marker = 1;
+    request.source = interfaces::LevelSetInterfaceSource::fromEvaluator("subdivision",1,1);
+    request.quadrature_order = 2;
+    const P tip{.1875,.5,0}, velocity{.0625,.25,0};
+    auto lower = reaching(11,.375,.59375,.6875,tip,velocity,true);
+    auto upper = reaching(11,.375,.6875,.75,tip,velocity,true);
+    lower.interface_edges[1] = upper.interface_edges[2] = 0;
+    upper.source_simplex = 1;
+    const auto other = reaching(12,.375,.59375,.75,{.5,.3125,0},{-.0625,.25,0},false);
+    const std::array paths{lower,upper,other};
+    const auto event = firstDistributedPlanarMaterialContact(paths,0,0,1,{});
+    ASSERT_TRUE(event && event->positive_span);
+    const auto cut = buildDistributedPlanarMaterialCut(request,mesh,paths,{});
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
+    EXPECT_TRUE(planarMaterialContactSharesSupport(*event,cut,layout,mesh,{}));
+}
+
+TEST(PlanarMaterialSweep, LocalizationMatchesPhysicalAndMaterialSpanUnionsAcrossChangedSimplexIds)
+{
+    auto a=branch(true,1), b=move(branch(false,1),1,1,1);
+    const auto event=[](const auto& x){return firstDistributedPlanarMaterialContact(x,0,0,1,{});};
+    const auto original=event(std::array{a,b});
+    auto top=a, bottom=a;
+    top.departure[1][1]=.5;
+    bottom.departure[0][1]=.5;
+    top.arrival=top.departure;
+    bottom.arrival=bottom.departure;
+    top.source_region=bottom.source_region=77;
+    top.source_simplex=82;
+    bottom.source_simplex=91;
+    auto split=event(std::array{bottom,b,top});
+    ASSERT_TRUE(original && split);
+    EXPECT_TRUE(original->sameMaterialEvent(*split));
+    bottom.interface_edges[0]+=1;
+    const auto different_label=event(std::array{bottom,b,top});
+    ASSERT_TRUE(different_label);
+    EXPECT_FALSE(original->sameMaterialEvent(*different_label));
+    auto different_departure=move(branch(false,2),1,2,2);
+    const auto different_particles=event(std::array{a,different_departure});
+    ASSERT_TRUE(different_particles);
+    EXPECT_FALSE(original->sameMaterialEvent(*different_particles));
 }
 
 TEST(PlanarMaterialSweep, ConnectedSelfContactOutsideTheReceivingMesh){

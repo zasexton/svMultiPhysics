@@ -34,11 +34,12 @@ namespace svmp::FE::systems
     const CollectiveCommunicator& comm,
     const std::function<GlobalIndex(GlobalIndex,std::uint64_t)>& component = {});
 
-/// Verify that positive-area portions of both contacting sources reach the
-/// same connected receiving support after clipping to the fixed background.
+/// Verify each simultaneous wet span on both incident, immutable clipped
+/// source polygons and matching receiving support. Optionally return a failing witness.
 [[nodiscard]] bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact& contact,
     const interfaces::PlanarMaterialCut& cut, const dofs::PlanarMaterialP1Layout& target_layout,
-    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm);
+    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
+    interfaces::PlanarMaterialContact* failure = nullptr);
 
 /// Initial stationary source charts for independent per-vertex updates. Every
 /// positive-length shared material edge has the same exact partition on both

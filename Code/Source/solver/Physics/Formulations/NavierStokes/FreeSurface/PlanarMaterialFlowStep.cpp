@@ -119,12 +119,31 @@ struct ScopedFlowLayout {
     }
 };
 
+std::string describeContact(const FE::interfaces::PlanarMaterialContact& event)
+{
+    std::ostringstream message;
+    message << std::setprecision(std::numeric_limits<Real>::max_digits10)
+            << (event.positive_span && event.time[0]==event.time[1] &&
+                event.step_elapsed[0]==event.step_elapsed[1] ? "shared material contact" : "unresolved material contact")
+            << " between " << event.sources[0].description() << " and " << event.sources[1].description()
+            << " at time [" << event.time[0] << ", " << event.time[1] << "], step duration ["
+            << event.step_elapsed[0] << ", " << event.step_elapsed[1] << "] in swept box ["
+            << event.bounds[0] << ", " << event.bounds[1] << ", " << event.bounds[2] << ", "
+            << event.bounds[3] << "]";
+    return message.str();
+}
+
+struct LocalizedContact {
+    FE::interfaces::PlanarMaterialContact event;
+    std::string description;
+};
+
 struct RunAttempt {
     HostLayout host;
     const ts::TimeLoopCallbacks& observers;
     std::shared_ptr<PhysicalAttempt> policy;
     int& next_observation_attempt;
-    const std::string* required_contact;
+    const LocalizedContact* required_contact;
     std::vector<PlanarMaterialFlowIntervalBalance>* balances;
 
     int startObservation(const ts::TimeHistory& history)
@@ -141,13 +160,15 @@ struct RejectedMaterialStep : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+struct RejectedMaterialClock : RejectedMaterialStep { using RejectedMaterialStep::RejectedMaterialStep; };
+
 // Only conflicts reported by materializing a trial image use the physical retry.
 struct RejectedMaterialImage : RejectedMaterialStep {
     using RejectedMaterialStep::RejectedMaterialStep;
     // A solved stage has already delivered its native start observation.
     std::optional<ts::NewtonReport> solved_stage;
     std::optional<FE::interfaces::PlanarMaterialContact> contact;
-    bool missed_localized_endpoint{};
+
 };
 
 PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
@@ -186,6 +207,18 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     if (!FE::systems::collectiveCanonicalWordsAgree(policy, comm, "material fluid step policy"))
         throw std::invalid_argument("ranks selected different material fluid step policies");
 
+    auto options = requested;
+    options.t0 = committed.time();
+    options.t_end = end_time;
+    options.max_steps = 1;
+    options.step_controller = run ? run->policy : nullptr;
+    const Real native_tolerance = options.clockTolerance();
+    if (start_time + native_tolerance >= end_time || end_time - start_time <= native_tolerance) {
+        std::ostringstream message;
+        message << std::setprecision(std::numeric_limits<Real>::max_digits10)
+                << "unresolved native flow clock from " << start_time << " to " << end_time;
+        throw RejectedMaterialClock(message.str());
+    }
     const auto source = geometry.captureMaterialSource(fluid->domain_id);
     std::optional<FE::interfaces::PlanarMaterialContact> endpoint_contact;
     const auto check_sweep = [&](std::span<const PlanarMaterialTriangle> trial, Real begin, Real end,
@@ -202,32 +235,22 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             endpoint_contact = event;
             return;
         }
-        std::ostringstream message;
-        message << std::setprecision(std::numeric_limits<Real>::max_digits10)
-                << (event->positive_span && event->time[0]==event->time[1] &&
-                    event->step_elapsed[0]==event->step_elapsed[1] ? "shared material contact" : "unresolved material contact")
-                << " between " << event->sources[0].description() << " and " << event->sources[1].description()
-                << " at time [" << event->time[0] << ", " << event->time[1] << "], step duration ["
-                << event->step_elapsed[0] << ", " << event->step_elapsed[1] << "] in swept box ["
-                << event->bounds[0] << ", " << event->bounds[1] << ", " << event->bounds[2] << ", "
-                << event->bounds[3] << "]";
-        RejectedMaterialImage rejection(message.str());
+        RejectedMaterialImage rejection(describeContact(*event));
         rejection.contact = event;
         throw rejection;
     };
     const auto verify_contact_support = [&](const PlanarMaterialCut& cut, const PlanarMaterialP1Layout& layout) {
-        if (!endpoint_contact || FE::systems::planarMaterialContactSharesSupport(*endpoint_contact,cut,layout,mesh,comm))
-            return;
+        if (!endpoint_contact) return;
+        FE::interfaces::PlanarMaterialContact failed;
+        if (FE::systems::planarMaterialContactSharesSupport(*endpoint_contact,cut,layout,mesh,comm,&failed)) return;
         std::ostringstream message;
         message << std::setprecision(std::numeric_limits<Real>::max_digits10)
-                << "unresolved material contact between " << endpoint_contact->sources[0].description() << " and "
-                << endpoint_contact->sources[1].description() << " at time " << end_time
-                << ": no common receiving support in [" << endpoint_contact->bounds[0] << ", "
-                << endpoint_contact->bounds[1] << ", " << endpoint_contact->bounds[2] << ", "
-                << endpoint_contact->bounds[3] << "]";
-        RejectedMaterialImage rejection(message.str());
-        rejection.missed_localized_endpoint = true;
-        throw rejection;
+                << "unresolved material contact between " << failed.sources[0].description() << " and "
+                << failed.sources[1].description() << " at time " << end_time
+                << ": no positive shared wet trace in [" << failed.bounds[0] << ", "
+                << failed.bounds[1] << ", " << failed.bounds[2] << ", "
+                << failed.bounds[3] << "]";
+        throw RejectedMaterialImage(message.str());
     };
     const auto stage_images = [&](const PlanarMaterialCut& from, std::span<const PlanarMaterialTriangle> trial,
                                   Real begin, Real end, const PlanarMaterialP1Layout& layout) {
@@ -261,11 +284,6 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     };
     auto initial_velocity = acceptedVelocities(images);
     auto trial_velocity = initial_velocity;
-    auto options = requested;
-    options.t0 = committed.time();
-    options.t_end = end_time;
-    options.max_steps = 1;
-    options.step_controller = run ? run->policy : nullptr;
     const auto make_solvers = [&] {
         PlanarMaterialFlowSolvers solvers;
         prepareCollectively(comm, "prepare native solver for regional field layout", [&] {
@@ -447,11 +465,16 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 }
                 try {
                     prepare_endpoint(pending);
-                    if (run && run->required_contact && !endpoint_contact) {
-                        RejectedMaterialImage miss("the recomputed physical endpoint did not realize " +
-                                                   *run->required_contact);
-                        miss.missed_localized_endpoint = true;
-                        throw miss;
+                    if (run && run->required_contact) {
+                        bool same=false;
+                        prepareCollectively(comm,"match the localized material span on the corrected endpoint",[&] {
+                            same=endpoint_contact && run->required_contact->event.sameMaterialEvent(*endpoint_contact);
+                        });
+                        if (!same) {
+                            auto message = "the corrected endpoint did not realize " + run->required_contact->description;
+                            if (endpoint_contact) message += ". The corrected event was " + describeContact(*endpoint_contact);
+                            throw RejectedMaterialImage(message);
+                        }
                     }
                 } catch (const RejectedMaterialImage& conflict) {
                     endpoint_conflict = conflict;
@@ -510,8 +533,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     report = ts::TimeLoop(options).run(transient, *solvers.factory, *solvers.linear, candidate, callbacks);
                 }
                 if (!report.success || report.steps_taken != 1)
-                    throw RejectedMaterialStep(report.message.empty() && report.steps_taken == 0
-                        ? "native flow clock could not advance over the physical interval" : report.message);
+                    throw RejectedMaterialStep(report.message);
             } catch (const RejectedMaterialStep&) {
                 if (!correction_requested) throw;
             }
@@ -683,16 +705,10 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         throw std::invalid_argument("ranks selected different physical carried flow schedules");
     const bool refresh_after_accept = FE::systems::collectiveAnyTrue(bool(observers.on_step_accepted), comm);
     const bool measure_components = FE::systems::collectiveAnyTrue(static_cast<bool>(on_component_balance), comm);
-    const Real time_tol = 1000 * std::numeric_limits<Real>::epsilon() *
-        std::max({1., std::abs(schedule.t_end), std::abs(schedule.t0), std::abs(schedule.t_end-schedule.t0),
-                  schedule.max_steps * schedule.dt});
+    const Real time_tol = schedule.clockTolerance();
     ts::TimeLoopReport report;
     Real next_dt = schedule.dt;
-    std::optional<std::string> last_localized_contact;
-    const auto reached_end = [&] {
-        return last_localized_contact ? committed.time() >= schedule.t_end
-                                      : committed.time() + time_tol >= schedule.t_end;
-    };
+    const auto reached_end = [&] { return committed.time() >= schedule.t_end; };
     while (!reached_end() && report.steps_taken < schedule.max_steps) {
         const int physical_step = committed.stepIndex();
         const auto retries = schedule.step_controller ? schedule.step_controller->maxRetries() : 0;
@@ -702,6 +718,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         // Observers open a transaction on each native solve, including a
         // correction at the same physical dt. The controller counts dt retries.
         int next_observation_attempt = 0;
+        std::optional<LocalizedContact> localized_contact;
         std::optional<Real> contact_dt;
         int controller_attempt = 0, localizations = 0;
         for (;;) {
@@ -723,7 +740,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             if (measure_components)
                 prepareCollectively(comm, "allocate accepted material interval balances", [&] { balances.reserve(2); });
             RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt,
-                           contact_dt ? &*last_localized_contact : nullptr,
+                           contact_dt ? &*localized_contact : nullptr,
                            measure_components ? &balances : nullptr};
             PlanarMaterialFlowStep step;
             std::optional<std::string> rejection;
@@ -757,8 +774,6 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 prepareCollectively(comm, "observe rejected material image", [&] {
                     if (observers.on_step_rejected) observers.on_step_rejected(committed, reason, newton);
                 });
-                if (conflict.missed_localized_endpoint)
-                    return {false, report.steps_taken, committed.time(), conflict.what()};
                 if (conflict.contact) {
                     const auto& e = *conflict.contact;
                     const Real localized = e.step_elapsed[0];
@@ -769,7 +784,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                             return {false, report.steps_taken, committed.time(),
                                     std::string("could not converge the physical contact clock: ") + conflict.what()};
                         retry_at_contact = localized;
-                        last_localized_contact = conflict.what();
+                        localized_contact = LocalizedContact{e,conflict.what()};
                     }
                 }
                 if (!retry_at_contact) {
@@ -778,10 +793,13 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                                         .nonlinear_converged=newton.converged, .newton=newton}, reason);
                     rejection = conflict.what();
                 }
+            } catch (const RejectedMaterialClock& clock) {
+                return {false, report.steps_taken, committed.time(), localized_contact
+                    ? localized_contact->description + ": " + clock.what() : clock.what()};
             } catch (const RejectedMaterialStep& e) {
                 if (!policy || !policy->reason) {
-                    if (last_localized_contact && (contact_dt || dt <= time_tol))
-                        return {false, report.steps_taken, committed.time(), *last_localized_contact + ": " + e.what()};
+                    if (localized_contact)
+                        return {false, report.steps_taken, committed.time(), localized_contact->description + ": " + e.what()};
                     throw;
                 }
                 rejection = e.what();
@@ -807,7 +825,10 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                     throw std::invalid_argument("invalid physical retry interval for carried flow");
                 if (observers.on_dt_updated) observers.on_dt_updated(dt, decision.next_dt, physical_step, attempt);
                 ++controller_attempt;
-                contact_dt.reset();
+                if (!contact_dt || decision.next_dt < *contact_dt) {
+                    contact_dt.reset();
+                    localized_contact.reset();
+                }
                 next_dt = decision.next_dt;
                 continue;
             }

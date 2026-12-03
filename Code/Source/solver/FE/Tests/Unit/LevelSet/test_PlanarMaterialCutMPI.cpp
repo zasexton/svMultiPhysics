@@ -10,6 +10,7 @@
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Interfaces/PlanarMaterialCut.h"
+#include "Dofs/PlanarMaterialP1Layout.h"
 #include "LevelSet/PlanarMaterialSignedDistance.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetGeometryService.h"
@@ -52,6 +53,44 @@ CutInterfaceDomainRequest materialRequest()
     r.generated_domain_id = "carried";
     r.quadrature_order = 2;
     return r;
+}
+
+TEST(PlanarMaterialCutMPI, ExactWetContactHasOppositeTracesAcrossTwoZeroHaloOwners)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size()!=2) GTEST_SKIP();
+    for (bool reverse : {false,true}) {
+        const auto mesh=twoTriangles(reverse,0);
+        assembly::MeshAccess access(*mesh);
+        std::vector<PlanarMaterialTriangle> owned;
+        access.forEachOwnedCell([&](GlobalIndex cell) {
+            std::vector<Point> nodes;
+            access.getCellCoordinates(cell,nodes);
+            const bool lower=std::find(nodes.begin(),nodes.end(),Point{0,0,0})!=nodes.end();
+            const Point a{.375,.625,0}, b{.625,.375,0};
+            PlanarMaterialTriangle t;
+            t.source_parent_global_id=access.getCellGlobalId(cell);
+            t.source_region=lower ? 11 : 21;
+            t.interface_edges={t.source_region,t.source_region+1,t.source_region+2};
+            t.departure=lower ? PlanarTriangleCoordinates{b,a,Point{.375,.375,0}}
+                              : PlanarTriangleCoordinates{a,b,Point{.625,.625,0}};
+            const Real speed=lower ? .03125 : -.03125;
+            for (unsigned j=0; j<3; ++j) {
+                auto& x=t.departure[j];
+                x[0]-=speed; x[1]-=speed;
+                t.source_coordinates[j]=lower ? x : Point{x[0]+x[1]-1,1-x[0],0};
+            }
+            t.arrival=t.departure;
+            PlanarTriangleCoordinates velocity;
+            velocity.fill({speed,speed,0});
+            owned.push_back(t.withLinearVelocityInTime(1,velocity,velocity));
+        });
+        const auto event=systems::firstDistributedPlanarMaterialContact(owned,0,0,1,comm);
+        ASSERT_TRUE(event && event->positive_span && event->at_leg_end);
+        const auto cut=systems::buildDistributedPlanarMaterialCut(materialRequest(),access,owned,comm);
+        const auto layout=dofs::buildPlanarMaterialP1Layout(cut,access,comm);
+        EXPECT_TRUE(systems::planarMaterialContactSharesSupport(*event,cut,layout,access,comm));
+    }
 }
 
 TEST(PlanarMaterialCutMPI, SnapshotCertifiesTheSameSubUlpSliverOnItsOwnerAndHalo)
