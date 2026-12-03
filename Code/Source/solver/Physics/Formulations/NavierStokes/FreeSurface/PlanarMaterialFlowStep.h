@@ -20,6 +20,7 @@ struct PlanarMaterialFlowStep {
     FE::timestepping::TimeHistory history;
     std::shared_ptr<const FE::interfaces::PlanarMaterialCut> material;
     std::shared_ptr<const FE::dofs::PlanarMaterialP1Layout> layout;
+    FE::Real map_elapsed{}; // duration of the map installed on the accepted endpoint
     int geometry_iterations{};
     FE::Real kinematic_defect{}; // dt times the maximum stage velocity mismatch
     FE::Real stage_position_correction{}; // largest correction in physical length
@@ -45,6 +46,8 @@ struct PlanarMaterialFlowStep {
     int max_geometry_iterations, FE::Real displacement_tolerance,
     const std::function<PlanarMaterialFlowSolvers()>& create_solvers,
     const std::function<void(const FE::timestepping::TimeHistory&)>& refresh_geometry,
-    const FE::timestepping::TimeLoopCallbacks& observers = {});
+    const FE::timestepping::TimeLoopCallbacks& observers = {},
+    const std::function<void(const FE::interfaces::PlanarMaterialCut&, const FE::dofs::PlanarMaterialP1Layout&,
+                             FE::Real map_elapsed, FE::Real next_dt)>& on_material_accepted = {});
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

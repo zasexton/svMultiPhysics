@@ -29,7 +29,11 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
+#include "FE/Systems/PlanarMaterialTransport.h"
+#include "FE/Assembly/MeshAccess.h"
 #include "Application/Core/PlanarMaterialResults.h"
+#include "Application/Core/PlanarMaterialRestart.h"
 #include "FE/LevelSet/LevelSetCellEvaluator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseOperator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseArtifact.h"
@@ -6765,17 +6769,6 @@ const svmp::FE::systems::ShadowField* scheduleRequiredShadow(
 namespace application {
 namespace core {
 
-struct VtkTimeSeriesCollection {
-  struct Entry {
-    double time{};
-    std::string file{};
-    unsigned part{0};
-  };
-
-  std::filesystem::path pvd_path{};
-  std::vector<Entry> entries{};
-};
-
 namespace {
 
 void write_pvd_collection(const VtkTimeSeriesCollection& pvd)
@@ -7296,15 +7289,24 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     throw std::runtime_error("[svMultiPhysics::Application] Transient solve requires a TimeHistory.");
   }
 
-  if (params.general_simulation_parameters.continue_previous_simulation.defined() &&
-      params.general_simulation_parameters.continue_previous_simulation.value()) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] <Continue_previous_simulation> is not supported by the new solver yet. "
-        "Set <Use_new_OOP_solver>false</Use_new_OOP_solver> to use the legacy solver.");
-  }
-
   namespace material_flow = svmp::Physics::formulations::navier_stokes::free_surface;
   const auto* carried_flow = sim.fe_system->findAttachment<material_flow::PlanarMaterialFlowDomain>();
+  const auto& restart_options = params.general_simulation_parameters;
+  const bool continuing = restart_options.continue_previous_simulation.defined() &&
+                          restart_options.continue_previous_simulation.value();
+  if (continuing && !carried_flow) {
+    throw std::runtime_error(
+        "[svMultiPhysics::Application] <Continue_previous_simulation> requires a carried planar material restart. "
+        "Set <Use_new_OOP_solver>false</Use_new_OOP_solver> to use the legacy solver.");
+  }
+  const svmp::FE::systems::CollectiveCommunicator material_comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto restart_interval = restart_options.increment_in_saving_restart_files.value();
+  if (carried_flow && restart_interval < 0)
+    throw std::invalid_argument("A carried material restart interval must be nonnegative");
+  const std::filesystem::path restart_prefix = restart_options.restart_file_name.value();
+  std::optional<PlanarMaterialRestart> restart;
+  if (continuing)
+    restart = readPlanarMaterialRestart(restart_prefix, material_comm);
   const auto carried_equation = std::find_if(sim.resolved_level_set_equations_by_input_index.begin(),
       sim.resolved_level_set_equations_by_input_index.end(),
       [](const auto& equation) { return equation && equation->carried_material_interface; });
@@ -7672,7 +7674,40 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   std::map<IslandPinKey, IslandPinHistory> island_pin_history;
   std::map<std::string, svmp::FE::Real> initial_wet_volume_by_key;
   (void)cut_geometry->refreshCached(sim.time_history->u(), "initial");
-  if (initializeDiscreteStaticCapillaryEquilibrium(
+  if (restart) {
+    if (restart->scheme != static_cast<std::uint64_t>(opts.scheme) ||
+        (opts.scheme == svmp::FE::timestepping::SchemeKind::GeneralizedAlpha &&
+         restart->spectral_radius != opts.generalized_alpha_rho_inf) ||
+        restart->density != carried_flow->density)
+      throw std::invalid_argument("Carried material checkpoint has a different time scheme or density");
+    auto& system = *sim.fe_system;
+    const auto seed = cut_geometry->captureMaterialSource(carried_flow->domain_id);
+    const svmp::FE::assembly::MeshAccess mesh(*sim.primary_mesh);
+    const auto cut = std::make_shared<svmp::FE::interfaces::PlanarMaterialCut>(
+        svmp::FE::systems::restorePlanarMaterialCheckpoint(seed->domain.request(), mesh, restart->geometry, material_comm));
+    restoreMaterialBackgroundField(sim, carried_flow->level_set, restart->background);
+    cut_geometry->setMaterialSource(carried_flow->domain_id, cut);
+    (void)cut_geometry->refreshCached(sim.time_history->u(), "material_restart");
+    const auto stage = material_flow::preparePlanarMaterialFlowStage(system, *cut, restart->map_elapsed, restart->map_elapsed);
+    system.setCutIntegrationContext(stage.context);
+    system.rebindCutFieldLayout();
+    auto solvers = createSimulationSolvers(params, system, false);
+    auto restored = material_flow::restorePlanarMaterialTimeHistory(system, *solvers.backend, carried_flow->velocity,
+        carried_flow->pressure, *stage.layout, *cut, restart->history);
+    if (restored.stepIndex() != restart->accepted_step || restored.time() < opts.t0 ||
+        restored.time() > opts.t_end + 1000 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(opts.t_end)) ||
+        restored.stepIndex() > opts.max_steps)
+      throw std::invalid_argument("Carried material checkpoint lies outside the requested time schedule");
+    opts.max_steps = std::max(1, opts.max_steps - restored.stepIndex());
+    opts.t0 = restored.time();
+    opts.dt = restart->next_dt;
+    system.updateConstraints(restored.time(), restored.dtPrev());
+    *sim.time_history = std::move(restored);
+    sim.backend = std::move(solvers.backend);
+    sim.linear_solver = std::move(solvers.linear_solver);
+    initial_wet_volume_by_key = restart->initial_wet_volume;
+    if (pvd) pvd->entries = restart->outputs;
+  } else if (initializeDiscreteStaticCapillaryEquilibrium(
           sim,
           params,
           level_set_maintenance,
@@ -7705,7 +7740,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   svmp::FE::timestepping::TimeLoopCallbacks callbacks{};
   application::core::LevelSetMaintenanceWorkLedger
       level_set_maintenance_work;
-  std::uint64_t level_set_maintenance_transaction_sequence{0u};
+  std::uint64_t level_set_maintenance_transaction_sequence = restart ? restart->maintenance_sequence : 0u;
   std::uint64_t step_acceptance_attempt{0u};
   std::optional<int> step_acceptance_attempt_step{};
   const auto velocity_extension_artifact_comm =
@@ -7862,6 +7897,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       std::make_shared<svmp::Physics::formulations::navier_stokes::free_surface::EnergyParticipant>(
           free_surface_step_context);
   auto& energy = *energy_participant;
+  if (restart) {
+    energy.free_surface_energy_transaction_sequence = restart->energy_sequence;
+    energy.free_surface_energy_history_contiguous = restart->energy_history_contiguous;
+  }
   const auto& free_surface_declarations = energy.free_surface_declarations;
   const bool& has_dynamic_contact_stage = energy.has_dynamic_contact_stage;
   const bool& evaluate_free_surface_residual_work =
@@ -10242,10 +10281,33 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       const auto refresh = [&](const svmp::FE::timestepping::TimeHistory& h) {
         (void)cut_geometry->refreshCached(stateViewForHistory(h), "carried_material");
       };
+      const auto save = [&](const svmp::FE::interfaces::PlanarMaterialCut& cut,
+                            const svmp::FE::dofs::PlanarMaterialP1Layout& layout, double map_elapsed, double next_dt) {
+        const auto& history = *sim.time_history;
+        if (restart_interval == 0 || history.stepIndex() % restart_interval != 0) return;
+        const svmp::FE::assembly::MeshAccess mesh(*sim.primary_mesh);
+        PlanarMaterialRestart accepted;
+        accepted.scheme = static_cast<std::uint64_t>(opts.scheme);
+        accepted.spectral_radius = opts.generalized_alpha_rho_inf;
+        accepted.density = carried_flow->density;
+        accepted.map_elapsed = map_elapsed;
+        accepted.next_dt = next_dt;
+        accepted.accepted_step = history.stepIndex();
+        accepted.geometry = svmp::FE::systems::packPlanarMaterialCheckpoint(cut, mesh, material_comm);
+        accepted.history = material_flow::packPlanarMaterialTimeHistory(*sim.fe_system, history, carried_flow->velocity,
+            carried_flow->pressure, layout, cut);
+        accepted.background = packMaterialBackgroundField(sim, carried_flow->level_set);
+        accepted.initial_wet_volume = initial_wet_volume_by_key;
+        accepted.maintenance_sequence = level_set_maintenance_transaction_sequence;
+        accepted.energy_sequence = energy.free_surface_energy_transaction_sequence;
+        accepted.energy_history_contiguous = energy.free_surface_energy_history_contiguous;
+        if (pvd && material_comm.rank() == 0) accepted.outputs = pvd->entries;
+        writePlanarMaterialRestart(restart_prefix, restart_options.overwrite_restart_file.value(), accepted, material_comm);
+      };
       energy.recordInitialBaseline(*sim.time_history);
       rep = material_flow::runPlanarMaterialFlow(transient, *cut_geometry, *sim.time_history, sim.backend,
           sim.linear_solver, opts, max_geometry_iterations, carried_flow->displacement_tolerance,
-          make_solvers, refresh, callbacks);
+          make_solvers, refresh, callbacks, save);
     } else {
       rep = loop.run(transient, *sim.backend, *sim.linear_solver, *sim.time_history, callbacks);
     }

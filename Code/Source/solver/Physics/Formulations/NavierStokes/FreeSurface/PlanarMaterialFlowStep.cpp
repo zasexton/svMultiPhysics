@@ -311,6 +311,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                         ts::distributeTransferredGeneralizedAlphaEndpoint(system, history, options.newton.residual_op, gamma_dt);
                     result.layout = std::move(endpoint.layout);
                     result.material = std::move(cut);
+                    result.map_elapsed = dt - stage_elapsed;
                     result.solvers = std::move(backend);
                     transferred.emplace(std::move(history));
                 } catch (...) {
@@ -367,6 +368,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 result.solvers = std::move(solvers);
                 result.material = std::move(arriving);
                 result.layout = std::move(stage.layout);
+                result.map_elapsed = stage_elapsed;
             }
             result.history = std::move(candidate);
             result.geometry_iterations = iteration;
@@ -399,7 +401,8 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     std::unique_ptr<FE::backends::BackendFactory>& factory, std::unique_ptr<FE::backends::LinearSolver>& linear,
     const ts::TimeLoopOptions& schedule, int max_iterations, Real tolerance,
     const std::function<PlanarMaterialFlowSolvers()>& make_solvers,
-    const std::function<void(const ts::TimeHistory&)>& refresh, const ts::TimeLoopCallbacks& observers)
+    const std::function<void(const ts::TimeHistory&)>& refresh, const ts::TimeLoopCallbacks& observers,
+    const std::function<void(const PlanarMaterialCut&, const PlanarMaterialP1Layout&, Real, Real)>& on_material_accepted)
 {
     const ts::TimeLoop validated(schedule);
     const Real time_tol = 1000 * std::numeric_limits<Real>::epsilon() *
@@ -408,6 +411,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     ts::TimeLoopReport report;
     Real dt = schedule.dt;
     while (schedule.t_end - committed.time() > time_tol && report.steps_taken < schedule.max_steps) {
+        const int physical_step = committed.stepIndex();
         const auto retries = schedule.step_controller ? schedule.step_controller->maxRetries() : 0;
         // Observers open a transaction on each native solve, including a
         // correction at the same physical dt. The controller counts dt retries.
@@ -419,11 +423,12 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             auto options = schedule;
             options.dt = dt;
             auto policy = schedule.step_controller
-                ? std::make_shared<PhysicalAttempt>(schedule, report.steps_taken, attempt) : nullptr;
+                ? std::make_shared<PhysicalAttempt>(schedule, physical_step, attempt) : nullptr;
             RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt};
+            PlanarMaterialFlowStep step;
             try {
-                auto step = advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
-                                            make_solvers, refresh, &run);
+                step = advanceInterval(transient, geometry, committed, options, max_iterations, tolerance,
+                                       make_solvers, refresh, &run);
                 committed = std::move(step.history);
                 linear = std::move(step.solvers.linear);
                 factory = std::move(step.solvers.factory);
@@ -435,7 +440,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                     return {false, report.steps_taken, committed.time(), decision.message.empty() ? e.what() : decision.message};
                 if (!std::isfinite(decision.next_dt) || decision.next_dt <= 0)
                     throw std::invalid_argument("invalid physical retry interval for carried flow");
-                if (observers.on_dt_updated) observers.on_dt_updated(dt, decision.next_dt, report.steps_taken, attempt);
+                if (observers.on_dt_updated) observers.on_dt_updated(dt, decision.next_dt, physical_step, attempt);
                 dt = decision.next_dt;
                 continue;
             }
@@ -444,9 +449,11 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 const Real next = policy->decision->next_dt;
                 if (!std::isfinite(next)) throw std::invalid_argument("invalid next carried flow interval");
                 if (observers.on_dt_updated && next != dt)
-                    observers.on_dt_updated(dt, next, report.steps_taken, attempt);
+                    observers.on_dt_updated(dt, next, physical_step, attempt);
                 dt = next;
             }
+            if (on_material_accepted)
+                on_material_accepted(*step.material, *step.layout, step.map_elapsed, dt);
             ++report.steps_taken;
             break;
         }

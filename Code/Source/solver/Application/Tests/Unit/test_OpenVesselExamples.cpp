@@ -1722,7 +1722,7 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 #endif
 }
 
-void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance)
+void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, bool restart = false, bool driven = true)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && FE_HAS_EIGEN)
   GTEST_SKIP() << "Requires the native Triangle3 mesh and Eigen";
@@ -1747,7 +1747,17 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance)
     ~Cleanup() { if (owner) { std::error_code ec; fs::remove_all(directory, ec); } }
   } cleanup{temp, root};
   const ScopedCurrentPath cwd(temp);
-  if (root) {
+  if (root && restart) {
+    // A moving drop with a closed free surface has no wall-contact event.
+    std::ofstream("triangle.vtu") << R"xml(<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>
+<Piece NumberOfPoints="5" NumberOfCells="4">
+<PointData><DataArray type="Float64" Name="phi" format="ascii">.25 .25 .25 .25 -.25</DataArray></PointData>
+<Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">0 0 0 1 0 0 0 1 0 1 1 0 .5 .5 0</DataArray></Points>
+<Cells><DataArray type="Int32" Name="connectivity" format="ascii">0 1 4 1 3 4 3 2 4 2 0 4</DataArray>
+<DataArray type="Int32" Name="offsets" format="ascii">3 6 9 12</DataArray>
+<DataArray type="UInt8" Name="types" format="ascii">5 5 5 5</DataArray></Cells></Piece></UnstructuredGrid></VTKFile>)xml";
+  } else if (root) {
   std::ofstream("triangle.vtu") << R"xml(<?xml version="1.0"?>
 <VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>
 <Piece NumberOfPoints="4" NumberOfCells="2">
@@ -1759,23 +1769,29 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance)
 <DataArray type="Int32" Name="offsets" format="ascii">3 6</DataArray>
 <DataArray type="UInt8" Name="types" format="ascii">5 5</DataArray></Cells>
 </Piece></UnstructuredGrid></VTKFile>)xml";
+  }
+  const auto run = [&](int steps, bool resume, std::string_view folder, std::string_view restart_prefix) {
+  if (root) {
   std::ofstream("solver.xml") << R"xml(<?xml version="1.0"?>
 <svMultiPhysicsFile version="0.1"><GeneralSimulationParameters>
-<Use_new_OOP_solver>true</Use_new_OOP_solver><Continue_previous_simulation>false</Continue_previous_simulation>
+<Use_new_OOP_solver>true</Use_new_OOP_solver><Continue_previous_simulation>)xml" << (resume ? "true" : "false")
+    << R"xml(</Continue_previous_simulation><Restart_file_name>)xml" << restart_prefix << R"xml(</Restart_file_name>
 <Number_of_spatial_dimensions>2</Number_of_spatial_dimensions><Searched_file_name_to_trigger_stop>STOP_SIM</Searched_file_name_to_trigger_stop>
 <Combine_time_series>true</Combine_time_series><Name_prefix_of_saved_VTK_files>result</Name_prefix_of_saved_VTK_files>
-<Start_saving_after_time_step>1</Start_saving_after_time_step><Increment_in_saving_restart_files>10000</Increment_in_saving_restart_files>
+<Start_saving_after_time_step>1</Start_saving_after_time_step><Increment_in_saving_restart_files>)xml" << (restart ? 1 : 10000) << R"xml(</Increment_in_saving_restart_files>
 <Convert_BIN_to_VTK_format>0</Convert_BIN_to_VTK_format><Verbose>0</Verbose><Warning>0</Warning><Debug>0</Debug>
-<Number_of_time_steps>2</Number_of_time_steps><Time_step_size>0.002</Time_step_size>
+<Number_of_time_steps>)xml" << steps << R"xml(</Number_of_time_steps><Time_step_size>0.002</Time_step_size>
 <Transient_time_integration_scheme>)xml" << scheme << R"xml(</Transient_time_integration_scheme>
 <Spectral_radius_of_infinite_time_step>0.5</Spectral_radius_of_infinite_time_step>
-<Save_results_to_VTK_format>true</Save_results_to_VTK_format><Save_results_in_folder>results</Save_results_in_folder>
+<Save_results_to_VTK_format>true</Save_results_to_VTK_format><Save_results_in_folder>)xml" << folder << R"xml(</Save_results_in_folder>
 <Increment_in_saving_VTK_files>1</Increment_in_saving_VTK_files>
 </GeneralSimulationParameters><Add_mesh name="triangle"><Mesh_file_path>triangle.vtu</Mesh_file_path></Add_mesh>
 <Add_equation type="fluid"><Density>1</Density><Viscosity model="Constant"><Value>.01</Value></Viscosity>
+<Force_x>)xml" << (restart && driven ? .25 : 0.) << R"xml(</Force_x>
 <Module_options>jit=false</Module_options>
 <LS type="GMRES"><Linear_algebra type=")xml" << (comm.is_parallel() ? "fsils" : "eigen") << R"xml("/></LS>
 <Add_BC name="front"><Type>Free_surface</Type><Implementation>UnfittedLevelSet</Implementation>
+<External_pressure>)xml" << (restart && driven ? 1.5 : 0.) << R"xml(</External_pressure>
 <Level_set_field_name>phi</Level_set_field_name><Active_domain>LevelSetNegative</Active_domain>
 <Generated_interface_domain_id>front</Generated_interface_domain_id><Carry_material_interface>true</Carry_material_interface>
 </Add_BC></Add_equation><Add_equation type="level_set"><Level_set_field_name>phi</Level_set_field_name>
@@ -1785,7 +1801,66 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance)
 #if FE_HAS_MPI
   if (comm.is_parallel()) MPI_Barrier(comm.native());
 #endif
-  ASSERT_NO_THROW(application::core::ApplicationDriver::run((temp/"solver.xml").string()));
+  application::core::ApplicationDriver::run((temp/"solver.xml").string());
+  };
+  if (restart) {
+    ASSERT_NO_THROW(run(1, false, "results", "state"));
+    ASSERT_TRUE(fs::exists(temp / "state_last.bin"));
+    ASSERT_TRUE(fs::exists(temp / "state_001.bin"));
+    if (!driven) {
+      if (root) {
+        fs::copy_file(temp / "state_last.bin", temp / "damaged_last.bin");
+        std::fstream file(temp / "damaged_last.bin", std::ios::in | std::ios::out | std::ios::binary);
+        char first{};
+        file.read(&first, 1);
+        first ^= 1;
+        file.seekp(0);
+        file.write(&first, 1);
+      }
+      try {
+        run(2, true, "results", "damaged");
+        FAIL() << "resumed from a corrupted material checkpoint";
+      } catch (const std::exception& error) {
+        EXPECT_NE(std::string_view(error.what()).find("corrupt or incomplete material restart file"),
+                  std::string_view::npos) << error.what();
+      }
+    }
+    ASSERT_NO_THROW(run(2, true, "results", "state"));
+    ASSERT_NO_THROW(run(2, false, "continuous", "reference"));
+    if (!root) return;
+    const auto pvd = temp / "results/result.pvd";
+    for (const auto& entry : {"result_001_material", "result_002_material"})
+      EXPECT_TRUE(fileContains(pvd, entry));
+    double max_speed = 0;
+    for (int rank = 0; rank < comm.size(); ++rank) {
+      const auto suffix = (comm.is_parallel() ? "_p" + std::to_string(rank) : std::string{}) + ".vtu";
+      const auto name = "result_002_material" + suffix;
+      if (fileContains(temp / "continuous" / name, "NumberOfCells=\"0\"")) {
+        EXPECT_TRUE(fileContains(temp / "results" / name, "NumberOfCells=\"0\""));
+        continue;
+      }
+      const auto control = svmp::MeshBase::load({.format="vtu", .path=(temp / "continuous" / name).string()});
+      const auto resumed = svmp::MeshBase::load({.format="vtu", .path=(temp / "results" / name).string()});
+      ASSERT_EQ(control.X_ref().size(), resumed.X_ref().size());
+      for (std::size_t i = 0; i < control.X_ref().size(); ++i)
+        EXPECT_NEAR(resumed.X_ref()[i], control.X_ref()[i], 1.e-14);
+      for (const auto& field : {"Velocity", "Pressure"}) {
+        const auto old = control.field_handle(svmp::EntityKind::Vertex, field);
+        const auto fresh = resumed.field_handle(svmp::EntityKind::Vertex, field);
+        const auto* expected = control.field_data_as<double>(old);
+        const auto* actual = resumed.field_data_as<double>(fresh);
+        ASSERT_EQ(control.field_components(old), resumed.field_components(fresh));
+        for (std::size_t i = 0; i < control.n_vertices() * control.field_components(old); ++i) {
+          EXPECT_NEAR(actual[i], expected[i], 1.e-12);
+          if (std::string_view(field) == "Velocity") max_speed = std::max(max_speed, std::abs(expected[i]));
+        }
+      }
+    }
+    if (driven) EXPECT_GT(max_speed, 1.e-5);
+    else EXPECT_DOUBLE_EQ(max_speed, 0.);
+    return;
+  }
+  ASSERT_NO_THROW(run(2, false, "results", "state"));
   if (!root) return;
   const auto output = temp / "results";
   bool checked_distance = false;
@@ -1848,6 +1923,21 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceAdvancesARealXmlDeckToItsFirstOutputs
 TEST(OpenVesselExamples, CarriedFreeSurfaceBackwardEulerMeasuresWorkOnItsOwnLayout)
 {
   checkCarriedFreeSurfaceOutput("BackwardEuler", false);
+}
+
+TEST(OpenVesselExamples, CarriedFreeSurfaceRestartsFromTheAcceptedGeneralizedAlphaStep)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", true, true);
+}
+
+TEST(OpenVesselExamples, CarriedFreeSurfaceRestartsBackwardEulerWithRedistancingOff)
+{
+  checkCarriedFreeSurfaceOutput("BackwardEuler", false, true);
+}
+
+TEST(OpenVesselExamples, QuiescentCarriedFreeSurfaceRestoresItsOutputHistory)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", true, true, false);
 }
 
 TEST(OpenVesselExamples,
