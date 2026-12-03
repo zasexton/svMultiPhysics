@@ -7,6 +7,7 @@
 
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
+#include "Interfaces/detail/PlanarMaterialIntegralSum.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialComponentBalance.h"
 #include "Systems/PlanarMaterialTransport.h"
@@ -583,7 +584,9 @@ TEST(PlanarMaterialComponentBalance, SumsBothOwnersBeforeConvertingAFieldIntegra
         return comm.rank() == 0 ? std::numeric_limits<Real>::infinity() : 0.;
     };
     EXPECT_ANY_THROW((void)measure({1, 1, constant, invalid}));
-    if (comm.isParallel()) EXPECT_ANY_THROW((void)measure({1, Real(1 + comm.rank()), constant, constant}));
+    if (comm.isParallel()) {
+        EXPECT_ANY_THROW((void)measure({1, Real(1 + comm.rank()), constant, constant}));
+    }
 }
 
 TEST(PlanarMaterialComponentBalance, CurvedClippingIsInvariantUnderReorderedOwnerCorners)
@@ -614,6 +617,48 @@ TEST(PlanarMaterialComponentBalance, CurvedClippingIsInvariantUnderReorderedOwne
     moments(source.outside_image, 9./64, 45./256, 27./512);
     EXPECT_EQ(source.integrated_area_change, 1./8);
     EXPECT_EQ(reference.transfers.begin()->second.integrated_area_change, 7./128);
+}
+
+TEST(PlanarMaterialComponentBalance, AccumulatesManyUnrelatedChartDenominators)
+{
+    using interfaces::detail::PlanarMaterialIntegralSum;
+    using interfaces::detail::PlanarRational;
+    using boost::multiprecision::cpp_int;
+    PlanarMaterialIntegralSum even, odd;
+    constexpr int count = 900;
+    for (int i = 0; i < count; ++i) {
+        const cpp_int d = (cpp_int(1) << (100 + i % 47)) + 2*i + 1;
+        (i % 2 ? odd : even).add(PlanarRational(3*d + i + 1, d));
+    }
+    std::vector<std::uint64_t> packet;
+    odd.pack(packet);
+    std::span<const std::uint64_t> words(packet);
+    even.unpack(words);
+    EXPECT_TRUE(words.empty());
+    // Each positive remainder is at most count / 2^100. Their sum is
+    // below half an ulp of 3*count, also after the exact negative scale.
+    EXPECT_EQ(even.value(), 3*count);
+    EXPECT_EQ(even.value(-2), -6*count);
+}
+
+TEST(PlanarMaterialComponentBalance, ResolvesAmbiguousBoundsWithExactCancellation)
+{
+    using interfaces::detail::PlanarRational;
+    using boost::multiprecision::cpp_int;
+    interfaces::detail::PlanarMaterialIntegralSum sum;
+    for (int i = 0; i < 8; ++i) {
+        const cpp_int p = (cpp_int(1) << 75) + 4*i + 1;
+        sum.add(PlanarRational(1, p));
+        sum.add(PlanarRational(-1, p + 1));
+        sum.add(PlanarRational(-1, p * (p + 1)));
+    }
+    EXPECT_EQ(sum.value(), 0);
+    const Real least = std::numeric_limits<Real>::denorm_min();
+    sum.add(PlanarRational(1, 2));
+    EXPECT_THROW((void)sum.value(least), std::range_error);
+    sum.add(PlanarRational(1, cpp_int(1) << 1200));
+    EXPECT_EQ(sum.value(least), least);
+    EXPECT_EQ(sum.value(-least), -least);
 }
 
 } // namespace
