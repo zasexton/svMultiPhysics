@@ -213,6 +213,12 @@ std::size_t MixedBlockKernelSet::primeColocatedTextLayout()
 
         // Ensure the wrapper has been compiled so we can access its FormIR.
         jit_wrapper->ensureCompiled();
+        // A wrapper whose own compile failed runs the interpreter: an injected
+        // cell address would publish it as compiled with no dispatch for its
+        // other terms, which would then assemble as zeros.
+        if (!jit_wrapper->isJITReady()) {
+            continue;
+        }
 
         // Extract FormIR from the underlying interpreter kernel.
         const auto& fallback = jit_wrapper->fallbackKernel();
