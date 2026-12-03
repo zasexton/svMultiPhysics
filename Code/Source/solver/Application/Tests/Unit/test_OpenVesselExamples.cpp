@@ -1885,7 +1885,8 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
     const auto piece = output / ("result_002_material" + suffix);
     ASSERT_TRUE(fs::exists(piece));
     if (fileContains(piece, "NumberOfCells=\"0\"")) {
-      for (const auto& name : {"Velocity", "Pressure", "BackgroundCellID", "MaterialRegionID", "GlobalCellID", "GlobalVertexID"})
+      for (const auto& name : {"Velocity", "Pressure", "BackgroundCellID", "MaterialRegionID", "MaterialComponentID",
+                               "GlobalCellID", "GlobalVertexID"})
         EXPECT_TRUE(fileContains(piece, std::string("Name=\"") + name + "\"")) << name;
       continue;
     }
@@ -1907,6 +1908,9 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
         EXPECT_DOUBLE_EQ(values[i], 0.);
     }
     EXPECT_TRUE(material.has_field(svmp::EntityKind::Volume, "BackgroundCellID"));
+    ASSERT_TRUE(material.has_field(svmp::EntityKind::Volume, "MaterialComponentID"));
+    const auto component = material.field_handle(svmp::EntityKind::Volume, "MaterialComponentID");
+    EXPECT_EQ(material.field_data_as<std::int64_t>(component)[0], 0);
   }
   EXPECT_TRUE(checked_distance);
   EXPECT_EQ(wet_cells, 1u);

@@ -154,6 +154,8 @@ void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut,
         auto* pressure = nodalValues(output, pressure_name, 1);
         auto parents = output.attach_field(EntityKind::Volume, "BackgroundCellID", FieldScalarType::Int64, 1);
         auto regions = output.attach_field(EntityKind::Volume, "MaterialRegionID", FieldScalarType::Int64, 1);
+        auto components = output.attach_field(EntityKind::Volume, "MaterialComponentID", FieldScalarType::Int64, 1);
+        const auto component_for_row = layout.componentRows();
         for (std::size_t t = 0; t < count; ++t) {
             const auto& tri = triangles[t];
             const auto& rows = layout.ownerVolumeRows(tri.source_parent_global_id, tri.source_region);
@@ -170,6 +172,7 @@ void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut,
             }
             output.base().field_data_as<std::int64_t>(parents)[t] = tri.source_parent_global_id;
             output.base().field_data_as<std::int64_t>(regions)[t] = std::bit_cast<std::int64_t>(tri.source_region);
+            output.base().field_data_as<std::int64_t>(components)[t] = component_for_row.at(rows[0]);
         }
         velocity = nodalValues(background, velocity_name, 2);
         pressure = nodalValues(background, pressure_name, 1);
