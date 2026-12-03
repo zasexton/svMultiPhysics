@@ -8,6 +8,7 @@
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
+#include "Systems/PlanarMaterialP1VertexTrace.h"
 
 #include <algorithm>
 #include <cmath>
@@ -397,6 +398,97 @@ TEST(PlanarMaterialSources, RejectsDifferentDistributedTrajectoriesAndEpochsColl
     for (const auto* other : {&right, &later})
         EXPECT_THROW((void)conformingPlanarMaterialSources(comm.rank() == 0 ? left : *other, mesh, comm),
                      std::invalid_argument);
+}
+
+TEST(PlanarMaterialSources, SelectsFacetsOnlyFromTheRegisteredProducer)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    const auto native = square(comm, false);
+    const assembly::MeshAccess mesh(*native);
+    auto source = seed(0, 0, {{{.125,.125,0}, {.75,.125,0}, {.125,.75,0}}}, {1,2,3});
+    source.source_region = 71;
+    std::vector<Triangle> a, b;
+    std::vector<interfaces::PlanarMaterialSourceId> ids;
+    mesh.forEachOwnedCell([&](auto cell) {
+        if (mesh.getCellGlobalId(cell) != 0) return;
+        Coordinates first{}, second{};
+        first.fill({.125,.125,0});
+        second.fill({.1875,.125,0});
+        a.push_back(source.withVertexDisplacements(first));
+        b.push_back(source.withVertexDisplacements(second));
+        ids.push_back({0,71,0});
+    });
+    const auto first = buildDistributedPlanarMaterialCut(request(1), mesh, a, comm);
+    const auto second = buildDistributedPlanarMaterialCut(request(1), mesh, b, comm);
+    const auto dry = buildDistributedPlanarMaterialCut(request(1), mesh, {}, comm);
+    const auto select = [&](const auto& cut) { return gatherPlanarMaterialSourceFacets(cut, ids, comm); };
+    const auto first_words = select(first), second_words = select(second);
+    ASSERT_FALSE(first_words.empty());
+    ASSERT_NE(first_words, second_words);
+    const auto exact = interfaces::refinePlanarMaterialTrajectories(a, first_words);
+    EXPECT_EQ(collectiveSumSize(exact.size(), comm), 3u);
+
+    auto replaced = first;
+    if (comm.rank() == 0) replaced.domain = dry.domain;
+    EXPECT_THROW((void)select(replaced), std::exception);
+    EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(replaced, {}, comm), std::exception);
+    auto copied = first;
+    copied.overlaps.clear(); // selecting registered facets is independent of public projection scratch
+    EXPECT_EQ(select(copied), first_words);
+    if (!comm.isParallel()) return;
+
+    // One distributed receiver cannot publish the whole partition by
+    // switching to a single-rank communicator, even on its own rank zero.
+    EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(first, ids, {}), std::invalid_argument);
+    const auto later = buildDistributedPlanarMaterialCut(request(2), mesh, a, comm);
+    const auto other_native = square(comm, false, 2);
+    const assembly::MeshAccess other_mesh(*other_native);
+    const auto wide = buildDistributedPlanarMaterialCut(request(1), other_mesh, a, comm);
+    ASSERT_EQ(first.trajectorySourceDigest(), wide.trajectorySourceDigest());
+    for (const auto* wrong : {&second, &later, &wide}) {
+        const auto& mixed = comm.rank() == 0 ? first : *wrong;
+        EXPECT_THROW((void)select(mixed), std::invalid_argument);
+        EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(mixed, {}, comm), std::invalid_argument);
+    }
+}
+
+TEST(PlanarMaterialSources, SelectsFacetsFromCompatibleCallerRoutedSubsets)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2) GTEST_SKIP();
+    const auto native = square(comm, false);
+    const assembly::MeshAccess mesh(*native);
+    auto common = seed(0, 0, {{{.125,.125,0}, {.75,.125,0}, {.125,.75,0}}}, {1,2,3});
+    Coordinates delta{};
+    delta.fill({.125,.125,0});
+    common = common.withVertexDisplacements(delta);
+    const auto isolated = seed(1, 1, {{{.875,.875,0}, {.9375,.875,0}, {.875,.9375,0}}}, {4,5,6});
+    std::vector<Triangle> visible{common}, published;
+    std::vector<interfaces::PlanarMaterialSourceId> ids;
+    if (comm.rank() == 0) {
+        published.push_back(common);
+        ids.push_back({0,common.source_region,0});
+    } else {
+        published.push_back(isolated);
+        visible.push_back(isolated);
+    }
+    const auto distributed = buildDistributedPlanarMaterialCut(request(1), mesh, published, comm);
+    const auto words = gatherPlanarMaterialSourceFacets(distributed, ids, comm);
+    ASSERT_FALSE(words.empty());
+    const auto routed = interfaces::buildPlanarMaterialCut(request(1), mesh, visible);
+    EXPECT_EQ(gatherPlanarMaterialSourceFacets(routed, ids, comm), words);
+
+    EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(comm.rank() == 0 ? distributed : routed, ids, comm),
+                 std::invalid_argument);
+    if (comm.rank() == 1) visible[0].interface_edges[0] = 9;
+    const auto conflicting = interfaces::buildPlanarMaterialCut(request(1), mesh, visible);
+    EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(conflicting, ids, comm), std::invalid_argument);
+    // Even if the unique publisher has a valid key, its source crosses the
+    // remote receiver. Omitting that visible piece would lose a facet.
+    if (comm.rank() == 1) visible.erase(visible.begin());
+    const auto incomplete = interfaces::buildPlanarMaterialCut(request(1), mesh, visible);
+    EXPECT_THROW((void)gatherPlanarMaterialSourceFacets(incomplete, ids, comm), std::exception);
 }
 
 TEST(PlanarMaterialSources, RejectsDifferentDistributedReceivingMeshesAtTheSameEpoch)
