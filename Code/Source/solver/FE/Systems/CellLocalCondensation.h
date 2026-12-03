@@ -137,6 +137,22 @@ public:
 
     /// Starts a condensed assembly: clears the blocks the request refills.
     void beginAssembly(bool matrix, bool vector);
+    /**
+     * @brief Capture the next condensed matrix assembly without condensing it
+     *
+     * The blocks stay as assembled (no factoring, no Schur rows, no unit
+     * diagonal), the retained entries go to the matrix: with
+     * addCapturedRowSums the row sums of the full matrix of that assembly
+     * (e.g. a lumped mass).  A condensed solve needs a regular condensed
+     * assembly afterwards.
+     */
+    void setCaptureOnly(bool capture_only) noexcept { capture_only_ = capture_only; }
+    /// Adds to @p out the row sums of the captured blocks of the last
+    /// condensed matrix assembly (J_xz on the retained rows, J_zx and H_K on
+    /// the cell-local rows; the rows another rank owns go to it).  With the
+    /// retained matrix's own row sums, the row sums of the full matrix.
+    /// Collective.
+    void addCapturedRowSums(backends::GenericVector& out) const;
 
     /// Factors each H_K and inserts the Schur rows and the unit z diagonal
     /// into @p matrix (still in its assembly phase).  After a matrix assembly.
@@ -274,6 +290,7 @@ private:
     fetchCellLocalValues(const std::function<Real(GlobalIndex)>& owned_value) const;
     bool factored_{false};
     bool capturing_matrix_{false};
+    bool capture_only_{false};
     bool capturing_vector_{false};
     CellLocalCondensationStatistics statistics_{};
 

@@ -8449,24 +8449,24 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
 
         synchronizeState(state_dt, StateSyncPoint::JacobianAssembly);
         maybeReallocateJacobianForSparsity(transient.system(), workspace);
-        // A condensed Newton matrix holds no cell-local couplings: the
-        // dt-only Jacobian (whose row sums are the mass) goes to a matrix on
-        // the operator's monolithic pattern, for this assembly only.
-        backends::GenericMatrix* A_dt = &J.get();
-        std::unique_ptr<backends::GenericMatrix> monolithic_dt;
-        if (cell_condensation != nullptr) {
-            FE_CHECK_NOT_NULL(workspace.factory, "NewtonSolver: PTC factory");
-            const auto& sys_dt = transient.system();
-            const auto* dist = sys_dt.distributedSparsityIfAvailable(options_.jacobian_op);
-            monolithic_dt = dist != nullptr && workspace.factory->backendKind() != backends::BackendKind::Eigen
-                                ? workspace.factory->createMatrix(*dist)
-                                : workspace.factory->createMatrix(sys_dt.sparsity(options_.jacobian_op));
-            FE_CHECK_NOT_NULL(monolithic_dt.get(), "NewtonSolver: PTC dt-only monolithic matrix");
-            A_dt = monolithic_dt.get();
-        }
-        A_dt->zero();
-        auto J_view = A_dt->createAssemblyView();
+        J.zero();
+        auto J_view = J.createAssemblyView();
         FE_CHECK_NOT_NULL(J_view.get(), "NewtonSolver: PTC dt-only Jacobian view");
+        // A condensed Newton matrix holds no cell-local couplings: the
+        // condensation captures the dt-only cell blocks without condensing
+        // them and adds their row sums below (the physical Jacobian is
+        // reassembled after this).
+        struct CaptureOnlyScope {
+            systems::CellLocalCondensation* condensation;
+            explicit CaptureOnlyScope(systems::CellLocalCondensation* c) : condensation(c)
+            {
+                if (condensation != nullptr) condensation->setCaptureOnly(true);
+            }
+            ~CaptureOnlyScope()
+            {
+                if (condensation != nullptr) condensation->setCaptureOnly(false);
+            }
+        } capture_only(cell_condensation);
         transient.system().beginTimeStep(/*reset_auxiliary_state=*/false,
                                          /*invalidate_auxiliary_inputs=*/false);
         systems::AssemblyRequest req;
@@ -8474,6 +8474,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         req.want_matrix = true;
         req.zero_outputs = true;
         req.suppress_constraint_inhomogeneity = true;
+        req.condense_cell_local_fields = cell_condensation != nullptr;
         const auto ar = transient.system().assemble(req, state_dt, J_view.get(), /*vector_out=*/nullptr);
         FE_THROW_IF(!ar.success, FEException,
                     "NewtonSolver: PTC dt-only Jacobian assembly failed: " + ar.error_message);
@@ -8482,7 +8483,10 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         residual_scratch.set(static_cast<Real>(1.0));
         residual_scratch.updateGhosts();
         mass_lumped->zero();
-        A_dt->mult(residual_scratch, *mass_lumped);
+        J.mult(residual_scratch, *mass_lumped);
+        if (cell_condensation != nullptr) {
+            cell_condensation->addCapturedRowSums(*mass_lumped);
+        }
         ptc_mass_ready = true;
         return true;
     };

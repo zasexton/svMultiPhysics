@@ -379,6 +379,14 @@ void CellLocalCondensation::solve(const Record& rec, std::span<Real> b) const
 
 void CellLocalCondensation::finishMatrix(assembly::GlobalSystemView& matrix)
 {
+    if (capture_only_) {
+        // The blocks stay as assembled; only the routed retained entries
+        // reach their owners.
+        deliver(routed_matrix_, matrix, /*matrix=*/true);
+        factored_ = false;
+        capturing_matrix_ = false;
+        return;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     statistics_.factored_cells = 0;
     statistics_.schur_entries = 0;
@@ -704,6 +712,48 @@ void CellLocalCondensation::addRows(const Record& rec, std::span<const Real> val
             }
         }
     }
+}
+
+void CellLocalCondensation::addCapturedRowSums(backends::GenericVector& out) const
+{
+    auto view = out.createAssemblyView();
+    FE_CHECK_NOT_NULL(view.get(), "CellLocalCondensation: row-sum view");
+    view->beginAssemblyPhase();
+    Routed routed;
+    routed.reset(comm_.size());
+    const auto add = [&](GlobalIndex row, Real value) {
+        if (owns_row_(row)) {
+            view->addVectorEntry(row, value, assembly::AddMode::Add);
+        } else if (value != Real(0.0)) {
+            routeTo(routed, row, 0, value);
+        }
+    };
+    for (const auto& rec : records_) {
+        if (!rec.matrix_touched) {
+            continue;
+        }
+        const auto n = rec.z.size();
+        for (std::size_t i = 0; i < rec.x_rows.size(); ++i) {
+            Real sum = Real(0.0);
+            for (std::size_t k = 0; k < n; ++k) {
+                sum += rec.Jxz[i * n + k];
+            }
+            add(rec.x_rows[i], sum);
+        }
+        for (std::size_t k = 0; k < n; ++k) {
+            Real sum = Real(0.0);
+            for (std::size_t c = 0; c < rec.x_cols.size(); ++c) {
+                sum += rec.Jzx[c * n + k];
+            }
+            for (std::size_t l = 0; l < n; ++l) {
+                sum += rec.H[k * n + l];
+            }
+            add(rec.z[k], sum);
+        }
+    }
+    deliver(routed, *view, /*matrix=*/false);
+    view->finalizeAssembly();
+    out.updateGhosts();
 }
 
 void CellLocalCondensation::shiftCellLocalDiagonal(const std::function<Real(GlobalIndex)>& owned_shift,
