@@ -11,6 +11,7 @@
 #include "Assembly/StandardAssembler.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormKernels.h"
+#include "Forms/MixedBlockKernelSet.h"
 #include "Forms/Vocabulary.h"
 #include "Forms/JIT/JITEngine.h"
 #include "Forms/JIT/JITCompiler.h"
@@ -230,6 +231,37 @@ void expectDenseDataNear(const std::vector<Real>& actual,
     for (std::size_t i = 0; i < actual.size(); ++i) {
         EXPECT_NEAR(actual[i], expected[i], tol) << "entry " << i;
     }
+}
+
+/// The matrix and the vector a nonlinear kernel assembles at @p state on the single cell.
+struct DenseTangent {
+    std::vector<Real> matrix{};
+    std::vector<Real> vector{};
+};
+
+[[nodiscard]] DenseTangent assembleDenseTangent(SingleTetraMeshAccess& mesh,
+                                                const spaces::H1Space& space,
+                                                const dofs::DofMap& dof_map,
+                                                assembly::AssemblyKernel& kernel,
+                                                const std::vector<Real>& state)
+{
+    assembly::StandardAssembler assembler;
+    assembler.setDofMap(dof_map);
+    assembler.setCurrentSolution(state);
+
+    const auto n = static_cast<GlobalIndex>(dof_map.getNumDofs());
+    assembly::DenseMatrixView mat(n);
+    assembly::DenseVectorView vec(n);
+    mat.zero();
+    vec.zero();
+    (void)assembler.assembleBoth(mesh, space, space, kernel, mat, vec);
+
+    DenseTangent out;
+    out.matrix.assign(mat.data().begin(), mat.data().end());
+    for (GlobalIndex i = 0; i < n; ++i) {
+        out.vector.push_back(vec.getVectorEntry(i));
+    }
+    return out;
 }
 
 } // namespace
@@ -500,11 +532,11 @@ TEST(JITColocatedKernels, CompileColocatedAddressesAssembleLikeFallback)
     EXPECT_NE(results[0].symbol, results[1].symbol);
 
     jit::JITKernelWrapper mass_jit(mass_fallback, options);
-    mass_jit.setExternalCellAddress(results[0].address);
+    mass_jit.setExternalCellAddress(results[0].address, results[0].abi_version);
     ASSERT_TRUE(mass_jit.isJITReady());
 
     jit::JITKernelWrapper stiffness_jit(stiffness_fallback, options);
-    stiffness_jit.setExternalCellAddress(results[1].address);
+    stiffness_jit.setExternalCellAddress(results[1].address, results[1].abi_version);
     ASSERT_TRUE(stiffness_jit.isJITReady());
 
     const auto mass_expected = assembleDenseMatrix(mesh, space, dof_map, *mass_fallback);
@@ -514,6 +546,251 @@ TEST(JITColocatedKernels, CompileColocatedAddressesAssembleLikeFallback)
     const auto stiffness_expected = assembleDenseMatrix(mesh, space, dof_map, *stiffness_fallback);
     const auto stiffness_actual = assembleDenseMatrix(mesh, space, dof_map, stiffness_jit);
     expectDenseDataNear(stiffness_actual, stiffness_expected, 1e-12);
+}
+
+// A mixed block set compiles its blocks' cell kernels into shared modules and
+// hands each address to the block's wrapper, which calls it with the argument
+// convention of its own options. A symbolic tangent wrapper calls one cell at a
+// time even when the set's options vectorize (the default), so its colocated
+// tangent kernel takes that convention: each colocated tangent equals the
+// tangent of the same wrapper compiled on its own, the interpreted tangent and
+// the central difference of the residual. (With the set's convention every
+// colocated tangent was zero.)
+TEST(JITColocatedKernels, ColocatedSymbolicTangentsTakeTheConventionTheirWrapperCalls)
+{
+    requireLLVMJITOrSkip();
+
+    SingleTetraMeshAccess mesh;
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    auto dof_map = makeContiguousSingleCellDofMap(static_cast<GlobalIndex>(space.dofs_per_element()));
+
+    const auto u = FormExpr::trialFunction(space, "u");
+    const auto v = FormExpr::testFunction(space, "v");
+    const auto one = FormExpr::constant(1.0);
+    const auto kappa = FormExpr::constant(3.0);
+    // Bounded reactions kappa u / sqrt(1 + u^2) and kappa u / (1 + u^2), and a
+    // diffusion with a cubic reaction.
+    const std::vector<FormExpr> residuals = {
+        (kappa * u / (one + u * u).sqrt() * v).dx(),
+        (kappa * u / (one + u * u) * v).dx(),
+        (inner(grad(u), grad(v)) + u * u * u * v).dx(),
+    };
+
+    auto options = makeUnitTestJITOptions();
+    options.vectorize = true;  // the JITOptions default: the set's compiler emits the batch convention
+    options.dump_directory = "svmp_fe_jit_dumps_tests_colocated_tangents";
+
+    FormCompiler compiler;
+    const auto make_kernel = [&](const FormExpr& residual) {
+        auto kernel = std::make_shared<SymbolicNonlinearFormKernel>(compiler.compileResidual(residual),
+                                                                    NonlinearKernelOutput::Both);
+        kernel->resolveInlinableConstitutives();
+        return kernel;
+    };
+
+    std::vector<std::shared_ptr<SymbolicNonlinearFormKernel>> colocated_kernels;
+    std::vector<std::shared_ptr<jit::JITKernelWrapper>> colocated;
+    std::vector<std::shared_ptr<jit::JITKernelWrapper>> own;
+    std::vector<std::shared_ptr<SymbolicNonlinearFormKernel>> interpreted;
+    std::vector<MixedBlockKernelSet::BlockSpec> blocks;
+    for (const auto& residual : residuals) {
+        colocated_kernels.push_back(make_kernel(residual));
+        colocated.push_back(std::make_shared<jit::JITKernelWrapper>(colocated_kernels.back(), options));
+        own.push_back(std::make_shared<jit::JITKernelWrapper>(make_kernel(residual), options));
+        interpreted.push_back(make_kernel(residual));
+        blocks.push_back(MixedBlockKernelSet::BlockSpec{
+            .test_field = 0,
+            .trial_field = 0,
+            .want_matrix = true,
+            .want_vector = true,
+            .fallback_kernel = colocated.back(),
+        });
+    }
+
+    MixedBlockKernelSet set(std::move(blocks), jit::JITCompiler::getOrCreate(options), options);
+    ASSERT_EQ(set.primeColocatedTextLayout(), residuals.size())
+        << "every block's tangent kernel is colocated (otherwise the test does not reach a colocated kernel)";
+
+    const std::vector<Real> state = {0.3, -0.7, 1.1, 0.4};
+    const auto n = state.size();
+    for (std::size_t b = 0; b < residuals.size(); ++b) {
+        SCOPED_TRACE("block " + std::to_string(b));
+        ASSERT_TRUE(colocated[b]->hasCompiledTangentDispatch(IntegralDomain::Cell));
+        ASSERT_TRUE(colocated[b]->hasCompiledResidualDispatch(IntegralDomain::Cell));
+
+        const auto got = assembleDenseTangent(mesh, space, dof_map, *colocated[b], state);
+        expectCompiledExecution(*colocated[b], *colocated_kernels[b]);
+        const auto alone = assembleDenseTangent(mesh, space, dof_map, *own[b], state);
+        const auto expected = assembleDenseTangent(mesh, space, dof_map, *interpreted[b], state);
+
+        Real scale = 0.0;
+        for (const auto a : expected.matrix) {
+            scale = std::max(scale, std::abs(a));
+        }
+        ASSERT_GT(scale, 0.0);
+        for (std::size_t i = 0; i < expected.matrix.size(); ++i) {
+            EXPECT_EQ(got.matrix[i], alone.matrix[i]) << "entry " << i;
+            EXPECT_NEAR(got.matrix[i], expected.matrix[i], 1e-12 * scale) << "entry " << i;
+        }
+
+        // The central difference of the compiled residual.
+        const Real eps = 1e-6;
+        for (std::size_t j = 0; j < n; ++j) {
+            auto plus = state;
+            auto minus = state;
+            plus[j] += eps;
+            minus[j] -= eps;
+            const auto rp = assembleDenseTangent(mesh, space, dof_map, *colocated[b], plus).vector;
+            const auto rm = assembleDenseTangent(mesh, space, dof_map, *colocated[b], minus).vector;
+            for (std::size_t i = 0; i < n; ++i) {
+                EXPECT_NEAR(got.matrix[i * n + j], (rp[i] - rm[i]) / (2.0 * eps), 1e-7 * scale)
+                    << "entry (" << i << "," << j << ")";
+            }
+        }
+    }
+}
+
+// A block whose wrapper's own compile failed runs the interpreter and is not
+// colocated: an injected cell address would publish the wrapper as compiled
+// with no dispatch for its other terms, and those (here its boundary terms)
+// would assemble as zeros. Its wrapper stays not ready, its boundary terms
+// equal the interpreter's, and the other blocks are still colocated.
+TEST(JITColocatedKernels, ABlockWhoseOwnCompileFailedIsNotColocated)
+{
+    requireLLVMJITOrSkip();
+
+    constexpr int marker = 2;
+    SingleTetraOneBoundaryFaceMeshAccess mesh(marker);
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    auto dof_map = makeContiguousSingleCellDofMap(static_cast<GlobalIndex>(space.dofs_per_element()));
+
+    const auto u = FormExpr::trialFunction(space, "u");
+    const auto v = FormExpr::testFunction(space, "v");
+    // The boundary source k v drops out of the tangent: only the residual
+    // holds the parameter, which the JIT refuses while it is not bound to a
+    // slot, so the wrapper's own compile fails while its tangent could be
+    // colocated.
+    const auto k = FormExpr::parameter("k");
+    const auto failing_residual = (u * u * u * v).dx() + (u * u * v).ds(marker) + (k * v).ds(marker);
+    const std::vector<FormExpr> other_residuals = {
+        inner(grad(u), grad(v)).dx(),
+        (u * u * v).dx(),
+    };
+
+    auto options = makeUnitTestJITOptions();
+    options.vectorize = true;
+    options.dump_directory = "svmp_fe_jit_dumps_tests_colocated_failed_compile";
+    FormCompiler compiler;
+    const auto make_kernel = [&](const FormExpr& residual) {
+        auto kernel = std::make_shared<SymbolicNonlinearFormKernel>(compiler.compileResidual(residual),
+                                                                    NonlinearKernelOutput::Both);
+        kernel->resolveInlinableConstitutives();
+        return kernel;
+    };
+    auto failing = std::make_shared<jit::JITKernelWrapper>(make_kernel(failing_residual), options);
+    failing->ensureCompiled();
+    ASSERT_FALSE(failing->isJITReady()) << "the wrapper's own compile was expected to fail";
+
+    std::vector<MixedBlockKernelSet::BlockSpec> blocks;
+    blocks.push_back(MixedBlockKernelSet::BlockSpec{
+        .test_field = 0, .trial_field = 0, .want_matrix = true, .want_vector = true, .fallback_kernel = failing});
+    for (const auto& residual : other_residuals) {
+        blocks.push_back(MixedBlockKernelSet::BlockSpec{
+            .test_field = 0,
+            .trial_field = 0,
+            .want_matrix = true,
+            .want_vector = true,
+            .fallback_kernel = std::make_shared<jit::JITKernelWrapper>(make_kernel(residual), options),
+        });
+    }
+    MixedBlockKernelSet set(std::move(blocks), jit::JITCompiler::getOrCreate(options), options);
+    EXPECT_EQ(set.primeColocatedTextLayout(), other_residuals.size());
+    EXPECT_FALSE(failing->isJITReady());
+
+    const std::function<std::optional<Real>(std::string_view)> parameters =
+        [](std::string_view name) -> std::optional<Real> {
+        return name == "k" ? std::optional<Real>(Real(2.5)) : std::nullopt;
+    };
+    const std::vector<Real> state = {0.3, -0.7, 1.1, 0.4};
+    const auto boundary = [&](assembly::AssemblyKernel& kernel) {
+        assembly::StandardAssembler assembler;
+        assembler.setDofMap(dof_map);
+        assembler.setRealParameterGetter(&parameters);
+        assembler.setCurrentSolution(state);
+        const auto n = dof_map.getNumDofs();
+        assembly::DenseMatrixView J(n);
+        assembly::DenseVectorView R(n);
+        J.zero();
+        R.zero();
+        (void)assembler.assembleBoundaryFaces(mesh, marker, space, kernel, &J, &R);
+        std::vector<Real> out(J.data().begin(), J.data().end());
+        for (GlobalIndex i = 0; i < n; ++i) {
+            out.push_back(R.getVectorEntry(i));
+        }
+        return out;
+    };
+    const auto got = boundary(*failing);
+    auto interpreted = make_kernel(failing_residual);
+    const auto expected = boundary(*interpreted);
+    Real scale = 0.0;
+    for (const auto a : expected) {
+        scale = std::max(scale, std::abs(a));
+    }
+    ASSERT_GT(scale, 0.0);
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_NEAR(got[i], expected[i], 1e-12 * scale) << "boundary J/R entry " << i;
+    }
+}
+
+// A colocated address takes the argument convention of the compiler that
+// emitted it. A wrapper that calls its cell kernels with another convention
+// refuses the address instead of calling it with arguments it misreads; a
+// wrapper of the same convention takes it.
+TEST(JITColocatedKernels, WrapperRefusesAColocatedAddressOfAnotherConvention)
+{
+    requireLLVMJITOrSkip();
+
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    FormCompiler compiler;
+    const auto u = FormExpr::trialFunction(space, "u");
+    const auto v = FormExpr::testFunction(space, "v");
+    auto mass_ir = compiler.compileBilinear((u * v).dx());
+    auto stiffness_ir = compiler.compileBilinear(inner(grad(u), grad(v)).dx());
+
+    auto batch_options = makeUnitTestJITOptions();
+    batch_options.vectorize = true;
+    batch_options.dump_directory = "svmp_fe_jit_dumps_tests_colocated_convention";
+    auto one_cell_options = batch_options;
+    one_cell_options.vectorize = false;
+
+    std::vector<jit::JITCompiler::ColocatedKernelSpec> specs;
+    for (const FormIR* ir : {&mass_ir, &stiffness_ir}) {
+        specs.push_back(jit::JITCompiler::ColocatedKernelSpec{
+            .ir = ir,
+            .term_indices = cellTermIndices(*ir),
+            .domain = IntegralDomain::Cell,
+        });
+    }
+    std::vector<jit::JITCompiler::ColocatedKernelResult> results;
+    const auto colocated = jit::JITCompiler::getOrCreate(batch_options)->compileColocated(specs, results);
+    ASSERT_TRUE(colocated.ok) << colocated.message;
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_NE(results[0].address, 0u);
+    EXPECT_EQ(results[0].abi_version, jit::kernelArgsABIVersion(batch_options, IntegralDomain::Cell));
+    EXPECT_NE(results[0].abi_version, jit::kernelArgsABIVersion(one_cell_options, IntegralDomain::Cell));
+
+    auto mass = std::make_shared<FormKernel>(compiler.compileBilinear((u * v).dx()));
+    jit::JITKernelWrapper one_cell(mass, one_cell_options);
+    try {
+        one_cell.setExternalCellAddress(results[0].address, results[0].abi_version);
+        ADD_FAILURE() << "an address of another argument convention was taken";
+    } catch (const InvalidArgumentException& e) {
+        EXPECT_NE(std::string(e.what()).find("argument convention"), std::string::npos) << e.what();
+    }
+
+    jit::JITKernelWrapper batch(mass, batch_options);
+    EXPECT_NO_THROW(batch.setExternalCellAddress(results[0].address, results[0].abi_version));
+    EXPECT_TRUE(batch.isJITReady());
 }
 
 TEST(JITCoupledKernels, CompileDirectBlockOrderingAndOutputBuffers)

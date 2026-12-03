@@ -159,8 +159,12 @@ public:
      *  The address is the cell kernel of the wrapper's matrix form (a
      *  FormKernel's form, a LinearFormKernel's bilinear part, a
      *  SymbolicNonlinearFormKernel's tangent) and replaces that dispatch only.
-     *  Bypasses the normal maybeCompile() path. */
-    void setExternalCellAddress(std::uintptr_t addr);
+     *  Bypasses the normal maybeCompile() path.
+     *  @p abi_version is the argument convention the kernel takes
+     *  (JITCompiler::ColocatedKernelResult::abi_version); an address of another
+     *  convention than the one this wrapper calls its cell kernels with
+     *  (kernelArgsABIVersion(jitOptions(), Cell)) is refused. */
+    void setExternalCellAddress(std::uintptr_t addr, std::uint32_t abi_version);
 
 private:
     enum class WrappedKind : std::uint8_t {

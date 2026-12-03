@@ -204,6 +204,40 @@ TEST(FormCompilerTest, RequiresTopLevelIntegrals)
     EXPECT_THROW((void)compiler.compileBilinear(not_integrated), std::invalid_argument);
 }
 
+// A constant zero summand of a sum of integrals contributes no term (a
+// simplified derivative can keep one): the form compiles to the terms of its
+// integrals. A nonzero constant summand is still refused.
+TEST(FormCompilerTest, ZeroSummandOfASumOfIntegralsContributesNoTerm)
+{
+    FormCompiler compiler;
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    const auto u = FormExpr::trialFunction(space, "u");
+    const auto v = FormExpr::testFunction(space, "v");
+    const auto zero = FormExpr::constant(0.0);
+    const auto mass = (u * v).dx();
+    const auto stiffness = inner(grad(u), grad(v)).dx();
+
+    const auto reference = compiler.compileBilinear(mass - stiffness);
+    ASSERT_EQ(reference.terms().size(), 2u);
+    const std::vector<FormExpr> forms = {
+        (zero + mass) - stiffness,
+        (mass + zero) - stiffness,
+        mass - (stiffness - zero),
+        (mass - zero) - stiffness,
+        (-zero + mass) - stiffness,
+    };
+    for (const auto& form : forms) {
+        SCOPED_TRACE(form.toString());
+        const auto ir = compiler.compileBilinear(form);
+        ASSERT_EQ(ir.terms().size(), reference.terms().size());
+        for (std::size_t t = 0; t < ir.terms().size(); ++t) {
+            EXPECT_EQ(ir.terms()[t].domain, reference.terms()[t].domain);
+            EXPECT_EQ(ir.terms()[t].integrand.toString(), reference.terms()[t].integrand.toString());
+        }
+    }
+    EXPECT_THROW((void)compiler.compileBilinear(FormExpr::constant(2.0) + mass), std::invalid_argument);
+}
+
 TEST(FormCompilerTest, CompileLinearRejectsTrial)
 {
     FormCompiler compiler;

@@ -209,6 +209,7 @@ PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
         throw std::invalid_argument("material correction requires one positive finite interval");
     PlanarMaterialP1Correction result;
     Words folded_sources;
+    bool any_velocity_change = false;
     withVertexStencils(owned, cut, target, mesh, coefficients, 2, comm, [&](const auto& sources) {
         result.trajectories.resize(owned.size());
         for (const auto& [id, source] : sources) {
@@ -218,16 +219,20 @@ PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
             }
             const auto i = source.position;
             if (!Builder::correctVertexTrajectory(owned[i], source.stencils, coefficients, elapsed,
-                                                  result.trajectories[i], result.maximum_velocity_change)) {
+                                                  result.trajectories[i], result.maximum_velocity_change, any_velocity_change)) {
+                if (!std::isfinite(result.maximum_velocity_change)) return;
                 if (result.status == Status::Ready) result.status = Status::Folded;
                 folded_sources.insert(folded_sources.end(), {static_cast<std::uint64_t>(id.parent), id.region, id.simplex});
             }
         }
     });
+    result.maximum_velocity_change = collectiveMaxDouble(result.maximum_velocity_change, comm);
+    if (!std::isfinite(result.maximum_velocity_change) ||
+        (result.maximum_velocity_change == 0 && collectiveAnyTrue(any_velocity_change, comm)))
+        throw std::range_error("unrepresentable material velocity correction");
     const bool missing = collectiveAnyTrue(result.status == Status::MissingTrace, comm);
     const bool folded = collectiveAnyTrue(result.status == Status::Folded, comm);
     result.status = missing ? Status::MissingTrace : (folded ? Status::Folded : Status::Ready);
-    result.maximum_velocity_change = collectiveMaxDouble(result.maximum_velocity_change, comm);
     if (result.status == Status::Folded) {
         const auto ids = collectiveGatherWords(folded_sources, comm, "locate folded trajectory corrections");
         Words local;

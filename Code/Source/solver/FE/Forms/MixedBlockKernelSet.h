@@ -114,8 +114,11 @@ public:
     [[nodiscard]] bool isResolved() const noexcept { return resolved_; }
     void setResolved() { resolved_ = true; }
 
-    /** Optional text-layout optimization after exact per-block priming. */
-    void primeColocatedTextLayout();
+    /** Optional text-layout optimization after exact per-block priming.
+     *  Each block's cell kernel is colocated with the compiler of its
+     *  wrapper's own options, whose argument convention the wrapper calls.
+     *  Returns the number of blocks whose cell kernel was colocated. */
+    std::size_t primeColocatedTextLayout();
 
 private:
     std::vector<BlockSpec> blocks_;

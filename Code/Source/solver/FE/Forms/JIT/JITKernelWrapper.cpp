@@ -3049,10 +3049,23 @@ bool JITKernelWrapper::hasCompiledInteriorFaceTangentDispatch(
            compiled_tangent_.interior_by_region.end();
 }
 
-void JITKernelWrapper::setExternalCellAddress(std::uintptr_t addr)
+void JITKernelWrapper::setExternalCellAddress(std::uintptr_t addr, std::uint32_t abi_version)
 {
     if (addr == 0) {
         return;
+    }
+    // A cell kernel called with the arguments of another convention misreads
+    // them: a batch kernel given one cell's arguments takes its entry count
+    // from their padding and its entry pointers from their fields, so it
+    // computes nothing or reads invalid memory.
+    const auto expected = kernelArgsABIVersion(options_, IntegralDomain::Cell);
+    if (abi_version != expected) {
+        std::ostringstream msg;
+        msg << "JITKernelWrapper::setExternalCellAddress: kernel '" << fallback_->name()
+            << "' calls its cell kernels with argument convention 0x" << std::hex << expected
+            << ", but the address takes convention 0x" << abi_version << std::dec
+            << "; compile it with this wrapper's options (jitOptions())";
+        FE_THROW(InvalidArgumentException, msg.str());
     }
 
     std::lock_guard<std::mutex> lock(jit_mutex_);
