@@ -18,6 +18,7 @@
 #include "Systems/SystemsExceptions.h"
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/CollocationMethods.h"
+#include "TimeStepping/ConstantStepRequirement.h"
 #include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/NewmarkBeta.h"
 #include "TimeStepping/OverlappingFieldInitialization.h"
@@ -1428,6 +1429,22 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         }
     }
     setLinearDirichletDofs(linear, transient.system().constraints());
+
+    // A formulation that requires constant steps refuses a run that changes
+    // the step by design.
+    if (const auto* requirement = findConstantStepRequirement(transient.system());
+        requirement != nullptr && (options_.step_controller || options_.scheme == SchemeKind::VSVO_BDF)) {
+        std::string owners;
+        for (const auto& owner : requirement->owners) {
+            owners += (owners.empty() ? "" : ", ") + owner;
+        }
+        FE_THROW(systems::InvalidStateException,
+                 "TimeLoop: " + owners + " requires constant steps (its energy statement telescopes across steps "
+                     "of one length); refusing a run with " +
+                     std::string(options_.scheme == SchemeKind::VSVO_BDF ? "the variable-step, variable-order BDF scheme"
+                                                                         : "a step controller") +
+                     ". Run with a fixed step and no step controller.");
+    }
 
     // The first-order generalized-alpha start-up rate solve refuses a declared
     // overlap on its residual operator.  Refused here, before the step loop, so

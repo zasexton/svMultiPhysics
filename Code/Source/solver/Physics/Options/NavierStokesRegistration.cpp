@@ -1941,9 +1941,12 @@ ResolvedOnePhaseNavierStokesInput resolve_one_phase_navier_stokes_input(
       options.stabilization = NavierStokesStabilization::ResidualVMS;
     } else if (method == "ContinuousInteriorPenalty") {
       options.stabilization = NavierStokesStabilization::ContinuousInteriorPenalty;
+    } else if (method == "DynamicASGS") {
+      options.stabilization = NavierStokesStabilization::DynamicASGS;
     } else {
       throw std::runtime_error(
-          "[svMultiPhysics::Physics] Stabilization_method must be ResidualVMS or ContinuousInteriorPenalty, got '" +
+          "[svMultiPhysics::Physics] Stabilization_method must be ResidualVMS, ContinuousInteriorPenalty or "
+          "DynamicASGS, got '" +
           method + "'");
     }
   }

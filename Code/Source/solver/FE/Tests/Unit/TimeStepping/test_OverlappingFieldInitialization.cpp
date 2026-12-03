@@ -382,8 +382,22 @@ struct Model {
     std::size_t n{0};
 };
 
+/// The load of the model.
+enum class Load {
+    Smooth,     ///< load(dim)
+    Zero,       ///< f = 0
+    Gradient,   ///< f = grad(phi), phi = x + 2 y (+ 3 z): balanced by p = phi at rest
+};
+
+/// phi of Load::Gradient (zero at node 0, the held multiplier node, the origin).
+double restPotential(const std::array<Real, 3>& x)
+{
+    return x[0] + 2.0 * x[1] + 3.0 * x[2];
+}
+
 struct BuildOptions {
     bool declare_overlap{true};
+    Load load{Load::Smooth};
     /// Also install "plain": the same rows with each rate term in its own
     /// field's row only (a nonsingular mass, no overlap).
     bool second_operator{false};
@@ -414,7 +428,11 @@ Model buildModel(ElementType type, const BuildOptions& build = {})
 
     const auto kappa = forms::FormExpr::constant(kKappa);
     const auto beta = forms::FormExpr::constant(kBeta);
-    const auto f = load(dim);
+    const auto c = [](double v) { return forms::FormExpr::constant(v); };
+    const auto f = build.load == Load::Smooth ? load(dim)
+                   : build.load == Load::Zero
+                       ? (dim == 2 ? forms::as_vector({c(0.0), c(0.0)}) : forms::as_vector({c(0.0), c(0.0), c(0.0)}))
+                       : (dim == 2 ? forms::as_vector({c(1.0), c(2.0)}) : forms::as_vector({c(1.0), c(2.0), c(3.0)}));
     const auto rates = forms::inner(forms::dt(U.state), U.test).dx() + forms::inner(forms::dt(Z.state), U.test).dx() +
                        forms::inner(forms::dt(U.state), Z.test).dx() + forms::inner(forms::dt(Z.state), Z.test).dx();
     const auto spatial = (kappa * forms::inner(forms::grad(U.state), forms::grad(U.test))).dx() -
@@ -1518,6 +1536,76 @@ INSTANTIATE_TEST_SUITE_P(Elements, OverlappingFieldInitialization,
 // P2-D-7: the refusal reaches the caller under a retrying step controller.
 // ---------------------------------------------------------------------------
 
+// A start from rest: zero data (zero state, load and rates), and a
+// hydrostatic rest (u = z = 0, p = phi linear, load grad(phi)), whose rows
+// vanish because each of their terms does or because the load is balanced by
+// the multiplier.  The relative defects then compare round-off with round
+// off; the data are accepted at round-off of the operator applied to them:
+// the rates vanish and the multiplier is phi.
+TEST(OverlappingFieldInitializationRest, StartsFromRest)
+{
+    for (const auto type : {ElementType::Triangle3, ElementType::Quad4, ElementType::Tetra4, ElementType::Hex8}) {
+        for (const auto load : {Load::Zero, Load::Gradient}) {
+            // The hydrostatic balance is exact on affine cells (on the moved
+            // multilinear cells the quadrature of the balance is not).
+            const bool affine = type == ElementType::Triangle3 || type == ElementType::Tetra4;
+            if (load == Load::Gradient && !affine) {
+                continue;
+            }
+            SCOPED_TRACE(std::string(elementName(type)) + (load == Load::Zero ? " zero data" : " hydrostatic rest"));
+            auto m = buildModel(type, {.load = load});
+            auto factory = ts_test::createTestFactory();
+            if (!factory) {
+                GTEST_SKIP() << "Eigen backend not available";
+            }
+            auto linear = factory->createLinearSolver(directSolve());
+            Vec given(m.n, 0.0);
+            Vec phi(m.n, 0.0);
+            if (load == Load::Gradient) {
+                const auto& map = m.sys->fieldDofHandler(m.p).getDofMap();
+                const auto offset = static_cast<std::size_t>(m.sys->fieldDofOffset(m.p));
+                for (GlobalIndex cell = 0; cell < m.mesh->numCells(); ++cell) {
+                    const auto& vertices = m.mesh->cells().at(static_cast<std::size_t>(cell));
+                    const auto dofs = map.getCellDofs(cell);
+                    for (std::size_t i = 0; i < vertices.size(); ++i) {
+                        phi[static_cast<std::size_t>(dofs[i]) + offset] =
+                            restPotential(m.mesh->getNodeCoordinates(vertices[i]));
+                    }
+                }
+                given = phi;
+            }
+            auto history = ts::TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m.n), 2);
+            for (int k = 1; k <= history.historyDepth(); ++k) {
+                setVector(history.uPrevK(k), given);
+            }
+            history.resetCurrentToPrevious();
+            history.setPrevDt(0.01);
+            ts::OverlapInitializationReport report{};
+            ASSERT_NO_THROW(report = ts::initializeOverlappingFields(*m.sys, *factory, *linear, history, {.time = 0.0}));
+            const auto y = copyOf(history.uSpan());
+            const auto rate = copyOf(history.uDotSpan());
+            double state_error = 0.0, rate_size = 0.0, phi_size = 0.0;
+            for (std::size_t i = 0; i < m.n; ++i) {
+                state_error = std::max(state_error, std::abs(y[i] - phi[i]));
+                rate_size = std::max(rate_size, std::abs(rate[i]));
+                phi_size = std::max(phi_size, std::abs(phi[i]));
+            }
+            std::printf("rest %s %s: rate_defect=%.3g residual_roundoff=%.3g rate_roundoff=%.3g |y - phi|=%.3g "
+                        "|rate|=%.3g\n",
+                        elementName(type), load == Load::Zero ? "zero" : "hydrostatic", report.rate_defect,
+                        report.residual_roundoff, report.rate_roundoff, state_error, rate_size);
+            if (load == Load::Zero) {
+                EXPECT_EQ(state_error, 0.0);
+                EXPECT_EQ(rate_size, 0.0);
+            } else {
+                EXPECT_LE(state_error, 1e-12 * phi_size);
+                // Round-off of the rate rows over the mass: |J| |phi| eps / |M| in size.
+                EXPECT_LE(rate_size, 1e-10 * phi_size);
+            }
+        }
+    }
+}
+
 TEST(OverlappingFieldInitializationController, RefusalReachesTheCallerOfARetryingLoop)
 {
     const auto type = ElementType::Triangle3;
@@ -1592,8 +1680,20 @@ TEST(OverlappingFieldInitializationController, RefusalReachesTheCallerOfARetryin
 constexpr double kDensity = 1.3;
 constexpr double kDamping0 = 40.0;
 constexpr double kDampingSpeed = 25.0;
+/// The amplitude of the far start (NonlinearSplitConvergesFromFarData).
+constexpr double kFarStartAmplitude = 20.0;
+constexpr double kFarStartKappa = 0.01;
+constexpr double kFarStartDamping0 = 1.0;
+constexpr double kFarStartSpeed = 5.0;
 
-Model buildNonlinearModel(ElementType type, bool declare)
+/// The coefficients of the nonlinear model (defaults: the P2-D-8 model).
+struct NonlinearCoefficients {
+    double kappa{kKappa};
+    double damping0{kDamping0};
+    double damping_speed{kDampingSpeed};
+};
+
+Model buildNonlinearModel(ElementType type, bool declare, const NonlinearCoefficients& coefficients = {})
 {
     Model m;
     m.mesh = makeGrid(type, gridOf(type));
@@ -1610,11 +1710,12 @@ Model buildNonlinearModel(ElementType type, bool declare)
     using forms::FormExpr;
     const auto c = [](double v) { return FormExpr::constant(v); };
     const auto rho = c(kDensity);
-    const auto kappa = c(kKappa);
+    const auto kappa = c(coefficients.kappa);
     const auto f = load(dim);
     const auto a = U.state;
     const auto T = [&](const FormExpr& v) { return rho * (forms::advect(a, v) + c(0.5) * forms::div(a) * v); };
-    const auto beta = forms::sqrt(c(kDamping0 * kDamping0) + c(kDampingSpeed * kDampingSpeed) * forms::inner(a, a));
+    const auto beta = forms::sqrt(c(coefficients.damping0 * coefficients.damping0) +
+                                  c(coefficients.damping_speed * coefficients.damping_speed) * forms::inner(a, a));
     const auto rates = (rho * forms::inner(forms::dt(U.state), U.test)).dx() +
                        (rho * forms::inner(forms::dt(Z.state), U.test)).dx() +
                        (rho * forms::inner(forms::dt(U.state), Z.test)).dx() +
@@ -1951,6 +2052,51 @@ TEST_P(OverlappingFieldInitializationNonlinear, RatesAreIndividuallyCompatible)
                     elementName(type), fmt(dt).c_str(), its_a.c_str(), its_b.c_str(), fmt(fields).c_str());
         EXPECT_EQ(a.iterations, b.iterations) << "dt " << dt;
         EXPECT_LE(fields, 1e-9) << "dt " << dt;
+    }
+}
+
+// A far start of the nonlinear (self-advecting) split: the resolved field at
+// a large amplitude, the copy and the multiplier at zero, weak diffusion and
+// damping.  Undamped and with 10 iterations the split Newton stops at a
+// relative residual of 7e-2; with the step halved until the residual
+// decreases and 50 iterations it converges (21 and 25 iterations).
+TEST(OverlappingFieldInitializationFarStart, NonlinearSplitConvergesFromFarData)
+{
+    if (!ts_test::createTestFactory()) {
+        GTEST_SKIP() << "Eigen backend not available";
+    }
+    const double amplitude = kFarStartAmplitude;
+    for (const auto type : {ElementType::Triangle3, ElementType::Quad4}) {
+        SCOPED_TRACE(elementName(type));
+        // Weak diffusion and damping against the advection: a strongly nonlinear split.
+        const NonlinearCoefficients far{
+            .kappa = kFarStartKappa, .damping0 = kFarStartDamping0, .damping_speed = kFarStartSpeed};
+        auto m = buildNonlinearModel(type, true, far);
+        const auto d = dofSets(m);
+        Vec given(m.n, 0.0);
+        for (const auto& [key, dof] : d.u_node) {
+            const auto xyz = m.mesh->getNodeCoordinates(key.first);
+            const double bump = xyz[0] * (1.0 - xyz[0]) * xyz[1] * (1.0 - xyz[1]);
+            given[dof] = amplitude * bump * (key.second == 0 ? 16.0 * (1.0 + xyz[0]) : 8.0 * (2.0 - 3.0 * xyz[1]));
+        }
+        for (const auto i : d.u_held) {
+            given[i] = 0.0;
+        }
+        auto factory = ts_test::createTestFactory();
+        auto linear = factory->createLinearSolver(directSolve());
+        auto history = ts::TimeHistory::allocate(*factory, static_cast<GlobalIndex>(m.n), 2);
+        for (int k = 1; k <= history.historyDepth(); ++k) {
+            setVector(history.uPrevK(k), given);
+        }
+        history.resetCurrentToPrevious();
+        history.setPrevDt(0.01);
+        ts::OverlapInitializationReport report{};
+        ASSERT_NO_THROW(report = ts::initializeOverlappingFields(*m.sys, *factory, *linear, history, {.time = 0.0}));
+        std::printf("far start %s amplitude %.3g: split before %.3g, split iterations %d, split %.3g, rate %.3g\n",
+                    elementName(type), amplitude, report.split_defect_before, report.split_iterations,
+                    report.split_defect, report.rate_defect);
+        EXPECT_LE(report.split_defect, 1e-10);
+        EXPECT_LE(report.rate_defect, 1e-10);
     }
 }
 

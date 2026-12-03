@@ -42,6 +42,7 @@
 #include "FE/Core/OptionSchema.h"
 #include "FE/Forms/BoundaryConditions.h"
 #include "FE/Forms/ConstitutiveModel.h"
+#include "FE/Forms/DynamicSubscale.h"
 #include "FE/Forms/FormExpr.h"
 #include "FE/Interfaces/ContactLineGeometryCertificate.h"
 #include "FE/Spaces/FunctionSpace.h"
@@ -389,10 +390,20 @@ struct FreeSurfaceBoundary {
  * dt -> 0 (Burman and Fernandez 2008 prove pressure stability of symmetric
  * stabilization without a lower bound on the step).  Fitted meshes only for
  * now: a cut phase needs the interior facets of its active mesh.
+ *
+ * DynamicASGS: dynamic algebraic subgrid scales.  The velocity subscale z is a
+ * field of its own, a cell-wise discontinuous copy of the velocity space,
+ * driven by the full strong momentum residual and integrated in time with the
+ * velocity (FE::forms::dynamicSubscaleForms; navierStokesVMSIntegrands states
+ * the equations).  Exactly consistent, and its damping holds no time step,
+ * so the pressure control does not fade as dt -> 0 (Codina, Principe, Guasch
+ * and Badia 2007; Badia and Codina 2009).  Fitted meshes, constant
+ * viscosity, a fixed domain and constant steps only for now.
  */
 enum class NavierStokesStabilization : std::uint8_t {
     ResidualVMS,
     ContinuousInteriorPenalty,
+    DynamicASGS,
 };
 
 /**
@@ -414,6 +425,26 @@ struct ContinuousInteriorPenaltyCoefficients {
     FE::Real divergence{0.01};   // gamma_d: rho h^2 xi |beta| [div u][div v]
     FE::Real pressure{0.03};     // gamma_p: h^3 / max(mu, rho |beta| h) [grad p].[grad q]
 };
+
+/**
+ * @brief The constants of the subscale damping of the dynamic subgrid scales,
+ *
+ *   beta = sqrt((c_nu mu / h^2)^2 + (c_a rho |u| / h)^2),   h = h() (cell diameter),
+ *
+ * one pair per element family and polynomial degree of the velocity.  c_nu
+ * makes the stress-divergence cross term of the energy identity positive
+ * (the inverse-estimate condition); c_a sets the advective time scale.  The
+ * derivation is at dynamicSubscaleDampingCoefficients (the module source).
+ */
+struct DynamicSubscaleDampingCoefficients {
+    FE::Real viscous{0.0};     // c_nu
+    FE::Real advective{0.0};   // c_a
+};
+
+/// The damping constants of a velocity of degree @p order on @p cell, or
+/// nothing when no derivation covers that element (the option refuses it).
+[[nodiscard]] std::optional<DynamicSubscaleDampingCoefficients>
+dynamicSubscaleDampingCoefficients(FE::ElementType cell, int order);
 
 enum class ALEMomentumForm : std::uint8_t {
     Legacy,
@@ -1150,6 +1181,14 @@ struct NavierStokesTerms {
     int dim{3};
 };
 
+/// The subscale of the dynamic subgrid scales: z, a cell-wise discontinuous
+/// copy of the velocity space, its test function and the damping constants.
+struct NavierStokesDynamicSubscale {
+    FE::forms::FormExpr z;   // StateField of the subscale
+    FE::forms::FormExpr w;   // its TestField
+    DynamicSubscaleDampingCoefficients damping{};
+};
+
 struct NavierStokesVMSSettings {
     bool convection{true};
     bool ale{false};
@@ -1161,6 +1200,7 @@ struct NavierStokesVMSSettings {
     FE::Real epsilon{1.0e-12}; // Inverse time squared.
     NavierStokesStabilization stabilization{NavierStokesStabilization::ResidualVMS};
     ContinuousInteriorPenaltyCoefficients continuous_interior_penalty{};
+    NavierStokesDynamicSubscale dynamic_subscale{};   // DynamicASGS only
 };
 
 /// Integrands of the bulk residual.
@@ -1178,6 +1218,10 @@ struct NavierStokesVMSIntegrands {
     // Continuous interior penalty: integrands over the interior facets (.dS()).
     FE::forms::FormExpr interior_facet_momentum;     // streamline and divergence jumps
     FE::forms::FormExpr interior_facet_continuity;   // pressure-gradient jumps
+    // Dynamic subgrid scales: the subscale closure, each term integrated over
+    // the whole mesh (fitted meshes only), to be added to the momentum and
+    // continuity forms, which then hold the Galerkin rows alone.
+    std::optional<FE::forms::DynamicSubscaleForms> dynamic_subscale;
 };
 
 /// Velocity and pressure fields and their tests identify the parent cell family.

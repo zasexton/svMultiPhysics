@@ -203,6 +203,10 @@ struct NavierStokesPreflight {
     std::vector<FE::forms::BoundaryDomain> required_nitsche_routes;
     std::vector<PreparedFittedNormalBoundary> fitted_normal_boundaries;
     bool has_exterior_free_surface{false};
+    // DynamicASGS: the velocity subscale (a cell-wise discontinuous copy of
+    // the velocity space) and the damping constants of the velocity's cell.
+    std::optional<FE::systems::FieldSpec> subscale_spec;
+    std::optional<DynamicSubscaleDampingCoefficients> subscale_damping;
 };
 
 /// Every check of a Navier-Stokes registration that runs before the system is

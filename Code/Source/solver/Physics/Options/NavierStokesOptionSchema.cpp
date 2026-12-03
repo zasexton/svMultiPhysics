@@ -40,6 +40,7 @@
 #include "FE/Systems/ALEBinding.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/SystemCollectives.h"
+#include "FE/Spaces/ProductSpace.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "Interfaces/GeneratedInterfaceBoundaryIntersectionDomain.h"
 #include "Interfaces/LevelSetInterfaceDomain.h"
@@ -319,7 +320,7 @@ opt::OptionSchema<NavierStokesInputView> makeNavierStokesEquationSchema()
     addPhysicalModelKey(schema, &V::physical_model);
     schema.key("Use_taylor_hood_type_basis", &V::use_taylor_hood_type_basis, relaxedBool());
     schema.key("Stabilization_method", &V::stabilization_method, opt::StringCodec{},
-               opt::KeySettings{.doc = "ResidualVMS (default) or ContinuousInteriorPenalty"});
+               opt::KeySettings{.doc = "ResidualVMS (default), ContinuousInteriorPenalty or DynamicASGS"});
     addSharedNavierStokesKeys(schema);
     return schema;
 }
@@ -1070,6 +1071,40 @@ std::string continuousInteriorPenaltyJson(
     return out.str();
 }
 
+/// The method, the subscale field and the damping constants of the dynamic
+/// subgrid scales, when selected; nothing otherwise.
+std::string dynamicSubgridScalesJson(
+    const formulations::navier_stokes::IncompressibleNavierStokesVMSOptions& options,
+    const FE::systems::FESystem& system)
+{
+    if (options.stabilization != formulations::navier_stokes::NavierStokesStabilization::DynamicASGS) {
+        return {};
+    }
+    const auto velocity = system.findFieldByName(options.velocity_field_name);
+    const auto subscale = system.findFieldByName(options.velocity_field_name + "_subscale");
+    if (velocity == FE::INVALID_FIELD_ID || subscale == FE::INVALID_FIELD_ID) {
+        throw std::logic_error("Navier-Stokes effective configuration: the DynamicASGS fields are not registered");
+    }
+    const auto& space = *system.fieldRecord(velocity).space;
+    const auto* product = dynamic_cast<const FE::spaces::ProductSpace*>(&space);
+    const auto& base = product != nullptr ? *product->base_space() : space;
+    const auto damping =
+        formulations::navier_stokes::dynamicSubscaleDampingCoefficients(base.element_type(), base.polynomial_order());
+    if (!damping) {
+        throw std::logic_error("Navier-Stokes effective configuration: no DynamicASGS damping constants");
+    }
+    std::ostringstream out;
+    out << ",\"method\":\"DynamicASGS\",\"dynamic_subgrid_scales\":{\"subscale_field\":"
+        << json::quote(system.fieldRecord(subscale).name)
+        << ",\"subscale_space\":\"cellwise_discontinuous_copy_of_velocity\""
+        << ",\"velocity_degree\":" << base.polynomial_order()
+        << ",\"damping\":\"sqrt((c_nu mu/h^2)^2+(c_a rho|u|/h)^2)\",\"h\":\"cell_diameter\""
+        << ",\"c_nu\":" << jsonReal(damping->viscous) << ",\"c_a\":" << jsonReal(damping->advective)
+        << ",\"advector\":\"resolved_velocity\",\"convection\":\"skew_symmetric\""
+        << ",\"tangent\":\"full_newton\"}";
+    return out.str();
+}
+
 [[nodiscard]] EffectiveConfigurationArtifact makeEffectiveConfigurationArtifact(
     const IncompressibleNavierStokesVMSOptions& options,
     std::vector<FreeSurfaceBoundary> free_surfaces,
@@ -1162,6 +1197,7 @@ std::string continuousInteriorPenaltyJson(
         << ",\"ct_c\":" << jsonReal(options.ct_c)
         << ",\"epsilon\":" << jsonReal(options.stabilization_epsilon)
         << continuousInteriorPenaltyJson(options)
+        << dynamicSubgridScalesJson(options, system)
         << '}'
         << ",\"maintenance_policy\":{\"owner_component\":\"level_set_transport\",\"coupling\":\"one_way_velocity_to_extension_to_level_set\"}"
         << ",\"extension_guards\":{\"physical_momentum_dry_extension_allowed\":false,\"auxiliary_extension_owner\":\"level_set_transport\",\"external_owner_required\":true}"
