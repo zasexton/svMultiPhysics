@@ -47,7 +47,7 @@ PetscFactory::createMatrix(const sparsity::DistributedSparsityPattern& sparsity)
 
 std::unique_ptr<GenericVector> PetscFactory::createVector(GlobalIndex size) const
 {
-    if (cached_.valid && cached_.global_size == size && cached_.local_owned_size >= 0) {
+    if (createsGhostedVector(size)) {
         return std::make_unique<PetscVector>(cached_.local_owned_size, cached_.global_size, cached_.ghost_global_indices);
     }
     return std::make_unique<PetscVector>(size);

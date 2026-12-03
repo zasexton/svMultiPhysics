@@ -26,6 +26,9 @@
 
 namespace svmp {
 namespace FE {
+namespace systems {
+class CollectiveCommunicator;
+}
 namespace sparsity {
 class DistributedSparsityPattern;
 } // namespace sparsity
@@ -72,6 +75,17 @@ namespace backends {
 #if defined(FE_HAS_MPI) && FE_HAS_MPI
     /// Communicator over which the factory distributes its vector rows.
     [[nodiscard]] virtual MPI_Comm vectorCommunicator() const { return MPI_COMM_SELF; }
+#endif
+
+    /// Qualify the native allocation and halo on the caller's known communicator
+    /// before using a factory selected independently on each rank.
+    void requireCompatibleVectorCreation(GlobalIndex size, const systems::CollectiveCommunicator& comm) const;
+
+#if defined(FE_HAS_MPI) && FE_HAS_MPI
+protected:
+    /// A backend borrowing an MPI context calls this during coherent collective
+    /// setup. The identifier belongs to the context's lifetime, including reuse.
+    static void registerVectorCommunicator(MPI_Comm comm);
 #endif
 };
 

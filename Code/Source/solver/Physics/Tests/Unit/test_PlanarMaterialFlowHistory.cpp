@@ -817,7 +817,8 @@ TEST(PlanarMaterialFlowHistoryMPI, PacketRestoresAfterTheWetParentChangesOwner)
                                                         comm.rank() == 0 ? unbound : *to, restored_cut, words), std::exception);
 }
 
-void checkUnpreparedPacketReceiver(bool all_unprepared)
+template<class Check>
+void withRepartitionedPacket(Check check)
 {
     int initialized = 0;
     MPI_Initialized(&initialized);
@@ -839,34 +840,41 @@ void checkUnpreparedPacketReceiver(bool all_unprepared)
     const auto& mesh = dynamic_cast<const assembly::MeshAccess&>(target.system.meshAccess());
     const auto cut = systems::restorePlanarMaterialCheckpoint(request(mesh, 1), mesh, geometry, comm);
     const auto layout = target.restrictTo(cut, comm, dofs::DofNumberingStrategy::Interleaved);
-    const auto ready = distributedFactory(target, comm);
-    backends::BackendFactory::CreateOptions options;
-    options.dof_permutation = target.system.dofPermutation();
-    options.mpi_comm = comm.native();
-    const auto fresh = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
-    const auto& receiver = all_unprepared || comm.rank() == 0 ? *fresh : *ready;
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, receiver, target.u, target.p, *layout, cut, words),
-                 std::exception);
-    auto restored = restorePlanarMaterialTimeHistory(target.system, *ready, target.u, target.p, *layout, cut, words);
-    checkPacket(target, *layout, restored, true, comm);
-    if (all_unprepared) {
-        // A legitimate backend can put every FE row on rank zero. Rank one
-        // still participates with its initialized matrix and empty ownership.
-        const GlobalIndex n = restored.u().size();
-        const GlobalIndex begin = comm.rank() == 0 ? 0 : n;
-        const GlobalIndex count = n - begin;
-        sparsity::DistributedSparsityPattern diagonal(begin, count, begin, count, n, n);
-        diagonal.setDofIndexing(sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved);
-        for (GlobalIndex row = begin; row < n; ++row)
-            diagonal.addEntry(row, row);
-        diagonal.finalize();
-        options.dof_permutation.reset();
-        const auto sparse = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
-        (void)sparse->createMatrix(diagonal);
-        auto sparse_history = restorePlanarMaterialTimeHistory(target.system, *sparse, target.u, target.p, *layout, cut, words);
-        EXPECT_EQ(sparse_history.u().ownedGlobalRows().size(), static_cast<std::size_t>(count));
-        checkPacket(target, *layout, sparse_history, true, comm);
-    }
+    check(target, layout, cut, words, comm);
+}
+
+void checkUnpreparedPacketReceiver(bool all_unprepared)
+{
+    withRepartitionedPacket([&](auto& target, const auto& layout, const auto& cut, const auto& words, const auto& comm) {
+        const auto ready = distributedFactory(target, comm);
+        backends::BackendFactory::CreateOptions options;
+        options.dof_permutation = target.system.dofPermutation();
+        options.mpi_comm = comm.native();
+        const auto fresh = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+        const auto& receiver = all_unprepared || comm.rank() == 0 ? *fresh : *ready;
+        EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, receiver, target.u, target.p, *layout, cut, words),
+                     std::exception);
+        auto restored = restorePlanarMaterialTimeHistory(target.system, *ready, target.u, target.p, *layout, cut, words);
+        checkPacket(target, *layout, restored, true, comm);
+        if (all_unprepared) {
+            // A legitimate backend can put every FE row on rank zero. Rank one
+            // still participates with its initialized matrix and empty ownership.
+            const GlobalIndex n = restored.u().size();
+            const GlobalIndex begin = comm.rank() == 0 ? 0 : n;
+            const GlobalIndex count = n - begin;
+            sparsity::DistributedSparsityPattern diagonal(begin, count, begin, count, n, n);
+            diagonal.setDofIndexing(sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved);
+            for (GlobalIndex row = begin; row < n; ++row)
+                diagonal.addEntry(row, row);
+            diagonal.finalize();
+            options.dof_permutation.reset();
+            const auto sparse = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+            (void)sparse->createMatrix(diagonal);
+            auto sparse_history = restorePlanarMaterialTimeHistory(target.system, *sparse, target.u, target.p, *layout, cut, words);
+            EXPECT_EQ(sparse_history.u().ownedGlobalRows().size(), static_cast<std::size_t>(count));
+            checkPacket(target, *layout, sparse_history, true, comm);
+        }
+    });
 }
 
 TEST(PlanarMaterialFlowHistoryMPI, PacketRejectsAnUnpreparedReceiverOnOneRank)
@@ -877,6 +885,94 @@ TEST(PlanarMaterialFlowHistoryMPI, PacketRejectsAnUnpreparedReceiverOnOneRank)
 TEST(PlanarMaterialFlowHistoryMPI, PacketRejectsUnpreparedReceiversOnEveryRank)
 {
     checkUnpreparedPacketReceiver(true);
+}
+
+enum class HaloMismatch { Rows, Neighbor, Context, Permutation };
+
+void checkPreparedPacketReceiver(HaloMismatch mismatch)
+{
+    withRepartitionedPacket([&](auto& target, const auto& layout, const auto& cut, const auto& words, const auto& comm) {
+        const GlobalIndex n = target.system.dofHandler().getNumDofs();
+        const GlobalIndex begin = comm.rank() == 0 ? 0 : n / 2;
+        const GlobalIndex end = comm.rank() == 0 ? n / 2 : n;
+        const GlobalIndex remote = comm.rank() == 0 ? n / 2 : 0;
+        MPI_Comm first, second, local_only = MPI_COMM_NULL;
+        // Native handles and allocation histories are local to each process.
+        if (comm.rank() == 1) MPI_Comm_dup(MPI_COMM_SELF, &local_only);
+        MPI_Comm_dup(comm.native(), &first);
+        MPI_Comm_dup(comm.native(), &second);
+        const auto factory = [&](MPI_Comm context, int offset, bool permuted) {
+            sparsity::DistributedSparsityPattern pattern(begin, end - begin, begin, end - begin, n, n);
+            pattern.setDofIndexing(sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved);
+            for (auto row = begin; row < end; ++row)
+                pattern.addEntry(row, row);
+            if (offset >= 0) pattern.addEntry(begin, remote + offset);
+            pattern.finalize();
+            if (offset >= 0) pattern.setGhostRows({remote + offset}, {0, 1}, {remote + offset});
+            backends::BackendFactory::CreateOptions options;
+            options.mpi_comm = context;
+            if (permuted) {
+                auto map = std::make_shared<backends::DofPermutation>();
+                for (GlobalIndex row = 0; row < n; ++row) map->forward.push_back(row);
+                std::swap(map->forward[0], map->forward[1]);
+                std::swap(map->forward[n / 2], map->forward[n / 2 + 1]);
+                map->inverse = map->forward;
+                options.dof_permutation = map;
+            }
+            auto result = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+            (void)result->createMatrix(pattern);
+            return result;
+        };
+        const auto check = [&](const auto& backend, int ghost_offset) {
+            auto restored = restorePlanarMaterialTimeHistory(target.system, backend, target.u, target.p, *layout, cut, words);
+            checkPacket(target, *layout, restored, true, comm);
+            const auto slots = packetSlots(restored);
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                const auto expected = packetValues(target, *layout, i, comm);
+                if (ghost_offset >= 0) {
+                    const auto view = slots[i]->createGhostedReadView();
+                    const auto row = remote + ghost_offset;
+                    EXPECT_EQ(std::bit_cast<std::uint64_t>(view->getVectorEntry(row)), std::bit_cast<std::uint64_t>(expected[row]));
+                }
+            }
+        };
+        {
+            const auto a = factory(first, 0, false);
+            const int offset = mismatch == HaloMismatch::Rows ? 1 : (mismatch == HaloMismatch::Neighbor ? -1 : 0);
+            const bool permuted = mismatch == HaloMismatch::Permutation;
+            const auto b = factory(mismatch == HaloMismatch::Context ? second : first, offset, permuted);
+            const auto& mixed = comm.rank() == 0 ? *a : *b;
+            EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, mixed, target.u, target.p, *layout, cut, words),
+                         std::exception);
+            check(*a, 0);
+            check(*b, permuted ? 1 : offset);
+            const auto same = factory(first, 0, false);
+            check(comm.rank() == 0 ? *a : *same, 0);
+        }
+        MPI_Comm_free(&first);
+        MPI_Comm_free(&second);
+        if (local_only != MPI_COMM_NULL) MPI_Comm_free(&local_only);
+    });
+}
+
+TEST(PlanarMaterialFlowHistoryMPI, RejectsMismatchedGhostRows)
+{
+    checkPreparedPacketReceiver(HaloMismatch::Rows);
+}
+
+TEST(PlanarMaterialFlowHistoryMPI, RejectsAnUnmatchedGhostNeighbor)
+{
+    checkPreparedPacketReceiver(HaloMismatch::Neighbor);
+}
+
+TEST(PlanarMaterialFlowHistoryMPI, RejectsMismatchedGhostContexts)
+{
+    checkPreparedPacketReceiver(HaloMismatch::Context);
+}
+
+TEST(PlanarMaterialFlowHistoryMPI, RejectsMismatchedPublicGhostRowPermutations)
+{
+    checkPreparedPacketReceiver(HaloMismatch::Permutation);
 }
 
 TEST(PlanarMaterialFlowHistoryMPI, CarriesNativeCoefficientsToAnotherCellOwnerAndRejectsInvalidData)

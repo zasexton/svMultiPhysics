@@ -27,6 +27,11 @@ public:
     using BackendFactory::createMatrix;
     using BackendFactory::createVector;
 
+    [[nodiscard]] bool createsGhostedVector(GlobalIndex size) const noexcept
+    {
+        return cached_.valid && cached_.global_size == size;
+    }
+
     [[nodiscard]] BackendKind backendKind() const noexcept override { return BackendKind::Trilinos; }
 #if defined(FE_HAS_MPI) && FE_HAS_MPI
     [[nodiscard]] MPI_Comm vectorCommunicator() const override;

@@ -27,6 +27,11 @@ public:
     using BackendFactory::createMatrix;
     using BackendFactory::createVector;
 
+    [[nodiscard]] bool createsGhostedVector(GlobalIndex size) const noexcept
+    {
+        return cached_.valid && cached_.global_size == size && cached_.local_owned_size >= 0;
+    }
+
     [[nodiscard]] BackendKind backendKind() const noexcept override { return BackendKind::PETSc; }
 #if defined(FE_HAS_MPI) && FE_HAS_MPI
     [[nodiscard]] MPI_Comm vectorCommunicator() const override;

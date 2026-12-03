@@ -201,6 +201,31 @@ struct FsilsShared final {
         return ghost_nodes[ghost_idx];
     }
 
+    void requireCompleteVectorPermutation() const
+    {
+        if (!dof_permutation || dof_permutation->empty()) return;
+        const auto count = static_cast<std::size_t>(global_dofs);
+        FE_THROW_IF(dof_permutation->forward.size() != count || dof_permutation->inverse.size() != count,
+                    InvalidArgumentException, "FSILS vector FE/backend permutation is incomplete");
+    }
+
+    /// Map an old-local owned or ghost node with a complete vector permutation.
+    [[nodiscard]] GlobalIndex publicRow(int old, int component) const
+    {
+        const int node = oldToGlobalNode(old);
+        FE_THROW_IF(node < 0 || node >= gnNo || component < 0 || component >= dof, InvalidArgumentException,
+                    "FSILS vector node or component has no valid mapping");
+        const GlobalIndex backend = static_cast<GlobalIndex>(node) * dof + component;
+        FE_THROW_IF(backend < 0 || backend >= global_dofs, InvalidArgumentException,
+                    "FSILS vector backend row is out of range");
+        if (!dof_permutation || dof_permutation->empty()) return backend;
+        const auto row = dof_permutation->inverse.at(static_cast<std::size_t>(backend));
+        FE_THROW_IF(row < 0 || row >= global_dofs ||
+                    dof_permutation->forward.at(static_cast<std::size_t>(row)) != backend, InvalidArgumentException,
+                    "FSILS vector FE/backend permutation does not round-trip");
+        return row;
+    }
+
     [[nodiscard]] GlobalIndex blockBase(int row_internal, int col_internal) const noexcept
     {
         if (row_internal < 0 || col_internal < 0 || row_internal >= lhs.nNo || col_internal >= lhs.nNo) {

@@ -57,7 +57,7 @@ TrilinosFactory::createMatrix(const sparsity::DistributedSparsityPattern& sparsi
 
 std::unique_ptr<GenericVector> TrilinosFactory::createVector(GlobalIndex size) const
 {
-    if (cached_.valid && cached_.global_size == size) {
+    if (createsGhostedVector(size)) {
         return std::make_unique<TrilinosVector>(cached_.owned_first,
                                                 cached_.local_owned_size,
                                                 cached_.global_size,

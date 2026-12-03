@@ -841,51 +841,13 @@ std::vector<GlobalIndex> FsilsVector::ownedGlobalRows() const
         InvalidArgumentException,
         "FsilsVector::ownedGlobalRows: owned row count overflows");
     const auto expected_count = owned_node_count * component_count;
-
-    const auto* permutation = shared_->dof_permutation.get();
-    const bool permuted = permutation != nullptr && !permutation->empty();
-    if (permuted) {
-        FE_THROW_IF(
-            permutation->forward.size() !=
-                    static_cast<std::size_t>(global_size_) ||
-                permutation->inverse.size() !=
-                    static_cast<std::size_t>(global_size_),
-            InvalidArgumentException,
-            "FsilsVector::ownedGlobalRows: FE/backend permutation is incomplete");
-    }
+    shared_->requireCompleteVectorPermutation();
 
     std::vector<GlobalIndex> rows;
     rows.reserve(expected_count);
-    for (int old = 0; old < shared_->owned_node_count; ++old) {
-        const int backend_node = shared_->oldToGlobalNode(old);
-        FE_THROW_IF(
-            backend_node < 0 || backend_node >= shared_->gnNo,
-            InvalidArgumentException,
-            "FsilsVector::ownedGlobalRows: owned node has no valid global mapping");
-        for (int component = 0; component < shared_->dof; ++component) {
-            const GlobalIndex backend_row =
-                static_cast<GlobalIndex>(backend_node) *
-                    static_cast<GlobalIndex>(shared_->dof) +
-                static_cast<GlobalIndex>(component);
-            FE_THROW_IF(
-                backend_row < 0 || backend_row >= global_size_,
-                InvalidArgumentException,
-                "FsilsVector::ownedGlobalRows: backend row is out of range");
-            GlobalIndex public_row = backend_row;
-            if (permuted) {
-                public_row = permutation->inverse[
-                    static_cast<std::size_t>(backend_row)];
-                FE_THROW_IF(
-                    public_row < 0 || public_row >= global_size_ ||
-                        permutation->forward[
-                            static_cast<std::size_t>(public_row)] !=
-                            backend_row,
-                    InvalidArgumentException,
-                    "FsilsVector::ownedGlobalRows: FE/backend permutation does not round-trip");
-            }
-            rows.push_back(public_row);
-        }
-    }
+    for (int old = 0; old < shared_->owned_node_count; ++old)
+        for (int component = 0; component < shared_->dof; ++component)
+            rows.push_back(shared_->publicRow(old, component));
     std::sort(rows.begin(), rows.end());
     FE_THROW_IF(
         rows.size() != expected_count ||

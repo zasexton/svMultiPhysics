@@ -40,6 +40,10 @@ public:
     {
     }
 
+    [[nodiscard]] const FsilsShared* vectorLayout() const noexcept { return cached_shared_.get(); }
+    /// Compare native neighbor message lengths and FE row order on a trusted context.
+    void requireCompatibleVectorHalo(const systems::CollectiveCommunicator& comm) const;
+
     [[nodiscard]] BackendKind backendKind() const noexcept override { return BackendKind::FSILS; }
 #if defined(FE_HAS_MPI) && FE_HAS_MPI
     [[nodiscard]] MPI_Comm vectorCommunicator() const override { return comm_; }

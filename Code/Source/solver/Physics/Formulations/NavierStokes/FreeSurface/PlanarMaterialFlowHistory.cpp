@@ -799,12 +799,7 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
         if (words.size() < 2 || words.front() != history_magic ||
             words.back() != systems::planarMaterialWordDigest(words.first(words.size() - 1)))
             throw std::invalid_argument("invalid native flow restart version or checksum");
-        requireReceivingCommunicator(factory, comm);
     });
-    const auto [first_backend, last_backend] =
-        systems::collectiveMinMaxUint64(static_cast<std::uint64_t>(factory.backendKind()), comm);
-    if (first_backend != last_backend)
-        throw std::invalid_argument("native flow restart factories use different backends across ranks");
     const auto packet = packetLayout(system, velocity, pressure, layout, cut, comm);
     int step{};
     bool rates{};
@@ -838,6 +833,7 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
         validatePacketClock(step, time, dt, previous, intervals);
         values.resize(packet.rows.size());
     });
+    factory.requireCompatibleVectorCreation(static_cast<GlobalIndex>(packet.rows.size()), comm);
     timestepping::TimeHistory history;
     collectivelyPrepare(comm, "allocate native flow restart vectors", [&] {
         history = timestepping::TimeHistory::allocate(factory, static_cast<GlobalIndex>(packet.rows.size()),
