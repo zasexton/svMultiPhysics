@@ -222,6 +222,33 @@ void moveSharedKnot(FaceFixture fixture)
     }
 }
 
+TEST(PlanarMaterialSources, RejectsAMovedProducerOnOneDryRankCollectively)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2 && comm.size() != 3) GTEST_SKIP() << "one dry rank with valid peers";
+    const auto native = square(comm, false, 1, false, 9, false, true);
+    const assembly::MeshAccess mesh(*native);
+    std::vector<Triangle> sources;
+    if (comm.rank() == 0)
+        sources.push_back(seed(0, 0, {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}}, {61, 62, 63}));
+    auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, sources, comm);
+    const bool dry_rank = comm.rank() == comm.size() - 1;
+    if (dry_rank) {
+        auto moved = std::move(cut);
+        EXPECT_TRUE(moved.matchesTrajectoryDomain(moved.domain));
+    }
+    try {
+        (void)conformingPlanarMaterialSources(cut, mesh, comm);
+        ADD_FAILURE() << "query accepted an unregistered producer on one rank";
+    } catch (const std::exception& error) {
+        if (dry_rank) {
+            EXPECT_STREQ(error.what(), "conforming sources require the registered material domain");
+        } else {
+            EXPECT_NE(std::string(error.what()).find("prepare conforming material sources"), std::string::npos);
+        }
+    }
+}
+
 TEST(PlanarMaterialSources, ReturnsCoverageToThePublisherAcrossAnOwnershipChange)
 {
     const auto comm = communicator();
