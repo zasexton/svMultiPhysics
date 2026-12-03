@@ -259,22 +259,27 @@ namespace {
         return static_cast<svmp::gid_t>(h & 0x7fffffffffffffffULL);
     }
 
-    svmp::gid_t canonical_face_gid(const svmp::MeshBase& mesh, svmp::index_t face) {
+    std::vector<svmp::gid_t> numbered_face_vertices(const svmp::MeshBase& mesh, svmp::index_t face) {
         const auto& vg = mesh.vertex_gids();
         auto [verts, n] = mesh.face_vertices_span(face);
-        if (!verts || n == 0 || vg.size() != mesh.n_vertices()) return svmp::INVALID_GID;
+        if (!verts || n == 0) return {};
 
         std::vector<svmp::gid_t> face_vertices;
         face_vertices.reserve(n);
         for (size_t i = 0; i < n; ++i) {
             const auto v = verts[i];
             if (v < 0 || static_cast<size_t>(v) >= vg.size() ||
-                vg[static_cast<size_t>(v)] == svmp::INVALID_GID) return svmp::INVALID_GID;
+                vg[static_cast<size_t>(v)] == svmp::INVALID_GID) return {};
             face_vertices.push_back(vg[static_cast<size_t>(v)]);
         }
         std::sort(face_vertices.begin(), face_vertices.end());
         face_vertices.erase(std::unique(face_vertices.begin(), face_vertices.end()), face_vertices.end());
-        return stable_gid_from_sorted_vertex_gids(face_vertices);
+        return face_vertices;
+    }
+
+    svmp::gid_t canonical_face_gid(const svmp::MeshBase& mesh, svmp::index_t face) {
+        const auto vertices = numbered_face_vertices(mesh, face);
+        return vertices.empty() ? svmp::INVALID_GID : stable_gid_from_sorted_vertex_gids(vertices);
     }
 
     // A packet and its receiver, or a mesh and its retained submesh, know how
@@ -303,64 +308,133 @@ namespace {
         return keys;
     }
 
-    // A rank may own only the supplied wall while another owns the face whose
-    // vertex hash it reserves. Route the two kinds of claims to the same rank.
-    std::vector<svmp::gid_t> displaced_face_gids(const svmp::MeshBase& mesh,
-                                                const std::vector<svmp::gid_t>& proposals,
-                                                size_t first_global, MPI_Comm comm) {
-        using svmp::gid_t;
-        int kinds = 0;
-        for (size_t f = first_global; f < proposals.size(); ++f) {
-            if (proposals[f] >= 0) kinds |= mesh.face_gid_is_supplied(f) ? 1 : 2;
-        }
-        MPI_Allreduce(MPI_IN_PLACE, &kinds, 1, MPI_INT, MPI_BOR, comm);
-        if (kinds != 3) return {};
-
-        int ranks = 0;
-        MPI_Comm_size(comm, &ranks);
-        std::vector<std::vector<gid_t>> claims(ranks);
-        for (size_t f = first_global; f < proposals.size(); ++f) {
-            const gid_t gid = proposals[f];
-            if (gid < 0) continue;
-            const bool supplied = mesh.face_gid_is_supplied(f);
-            // A supplied ID equal to this very face's hash agrees with its
-            // generated copies. Only an assignment on a different face displaces it.
-            if (supplied && gid == canonical_face_gid(mesh, static_cast<svmp::index_t>(f))) continue;
-            claims[gid % ranks].push_back(supplied ? gid : ~gid);
-        }
-
-        std::vector<int> sends(ranks), recvs(ranks), send_offsets(ranks+1), recv_offsets(ranks+1);
-        std::vector<gid_t> outgoing;
-        for (int r = 0; r < ranks; ++r) {
-            sends[r] = static_cast<int>(claims[r].size());
-            outgoing.insert(outgoing.end(), claims[r].begin(), claims[r].end());
+    std::vector<svmp::gid_t> exchange_face_records(const std::vector<std::vector<svmp::gid_t>>& records,
+                                                   MPI_Comm comm) {
+        const auto ranks = records.size();
+        std::vector<int> sends(ranks), recvs(ranks), send_offsets(ranks + 1), recv_offsets(ranks + 1);
+        std::vector<svmp::gid_t> outgoing;
+        for (size_t r = 0; r < ranks; ++r) {
+            sends[r] = static_cast<int>(records[r].size());
+            outgoing.insert(outgoing.end(), records[r].begin(), records[r].end());
         }
         MPI_Alltoall(sends.data(), 1, MPI_INT, recvs.data(), 1, MPI_INT, comm);
-        std::partial_sum(sends.begin(), sends.end(), send_offsets.begin()+1);
-        std::partial_sum(recvs.begin(), recvs.end(), recv_offsets.begin()+1);
-        std::vector<gid_t> incoming(recv_offsets.back());
+        std::partial_sum(sends.begin(), sends.end(), send_offsets.begin() + 1);
+        std::partial_sum(recvs.begin(), recvs.end(), recv_offsets.begin() + 1);
+        std::vector<svmp::gid_t> incoming(recv_offsets.back());
         MPI_Alltoallv(outgoing.data(), sends.data(), send_offsets.data(), MPI_INT64_T,
                       incoming.data(), recvs.data(), recv_offsets.data(), MPI_INT64_T, comm);
+        return incoming;
+    }
 
-        std::unordered_map<gid_t, unsigned> seen;
-        for (gid_t claim : incoming) {
-            if (claim >= 0) seen[claim] |= 1;
-            else seen[~claim] |= 2;
+    struct FaceGidResolution {
+        bool adopted = false;
+        std::vector<svmp::gid_t> displaced;
+    };
+
+    // Send each complete facet to the rank for its vertex hash. A supplied
+    // number on another facet reserves its integer at that same directory.
+    // A negative record contains just a reservation. Other records include
+    // the full numbered vertices, the originating row and its supplied ID.
+    FaceGidResolution reconcile_face_gids(const std::vector<std::vector<svmp::gid_t>>& vertices,
+                                          const std::vector<svmp::gid_t>& topology, size_t first_global,
+                                          std::vector<svmp::gid_t>& gids, std::vector<std::uint8_t>& supplied,
+                                          MPI_Comm comm) {
+        using svmp::gid_t;
+        int rank = 0, ranks = 0;
+        MPI_Comm_rank(comm, &rank);
+        MPI_Comm_size(comm, &ranks);
+        std::vector<std::vector<gid_t>> claims(ranks);
+        enum { Collision = 1, Updates = 2, Displacement = 4 };
+        int status = 0;
+        for (size_t f = first_global; f < gids.size(); ++f) {
+            const gid_t hash = topology[f];
+            const gid_t assignment = supplied[f] ? gids[f] : svmp::INVALID_GID;
+            if (assignment >= 0 && assignment != hash) claims[assignment % ranks].push_back(~assignment);
+            if (hash == svmp::INVALID_GID) continue;
+            auto& out = claims[hash % ranks];
+            out.insert(out.end(), {hash, rank, static_cast<gid_t>(f), assignment, static_cast<gid_t>(vertices[f].size())});
+            out.insert(out.end(), vertices[f].begin(), vertices[f].end());
         }
-        std::vector<gid_t> local;
-        for (const auto& [gid, flags] : seen) {
-            if (flags == 3) local.push_back(gid);
+        const auto incoming = exchange_face_records(claims, comm);
+        struct Facet {
+            size_t first, count;
+            gid_t assignment = svmp::INVALID_GID;
+            gid_t last_generated_rank = -1;
+            bool conflicting_assignments = false;
+            bool different_vertices = false;
+        };
+        struct GeneratedCopy { gid_t hash, rank, row; };
+        std::unordered_map<gid_t, Facet> facets;
+        std::unordered_set<gid_t> reserved;
+        std::vector<GeneratedCopy> generated;
+        for (size_t i = 0; i < incoming.size();) {
+            const auto hash = incoming[i++];
+            if (hash < 0) {
+                reserved.insert(~hash);
+                continue;
+            }
+            const auto source = incoming[i++];
+            const auto row = incoming[i++];
+            const auto assignment = incoming[i++];
+            const auto n = static_cast<size_t>(incoming[i++]);
+            auto [it, inserted] = facets.emplace(hash, Facet{i, n});
+            auto& facet = it->second;
+            if (!inserted && (n != facet.count ||
+                !std::equal(incoming.data() + i, incoming.data() + i + n, incoming.data() + facet.first))) {
+                facet.different_vertices = true;
+            }
+            if (assignment == svmp::INVALID_GID) {
+                // The all-to-all receive buffer groups records by source rank.
+                if (facet.last_generated_rank == source) status |= Collision;
+                facet.last_generated_rank = source;
+                generated.push_back({hash, source, row});
+            } else {
+                if (facet.assignment != svmp::INVALID_GID && facet.assignment != assignment)
+                    facet.conflicting_assignments = true;
+                facet.assignment = assignment;
+            }
+            i += n;
         }
-        const int count = static_cast<int>(local.size());
-        MPI_Allgather(&count, 1, MPI_INT, recvs.data(), 1, MPI_INT, comm);
-        std::partial_sum(recvs.begin(), recvs.end(), recv_offsets.begin()+1);
-        std::vector<gid_t> conflicts(recv_offsets.back());
-        if (!conflicts.empty()) {
-            MPI_Allgatherv(local.data(), count, MPI_INT64_T, conflicts.data(),
-                           recvs.data(), recv_offsets.data(), MPI_INT64_T, comm);
-            std::sort(conflicts.begin(), conflicts.end());
+
+        std::vector<std::vector<gid_t>> updates(ranks);
+        std::set<gid_t> local_displaced;
+        for (const auto& copy : generated) {
+            const auto& facet = facets.at(copy.hash);
+            if (facet.different_vertices) status |= Collision;
+            if (facet.assignment != svmp::INVALID_GID && !facet.conflicting_assignments) {
+                auto& out = updates[copy.rank];
+                out.insert(out.end(), {copy.row, facet.assignment});
+                status |= Updates;
+            } else if (reserved.count(copy.hash)) {
+                local_displaced.insert(copy.hash);
+                status |= Displacement;
+            }
         }
-        return conflicts;
+        MPI_Allreduce(MPI_IN_PLACE, &status, 1, MPI_INT, MPI_BOR, comm);
+        if (status & Collision) throw std::runtime_error("DistributedMesh: canonical face GID collision detected");
+
+        FaceGidResolution result;
+        if (status & Updates) {
+            const auto resolved = exchange_face_records(updates, comm);
+            for (size_t i = 0; i < resolved.size(); i += 2) {
+                const auto f = static_cast<size_t>(resolved[i]);
+                gids[f] = resolved[i + 1];
+                supplied[f] = 1;
+            }
+            result.adopted = !resolved.empty();
+        }
+        if (status & Displacement) {
+            const std::vector<gid_t> local(local_displaced.begin(), local_displaced.end());
+            const int count = static_cast<int>(local.size());
+            std::vector<int> counts(ranks), offsets(ranks + 1);
+            MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+            std::partial_sum(counts.begin(), counts.end(), offsets.begin() + 1);
+            result.displaced.resize(offsets.back());
+            MPI_Allgatherv(local.data(), count, MPI_INT64_T, result.displaced.data(),
+                           counts.data(), offsets.data(), MPI_INT64_T, comm);
+            std::sort(result.displaced.begin(), result.displaced.end());
+        }
+        return result;
     }
 
     template<class Supplied>
@@ -394,21 +468,26 @@ namespace {
         auto gids = mesh.face_gids();
         gids.resize(mesh.n_faces(), svmp::INVALID_GID);
         const auto local_count = mesh.local_face_gid_count();
+        std::vector<std::vector<gid_t>> vertices(gids.size());
+        std::vector<gid_t> topology(gids.size(), svmp::INVALID_GID);
+        std::vector<std::uint8_t> supplied(gids.size());
         bool keep_ordinals = false;
         for (size_t f = 0; f < gids.size(); ++f) {
-            if (mesh.face_gid_is_supplied(f)) continue;
-            gids[f] = canonical_face_gid(mesh, static_cast<svmp::index_t>(f));
+            vertices[f] = numbered_face_vertices(mesh, static_cast<svmp::index_t>(f));
+            if (!vertices[f].empty()) topology[f] = stable_gid_from_sorted_vertex_gids(vertices[f]);
+            supplied[f] = mesh.face_gid_is_supplied(f);
+            if (!supplied[f]) gids[f] = topology[f];
             if (f < local_count && gids[f] == svmp::INVALID_GID) keep_ordinals = true;
         }
-        // A fresh local topology only advertises its ordinals once the whole
-        // prefix can be numbered. A rebuilt table can have pending individual rows.
+        // Preserve the existing all-or-nothing publication of a fresh ordinal prefix.
         const size_t first_global = keep_ordinals ? local_count : 0;
         if (keep_ordinals) std::copy_n(mesh.face_gids().begin(), local_count, gids.begin());
 
-        const auto conflicts = displaced_face_gids(mesh, gids, first_global, comm);
-        relocate_generated_face_gids(gids, first_global, conflicts,
-                                     [&](size_t f) { return mesh.face_gid_is_supplied(f); }, comm);
-        if ((!keep_ordinals && local_count) || gids != mesh.face_gids()) {
+        const auto resolution = reconcile_face_gids(vertices, topology, first_global, gids, supplied, comm);
+        relocate_generated_face_gids(gids, first_global, resolution.displaced, [&](size_t f) { return supplied[f]; }, comm);
+        if (resolution.adopted) {
+            mesh.set_rebuilt_face_gids(std::move(gids), std::move(supplied), first_global);
+        } else if ((!keep_ordinals && local_count) || gids != mesh.face_gids()) {
             mesh.update_generated_face_gids(std::move(gids), first_global);
         }
     }
@@ -2986,72 +3065,92 @@ void DistributedMesh::build_ghost_layer(int levels) {
         std::vector<real_t> new_coords = local_mesh_->X_ref();
         std::vector<gid_t> new_vertex_gids = local_mesh_->vertex_gids();
 
-        std::unordered_map<gid_t, index_t> gid_to_new_vertex;
-        gid_to_new_vertex.reserve(new_vertex_gids.size() + 1024);
-        for (index_t v = 0; v < static_cast<index_t>(new_vertex_gids.size()); ++v) {
-            const auto gid = new_vertex_gids[static_cast<size_t>(v)];
-            if (gid != INVALID_GID) gid_to_new_vertex[gid] = v;
+        // Give each source vertex a temporary row. Compute the equivalence
+        // classes before assigning output rows so a later face can join two
+        // earlier packets through their common, previously unnumbered corner.
+        struct VertexSource { const MeshBase* mesh; size_t offset; };
+        std::map<rank_t, VertexSource> sources{{my_rank_, {local_mesh_.get(), 0}}};
+        std::vector<gid_t> known = new_vertex_gids;
+        for (const auto& [rank, source] : incoming) {
+            sources.emplace(rank, VertexSource{&source, known.size()});
+            const auto& gids = source.vertex_gids();
+            known.insert(known.end(), gids.begin(), gids.end());
+        }
+        std::vector<size_t> parent(known.size());
+        std::iota(parent.begin(), parent.end(), size_t{0});
+        const auto root = [&](size_t v) {
+            while (parent[v] != v) {
+                parent[v] = parent[parent[v]];
+                v = parent[v];
+            }
+            return v;
+        };
+        const auto join = [&](size_t a, size_t b) {
+            a = root(a);
+            b = root(b);
+            if (a > b) std::swap(a, b);
+            if (known[a] != INVALID_GID && known[b] != INVALID_GID && known[a] != known[b]) return;
+            parent[b] = a;
+            if (known[a] == INVALID_GID) known[a] = known[b];
+        };
+        std::unordered_map<gid_t, size_t> numbered;
+        for (size_t v = 0; v < known.size(); ++v) {
+            if (known[v] == INVALID_GID) continue;
+            const auto [it, inserted] = numbered.emplace(known[v], v);
+            if (!inserted) join(v, it->second);
+        }
+        if (std::find(known.begin(), known.end(), INVALID_GID) != known.end()) {
+            struct FaceSource { VertexSource vertices; index_t face; FaceKey key; };
+            std::unordered_map<gid_t, std::vector<FaceSource>> supplied_faces;
+            for (const auto& [rank, source] : sources) {
+                const auto& m = *source.mesh;
+                for (index_t f = 0; f < static_cast<index_t>(m.n_faces()); ++f) {
+                    const auto key = make_face_key(m, f, true);
+                    if (key.n == 0) continue;
+                    auto& copies = supplied_faces[key.supplied];
+                    for (const auto& prior : copies) {
+                        if (!matches_partial_face(prior.key, key)) continue;
+                        const auto& partial = key.v[0] == INVALID_GID ? key : prior.key;
+                        const auto v = unmatched_corner(m, f, partial);
+                        const auto other = unmatched_corner(*prior.vertices.mesh, prior.face, partial);
+                        if (v != INVALID_INDEX && other != INVALID_INDEX) {
+                            join(source.offset + static_cast<size_t>(v), prior.vertices.offset + static_cast<size_t>(other));
+                        }
+                    }
+                    copies.push_back({source, f, key});
+                }
+            }
+        }
+        std::vector<index_t> output_rows(known.size(), INVALID_INDEX);
+        for (size_t v = 0; v < new_vertex_gids.size(); ++v) {
+            const auto group = root(v);
+            output_rows[group] = static_cast<index_t>(group);
+            new_vertex_gids[v] = known[group];
         }
 
-        // Track owner ranks for newly created vertices (best-effort).
         std::vector<rank_t> new_vertex_owners;
         std::unordered_map<index_t, std::vector<real_t>> new_vertex_current_coords;
         std::map<rank_t, std::vector<index_t>> incoming_vertex_rows;
         std::map<rank_t, std::vector<gid_t>> incoming_face_keys;
-        struct MappedFace {
-            const MeshBase* mesh;
-            index_t face;
-            const std::vector<index_t>* vertex_rows;
-        };
-        std::unordered_map<gid_t, MappedFace> supplied_faces;
-        const auto remember_faces = [&](const MeshBase& source, const std::vector<index_t>* rows) {
-            for (index_t f = 0; f < static_cast<index_t>(source.n_faces()); ++f) {
-                if (source.face_gid_is_supplied(f)) {
-                    supplied_faces.emplace(source.assigned_face_gid(f), MappedFace{&source, f, rows});
-                }
-            }
-        };
-        remember_faces(*local_mesh_, nullptr);
 
-        // Add new vertices from incoming meshes.
         for (const auto& [owner_rank, m] : incoming) {
             const auto& vg = m.vertex_gids();
             const auto& X = m.X_ref();
             const int dim = m.dim();
+            const auto offset = sources.at(owner_rank).offset;
             auto& rows = incoming_vertex_rows[owner_rank];
-            rows.assign(vg.size(), INVALID_INDEX);
-
-            for (index_t f = 0; f < static_cast<index_t>(m.n_faces()); ++f) {
-                const auto remote = make_face_key(m, f, true);
-                const auto found = supplied_faces.find(remote.supplied);
-                if (found == supplied_faces.end()) continue;
-                const auto& prior = found->second;
-                const auto local = make_face_key(*prior.mesh, prior.face, true);
-                if (!matches_partial_face(local, remote)) continue;
-                const auto& partial = local.v[0] == INVALID_GID ? local : remote;
-                const auto from = unmatched_corner(m, f, partial);
-                const auto prior_vertex = unmatched_corner(*prior.mesh, prior.face, partial);
-                if (from == INVALID_INDEX || prior_vertex == INVALID_INDEX) continue;
-                const auto to = prior.vertex_rows ? (*prior.vertex_rows)[prior_vertex] : prior_vertex;
-                rows[from] = to;
-                if (vg[from] != INVALID_GID) {
-                    new_vertex_gids[to] = vg[from];
-                    gid_to_new_vertex[vg[from]] = to;
-                }
-            }
-
-            for (index_t v = 0; v < static_cast<index_t>(vg.size()); ++v) {
-                if (rows[v] != INVALID_INDEX) continue;
-                const gid_t gid = vg[static_cast<size_t>(v)];
-                const auto existing = gid_to_new_vertex.find(gid);
-                if (existing != gid_to_new_vertex.end()) {
-                    rows[v] = existing->second;
+            rows.resize(vg.size());
+            for (size_t v = 0; v < vg.size(); ++v) {
+                const auto group = root(offset + v);
+                auto& destination = output_rows[group];
+                if (destination != INVALID_INDEX) {
+                    rows[v] = destination;
                     continue;
                 }
                 const index_t new_id = static_cast<index_t>(new_vertex_gids.size());
+                destination = new_id;
                 rows[v] = new_id;
-                if (gid != INVALID_GID) gid_to_new_vertex[gid] = new_id;
-                new_vertex_gids.push_back(gid);
+                new_vertex_gids.push_back(known[group]);
                 for (int d = 0; d < dim; ++d) {
                     new_coords.push_back(X[static_cast<size_t>(v) * dim + d]);
                 }
@@ -3067,7 +3166,6 @@ void DistributedMesh::build_ghost_layer(int levels) {
                     new_vertex_current_coords.emplace(new_id, std::move(vertex_current));
                 }
             }
-            remember_faces(m, &rows);
             auto& keys = incoming_face_keys[owner_rank];
             keys = face_transfer_keys(m, &rows, false);
             collect_face_gid_assignments(m, keys, face_assignments);
@@ -5912,6 +6010,7 @@ void DistributedMesh::update_exchange_ghost_coordinates(Configuration cfg) {
     const auto label_registry = local_mesh_->list_label_names();
 
     // Ensure codimension IDs are stable before packing face/edge metadata.
+    ensure_canonical_face_gids(*local_mesh_, comm_);
     FaceTopologyIndex source_faces(*local_mesh_);
     ensure_canonical_edge_gids(*local_mesh_);
 
