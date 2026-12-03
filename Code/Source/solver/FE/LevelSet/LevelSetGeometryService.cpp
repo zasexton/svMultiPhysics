@@ -1607,10 +1607,8 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
     auto& options = *options_storage;
     auto& result = *result_storage;
     const auto material = lifecycle.materialSource(request.domain_id);
-    // Generated cut data beyond the kept ghost layers is withheld before any
-    // consumer reads the domain (see generatedCutNeedsEveryGhostLayer).
-    // Regional FE rows and trajectory rules refer to the producer's frozen
-    // charts on every visible parent, including the receiving rank's ghosts.
+    // A carried trajectory and its regional basis refer to the producer's
+    // frozen domain on every locally visible parent, including ghosts.
     const int kept_ghost_cut_layers =
         material || keep_every_ghost_cut_layer ? -1 : request.generated_cut_ghost_layers;
     GhostCutWithholding ghost_cut_withheld;

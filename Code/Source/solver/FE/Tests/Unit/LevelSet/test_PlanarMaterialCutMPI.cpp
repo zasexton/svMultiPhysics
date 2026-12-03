@@ -11,6 +11,8 @@
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Interfaces/PlanarMaterialCut.h"
 #include "LevelSet/PlanarMaterialSignedDistance.h"
+#include "LevelSet/LevelSetGeometry.h"
+#include "LevelSet/LevelSetGeometryService.h"
 #include "Mesh/Mesh.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/PlanarMaterialTransport.h"
@@ -49,6 +51,46 @@ CutInterfaceDomainRequest materialRequest()
     r.generated_domain_id = "carried";
     r.quadrature_order = 2;
     return r;
+}
+
+TEST(PlanarMaterialCutMPI, GeometryRefreshRetainsTheFrozenTrajectoryOnGhostParents)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "one owned and one ghost triangle per rank";
+    const auto mesh = twoTriangles(false, 1);
+    systems::FESystem system(mesh);
+    const auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    (void)system.addField(systems::FieldSpec{.name = "phi", .space = space});
+    auto geometry = level_set::cutGeometry(system, *mesh, {.level_set_field_name = "phi", .domain_id = "material"});
+    (void)geometry.side(forms::CutVolumeSide::Negative);
+    (void)geometry.side(forms::CutVolumeSide::Positive);
+    system.setup();
+    auto request = geometry.request();
+    request.generated_cut_ghost_layers = 0;
+    std::unique_ptr<LevelSetGeometrySnapshotCache> cache;
+    std::map<std::string, std::unique_ptr<LevelSetGeometrySnapshotReuseCache>> reuse;
+    level_set::LevelSetGeometryService service({.fe_system = &system, .primary_mesh = mesh.get(),
+        .level_set_geometry_snapshot_cache = cache, .level_set_geometry_snapshot_reuse_caches = reuse,
+        .generated_cut_needs_every_ghost_layer = [](const auto&) { return false; }}, {request});
+    const std::vector<Real> values(system.dofHandler().getNumDofs(), -1.);
+    systems::SystemStateView state;
+    state.u = values;
+    (void)service.refreshCached(state, "seed");
+    const auto seed = service.captureMaterialSource("material");
+    const auto stage = service.stageMaterialDisplacement(*seed, [](const auto&) {
+        return PlanarTriangleCoordinates{};
+    });
+    (void)service.refreshCached(state, "carried");
+
+    const auto& context = system.cutIntegrationContext();
+    const auto snapshot = context->levelSetGeometrySnapshots().at(0);
+    EXPECT_EQ(stage->trajectoryQuadrature(.1, .1).size(), 1u);
+    EXPECT_EQ(stage->trajectoryQuadrature(.1, .1, PlanarMaterialTrajectoryScope::LocallyVisible).size(), 2u);
+    EXPECT_TRUE(stage->matchesTrajectoryDomain(snapshot->interfaceDomain()));
+    EXPECT_NO_THROW((void)context->withPlanarMaterialTrajectory(*stage, .1, .1));
+    EXPECT_NEAR(systems::collectiveSumDouble(snapshot->ledger().owned_unpruned_negative_physical_volume, comm),
+                1., 1.e-14);
 }
 
 TEST(PlanarMaterialCutMPI, ContinuedStageTransfersItsOwnChartAfterCrossingOwnersWithoutAHalo)
