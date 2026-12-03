@@ -595,8 +595,8 @@ std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection& collection,
 
 namespace {
 RetainedMaterialScalarHistory recoverLegacyScalars(const PlanarMaterialRestart& state, const fs::path& prefix,
-    double accepted_time, const std::optional<std::string>& current, std::optional<std::string_view> schema,
-    bool require_valid)
+    double accepted_time, const fs::path& destination, const std::optional<std::string>& current,
+    std::optional<std::string_view> schema)
 {
     RetainedMaterialScalarHistory result;
     std::exception_ptr invalid_history;
@@ -625,10 +625,14 @@ RetainedMaterialScalarHistory recoverLegacyScalars(const PlanarMaterialRestart& 
         for (const auto& origin : origins) {
             const auto file = origin / "scalar_history.csv";
             if (fs::is_regular_file(file)) consider(readCsv(file));
+            // Positive, strictly increasing step indices make this a complete prefix through the checkpoint.
+            if (best && best->rows == static_cast<std::size_t>(state.accepted_step)) return result;
         }
     }
     if (current) consider(*current);
-    if (!best && invalid_history && require_valid) std::rethrow_exception(invalid_history);
+    // An active writer already checked the destination's schema before choosing any source.
+    else if (!schema && fs::is_regular_file(destination)) consider(readCsv(destination));
+    if (!best && invalid_history && schema) std::rethrow_exception(invalid_history);
     return result;
 }
 } // namespace
@@ -643,9 +647,7 @@ RetainedMaterialScalarHistory retainMaterialScalarHistory(const fs::path& destin
             result.endpoint = state.scalar_endpoint.value_or(PlanarMaterialStepTime{state.accepted_step, accepted_time});
             result.bytes = state.scalar_history;
         } else {
-            std::optional<std::string> current;
-            if (fs::is_regular_file(destination)) current = readCsv(destination);
-            result = recoverLegacyScalars(state, prefix, accepted_time, current, std::nullopt, false);
+            result = recoverLegacyScalars(state, prefix, accepted_time, destination, std::nullopt, std::nullopt);
         }
     });
     return result;
@@ -676,7 +678,7 @@ std::string restoreMaterialScalarHistory(const fs::path& destination, const std:
                 throw std::invalid_argument("changed scalar history schema requires a new results directory");
             }
         } else if (!state.scalar_endpoint) {
-            auto recovered = recoverLegacyScalars(state, prefix, accepted_time, current, schema, true);
+            auto recovered = recoverLegacyScalars(state, prefix, accepted_time, destination, current, schema);
             if (recovered.bytes) {
                 restored = std::move(*recovered.bytes);
                 new_segment = false;

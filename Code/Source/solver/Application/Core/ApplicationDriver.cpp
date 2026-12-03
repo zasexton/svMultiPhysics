@@ -10379,10 +10379,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   // participant of an accepted step.
   const auto scalar_history = makeScalarHistoryWriter(sim, params, restart ? &*restart : nullptr,
       restart_prefix, carried_flow && restart_interval > 0);
-  RetainedMaterialScalarHistory retained_scalars;
-  if (restart && restart_interval > 0 && !scalar_history)
-    retained_scalars = retainMaterialScalarHistory(restart_directory / "scalar_history.csv", *restart,
-        restart_prefix, sim.time_history->time(), material_comm);
   if (scalar_history) {
     svmp::FE::timestepping::StepParticipantList scalar_history_participants;
     scalar_history_participants.add(
@@ -10408,6 +10404,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       const auto refresh = [&](const svmp::FE::timestepping::TimeHistory& h) {
         (void)cut_geometry->refreshCached(stateViewForHistory(h), "carried_material");
       };
+      std::optional<RetainedMaterialScalarHistory> retained_scalars;
       const auto save = [&](const svmp::FE::interfaces::PlanarMaterialCut& cut,
                             const svmp::FE::dofs::PlanarMaterialP1Layout& layout, double map_elapsed, double next_dt) {
         const auto& history = *sim.time_history;
@@ -10415,6 +10412,13 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             std::max({1., std::abs(opts.t_end), std::abs(opts.t0), opts.max_steps * opts.dt});
         if (restart_interval == 0 || (history.stepIndex() % restart_interval != 0 &&
                                      history.time() + time_tolerance < opts.t_end)) return;
+        if (!scalar_history && !retained_scalars) {
+          // A disabled writer only needs its inherited observations when publishing a checkpoint.
+          retained_scalars = restart
+              ? retainMaterialScalarHistory(restart_directory / "scalar_history.csv", *restart,
+                                            restart_prefix, opts.t0, material_comm)
+              : RetainedMaterialScalarHistory{};
+        }
         const svmp::FE::assembly::MeshAccess mesh(*sim.primary_mesh);
         PlanarMaterialRestart accepted;
         accepted.scheme = static_cast<std::uint64_t>(opts.scheme);
@@ -10440,8 +10444,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             accepted.scalar_endpoint = PlanarMaterialStepTime{history.stepIndex(), history.time()};
             accepted.output_directory = restart_directory.empty() ? std::filesystem::path{"."} : restart_directory;
           } else {
-            accepted.scalar_history = retained_scalars.bytes;
-            accepted.scalar_endpoint = retained_scalars.endpoint;
+            accepted.scalar_history = retained_scalars->bytes;
+            accepted.scalar_endpoint = retained_scalars->endpoint;
           }
           if (pvd) {
             accepted.outputs = pvd->entries;
