@@ -434,7 +434,7 @@ MeshBase& MeshBase::operator=(MeshBase&& other) noexcept {
     vertex_owner_ = std::move(other.vertex_owner_);
     cell_owner_ = std::move(other.cell_owner_);
     face_gid_supplied_ = std::move(other.face_gid_supplied_);
-    edge_owner_ = std::move(other.edge_owner_);
+    edge_gid_supplied_ = std::move(other.edge_gid_supplied_);
 
     vertex_label_id_ = std::move(other.vertex_label_id_);
     cell_region_id_ = std::move(other.cell_region_id_);
@@ -511,7 +511,7 @@ void MeshBase::clear() {
     vertex_owner_.clear();
     cell_owner_.clear();
     face_gid_supplied_.clear();
-    edge_owner_.clear();
+    edge_gid_supplied_.clear();
 
 	    // Clear labels
 	    vertex_label_id_.clear();
@@ -554,6 +554,15 @@ void MeshBase::clear() {
     event_bus_.notify(MeshEvent::TopologyChanged);
     event_bus_.notify_geometry_changed(GeometryRevisionDomain::All);
     event_bus_.notify(MeshEvent::FieldsChanged);
+}
+
+void MeshBase::replace_with_rebuilt_mesh(MeshBase&& mesh) {
+    mesh.mesh_id_ = std::move(mesh_id_);
+    *this = std::move(mesh);
+    event_bus_.notify(MeshEvent::TopologyChanged);
+    event_bus_.notify_geometry_changed(GeometryRevisionDomain::All);
+    event_bus_.notify(MeshEvent::FieldsChanged);
+    event_bus_.notify(MeshEvent::NumberingChanged);
 }
 
 void MeshBase::reserve(index_t n_vertices, index_t n_cells, index_t n_faces) {
@@ -793,6 +802,7 @@ void MeshBase::set_edges_from_arrays(std::vector<std::array<index_t,2>>&& edge2v
 
     // Build edge global IDs
     edge_gids_assigned_ = false;
+    edge_gid_supplied_.clear();
     edge_gid_.resize(edge2vertex_.size());
     std::iota(edge_gid_.begin(), edge_gid_.end(), 0);
 
@@ -2794,7 +2804,7 @@ void MeshBase::shrink_to_fit() {
     vertex_owner_.shrink_to_fit();
     cell_owner_.shrink_to_fit();
     face_gid_supplied_.shrink_to_fit();
-    edge_owner_.shrink_to_fit();
+    edge_gid_supplied_.shrink_to_fit();
 
 	    cell_region_id_.shrink_to_fit();
 	    face_boundary_id_.shrink_to_fit();
@@ -2851,7 +2861,7 @@ size_t MeshBase::memory_usage_bytes() const {
     total += vertex_owner_.capacity() * sizeof(Ownership);
     total += cell_owner_.capacity() * sizeof(Ownership);
     total += face_gid_supplied_.capacity() * sizeof(FaceAssignment);
-    total += edge_owner_.capacity() * sizeof(Ownership);
+    total += edge_gid_supplied_.capacity() * sizeof(std::uint8_t);
 
 	    // Labels
 	    total += vertex_label_id_.capacity() * sizeof(label_t);
@@ -3030,6 +3040,13 @@ void MeshBase::update_generated_face_gids(std::vector<gid_t> gids, size_t local_
 }
 
 void MeshBase::set_edge_gids(std::vector<gid_t> gids) {
+    std::vector<std::uint8_t> supplied(gids.size());
+    std::transform(gids.begin(), gids.end(), supplied.begin(), [](gid_t gid) { return gid != INVALID_GID; });
+    set_rebuilt_edge_gids(std::move(gids), std::move(supplied));
+}
+
+void MeshBase::set_rebuilt_edge_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied) {
+    edge_gid_supplied_ = std::move(supplied);
     edge_gid_ = std::move(gids);
     edge_gids_assigned_ = true;
     global2local_edge_.clear();

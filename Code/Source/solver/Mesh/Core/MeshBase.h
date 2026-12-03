@@ -81,6 +81,8 @@ public:
 
   // ---- Builders ----
   void clear();
+  // Publish a prepared rebuild while retaining the mesh identity and its observers.
+  void replace_with_rebuilt_mesh(MeshBase&& mesh);
   void reserve(index_t n_vertices, index_t n_cells, index_t n_faces = 0);
 
   void build_from_arrays(
@@ -287,6 +289,10 @@ public:
   void set_rebuilt_face_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied, size_t local_count);
   void update_generated_face_gids(std::vector<gid_t> gids, size_t local_count = 0);
   void set_edge_gids(std::vector<gid_t> gids);
+  void set_rebuilt_edge_gids(std::vector<gid_t> gids, std::vector<std::uint8_t> supplied);
+  bool edge_gid_is_supplied(size_t e) const noexcept {
+    return e < edge_gid_supplied_.size() && edge_gid_supplied_[e] != 0;
+  }
   bool has_assigned_edge_gids() const noexcept { return edge_gids_assigned_; }
 
   index_t global_to_local_cell(gid_t gid) const;
@@ -485,7 +491,7 @@ private:
     gid_t published = INVALID_GID;
   };
   std::vector<FaceAssignment> face_gid_supplied_;  // An empty array means all rows are generated.
-  std::vector<Ownership> edge_owner_;
+  std::vector<std::uint8_t> edge_gid_supplied_;
 
   // Labels
   std::vector<label_t> vertex_label_id_;
