@@ -192,7 +192,8 @@ std::shared_ptr<svmp::Mesh> makeTranslatorQuadMesh(
   return svmp::create_mesh(std::move(base));
 }
 
-std::shared_ptr<svmp::Mesh> makeTranslatorTriangleMesh()
+std::shared_ptr<svmp::Mesh> makeTranslatorTriangleMesh(
+    svmp::MeshComm comm = svmp::MeshComm::world())
 {
   auto base = std::make_shared<svmp::MeshBase>();
   const std::vector<svmp::real_t> x_ref = {
@@ -213,7 +214,7 @@ std::shared_ptr<svmp::Mesh> makeTranslatorTriangleMesh()
       cell2vertex,
       {shape});
   base->finalize();
-  return svmp::create_mesh(std::move(base));
+  return svmp::create_mesh(std::move(base), comm);
 }
 
 void loadXml(const fs::path& path, tinyxml2::XMLDocument& doc)
@@ -1663,7 +1664,8 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
       <Material_interface_displacement_tolerance>2e-9</Material_interface_displacement_tolerance></Add_BC></Add_equation>)xml");
     params.equation_parameters = {level_set.release(), fluid.release()};
     if (fluid_first) std::swap(params.equation_parameters[0], params.equation_parameters[1]);
-    auto mesh = makeTranslatorTriangleMesh();
+    // Each process owns a complete triangle and its serial Eigen vector.
+    auto mesh = makeTranslatorTriangleMesh(svmp::MeshComm::self());
     application::core::SimulationComponents components;
     components.primary_mesh_name = "triangle";
     components.primary_mesh = mesh;
