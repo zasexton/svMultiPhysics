@@ -221,6 +221,36 @@ void moveSharedKnot(FaceFixture fixture)
     }
 }
 
+TEST(PlanarMaterialSources, ReturnsCoverageToThePublisherAcrossAnOwnershipChange)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2) GTEST_SKIP() << "source and receiving owners";
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    for (const bool reverse : {false, true}) {
+        const auto native = square(comm, reverse);
+        const assembly::MeshAccess mesh(*native);
+        const int publisher = reverse ? 1 : 0;
+        std::vector<Triangle> sources;
+        if (comm.rank() == publisher) {
+            auto t = seed(0, 0, {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}}, {61, 62, 63});
+            for (auto& v : t.arrival) {
+                v[0] += .5;
+                v[1] += .5;
+            }
+            sources.push_back(t);
+        }
+        const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, sources, comm);
+        std::array<int, 2> counts{};
+        const auto words = Builder::sourceCoverageWords(cut, counts);
+        const bool receiver = comm.rank() != publisher;
+        EXPECT_EQ(words.size(), receiver ? 4u : 0u);
+        EXPECT_EQ(counts[publisher], receiver ? 4 : 0);
+        EXPECT_EQ(counts[1 - publisher], 0);
+        const auto fresh = conformingPlanarMaterialSources(cut, mesh, comm);
+        EXPECT_EQ(fresh.size(), receiver ? 1u : 0u);
+    }
+}
+
 TEST(PlanarMaterialSources, EnumeratesTheSameTaggedBoundaryOfATiledRegionAfterOwnershipChanges)
 {
     const auto comm = communicator();
