@@ -67,6 +67,17 @@ public:
     [[nodiscard]] int minOrder() const noexcept { return options_.min_order; }
     [[nodiscard]] int maxOrder() const noexcept { return options_.max_order; }
     [[nodiscard]] int initialOrder() const noexcept { return options_.initial_order; }
+    /// The order a time loop starts with: the restored order after
+    /// restoreCheckpointState(), otherwise the initial order.
+    [[nodiscard]] int startOrder() const noexcept
+    {
+        return resume_order_ > 0 ? clampOrder(resume_order_) : options_.initial_order;
+    }
+
+    [[nodiscard]] std::string checkpointSignature() const override;
+    /// {previous accepted error norm, its order}.
+    [[nodiscard]] std::vector<double> checkpointState() const override;
+    void restoreCheckpointState(std::span<const double> state, int next_order) override;
 
 private:
     [[nodiscard]] double clampDt(double dt) const noexcept;
@@ -75,6 +86,11 @@ private:
     VSVO_BDF_ControllerOptions options_{};
     double prev_error_norm_{-1.0};
     int prev_order_{0};
+    // Set only by restoreCheckpointState(), cleared by the next accepted step:
+    // the resumed order, and that the previous error belongs to an accepted
+    // step of the restored history (the loop's step counter restarts at 0).
+    int resume_order_{0};
+    bool history_restored_{false};
 };
 
 } // namespace timestepping

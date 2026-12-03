@@ -2182,6 +2182,7 @@ public:
 | `TransientSystem.h` | Transient system helpers |
 | `ODEIntegrator.h` | ODE integration for auxiliary state |
 | `CellLocalCondensation.h` | Static condensation of cell-local fields (see below) |
+| `FieldStateRecords.h` | Coefficient vectors keyed by persistent mesh identity (vertex/edge/face/cell gids), readable on any DOF numbering or rank count |
 
 #### Cell-local condensation (`Systems/CellLocalCondensation.h`)
 
@@ -2335,6 +2336,7 @@ public:
 | `TimeHistory.h` | Solution history storage |
 | `StepController.h` | Adaptive time step control |
 | `TimeSteppingUtils.h` | Error estimation, convergence checking |
+| `TimeHistoryCheckpoint.h` | Checkpoint/restart of a time history (all levels, rates, step sizes, controller state) on any rank count; write from `TimeLoopCallbacks::on_step_completed` |
 
 ---
 

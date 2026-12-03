@@ -2695,7 +2695,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
 	        vsvo_work = factory.createVector(n_dofs);
 	        FE_CHECK_NOT_NULL(vsvo_work.get(), "TimeLoop: vsvo_work");
-	        order_next = vsvo_controller->initialOrder();
+	        order_next = vsvo_controller->startOrder();
 	    }
 
     for (int step = 0; step < options_.max_steps; ++step) {
@@ -4918,6 +4918,13 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                 history.uDDot());
                         }
                     }
+                }
+                if (callbacks.on_step_completed) {
+                    callbacks.on_step_completed(
+                        history,
+                        StepResume{.next_dt = dt_next,
+                                   .next_order = order_next,
+                                   .step_index = history.stepIndex()});
                 }
                 accepted = true;
                 break;

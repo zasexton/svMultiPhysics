@@ -1217,6 +1217,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/DiagnosticRegistry.cpp
     Systems/FieldBinding.cpp
     Systems/FieldRegistry.cpp
+    Systems/FieldStateRecords.cpp
     Systems/GeometryTransaction.cpp
     Systems/GlobalKernelStateProvider.cpp
     Systems/GlobalRowKernel.cpp
@@ -1413,6 +1414,7 @@ set(FE_FORMS_SOURCES
 	    TimeStepping/GeneratedState.cpp
 	    TimeStepping/MovingMeshTimeIntegration.cpp
 	    TimeStepping/TimeHistory.cpp
+	    TimeStepping/TimeHistoryCheckpoint.cpp
 	    TimeStepping/MultiStageScheme.cpp
 	    TimeStepping/NewtonSolver.cpp
 	    TimeStepping/StepController.cpp
@@ -3047,6 +3049,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/Systems/test_CutIntegrationInfrastructure.cpp
 		                Tests/Unit/Systems/test_BoundaryDistanceService.cpp
 		                Tests/Unit/Systems/test_FieldRegistry.cpp
+		                Tests/Unit/Systems/test_FieldStateRecords.cpp
 		                Tests/Unit/Systems/test_BoundedUpdatePolicy.cpp
 		                Tests/Unit/Systems/test_PairedExchange.cpp
 		                Tests/Unit/Systems/test_StateAdmissibility.cpp
@@ -3162,6 +3165,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_TimeLoopAcceptedState.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopEndpointPressure.cpp
 		                Tests/Unit/TimeStepping/test_CellLocalFieldTimeIntegration.cpp
+		                Tests/Unit/TimeStepping/test_TimeHistoryCheckpoint.cpp
 		                Tests/Unit/TimeStepping/test_OverlappingFieldInitialization.cpp
 		                Tests/Unit/TimeStepping/test_TimeLoopDissipation.cpp
 		                Tests/Unit/TimeStepping/test_DiscreteEnergyIdentity.cpp
@@ -3252,6 +3256,66 @@ if(FE_BUILD_TESTS)
                 )
                 add_fe_mpi_test(test_fe_systems_mpi 2)
                 add_fe_mpi_test(test_fe_systems_mpi 4)
+                # Field-state records written on one number of ranks and read on another, and time
+                # stepping restarted across rank counts: one mpiexec launch per link of a fixture chain,
+                # sharing a directory of the build tree (an FESystem runs on MPI_COMM_WORLD, so another
+                # rank count needs another launch).
+                set(_fs_root "${CMAKE_CURRENT_BINARY_DIR}/field_state_rank_change")
+                foreach(_chain IN ITEMS "a;1;2;4" "b;4;1;2")
+                    list(GET _chain 0 _tag)
+                    list(GET _chain 1 _writers)
+                    list(GET _chain 2 _reader1)
+                    list(GET _chain 3 _reader2)
+                    set(_name test_fe_systems_mpi_field_state_${_tag})
+                    svmp_add_gtest(${_name}_write_np${_writers} TARGET test_fe_systems_mpi MPI_RANKS ${_writers}
+                        TIMEOUT 300 LABELS MPI FILTER FieldStateRecordsMPI.WriteForRankCountChange
+                        ENVIRONMENT "SVMP_FIELD_STATE_DIR=${_fs_root}/${_tag}")
+                    set_tests_properties(${_name}_write_np${_writers} PROPERTIES FIXTURES_SETUP field_state_${_tag})
+                    foreach(_readers IN ITEMS ${_reader1} ${_reader2})
+                        svmp_add_gtest(${_name}_read_np${_readers} TARGET test_fe_systems_mpi MPI_RANKS ${_readers}
+                            TIMEOUT 300 LABELS MPI FILTER FieldStateRecordsMPI.ReadAfterRankCountChange
+                            ENVIRONMENT "SVMP_FIELD_STATE_DIR=${_fs_root}/${_tag}")
+                        set_tests_properties(${_name}_read_np${_readers} PROPERTIES
+                            FIXTURES_REQUIRED field_state_${_tag})
+                    endforeach()
+                endforeach()
+                foreach(_scheme IN ITEMS GA BDF2)
+                    set(_dir "${_fs_root}/time_chain_${_scheme}")
+                    set(_name test_fe_systems_mpi_time_chain_${_scheme})
+                    set(_fixture time_chain_${_scheme})
+                    svmp_add_gtest(${_name}_reference_np1 TARGET test_fe_systems_mpi MPI_RANKS 1 TIMEOUT 300
+                        LABELS MPI FILTER FieldStateRecordsMPI.TimeSteppingAcrossRankCounts
+                        ENVIRONMENT "SVMP_CHAIN_SCHEME=${_scheme}" "SVMP_CHAIN_STOP=12"
+                                    "SVMP_CHAIN_DUMP=${_dir}/reference")
+                    set_tests_properties(${_name}_reference_np1 PROPERTIES FIXTURES_SETUP ${_fixture}_reference)
+                    set(_from "")
+                    set(_previous "")
+                    foreach(_link IN ITEMS "a;1;3" "b;2;6" "c;4;9" "d;1;12")
+                        list(GET _link 0 _tag)
+                        list(GET _link 1 _ranks)
+                        list(GET _link 2 _stop)
+                        set(_env "SVMP_CHAIN_SCHEME=${_scheme}" "SVMP_CHAIN_STOP=${_stop}"
+                                 "SVMP_CHAIN_FROM=${_from}" "SVMP_CHAIN_DUMP=${_dir}/chain")
+                        if(NOT _stop EQUAL 12)
+                            list(APPEND _env "SVMP_CHAIN_TO=${_dir}/checkpoint_${_stop}")
+                        endif()
+                        svmp_add_gtest(${_name}_${_tag}_np${_ranks} TARGET test_fe_systems_mpi MPI_RANKS ${_ranks}
+                            TIMEOUT 300 LABELS MPI FILTER FieldStateRecordsMPI.TimeSteppingAcrossRankCounts
+                            ENVIRONMENT ${_env})
+                        set_tests_properties(${_name}_${_tag}_np${_ranks} PROPERTIES FIXTURES_SETUP ${_fixture}_${_tag})
+                        if(_previous)
+                            set_tests_properties(${_name}_${_tag}_np${_ranks} PROPERTIES
+                                FIXTURES_REQUIRED ${_fixture}_${_previous})
+                        endif()
+                        set(_from "${_dir}/checkpoint_${_stop}")
+                        set(_previous ${_tag})
+                    endforeach()
+                    svmp_add_gtest(${_name}_compare TARGET test_fe_systems_mpi MPI_RANKS 1 TIMEOUT 120 LABELS MPI
+                        FILTER FieldStateRecordsMPI.TimeSteppingAcrossRankCountsMatchesTheUninterruptedRun
+                        ENVIRONMENT "SVMP_CHAIN_COMPARE_REF=${_dir}/reference" "SVMP_CHAIN_COMPARE_CHAIN=${_dir}/chain")
+                    set_tests_properties(${_name}_compare PROPERTIES
+                        FIXTURES_REQUIRED "${_fixture}_reference;${_fixture}_d")
+                endforeach()
             endif()
         endif()
 

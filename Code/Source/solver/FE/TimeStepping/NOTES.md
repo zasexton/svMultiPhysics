@@ -109,6 +109,17 @@ step-size/order interface (`TimeStepping::StepController`).
   - `TimeHistory::setDtHistory()` enables injecting a restart `dtHistory()`. For `SchemeKind::VSVO_BDF`
     restarts (`history.stepIndex()>0`), `TimeLoop` validates that the required `dtHistory()` prefix is
     present rather than silently fabricating missing entries.
+- **File checkpoints restart exactly, on any number of ranks** (`TimeStepping/TimeHistoryCheckpoint.h`).
+  - Written from `TimeLoopCallbacks::on_step_completed` (after the accepted state's final projection, with
+    the loop's next step size and order); `on_step_accepted` is too early and the state after `run()`
+    returns has its clock snapped to `t_end`.
+  - The checkpoint holds every history level, the carried rates, time, dt, dtPrev, dtHistory, step index,
+    the integrator signature (`integratorSignature`) and the step controller's state
+    (`StepController::checkpointState`); the field values are partition-independent
+    `Systems/FieldStateRecords.h` records, so the restored state does not depend on the reader's rank count.
+  - `VSVO_BDF_Controller::restoreCheckpointState` restores the PI history and the next order
+    (`startOrder()`); its one-shot flag lets the first resumed step use the restored error although the
+    loop's per-run step counter restarts at 0.
 
 ## Pointers
 
