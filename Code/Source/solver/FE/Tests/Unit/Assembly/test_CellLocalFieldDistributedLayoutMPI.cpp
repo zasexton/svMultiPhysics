@@ -1,0 +1,454 @@
+/* Copyright (c) Stanford University, The Regents of the University of California, and others.
+ *
+ * All Rights Reserved.
+ *
+ * See Copyright-SimVascular.txt for additional details.
+ */
+
+/**
+ * @file test_CellLocalFieldDistributedLayoutMPI.cpp
+ * @brief Systems that mix cell-local fields with other fields on any number of
+ *        ranks: the backend layout (one row per DOF, the owner of a cell's DOFs
+ *        is the cell's owner) and runs that do not depend on the rank count.
+ *
+ * Run with 1, 2 and 4 ranks.  Each run is compared with the same problem on
+ * MPI_COMM_SELF (Eigen) through keys that do not depend on the partition
+ * (field, vertex or cell global id, index on the entity):
+ *  - a per-cell ODE (a cell-local vector field next to a nodal scalar field):
+ *    residual and Jacobian action before any solve (ghost entries poisoned
+ *    until their update), then BDF2 and first-order generalized-alpha runs
+ *    with a forced rejection and retry.
+ */
+
+#include <gtest/gtest.h>
+
+#if SVMP_FE_WITH_MESH && defined(FE_HAS_EIGEN) && FE_HAS_EIGEN
+
+#include "Backends/Interfaces/BackendFactory.h"
+#include "Backends/Interfaces/DofPermutation.h"
+#include "Backends/Interfaces/LinearSolver.h"
+#include "Forms/FormExpr.h"
+#include "Forms/JIT/JITKernelWrapper.h"
+#include "Forms/MonolithicCellKernel.h"
+#include "Forms/Vocabulary.h"
+#include "Sparsity/DistributedSparsityPattern.h"
+#include "Spaces/SpaceFactory.h"
+#include "Systems/FieldBinding.h"
+#include "Systems/FormsInstaller.h"
+#include "Systems/SystemState.h"
+#include "Systems/TimeIntegrator.h"
+#include "Systems/TransientSystem.h"
+#include "Tests/Unit/Assembly/DistributedLayoutTestHelpers.h"
+#include "TimeStepping/StepController.h"
+#include "TimeStepping/TimeHistory.h"
+#include "TimeStepping/TimeLoop.h"
+#include "TimeStepping/TimeSteppingUtils.h"
+
+#include <iomanip>
+#include <iostream>
+
+namespace svmp::FE::test::layout {
+namespace {
+
+namespace ts = svmp::FE::timestepping;
+
+int worldRank()
+{
+    int rank = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    return rank;
+}
+
+int worldSize()
+{
+    int size = 1;
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    return size;
+}
+
+long long sumOverRanks(long long v)
+{
+    long long total = 0;
+    MPI_Allreduce(&v, &total, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    return total;
+}
+
+forms::FormExpr c(double v)
+{
+    return forms::FormExpr::constant(v);
+}
+
+/// The cell kernels of @p op that do not run compiled (residual and tangent).
+std::string interpretedCellTerms(const systems::FESystem& sys, const std::string& op)
+{
+    std::string out;
+    const auto check = [&](const std::shared_ptr<assembly::AssemblyKernel>& kernel, bool residual, bool tangent) {
+        const auto* wrapper = dynamic_cast<const forms::jit::JITKernelWrapper*>(kernel.get());
+        if (wrapper == nullptr) {
+            out += "kernel without a JIT wrapper; ";
+            return;
+        }
+        if (residual && !wrapper->hasCompiledResidualDispatch(forms::IntegralDomain::Cell, -1)) out += "residual interpreted; ";
+        if (tangent && !wrapper->hasCompiledTangentDispatch(forms::IntegralDomain::Cell, -1)) out += "tangent interpreted; ";
+    };
+    int kernels = 0;
+    for (const auto& term : sys.operatorDefinition(op).cells) {
+        const auto* fused = dynamic_cast<const forms::MonolithicCellKernel*>(term.kernel.get());
+        if (fused == nullptr) {
+            ++kernels;
+            check(term.kernel, true, true);
+            continue;
+        }
+        for (std::size_t b = 0; b < fused->numBlocks(); ++b) {
+            const auto& block = fused->blockSpec(b);
+            if (!block.fallback_kernel || (!block.want_vector && !block.want_matrix)) continue;
+            ++kernels;
+            check(block.fallback_kernel, block.want_vector, block.want_matrix);
+        }
+    }
+    if (kernels == 0) out += "no cell kernels; ";
+    return out;
+}
+
+/// The production install: compiled residual and symbolic tangent.
+systems::FormInstallOptions compiledInstall()
+{
+    systems::FormInstallOptions install;
+    install.compiler_options.jit.enable = true;
+    install.compiler_options.use_symbolic_tangent = true;
+    return install;
+}
+
+/// FSILS with the system's backend layout (its block size and permutation)
+/// on the partitioned mesh, primed by a matrix of @p op so that the vectors
+/// take the layout; Eigen for the serial reference.
+std::unique_ptr<backends::BackendFactory> makeFactory(const systems::FESystem& sys, bool partitioned,
+                                                      const std::string& op)
+{
+    if (!partitioned) {
+        return backends::BackendFactory::create(backends::BackendKind::Eigen);
+    }
+    backends::BackendFactory::CreateOptions create;
+    const auto perm = sys.dofPermutation();
+    create.dof_per_node = perm && perm->dof_per_node > 0 ? perm->dof_per_node : 1;
+    create.dof_permutation = perm;
+    create.mpi_comm = MPI_COMM_WORLD;
+    auto factory = backends::BackendFactory::create(backends::BackendKind::FSILS, create);
+    if (const auto* dist = sys.distributedSparsityIfAvailable(op)) {
+        (void)factory->createMatrix(*dist);
+    } else {
+        (void)factory->createMatrix(sys.sparsity(op));
+    }
+    return factory;
+}
+
+std::unique_ptr<backends::GenericMatrix> makeMatrix(const systems::FESystem& sys, const backends::BackendFactory& factory,
+                                                    bool partitioned, const std::string& op)
+{
+    const auto* dist = sys.distributedSparsityIfAvailable(op);
+    if (partitioned && dist != nullptr) {
+        return factory.createMatrix(*dist);
+    }
+    return factory.createMatrix(sys.sparsity(op));
+}
+
+backends::SolverOptions directSolve()
+{
+    backends::SolverOptions o;
+    o.method = backends::SolverMethod::Direct;
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// The per-cell ODE: z' + beta z = g(x, t) on every cell (z cell-local, the
+// copy of the P1 vector space), y' + beta_y y = g_y(x, t) (y nodal).
+// ---------------------------------------------------------------------------
+
+struct OdeModel {
+    std::unique_ptr<systems::FESystem> sys;
+    FieldId z{INVALID_FIELD_ID};
+    FieldId y{INVALID_FIELD_ID};
+};
+
+OdeModel buildOde(std::shared_ptr<svmp::Mesh> mesh, const GridArrays& g, bool compiled)
+{
+    OdeModel m;
+    m.sys = std::make_unique<systems::FESystem>(mesh);
+    systems::FieldBinding fields(*m.sys, "cell-local layout test");
+    const auto Z = fields.unknown("z", spaces::Space(spaces::SpaceType::L2, g.type, 1, g.dim));
+    const auto Y = fields.unknown("y", spaces::Space(spaces::SpaceType::H1, g.type, 1, 1));
+    m.z = Z.id;
+    m.y = Y.id;
+    const auto x = forms::x();
+    const auto t = forms::t();
+    const auto x0 = forms::component(x, 0);
+    const auto x1 = forms::component(x, 1);
+    const auto a = (c(1.0) + t - t * t) * (c(1.0) + c(2.0) * x0 - x1);
+    const auto b = forms::exp(-t) * (x0 + c(3.0) * x1);
+    const auto load = g.dim == 2 ? forms::as_vector({a, b})
+                                 : forms::as_vector({a + forms::component(x, 2), b, (c(2.0) + t) * (c(1.0) - forms::component(x, 2) + x0)});
+    const auto load_y = (c(1.0) + t) * (c(2.0) - x0 + x1);
+    const auto spatial = (c(2.5) * forms::inner(Z.state, Z.test)).dx() - forms::inner(load, Z.test).dx() +
+                         (c(1.5) * Y.state * Y.test).dx() - (load_y * Y.test).dx();
+    m.sys->addOperator("op");
+    m.sys->addOperator("spatial");
+    // Every rate term is its own integral (VOCABULARY.md, dt row).
+    const auto transient = forms::inner(forms::dt(Z.state), Z.test).dx() + (forms::dt(Y.state) * Y.test).dx() + spatial;
+    const auto install = compiled ? compiledInstall() : systems::FormInstallOptions{};
+    (void)systems::installFormulation(*m.sys, "op", {m.z, m.y}, transient, install);
+    (void)systems::installFormulation(*m.sys, "spatial", {m.z, m.y}, spatial, install);
+    return m;
+}
+
+/// A field set without a cell-local field next to another field: a nodal
+/// vector and scalar, or a cell-local vector alone.
+std::unique_ptr<systems::FESystem> buildWithoutMix(std::shared_ptr<svmp::Mesh> mesh, bool cell_local_only)
+{
+    auto sys = std::make_unique<systems::FESystem>(mesh);
+    systems::FieldBinding fields(*sys, "cell-local layout test");
+    sys->addOperator("op");
+    if (cell_local_only) {
+        const auto Z = fields.unknown("z", spaces::Space(spaces::SpaceType::L2, ElementType::Triangle3, 1, 2));
+        (void)systems::installFormulation(*sys, "op", {Z.id}, forms::inner(Z.state, Z.test).dx());
+    } else {
+        const auto U = fields.unknown("u", spaces::Space(spaces::SpaceType::H1, ElementType::Triangle3, 1, 2));
+        const auto P = fields.unknown("p", spaces::Space(spaces::SpaceType::H1, ElementType::Triangle3, 1, 1));
+        (void)systems::installFormulation(
+            *sys, "op", {U.id, P.id},
+            (forms::inner(U.state, U.test) + forms::inner(forms::grad(U.state), forms::grad(U.test))).dx() +
+                (P.state * P.test + c(0.1) * forms::div(U.state) * P.test).dx());
+    }
+    sys->setup(setupOptions(/*partitioned=*/true));
+    return sys;
+}
+
+TEST(CellLocalFieldDistributedLayoutMPI, BackendRowsFollowTheOwnersOfEveryDof)
+{
+    const int rank = worldRank();
+    const int size = worldSize();
+    for (const auto& grid : {squareTri3(6), cubeHex8(3)}) {
+        auto mesh = buildMesh(grid, /*partitioned=*/true);
+        auto m = buildOde(mesh, grid, /*compiled=*/false);
+        m.sys->setup(setupOptions(/*partitioned=*/true));
+        const auto& sys = *m.sys;
+        EXPECT_TRUE(sys.mixesCellLocalFields());
+        const auto n = sys.dofHandler().getNumDofs();
+        const auto perm = sys.dofPermutation();
+        ASSERT_TRUE(perm);
+        EXPECT_EQ(perm->dof_per_node, 1) << "one backend row per DOF";
+        ASSERT_EQ(perm->forward.size(), static_cast<std::size_t>(n));
+        ASSERT_EQ(perm->inverse.size(), static_cast<std::size_t>(n));
+        ASSERT_EQ(perm->owner_rank.size(), static_cast<std::size_t>(n));
+        for (GlobalIndex fe = 0; fe < n; ++fe) {
+            const auto b = perm->forward[static_cast<std::size_t>(fe)];
+            ASSERT_GE(b, 0);
+            ASSERT_LT(b, n);
+            ASSERT_EQ(perm->inverse[static_cast<std::size_t>(b)], fe) << "the permutation is a bijection";
+        }
+        // The backend owner of every DOF is its FE owner, and the owners
+        // cover every backend row once.
+        const auto& partition = sys.dofHandler().getPartition();
+        long long owned_backend = 0;
+        for (GlobalIndex b = 0; b < n; ++b) {
+            if (perm->owner_rank[static_cast<std::size_t>(b)] == rank) ++owned_backend;
+        }
+        EXPECT_EQ(owned_backend, static_cast<long long>(partition.localOwnedSize()));
+        EXPECT_EQ(sumOverRanks(owned_backend), static_cast<long long>(n));
+        for (const auto fe : partition.locallyOwned().toVector()) {
+            EXPECT_EQ(perm->owner_rank[static_cast<std::size_t>(perm->forward[static_cast<std::size_t>(fe)])], rank);
+        }
+        // The DOFs of a cell belong to the cell's owner.
+        const auto& local = mesh->local_mesh();
+        const auto& z_handler = sys.fieldDofHandler(m.z);
+        const auto z_offset = sys.fieldDofOffset(m.z);
+        for (svmp::index_t cell = 0; cell < static_cast<svmp::index_t>(local.n_cells()); ++cell) {
+            for (const auto d : z_handler.getCellDofs(static_cast<GlobalIndex>(cell))) {
+                EXPECT_EQ(partition.isOwned(z_offset + d), mesh->is_owned_cell(cell));
+            }
+        }
+        const auto* dist = sys.distributedSparsityIfAvailable("op");
+        if (size > 1) {
+            ASSERT_NE(dist, nullptr) << "a distributed pattern on " << size << " ranks";
+            EXPECT_EQ(dist->dofIndexing(), sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved);
+            EXPECT_EQ(dist->numOwnedRows(), partition.localOwnedSize());
+            for (const auto fe : partition.locallyOwned().toVector()) {
+                EXPECT_TRUE(dist->ownedRows().contains(perm->forward[static_cast<std::size_t>(fe)]));
+            }
+        }
+    }
+    // Field sets without the mix keep the node block of their components.
+    {
+        auto nodal = buildWithoutMix(buildMesh(squareTri3(6), true), /*cell_local_only=*/false);
+        EXPECT_FALSE(nodal->mixesCellLocalFields());
+        ASSERT_TRUE(nodal->dofPermutation());
+        EXPECT_EQ(nodal->dofPermutation()->dof_per_node, 3);
+        auto cell_local = buildWithoutMix(buildMesh(squareTri3(6), true), /*cell_local_only=*/true);
+        EXPECT_FALSE(cell_local->mixesCellLocalFields());
+        ASSERT_TRUE(cell_local->dofPermutation());
+        EXPECT_EQ(cell_local->dofPermutation()->dof_per_node, 2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runs compared across rank counts.
+// ---------------------------------------------------------------------------
+
+/// Retries a rejected attempt with the same step.
+class RetryController final : public ts::StepController {
+public:
+    [[nodiscard]] int maxRetries() const noexcept override { return 2; }
+    [[nodiscard]] ts::StepDecision onAccepted(const ts::StepAttemptInfo& info) override
+    {
+        return ts::StepDecision{.accept = true, .retry = false, .next_dt = info.dt};
+    }
+    [[nodiscard]] ts::StepDecision onRejected(const ts::StepAttemptInfo& info, ts::StepRejectReason) override
+    {
+        return ts::StepDecision{.accept = false, .retry = true, .next_dt = info.dt};
+    }
+};
+
+struct Run {
+    bool success{false};
+    std::string message;
+    std::string interpreted;
+    std::vector<int> newton;
+    int rejected{0};
+    std::map<std::string, std::map<DofKey, double>> fields;
+};
+
+void expectSameRun(const Run& distributed, const Run& serial, double tolerance, const std::string& label)
+{
+    EXPECT_TRUE(distributed.success) << label << ": " << distributed.message;
+    EXPECT_TRUE(serial.success) << label << ": " << serial.message;
+    EXPECT_EQ(distributed.interpreted, "") << label;
+    EXPECT_EQ(distributed.newton, serial.newton) << label << ": Newton iterations per accepted step";
+    EXPECT_EQ(distributed.rejected, serial.rejected) << label << ": rejected attempts";
+    std::ostringstream report;
+    report << std::setprecision(3) << label << " ranks=" << worldSize() << " newton:";
+    for (const int k : distributed.newton) report << ' ' << k;
+    report << " rejected=" << distributed.rejected << " |";
+    for (const auto& [name, values] : serial.fields) {
+        const auto it = distributed.fields.find(name);
+        ASSERT_NE(it, distributed.fields.end()) << label << ": " << name;
+        for (const auto& [field, worst] : relativeDifferences(it->second, values)) {
+            report << ' ' << name << '[' << field << "]=" << worst;
+            EXPECT_LE(worst, tolerance) << label << ": " << name << " of field " << field;
+        }
+    }
+    if (worldRank() == 0) std::cout << report.str() << '\n';
+}
+
+Run runOde(const GridArrays& grid, bool partitioned, ts::SchemeKind scheme)
+{
+    Run out;
+    auto mesh = buildMesh(grid, partitioned);
+    auto m = buildOde(mesh, grid, /*compiled=*/true);
+    m.sys->setup(setupOptions(partitioned));
+    auto& sys = *m.sys;
+    const auto n = sys.dofHandler().getNumDofs();
+    const auto keys = keyDofs(sys, *mesh, partitioned, {m.y}, {m.z});
+    out.interpreted = interpretedCellTerms(sys, "op") + interpretedCellTerms(sys, "spatial");
+
+    // Before any solve: the residual and the Jacobian action of the spatial
+    // operator at a keyed state, ghost entries poisoned until their update.
+    {
+        auto factory = makeFactory(sys, partitioned, "spatial");
+        auto J = makeMatrix(sys, *factory, partitioned, "spatial");
+        auto state = factory->createVector(n);
+        auto direction = factory->createVector(n);
+        auto residual = factory->createVector(n);
+        auto action = factory->createVector(n);
+        fillKeyed(*state, keys, [](const DofKey& k) { return keyedValue(k, 0.1); }, partitioned);
+        fillKeyed(*direction, keys, [](const DofKey& k) { return keyedValue(k, 0.9); }, partitioned);
+        systems::SystemStateView view;
+        view.time = 0.3;
+        view.u = state->localSpan();
+        view.u_vector = state.get();
+        systems::AssemblyRequest request;
+        request.op = "spatial";
+        request.want_matrix = true;
+        request.want_vector = true;
+        request.zero_outputs = true;
+        J->zero();
+        residual->zero();
+        auto jv = J->createAssemblyView();
+        auto rv = residual->createAssemblyView();
+        const auto result = sys.assemble(request, view, jv.get(), rv.get());
+        if (!result.success) {
+            out.message = result.error_message;
+            return out;
+        }
+        J->mult(*direction, *action);
+        out.fields["residual"] = readKeyed(*residual, keys, partitioned);
+        out.fields["jacobian_action"] = readKeyed(*action, keys, partitioned);
+    }
+
+    auto factory = makeFactory(sys, partitioned, "op");
+    auto linear = factory->createLinearSolver(directSolve());
+    constexpr double dt = 1.0 / 16.0;
+    auto history = ts::TimeHistory::allocate(*factory, n, 2);
+    for (int k = 1; k <= history.historyDepth(); ++k) {
+        fillKeyed(history.uPrevK(k), keys, [](const DofKey& key) { return keyedValue(key, 0.5); }, false);
+    }
+    history.resetCurrentToPrevious();
+    history.setPrevDt(dt);
+    ts::TimeLoopOptions opts;
+    opts.t0 = 0.0;
+    opts.t_end = 10.0 * dt;
+    opts.dt = dt;
+    opts.max_steps = 100;
+    opts.scheme = scheme;
+    opts.generalized_alpha_rho_inf = 0.5;
+    opts.newton.residual_op = "op";
+    opts.newton.jacobian_op = "op";
+    opts.newton.max_iterations = 4;
+    opts.newton.abs_tolerance = 1e-12;
+    opts.newton.rel_tolerance = 0.0;
+    opts.step_controller = std::make_shared<RetryController>();
+    ts::TimeLoopCallbacks callbacks;
+    int iterations = 0;
+    bool forced = false;
+    callbacks.on_nonlinear_done = [&](const ts::TimeHistory&, const ts::NewtonReport& r) { iterations = r.iterations; };
+    callbacks.on_step_accepted = [&](ts::TimeHistory&) { out.newton.push_back(iterations); };
+    callbacks.on_step_rejected = [&](const ts::TimeHistory&, ts::StepRejectReason, const ts::NewtonReport&) {
+        ++out.rejected;
+    };
+    callbacks.on_step_candidate_ready = [&](ts::TimeHistory& h,
+                                            const ts::NewtonReport&) -> std::optional<ts::StepRejectReason> {
+        if (forced || h.stepIndex() != 3) return std::nullopt;
+        forced = true;
+        return ts::StepRejectReason::ErrorTooLarge;
+    };
+    systems::TransientSystem transient(sys, std::make_shared<systems::BackwardDifferenceIntegrator>());
+    try {
+        const auto report = ts::TimeLoop(opts).run(transient, *factory, *linear, history, callbacks);
+        out.success = report.success;
+        out.message = report.message;
+    } catch (const std::exception& e) {
+        out.message = e.what();
+        return out;
+    }
+    out.fields["accepted"] = readKeyed(history.uPrevK(1), keys, partitioned);
+    out.fields["previous"] = readKeyed(history.uPrevK(2), keys, partitioned);
+    if (history.hasUDotState()) out.fields["rate"] = readKeyed(history.uDot(), keys, partitioned);
+    return out;
+}
+
+TEST(CellLocalFieldDistributedLayoutMPI, PerCellOdeDoesNotDependOnTheRankCount)
+{
+    for (const auto& grid : {squareTri3(6), cubeHex8(3)}) {
+        for (const auto scheme : {ts::SchemeKind::BDF2, ts::SchemeKind::GeneralizedAlpha}) {
+            const auto distributed = runOde(grid, /*partitioned=*/true, scheme);
+            const auto serial = runOde(grid, /*partitioned=*/false, scheme);
+            const std::string label = std::string(grid.dim == 2 ? "Tri3" : "Hex8") + " per-cell ODE " +
+                                      (scheme == ts::SchemeKind::BDF2 ? "BDF2" : "GA");
+            EXPECT_EQ(distributed.rejected, 1) << label << ": the forced rejection";
+            expectSameRun(distributed, serial, 1e-12, label);
+        }
+    }
+}
+
+}  // namespace
+}  // namespace svmp::FE::test::layout
+
+#endif  // SVMP_FE_WITH_MESH && FE_HAS_EIGEN

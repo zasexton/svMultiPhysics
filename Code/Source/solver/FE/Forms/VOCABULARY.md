@@ -247,9 +247,15 @@ A cell-local (discontinuous) vector field, `Space(SpaceType::L2, element, order,
 dim)` (a `ProductSpace` of `L2Space`), is an ordinary FESystem field: its DOFs
 belong to one cell each (numbered per cell, component-blocked; in parallel the
 numbering is derived from the cells' global ids, and is independent of the rank
-count only under the `GlobalIds` and `DenseGlobalIds` numbering modes; only the
-serial layout is tested), and without face terms its operator rows couple only
-within the cell. It takes `dt()` like any field: BDF1, BDF2 with its
+count only under the `GlobalIds` and `DenseGlobalIds` numbering modes), and
+without face terms its operator rows couple only within the cell. A field set
+that holds a cell-local field next to a field that is not cell-local
+(`FESystem::mixesCellLocalFields()`) shares no node block: its backend layout
+takes one row per DOF (`DofPermutation::dof_per_node == 1`, the DOFs of a cell
+owned by the cell's owner), so such a system assembles and solves on any number
+of ranks with FSILS (`test_CellLocalFieldDistributedLayoutMPI.cpp`: the layout,
+a per-cell ODE and a saddle point with a dynamic subscale closure on 1, 2 and 4
+ranks against the serial run, keyed by vertex and cell global ids). It takes `dt()` like any field: BDF1, BDF2 with its
 Crank-Nicolson start, first-order generalized alpha (the start-up rate solve,
 the carried rate and the stage-to-endpoint map) and VSVO-BDF advance it as the
 schemes' discrete equations prescribe, and a rejected attempt restores its

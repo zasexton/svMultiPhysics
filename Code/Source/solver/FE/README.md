@@ -2450,6 +2450,13 @@ FSILS (Fast Scalable Iterative Linear Solver) integration.
 | `commu.h` | MPI communication |
 | `omp_la.h` | OpenMP linear algebra |
 
+FSILS holds one block of DOFs per backend node.  `FESystem::setup` gives the
+backend its layout as `dofPermutation()`: node-interleaved blocks of the
+per-node components when the fields share one node set, one row per DOF for a
+field set that mixes cell-local fields with other fields
+(`FESystem::mixesCellLocalFields()`); `DofPermutation::dof_per_node` carries the
+block size, and the backend owner of every DOF is its FE owner.
+
 ---
 
 ## Usage Examples

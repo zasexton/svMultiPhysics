@@ -8303,6 +8303,22 @@ bool FESystem::hasBorderedGlobalFields() const noexcept
     return multiplier_lowering_ == MultiplierLowering::Bordered && hasGlobalFields();
 }
 
+bool FESystem::mixesCellLocalFields() const noexcept
+{
+    bool cell_local = false;
+    bool other = false;
+    for (const auto& rec : field_registry_.records()) {
+        if (rec.source_kind != FieldSourceKind::Unknown ||
+            (rec.scope == FieldScope::Global && multiplier_lowering_ == MultiplierLowering::Bordered)) {
+            continue;
+        }
+        const bool is_cell_local =
+            rec.scope == FieldScope::VolumeCell && rec.space && rec.space->continuity() == Continuity::L2;
+        (is_cell_local ? cell_local : other) = true;
+    }
+    return cell_local && other;
+}
+
 void FESystem::setBorderedGlobalValues(std::span<const Real> values)
 {
     FE_THROW_IF(values.size() != bordered_global_values_.size(), InvalidArgumentException,
