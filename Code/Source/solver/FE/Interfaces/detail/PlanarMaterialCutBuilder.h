@@ -86,6 +86,14 @@ struct PlanarMaterialCutBuilder {
     /// Prepare compact owner charts and serialize knots on the partition rim.
     static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
         const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words);
+    /// Does an owned partial region contain multiple clipped source polygons?
+    static bool hasSourceInteriorSeams(const PlanarMaterialCut& cut);
+    /// Fractions of original triangles, grouped by publishing rank for the return exchange.
+    static std::vector<std::uint64_t> sourceCoverageWords(const PlanarMaterialCut& cut, std::span<int> counts);
+    static bool ownedSourcesFullyCovered(const PlanarMaterialCut& cut, std::span<const std::uint64_t> words);
+    static std::shared_ptr<PlanarMaterialSourcePartition> prepareConformingSources(
+        const PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words,
+        bool all_sources_covered);
     static std::vector<PlanarMaterialTriangle> conformingSources(
         PlanarMaterialSourcePartition& partition, std::span<const std::uint64_t> rim_words);
     /// Keep balance integrals and departure chart witnesses exact across owners.
@@ -144,7 +152,8 @@ struct PlanarMaterialCutBuilder {
     static PlanarMaterialCut build(CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
                                    std::span<const PlanarMaterialTriangle> visible, std::uint64_t source_digest,
                                    SourceSignatures owned_sources, std::span<const PlanarMaterialTriangle> owned,
-                                   std::optional<std::uint64_t> distributed_mesh_digest, const ExteriorEdges* exterior = nullptr, const UnnumberedExterior* fallback = nullptr);
+                                   std::optional<std::uint64_t> distributed_mesh_digest, const ExteriorEdges* exterior = nullptr, const UnnumberedExterior* fallback = nullptr,
+                                   std::span<const int> publishers = {});
 };
 
 } // namespace svmp::FE::interfaces::detail

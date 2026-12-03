@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -488,6 +489,53 @@ struct WireBuffer {
     }
 };
 #endif
+
+// The boundary certificate is optional. If any owner cannot represent its
+// share of the exchange, all ranks use the existing exhaustive construction.
+template <class F>
+bool coverageAvailable(const CollectiveCommunicator& comm, F&& prepare)
+{
+    bool available = true;
+    collectivePreparation(comm, "prepare original material coverage", [&] {
+        try {
+            prepare();
+        } catch (const std::bad_alloc&) {
+            available = false;
+        } catch (const std::length_error&) {
+            available = false;
+        }
+    });
+    return !collectiveAnyTrue(!available, comm);
+}
+
+bool allSourcesFullyCovered(const interfaces::PlanarMaterialCut& cut, const CollectiveCommunicator& comm)
+{
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    bool covered = false;
+    if (!comm.isParallel()) {
+        std::array<int, 1> counts{};
+        return coverageAvailable(comm, [&] {
+            covered = Builder::ownedSourcesFullyCovered(cut, Builder::sourceCoverageWords(cut, counts));
+        }) && covered;
+    }
+#if FE_HAS_MPI
+    std::optional<WireBuffer> send, recv;
+    if (!coverageAvailable(comm, [&] {
+            send.emplace(comm.size());
+            recv.emplace(comm.size());
+            send->words = Builder::sourceCoverageWords(cut, send->counts);
+            send->allocate();
+        })) return false;
+    MPI_Alltoall(send->counts.data(), 1, MPI_INT, recv->counts.data(), 1, MPI_INT, comm.native());
+    if (!coverageAvailable(comm, [&] { recv->allocate(); })) return false;
+    MPI_Alltoallv(send->words.data(), send->counts.data(), send->offsets.data(), MPI_UINT64_T,
+                  recv->words.data(), recv->counts.data(), recv->offsets.data(), MPI_UINT64_T, comm.native());
+    if (!coverageAvailable(comm, [&] { covered = Builder::ownedSourcesFullyCovered(cut, recv->words); })) return false;
+    return !collectiveAnyTrue(!covered, comm);
+#else
+    throw std::invalid_argument("distributed material coverage requires MPI");
+#endif
+}
 } // namespace
 
 std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interfaces::PlanarMaterialCut& cut,
@@ -497,18 +545,28 @@ std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interf
     std::shared_ptr<interfaces::detail::PlanarMaterialSourcePartition> partition;
     std::vector<std::uint64_t> local, epoch;
     std::optional<std::uint64_t> distributed_mesh;
+    bool has_seams = false;
     collectivePreparation(comm, "prepare conforming material sources", [&] {
         if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
             throw std::invalid_argument("planar material mesh and communicator disagree");
-        partition = Builder::prepareConformingSources(cut, mesh, local);
         if (comm.isParallel()) {
             distributed_mesh = Builder::distributedMeshDigest(cut);
             epoch = conformingSourceEpoch(cut, distributed_mesh);
         }
+        // Caller-routed parallel cuts can replicate source declarations. Only
+        // the distributed producer records an authoritative publishing rank.
+        has_seams = (!comm.isParallel() || distributed_mesh) && Builder::hasSourceInteriorSeams(cut);
+        if (!has_seams) partition = Builder::prepareConformingSources(cut, mesh, local);
     });
     if (!collectiveCanonicalWordsAgree(epoch, comm, "conforming material producer"))
         throw std::invalid_argument("conforming material sources require the same accepted producer and epoch");
     if (comm.isParallel() && !distributed_mesh) validateCallerRoutedSources(cut, comm);
+    if (collectiveSumSize(has_seams, comm) != 0) {
+        const bool covered = allSourcesFullyCovered(cut, comm);
+        collectivePreparation(comm, "prepare sources from registered boundaries", [&] {
+            if (has_seams) partition = Builder::prepareConformingSources(cut, mesh, local, covered);
+        });
+    }
     const auto knots = collectiveGatherWords(local, comm, "exchange material source edge knots");
     std::vector<PlanarMaterialTriangle> result;
     collectivePreparation(comm, "split conforming material sources", [&] {
@@ -594,15 +652,19 @@ interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutI
     std::exception_ptr image_conflict;
     collectivePreparation(comm, "intersect received planar material", [&] {
         std::vector<PlanarMaterialTriangle> visible;
+        std::vector<int> publishers;
         for (std::size_t r = 0; r < recv->counts.size(); ++r) {
             auto records = std::span<const std::uint64_t>{recv->words}.subspan(
                 static_cast<std::size_t>(recv->offsets[r]), static_cast<std::size_t>(recv->counts[r]));
-            while (!records.empty())
+            while (!records.empty()) {
                 visible.push_back(unpack(records));
+                publishers.push_back(static_cast<int>(r));
+            }
         }
         try {
             result.emplace(Builder::build(std::move(request), mesh, visible, digests[0], std::move(signatures), owned,
-                                          digests[1], exterior ? &*exterior : nullptr, fallback ? &*fallback : nullptr));
+                                          digests[1], exterior ? &*exterior : nullptr, fallback ? &*fallback : nullptr,
+                                          publishers));
         } catch (const interfaces::PlanarMaterialImageConflict&) {
             image_conflict = std::current_exception();
         }

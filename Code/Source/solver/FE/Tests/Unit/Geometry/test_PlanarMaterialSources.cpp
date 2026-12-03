@@ -5,6 +5,7 @@
 
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
+#include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialTransport.h"
 
@@ -33,7 +34,8 @@ CollectiveCommunicator communicator()
 // Zero halo. Each owner uses a different local vertex numbering. The shared
 // edge has opposite orientations in the two reference charts.
 std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reverse, Real width = 1,
-                                   bool partly_numbered_dry_parent = false, Real dry_x = 9, bool include_ghost = false)
+                                   bool partly_numbered_dry_parent = false, Real dry_x = 9, bool include_ghost = false,
+                                   bool third_dry_owner = false)
 {
     const std::array<Point, 4> corners{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}}};
     const std::array<std::array<unsigned, 3>, 2> cells{{{0, 1, 2}, {1, 3, 2}}};
@@ -56,10 +58,10 @@ std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reve
         offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
         parents.push_back(c);
     }
-    if (partly_numbered_dry_parent && comm.rank() == 0) {
+    if ((partly_numbered_dry_parent && comm.rank() == 0) || (third_dry_owner && comm.rank() == 2)) {
         const auto first = static_cast<svmp::index_t>(ids.size());
         coords.insert(coords.end(), {dry_x, 0, dry_x + 1, 0, dry_x, 1});
-        ids.insert(ids.end(), {97, 98, svmp::INVALID_GID});
+        ids.insert(ids.end(), {97, 98, partly_numbered_dry_parent ? svmp::INVALID_GID : svmp::gid_t{99}});
         nodes.insert(nodes.end(), {first, first + 1, first + 2});
         offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
         parents.push_back(7);
@@ -217,6 +219,87 @@ void moveSharedKnot(FaceFixture fixture)
             moved = buildDistributedPlanarMaterialCut(request(3 + step), mesh, next, comm);
             expectSupport(moved, comm, 27./32, boundary);
         }
+    }
+}
+
+TEST(PlanarMaterialSources, ReturnsCoverageToThePublisherAcrossAnOwnershipChange)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2 && comm.size() != 3) GTEST_SKIP() << "source and receiving owners";
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    for (const bool reverse : {false, true}) {
+        const auto native = square(comm, reverse, 1, false, 9, false, true);
+        const assembly::MeshAccess mesh(*native);
+        const int publisher = reverse ? 1 : 0;
+        std::vector<Triangle> sources;
+        if (comm.rank() == publisher) {
+            const Point a{.125, .125, 0}, b{.25, .125, 0}, c{.25, .25, 0}, d{.125, .25, 0};
+            sources.push_back(seed(0, 0, {a, b, c}, {61, 62, 0}));
+            sources.push_back(seed(0, 1, {a, c, d}, {0, 63, 64}));
+            for (auto& t : sources)
+                for (auto& v : t.arrival) {
+                    v[0] += .5;
+                    v[1] += .5;
+                }
+        }
+        const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, sources, comm);
+        std::vector<int> counts(comm.size());
+        const auto words = Builder::sourceCoverageWords(cut, counts);
+        const bool receiver = comm.rank() == 1 - publisher;
+        EXPECT_EQ(words.size(), receiver ? 8u : 0u);
+        EXPECT_EQ(counts[publisher], receiver ? 8 : 0);
+        for (int r = 0; r < comm.size(); ++r)
+            if (r != publisher) EXPECT_EQ(counts[r], 0);
+        const auto fresh = conformingPlanarMaterialSources(cut, mesh, comm);
+        EXPECT_EQ(fresh.size(), receiver ? 2u : 0u);
+    }
+}
+
+TEST(PlanarMaterialSources, EnumeratesTheSameTaggedBoundaryOfATiledRegionAfterOwnershipChanges)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP() << "one or two triangle owners";
+    const auto native = square(comm, false);
+    const assembly::MeshAccess mesh(*native);
+    const auto vertex = [](int i, int j) { return Point{.125 + i / 32., .125 + j / 32., 0}; };
+    std::vector<Triangle> tiles;
+    if (comm.rank() == 0) {
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 8; ++j) {
+                const auto a = vertex(i, j), b = vertex(i + 1, j), c = vertex(i + 1, j + 1), d = vertex(i, j + 1);
+                tiles.push_back(seed(0, static_cast<LocalIndex>(tiles.size()), {a, b, c}, {91, 91, 91}));
+                tiles.push_back(seed(0, static_cast<LocalIndex>(tiles.size()), {a, c, d}, {91, 91, 91}));
+            }
+    }
+    const auto cut = buildDistributedPlanarMaterialCut(request(1), mesh, tiles, comm);
+    const auto packet = packPlanarMaterialCheckpoint(cut, mesh, comm);
+    std::vector<std::uint64_t> original;
+    for (bool reverse : {false, true}) {
+        const auto target = square(comm, reverse);
+        const assembly::MeshAccess receiving(*target);
+        const auto restored = restorePlanarMaterialCheckpoint(request(1), receiving, packet, comm);
+        const auto fresh = conformingPlanarMaterialSources(restored, receiving, comm);
+        EXPECT_EQ(collectiveSumSize(fresh.size(), comm), 2u);
+        const bool owns = !comm.isParallel() || comm.rank() == (reverse ? 1 : 0);
+        EXPECT_EQ(fresh.size(), owns ? 2u : 0u);
+        if (fresh.size() == 2) {
+            EXPECT_EQ(fresh[0].departure, (Coordinates{vertex(0, 0), vertex(8, 0), vertex(8, 8)}));
+            EXPECT_EQ(fresh[1].departure, (Coordinates{vertex(0, 0), vertex(8, 8), vertex(0, 8)}));
+            EXPECT_EQ(fresh[0].interface_edges, (Tags{91, 91, 0}));
+            EXPECT_EQ(fresh[1].interface_edges, (Tags{0, 91, 91}));
+            EXPECT_EQ(fresh[0].source_region, fresh[1].source_region);
+        }
+        std::vector<std::uint64_t> words;
+        for (std::size_t i = 0; i < fresh.size(); ++i) {
+            EXPECT_EQ(fresh[i].source_parent_global_id, 0);
+            EXPECT_EQ(fresh[i].source_simplex, static_cast<LocalIndex>(i));
+            EXPECT_EQ(fresh[i].source_coordinates, fresh[i].departure);
+            EXPECT_EQ(fresh[i].arrival, fresh[i].departure);
+            interfaces::detail::forEachSourceWord(fresh[i], [&](auto word) { words.push_back(word); });
+        }
+        const auto all = collectiveGatherWords(words, comm, "compare restored stationary sources");
+        if (reverse) EXPECT_EQ(all, original);
+        else original = all;
     }
 }
 
