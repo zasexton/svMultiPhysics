@@ -13,14 +13,14 @@
  * A two-quad strip; each rank owns one cell and computes the other as a ghost
  * cell. The shared retained DOFs belong to the lowest rank, so the Schur rows of
  * rank 0's owned retained rows need the complete cell-local blocks of rank 1's
- * cell: the condensed assembly keeps the cell-local rows of the ghost cell
- * (InsertionCapabilities::keeps_selected_unowned_rows). Per rank the matrix and
- * vector go to dense views (each rank inserts its owned rows) and are summed
- * over the ranks; the condensed matrix and right-hand side, the recovered
- * cell-local correction and the full correction must equal the monolithic
- * system's on one rank (the dense Schur complement of the same element blocks).
- * A 4 x 3 grid variant runs at any rank count; a rank without ghost cells is
- * refused on every rank.
+ * cell: a condensed assembly computes each owned cell once, condenses it whole
+ * and sends the rows the rank does not own to their owners. Per rank the matrix
+ * and vector go to dense views (each rank receives its owned rows) and are
+ * summed over the ranks; the condensed matrix and right-hand side, the
+ * recovered cell-local correction and the full correction must equal the
+ * monolithic system's on one rank (the dense Schur complement of the same
+ * element blocks). A 4 x 3 grid variant runs at any rank count; a setup
+ * refusal on one rank is refused on every rank.
  */
 
 #include <gtest/gtest.h>
@@ -700,9 +700,8 @@ TEST(CellLocalCondensationMPI, GridCorrectionDoesNotDependOnTheRankCount)
 }
 
 // The setup refusals read rank-local data and are refused on every rank:
-// here rank 1 holds only its own cell (no ghost layer, so its owned-rows
-// assembly would drop the rows its cell gives to rank 0) while rank 0 holds
-// both cells.
+// here only rank 1 asks for two assembly threads (rank 1 also holds no ghost
+// cell, which a condensed assembly does not need).
 TEST(CellLocalCondensationMPI, SetupRefusalsAreCollective)
 {
     MPI_Comm comm = MPI_COMM_WORLD;
@@ -742,6 +741,9 @@ TEST(CellLocalCondensationMPI, SetupRefusalsAreCollective)
     opts.dof_options.my_rank = rank;
     opts.dof_options.world_size = 2;
     opts.dof_options.mpi_comm = comm;
+    if (rank == 1) {
+        opts.assembly_options.num_threads = 2;
+    }
     systems::SetupInputs inputs;
     inputs.topology_override = mesh->topology(2);
     bool refused = false;
@@ -753,7 +755,7 @@ TEST(CellLocalCondensationMPI, SetupRefusalsAreCollective)
         message = e.what();
     }
     EXPECT_TRUE(refused) << "rank " << rank << " did not refuse";
-    EXPECT_NE(message.find(rank == 1 ? "needs a layer of ghost cells" : "refused on another rank"), std::string::npos)
+    EXPECT_NE(message.find(rank == 1 ? "runs on one assembly thread" : "refused on another rank"), std::string::npos)
         << message;
     std::printf("[condensation MPI refusal] rank %d refused=%d: %s\n", rank, refused ? 1 : 0,
                 message.substr(0, std::min<std::size_t>(message.size(), 400)).c_str());

@@ -36,14 +36,16 @@
  * line search read every row, and the condensed right-hand side and the
  * recovery read r_z from the residual the solver holds (with any residual
  * addition of the scheme, e.g. the old spatial residual of a trapezoidal
- * start), never from a cached kernel output.  The assembler computes every local cell; it inserts only owned rows
- * when the traversal holds ghost cells, but keeps the z rows of every cell it
- * computes (InsertionCapabilities::keeps_selected_unowned_rows), so the Schur
- * rows of an owned x row see the full blocks of a ghost cell.  The Schur rows
- * follow the routing of the x rows of the kernels, the unit diagonal goes to
- * owned z rows only, and recovery runs on the cells whose z DOFs are owned,
- * reading dx through the ghosted read view: no global gather, and every
- * physical contribution is assembled once through the FE ownership.
+ * start), never from a cached kernel output.  A condensed assembly computes
+ * each cell once, on its owner, and gives that rank every row of the cell: the
+ * rank condenses the cell whole and sends every row it does not own (kernel
+ * entries, Schur rows, the unit diagonal and residual of cell-local rows
+ * another rank owns, right-hand-side shifts, the recovered correction) to its
+ * owner point to point (setRouting).  The cell-local residual of a cell whose
+ * rows another rank owns comes from that rank.  Recovery reads dx through the
+ * ghosted read view of the owned cell.  No global gather and no complete cell
+ * star around an owned row is needed; every physical contribution is
+ * assembled once.
  *
  * H_K is factored by LU with partial pivoting (no inverse is formed).
  *
@@ -103,15 +105,21 @@ public:
     [[nodiscard]] std::span<const FieldId> fields() const noexcept { return fields_; }
 
     /**
-     * @brief Plan the exchange of the cell-local values of ghost cells
+     * @brief Condense each cell on the rank that computes it, route the rest
      *
-     * The right-hand side needs r_z of every factored cell, ghost cells
-     * included, and a backend overlap does not hold the cell-local rows of
-     * ghost cells.  Each rank requests the cell-local DOFs of its ghost cells
-     * from their owners (@p owner_of) once; applyToRightHandSide() then
-     * exchanges their values point to point.  Collective on @p comm.
+     * A distributed condensed assembly computes every cell once, on the rank
+     * @p condenses_cell names (its owner), and gives that rank every row of
+     * it: the rank condenses the cell whole and sends the rows it does not own
+     * (kernel entries, Schur rows, the unit diagonal and residual of cell-local
+     * rows another rank owns, right-hand-side shifts) to their owners
+     * (@p owner_of) point to point, so no complete cell star around an owned
+     * row is needed.  The cell-local residual of a cell condensed here whose
+     * cell-local rows another rank owns comes from that rank before a
+     * right-hand side or a recovery, and the recovered correction goes back to
+     * it.  Collective on @p comm.
      */
-    void planGhostExchange(const CollectiveCommunicator& comm, const std::function<int(GlobalIndex)>& owner_of);
+    void setRouting(const CollectiveCommunicator& comm, std::function<int(GlobalIndex)> owner_of,
+                    const std::function<bool(std::size_t)>& condenses_cell);
 
     /// Whether @p dof (global) belongs to a cell-local field.
     [[nodiscard]] bool isCondensedDof(GlobalIndex dof) const noexcept
@@ -135,8 +143,9 @@ public:
     /// Collective: a singular cell block on any rank is refused on every rank.
     void finishMatrix(assembly::GlobalSystemView& matrix);
 
-    /// Ends the vector part of a condensed assembly.
-    void finishVector();
+    /// Ends the vector part of a condensed assembly: routes the vector rows
+    /// this rank does not own into @p vector of their owners.  Collective.
+    void finishVector(assembly::GlobalSystemView& vector);
 
     /// Whether the records hold the factored blocks of a condensed matrix assembly.
     [[nodiscard]] bool hasFactorization() const noexcept { return factored_; }
@@ -146,21 +155,23 @@ public:
      *
      * On entry @p rhs holds the residual r of the solve (constrained rows as
      * the solver set them); on exit its x rows hold r_x - J_xz H^-1 r_z and its
-     * owned z rows zero.  r_z of a ghost cell comes from its owner through the
-     * planned exchange.  Collective (exchange, vector assembly phases).
+     * owned z rows zero.  The shifts of retained rows other ranks own are
+     * routed to them.  Collective (routing, vector assembly phases).
      */
     void applyToRightHandSide(backends::GenericVector& rhs) const;
 
     /**
-     * @brief Write dz = H^-1 (r_z - J_zx dx) into the owned z rows of @p du
+     * @brief Write dz = H^-1 (r_z - J_zx dx) into the z rows of @p du
      *
      * @p du holds dx from the condensed solve, @p residual the residual r of
-     * that solve.  Collective (ghost updates).
+     * that solve.  Each cell is recovered where it was condensed; dz of rows
+     * another rank owns goes to that rank.  Collective.
      */
     void recover(backends::GenericVector& du, backends::GenericVector& residual) const;
 
-    /// dz of every owned cell for the given r_z and dx (what recover()
-    /// writes), as (global z DOF, value) pairs: for checks.
+    /// dz of every cell condensed here for the given r_z and dx (what
+    /// recover() writes or sends to the owner), as (global z DOF, value)
+    /// pairs: for checks.
     [[nodiscard]] std::vector<std::pair<GlobalIndex, Real>>
     recoveredValues(const std::function<Real(GlobalIndex)>& rz,
                     const std::function<Real(GlobalIndex)>& dx) const;
@@ -179,7 +190,9 @@ public:
 private:
     struct Record {
         std::vector<GlobalIndex> z{};       ///< cell-local DOFs (global)
+        std::size_t cell{0};                ///< local cell index
         bool owned{false};                  ///< z rows owned here
+        bool condensed{false};              ///< condensed here (this rank computes the cell)
         bool matrix_touched{false};
         bool factored{false};
         std::vector<Real> H{};              ///< n x n row-major; LU in place after factoring
@@ -209,13 +222,31 @@ private:
     std::vector<Record> records_{};
     std::unordered_map<GlobalIndex, Slot> slots_{};
     std::vector<GlobalIndex> owned_dofs_{};
-    // Ghost exchange: what this rank sends to and receives from each rank.
+    // Routing of the rows this rank does not own (per destination rank).
+    struct Routed {
+        std::vector<std::vector<GlobalIndex>> rows{};
+        std::vector<std::vector<GlobalIndex>> cols{};
+        std::vector<std::vector<Real>> values{};
+        std::string failure{}; ///< A row without an owner (refused on every rank at delivery)
+        void reset(int ranks);
+        [[nodiscard]] bool empty() const noexcept;
+    };
     CollectiveCommunicator comm_{};
-    std::vector<int> send_counts_{}, send_displs_{}, recv_counts_{}, recv_displs_{};
-    std::vector<GlobalIndex> send_dofs_{};   ///< owned cell-local DOFs other ranks hold on ghost cells
-    std::vector<GlobalIndex> recv_dofs_{};   ///< cell-local DOFs of this rank's ghost cells, in receive order
+    std::function<int(GlobalIndex)> owner_of_{};
+    Routed routed_matrix_{};
+    Routed routed_vector_{};
+    void routeTo(Routed& routed, GlobalIndex row, GlobalIndex col, Real value) const;
+    /// Exchanges @p routed (collective) and adds (or inserts) what this rank
+    /// receives; a routing failure on any rank is refused on every rank.
+    void deliver(Routed& routed, assembly::GlobalSystemView& out, bool matrix,
+                 assembly::AddMode mode = assembly::AddMode::Add) const;
+    // The cell-local residual of the cells condensed here whose rows another
+    // rank owns: what this rank sends to and receives from each rank.
+    std::vector<int> send_counts_{}, recv_counts_{}, send_displs_{}, recv_displs_{};
+    std::vector<GlobalIndex> send_dofs_{};
+    std::vector<GlobalIndex> recv_dofs_{};
     [[nodiscard]] std::unordered_map<GlobalIndex, Real>
-    exchangeGhostValues(const std::function<Real(GlobalIndex)>& owned_value) const;
+    fetchCellLocalValues(const std::function<Real(GlobalIndex)>& owned_value) const;
     bool factored_{false};
     bool capturing_matrix_{false};
     bool capturing_vector_{false};
