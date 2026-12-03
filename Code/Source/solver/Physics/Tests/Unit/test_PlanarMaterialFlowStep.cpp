@@ -70,7 +70,7 @@ private:
     }
 };
 
-void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
+void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, bool rebased_clock = false)
 {
     constexpr double speed = .4, acceleration = .4, dt = .05, previous_dt = .035, pressure = 1.7;
     const CellShape tri{CellFamily::Triangle, 3, 1};
@@ -159,6 +159,35 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
         ts::GeneralizedAlphaFirstOrderIntegratorOptions{a.alpha_m, a.alpha_f, a.gamma, 0});
     FE::systems::TransientSystem transient(system, integrator);
     const auto refresh = [&](const ts::TimeHistory&) { (void)geometry.refresh(); };
+    if (rebased_clock) {
+        constexpr double start = .001, end = .01, interval = end - start;
+        ASSERT_NE(start + interval, end);
+        input.setTime(start);
+        input.setDt(start);
+        input.setPrevDt(start);
+        input.primeDtHistory(start);
+        options.t0 = start; options.t_end = end; options.dt = end; options.max_steps = 1;
+        int starts = 0, accepted = 0, completed = 0;
+        ts::TimeLoopCallbacks observers;
+        observers.on_step_start = [&](const auto& h) {
+            ++starts; EXPECT_EQ(h.time(), start); EXPECT_EQ(h.dt(), interval); EXPECT_EQ(h.dtPrev(), start);
+        };
+        observers.on_before_physics_solve = [&](auto&, double solve_time, double attempted_dt) {
+            EXPECT_EQ(solve_time, end); EXPECT_EQ(attempted_dt, interval);
+            return true;
+        };
+        observers.on_candidate_stage = [&](const auto& stage) {
+            EXPECT_EQ(stage.attempt_index, starts-1);
+            EXPECT_EQ(stage.step_start_time, start); EXPECT_EQ(stage.step_end_time, end); EXPECT_EQ(stage.dt, interval);
+        };
+        observers.on_step_accepted = [&](auto& h) { ++accepted; EXPECT_EQ(h.time(), end); EXPECT_EQ(h.dtPrev(), interval); };
+        observers.on_step_completed = [&](const auto& h, const auto&) { ++completed; EXPECT_EQ(h.time(), end); };
+        const auto report = flow::runPlanarMaterialFlow(transient, *service, input, initial_solvers.factory,
+            initial_solvers.linear, options, 8, 1.e-10, make_solvers, refresh, observers);
+        EXPECT_TRUE(report.success) << report.message;
+        EXPECT_EQ(accepted, 1); EXPECT_EQ(completed, 1); EXPECT_EQ(input.time(), end);
+        return;
+    }
     EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, input, options, 1, 1.e-11,
                                                       make_solvers, refresh), std::runtime_error);
     EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
@@ -332,6 +361,11 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false)
 TEST(PlanarMaterialFlow, CorrectsAnAcceleratingDropAtTheGeneralizedAlphaStageAndTransfersTheEndpoint)
 {
     checkAcceleratingDrop(false);
+}
+
+TEST(PlanarMaterialFlow, CarriesTheAbsoluteEndpointThroughEveryAttemptOfARebasedInterval)
+{
+    checkAcceleratingDrop(false, false, true);
 }
 
 TEST(PlanarMaterialFlow, ReimposesNewStrongEndpointConditionsAndReconcilesTheMaterialRate)

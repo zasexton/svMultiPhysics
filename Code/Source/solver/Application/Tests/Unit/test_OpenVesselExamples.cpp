@@ -1727,7 +1727,8 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 #endif
 }
 
-enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary, DecimalClock, ScalarGap, StepBudget };
+enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary, DecimalClock, ScalarGap, StepBudget,
+                               RebasedClock, RewoundScalarGap };
 
 struct ContinuationDeck {
   double dt{1./1024}, min_dt{}, max_dt{};
@@ -1821,6 +1822,64 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     sync();
   };
   ContinuationDeck fixed;
+  if (test == ContinuationCheck::RebasedClock) {
+    for (const bool scalars : {true, false}) {
+      const std::string name = scalars ? "recorded" : "silent";
+      fixed.scalars = scalars;
+      fixed.dt = .001;
+      run(1, false, name, "state", &fixed);
+      fixed.dt = .01;
+      run(1, true, name, "state", &fixed);
+      const auto packet = readPlanarMaterialRestart(fs::path(name)/"state", fe_comm);
+      ASSERT_TRUE(packet.policy);
+      EXPECT_EQ(packet.accepted_step, 2);
+      EXPECT_EQ(packet.policy->accepted_time, .01);
+      if (scalars) EXPECT_EQ(rows(name).back(), (std::pair<int,double>{2,.01}));
+      const auto archive = bytes(fs::path(name)/"state_last.bin");
+      run(1, true, name, "state", &fixed);
+      EXPECT_EQ(bytes(fs::path(name)/"state_last.bin"), archive);
+    }
+    return;
+  }
+  if (test == ContinuationCheck::RewoundScalarGap) {
+    constexpr double h = 1./64;
+    fixed.dt = h;
+    for (const bool same_time : {true, false}) {
+      const std::string name = same_time ? "same_clock" : "new_clock";
+      run(4, false, name, "state", &fixed);
+      const auto path = fs::path(name);
+      const auto abandoned = bytes(path/"scalar_history.csv");
+      auto end = abandoned.find('\n');
+      for (int i = 0; i < 2; ++i) end = abandoned.find('\n', end + 1);
+      ASSERT_NE(end, std::string::npos);
+      const auto prefix = abandoned.substr(0, end + 1);
+      stage(path/"state_002.bin", name);
+      auto disabled = fixed;
+      disabled.scalars = false;
+      if (!same_time) disabled.dt = 2*h;
+      const int horizon = same_time ? 3 : 2;
+      run(horizon, true, name, "state", &disabled);
+      EXPECT_EQ(bytes(path/"scalar_history.csv"), abandoned);
+      const std::string copy = name+"_copy";
+      stage(path/"state_003.bin", copy);
+      auto enabled = disabled;
+      enabled.scalars = true;
+      run(horizon, true, name, "state", &enabled);
+      EXPECT_EQ(bytes(path/"scalar_history.csv"), prefix);
+      run(horizon + 1, true, name, "state", &enabled);
+      const auto after = rows(name);
+      EXPECT_EQ(after, (std::vector<std::pair<int,double>>{{1,h}, {2,2*h}, {4,(horizon+1)*enabled.dt}}));
+      // Another disabled restart in a directory containing only the archive.
+      run(horizon + 1, true, copy, "state", &disabled);
+      const std::string relocated = copy+"_again";
+      stage(fs::path(copy)/"state_004.bin", relocated);
+      run(horizon + 1, true, relocated, "state", &enabled);
+      EXPECT_EQ(bytes(fs::path(relocated)/"scalar_history.csv"), prefix);
+      run(horizon + 2, true, relocated, "state", &enabled);
+      EXPECT_EQ(rows(relocated), (std::vector<std::pair<int,double>>{{1,h}, {2,2*h}, {5,(horizon+2)*enabled.dt}}));
+    }
+    return;
+  }
   if (test == ContinuationCheck::DecimalClock) {
     fixed.dt = .1;
     run(6, false, "decimal", "state", &fixed);
@@ -2346,6 +2405,19 @@ TEST(OpenVesselExamples, CarriedRestartUsesOneTerminalClockForDecimalSteps)
     SCOPED_TRACE(scheme);
     checkCarriedFreeSurfaceOutput(scheme, false, true, true, ContinuationCheck::DecimalClock);
   }
+}
+
+TEST(OpenVesselExamples, CarriedRestartReopensAnAbsoluteTerminalEpochAfterDecimalRebase)
+{
+  for (const auto* scheme : {"BackwardEuler", "GeneralizedAlpha"}) {
+    SCOPED_TRACE(scheme);
+    checkCarriedFreeSurfaceOutput(scheme, false, true, true, ContinuationCheck::RebasedClock);
+  }
+}
+
+TEST(OpenVesselExamples, CarriedRestartKeepsOnlyItsRecordedPrefixThroughDisabledRewinds)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::RewoundScalarGap);
 }
 
 TEST(OpenVesselExamples, CarriedRestartPreservesScalarRowsAcrossAnOutputGap)
