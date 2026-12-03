@@ -73,29 +73,49 @@ std::vector<std::uint64_t> conformingSourceEpoch(const interfaces::PlanarMateria
     return words;
 }
 
-// Caller-routed cuts register the trajectories visible to each receiver.
-// Their union defines the collective source set. Copies of a source key must
-// carry the same complete trajectory, including its edge labels and exact chart.
+// Caller-routed cuts can hold different visible subsets. Check matching
+// trajectories, then ask one publisher of each partially replicated source
+// to provide its exact arrival for the receivers that omitted it.
 void validateCallerRoutedSources(const interfaces::PlanarMaterialCut& cut, const CollectiveCommunicator& comm)
 {
     using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    using SourceId = interfaces::detail::PlanarMaterialSourceId;
     std::vector<std::uint64_t> local;
     collectivePreparation(comm, "prepare caller-routed material identities", [&] {
         for (const auto& [key, signature] : Builder::ownedSources(cut))
             local.insert(local.end(), {static_cast<std::uint64_t>(key.parent), key.region,
-                                       static_cast<std::uint64_t>(key.simplex), signature});
+                                       static_cast<std::uint64_t>(key.simplex), signature,
+                                       static_cast<std::uint64_t>(comm.rank())});
     });
     const auto all = collectiveGatherWords(local, comm, "exchange caller-routed material identities");
+    bool partial = false;
+    std::vector<std::uint64_t> images;
     collectivePreparation(comm, "validate caller-routed material identities", [&] {
-        Builder::SourceSignatures sources;
-        for (std::size_t i = 0; i < all.size(); i += 4) {
-            const interfaces::detail::PlanarMaterialSourceId key{static_cast<GlobalIndex>(all[i]), all[i + 1],
-                                                                static_cast<LocalIndex>(all[i + 2])};
-            const auto [it, inserted] = sources.emplace(key, all[i + 3]);
-            if (!inserted && it->second != all[i + 3])
+        struct Registration {
+            std::uint64_t signature;
+            int publisher, receivers;
+        };
+        std::map<SourceId, Registration> sources;
+        for (std::size_t i = 0; i < all.size(); i += 5) {
+            const SourceId key{static_cast<GlobalIndex>(all[i]), all[i + 1], static_cast<LocalIndex>(all[i + 2])};
+            const auto signature = all[i + 3];
+            auto [it, inserted] = sources.try_emplace(key, Registration{signature, static_cast<int>(all[i + 4]), 0});
+            if (!inserted && it->second.signature != signature)
                 throw std::invalid_argument("caller-routed material differs between receivers for " + key.description());
+            ++it->second.receivers;
+        }
+        for (const auto& [key, registration] : sources) {
+            if (registration.receivers == comm.size()) continue;
+            partial = true;
+            if (registration.publisher == comm.rank()) Builder::appendCallerRoutedArrival(cut, key, images);
         }
     });
+    if (partial) {
+        const auto arrivals = collectiveGatherWords(images, comm, "exchange partially registered material arrivals");
+        collectivePreparation(comm, "validate caller-routed material visibility", [&] {
+            Builder::validateCallerRoutedVisibility(cut, arrivals);
+        });
+    }
 }
 
 #if FE_HAS_MPI

@@ -9,6 +9,7 @@
 #include "Systems/PlanarMaterialTransport.h"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 
 namespace svmp::FE::systems
@@ -32,7 +33,7 @@ CollectiveCommunicator communicator()
 // Zero halo. Each owner uses a different local vertex numbering. The shared
 // edge has opposite orientations in the two reference charts.
 std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reverse, Real width = 1,
-                                   bool partly_numbered_dry_parent = false)
+                                   bool partly_numbered_dry_parent = false, Real dry_x = 9, bool include_ghost = false)
 {
     const std::array<Point, 4> corners{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}}};
     const std::array<std::array<unsigned, 3>, 2> cells{{{0, 1, 2}, {1, 3, 2}}};
@@ -49,7 +50,7 @@ std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reve
     std::vector<svmp::gid_t> parents;
     for (unsigned i = 0; i < 2; ++i) {
         const auto c = reverse ? 1u - i : i;
-        if (comm.isParallel() && i != static_cast<unsigned>(comm.rank())) continue;
+        if (comm.isParallel() && !include_ghost && i != static_cast<unsigned>(comm.rank())) continue;
         for (const auto vertex : cells[c])
             nodes.push_back(std::find(numbering.begin(), numbering.end(), vertex) - numbering.begin());
         offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
@@ -57,7 +58,7 @@ std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reve
     }
     if (partly_numbered_dry_parent && comm.rank() == 0) {
         const auto first = static_cast<svmp::index_t>(ids.size());
-        coords.insert(coords.end(), {9, 0, 10, 0, 9, 1});
+        coords.insert(coords.end(), {dry_x, 0, dry_x + 1, 0, dry_x, 1});
         ids.insert(ids.end(), {97, 98, svmp::INVALID_GID});
         nodes.insert(nodes.end(), {first, first + 1, first + 2});
         offsets.push_back(static_cast<svmp::offset_t>(nodes.size()));
@@ -74,8 +75,12 @@ std::shared_ptr<svmp::Mesh> square(const CollectiveCommunicator& comm, bool reve
     auto mesh = std::make_shared<svmp::Mesh>(std::move(base), meshcomm);
     mesh->set_vertex_gids(ids);
     mesh->set_cell_gids(parents);
-    for (std::size_t i = 0; i < parents.size(); ++i)
-        mesh->set_ownership(static_cast<svmp::index_t>(i), svmp::EntityKind::Volume, svmp::Ownership::Owned, comm.rank());
+    for (std::size_t i = 0; i < parents.size(); ++i) {
+        const auto parent = static_cast<int>(parents[i]);
+        const int owner = comm.isParallel() && parent < 2 ? (reverse ? 1 - parent : parent) : comm.rank();
+        mesh->set_ownership(static_cast<svmp::index_t>(i), svmp::EntityKind::Volume,
+                            owner == comm.rank() ? svmp::Ownership::Owned : svmp::Ownership::Ghost, owner);
+    }
     return mesh;
 }
 
@@ -324,6 +329,125 @@ TEST(PlanarMaterialSources, AcceptsConsistentCallerRoutedSubsetsAndRejectsConfli
     const auto distributed = buildDistributedPlanarMaterialCut(request(1), mesh, local, comm);
     EXPECT_THROW((void)conformingPlanarMaterialSources(comm.rank() == 0 ? distributed : cut, mesh, comm),
                  std::invalid_argument);
+}
+
+TEST(PlanarMaterialSources, RequiresEveryCallerRoutedImageCrossingAReceivingParent)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2) GTEST_SKIP();
+    auto [a, b] = disjointSources();
+    a.arrival = {{{.375, .375, 0}, {.75, .5, 0}, {.5, .75, 0}}};
+    b.arrival = {{{.25, .25, 0}, {.875, .625, 0}, {.625, .875, 0}}};
+    const auto small = seed(1, 7, {{{.875, .875, 0}, {.9375, .875, 0}, {.875, .9375, 0}}}, {51, 52, 53});
+    for (const bool reverse : {false, true}) {
+        const auto native = square(comm, reverse);
+        const assembly::MeshAccess mesh(*native);
+        const bool left = mesh.getCellGlobalId(0) == 0;
+        const auto first = interfaces::buildPlanarMaterialCut(request(1), mesh, std::array{a});
+        const auto second = interfaces::buildPlanarMaterialCut(request(1), mesh, std::array{b});
+        expectSupport(first, comm, 1./16, {11, 12, 13});
+        expectSupport(second, comm, 1./8, {21, 22, 23});
+        EXPECT_THROW((void)conformingPlanarMaterialSources(left ? first : second, mesh, comm), std::exception);
+
+        // Both parent boxes cover the square. Only the right triangle receives the small image.
+        std::vector<Triangle> visible{a};
+        if (!left) visible.push_back(small);
+        const auto valid = interfaces::buildPlanarMaterialCut(request(1), mesh, visible);
+        const auto sources = conformingPlanarMaterialSources(valid, mesh, comm);
+        const auto next = buildDistributedPlanarMaterialCut(request(2), mesh, sources, comm);
+        expectSupport(next, comm, 33./512, {11, 12, 13, 51, 52, 53});
+    }
+}
+
+TEST(PlanarMaterialSources, RequiresCallerRoutedMaterialOnLocallyVisibleGhosts)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2) GTEST_SKIP();
+    const auto native = square(comm, false, 1, false, 9, true);
+    const assembly::MeshAccess mesh(*native);
+    const auto source = disjointSources()[0];
+    const auto whole = std::span<const Triangle>(&source, 1);
+    EXPECT_EQ(mesh.numCells(), 2);
+    const auto incomplete = interfaces::buildPlanarMaterialCut(request(1), mesh, comm.rank() == 0 ? whole : whole.first(0));
+    EXPECT_THROW((void)conformingPlanarMaterialSources(incomplete, mesh, comm), std::exception);
+    const auto complete = interfaces::buildPlanarMaterialCut(request(1), mesh, whole);
+    const auto stationary = conformingPlanarMaterialSources(complete, mesh, comm);
+    expectSupport(buildDistributedPlanarMaterialCut(request(2), mesh, stationary, comm), comm, 1./32, {11, 12, 13});
+}
+
+TEST(PlanarMaterialSources, CallerRoutingUsesExactPositiveAreaAndSharedBoundaryTraces)
+{
+    const auto comm = communicator();
+    if (comm.size() != 2) GTEST_SKIP();
+    const auto native = square(comm, false);
+    const assembly::MeshAccess mesh(*native);
+    const auto local = [&](const Triangle& t) {
+        return interfaces::buildPlanarMaterialCut(request(1), mesh, comm.rank() == 0
+            ? std::span<const Triangle>(&t, 1) : std::span<const Triangle>{});
+    };
+    const auto point = seed(0, 0, {{{.25, .25, 0}, {.5, .25, 0}, {.5, .5, 0}}}, {11, 12, 13});
+    const auto facet = seed(0, 0, {{{.25, .25, 0}, {.75, .25, 0}, {.25, .75, 0}}}, {21, 22, 23});
+    auto stationary = conformingPlanarMaterialSources(local(point), mesh, comm);
+    expectSupport(buildDistributedPlanarMaterialCut(request(2), mesh, stationary, comm), comm, 1./32, {11, 12, 13});
+    EXPECT_THROW((void)conformingPlanarMaterialSources(local(facet), mesh, comm), std::exception);
+
+    // The exact image crosses the diagonal by 2^-80 while its public vertex still rounds to the diagonal.
+    Coordinates delta{};
+    delta[2][0] = std::ldexp(1., -80);
+    const auto crossed = point.withVertexDisplacements(delta);
+    EXPECT_EQ(crossed.arrival, point.arrival);
+    EXPECT_THROW((void)conformingPlanarMaterialSources(local(crossed), mesh, comm), std::exception);
+
+    // Move the entire collinear edge just inside its own parent. It leaves no trace on its neighbor.
+    delta.fill({-std::ldexp(1., -80), 0, 0});
+    const auto inset = facet.withVertexDisplacements(delta);
+    EXPECT_EQ(inset.arrival, facet.arrival);
+    stationary = conformingPlanarMaterialSources(local(inset), mesh, comm);
+    expectSupport(buildDistributedPlanarMaterialCut(request(2), mesh, stationary, comm), comm, 1./8, {21, 22, 23});
+}
+
+TEST(PlanarMaterialSources, ValidatesDryReceivingChartsAndTheirOriginallyDeclaredVertexIds)
+{
+    const auto comm = communicator();
+    if (comm.size() > 2) GTEST_SKIP();
+    const auto old_native = square(comm, false, 1, true), moved_native = square(comm, false, 1, true, 5);
+    const assembly::MeshAccess fixed(*old_native), moved(*moved_native);
+    EXPECT_EQ(fixed.geometryRevision(), moved.geometryRevision());
+    EXPECT_EQ(fixed.topologyRevision(), moved.topologyRevision());
+    EXPECT_EQ(fixed.ownershipRevision(), moved.ownershipRevision());
+
+    const auto wet = disjointSources()[0];
+    auto outside = wet;
+    outside.source_simplex = 1;
+    outside.interface_edges = {71, 72, 73};
+    for (auto& p : outside.arrival) p[0] += 5;
+    std::vector<Triangle> local;
+    if (comm.rank() == 0) local = {wet, outside};
+    const auto original = buildDistributedPlanarMaterialCut(request(1), fixed, local, comm);
+    const auto fresh = buildDistributedPlanarMaterialCut(request(1), moved, local, comm);
+    const auto routed = interfaces::buildPlanarMaterialCut(request(1), fixed, local);
+    expectSupport(original, comm, 1./32, {11, 12, 13});
+    expectSupport(fresh, comm, 1./16, {11, 12, 13, 71, 72, 73});
+    EXPECT_EQ(original.trajectorySourceDigest(), fresh.trajectorySourceDigest());
+    for (const auto* cut : {&original, &routed})
+        EXPECT_THROW((void)conformingPlanarMaterialSources(*cut, moved, comm), std::exception);
+
+    if (comm.rank() == 0) {
+        auto ids = old_native->vertex_gids();
+        ids.back() = 99;
+        old_native->set_vertex_gids(ids);
+    }
+    for (const auto* cut : {&original, &routed}) {
+        const auto next = conformingPlanarMaterialSources(*cut, fixed, comm);
+        expectSupport(buildDistributedPlanarMaterialCut(request(2), fixed, next, comm), comm, 1./32, {11, 12, 13});
+    }
+    if (comm.rank() == 0) {
+        auto ids = old_native->vertex_gids();
+        ids[ids.size() - 3] = 137; // overwrites a known dry corner
+        old_native->set_vertex_gids(ids);
+    }
+    for (const auto* cut : {&original, &routed})
+        EXPECT_THROW((void)conformingPlanarMaterialSources(*cut, fixed, comm), std::exception);
 }
 
 TEST(PlanarMaterialSources, RejectsLocallyAlteredRegisteredGeometryOnEveryRank)

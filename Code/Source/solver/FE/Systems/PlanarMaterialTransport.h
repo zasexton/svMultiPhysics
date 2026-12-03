@@ -27,7 +27,8 @@ namespace svmp::FE::systems
 /// sides, including at a rank boundary with no halo. Only owners emit sources.
 /// Distributed wet parents require globally numbered background vertices.
 /// All ranks supply one accepted producer and field epoch. Caller-routed cuts
-/// may have different visible subsets with agreeing replicas of each trajectory.
+/// may have different visible subsets. Each must include every positive-area
+/// image or positive-length material trace reaching a locally visible parent.
 [[nodiscard]] std::vector<interfaces::PlanarMaterialTriangle> conformingPlanarMaterialSources(
     const interfaces::PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
     const CollectiveCommunicator& comm);
