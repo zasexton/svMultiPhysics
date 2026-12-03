@@ -20,6 +20,7 @@
 #include "Spaces/H1Space.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/SystemCollectives.h"
+#include "Systems/PlanarMaterialP1VertexTrace.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #include <algorithm>
@@ -1015,6 +1016,79 @@ std::shared_ptr<svmp::Mesh> square()
     base->build_from_arrays(2, {0, 0, 1, 0, 0, 1, 1, 1}, {0, 3, 6}, {0, 1, 2, 1, 3, 2}, {triangle, triangle});
     base->finalize();
     return svmp::create_mesh(std::move(base));
+}
+
+TEST(PlanarMaterialCut, SeparatesOriginalVertexConvergenceFromInternalConvergence)
+{
+    const auto native = square();
+    FE::assembly::MeshAccess mesh(*native);
+    const Point a{.28125, .375, 0}, b{.46875, .375, 0}, c{.09375, .75, 0};
+    const Point d{.375, .375, 0}, e{.1875, .5625, 0};
+    const auto traced = [&](const Triangle& vertices, std::size_t id, std::array<std::uint64_t, 3> edges) {
+        auto source = material(vertices, 7);
+        source.source_simplex = id;
+        source.interface_edges = edges;
+        Triangle initial{}, stage{};
+        for (int j = 0; j < 3; ++j) {
+            const auto sum = vertices[j][0] + vertices[j][1];
+            initial[j][0] = 1.;
+            // Implicit stage Y=X+.125*(1+u(Y)); u(y)=1+2*max(0,y.x+y.y-1).
+            stage[j][0] = 1. + 2. * std::max(0., sum - .75) / .75;
+        }
+        return source.withLinearVelocityInTime(.25, initial, stage);
+    };
+    const auto field = [&](const I::CutInterfaceVolumeRegion& region) {
+        std::vector<Point> nodes;
+        mesh.getCellCoordinates(region.parent_cell, nodes);
+        Triangle velocities{};
+        for (int j = 0; j < 3; ++j)
+            velocities[j][0] = 1. + 2.*std::max(0., nodes[j][0]+nodes[j][1]-1.);
+        return velocities;
+    };
+    const auto image = traced({a,b,c}, 0, {21,22,23});
+    const auto unsplit = I::buildPlanarMaterialCut(request(), mesh, {&image,1});
+    const auto layout = FE::dofs::buildPlanarMaterialP1Layout(unsplit, mesh);
+    std::vector<double> regional(layout.numRows()*2, 0.);
+    for (const auto& r : unsplit.domain.volumeRegions()) {
+        if (r.side != Side::Negative) continue;
+        const auto& rows = layout.volumeRows(mesh.getCellGlobalId(r.parent_cell), r.stable_id);
+        const auto u = field(r);
+        for (int j=0; j<3; ++j) regional[2*rows[j]]=u[j][0];
+    }
+    const auto vertices=FE::systems::samplePlanarMaterialP1Vertices({&image,1},unsplit,layout,mesh,regional,2,{});
+    ASSERT_EQ(vertices,(std::vector<double>{1.,0.,1.25,0.,1.25,0.}));
+    EXPECT_DOUBLE_EQ(unsplit.maximumP1TrajectoryVelocityMismatch(.25, field),3./28.);
+    const auto knots = unsplit.trajectoryCorrectionKnots(.25, .01, field);
+    ASSERT_FALSE(knots.empty());
+    const auto refined = I::refinePlanarMaterialTrajectories({&image,1}, knots);
+    ASSERT_GT(refined.size(), 1u);
+    const auto same = I::buildPlanarMaterialCut(request(), mesh, refined);
+    const auto partitions = FE::dofs::buildPlanarMaterialP1Layout(same,mesh);
+    EXPECT_EQ(partitions.canonicalVolumeWords(),layout.canonicalVolumeWords());
+    EXPECT_DOUBLE_EQ(same.maximumP1TrajectoryVelocityMismatch(.25, field), 3./28.);
+    const auto traced_values = FE::systems::samplePlanarMaterialP1Vertices(refined,same,partitions,mesh,regional,2,{});
+    std::vector<I::PlanarMaterialTriangle> fitted;
+    double old_mass=0., split_mass=0.;
+    for (const auto& piece: unsplit.overlaps) old_mass+=piece.source_measure;
+    for (const auto& piece: same.overlaps) split_mass+=piece.source_measure;
+    EXPECT_NEAR(old_mass,split_mass,1.e-16);
+    for (std::size_t i=0; i<refined.size(); ++i) {
+        Triangle start{}, final{};
+        for (std::size_t j=0; j<3; ++j) {
+            start[j][0]=1.;
+            final[j][0]=traced_values[(3*i+j)*2];
+        }
+        fitted.push_back(refined[i].withLinearVelocityInTime(.25,start,final));
+    }
+    const auto corrected=I::buildPlanarMaterialCut(request(),mesh,fitted);
+    EXPECT_NEAR(corrected.maximumP1TrajectoryVelocityMismatch(.25,field),3./124.,2.e-15);
+    const std::array cut_images{traced({a,d,e},0,{21,0,23}), traced({d,b,c},1,{21,22,0}), traced({d,c,e},2,{0,23,0})};
+    const auto fitted_motion=I::buildPlanarMaterialCut(request(),mesh,cut_images);
+    EXPECT_DOUBLE_EQ(fitted_motion.maximumP1TrajectoryVelocityMismatch(.25,field),0.);
+    double old_area=0.,new_area=0.;
+    for (const auto& overlap : unsplit.overlaps) old_area+=overlap.source_measure;
+    for (const auto& overlap : fitted_motion.overlaps) new_area+=overlap.source_measure;
+    EXPECT_DOUBLE_EQ(old_area,new_area);
 }
 
 TEST(PlanarMaterialCut, MeasuresTheLargestVelocityDefectAtNewlyCutVertices)

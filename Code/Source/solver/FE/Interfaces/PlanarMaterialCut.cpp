@@ -1883,8 +1883,26 @@ PlanarMaterialCut::trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
 Real PlanarMaterialCut::maximumP1TrajectoryVelocityMismatch(
     Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity) const
 {
+    return measureTrajectoryMismatch(elapsed, receiving_velocity, 0, nullptr);
+}
+
+std::vector<std::uint64_t> PlanarMaterialCut::trajectoryCorrectionKnots(
+    Real elapsed, Real velocity_tolerance, const PlanarMaterialP1Coefficients& receiving_velocity) const
+{
+    if (!std::isfinite(velocity_tolerance) || velocity_tolerance < 0)
+        throw std::invalid_argument("invalid material trajectory refinement tolerance");
+    std::vector<std::uint64_t> knots;
+    measureTrajectoryMismatch(elapsed, receiving_velocity, velocity_tolerance, &knots);
+    return knots;
+}
+
+Real PlanarMaterialCut::measureTrajectoryMismatch(
+    Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity, Real velocity_tolerance,
+    std::vector<std::uint64_t>* knots) const
+{
     if (!(elapsed > 0) || !std::isfinite(elapsed) || !receiving_velocity)
         throw std::invalid_argument("invalid planar material velocity comparison");
+    std::set<std::tuple<Real, Rational, Rational>> unique_knots;
     long double maximum = 0;
     for (const auto& region : domain.volumeRegions()) {
         if (region.side != Side::Negative)
@@ -1920,15 +1938,154 @@ Real PlanarMaterialCut::maximumP1TrajectoryVelocityMismatch(
             }
             // A norm of an affine field attains its maximum on a polygon
             // vertex. Even vertices that round to the same Real stay distinct.
-            for (const auto& xi : cell.material.at(fan.polygon_index)) {
+            const auto& polygon = cell.material.at(fan.polygon_index);
+            long double polygon_max = 0;
+            for (const auto& xi : polygon) {
                 const auto difference = affinePoint(mismatch, inversePoint(pullback.image_in_parent, xi));
-                maximum = std::max(maximum, std::hypot(trajectoryValue(difference.x), trajectoryValue(difference.y)));
+                polygon_max = std::max(polygon_max,
+                    std::hypot(trajectoryValue(difference.x), trajectoryValue(difference.y)));
             }
+            maximum = std::max(maximum, polygon_max);
+            if (knots && polygon_max > velocity_tolerance) {
+                for (const auto& xi : polygon) {
+                    if (!parentFacetMask(xi)) continue;
+                    const auto local = inversePoint(pullback.image_in_parent, xi);
+                    if (std::find(reference.begin(), reference.end(), local) != reference.end()) continue;
+                    const auto departure = affinePoint(pullback.old_physical, local);
+                    unique_knots.emplace(cell.chart.coordinates[0][2], departure.x, departure.y);
+                }
+            }
+        }
+    }
+    if (knots) {
+        for (const auto& [z, x, y] : unique_knots) {
+            knots->push_back(std::bit_cast<std::uint64_t>(z));
+            packInteger(*knots, numerator(x));
+            packInteger(*knots, denominator(x));
+            packInteger(*knots, numerator(y));
+            packInteger(*knots, denominator(y));
         }
     }
     const Real result = static_cast<Real>(maximum);
     if (!std::isfinite(result) || (result == 0 && maximum != 0))
         throw std::range_error("unrepresentable planar material velocity mismatch");
+    return result;
+}
+
+namespace {
+struct MaterialKnot {
+    Vertex physical;
+    Point approximate;
+};
+
+std::vector<MaterialKnot> readMaterialKnots(std::span<const std::uint64_t> words)
+{
+    std::set<std::tuple<Real, Rational, Rational>> points;
+    while (!words.empty()) {
+        const auto z = std::bit_cast<Real>(words.front());
+        words = words.subspan(1);
+        const auto nx = readInteger(words), dx = readInteger(words);
+        const auto ny = readInteger(words), dy = readInteger(words);
+        if (!std::isfinite(z) || dx <= 0 || dy <= 0)
+            throw std::invalid_argument("invalid material trajectory refinement knot");
+        points.emplace(z, Rational(nx, dx), Rational(ny, dy));
+    }
+    std::vector<MaterialKnot> result;
+    for (const auto& [z, x, y] : points)
+        result.push_back({{x, y}, {Real(x), Real(y), z}});
+    return result;
+}
+
+// Each current triangle is counterclockwise in the original source chart.
+// Splitting all incident triangles also preserves an earlier interior seam.
+void insertMaterialKnot(std::vector<Triangle>& parts, const Vertex& point)
+{
+    const auto count = parts.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto part = parts[i];
+        if (std::find(part.begin(), part.end(), point) != part.end()) continue;
+        std::array<int, 3> signs;
+        for (std::size_t j = 0; j < 3; ++j) signs[j] = sign(orient(part[j], part[(j+1)%3], point));
+        if (std::find(signs.begin(), signs.end(), -1) != signs.end()) continue;
+        bool first = true;
+        for (std::size_t j = 0; j < 3; ++j) {
+            if (!signs[j]) continue;
+            Triangle child{part[j], part[(j+1)%3], point};
+            if (first) parts[i] = std::move(child);
+            else parts.push_back(std::move(child));
+            first = false;
+        }
+    }
+}
+
+PlanarMaterialTriangle restrictTrajectory(const Source& source, const Triangle& part, LocalIndex id)
+{
+    PlanarMaterialTriangle child;
+    child.source_parent_global_id = source.data.source_parent_global_id;
+    child.source_region = source.data.source_region;
+    child.source_simplex = id;
+    Triangle reference_chart, departure, arrival;
+    std::optional<QuadraticMotion> motion;
+    if (source.motion) motion = QuadraticMotion{{}, source.motion->elapsed};
+    for (std::size_t j = 0; j < 3; ++j) {
+        reference_chart[j] = affinePoint(source.coordinates, part[j]);
+        departure[j] = affinePoint(source.departure, part[j]);
+        arrival[j] = affinePoint(source.arrival, part[j]);
+        child.source_coordinates[j] = referencePoint(reference_chart[j]);
+        child.departure[j] = rounded(departure[j]);
+        child.arrival[j] = rounded(arrival[j]);
+        child.departure[j][2] = child.arrival[j][2] = source.data.departure[0][2];
+        if (motion) motion->k[j] = affinePoint(source.motion->k, part[j]);
+        const auto rim = parentFacetMask(part[j]) & parentFacetMask(part[(j+1)%3]);
+        for (std::size_t edge = 0; edge < 3; ++edge)
+            if (rim & (1u << edge)) child.interface_edges[j] = source.data.interface_edges[edge];
+    }
+    retainChart(child, reference_chart, departure, &arrival, motion ? &*motion : nullptr);
+    return child;
+}
+} // namespace
+
+std::vector<PlanarMaterialTriangle> refinePlanarMaterialTrajectories(
+    std::span<const PlanarMaterialTriangle> trajectories, std::span<const std::uint64_t> words)
+{
+    const auto knots = readMaterialKnots(words);
+    using Region = std::pair<GlobalIndex, std::uint64_t>;
+    std::map<Region, LocalIndex> last;
+    std::set<std::tuple<GlobalIndex, std::uint64_t, LocalIndex>> ids;
+    for (const auto& t : trajectories) {
+        if (t.source_simplex < 0 || !ids.emplace(t.source_parent_global_id, t.source_region, t.source_simplex).second)
+            throw std::invalid_argument("invalid material trajectory identity during refinement");
+        auto& maximum = last[{t.source_parent_global_id, t.source_region}];
+        maximum = std::max(maximum, t.source_simplex);
+    }
+    std::vector<PlanarMaterialTriangle> result;
+    result.reserve(trajectories.size());
+    for (const auto& t : trajectories) {
+        std::optional<Source> source;
+        std::vector<Triangle> parts{reference};
+        for (const auto& knot : knots) {
+            if (knot.approximate[2] != t.departure[0][2]) continue;
+            bool outside = false;
+            for (std::size_t d = 0; d < 2; ++d) {
+                const auto a=t.departure[0][d], b=t.departure[1][d], c=t.departure[2][d];
+                outside |= knot.approximate[d] < std::min({a,b,c}) || knot.approximate[d] > std::max({a,b,c});
+            }
+            if (outside) continue;
+            if (!source) source.emplace(t);
+            const auto xi = inversePoint(source->departure, knot.physical);
+            if (xi.x >= 0 && xi.y >= 0 && xi.x+xi.y <= 1) insertMaterialKnot(parts, xi);
+        }
+        if (parts.size() == 1) {
+            result.push_back(t);
+            continue;
+        }
+        auto& maximum = last[{t.source_parent_global_id, t.source_region}];
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (i && maximum == std::numeric_limits<LocalIndex>::max())
+                throw std::overflow_error("material trajectory refinement exhausted source indices");
+            result.push_back(restrictTrajectory(*source, parts[i], i ? ++maximum : t.source_simplex));
+        }
+    }
     return result;
 }
 
