@@ -3,6 +3,7 @@
  */
 
 #include "Systems/PlanarMaterialTransport.h"
+#include "Systems/detail/PlanarMaterialProducerEpoch.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 #include "Assembly/Assembler.h"
 #if SVMP_FE_WITH_MESH
@@ -46,8 +47,8 @@ void collectivePreparation(const CollectiveCommunicator& comm, const char* phase
 // The request's mesh revision counters are rank-local. The distributed
 // producer registers its complete receiving charts and source trajectories
 // before routing, including on receivers with no material.
-std::vector<std::uint64_t> conformingSourceEpoch(const interfaces::PlanarMaterialCut& cut,
-                                                std::optional<std::uint64_t> distributed_mesh)
+std::vector<std::uint64_t> sourceEpochWords(const interfaces::PlanarMaterialCut& cut,
+                                            std::optional<std::uint64_t> distributed_mesh)
 {
     using Word = std::uint64_t;
     const auto& r = cut.domain.request();
@@ -538,31 +539,46 @@ bool allSourcesFullyCovered(const interfaces::PlanarMaterialCut& cut, const Coll
 }
 } // namespace
 
+detail::PlanarMaterialProducerEpoch detail::planarMaterialProducerEpoch(
+    const interfaces::PlanarMaterialCut& cut, const CollectiveCommunicator& comm)
+{
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    if (!Builder::matchesProducerPartition(cut, comm.rank(), comm.size()))
+        throw std::invalid_argument("material producer and receiving communicator disagree");
+    if (!comm.isParallel()) return {};
+    const auto mesh = Builder::distributedMeshDigest(cut);
+    return {mesh, sourceEpochWords(cut, mesh)};
+}
+
+void detail::requirePlanarMaterialProducerAgreement(const interfaces::PlanarMaterialCut& cut,
+    const PlanarMaterialProducerEpoch& epoch, const CollectiveCommunicator& comm)
+{
+    if (!comm.isParallel()) return;
+    if (!collectiveCanonicalWordsAgree(epoch.words, comm, "material source producer"))
+        throw std::invalid_argument("material sources require the same accepted producer and epoch");
+    if (!epoch.distributed_mesh) validateCallerRoutedSources(cut, comm);
+}
+
 std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interfaces::PlanarMaterialCut& cut,
     const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm)
 {
     using Builder = interfaces::detail::PlanarMaterialCutBuilder;
     std::shared_ptr<interfaces::detail::PlanarMaterialSourcePartition> partition;
-    std::vector<std::uint64_t> local, epoch;
-    std::optional<std::uint64_t> distributed_mesh;
+    std::vector<std::uint64_t> local;
+    detail::PlanarMaterialProducerEpoch epoch;
     bool has_seams = false;
     collectivePreparation(comm, "prepare conforming material sources", [&] {
         if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
             throw std::invalid_argument("planar material mesh and communicator disagree");
         if (!cut.matchesTrajectoryDomain(cut.domain))
             throw std::invalid_argument("conforming sources require the registered material domain");
-        if (comm.isParallel()) {
-            distributed_mesh = Builder::distributedMeshDigest(cut);
-            epoch = conformingSourceEpoch(cut, distributed_mesh);
-        }
+        epoch = detail::planarMaterialProducerEpoch(cut, comm);
         // Caller-routed parallel cuts can replicate source declarations. Only
         // the distributed producer records an authoritative publishing rank.
-        has_seams = (!comm.isParallel() || distributed_mesh) && Builder::hasSourceInteriorSeams(cut);
+        has_seams = (!comm.isParallel() || epoch.distributed_mesh) && Builder::hasSourceInteriorSeams(cut);
         if (!has_seams) partition = Builder::prepareConformingSources(cut, mesh, local);
     });
-    if (!collectiveCanonicalWordsAgree(epoch, comm, "conforming material producer"))
-        throw std::invalid_argument("conforming material sources require the same accepted producer and epoch");
-    if (comm.isParallel() && !distributed_mesh) validateCallerRoutedSources(cut, comm);
+    detail::requirePlanarMaterialProducerAgreement(cut, epoch, comm);
     if (collectiveSumSize(has_seams, comm) != 0) {
         const bool covered = allSourcesFullyCovered(cut, comm);
         collectivePreparation(comm, "prepare sources from registered boundaries", [&] {

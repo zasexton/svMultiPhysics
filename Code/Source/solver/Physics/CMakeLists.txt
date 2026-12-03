@@ -321,7 +321,6 @@ if(PHYSICS_BUILD_TESTS)
         Tests/Unit/test_FreeSurfaceWettedWalls.cpp
         Tests/Unit/test_PlanarMaterialFlowHistory.cpp
         Tests/Unit/test_PlanarMaterialFlowStep.cpp
-        Tests/Unit/test_PlanarMaterialFlowRefinement.cpp
         Tests/Unit/test_CoreUtilities.cpp
         Tests/Unit/test_VtpMeshSupport.cpp
         Tests/Unit/test_FSIInterfaceForms.cpp
@@ -335,6 +334,21 @@ if(PHYSICS_BUILD_TESTS)
 
     add_executable(test_physics ${PHYSICS_TEST_SOURCES})
     target_link_libraries(test_physics PRIVATE svphysics ${GTEST_LIBRARIES})
+    # In-tree FE exposes its mesh setting directly. Installed FE packages may
+    # instead provide the mesh target requested by the standalone Physics build.
+    if(FE_WITH_MESH OR (NOT DEFINED FE_WITH_MESH AND PHYSICS_WITH_MESH AND
+                         (TARGET svmesh OR TARGET svmesh::svmesh)))
+        target_sources(test_physics PRIVATE Tests/Unit/test_PlanarMaterialFlowRefinement.cpp)
+        # This test compares exact FE chart measures.
+        find_package(Boost 1.71 REQUIRED)
+        if(TARGET Boost::headers)
+            target_link_libraries(test_physics PRIVATE Boost::headers)
+        elseif(TARGET Boost::boost)
+            target_link_libraries(test_physics PRIVATE Boost::boost)
+        else()
+            target_include_directories(test_physics SYSTEM PRIVATE ${Boost_INCLUDE_DIRS})
+        endif()
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Materials/Solid/IsochoricNeoHookeanPK1.h" AND
        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Materials/Solid/IsochoricNeoHookeanPK1.cpp")
         target_compile_definitions(test_physics

@@ -1562,6 +1562,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
 } // namespace
 
 struct PlanarMaterialCut::Storage {
+    int receiving_rank{}, receiving_size{};
     std::uint64_t source_digest{};
     std::optional<std::uint64_t> distributed_mesh_digest;
     detail::PlanarMaterialCutBuilder::SourceSignatures owned_sources;
@@ -1718,6 +1719,11 @@ std::uint64_t detail::PlanarMaterialCutBuilder::receivingParentDigest(const asse
 {
     ChartVertices vertices;
     return currentChart(mesh, static_cast<MeshIndex>(cell), all_chart_vertices, vertices).digest();
+}
+
+bool detail::PlanarMaterialCutBuilder::matchesProducerPartition(const PlanarMaterialCut& cut, int rank, int size)
+{
+    return cut.geometry_ && cut.geometry_->receiving_rank == rank && cut.geometry_->receiving_size == size;
 }
 
 std::optional<std::uint64_t> detail::PlanarMaterialCutBuilder::distributedMeshDigest(const PlanarMaterialCut& cut)
@@ -3977,6 +3983,8 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     }
     represented->source_digest = source_digest;
     represented->distributed_mesh_digest = distributed_mesh_digest;
+    represented->receiving_rank = mesh.parallelRank();
+    represented->receiving_size = mesh.parallelSize();
     represented->owned_sources = std::move(owned_sources);
     for (const auto& triangle : owned)
         detail::forEachSourceWord(triangle, [&](auto word) { represented->owned_trajectory_words.push_back(word); });
