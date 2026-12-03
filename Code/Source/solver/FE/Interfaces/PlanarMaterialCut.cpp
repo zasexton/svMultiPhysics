@@ -1293,8 +1293,7 @@ std::span<const std::uint64_t> detail::PlanarMaterialCutBuilder::ownedTrajectory
         const auto& frozen = it->second;
         ChartVertices current;
         const auto chart = currentChart(mesh, local, frozen.chart_vertex_mask, current);
-        if (current.ids != chart.vertices.ids || chart.digest() != frozen.checkpoint_chart_digest ||
-            mesh.isOwnedCell(cell) != frozen.owned)
+        if (chart.digest() != frozen.checkpoint_chart_digest || mesh.isOwnedCell(cell) != frozen.owned)
             throw std::invalid_argument("material checkpoint receiving chart changed on parent " +
                                         std::to_string(chart.global));
         if (frozen.owned) owned_parents.insert(chart.global);

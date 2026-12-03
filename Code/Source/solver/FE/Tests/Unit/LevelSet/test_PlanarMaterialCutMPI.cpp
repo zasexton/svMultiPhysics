@@ -543,6 +543,45 @@ TEST(PlanarMaterialCutMPI, CheckpointBindsADryParentEvenWhenMeshRevisionCounters
     EXPECT_THROW((void)systems::restorePlanarMaterialCheckpoint(materialRequest(), wrong, packet, comm), std::exception);
 }
 
+TEST(PlanarMaterialCutMPI, CheckpointUsesStableVertexIdsAssignedAfterTheCutWasBuilt)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() > 2) GTEST_SKIP() << "two parent cells";
+    for (bool partial : {false, true}) {
+        auto native = twoTriangles(false, 0);
+        const assembly::MeshAccess mesh(*native);
+        auto complete = native->vertex_gids();
+        for (auto& id : complete) id += 100;
+        auto initial = complete;
+        for (auto& id : initial)
+            if (!partial || id == 100 || id == 103) id = svmp::INVALID_GID;
+        native->set_vertex_gids(initial);
+        std::vector<PlanarMaterialTriangle> owned;
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            if (mesh.getCellGlobalId(cell) != 0) return;
+            auto& t = owned.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = 41;
+            t.source_coordinates = t.departure = t.arrival = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}};
+            t.interface_edges = {1, 2, 3};
+        });
+        const auto early = systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, owned, comm);
+        native->set_vertex_gids(complete);
+        const auto numbered = systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, owned, comm);
+        const auto packet = systems::packPlanarMaterialCheckpoint(early, mesh, comm);
+        EXPECT_EQ(packet, systems::packPlanarMaterialCheckpoint(numbered, mesh, comm));
+        const auto restored = systems::restorePlanarMaterialCheckpoint(materialRequest(), mesh, packet, comm);
+        Real area = 0;
+        for (const auto& o : restored.overlaps) area += o.jacobian * o.source_measure;
+        EXPECT_DOUBLE_EQ(systems::collectiveSumDouble(area, comm), 1. / 128);
+        if (partial) {
+            for (auto& id : complete) if (id == 101) id += 10;
+            native->set_vertex_gids(complete);
+            EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(early, mesh, comm), std::exception);
+        }
+    }
+}
+
 TEST(PlanarMaterialCutMPI, RestartsExactTrajectoriesAfterRepartitionIncludingAnExteriorSource)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);
