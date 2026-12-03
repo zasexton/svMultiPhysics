@@ -556,6 +556,42 @@ void MeshBase::clear() {
     event_bus_.notify(MeshEvent::FieldsChanged);
 }
 
+std::shared_ptr<MeshBase> MeshBase::copy_for_halo_validation() const {
+    auto copy = std::make_shared<MeshBase>(spatial_dim_);
+    // Packet discovery and cleanup must start at the exact published rows,
+    // including sparse source numbers and the last published face assignment.
+    copy->X_ref_ = X_ref_;
+    copy->cell_shape_ = cell_shape_;
+    copy->cell2vertex_offsets_ = cell2vertex_offsets_;
+    copy->cell2vertex_ = cell2vertex_;
+    copy->face_shape_ = face_shape_;
+    copy->face2vertex_offsets_ = face2vertex_offsets_;
+    copy->face2vertex_ = face2vertex_;
+    copy->face2cell_ = face2cell_;
+    copy->codim1_storage_mode_ = codim1_storage_mode_;
+    copy->cell2face_offsets_ = cell2face_offsets_;
+    copy->cell2face_ = cell2face_;
+    copy->cell2face_sense_ = cell2face_sense_;
+    copy->cell2face_perm_ = cell2face_perm_;
+    copy->edge2vertex_ = edge2vertex_;
+    copy->vertex_gid_ = vertex_gid_;
+    copy->cell_gid_ = cell_gid_;
+    copy->face_gid_ = face_gid_;
+    copy->edge_gid_ = edge_gid_;
+    copy->local_face_gid_count_ = local_face_gid_count_;
+    copy->face_gid_supplied_ = face_gid_supplied_;
+    copy->edge_gids_assigned_ = edge_gids_assigned_;
+    copy->edge_gid_supplied_ = edge_gid_supplied_;
+    copy->vertex_owner_ = vertex_owner_;
+    copy->cell_owner_ = cell_owner_;
+    for (const auto& name : field_names(EntityKind::Edge)) {
+        copy->attach_field(EntityKind::Edge, name, field_type_by_name(EntityKind::Edge, name),
+                           field_components_by_name(EntityKind::Edge, name),
+                           field_bytes_per_component_by_name(EntityKind::Edge, name));
+    }
+    return copy;
+}
+
 void MeshBase::replace_with_rebuilt_mesh(MeshBase&& mesh) {
     mesh.mesh_id_ = std::move(mesh_id_);
     *this = std::move(mesh);

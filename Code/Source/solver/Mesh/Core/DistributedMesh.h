@@ -1671,6 +1671,7 @@ public:
 	  // on the partition (for FE, a full system setup with a new solver layout)
 	  // in the middle of a run.
 	  void rebuild_exchange_patterns_();
+	  void build_ghost_layers_(int levels, bool validate_only);
 
 	  // Local mesh (owned)
 	  std::shared_ptr<MeshBase> local_mesh_;
