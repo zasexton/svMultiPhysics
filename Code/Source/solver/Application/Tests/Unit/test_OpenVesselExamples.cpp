@@ -1728,7 +1728,7 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 }
 
 enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary, DecimalClock, ScalarGap, StepBudget,
-                               RebasedClock, RewoundScalarGap, OrdinaryPhaseClock };
+                               RebasedClock, RewoundScalarGap, OrdinaryPhaseClock, DisabledLegacyNoOp };
 
 struct ContinuationDeck {
   double dt{1./1024}, min_dt{}, max_dt{};
@@ -1802,6 +1802,17 @@ void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& op
   }
 }
 
+void makeScalarHistoryUnreadable(const fs::path& path)
+{
+  std::ofstream(path, std::ios::binary) << "unavailable legacy scalar file";
+  fs::permissions(path, fs::perms::none);
+  if (std::ifstream{path}) {
+    // A privileged runner can read mode 000. A symlink loop also fails a real file lookup.
+    fs::remove(path);
+    fs::create_symlink(path.filename(), path);
+  }
+}
+
 template<class Run>
 void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm, Run run)
 {
@@ -1842,6 +1853,42 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     sync();
   };
   ContinuationDeck fixed;
+  if (test == ContinuationCheck::DisabledLegacyNoOp) {
+    const fs::path directory = "disabled_v5";
+    const auto prefix = directory / "state";
+    const auto csv = directory / "scalar_history.csv";
+    const auto last = directory / "state_last.bin";
+    fixed.scalars = false;
+    run(2, false, directory.string(), "state", &fixed);
+    auto legacy = readPlanarMaterialRestart(prefix, fe_comm);
+    ASSERT_TRUE(legacy.policy && legacy.policy->budget_origin);
+    legacy.scalar_endpoint.reset(); // V5 with no embedded observations
+    ASSERT_FALSE(legacy.scalar_history);
+    writePlanarMaterialRestart(prefix, true, legacy, fe_comm);
+    const auto before = bytes(last);
+    if (root) makeScalarHistoryUnreadable(csv);
+    sync();
+    EXPECT_NO_THROW(run(2, true, directory.string(), "state", &fixed));
+    EXPECT_EQ(bytes(last), before);
+    EXPECT_FALSE(std::ifstream{csv}.good());
+
+    // A real subsequent checkpoint must recover the preceding branch.
+    EXPECT_THROW(run(3, true, directory.string(), "state", &fixed), std::exception);
+    EXPECT_EQ(bytes(last), before);
+    const std::string recorded = "step,time,mass\n1,0.0009765625,2.00\n2,0.001953125,3.25\n";
+    if (root) {
+      fs::remove(csv);
+      std::ofstream(csv, std::ios::binary) << recorded << "3,0.0029296875,99\n";
+    }
+    sync();
+    run(3, true, directory.string(), "state", &fixed);
+    const auto saved = readPlanarMaterialRestart(prefix, fe_comm);
+    ASSERT_TRUE(saved.scalar_endpoint);
+    EXPECT_EQ(saved.scalar_endpoint->step, 2);
+    EXPECT_EQ(saved.scalar_endpoint->time, 2 * unit);
+    EXPECT_EQ(saved.scalar_history, recorded);
+    return;
+  }
   if (test == ContinuationCheck::OrdinaryPhaseClock) {
     constexpr double start = .001, end = .01, dt = end - start;
     ASSERT_NE(start + dt, end);
@@ -2460,6 +2507,11 @@ TEST(OpenVesselExamples, OrdinaryConservativePhasePublishesItsClippedAdaptiveInt
   checkCarriedFreeSurfaceOutput("BackwardEuler", false, true, true, ContinuationCheck::OrdinaryPhaseClock);
 }
 
+TEST(OpenVesselExamples, DisabledLegacyScalarNoOpLeavesAnUnreadableHistoryAlone)
+{
+  checkCarriedFreeSurfaceOutput("BackwardEuler", false, true, true, ContinuationCheck::DisabledLegacyNoOp);
+}
+
 TEST(OpenVesselExamples, CarriedRestartReopensAnAbsoluteTerminalEpochAfterDecimalRebase)
 {
   for (const auto* scheme : {"BackwardEuler", "GeneralizedAlpha"}) {
@@ -2572,6 +2624,34 @@ TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfigured
   EXPECT_EQ(*legacy_prefix.bytes, two_rows);
   EXPECT_EQ(legacy_prefix.endpoint.step, 2);
   EXPECT_EQ(legacy_prefix.endpoint.time, .25);
+
+  // An accepted endpoint with missing rows can still improve. A competing file
+  // with every row but the wrong checkpoint time cannot displace a valid source.
+  const std::string sparse = one_row + "3,0.5,93\n";
+  std::ofstream(lexical, std::ios::binary) << sparse;
+  std::ofstream(physical, std::ios::binary) << full;
+  EXPECT_EQ(restore(), full);
+  std::ofstream(lexical, std::ios::binary) << two_rows << "3,0.51,93\n";
+  std::ofstream(destination, std::ios::binary) << one_row;
+  EXPECT_EQ(restore(), full);
+
+  const std::string preferred = two_rows + "3,0.5,30.2500\n";
+  std::ofstream(lexical, std::ios::binary) << preferred;
+  makeScalarHistoryUnreadable(physical);
+  EXPECT_NO_THROW(EXPECT_EQ(restore(), preferred));
+  std::ofstream(destination, std::ios::binary) << "step,time,other\n";
+  EXPECT_THROW(restore(), std::invalid_argument);
+  fs::remove(destination);
+  makeScalarHistoryUnreadable(destination);
+  const auto retain = [&] {
+    return application::core::retainMaterialScalarHistory(destination, scalar_state, prefix, .5, comm);
+  };
+  EXPECT_NO_THROW(EXPECT_EQ(retain().bytes, preferred));
+  // With observations still missing, the unreadable candidate is relevant.
+  std::ofstream(lexical, std::ios::binary) << sparse;
+  EXPECT_THROW(retain(), std::exception);
+  fs::remove(physical);
+  fs::remove(destination);
 
   state.output_directory = temp / "deep" / "first";
   application::core::writePlanarMaterialRestart(prefix, true, state, comm);
