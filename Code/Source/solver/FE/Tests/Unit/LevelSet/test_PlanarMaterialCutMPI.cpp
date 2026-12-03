@@ -690,6 +690,105 @@ TEST(PlanarMaterialCutMPI, CheckpointPreservesWettedWallIncidenceWhenVertexNumbe
     }
 }
 
+TEST(PlanarMaterialCutMPI, UsesAvailableEdgeIdentitiesBeforeVertexNumberingIsComplete)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two zero-halo parent owners";
+    const bool first = comm.rank() == 0;
+    enum class Faces { None, Shared, Distinct, LocalOrdinals };
+    enum class Outcome { Capture, RejectCapture, RejectCut };
+    struct Case {
+        Faces faces;
+        int known_endpoints;
+        bool joined;
+        Outcome outcome;
+        Real wet_area = 1;
+        bool shared_tip = false;
+    };
+    for (const Case test : {
+             Case{Faces::Shared, 0, true, Outcome::Capture},
+             Case{Faces::Distinct, 0, false, Outcome::Capture},
+             Case{Faces::None, 2, true, Outcome::Capture},
+             Case{Faces::None, 1, false, Outcome::Capture, .5},
+             Case{Faces::None, 2, false, Outcome::Capture},
+             Case{Faces::None, 1, false, Outcome::RejectCapture, 1, true},
+             Case{Faces::None, 0, false, Outcome::RejectCapture},
+             Case{Faces::None, 0, false, Outcome::Capture, 0},
+             Case{Faces::None, 0, true, Outcome::Capture},
+             Case{Faces::LocalOrdinals, 0, true, Outcome::Capture},
+             Case{Faces::LocalOrdinals, 0, false, Outcome::RejectCapture},
+             Case{Faces::Shared, 1, false, Outcome::RejectCut},
+             Case{Faces::Distinct, 2, true, Outcome::RejectCut}}) {
+        SCOPED_TRACE(::testing::Message() << "faces " << int(test.faces) << ", known "
+                                          << test.known_endpoints << ", joined " << test.joined << ", area " << test.wet_area);
+        const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+        auto base = std::make_shared<svmp::MeshBase>();
+        const std::vector<svmp::real_t> x = first ? std::vector<svmp::real_t>{0, 0, 1, 0, 0, 1}
+                                                   : std::vector<svmp::real_t>{1, 0, 1, 1, 0, 1};
+        const std::vector<svmp::index_t> nodes = !first && test.faces == Faces::None
+            ? std::vector<svmp::index_t>{2, 1, 0} : std::vector<svmp::index_t>{0, 1, 2};
+        base->build_from_arrays(2, x, {0, 3}, nodes, {tri});
+        if (test.faces == Faces::None)
+            base->finalize({.codim1_storage = svmp::MeshCodim1StorageMode::None, .edge_storage = false});
+        else
+            base->finalize();
+        svmp::Mesh native(std::move(base), svmp::MeshComm(MPI_COMM_WORLD));
+        native.set_cell_gids({comm.rank()});
+        native.set_ownership(0, svmp::EntityKind::Volume, svmp::Ownership::Owned, comm.rank());
+        const assembly::MeshAccess mesh(native);
+        std::vector<svmp::gid_t> faces(native.n_faces());
+        for (std::size_t f = 0; f < faces.size(); ++f) {
+            const auto local = static_cast<GlobalIndex>(f);
+            const auto side = mesh.getLocalFaceIndex(local, 0);
+            const bool diagonal = side == (first ? 1 : 2);
+            if (test.faces == Faces::LocalOrdinals) faces[f] = local;
+            else faces[f] = diagonal && test.faces == Faces::Shared ? 10 : 20 + 3 * comm.rank() + local;
+        }
+        native.set_face_gids(faces);
+        std::vector<svmp::gid_t> complete = first ? std::vector<svmp::gid_t>{101, 102, 103}
+            : test.joined ? std::vector<svmp::gid_t>{102, 104, 103} : std::vector<svmp::gid_t>{105, 104, 106};
+        if (test.shared_tip && !first) complete[0] = 102;
+        std::vector<svmp::gid_t> initial(3, svmp::INVALID_GID);
+        if (test.known_endpoints >= 1) initial[first ? 1 : 0] = complete[first ? 1 : 0];
+        if (test.known_endpoints == 2) initial[2] = complete[2];
+        native.set_vertex_gids(initial);
+
+        std::vector<PlanarMaterialTriangle> owned;
+        if (first) {
+            auto& t = owned.emplace_back();
+            t.source_parent_global_id = 0;
+            t.source_region = 31;
+            t.source_coordinates = t.departure = {{{.125, .125, 0}, {.25, .125, 0}, {.125, .25, 0}}};
+            if (test.wet_area == 0)
+                t.arrival = {{{2, 2, 0}, {3, 2, 0}, {2, 3, 0}}};
+            else if (test.wet_area == .5)
+                t.arrival = {{{-1, -1, 0}, {1.5, -1, 0}, {1.5, 1.5, 0}}};
+            else
+                t.arrival = {{{-1, -1, 0}, {4, -1, 0}, {-1, 4, 0}}};
+            t.interface_edges = {3, 4, 5};
+        }
+        const auto build = [&] { return systems::buildDistributedPlanarMaterialCut(materialRequest(), mesh, owned, comm); };
+        if (test.outcome == Outcome::RejectCut) {
+            EXPECT_THROW((void)build(), std::exception);
+            continue;
+        }
+        const auto early = build();
+        native.set_vertex_gids(complete);
+        if (test.outcome == Outcome::RejectCapture) {
+            EXPECT_THROW((void)systems::packPlanarMaterialCheckpoint(early, mesh, comm), std::exception);
+            continue;
+        }
+        EXPECT_NO_THROW({
+            const auto packet = systems::packPlanarMaterialCheckpoint(early, mesh, comm);
+            EXPECT_EQ(packet, systems::packPlanarMaterialCheckpoint(build(), mesh, comm));
+            const auto restored = systems::restorePlanarMaterialCheckpoint(materialRequest(), mesh, packet, comm);
+            Real area = 0;
+            for (const auto& overlap : restored.overlaps) area += overlap.source_measure * overlap.jacobian;
+            EXPECT_DOUBLE_EQ(systems::collectiveSumDouble(area, comm), test.wet_area);
+        });
+    }
+}
+
 TEST(PlanarMaterialCutMPI, RestartsExactTrajectoriesAfterRepartitionIncludingAnExteriorSource)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);

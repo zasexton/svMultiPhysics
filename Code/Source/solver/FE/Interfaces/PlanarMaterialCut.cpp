@@ -2709,7 +2709,7 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
     };
     std::map<Edge, unsigned> incidences;
     std::set<std::pair<GlobalIndex, LocalIndex>> physical_faces;
-    if (!exterior) {
+    if (!exterior && !fallback) {
         for (const auto& p : parents)
             for (std::size_t i = 0; i < 3; ++i)
                 ++incidences[edge_key(p, i)];
@@ -2729,9 +2729,11 @@ PlanarMaterialCut detail::PlanarMaterialCutBuilder::build(
             continue;
         }
         for (LocalIndex i = 0; i < 3; ++i) {
-            p.exterior[i] = incidences.at(edge_key(p, i)) == 1 &&
-                            (mesh.parallelSize() == 1 || !p.owned || physical_faces.contains({p.local, i}) ||
-                             (fallback && (fallback->complete_background || fallback->unique_facets.contains({p.local, i}))));
+            if (fallback)
+                p.exterior[i] = fallback->contains({p.local, i});
+            else
+                p.exterior[i] = incidences.at(edge_key(p, i)) == 1 &&
+                                (mesh.parallelSize() == 1 || !p.owned || physical_faces.contains({p.local, i}));
         }
     }
     std::sort(parents.begin(), parents.end(), [](const Parent& a, const Parent& b) {
