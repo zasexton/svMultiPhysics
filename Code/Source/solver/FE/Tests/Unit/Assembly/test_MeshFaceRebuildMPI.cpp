@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -451,6 +452,239 @@ TEST(MeshFaceRebuildMPI, RejectsDifferentNumberedFacetsWithTheSameCanonicalHashC
         EXPECT_EQ(mesh.face_gids(), before);
         EXPECT_THROW(mesh.migrate({1-rank}), std::runtime_error);
         EXPECT_EQ(mesh.cell_gids().at(0), 7+rank);
+    }
+}
+
+
+TEST(MeshFaceRebuildMPI, AShortVertexTableKeepsTheOwnedWallThroughHaloAndClear)
+{
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 2) GTEST_SKIP() << "two cell owners";
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    for (int short_rank : {0, 1}) {
+        for (bool truncate : {false, true}) {
+            for (int provider : {0, 1}) {
+                SCOPED_TRACE(::testing::Message() << short_rank << " short table " << truncate << " provider " << provider);
+                auto base = std::make_shared<MeshBase>();
+                auto coords = rank == 0 ? std::vector<real_t>{1,0, 0,1, 0,0}
+                                        : std::vector<real_t>{0,1, 1,0, 1,1};
+                base->build_from_arrays(2, coords, {0,3}, {0,1,2}, {tri});
+                base->finalize();
+                Mesh mesh{std::move(base), MeshComm(MPI_COMM_WORLD)};
+                mesh.set_cell_gids({rank});
+                mesh.set_ownership(0, EntityKind::Volume, Ownership::Owned, rank);
+                auto ids = rank == 0 ? std::vector<svmp::gid_t>{1,2,0} : std::vector<svmp::gid_t>{2,1,3};
+                mesh.set_vertex_gids(ids);
+                std::vector<svmp::gid_t> faces(mesh.n_faces(), INVALID_GID);
+                for (size_t f = 0; f < faces.size(); ++f) {
+                    const auto e = endpoints(mesh, f);
+                    if (rank == provider && e == Edge{1,2}) faces[f] = 12;
+                    if (rank == short_rank && (e == Edge{0,1} || e == Edge{1,3})) mesh.set_boundary_label(f, 73);
+                }
+                if (rank == provider) mesh.set_face_gids(std::move(faces));
+                if (rank == short_rank) {
+                    if (truncate) ids.pop_back();
+                    else ids.back() = INVALID_GID;
+                }
+                mesh.set_vertex_gids(std::move(ids));
+                auto check = [&](bool halo) {
+                    const auto seam = mesh.global_to_local_face(12);
+                    EXPECT_NE(seam, INVALID_INDEX);
+                    if (seam != INVALID_INDEX) {
+                        EXPECT_EQ(mesh.base().face_cells(seam)[1] != INVALID_INDEX, halo);
+                    }
+                    EXPECT_EQ(mesh.n_faces(), halo ? 5u : 3u);
+                    EXPECT_EQ(mesh.n_vertices(), halo ? 4u : 3u);
+                    std::set<std::array<real_t,2>> positions;
+                    const auto& x = mesh.base().X_ref();
+                    for (size_t v = 0; v < mesh.n_vertices(); ++v) positions.insert({x[2*v],x[2*v+1]});
+                    EXPECT_EQ(positions.size(), mesh.n_vertices());
+                    int marked = 0;
+                    FE::assembly::MeshAccess(mesh).forEachBoundaryFace(73, [&](auto,auto) { ++marked; });
+                    MPI_Allreduce(MPI_IN_PLACE, &marked, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                    EXPECT_EQ(marked, 1);
+                };
+                mesh.build_exchange_patterns();
+                check(false);
+                mesh.build_ghost_layer(1);
+                check(true);
+                mesh.clear_ghosts();
+                check(false);
+            }
+        }
+    }
+}
+
+TEST(MeshFaceRebuildMPI, TheProviderCanRenumberAnInheritedSeam)
+{
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 2) GTEST_SKIP() << "two cell owners";
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    for (int provider : {0,1}) {
+        for (bool halo_first : {false,true}) {
+            Mesh mesh{MeshComm(MPI_COMM_WORLD)};
+            mesh.build_from_arrays_global_and_partition(2, {0,0, 1,0, 0,1, 1,1},
+                {0,3,6}, {0,1,2, 2,1,3}, {tri,tri}, PartitionHint::Cells, 0, {{"partition_method","block"}});
+            const auto seam = [&] {
+                for (size_t f = 0; f < mesh.n_faces(); ++f)
+                    if (endpoints(mesh,f) == Edge{1,2}) return static_cast<index_t>(f);
+                return INVALID_INDEX;
+            };
+            const auto original = mesh.face_gids().at(static_cast<size_t>(seam()));
+            auto assign = [&](svmp::gid_t gid) {
+                std::vector<svmp::gid_t> ids(mesh.n_faces(), INVALID_GID);
+                if (rank == provider) ids[static_cast<size_t>(seam())] = gid;
+                mesh.set_face_gids(std::move(ids));
+            };
+            for (size_t f = 0; f < mesh.n_faces(); ++f) {
+                if (endpoints(mesh,f) == Edge{0,1}) mesh.set_boundary_label(f, 73);
+            }
+            int current_provider = provider;
+            auto check = [&](svmp::gid_t gid) {
+                const auto row = static_cast<size_t>(seam());
+                EXPECT_EQ(mesh.base().face_gid_source(row),
+                          rank == current_provider ? MeshBase::LocalFaceGid : MeshBase::InheritedFaceGid);
+                EXPECT_EQ(mesh.base().assigned_face_gid(row), gid);
+                EXPECT_EQ(mesh.global_to_local_face(gid), seam());
+                int marked = 0;
+                FE::assembly::MeshAccess(mesh).forEachBoundaryFace(73, [&](auto,auto) { ++marked; });
+                MPI_Allreduce(MPI_IN_PLACE, &marked, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+                EXPECT_EQ(marked, 1);
+            };
+            assign(original);
+            mesh.build_exchange_patterns();
+            if (halo_first) {
+                mesh.build_ghost_layer(1);
+                mesh.clear_ghosts();
+            }
+            check(original);
+            if (rank == provider) assign(12);
+            mesh.build_exchange_patterns();
+            check(12);
+            mesh.build_ghost_layer(1);
+            check(12);
+            mesh.clear_ghosts();
+            check(12);
+            mesh.migrate({1-rank});
+            current_provider = 1-provider;
+            check(12);
+            if (rank == current_provider) {
+                std::vector<svmp::gid_t> ids(mesh.n_faces(), INVALID_GID);
+                ids[static_cast<size_t>(seam())] = 75;
+                mesh.set_face_gids(std::move(ids));
+            }
+            mesh.build_exchange_patterns();
+            check(75);
+        }
+    }
+}
+
+TEST(MeshFaceRebuildMPI, SplittingTheProviderPartitionKeepsOneAuthoritativeCopy)
+{
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 2) GTEST_SKIP() << "two cell owners";
+
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<MeshBase>();
+    if (rank == 0) {
+        base->build_from_arrays(2, {0,0, 1,0, 0,1, 1,1}, {0,3,6}, {0,1,2, 2,1,3}, {tri,tri});
+        base->set_vertex_gids({0,1,2,3});
+        base->set_cell_gids({0,1});
+    } else {
+        base->build_from_arrays(2, {3,0, 4,0, 3,1}, {0,3}, {0,1,2}, {tri});
+        base->set_vertex_gids({10,11,12});
+        base->set_cell_gids({2});
+    }
+    base->finalize();
+    Mesh mesh{std::move(base), MeshComm(MPI_COMM_WORLD)};
+    for (size_t c = 0; c < mesh.n_cells(); ++c) {
+        mesh.set_ownership(static_cast<index_t>(c), EntityKind::Volume, Ownership::Owned, rank);
+    }
+    const auto supply = [&](svmp::gid_t gid) {
+        std::vector<svmp::gid_t> ids(mesh.n_faces(), INVALID_GID);
+        for (size_t f = 0; f < ids.size(); ++f) {
+            if (endpoints(mesh, static_cast<index_t>(f)) == Edge{1,2}) ids[f] = gid;
+        }
+        mesh.set_face_gids(std::move(ids));
+    };
+    if (rank == 0) supply(12);
+    mesh.build_exchange_patterns();
+    mesh.migrate(rank == 0 ? std::vector<rank_t>{0,1} : std::vector<rank_t>{1});
+    const auto check = [&](svmp::gid_t gid) {
+        const auto face = mesh.global_to_local_face(gid);
+        EXPECT_NE(face, INVALID_INDEX);
+        if (face != INVALID_INDEX) {
+            EXPECT_EQ(endpoints(mesh, face), (Edge{1,2}));
+            EXPECT_EQ(mesh.base().face_gid_source(static_cast<size_t>(face)),
+                      rank == 0 ? MeshBase::LocalFaceGid : MeshBase::InheritedFaceGid);
+        }
+    };
+    check(12);
+    if (rank == 0) supply(75);
+    mesh.build_exchange_patterns();
+    check(75);
+}
+
+TEST(MeshFaceRebuildMPI, ExplicitlyNumberedHashCollidersMigrateWithTheirMetadata)
+{
+    int rank = 0, size = 0;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size != 2) GTEST_SKIP() << "two cell owners";
+    const CellShape tri{CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<MeshBase>();
+    base->build_from_arrays(2, {0,0,1,0,0,1}, {0,3}, {0,1,2}, {tri});
+    MeshFinalizeOptions options{};
+    options.edge_storage = false;
+    base->finalize(options);
+    Mesh mesh{std::move(base), MeshComm(MPI_COMM_WORLD)};
+    mesh.set_ownership(0, EntityKind::Volume, Ownership::Owned, rank);
+    mesh.set_cell_gids({7+rank});
+    mesh.set_vertex_gids(rank == 0 ? std::vector<svmp::gid_t>{0,1,1099511628382LL}
+                                  : std::vector<svmp::gid_t>{5,6,29});
+    const auto number = [](Edge edge) -> svmp::gid_t {
+        if (edge == Edge{0,1}) return 100;
+        if (edge == Edge{1,1099511628382LL}) return 101;
+        if (edge == Edge{0,1099511628382LL}) return 102;
+        if (edge == Edge{5,6}) return 103;
+        if (edge == Edge{6,29}) return 104;
+        return 105;
+    };
+    auto field = mesh.attach_field(EntityKind::Face, "wall", FieldScalarType::Int32, 1);
+    std::vector<svmp::gid_t> ids(mesh.n_faces());
+    for (size_t f = 0; f < ids.size(); ++f) {
+        const auto id = number(endpoints(mesh,f));
+        ids[f] = id;
+        if (id == 100 || id == 101) mesh.set_boundary_label(f, id == 100 ? 73 : 85);
+        if (id == 100) mesh.add_to_set(EntityKind::Face, "selected", f);
+        mesh.field_data_as<std::int32_t>(field)[f] = static_cast<std::int32_t>(id);
+    }
+    const auto valid = ids;
+    if (rank == 0) ids[0] = ids[1];
+    mesh.set_face_gids(std::move(ids));
+    EXPECT_THROW(mesh.migrate({1-rank}), std::runtime_error);
+    EXPECT_EQ(mesh.cell_gids().at(0), 7+rank);
+    mesh.set_face_gids(valid);
+    mesh.build_exchange_patterns();
+    mesh.migrate({1-rank});
+    EXPECT_EQ(mesh.cell_gids().at(0), 8-rank);
+    EXPECT_EQ(mesh.n_edges(), 0u);
+    field = mesh.field_handle(EntityKind::Face, "wall");
+    for (size_t f = 0; f < mesh.n_faces(); ++f) {
+        const auto id = number(endpoints(mesh,f));
+        EXPECT_EQ(mesh.base().assigned_face_gid(f), id);
+        EXPECT_EQ(mesh.global_to_local_face(id), f);
+        EXPECT_EQ(mesh.boundary_label(f), id == 100 ? 73 : id == 101 ? 85 : INVALID_LABEL);
+        EXPECT_EQ(mesh.field_data_as<std::int32_t>(field)[f], id);
+        if (id == 100) {
+            EXPECT_EQ(mesh.get_set(EntityKind::Face, "selected"), std::vector<index_t>({static_cast<index_t>(f)}));
+        }
     }
 }
 
