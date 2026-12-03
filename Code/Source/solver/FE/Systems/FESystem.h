@@ -144,6 +144,7 @@ class AuxiliaryInstanceHandle;
 class AuxiliaryStateModel;
 class AuxiliaryMultirateScheduler;
 class AuxiliaryStateStepper;
+class CellLocalCondensation;
 class AuxiliaryDerivativeProvider;
 class AuxiliaryEventManager;
 class AuxiliaryBlockStorage;
@@ -213,6 +214,15 @@ struct AssemblyRequest {
     /// caches (rank-one/reduced updates and bordered/local-condensed state)
     /// are preserved exactly as left by the preceding production assembly.
     bool suppress_auxiliary_coupling_assembly{false};
+
+    /// Eliminate the cell-local fields of the operator (declared with
+    /// FESystem::condenseCellLocalFields) cell by cell: the matrix receives
+    /// the Schur rows and a unit diagonal on the cell-local rows, the vector
+    /// receives the residual of the retained rows, and the cell blocks and
+    /// cell-local residual stay with the operator's CellLocalCondensation for
+    /// the right-hand side and the recovery of the Newton solve.  Ignored for
+    /// an operator without cell-local fields.
+    bool condense_cell_local_fields{false};
 };
 
 enum class MeshMotionFieldRole : std::uint8_t {
@@ -2488,6 +2498,24 @@ public:
     void applyLocalCondensedRecovery(std::span<const Real> dense_du, Real alpha = Real(1.0));
     void clearLocalCondensedRecovery() noexcept;
 
+    // ---- Static condensation of cell-local fields ----
+    /**
+     * @brief Eliminate @p fields of @p op cell by cell in its Newton solves
+     *
+     * Before setup.  Each field must be cell-local: every DOF belongs to one
+     * cell and the operator couples it only within that cell (no
+     * interior-face, interface, cut-volume or global terms involve it, no
+     * constraint holds it), and the operator holds its diagonal cell block.
+     * Setup validates this and builds the operator's CellLocalCondensation;
+     * the Newton solver of @p op then solves the condensed system and
+     * recovers the cell-local correction (Systems/CellLocalCondensation.h).
+     * Other assemblies of @p op (initialization, analysis) stay monolithic.
+     */
+    void condenseCellLocalFields(const OperatorTag& op, std::vector<FieldId> fields);
+    /// The condensation of @p op after setup, or null.
+    [[nodiscard]] CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) noexcept;
+    [[nodiscard]] const CellLocalCondensation* cellLocalCondensation(const OperatorTag& op) const noexcept;
+
     /// @cond INTERNAL
     // Internal — used by FormsInstaller for transactional kernel registration.
     // Public only because C++ templates cannot be called from non-friend TUs
@@ -3166,6 +3194,9 @@ private:
     std::unique_ptr<gauge::GaugeRegistry> gauge_registry_{};
     std::vector<backends::RankOneUpdate> last_rank_one_updates_{};
     std::vector<backends::ReducedFieldUpdate> last_reduced_field_updates_{};
+    std::map<OperatorTag, std::vector<FieldId>> cell_local_condensation_requests_{};
+    std::map<OperatorTag, std::shared_ptr<CellLocalCondensation>> cell_local_condensations_{};
+    void buildCellLocalCondensations_();
     std::vector<LocalCondensedEntityRecord> last_local_condensed_records_{};
     std::vector<Real> last_local_condensed_rhs_shift_{};
     std::unordered_map<OperatorTag, OperatorAssemblyPlan> assembly_plan_by_op_{};

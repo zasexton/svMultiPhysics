@@ -1160,6 +1160,7 @@ set(FE_SYSTEMS_HEADERS
     Systems/GlobalKernelStateProvider.h
     Systems/GlobalRowKernel.h
     Systems/BorderedGlobalViews.h
+    Systems/CellLocalCondensation.h
     Systems/InterfaceSideSplit.h
     Systems/MultiplierLowering.h
     Systems/MaterialStateProvider.h
@@ -1220,6 +1221,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/GlobalKernelStateProvider.cpp
     Systems/GlobalRowKernel.cpp
     Systems/BorderedGlobalViews.cpp
+    Systems/CellLocalCondensation.cpp
     Systems/InterfaceSideSplit.cpp
     Systems/MaterialStateProvider.cpp
     Systems/InterfaceOperators.cpp
@@ -3166,6 +3168,7 @@ if(FE_BUILD_TESTS)
 		                Tests/Unit/TimeStepping/test_RowConsistencyHarness.cpp
 		                Tests/Unit/TimeStepping/test_DynamicSubscaleAdvectionDiffusion.cpp
 		                Tests/Unit/TimeStepping/test_DynamicSubscaleSaddlePoint.cpp
+		                Tests/Unit/TimeStepping/test_CellLocalCondensation.cpp
 	                Tests/Unit/TimeStepping/test_TimeLoopPerformance.cpp
 	                Tests/Unit/TimeStepping/test_StepParticipants.cpp
 		                Tests/Unit/TimeStepping/test_main.cpp

@@ -21,6 +21,7 @@
 #include "Auxiliary/AuxiliaryStateManager.h"
 #include "Basis/BasisCache.h"
 #include "Spaces/FunctionSpace.h"
+#include "Systems/CellLocalCondensation.h"
 #include "Systems/ExactAccumulator.h"
 #include "Systems/SystemsExceptions.h"
 #include "Core/EnvironmentNames.h"
@@ -6942,6 +6943,20 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     }
 
     const bool same_op = (options_.residual_op == options_.jacobian_op);
+    // Cell-local condensation (Systems/CellLocalCondensation.h): the
+    // production assemblies of the operator condense its cell-local fields;
+    // the condensed right-hand side and the recovery of the cell-local
+    // correction bracket the linear solve, so the correction, line search and
+    // convergence tests are those of the monolithic solve.
+    auto* const cell_condensation = transient.system().cellLocalCondensation(options_.jacobian_op);
+    if (cell_condensation != nullptr) {
+        FE_THROW_IF(!same_op, NotImplementedException,
+                    "NewtonSolver: cell-local condensation needs one residual and Jacobian operator");
+        FE_THROW_IF(options_.pseudo_transient.enabled, NotImplementedException,
+                    "NewtonSolver: pseudo-transient continuation with cell-local condensation");
+        FE_THROW_IF(options_.scale_dt_increments, NotImplementedException,
+                    "NewtonSolver: scaled time-derivative increments with cell-local condensation");
+    }
     const bool newton_assembly_diagnostics =
         newtonAssemblyDiagnosticsEnabled();
     int current_newton_iteration = -1;
@@ -7636,6 +7651,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         req.want_vector = true;
         req.suppress_constraint_inhomogeneity = true;
         req.is_nonlinear_iteration = true;
+        req.condense_cell_local_fields = cell_condensation != nullptr;
         const auto ar = transient.assemble(req, state, nullptr, r_view.get());
         logNewtonAssemblyDiagnostic(
             phase != nullptr ? phase : "residual", sync_point, req, ar);
@@ -7680,6 +7696,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         req.op = options_.jacobian_op;
         req.want_matrix = true;
         req.is_nonlinear_iteration = true;
+        req.condense_cell_local_fields = cell_condensation != nullptr;
         const auto aj = transient.assemble(req, state, J_view.get(), nullptr);
         logNewtonAssemblyDiagnostic(
             "jacobian", StateSyncPoint::JacobianAssembly, req, aj);
@@ -7719,6 +7736,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         req.want_vector = true;
         req.suppress_constraint_inhomogeneity = true;
         req.is_nonlinear_iteration = true;
+        req.condense_cell_local_fields = cell_condensation != nullptr;
         const auto ar = transient.assemble(req, state, J_view.get(), r_view.get());
         logNewtonAssemblyDiagnostic(
             "jacobian_and_residual",
@@ -7774,6 +7792,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         req.want_vector = true;
         req.suppress_constraint_inhomogeneity = true;
         req.is_nonlinear_iteration = true;
+        req.condense_cell_local_fields = cell_condensation != nullptr;
         const auto ar = transient.assemble(req, state, J_view.get(), r_view.get());
         logNewtonAssemblyDiagnostic(
             "jacobian_op_combined",
@@ -8828,7 +8847,12 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
             last_jacobian_it = it;
         }
 
-        if (jacobianCheckEnabled() && need_jacobian && it == jacobianCheckNewtonIteration()) {
+        if (jacobianCheckEnabled() && need_jacobian && it == jacobianCheckNewtonIteration() &&
+            cell_condensation != nullptr && oopTraceEnabled()) {
+            traceLog("NewtonSolver: Jacobian check skipped: the matrix is the condensed one (cell-local condensation)");
+        }
+        if (jacobianCheckEnabled() && need_jacobian && it == jacobianCheckNewtonIteration() &&
+            cell_condensation == nullptr) {
             // Directional finite-difference check: compare J*v (from `jacobian_op`) to
             // (r(u+h*v)-r(u))/h (assembled with `residual_op`).
             //
@@ -10169,6 +10193,14 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                     traceLog("NewtonSolver: applied pure algebraic reduced RHS shift");
                 }
             }
+            if (cell_condensation != nullptr) {
+                FE_THROW_IF(linear_rhs != &r, NotImplementedException,
+                            "NewtonSolver: cell-local condensation with a reduced auxiliary right-hand side");
+                copyVector(residual_scratch, r);
+                cell_condensation->applyToRightHandSide(residual_scratch);
+                zeroVectorEntries(constrained_dofs, residual_scratch);
+                linear_rhs = &residual_scratch;
+            }
             const bool mpi_runtime_analysis =
                 mpiMultiTaskActive(system_communicator);
             if (!tangent_analysis_report_logged) {
@@ -10457,7 +10489,11 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                     logVectorComponentNorms(transient.system(), du, label);
                 }
             }
-            if (newtonDirectionCheckEnabled()) {
+            if (newtonDirectionCheckEnabled() && cell_condensation != nullptr && oopTraceEnabled()) {
+                traceLog("NewtonSolver: direction check skipped: the matrix is the condensed one "
+                         "(cell-local condensation)");
+            }
+            if (newtonDirectionCheckEnabled() && cell_condensation == nullptr) {
                 residual_scratch.zero();
                 J.mult(du, residual_scratch);
                 copyVector(residual_base, residual_scratch);
@@ -10712,6 +10748,11 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                     it, static_cast<Real>(report.linear.relative_residual), __FILE__, __LINE__);
             }
             du.zero();
+        }
+        if (cell_condensation != nullptr) {
+            // The condensed solve returned dx (and zero on the cell-local
+            // rows); recover dz = H^-1 (r_z - J_zx dx) cell by cell.
+            cell_condensation->recover(du, r);
         }
 
         auto gatherDenseVector = [&](backends::GenericVector& vec, std::size_t n) {

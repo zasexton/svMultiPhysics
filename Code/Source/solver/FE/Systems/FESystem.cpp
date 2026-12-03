@@ -6,6 +6,7 @@
  */
 
 #include "Systems/FESystem.h"
+#include "Systems/CellLocalCondensation.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 
 #include "Core/CoefficientPair.h"
@@ -6957,6 +6958,7 @@ void FESystem::setInterfaceMeshFromBoundaryLabel(InterfaceId marker,
 void FESystem::invalidateSetup() noexcept
 {
     is_setup_ = false;
+    cell_local_condensations_.clear();
     assembler_.reset();
     assembler_selection_report_.clear();
     material_state_provider_.reset();
@@ -14397,6 +14399,29 @@ void FESystem::addOperator(OperatorTag name)
 {
     invalidateSetup();
     operator_registry_.addOperator(std::move(name));
+}
+
+void FESystem::condenseCellLocalFields(const OperatorTag& op, std::vector<FieldId> fields)
+{
+    FE_THROW_IF(op.empty(), InvalidArgumentException, "FESystem::condenseCellLocalFields: empty operator tag");
+    FE_THROW_IF(fields.empty(), InvalidArgumentException,
+                "FESystem::condenseCellLocalFields: no field for operator '" + op + "'");
+    std::sort(fields.begin(), fields.end());
+    fields.erase(std::unique(fields.begin(), fields.end()), fields.end());
+    invalidateSetup();
+    cell_local_condensation_requests_[op] = std::move(fields);
+}
+
+CellLocalCondensation* FESystem::cellLocalCondensation(const OperatorTag& op) noexcept
+{
+    const auto it = cell_local_condensations_.find(op);
+    return it == cell_local_condensations_.end() ? nullptr : it->second.get();
+}
+
+const CellLocalCondensation* FESystem::cellLocalCondensation(const OperatorTag& op) const noexcept
+{
+    const auto it = cell_local_condensations_.find(op);
+    return it == cell_local_condensations_.end() ? nullptr : it->second.get();
 }
 
 void FESystem::setFormInstallCellDomainRestrictions(
