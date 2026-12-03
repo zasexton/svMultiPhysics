@@ -39,6 +39,7 @@
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "FE/TimeStepping/VSVO_BDF_Controller.h"
 #include "Mesh/Mesh.h"
+#include "Mesh/Topology/DistributedTopology.h"
 
 #include <algorithm>
 #include <array>
@@ -2368,11 +2369,6 @@ RankRun runOnRanks(int n, bool partitioned)
         mesh = create_mesh(std::move(base), MeshComm(MPI_COMM_SELF));
     }
     auto& local = mesh->local_mesh();
-    // On one rank the partitioned build keeps the local arrays without faces
-    // (and without global ids): build the faces before labelling the walls.
-    if (local.n_faces() == 0) {
-        local.finalize();
-    }
     const auto& X = local.X_ref();
     const auto on_side = [&](index_t a, index_t b) {
         const auto xa = X[2 * static_cast<std::size_t>(a)], ya = X[2 * static_cast<std::size_t>(a) + 1];
@@ -2380,19 +2376,23 @@ RankRun runOnRanks(int n, bool partitioned)
         const auto edge = [](double s) { return std::abs(s) < 1e-12 || std::abs(s - 1.0) < 1e-12; };
         return (std::abs(xa - xb) < 1e-12 && edge(xa)) || (std::abs(ya - yb) < 1e-12 && edge(ya));
     };
-    int labelled = 0;
     for (const auto face : local.boundary_faces()) {
         const auto face_vertices = local.face_vertices(face);
         if (face_vertices.size() == 2u && on_side(face_vertices[0], face_vertices[1])) {
             mesh->set_boundary_label(face, boundary_marker);
-            ++labelled;
         }
     }
-    int labelled_total = labelled;
-    if (partitioned) {
-        MPI_Allreduce(&labelled, &labelled_total, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    // Every wall face of the square is labelled, each counted once by its owner.
+    long long owned_walls = 0;
+    for (const auto face : svmp::DistributedTopology::global_boundary_faces(*mesh, /*owned_only=*/true)) {
+        if (local.boundary_label(face) == boundary_marker) {
+            ++owned_walls;
+        }
     }
-    EXPECT_GE(labelled_total, 4 * n) << "the walls of the square are not labelled";
+    if (partitioned) {
+        MPI_Allreduce(MPI_IN_PLACE, &owned_walls, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    }
+    EXPECT_EQ(owned_walls, 4 * n) << "the walls of the square are not labelled exactly once";
 
     FE::systems::FESystem system(mesh);
     {
@@ -2427,13 +2427,37 @@ RankRun runOnRanks(int n, bool partitioned)
     setup.dof_options.world_size = partitioned ? size : 1;
     setup.dof_options.mpi_comm = partitioned ? MPI_COMM_WORLD : MPI_COMM_SELF;
     system.setup(setup);
+    {
+        // The strong values: both velocity components at the 4 n wall
+        // vertices, and the pressure node.
+        const auto count_constrained = [&](FE::FieldId field) {
+            const auto first = system.fieldDofOffset(field);
+            const auto last = first + system.fieldDofHandler(field).getNumDofs();
+            long long count = 0;
+            for (const auto row : system.dofHandler().getPartition().locallyOwned().toVector()) {
+                if (row >= first && row < last && system.constraints().isConstrained(row)) {
+                    ++count;
+                }
+            }
+            if (partitioned) {
+                MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+            }
+            return count;
+        };
+        EXPECT_EQ(count_constrained(system.findFieldByName("u")), 8 * n);
+        EXPECT_EQ(count_constrained(system.findFieldByName("p")), 1);
+    }
 
     std::unique_ptr<BackendFactory> factory;
     const char* backend = std::getenv("SVMP_TEST_DASGS_RANKS_BACKEND");   // diagnosis: "eigen" or "fsils"
     const bool fsils = backend != nullptr ? std::string(backend) == "fsils" : partitioned;
     if (fsils) {
+        // The system's backend layout: one row per DOF (a cell-local field
+        // next to nodal ones) and its permutation.
         BackendFactory::CreateOptions create;
-        create.dof_per_node = 1;
+        const auto permutation = system.dofPermutation();
+        create.dof_per_node = permutation && permutation->dof_per_node > 0 ? permutation->dof_per_node : 1;
+        create.dof_permutation = permutation;
         create.mpi_comm = MPI_COMM_WORLD;
         factory = BackendFactory::create(BackendKind::FSILS, create);
     } else {
@@ -2546,13 +2570,10 @@ RankRun runOnRanks(int n, bool partitioned)
 
 // Phase 3 (g): the same run partitioned over the ranks of mpiexec and serial
 // on one rank: identical Newton iteration counts and acceptance, and fields
-// within the solver tolerance.  Run under mpiexec with 1, 2 and 4 ranks.
-// Disabled: with the cell-local subscale the owned DOFs of a rank form no
-// single range and no node-interleaved layout exists, so the system has no
-// distributed sparsity and the FSILS backend refuses its matrix on two or
-// more ranks (the condensed subscale removes the cell DOFs from the global
-// system).
-TEST(NavierStokesVMSManufacturedMPI, DISABLED_DynamicSubgridScalesDoNotDependOnTheRankCount)
+// within the solver tolerance.  Run under mpiexec with 1, 2 and 4 ranks.  The
+// cell-local subscale next to the nodal fields gives the system one backend
+// row per DOF, the DOFs of a cell owned by the cell's owner.
+TEST(NavierStokesVMSManufacturedMPI, DynamicSubgridScalesDoNotDependOnTheRankCount)
 {
     int initialized = 0;
     MPI_Initialized(&initialized);

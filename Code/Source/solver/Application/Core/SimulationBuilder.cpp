@@ -1645,6 +1645,15 @@ void SimulationBuilder::createSolvers()
       create_options.dof_per_node = dof_per_node;
     }
   }
+  // A cell-local field next to a field that is not cell-local shares no node
+  // block with it: the system's backend layout takes one row per DOF, and its
+  // permutation carries that block size.
+  const bool per_dof_layout = components_.fe_system->mixesCellLocalFields();
+  if (per_dof_layout) {
+    const auto permutation = components_.fe_system->dofPermutation();
+    create_options.dof_per_node =
+        (permutation && permutation->dof_per_node > 0) ? permutation->dof_per_node : 1;
+  }
 
   oopCout() << "[svMultiPhysics::Application] SimulationBuilder: dof_per_node=" << create_options.dof_per_node
             << std::endl;
@@ -1665,7 +1674,8 @@ void SimulationBuilder::createSolvers()
         std::string(svmp::FE::systems::multiplierLoweringName(components_.fe_system->multiplierLowering())) +
         " lowering.");
   }
-  if (backend_kind == svmp::FE::backends::BackendKind::FSILS && create_options.dof_per_node > 1) {
+  if (backend_kind == svmp::FE::backends::BackendKind::FSILS &&
+      (create_options.dof_per_node > 1 || per_dof_layout)) {
     oopCout() << "[svMultiPhysics::Application] SimulationBuilder: configuring FSILS DOF permutation." << std::endl;
     svmp::FE::dofs::DofDistributionOptions dof_options{};
     {
@@ -1686,8 +1696,11 @@ void SimulationBuilder::createSolvers()
             "[svMultiPhysics::Application] FSILS requires a node-interleaved DOF permutation in MPI runs, but the FE "
             "system did not provide one. This typically indicates distributed sparsity/permutation setup failed.");
       }
-      create_options.dof_permutation =
-          build_fsils_dof_permutation(*components_.fe_system, create_options.dof_per_node, dof_options);
+      // One row per DOF in serial needs no permutation.
+      if (!per_dof_layout) {
+        create_options.dof_permutation =
+            build_fsils_dof_permutation(*components_.fe_system, create_options.dof_per_node, dof_options);
+      }
     }
 
     oopCout() << "[svMultiPhysics::Application] SimulationBuilder: FSILS DOF permutation="

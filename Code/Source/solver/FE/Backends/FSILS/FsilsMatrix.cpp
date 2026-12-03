@@ -250,6 +250,7 @@ enum class LocalRowOwnership : std::uint8_t {
         normalized->inverse = std::move(inverse_from_forward);
         normalized->owner_rank = perm->owner_rank;
         normalized->node_key = perm->node_key;
+        normalized->dof_per_node = perm->dof_per_node;
         return normalized;
     }
 
@@ -281,6 +282,7 @@ enum class LocalRowOwnership : std::uint8_t {
     normalized->inverse = std::move(inverse_from_forward);
     normalized->owner_rank = perm->owner_rank;
     normalized->node_key = perm->node_key;
+    normalized->dof_per_node = perm->dof_per_node;
     return normalized;
 }
 

@@ -113,7 +113,10 @@ public:
       int ghost_layers = 0,
       const std::unordered_map<std::string, std::string>& = {}) {
     (void)ghost_layers;
-    build_from_arrays_local(spatial_dim, X_ref, cell2vertex_offsets, cell2vertex, cell_shape);
+    // The whole mesh, finalized (faces, edges) as a partitioned build's submeshes are.
+    local_mesh().build_from_arrays(spatial_dim, X_ref, cell2vertex_offsets, cell2vertex, cell_shape);
+    local_mesh().finalize();
+    reset_partition_state_();
   }
   void set_faces_from_arrays(
       const std::vector<CellShape>& face_shape,
