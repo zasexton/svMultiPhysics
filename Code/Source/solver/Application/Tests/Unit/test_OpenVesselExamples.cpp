@@ -1727,12 +1727,14 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 #endif
 }
 
-enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary };
+enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary, DecimalClock, ScalarGap, StepBudget };
 
 struct ContinuationDeck {
   double dt{1./1024}, min_dt{}, max_dt{};
   int interval{1};
   bool scalars{true}, adaptive{}, rcr{}, resolve{};
+  double increase_factor{2.};
+  int max_steps_multiplier{8};
 };
 
 void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& options)
@@ -1753,7 +1755,8 @@ void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& op
   set(general, "Enable_adaptive_time_loop", options.adaptive);
   set(general, "Adaptive_time_loop_min_dt", options.min_dt);
   set(general, "Adaptive_time_loop_max_dt", options.max_dt);
-  set(general, "Adaptive_time_loop_increase_factor", 2.);
+  set(general, "Adaptive_time_loop_increase_factor", options.increase_factor);
+  set(general, "Adaptive_time_loop_max_steps_multiplier", options.max_steps_multiplier);
   set(general, "Adaptive_time_loop_target_newton_iterations", 100);
   auto* fluid = deck->FirstChildElement("Add_equation");
   set(fluid, "Force_x", 0.);
@@ -1818,6 +1821,74 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     sync();
   };
   ContinuationDeck fixed;
+  if (test == ContinuationCheck::DecimalClock) {
+    fixed.dt = .1;
+    run(6, false, "decimal", "state", &fixed);
+    const auto packet = readPlanarMaterialRestart("decimal/state", fe_comm);
+    ASSERT_TRUE(packet.policy);
+    EXPECT_EQ(packet.accepted_step, 6);
+    EXPECT_EQ(packet.policy->accepted_time, 6 * fixed.dt);
+    EXPECT_EQ(rows("decimal").back(), (std::pair<int,double>{6, 6 * fixed.dt}));
+    const auto csv = bytes("decimal/scalar_history.csv"), archive = bytes("decimal/state_last.bin");
+    run(6, true, "decimal", "state", &fixed);
+    EXPECT_EQ(bytes("decimal/scalar_history.csv"), csv);
+    EXPECT_EQ(bytes("decimal/state_last.bin"), archive);
+    return;
+  }
+  if (test == ContinuationCheck::ScalarGap) {
+    run(2, false, "gap", "state", &fixed);
+    const auto first = bytes("gap/scalar_history.csv");
+    auto disabled = fixed;
+    disabled.scalars = false;
+    run(3, true, "gap", "state", &disabled);
+    ASSERT_EQ(bytes("gap/scalar_history.csv"), first);
+    run(3, true, "gap", "state", &fixed);
+    EXPECT_EQ(bytes("gap/scalar_history.csv"), first);
+    run(4, true, "gap", "state", &fixed);
+    EXPECT_TRUE(bytes("gap/scalar_history.csv").starts_with(first));
+    EXPECT_EQ(rows("gap"), (std::vector<std::pair<int,double>>{{1,unit}, {2,2*unit}, {4,4*unit}}));
+    stage("gap/state_004.bin", "gap_branch");
+    run(4, true, "gap_branch", "state", &fixed);
+    EXPECT_EQ(bytes("gap_branch/scalar_history.csv"), bytes("gap/scalar_history.csv"));
+    return;
+  }
+  if (test == ContinuationCheck::StepBudget) {
+    constexpr double h = 1./64;
+    auto budget = fixed;
+    budget.dt = h;
+    budget.adaptive = true;
+    budget.max_dt = 3*h/8;
+    budget.increase_factor = 1.;
+    budget.max_steps_multiplier = 2;
+    run(2, false, "budget", "state", &budget);
+    EXPECT_EQ(rows("budget"), (std::vector<std::pair<int,double>>{{1,h}, {2,11*h/8}, {3,7*h/4}, {4,2*h}}));
+    stage("budget/state_001.bin", "budget_resume");
+    run(2, true, "budget_resume", "state", &budget);
+    EXPECT_EQ(bytes("budget_resume/scalar_history.csv"), bytes("budget/scalar_history.csv"));
+    EXPECT_EQ(readPlanarMaterialRestart("budget_resume/state", fe_comm).history,
+              readPlanarMaterialRestart("budget/state", fe_comm).history);
+
+    budget.max_dt = h/4;
+    EXPECT_THROW(run(2, false, "limited", "state", &budget), std::exception);
+    stage("limited/state_003.bin", "limited_resume");
+    EXPECT_THROW(run(2, true, "limited_resume", "state", &budget), std::exception);
+    EXPECT_EQ(rows("limited_resume"), rows("limited"));
+    EXPECT_FALSE(fs::exists("limited_resume/state_005.bin"));
+
+    // A deliberately changed policy starts at absolute step 8 and gets three
+    // more accepted intervals. Its next restart must remember that baseline.
+    fixed.dt = h/8;
+    run(8, false, "older", "state", &fixed);
+    stage("older/state_008.bin", "rebased");
+    budget.max_dt = 3*h/8;
+    budget.max_steps_multiplier = 3;
+    run(2, true, "rebased", "state", &budget);
+    ASSERT_EQ(rows("rebased").back(), (std::pair<int,double>{11,2*h}));
+    stage("rebased/state_009.bin", "rebased_resume");
+    run(2, true, "rebased_resume", "state", &budget);
+    EXPECT_EQ(rows("rebased_resume"), rows("rebased"));
+    return;
+  }
   if (test == ContinuationCheck::Scalars) {
     run(4, false, "series", "state", &fixed);
     const auto original = bytes("series/scalar_history.csv");
@@ -2269,6 +2340,21 @@ TEST(OpenVesselExamples, CarriedRestartRefusesUnencodedRcrState)
   checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Auxiliary);
 }
 
+TEST(OpenVesselExamples, CarriedRestartUsesOneTerminalClockForDecimalSteps)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::DecimalClock);
+}
+
+TEST(OpenVesselExamples, CarriedRestartPreservesScalarRowsAcrossAnOutputGap)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::ScalarGap);
+}
+
+TEST(OpenVesselExamples, CarriedRestartRetainsThePhysicalStepBudget)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::StepBudget);
+}
+
 TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfiguredPrefix)
 {
   const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -2329,6 +2415,30 @@ TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfigured
       "step,time,mass\n", state, prefix, .5, comm, new_segment);
   EXPECT_FALSE(new_segment);
   EXPECT_EQ(csv, "step,time,mass\n1,0.5,3.2500\n");
+
+  // Relocated V2 packets can have three compatible but different prefixes.
+  const auto lexical = temp/"first"/"scalar_history.csv";
+  const auto physical = temp/"deep"/"first"/"scalar_history.csv";
+  const auto destination = temp/"continued"/"scalar_history.csv";
+  const std::string header = "step,time,mass\n";
+  const auto one_row = header + "1,0.125,2.5000\n";
+  const auto two_rows = one_row + "2,0.25,4\n";
+  const auto full = two_rows + "3,0.5,3.2500\n";
+  auto scalar_state = state;
+  scalar_state.accepted_step = 3;
+  const auto restore = [&] {
+    return application::core::restoreMaterialScalarHistory(destination, header, scalar_state, prefix, .5, comm, new_segment);
+  };
+  std::ofstream(lexical, std::ios::binary) << header;
+  std::ofstream(physical, std::ios::binary) << full;
+  std::ofstream(destination, std::ios::binary) << one_row;
+  EXPECT_EQ(restore(), full);
+  std::ofstream(lexical, std::ios::binary) << one_row;
+  std::ofstream(physical, std::ios::binary) << two_rows;
+  std::ofstream(destination, std::ios::binary) << full;
+  EXPECT_EQ(restore(), full);
+  std::ofstream(destination, std::ios::binary) << header;
+  EXPECT_EQ(restore(), two_rows);
 
   state.output_directory = temp / "deep" / "first";
   application::core::writePlanarMaterialRestart(prefix, true, state, comm);
