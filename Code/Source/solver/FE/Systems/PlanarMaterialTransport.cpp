@@ -159,6 +159,25 @@ struct WireBuffer {
 #endif
 } // namespace
 
+std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interfaces::PlanarMaterialCut& cut,
+    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm)
+{
+    using Builder = interfaces::detail::PlanarMaterialCutBuilder;
+    std::shared_ptr<interfaces::detail::PlanarMaterialSourcePartition> partition;
+    std::vector<std::uint64_t> local;
+    collectivePreparation(comm, "prepare conforming material sources", [&] {
+        if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
+            throw std::invalid_argument("planar material mesh and communicator disagree");
+        partition = Builder::prepareConformingSources(cut, mesh, local);
+    });
+    const auto knots = collectiveGatherWords(local, comm, "exchange material source edge knots");
+    std::vector<PlanarMaterialTriangle> result;
+    collectivePreparation(comm, "split conforming material sources", [&] {
+        result = Builder::conformingSources(*partition, knots);
+    });
+    return result;
+}
+
 interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(interfaces::CutInterfaceDomainRequest request,
                                                                 const assembly::IMeshAccess& mesh,
                                                                 std::span<const PlanarMaterialTriangle> owned,

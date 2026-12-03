@@ -659,6 +659,21 @@ std::vector<BoundaryInterval> sourceEdges(const Triangle& triangle, const std::v
     return edges;
 }
 
+// Each interval follows its original, directed triangle edge. A fan to the
+// strict interior preserves every interval and places its label on the boundary.
+template<class Emit>
+void emitSourceTriangles(const Triangle& triangle, const std::vector<BoundaryInterval>& edges, Emit&& append)
+{
+    if (edges.size() == 3) {
+        append(triangle, {edges[0].id, edges[1].id, edges[2].id});
+        return;
+    }
+    const Vertex center{(triangle[0].x + triangle[1].x + triangle[2].x) / 3,
+                        (triangle[0].y + triangle[1].y + triangle[2].y) / 3};
+    for (const auto& edge : edges)
+        append({center, edge.a, edge.b}, {0, edge.id, 0});
+}
+
 struct Image {
     const Source* source;
     Triangle vertices; // counterclockwise in the receiving chart
@@ -2139,6 +2154,35 @@ class SharedEdgeVertices
         }
     }
 
+    void packRim(const std::set<EdgeNodes>& rim, std::vector<std::uint64_t>& words) const
+    {
+        for (const auto& edge : rim) {
+            const auto knots = points_.find(edge);
+            if (knots == points_.end()) continue;
+            words.push_back(static_cast<std::uint64_t>(edge.first));
+            words.push_back(static_cast<std::uint64_t>(edge.second));
+            const auto length = words.size();
+            words.push_back(0);
+            for (const auto& t : knots->second) detail::appendPlanarRational(words, t);
+            words[length] = words.size() - length - 1;
+        }
+    }
+
+    void mergeRim(const std::set<EdgeNodes>& rim, std::span<const std::uint64_t> words)
+    {
+        while (!words.empty()) {
+            if (words.size() < 3 || words[2] > words.size() - 3)
+                throw std::invalid_argument("truncated material source edge");
+            const EdgeNodes edge{static_cast<GlobalIndex>(words[0]), static_cast<GlobalIndex>(words[1])};
+            auto knots = words.subspan(3, static_cast<std::size_t>(words[2]));
+            words = words.subspan(3 + knots.size());
+            if (rim.contains(edge)) {
+                auto& local = points_[edge];
+                while (!knots.empty()) local.insert(detail::readPlanarRational(knots));
+            }
+        }
+    }
+
     void append(const ParentNodes& nodes, std::vector<Vertex>& vertices) const
     {
         for (std::size_t i = 0; i < 3; ++i) {
@@ -2318,21 +2362,11 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
                         tail ? &*tail : nullptr);
             result.push_back(destination);
         };
-        const auto trace = [&](const Triangle& triangle) {
-            const auto edges = sourceEdges(triangle, surface, neighbors);
-            if (edges.size() == 3) {
-                append(triangle, {edges[0].id, edges[1].id, edges[2].id});
-            } else {
-                const Vertex center{(triangle[0].x + triangle[1].x + triangle[2].x) / 3,
-                                    (triangle[0].y + triangle[1].y + triangle[2].y) / 3};
-                for (const auto& edge : edges)
-                    append({center, edge.a, edge.b}, {0, edge.id, 0});
-            }
-        };
         for (std::size_t j = 0; j < triangles.size(); ++j) {
             if (continuation)
                 pullback = &cell->stage_pullbacks.at(pullbacks.at(r.stable_id).at(j));
-            trace(triangles[j]);
+            const auto& triangle = triangles[j];
+            emitSourceTriangles(triangle, sourceEdges(triangle, surface, neighbors), append);
         }
     }
     return result;
@@ -2359,6 +2393,123 @@ PlanarMaterialCut::mapP1Displacement(const assembly::IMeshAccess& mesh,
                                      const PlanarMaterialP1Displacement& displacement) const
 {
     return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, displacement);
+}
+
+namespace detail
+{
+struct PlanarMaterialSourcePartition {
+    struct Piece {
+        Triangle vertices;
+        std::array<std::uint64_t, 3> tags;
+    };
+    struct Region {
+        GlobalIndex parent;
+        ParentNodes nodes;
+        Triangle physical;
+        Real elevation;
+        std::vector<Piece> pieces;
+        std::vector<Vertex> knots;
+    };
+    std::map<std::uint64_t, Region> regions;
+    SharedEdgeVertices faces;
+    std::set<EdgeNodes> rim;
+};
+} // namespace detail
+
+std::shared_ptr<detail::PlanarMaterialSourcePartition>
+detail::PlanarMaterialCutBuilder::prepareConformingSources(const PlanarMaterialCut& cut,
+    const assembly::IMeshAccess& mesh, std::vector<std::uint64_t>& rim_words)
+{
+    (void)validateLayoutCharts(cut, mesh);
+    const auto compact = cut.mapP1Displacement(mesh, [](const auto&) { return PlanarTriangleCoordinates{}; });
+    auto partition = std::make_shared<PlanarMaterialSourcePartition>();
+    // Count only owner incidences in local mesh numbering. A one-sided wet edge
+    // can meet another owner's partition even when no remote parent is visible.
+    std::map<EdgeNodes, unsigned> incidences;
+    std::vector<GlobalIndex> nodes;
+    if (mesh.parallelSize() > 1 && !compact.empty())
+        mesh.forEachOwnedCell([&](GlobalIndex cell) {
+            mesh.getCellNodes(cell, nodes);
+            if (nodes.size() != 3) throw std::invalid_argument("invalid planar material parent");
+            for (std::size_t i = 0; i < 3; ++i) ++incidences[std::minmax(nodes[i], nodes[(i + 1) % 3])];
+        });
+    for (const auto& r : cut.domain.volumeRegions()) {
+        if (!r.active() || r.side != Side::Negative || !mesh.isOwnedCell(r.parent_cell)) continue;
+        const auto& cell = cut.geometry_->cells.at(r.parent_cell);
+        mesh.getCellNodes(r.parent_cell, nodes);
+        ParentNodes ids{nodes.at(0), nodes.at(1), nodes.at(2)};
+        if (mesh.parallelSize() > 1) {
+            const auto numbered = chartVertices(mesh, ids);
+            if (numbered.global_mask != all_chart_vertices)
+                throw std::invalid_argument("distributed material source edges require global vertex identifiers");
+            ids = numbered.ids;
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto j = (i + 1) % 3;
+                if (!(cell.exterior_facets & (1u << i)) && incidences.at(std::minmax(nodes[i], nodes[j])) == 1)
+                    partition->rim.insert(std::minmax(ids[i], ids[j]));
+            }
+        }
+        partition->regions.emplace(r.stable_id, PlanarMaterialSourcePartition::Region{
+            mesh.getCellGlobalId(r.parent_cell), ids, exactTriangle(cell.physical_coordinates),
+            cell.physical_coordinates[0][2], {}, {}});
+    }
+    for (const auto& t : compact) {
+        auto& region = partition->regions.at(t.source_region);
+        auto xi = exactTriangle(t.source_coordinates);
+        auto departure = exactTriangle(t.departure), arrival = exactTriangle(t.arrival);
+        restoreChart(t, xi, departure, arrival);
+        region.knots.insert(region.knots.end(), xi.begin(), xi.end());
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto& a = xi[i];
+            const auto& b = xi[(i + 1) % 3];
+            // A lone vertex touching a different support contributes no face interval.
+            if (parentFacetMask(a) & parentFacetMask(b)) {
+                partition->faces.insert(region.nodes, a);
+                partition->faces.insert(region.nodes, b);
+            }
+        }
+        region.pieces.push_back({std::move(xi), t.interface_edges});
+    }
+    partition->faces.packRim(partition->rim, rim_words);
+    return partition;
+}
+
+std::vector<PlanarMaterialTriangle> detail::PlanarMaterialCutBuilder::conformingSources(
+    PlanarMaterialSourcePartition& partition, std::span<const std::uint64_t> rim_words)
+{
+    partition.faces.mergeRim(partition.rim, rim_words);
+    std::vector<PlanarMaterialTriangle> result;
+    for (auto& [id, region] : partition.regions) {
+        partition.faces.append(region.nodes, region.knots);
+        std::sort(region.knots.begin(), region.knots.end(), [](const Vertex& a, const Vertex& b) {
+            return std::tie(a.x, a.y) < std::tie(b.x, b.y);
+        });
+        region.knots.erase(std::unique(region.knots.begin(), region.knots.end()), region.knots.end());
+        LocalIndex simplex = 0;
+        const auto append = [&](const Triangle& xi, const std::array<std::uint64_t, 3>& tags) {
+            auto& t = result.emplace_back();
+            t.source_parent_global_id = region.parent;
+            t.source_region = id;
+            t.source_simplex = simplex++;
+            t.interface_edges = tags;
+            Triangle physical;
+            for (std::size_t i = 0; i < 3; ++i) {
+                physical[i] = affinePoint(region.physical, xi[i]);
+                t.source_coordinates[i] = referencePoint(xi[i]);
+                t.departure[i] = rounded(physical[i]);
+                t.departure[i][2] = region.elevation;
+            }
+            t.arrival = t.departure;
+            retainChart(t, xi, physical, &physical);
+        };
+        for (const auto& [vertices, tags] : region.pieces) {
+            std::vector<Segment> surface;
+            for (std::size_t i = 0; i < 3; ++i)
+                if (tags[i]) surface.push_back({vertices[i], vertices[(i + 1) % 3], tags[i]});
+            emitSourceTriangles(vertices, sourceEdges(vertices, surface, region.knots), append);
+        }
+    }
+    return result;
 }
 
 std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
