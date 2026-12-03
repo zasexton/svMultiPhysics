@@ -12,8 +12,10 @@ struct PlanarMaterialFlowRefit {
 };
 
 /// Correct one frozen stage in its solved receiving field. The demand knots
-/// refer to the supplied trial. A vertex update from that trial, if available,
-/// can be consumed. Every owner receives the same disposition.
+/// refer to the supplied trial and must agree across ranks. A vertex update
+/// from that same trial, when supplied on every rank, can be consumed.
+/// Updated carries the complete owner-local proposals. An exhausted group
+/// or an inadmissible correction returns Rejected on every rank.
 [[nodiscard]] PlanarMaterialFlowRefit refitPlanarMaterialFlowStage(
     std::span<const FE::interfaces::PlanarMaterialTriangle> trial, const FE::interfaces::PlanarMaterialCut& arriving,
     const FE::dofs::PlanarMaterialP1Layout& layout, const FE::assembly::IMeshAccess& mesh,

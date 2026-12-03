@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <set>
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 namespace {
@@ -312,7 +313,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 std::vector<Real> values;
                 if (refined_trial) {
                     refined_update = FE::systems::correctPlanarMaterialP1Trajectories(
-                        trial, *arriving, *stage.layout, mesh, field, stage_elapsed, comm);
+                        trial, *arriving, *stage.layout, mesh, field, stage_elapsed, comm,
+                        FE::systems::PlanarMaterialFoldDetail::SourceIds);
                 } else {
                     values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout,
                                                                        mesh, field, 2, comm);
@@ -519,36 +521,66 @@ PlanarMaterialFlowRefit refitPlanarMaterialFlowStage(std::span<const PlanarMater
         result.status = PlanarMaterialFlowRefit::Updated;
         return true;
     };
-    // A child can cross a different facet after its next solve. Fit
-    // only facets crossing a folded source and retry the same field
-    // on the same frozen map. Stop when no subdivision is possible.
-    const auto refit = [&](std::vector<std::uint64_t> knots) {
-        std::span<const PlanarMaterialTriangle> base = trial;
+    // Each restriction uses the same original charts, source IDs and solved
+    // field. A generated simplex number belongs only to its own subdivision.
+    const auto correctSubdivision = [&]() -> std::optional<FE::systems::PlanarMaterialP1Correction> {
         std::vector<PlanarMaterialTriangle> children;
-        while (!knots.empty()) {
-            const auto old_count = base.size();
-            prepareCollectively(comm, "subdivide the lagged material map", [&] {
-                children = FE::interfaces::refinePlanarMaterialTrajectories(base, knots);
-            });
-            if (!FE::systems::collectiveAnyTrue(children.size() > old_count, comm)) return false;
-            base = children;
-            const auto frozen = FE::systems::buildDistributedPlanarMaterialCut(
-                arriving.domain.request(), mesh, children, comm);
-            const auto frozen_layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
-            prepareCollectively(comm, "bind the lagged regional field after subdivision", [&] {
-                if (frozen_layout.canonicalVolumeWords() != layout.canonicalVolumeWords())
-                    throw std::logic_error("material subdivision changed regional field rows");
-            });
-            auto proposal = FE::systems::correctPlanarMaterialP1Trajectories(
-                children, frozen, frozen_layout, mesh, velocity, stage_elapsed, comm);
-            if (adopt(proposal)) return true;
-            knots = std::move(proposal.folded_facet_knots);
-        }
-        return false;
+        prepareCollectively(comm, "subdivide the frozen material map", [&] {
+            children = FE::interfaces::refinePlanarMaterialTrajectories(trial, demand);
+        });
+        if (!FE::systems::collectiveAnyTrue(children.size() > trial.size(), comm)) return std::nullopt;
+        const auto frozen = FE::systems::buildDistributedPlanarMaterialCut(arriving.domain.request(), mesh, children, comm);
+        const auto frozen_layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
+        prepareCollectively(comm, "bind the lagged regional field after subdivision", [&] {
+            if (frozen_layout.canonicalVolumeWords() != layout.canonicalVolumeWords())
+                throw std::logic_error("material subdivision changed regional field rows");
+        });
+        return FE::systems::correctPlanarMaterialP1Trajectories(children, frozen, frozen_layout, mesh, velocity,
+            stage_elapsed, comm, FE::systems::PlanarMaterialFoldDetail::SourceIds);
     };
-    if (!refit(std::move(demand)) && vertex_update &&
-        !adopt(*vertex_update) && !refit(std::move(vertex_update->folded_facet_knots)))
-        result.status = PlanarMaterialFlowRefit::Rejected;
+
+    try {
+        std::optional<FE::systems::PlanarMaterialP1Correction> proposal;
+        if (!demand.empty()) {
+            proposal = correctSubdivision();
+            if (proposal && adopt(*proposal)) return result;
+        }
+        if (!proposal || proposal->status != CorrectionStatus::Folded) {
+            if (!vertex_update)
+                return {proposal ? PlanarMaterialFlowRefit::Rejected : PlanarMaterialFlowRefit::Unchanged, {}};
+            if (adopt(*vertex_update)) return result;
+            proposal = std::move(*vertex_update);
+        }
+
+        using Group = std::pair<FE::GlobalIndex, std::uint64_t>;
+        std::set<Group> fitted;
+        while (proposal && proposal->status == CorrectionStatus::Folded) {
+            std::vector<FE::interfaces::PlanarMaterialSourceId> selected;
+            prepareCollectively(comm, "select original material groups with folded children", [&] {
+                std::set<Group> new_groups;
+                for (const auto& id : proposal->owned_folded_sources) {
+                    const Group group{id.parent, id.region};
+                    if (fitted.insert(group).second) new_groups.insert(group);
+                }
+                // All original roots of a parent belong to its source owner.
+                // Only newly selected roots need to reach the receiving owners.
+                if (new_groups.empty()) return;
+                for (const auto& root : trial)
+                    if (new_groups.contains({root.source_parent_global_id, root.source_region}))
+                        selected.push_back({root.source_parent_global_id, root.source_region, root.source_simplex});
+            });
+            const auto facets = FE::systems::gatherPlanarMaterialSourceFacets(arriving, selected, comm);
+            if (facets.empty()) break;
+            prepareCollectively(comm, "retain all selected original material facets", [&] {
+                demand.insert(demand.end(), facets.begin(), facets.end());
+            });
+            proposal = correctSubdivision();
+            if (proposal && adopt(*proposal)) return result;
+        }
+    } catch (const FE::interfaces::PlanarMaterialImageConflict&) {
+        // A frozen restriction must still cover an admissible regional partition.
+    }
+    result.status = PlanarMaterialFlowRefit::Rejected;
     return result;
 }
 

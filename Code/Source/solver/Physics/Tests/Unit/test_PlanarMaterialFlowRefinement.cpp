@@ -151,6 +151,15 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
     EXPECT_EQ(partial_rows.canonicalVolumeWords(), layout.canonicalVolumeWords());
     const auto initial = S::correctPlanarMaterialP1Trajectories(partial, partial_cut, partial_rows, mesh, field, 1, comm);
     ASSERT_EQ(initial.status, S::PlanarMaterialCorrectionStatus::Folded);
+    std::vector<I::PlanarMaterialSourceId> folds;
+    if (std::ranges::any_of(roots, [](const auto& r) { return r.source_region == 71; }))
+        folds.push_back({0, 71, 1});
+    EXPECT_EQ(initial.owned_folded_sources, folds);
+    const auto ids_only = S::correctPlanarMaterialP1Trajectories(partial, partial_cut, partial_rows, mesh, field, 1, comm,
+                                                                 S::PlanarMaterialFoldDetail::SourceIds);
+    EXPECT_EQ(ids_only.owned_folded_sources, folds);
+    EXPECT_TRUE(ids_only.folded_facet_knots.empty());
+
     // Only the original region with the folded sibling should conform to the
     // kink. The third sibling is broad enough to remain injective across it.
     const auto fitted = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, field, 1, demand, nullptr, comm);
@@ -176,7 +185,18 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
     const auto expected_layout = FE::dofs::buildPlanarMaterialP1Layout(expected_cut, mesh, comm);
     auto direct = S::correctPlanarMaterialP1Trajectories(expected, expected_cut, expected_layout, mesh, field, 1, comm);
     ASSERT_EQ(direct.status, S::PlanarMaterialCorrectionStatus::Ready);
-    EXPECT_EQ(build(direct.trajectories).trajectorySourceDigest(), accepted.trajectorySourceDigest());
+    for (std::size_t j = 0; j < std::min(fitted.trajectories.size(), direct.trajectories.size()); ++j) {
+        const auto& t = fitted.trajectories[j];
+        const auto& expected_chart = direct.trajectories[j];
+        EXPECT_EQ(t.source_parent_global_id, expected_chart.source_parent_global_id);
+        EXPECT_EQ(t.source_region, expected_chart.source_region);
+        EXPECT_EQ(t.source_simplex, expected_chart.source_simplex);
+        EXPECT_EQ(t.source_coordinates, expected_chart.source_coordinates);
+        EXPECT_EQ(t.departure, expected_chart.departure);
+        EXPECT_EQ(t.arrival, expected_chart.arrival);
+        EXPECT_EQ(t.interface_edges, expected_chart.interface_edges);
+        EXPECT_EQ(t.source_chart_words, expected_chart.source_chart_words);
+    }
 
     std::map<std::uint64_t, I::detail::PlanarRational> old_area, area;
     for (const auto& r : CutBuilder::ownedOverlapMeasures(frozen)) old_area[r.source.region] += r.arrival[0];
@@ -226,6 +246,7 @@ TEST(PlanarMaterialFlow, RejectsOverlappingCorrectedImagesWithoutASourceFold)
     }
     auto proposal = S::correctPlanarMaterialP1Trajectories(roots, frozen, layout, mesh, velocity, 1, {});
     ASSERT_EQ(proposal.status, S::PlanarMaterialCorrectionStatus::Ready);
+    ASSERT_TRUE(proposal.owned_folded_sources.empty());
     EXPECT_THROW((void)S::buildDistributedPlanarMaterialCut(request(), mesh, proposal.trajectories, {}),
                  I::PlanarMaterialImageConflict);
     const auto fit = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, velocity, 1, {}, &proposal, {});

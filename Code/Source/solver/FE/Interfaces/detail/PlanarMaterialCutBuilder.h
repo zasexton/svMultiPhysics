@@ -60,13 +60,7 @@ class PlanarMaterialWordDigest {
     std::uint64_t hash_{14695981039346656037ull};
 };
 
-struct PlanarMaterialSourceId {
-    GlobalIndex parent;
-    std::uint64_t region;
-    LocalIndex simplex;
-    auto operator<=>(const PlanarMaterialSourceId&) const = default;
-    [[nodiscard]] std::string description() const;
-};
+using interfaces::PlanarMaterialSourceId;
 
 inline PlanarMaterialSourceId sourceId(const PlanarMaterialTriangle& t)
 {
