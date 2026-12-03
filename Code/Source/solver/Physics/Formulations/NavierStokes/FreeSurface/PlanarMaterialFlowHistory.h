@@ -87,6 +87,8 @@ class PlanarMaterialFlowHistory
 
 /// Install the restored geometry and its restricted field maps before calling
 /// this collective. The receiving factory uses the prepared system's layout.
+/// Each native vector must have exactly one backend owner per global FE row
+/// and compatible assembly and halo participation on all ranks.
 [[nodiscard]] FE::timestepping::TimeHistory restorePlanarMaterialTimeHistory(
     const FE::systems::FESystem& system, const FE::backends::BackendFactory& factory,
     FE::FieldId velocity, FE::FieldId pressure, const FE::dofs::PlanarMaterialP1Layout& layout,

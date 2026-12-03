@@ -75,7 +75,11 @@ std::shared_ptr<Mesh> square(const systems::CollectiveCommunicator& comm, bool r
     for (index_t face = 0; face < static_cast<index_t>(base->n_faces()); ++face)
         if (base->face_cells(face)[1] == INVALID_INDEX)
             base->set_boundary_label(face, trace_label);
+#if FE_HAS_MPI
+    return create_mesh(std::move(base), MeshComm(comm.native()));
+#else
     return create_mesh(std::move(base));
+#endif
 }
 
 interfaces::CutInterfaceDomainRequest request(const assembly::IMeshAccess& mesh, std::uint64_t epoch)
@@ -811,6 +815,68 @@ TEST(PlanarMaterialFlowHistoryMPI, PacketRestoresAfterTheWetParentChangesOwner)
     const Layout unbound;
     EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p,
                                                         comm.rank() == 0 ? unbound : *to, restored_cut, words), std::exception);
+}
+
+void checkUnpreparedPacketReceiver(bool all_unprepared)
+{
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if (!initialized) GTEST_SKIP() << "two receiving ranks";
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD), one(MPI_COMM_SELF);
+    if (comm.size() != 2) GTEST_SKIP() << "two receiving ranks";
+    // Each rank can build the identical one-rank source packet independently.
+    Flow source(one);
+    const auto& source_mesh = dynamic_cast<const assembly::MeshAccess&>(source.system.meshAccess());
+    const auto initial = seedCut(source_mesh, one);
+    const auto from = source.restrictTo(initial, one);
+    const auto eigen = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto saved = ts::TimeHistory::allocate(*eigen, source.system.dofHandler().getNumDofs(), 3, true);
+    seedPacket(source, *from, saved, one);
+    const auto words = packPlanarMaterialTimeHistory(source.system, saved, source.u, source.p, *from, initial);
+    const auto geometry = systems::packPlanarMaterialCheckpoint(initial, source_mesh, one);
+
+    Flow target(comm);
+    const auto& mesh = dynamic_cast<const assembly::MeshAccess&>(target.system.meshAccess());
+    const auto cut = systems::restorePlanarMaterialCheckpoint(request(mesh, 1), mesh, geometry, comm);
+    const auto layout = target.restrictTo(cut, comm, dofs::DofNumberingStrategy::Interleaved);
+    const auto ready = distributedFactory(target, comm);
+    backends::BackendFactory::CreateOptions options;
+    options.dof_permutation = target.system.dofPermutation();
+    options.mpi_comm = comm.native();
+    const auto fresh = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+    const auto& receiver = all_unprepared || comm.rank() == 0 ? *fresh : *ready;
+    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, receiver, target.u, target.p, *layout, cut, words),
+                 std::exception);
+    auto restored = restorePlanarMaterialTimeHistory(target.system, *ready, target.u, target.p, *layout, cut, words);
+    checkPacket(target, *layout, restored, true, comm);
+    if (all_unprepared) {
+        // A legitimate backend can put every FE row on rank zero. Rank one
+        // still participates with its initialized matrix and empty ownership.
+        const GlobalIndex n = restored.u().size();
+        const GlobalIndex begin = comm.rank() == 0 ? 0 : n;
+        const GlobalIndex count = n - begin;
+        sparsity::DistributedSparsityPattern diagonal(begin, count, begin, count, n, n);
+        diagonal.setDofIndexing(sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved);
+        for (GlobalIndex row = begin; row < n; ++row)
+            diagonal.addEntry(row, row);
+        diagonal.finalize();
+        options.dof_permutation.reset();
+        const auto sparse = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+        (void)sparse->createMatrix(diagonal);
+        auto sparse_history = restorePlanarMaterialTimeHistory(target.system, *sparse, target.u, target.p, *layout, cut, words);
+        EXPECT_EQ(sparse_history.u().ownedGlobalRows().size(), static_cast<std::size_t>(count));
+        checkPacket(target, *layout, sparse_history, true, comm);
+    }
+}
+
+TEST(PlanarMaterialFlowHistoryMPI, PacketRejectsAnUnpreparedReceiverOnOneRank)
+{
+    checkUnpreparedPacketReceiver(false);
+}
+
+TEST(PlanarMaterialFlowHistoryMPI, PacketRejectsUnpreparedReceiversOnEveryRank)
+{
+    checkUnpreparedPacketReceiver(true);
 }
 
 TEST(PlanarMaterialFlowHistoryMPI, CarriesNativeCoefficientsToAnotherCellOwnerAndRejectsInvalidData)

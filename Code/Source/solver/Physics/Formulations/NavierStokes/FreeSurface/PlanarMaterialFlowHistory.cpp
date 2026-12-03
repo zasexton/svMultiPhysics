@@ -464,6 +464,51 @@ void forEachHistorySlot(History& history, Visit&& visit)
     if (history.hasUDotState()) visit(history.uDot());
     if (history.hasUDDotState()) visit(history.uDDot());
 }
+
+void requireReceivingHistoryLayout(timestepping::TimeHistory& history, std::size_t size,
+                                   const systems::CollectiveCommunicator& comm)
+{
+    Words local_rows, communication;
+    collectivelyPrepare(comm, "check receiving native flow vector layouts", [&] {
+        const auto& current = std::as_const(history).u();
+        const auto owned = current.ownedGlobalRows();
+        const auto local_size = current.localSpan().size();
+        local_rows.reserve(owned.size());
+        for (const auto row : owned) {
+            if (row < 0 || static_cast<std::uint64_t>(row) >= size ||
+                (!local_rows.empty() && static_cast<std::uint64_t>(row) <= local_rows.back()))
+                throw std::invalid_argument("native flow restart requires ordered, unique, in-range owned rows");
+            local_rows.push_back(static_cast<std::uint64_t>(row));
+        }
+        // Native time stepping copies local entries between slots on the same layout.
+        forEachHistorySlot(history, [&](auto& vector) {
+            if (vector.size() != static_cast<GlobalIndex>(size) || std::as_const(vector).localSpan().size() != local_size ||
+                (&vector != &current && vector.ownedGlobalRows() != owned))
+                throw std::invalid_argument("native flow restart vectors have incompatible local layouts");
+            const bool has_view = static_cast<bool>(vector.createAssemblyView());
+            if (!has_view && local_size != size)
+                throw std::invalid_argument("native flow restart requires a receiving assembly view or a complete local span");
+            communication.push_back(static_cast<std::uint64_t>(vector.backendKind()));
+            communication.push_back(has_view);
+            communication.push_back(vector.ghostUpdateRequiresCollectiveParticipation());
+        });
+    });
+    // Assembly finalization and halo exchanges must have matching participants,
+    // including ranks whose backend owns no rows.
+    if (!systems::collectiveCanonicalWordsAgree(communication, comm, "receiving native flow vector communication"))
+        throw std::invalid_argument("native flow restart vectors disagree on backend communication");
+    if (systems::collectiveSumSize(local_rows.size(), comm) != size)
+        throw std::invalid_argument("native flow restart requires exactly one backend owner for every FE row");
+    const auto owners = systems::collectiveGatherWords(local_rows, comm, "receiving native flow vector ownership");
+    collectivelyPrepare(comm, "check receiving native flow row coverage", [&] {
+        std::vector<bool> seen(size);
+        for (const auto row : owners) {
+            if (seen[row])
+                throw std::invalid_argument("native flow restart FE row has multiple backend owners");
+            seen[row] = true;
+        }
+    });
+}
 } // namespace
 
 struct PlanarMaterialFlowHistory::Data {
@@ -756,6 +801,10 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
             throw std::invalid_argument("invalid native flow restart version or checksum");
         requireReceivingCommunicator(factory, comm);
     });
+    const auto [first_backend, last_backend] =
+        systems::collectiveMinMaxUint64(static_cast<std::uint64_t>(factory.backendKind()), comm);
+    if (first_backend != last_backend)
+        throw std::invalid_argument("native flow restart factories use different backends across ranks");
     const auto packet = packetLayout(system, velocity, pressure, layout, cut, comm);
     int step{};
     bool rates{};
@@ -799,6 +848,7 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
         history.setPrevDt(previous);
         history.setDtHistory(intervals);
     });
+    requireReceivingHistoryLayout(history, packet.rows.size(), comm);
     forEachHistorySlot(history, [&](auto& vector) {
         for (std::size_t i = 0; i < packet.rows.size(); ++i)
             values[packet.rows[i]] = std::bit_cast<Real>(payload[i]);
