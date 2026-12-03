@@ -344,8 +344,7 @@ std::vector<std::uint64_t> packPlanarMaterialCheckpoint(const interfaces::Planar
         if (req.mesh_geometry_revision != mesh.geometryRevision() || req.mesh_topology_revision != mesh.topologyRevision() ||
             req.ownership_revision != mesh.ownershipRevision())
             throw std::invalid_argument("a material checkpoint requires its current receiving mesh");
-        (void)Builder::validateLayoutCharts(cut, mesh);
-        owned = Builder::ownedTrajectoryWords(cut);
+        owned = Builder::ownedTrajectoryWords(cut, mesh);
     });
     const auto gathered = collectiveGatherWords(owned, comm, "gather material checkpoint trajectories");
     std::vector<std::uint64_t> result;
@@ -360,7 +359,10 @@ std::vector<std::uint64_t> packPlanarMaterialCheckpoint(const interfaces::Planar
                 throw std::invalid_argument("duplicate material checkpoint trajectory");
         }
         const auto& req = cut.domain.request();
-        result = {checkpoint_magic, background, checkpointDomain(req), req.source.layout_revision,
+        // A native field's numbering epoch belongs to its current DOF handler.
+        // Its carried geometry and physical source revision survive a renumbering.
+        const auto layout = req.source.kind == interfaces::CutInterfaceSourceKind::Field ? 0 : req.source.layout_revision;
+        result = {checkpoint_magic, background, checkpointDomain(req), layout,
                   req.source.value_revision, cut.trajectorySourceDigest(), ordered.size()};
         for (const auto& [id, record] : ordered)
             result.insert(result.end(), record.begin(), record.end());
@@ -382,7 +384,8 @@ interfaces::PlanarMaterialCut restorePlanarMaterialCheckpoint(interfaces::CutInt
         if (words.size() < 8 || words[0] != checkpoint_magic || words[1] != background ||
             words[2] != checkpointDomain(request) || words.back() != wordDigest(words.first(words.size() - 1)))
             throw std::invalid_argument("material checkpoint is corrupt or belongs to a different mesh or domain");
-        request.source.layout_revision = words[3];
+        if (request.source.kind != interfaces::CutInterfaceSourceKind::Field)
+            request.source.layout_revision = words[3];
         request.source.value_revision = words[4];
         request.mesh_geometry_revision = request.mesh_topology_revision = request.ownership_revision = 0;
         std::set<GlobalIndex> parents;
