@@ -337,6 +337,62 @@ std::span<const GlobalIndex> EntityDofMap::getSpan(const std::vector<GlobalIndex
     return {data.data() + start, end - start};
 }
 
+// =============================================================================
+// Persistent identity of edge and face entities
+// =============================================================================
+
+void EntityDofMap::setEdgeFrame(GlobalIndex edge_id, GlobalIndex first_gid, GlobalIndex second_gid) {
+    FE_CHECK_ARG(edge_id >= 0, "EntityDofMap::setEdgeFrame: negative edge id");
+    const auto slot = 2u * static_cast<std::size_t>(edge_id);
+    if (edge_frames_.size() < slot + 2u) {
+        edge_frames_.resize(slot + 2u, GlobalIndex{-1});
+    }
+    edge_frames_[slot] = first_gid;
+    edge_frames_[slot + 1u] = second_gid;
+}
+
+void EntityDofMap::setFaceFrame(GlobalIndex face_id, std::span<const GlobalIndex> vertex_gids) {
+    FE_CHECK_ARG(face_id >= 0, "EntityDofMap::setFaceFrame: negative face id");
+    const auto id = static_cast<std::size_t>(face_id);
+    if (face_frame_offsets_.empty()) {
+        face_frame_offsets_.push_back(0);
+    }
+    FE_CHECK_ARG(id + 1u >= face_frame_offsets_.size(),
+                 "EntityDofMap::setFaceFrame: faces must be recorded in increasing id order");
+    while (face_frame_offsets_.size() < id + 1u) {
+        face_frame_offsets_.push_back(face_frame_offsets_.back());
+    }
+    face_frame_data_.insert(face_frame_data_.end(), vertex_gids.begin(), vertex_gids.end());
+    face_frame_offsets_.push_back(static_cast<GlobalIndex>(face_frame_data_.size()));
+}
+
+std::span<const GlobalIndex> EntityDofMap::edgeFrame(GlobalIndex edge_id) const {
+    if (edge_id < 0) {
+        return {};
+    }
+    const auto slot = 2u * static_cast<std::size_t>(edge_id);
+    if (slot + 2u > edge_frames_.size() || edge_frames_[slot] < 0) {
+        return {};
+    }
+    return {edge_frames_.data() + slot, 2u};
+}
+
+std::span<const GlobalIndex> EntityDofMap::faceFrame(GlobalIndex face_id) const {
+    return getSpan(face_frame_offsets_, face_frame_data_, face_id);
+}
+
+std::size_t EntityDofMap::entityFrameBytes() const noexcept {
+    return sizeof(GlobalIndex) * (edge_frames_.size() + face_frame_offsets_.size() + face_frame_data_.size());
+}
+
+void EntityDofMap::adoptEntityFrames(EntityDofMap& other) noexcept {
+    edge_frames_ = std::move(other.edge_frames_);
+    face_frame_offsets_ = std::move(other.face_frame_offsets_);
+    face_frame_data_ = std::move(other.face_frame_data_);
+    edge_frames_oriented_ = other.edge_frames_oriented_;
+    face_frames_oriented_ = other.face_frames_oriented_;
+}
+
 } // namespace dofs
 } // namespace FE
 } // namespace svmp

@@ -2209,6 +2209,21 @@ public:
     [[nodiscard]] const FieldRecord& fieldRecord(FieldId field) const;
     [[nodiscard]] const dofs::DofHandler& fieldDofHandler(FieldId field) const;
     [[nodiscard]] GlobalIndex fieldDofOffset(FieldId field) const;
+    /**
+     * @brief Partition-independent identity of a local vertex or cell.
+     *
+     * The global id the DOF distribution used for it: the native mesh's ids,
+     * else those of the setup's topology override, else the local index (a
+     * topology built from meshAccess()). See persistentIdSource().
+     */
+    [[nodiscard]] GlobalIndex persistentVertexId(GlobalIndex vertex) const;
+    [[nodiscard]] GlobalIndex persistentCellId(GlobalIndex cell) const;
+    /// "mesh", "topology_override" or "local".
+    [[nodiscard]] std::string_view persistentIdSource() const noexcept;
+    /// True when a material-state provider keeps per-point state across steps.
+    [[nodiscard]] bool hasMaterialStateProvider() const noexcept { return material_state_provider_ != nullptr; }
+    /// True when global kernels keep per-cell or per-face state across steps.
+    [[nodiscard]] bool hasGlobalKernelState() const noexcept { return global_kernel_state_provider_ != nullptr; }
     [[nodiscard]] const dofs::FieldDofMap& fieldMap() const noexcept { return field_map_; }
     [[nodiscard]] const dofs::BlockDofMap* blockMap() const noexcept { return block_map_.get(); }
     [[nodiscard]] const constraints::AffineConstraints& constraints() const noexcept { return affine_constraints_; }

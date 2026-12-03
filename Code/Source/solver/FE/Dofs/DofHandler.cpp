@@ -4591,6 +4591,56 @@ void DofHandler::distributeDofsCore(const MeshTopologyView& topology,
         }
     }
 
+    // Persistent identity of the edges and faces that carry DOFs: their vertex
+    // gids in the frame of each entity's DOF list (the edge and face topology,
+    // possibly derived above, is not kept). Field-state records key these
+    // entities by it. Only layouts with edge or face DOFs record anything; the
+    // DOFs and their numbering are untouched.
+    if (entity_dof_map_ && layout.is_continuous && (layout.dofs_per_edge > 0 || layout.has_face_dofs())) {
+        auto gid_of = [&](GlobalIndex v) -> GlobalIndex {
+            const auto vv = static_cast<std::size_t>(v);
+            return (vv < topo->vertex_gids.size() && topo->vertex_gids[vv] >= 0)
+                       ? static_cast<GlobalIndex>(topo->vertex_gids[vv])
+                       : v;
+        };
+        // With canonical ordering an edge's DOF list runs from its lower-gid end
+        // (oriented moments are signed against the same direction).
+        const bool edges_oriented = options.use_canonical_ordering;
+        if (layout.dofs_per_edge > 0) {
+            for (GlobalIndex e = 0; e < topo->n_edges; ++e) {
+                if (entity_dof_map_->getEdgeDofs(e).empty()) {
+                    continue;
+                }
+                const auto [a, b] = topo->getEdgeVertices(e);
+                if (a < 0 || b < 0) {
+                    continue;
+                }
+                GlobalIndex first = gid_of(a);
+                GlobalIndex second = gid_of(b);
+                if (edges_oriented && second < first) {
+                    std::swap(first, second);
+                }
+                entity_dof_map_->setEdgeFrame(e, first, second);
+            }
+        }
+        if (layout.has_face_dofs()) {
+            std::vector<GlobalIndex> face_gids;
+            for (GlobalIndex f = 0; f < topo->n_faces; ++f) {
+                if (entity_dof_map_->getFaceDofs(f).empty()) {
+                    continue;
+                }
+                const auto face_vertices = topo->getFaceVertices(f);
+                face_gids.clear();
+                for (const auto v : face_vertices) {
+                    face_gids.push_back(gid_of(static_cast<GlobalIndex>(v)));
+                }
+                entity_dof_map_->setFaceFrame(f, face_gids);
+            }
+        }
+        entity_dof_map_->setEntityFramesOriented(edges_oriented,
+                                                 options.use_canonical_ordering && layout.tensor_face_dof_layout);
+    }
+
     // Optional: compute per-cell edge/face orientations for entity-oriented spaces.
     // This is independent of DOF numbering/renumbering and depends only on
     // canonical vertex ordering + reference element topology.
@@ -10142,6 +10192,7 @@ void DofHandler::renumberDofs(DofNumberingStrategy strategy, bool initial_compon
 
         new_map->buildReverseMapping();
         new_map->finalize();
+        new_map->adoptEntityFrames(*entity_dof_map_);
         entity_dof_map_ = std::move(new_map);
     };
 
@@ -11373,6 +11424,13 @@ void DofHandler::checkNotFinalized() const {
     if (finalized_ || alias_handler_ != nullptr) {
         throw FEException("DofHandler: operation not allowed after finalization");
     }
+}
+
+// Public form of the face-interior mode map used by the distribution above.
+std::vector<int> faceInteriorModeMap(ElementType face_type,
+                                     int poly_order,
+                                     const std::vector<int>& vertex_perm) {
+    return compute_scalar_face_interior_local_to_global(face_type, poly_order, vertex_perm);
 }
 
 } // namespace dofs

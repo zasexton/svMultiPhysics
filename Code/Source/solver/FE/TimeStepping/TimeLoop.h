@@ -186,6 +186,20 @@ struct TimeLoopOptions {
  * and decisions, but it cannot recover peers already blocked inside an
  * asymmetric user-callback collective.
  */
+/**
+ * @brief What the loop will do next, handed to TimeLoopCallbacks::on_step_completed.
+ *
+ * `next_dt` is the step size the next step will attempt before any adjustment
+ * to the final interval (the controller's decision, or TimeLoopOptions::dt for
+ * fixed steps); `next_order` the next variable order (0 when the scheme has
+ * none); `step_index` the accepted step count of the history.
+ */
+struct StepResume {
+    double next_dt{0.0};
+    int next_order{0};
+    int step_index{0};
+};
+
 struct TimeLoopCallbacks {
     std::function<void(const TimeHistory&)> on_step_start{};
     /**
@@ -270,6 +284,16 @@ struct TimeLoopCallbacks {
     std::function<std::optional<StepRejectReason>(
         TimeHistory&, const NewtonReport&)>
         on_step_candidate_ready{};
+    /**
+     * @brief Observe a fully accepted step (the checkpoint point).
+     *
+     * Runs once per accepted step, after @ref on_step_accepted and after the
+     * loop's final projection of the accepted state, with the history exactly
+     * as the next step will start from it and the loop's next step size and
+     * order. A checkpoint written here (TimeHistoryCheckpoint.h) restarts the
+     * run exactly. Every rank must install it (it is usually collective).
+     */
+    std::function<void(const TimeHistory&, const StepResume&)> on_step_completed{};
 };
 
 struct TimeLoopReport {

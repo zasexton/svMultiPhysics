@@ -15845,6 +15845,59 @@ GlobalIndex FESystem::fieldDofOffset(FieldId field) const
     return field_dof_offsets_[idx];
 }
 
+namespace {
+// The id at @p index of a gid table, or the index itself when the table has no valid id there.
+template <typename Ids>
+[[nodiscard]] GlobalIndex persistentIdFrom(const Ids& ids, GlobalIndex index)
+{
+    const auto i = static_cast<std::size_t>(index);
+    if (index >= 0 && i < ids.size() && ids[i] >= 0) {
+        return static_cast<GlobalIndex>(ids[i]);
+    }
+    return index;
+}
+} // namespace
+
+// The same sources, in the same order, as the field DOF distribution in setup().
+GlobalIndex FESystem::persistentVertexId(GlobalIndex vertex) const
+{
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    if (mesh_) {
+        return persistentIdFrom(mesh_->local_mesh().vertex_gids(), vertex);
+    }
+#endif
+    if (last_setup_inputs_.topology_override.has_value()) {
+        return persistentIdFrom(last_setup_inputs_.topology_override->vertex_gids, vertex);
+    }
+    return vertex;
+}
+
+GlobalIndex FESystem::persistentCellId(GlobalIndex cell) const
+{
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    if (mesh_) {
+        return persistentIdFrom(mesh_->local_mesh().cell_gids(), cell);
+    }
+#endif
+    if (last_setup_inputs_.topology_override.has_value()) {
+        return persistentIdFrom(last_setup_inputs_.topology_override->cell_gids, cell);
+    }
+    return cell;
+}
+
+std::string_view FESystem::persistentIdSource() const noexcept
+{
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    if (mesh_) {
+        return "mesh";
+    }
+#endif
+    if (last_setup_inputs_.topology_override.has_value()) {
+        return "topology_override";
+    }
+    return "local";
+}
+
 bool FESystem::operatorMatrixStateIndependent(const OperatorTag& op) const
 {
     requireSetup();

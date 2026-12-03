@@ -11,7 +11,9 @@
 #include "TimeStepping/NewtonSolver.h"
 
 #include <cstdint>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace svmp {
 namespace FE {
@@ -77,6 +79,21 @@ public:
 
     [[nodiscard]] virtual StepDecision onRejected(const StepAttemptInfo& info,
                                                   StepRejectReason reason) = 0;
+
+    /**
+     * @brief Checkpoint support (TimeHistoryCheckpoint.h).
+     *
+     * checkpointSignature() describes the policy (a restart is refused when it
+     * differs); checkpointState() is the state that later decisions depend on.
+     * restoreCheckpointState() resumes from them before the restarted loop
+     * starts; @p next_order is the order the loop was about to use (0 when the
+     * scheme has none). The default signature is empty, which a checkpoint
+     * refuses: a controller must describe itself (and its state, when it keeps
+     * any) to be checkpointed. The default restore refuses a non-empty state.
+     */
+    [[nodiscard]] virtual std::string checkpointSignature() const { return {}; }
+    [[nodiscard]] virtual std::vector<double> checkpointState() const { return {}; }
+    virtual void restoreCheckpointState(std::span<const double> state, int next_order);
 };
 
 struct SimpleStepControllerOptions {
@@ -109,6 +126,8 @@ public:
 
     [[nodiscard]] StepDecision onRejected(const StepAttemptInfo& info,
                                           StepRejectReason reason) override;
+
+    [[nodiscard]] std::string checkpointSignature() const override;
 
 private:
     [[nodiscard]] double clamp(double dt) const noexcept;

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <string>
 
 namespace svmp {
@@ -124,6 +125,31 @@ StepDecision SimpleStepController::onRejected(const StepAttemptInfo& info, StepR
         }
     }
     return d;
+}
+
+namespace {
+std::string exactNumber(double value)
+{
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%a", value);
+    return buffer;
+}
+} // namespace
+
+void StepController::restoreCheckpointState(std::span<const double> state, int /*next_order*/)
+{
+    FE_THROW_IF(!state.empty(), InvalidArgumentException,
+                "StepController: this step controller keeps no checkpoint state but the checkpoint carries " +
+                    std::to_string(state.size()) + " values");
+}
+
+std::string SimpleStepController::checkpointSignature() const
+{
+    return "SimpleStepController(min_dt=" + exactNumber(options_.min_dt) + ",max_dt=" + exactNumber(options_.max_dt) +
+           ",max_retries=" + std::to_string(options_.max_retries) +
+           ",decrease_factor=" + exactNumber(options_.decrease_factor) +
+           ",increase_factor=" + exactNumber(options_.increase_factor) +
+           ",target_newton_iterations=" + std::to_string(options_.target_newton_iterations) + ")";
 }
 
 } // namespace timestepping

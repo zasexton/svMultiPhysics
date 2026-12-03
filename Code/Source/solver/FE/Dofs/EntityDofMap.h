@@ -274,6 +274,41 @@ public:
     [[nodiscard]] bool isFinalized() const noexcept { return finalized_; }
     [[nodiscard]] bool hasReverseMapping() const noexcept { return has_reverse_map_; }
 
+    // =========================================================================
+    // Persistent identity of edge and face entities
+    // =========================================================================
+
+    /**
+     * @brief Record the vertex global ids of an edge or face that carries DOFs.
+     *
+     * The ids are stored in the frame of the entity's DOF list: for an edge the
+     * end whose interior DOFs come first, for a face the vertex order the DOF
+     * list was laid out against. DofHandler records them at distribution, only
+     * for layouts with edge or face DOFs, because the edge and face topology it
+     * distributed over is not kept; they key the entity in partition-independent
+     * field-state records. setEntityFramesOriented() tells whether a list with
+     * several modes per component has one meaning shared by every cell (the
+     * canonical orientation of the distribution).
+     */
+    void setEdgeFrame(GlobalIndex edge_id, GlobalIndex first_gid, GlobalIndex second_gid);
+    void setFaceFrame(GlobalIndex face_id, std::span<const GlobalIndex> vertex_gids);
+    void setEntityFramesOriented(bool edges_oriented, bool faces_oriented) noexcept
+    {
+        edge_frames_oriented_ = edges_oriented;
+        face_frames_oriented_ = faces_oriented;
+    }
+
+    /// Vertex gids of an edge or face in its DOF-list frame; empty when not recorded.
+    [[nodiscard]] std::span<const GlobalIndex> edgeFrame(GlobalIndex edge_id) const;
+    [[nodiscard]] std::span<const GlobalIndex> faceFrame(GlobalIndex face_id) const;
+    [[nodiscard]] bool edgeFramesOriented() const noexcept { return edge_frames_oriented_; }
+    [[nodiscard]] bool faceFramesOriented() const noexcept { return face_frames_oriented_; }
+    /// Bytes held by the recorded edge and face frames.
+    [[nodiscard]] std::size_t entityFrameBytes() const noexcept;
+
+    /// Take over the frames of @p other (same entities, e.g. after renumbering the DOFs).
+    void adoptEntityFrames(EntityDofMap& other) noexcept;
+
 private:
     // Helper to get span from CSR storage
     std::span<const GlobalIndex> getSpan(const std::vector<GlobalIndex>& offsets,
@@ -305,7 +340,28 @@ private:
     // State
     bool finalized_{false};
     bool has_reverse_map_{false};
+
+    // Persistent identity of edges and faces (see setEdgeFrame).
+    std::vector<GlobalIndex> edge_frames_{};          // 2 per edge, -1 when not recorded
+    std::vector<GlobalIndex> face_frame_offsets_{};   // CSR over faces
+    std::vector<GlobalIndex> face_frame_data_{};
+    bool edge_frames_oriented_{false};
+    bool face_frames_oriented_{false};
 };
+
+/**
+ * @brief Positions of the interior Lagrange modes of a face in another vertex frame.
+ *
+ * For a face of @p face_type (Triangle3 or Quad4) whose interior modes of
+ * degree @p poly_order are listed against a vertex order "global", and a view
+ * of the same face with vertex order "local" related by @p vertex_perm
+ * (global[i] = local[vertex_perm[i]], the OrientationManager convention),
+ * returns for each local interior mode the global interior mode at the same
+ * node. This is the map DofHandler uses to lay face DOFs into cells.
+ */
+[[nodiscard]] std::vector<int> faceInteriorModeMap(ElementType face_type,
+                                                   int poly_order,
+                                                   const std::vector<int>& vertex_perm);
 
 } // namespace dofs
 } // namespace FE
