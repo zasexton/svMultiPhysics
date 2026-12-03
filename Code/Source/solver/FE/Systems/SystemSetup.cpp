@@ -6728,6 +6728,14 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
             assembly_options.ghost_policy = assembly::GhostPolicy::ReverseScatter;
         }
     }
+    if (!cell_local_condensation_requests_.empty() && !ghost_policy_override.has_value()) {
+        // Cell-local condensation forms the Schur rows of each owned retained
+        // row from the complete blocks of every cell around it, ghost cells
+        // included: every rank computes its local cells and inserts its owned
+        // rows (the views keep the cell-local rows of ghost cells), so no
+        // contribution is routed to another rank after condensation.
+        assembly_options.ghost_policy = assembly::GhostPolicy::OwnedRowsOnly;
+    }
 
     assembly::SystemCharacteristics sys_chars{};
     sys_chars.num_fields = field_registry_.size();
@@ -9017,17 +9025,52 @@ void FESystem::buildCellLocalCondensations_()
                         options.use_coloring,
                     NotImplementedException, where + ": the condensed assembly runs on one assembly thread");
 
+        // The checks below read rank-local data: each is refused on every rank
+        // when it fails on any (no rank is left alone in a later collective).
+        const CollectiveCommunicator collective(dof_handler_.mpiComm());
+        auto any_rank = [collective](bool local) { return collectiveAnyTrue(local, collective); };
+        const auto refuseOnEveryRank = [&](const std::string& local_failure) {
+            if (any_rank(!local_failure.empty())) {
+                FE_THROW(NotImplementedException,
+                         local_failure.empty() ? where + ": refused on another rank" : local_failure);
+            }
+        };
+        int world_size = 1;
+#if FE_HAS_MPI
+        {
+            int mpi_initialized = 0;
+            MPI_Initialized(&mpi_initialized);
+            if (mpi_initialized) {
+                MPI_Comm_size(dof_handler_.mpiComm(), &world_size);
+            }
+        }
+#endif
+        const bool has_ghost_cells = meshAccess().numOwnedCells() != meshAccess().numCells();
+        refuseOnEveryRank(options.ghost_policy != assembly::GhostPolicy::OwnedRowsOnly && has_ghost_cells
+                              ? where + ": with ghost cells the condensed assembly needs the owned-rows traversal "
+                                        "(every rank computes its local cells; ghost policy OwnedRowsOnly)"
+                              : std::string{});
+        // Owned rows of every local cell: a rank without ghost cells would
+        // drop the rows its owned cells give to other ranks.
+        refuseOnEveryRank(world_size > 1 && !has_ghost_cells
+                              ? where + ": a distributed condensed assembly needs a layer of ghost cells on every "
+                                        "rank (each rank inserts only its owned rows of the cells it computes)"
+                              : std::string{});
+
         std::vector<std::pair<GlobalIndex, GlobalIndex>> ranges;
+        std::string constraint_failure;
         for (const auto f : fields) {
             const auto offset = field_dof_offsets_[static_cast<std::size_t>(f)];
             const auto count = field_dof_handlers_[static_cast<std::size_t>(f)].getNumDofs();
             ranges.emplace_back(offset, offset + count);
-            for (GlobalIndex dof = offset; dof < offset + count; ++dof) {
-                FE_THROW_IF(affine_constraints_.isConstrained(dof), NotImplementedException,
-                            where + ": a constraint holds DOF " + std::to_string(dof) + " of the cell-local field '" +
-                                field_name(f) + "'");
+            for (GlobalIndex dof = offset; dof < offset + count && constraint_failure.empty(); ++dof) {
+                if (affine_constraints_.isConstrained(dof)) {
+                    constraint_failure = where + ": a constraint holds DOF " + std::to_string(dof) +
+                                         " of the cell-local field '" + field_name(f) + "'";
+                }
             }
         }
+        refuseOnEveryRank(constraint_failure);
         const auto n_cells = meshAccess().numCells();
         std::vector<std::vector<GlobalIndex>> cell_dofs(static_cast<std::size_t>(n_cells));
         for (GlobalIndex cell = 0; cell < n_cells; ++cell) {
@@ -9050,8 +9093,16 @@ void FESystem::buildCellLocalCondensations_()
             }
             return dof_map->isOwnedDof(row);
         };
-        cell_local_condensations_[op] =
-            std::make_shared<CellLocalCondensation>(fields, std::move(ranges), cell_dofs, std::move(owns_row));
+        std::shared_ptr<CellLocalCondensation> condensation;
+        std::string construction_failure;
+        try {
+            condensation = std::make_shared<CellLocalCondensation>(fields, std::move(ranges), cell_dofs,
+                                                                   std::move(owns_row), any_rank);
+        } catch (const std::exception& e) {
+            construction_failure = e.what();
+        }
+        refuseOnEveryRank(construction_failure);
+        cell_local_condensations_[op] = std::move(condensation);
     }
 }
 

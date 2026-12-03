@@ -2201,7 +2201,13 @@ The Newton matrix keeps the system's layout: its retained rows hold
 `r_x - J_xz H^-1 r_z` (r_z read from the solver's residual, residual additions included) and
 `dz = H^-1 (r_z - J_zx dx)` is written into the correction before the line search, so
 iterates, decisions, histories and rates are those of the monolithic solve. H_K is
-LU-factored per cell. The capture is a `GlobalSystemView` decorator: the assembler computes
+LU-factored per cell. Only the numeric nonzeros drop: the matrix is allocated on the
+operator's monolithic pattern plus the cell Schur fill, so the stored pattern grows (Quad4
+32x32: 338,505 -> 346,825 entries) and the direct solve is currently slower than the
+monolithic one (Eigen SparseLU, Quad4 32x32, BDF2, 3 steps: linear solve 1.10 -> 1.66 s,
+Newton 1.67 -> 2.22 s); a pattern without the cell-local couplings, or an x-only linear
+system, is not built yet. A distributed condensed system needs a layer of ghost cells on
+every rank (refused otherwise). The capture is a `GlobalSystemView` decorator: the assembler computes
 every local cell and keeps the cell-local rows of ghost cells
 (`InsertionCapabilities::keeps_selected_unowned_rows`), so the Schur rows of owned retained
 rows see complete cell blocks without any global gather. Refused: face, interface,

@@ -91,10 +91,13 @@ public:
     /// the global indices of its cell-local DOFs; each DOF in exactly one cell.
     /// @p ranges: the global DOF range [begin, end) of each cell-local field.
     /// @p owns_row: whether this rank owns a global row (the assembler's rule).
+    /// @p any_rank: true on every rank when the argument is true on any rank
+    /// (collective; a singular cell block is then refused on every rank).
     CellLocalCondensation(std::vector<FieldId> fields,
                           std::vector<std::pair<GlobalIndex, GlobalIndex>> ranges,
                           const std::vector<std::vector<GlobalIndex>>& cell_dofs,
-                          std::function<bool(GlobalIndex)> owns_row);
+                          std::function<bool(GlobalIndex)> owns_row,
+                          std::function<bool(bool)> any_rank = {});
 
     [[nodiscard]] std::span<const FieldId> fields() const noexcept { return fields_; }
 
@@ -117,6 +120,7 @@ public:
 
     /// Factors each H_K and inserts the Schur rows and the unit z diagonal
     /// into @p matrix (still in its assembly phase).  After a matrix assembly.
+    /// Collective: a singular cell block on any rank is refused on every rank.
     void finishMatrix(assembly::GlobalSystemView& matrix);
 
     /// Ends the vector part of a condensed assembly.
@@ -189,6 +193,7 @@ private:
     std::vector<FieldId> fields_{};
     std::vector<std::pair<GlobalIndex, GlobalIndex>> ranges_{};
     std::function<bool(GlobalIndex)> owns_row_{};
+    std::function<bool(bool)> any_rank_{};
     std::vector<Record> records_{};
     std::unordered_map<GlobalIndex, Slot> slots_{};
     std::vector<GlobalIndex> owned_dofs_{};

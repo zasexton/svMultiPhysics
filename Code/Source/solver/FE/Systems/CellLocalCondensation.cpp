@@ -24,11 +24,16 @@ namespace systems {
 CellLocalCondensation::CellLocalCondensation(std::vector<FieldId> fields,
                                              std::vector<std::pair<GlobalIndex, GlobalIndex>> ranges,
                                              const std::vector<std::vector<GlobalIndex>>& cell_dofs,
-                                             std::function<bool(GlobalIndex)> owns_row)
+                                             std::function<bool(GlobalIndex)> owns_row,
+                                             std::function<bool(bool)> any_rank)
     : fields_(std::move(fields))
     , ranges_(std::move(ranges))
     , owns_row_(std::move(owns_row))
+    , any_rank_(std::move(any_rank))
 {
+    if (!any_rank_) {
+        any_rank_ = [](bool local) { return local; };
+    }
     FE_THROW_IF(!owns_row_, InvalidArgumentException, "CellLocalCondensation: no row ownership rule");
     for (std::size_t cell = 0; cell < cell_dofs.size(); ++cell) {
         const auto& dofs = cell_dofs[cell];
@@ -338,14 +343,35 @@ void CellLocalCondensation::finishMatrix(assembly::GlobalSystemView& matrix)
     statistics_.factored_cells = 0;
     statistics_.schur_entries = 0;
     std::vector<Real> schur;
+    // Factor every block first and refuse a singular one on every rank, so no
+    // rank leaves the collective sequence of the solve alone.
+    std::string failure;
     for (auto& rec : records_) {
         if (!rec.matrix_touched) {
-            FE_THROW_IF(rec.owned, InvalidStateException,
-                        "CellLocalCondensation: the owned cell-local DOFs " + std::to_string(rec.z.front()) +
-                            "... received no block in a condensed matrix assembly");
+            if (rec.owned && failure.empty()) {
+                failure = "CellLocalCondensation: the owned cell-local DOFs " + std::to_string(rec.z.front()) +
+                          "... received no block in a condensed matrix assembly";
+            }
             continue;
         }
-        factor(rec);
+        try {
+            factor(rec);
+        } catch (const std::exception& e) {
+            if (failure.empty()) {
+                failure = e.what();
+            }
+        }
+    }
+    if (any_rank_(!failure.empty())) {
+        FE_THROW(InvalidStateException, failure.empty()
+                                            ? std::string("CellLocalCondensation: a cell block on another rank is "
+                                                          "singular or missing")
+                                            : failure);
+    }
+    for (auto& rec : records_) {
+        if (!rec.matrix_touched) {
+            continue;
+        }
         ++statistics_.factored_cells;
         const auto n = rec.z.size();
         const auto n_c = rec.x_cols.size();
