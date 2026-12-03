@@ -136,7 +136,7 @@ struct NavierStokesInputView {
     // Equation element.
     std::string physical_model{"OnePhaseLiquidPrescribedExteriorPressure"};
     bool use_taylor_hood_type_basis{false};
-    // ResidualVMS (default) or ContinuousInteriorPenalty.
+    // ResidualVMS (default), ContinuousInteriorPenalty or DynamicASGS.
     std::string stabilization_method{"ResidualVMS"};
     // Equation and domain elements.
     bool enable_ale{false};

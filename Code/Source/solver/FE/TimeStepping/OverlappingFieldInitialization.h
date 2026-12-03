@@ -38,7 +38,8 @@
  *     the current state (a fixed-point iteration, not Newton on the
  *     projection's optimality system);
  *  2. split: the split rows are solved with the total held, M_z dy = 0
- *     (Newton; one step for a split linear in the state);
+ *     (Newton with step halving until the split residual decreases; one step
+ *     for a split linear in the state);
  *  3. rate and multiplier: the rate rows of the covering field and the
  *     differentiated constraint, M_z (0, G) + F_z(y, a) = 0, C_y (0, G) = 0,
  *     give the total rate G and the multiplier a;
@@ -67,7 +68,10 @@
  * The service checks numerically that the mass has the kernel, that the
  * constraint rows see only the total and that the split rows do not see the
  * multiplier, compares the derived rows with the installed operator at the
- * given state, and verifies its result on the installed operator itself.
+ * given state, and verifies its result on the installed operator itself:
+ * each defect within its tolerance relative to the terms that cancel in it,
+ * or, for data at rest (zero rates and a zero or balanced load, whose terms
+ * vanish themselves), at round-off of the operator applied to the data.
  * Installs on the operator after the declaration are detected and refused
  * here, at initialization.
  *
@@ -139,7 +143,9 @@ struct OverlapInitializationOptions {
     /// scale, the scale being the size of the rows' terms at the state (for
     /// the split, at least the initial |r|).
     Real newton_tolerance{1e-12};
-    int max_newton_iterations{10};
+    /// Newton iterations of the projection and of the split each.  The split
+    /// step is halved until its residual decreases (at most 10 halvings).
+    int max_newton_iterations{50};
     /// Refusal threshold of the structure checks (relative defects).
     Real structure_tolerance{1e-10};
     /// The returned data must meet every row of the installed operator to
@@ -183,6 +189,15 @@ struct OverlapInitializationReport {
     Real rate_split_defect{0.0};
     int projection_iterations{0};
     int split_iterations{0};
+    /// Round-off floors of the defects at the returned data: eps (|J| |y| +
+    /// |M| |psi|) for rows of the state, eps |J| (|psi| + (|J|/|M|) |y|) for
+    /// rows applied to the rate, |J| and |M| the gains of the installed
+    /// spatial Jacobian and mass on a probe.  A defect passes when it is
+    /// within its tolerance relative to its terms, or when its absolute size
+    /// is at most 100 floors (data at rest, whose terms vanish themselves);
+    /// with a zero floor only a zero defect passes.
+    Real residual_roundoff{0.0};
+    Real rate_roundoff{0.0};
 
     Real state_change{0.0};                ///< |y0 - y~| / |y~|
     Real multiplier_change{0.0};           ///< |a0 - a~| (absolute)
