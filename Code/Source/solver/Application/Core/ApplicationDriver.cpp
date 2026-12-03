@@ -6786,10 +6786,17 @@ void write_pvd_collection(const VtkTimeSeriesCollection& pvd)
   out << "<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n";
   out << "  <Collection>\n";
 
-  out << std::setprecision(16) << std::fixed;
   for (const auto& e : pvd.entries) {
-    out << "    <DataSet timestep=\"" << e.time << "\" group=\"\" part=\"" << e.part
-        << "\" file=\"" << e.file << "\"/>\n";
+    std::ostringstream time;
+    time << std::setprecision(16) << std::fixed << e.time;
+    tinyxml2::XMLPrinter element(nullptr, true);
+    element.OpenElement("DataSet");
+    element.PushAttribute("timestep", time.str().c_str());
+    element.PushAttribute("group", "");
+    element.PushAttribute("part", e.part);
+    element.PushAttribute("file", e.file.c_str());
+    element.CloseElement();
+    out << "    " << element.CStr() << '\n';
   }
 
   out << "  </Collection>\n";
@@ -6907,6 +6914,11 @@ void ApplicationDriver::runWithParameters(const Parameters& params, RunMode mode
 
   SimulationBuilder builder(params);
   auto sim = builder.build();
+  const auto& general = params.general_simulation_parameters;
+  if (mode != RunMode::ResolveOnly && general.increment_in_saving_restart_files.value() > 0 &&
+      general.save_results_in_folder.defined() && sim.fe_system &&
+      sim.fe_system->findAttachment<svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>())
+    prepareMaterialRestartDirectory(general.save_results_in_folder.value(), comm);
   writeEffectiveConfigurationArtifact(sim, params, comm);
   if (mode == RunMode::ResolveOnly) {
     oopCout() << "[svMultiPhysics::Application] --resolve-only: the effective "
@@ -7709,7 +7721,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     sim.linear_solver = std::move(solvers.linear_solver);
     initial_wet_volume_by_key = restart->initial_wet_volume;
     if (pvd) {
-      const auto missing = restoreMaterialOutputCollection(*pvd, *restart, material_comm);
+      const auto missing = restoreMaterialOutputCollection(*pvd, *restart, restart_prefix, material_comm);
       if (missing)
         oopCout() << "[svMultiPhysics::Application] " << missing
                   << " previous VTK outputs are unavailable for the resumed PVD collection." << std::endl;

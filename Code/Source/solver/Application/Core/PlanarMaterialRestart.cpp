@@ -111,8 +111,9 @@ void validate(const PlanarMaterialRestart& s)
 
 fs::path relativeTo(const fs::path& absolute_path, const fs::path& directory)
 {
-    const auto relative = absolute_path.lexically_normal().lexically_relative(directory.lexically_normal());
-    return relative.empty() ? absolute_path : relative;
+    const auto target = fs::weakly_canonical(absolute_path);
+    const auto relative = target.lexically_relative(fs::weakly_canonical(directory));
+    return relative.empty() ? target : relative;
 }
 
 Words encode(const PlanarMaterialRestart& s, const fs::path& prefix)
@@ -139,7 +140,7 @@ Words encode(const PlanarMaterialRestart& s, const fs::path& prefix)
     return w;
 }
 
-PlanarMaterialRestart decode(View w, const fs::path& prefix)
+PlanarMaterialRestart decode(View w)
 {
     if (w.size() < 16 || w.back() != systems::planarMaterialWordDigest(w.first(w.size() - 1)))
         throw std::invalid_argument("corrupt or incomplete material restart file");
@@ -172,7 +173,7 @@ PlanarMaterialRestart decode(View w, const fs::path& prefix)
     }
     if (format == current_format) {
         const auto directory = takeString(w);
-        if (!directory.empty()) s.output_directory = (fs::absolute(prefix).parent_path() / directory).lexically_normal();
+        if (!directory.empty()) s.output_directory = fs::path(directory);
     }
     const auto outputs = take(w);
     for (std::uint64_t i = 0; i < outputs; ++i) {
@@ -351,6 +352,13 @@ BackgroundVertices backgroundVertices(const SimulationComponents& sim, FieldId p
 }
 } // namespace
 
+void prepareMaterialRestartDirectory(const fs::path& directory, const Comm& comm)
+{
+    collective(comm, "prepare material restart output directory", [&] {
+        if (comm.rank() == 0) createRestartDirectory(directory);
+    });
+}
+
 void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwrite,
                                const PlanarMaterialRestart& state, const Comm& comm)
 {
@@ -367,18 +375,19 @@ PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& pre
     });
     const auto words = systems::collectiveGatherWords(root, comm, "distribute accepted material restart");
     PlanarMaterialRestart state;
-    collective(comm, "decode accepted material restart", [&] { state = decode(words, prefix); });
+    collective(comm, "decode accepted material restart", [&] { state = decode(words); });
     return state;
 }
 
 std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection& collection, const PlanarMaterialRestart& state,
-                                           const Comm& comm)
+                                           const fs::path& prefix, const Comm& comm)
 {
     std::size_t missing = 0;
     collective(comm, "restore material output references", [&] {
         if (comm.rank() != 0) return;
         const auto destination = fs::absolute(collection.pvd_path).parent_path();
-        const auto origin = state.output_directory.value_or(destination);
+        const auto origin = state.output_directory
+            ? fs::canonical(prefix.string() + "_last.bin").parent_path() / *state.output_directory : destination;
         collection.entries.clear();
         for (auto entry : state.outputs) {
             auto source = origin / entry.file;

@@ -37,12 +37,14 @@ struct PlanarMaterialRestart {
 
 /// Collective reads and writes. Rank zero publishes complete files with the
 /// configured restart prefix and the usual _last.bin and numbered filenames.
+void prepareMaterialRestartDirectory(const std::filesystem::path&,
+    const svmp::FE::systems::CollectiveCommunicator&);
 void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwrite,
     const PlanarMaterialRestart&, const svmp::FE::systems::CollectiveCommunicator&);
 PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& prefix,
     const svmp::FE::systems::CollectiveCommunicator&);
 std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection&, const PlanarMaterialRestart&,
-    const svmp::FE::systems::CollectiveCommunicator&);
+    const std::filesystem::path& prefix, const svmp::FE::systems::CollectiveCommunicator&);
 
 /// Preserve both the prescribed P1 field and all vertex output components.
 std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponents&, svmp::FE::FieldId);

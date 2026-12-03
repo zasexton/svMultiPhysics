@@ -1805,12 +1805,15 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
   application::core::ApplicationDriver::run((temp/"solver.xml").string());
   };
   if (restart) {
-    ASSERT_NO_THROW(run(1, false, "results", "state"));
-    const auto initial_output = temp / "results";
+    const auto initial_output = temp / (driven ? "results" : "original&water");
+    const auto initial_xml_folder = driven ? "results" : "original&amp;water";
+    ASSERT_NO_THROW(run(1, false, initial_xml_folder, "state"));
     ASSERT_TRUE(fs::exists(initial_output / "state_last.bin"));
     ASSERT_TRUE(fs::exists(initial_output / "state_001.bin"));
     if (!driven) {
       if (root) {
+        fs::create_directories(temp / "new" / "output");
+        fs::create_directory_symlink(temp / "new" / "output", temp / "continued");
         fs::copy_file(initial_output / "state_last.bin", initial_output / "damaged_last.bin");
         std::fstream file(initial_output / "damaged_last.bin", std::ios::in | std::ios::out | std::ios::binary);
         char first{};
@@ -1820,7 +1823,7 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
         file.write(&first, 1);
       }
       try {
-        run(2, true, "results", "damaged");
+        run(2, true, initial_xml_folder, "damaged");
         FAIL() << "resumed from a corrupted material checkpoint";
       } catch (const std::exception& error) {
         EXPECT_NE(std::string_view(error.what()).find("corrupt or incomplete material restart file"),
@@ -1828,7 +1831,8 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
       }
     }
     const auto resumed_folder = driven ? "results" : "continued";
-    ASSERT_NO_THROW(run(2, true, resumed_folder, driven ? "state" : "../results/state"));
+    const auto input_prefix = driven ? std::string("state") : (temp / initial_xml_folder / "state").string();
+    ASSERT_NO_THROW(run(2, true, resumed_folder, input_prefix));
     ASSERT_TRUE(fs::exists(initial_output / "state_002.bin"));
     ASSERT_NO_THROW(run(2, false, "continuous", "reference"));
     if (!root) return;
