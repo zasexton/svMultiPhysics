@@ -2197,8 +2197,8 @@ system.setup(...);
 // cell-local correction; every other assembly of "op" stays monolithic.
 ```
 
-A formulation whose field is cell-local requests the condensation itself (the
-Navier-Stokes DynamicASGS subscale does); `system.keepCellLocalFieldsMonolithic("op")`
+A formulation whose field is cell-local requests the condensation itself (e.g. for a
+dynamic subscale); `system.keepCellLocalFieldsMonolithic("op")`
 before setup keeps the field in the monolithic Newton solve, the reference the condensed
 solve is checked against.
 
@@ -2215,21 +2215,25 @@ and ghost rows, so a backend layout serves both (Quad4 32x32: 92,873 entries aga
 for the capture). The time loop's own monolithic assemblies of the operator (start-up rate
 solve) use a matrix on the monolithic pattern. The capture is a `GlobalSystemView`
 decorator. A condensed assembly computes each cell once on its owner and gives that rank
-every row of the cell; the rank condenses the cell whole and sends the rows it does not own
-(kernel entries, Schur rows, cell-local unit diagonal and residual, right-hand-side shifts,
-recovered corrections) to their owners point to point, and fetches the cell-local residual
-of rows another rank owns, so a face-adjacent ghost layer (or none) suffices and no global
-gather is needed. Refused (the field is not cell-local): face, interface or cut-volume
-terms on the field, constraints on it, a field without its diagonal block, a DOF on two
-cells. Resolved to the monolithic Newton solve instead (one info line; the reason is
+every row of the cell; the rank condenses the cell whole and sends the retained rows it does
+not own (kernel entries, Schur rows, right-hand-side shifts) to their owners through
+communicator-wide all-to-all exchanges, so a face-adjacent ghost layer (or none) suffices
+and no global gather is needed. The rank that owns a cell must own its cell-local rows (the
+DOF handler gives the DOFs of a cell to its owner; a layout that splits them is refused).
+Refused (the field is not cell-local): face, interface or cut-volume terms on the field,
+constraints on it, a field without its diagonal block, a DOF on two cells. Resolved to the
+monolithic Newton solve instead (one info line; the reason is
 `FESystem::cellLocalCondensationFallback(op)`): what the system or the solver as configured
-keeps the condensed solve from: global kernels or fields, auxiliary state, threaded
-assembly (at setup, the same on every rank), and Newton solves with separate residual and
-Jacobian operators or scaled time-derivative increments (by the solver, before its matrix
-binds). Pseudo-transient continuation runs condensed: its diagonal shift goes to the
-retained rows of the reduced matrix and, through `CellLocalCondensation::shiftCellLocalDiagonal`,
-into the cell blocks before they are refactored (the dt-only Jacobian that gives its mass is
-assembled on the monolithic pattern), so the condensed correction is the monolithic PTC one.
+keeps the condensed solve from: global kernels or fields, auxiliary state, interface-face or
+cut-volume terms on any field (the owned-cell traversal would compute single-sided terms on
+ghost parent cells too), threaded assembly (at setup, the same on every rank), and Newton
+solves with separate residual and Jacobian operators or scaled time-derivative increments
+(by the solver, before its matrix binds). Pseudo-transient continuation runs condensed: its
+diagonal shift goes to the retained rows of the reduced matrix and, through
+`CellLocalCondensation::shiftCellLocalDiagonal`, into the cell blocks before they are
+refactored; the dt-only Jacobian that gives its mass is assembled condensed into the Newton
+matrix with the cell blocks captured as assembled (`setCaptureOnly`), and their row sums are
+added by `addCapturedRowSums`. The condensed correction is the monolithic PTC one.
 
 ---
 

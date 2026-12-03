@@ -2565,10 +2565,11 @@ public:
      * For a configuration the condensed solve cannot take (a structural
      * reason, not a field that is not cell-local): drops the condensation of
      * @p op, records @p reason (cellLocalCondensationFallback) and logs it
-     * once.  Setup resolves the reasons of the system (global or auxiliary
-     * unknowns, threaded assembly); a solver resolves its own (e.g.
-     * pseudo-transient continuation) before it binds its matrix.  Collective
-     * in effect: every rank must resolve the same way.
+     * once.  Setup resolves the reasons of the system (global kernels or
+     * fields, auxiliary state, interface-face or cut-volume terms, threaded
+     * assembly); a solver resolves its own (separate residual and Jacobian
+     * operators, scaled time-derivative increments) before it binds its
+     * matrix.  Collective in effect: every rank must resolve the same way.
      */
     void resolveCellLocalCondensationToMonolithic(const OperatorTag& op, std::string reason);
     /// Why a requested condensation of @p op resolved to the monolithic
