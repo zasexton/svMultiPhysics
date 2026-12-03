@@ -335,21 +335,67 @@ struct Interval {
     Rational first, last;
 };
 
+// Collinearity needs only the sign of the determinant. Retain the integer
+// numerator so the predicate can avoid reducing intermediate fractions.
+Integer differenceNumerator(const Rational& a, const Rational& b)
+{
+    return numerator(a) * denominator(b) - numerator(b) * denominator(a);
+}
+
+bool sameSupportingLine(const Vertex& a, const Vertex& b, const Vertex& c, const Vertex& d)
+{
+    if (a.x == b.x) return c.x == a.x && d.x == a.x;
+    if (a.y == b.y) return c.y == a.y && d.y == a.y;
+    if ((a == c && b == d) || (a == d && b == c)) return true;
+    // Cross-multiply (bx-ax)(py-ay) = (by-ay)(px-ax). The two
+    // denominators of the common origin cancel from both sides.
+    const Integer dx = differenceNumerator(b.x, a.x) * denominator(b.y);
+    const Integer dy = differenceNumerator(b.y, a.y) * denominator(b.x);
+    const auto on_line = [&](const Vertex& p) {
+        return dx * differenceNumerator(p.y, a.y) * denominator(p.x) ==
+               dy * differenceNumerator(p.x, a.x) * denominator(p.y);
+    };
+    return on_line(c) && on_line(d);
+}
+
+struct SharedEdgeSpan {
+    const Rational& from;
+    const Rational& to;
+    const Rational& first;
+    const Rational& last;
+    bool opposed;
+
+    Interval parameters() const
+    {
+        if (first == from && last == to) return {0, 1};
+        const Rational length = to - from;
+        const auto parameter = [&](const Rational& value) -> Rational {
+            if (value == from) return 0;
+            if (value == to) return 1;
+            return (value - from) / length;
+        };
+        return {parameter(first), parameter(last)};
+    }
+};
+
+std::optional<SharedEdgeSpan> sharedEdgeSpan(const Vertex& a, const Vertex& b,
+                                            const Vertex& c, const Vertex& d)
+{
+    const bool use_x = a.x != b.x;
+    const auto& from = use_x ? a.x : a.y;
+    const auto& to = use_x ? b.x : b.y;
+    const auto& start = use_x ? c.x : c.y;
+    const auto& end = use_x ? d.x : d.y;
+    const bool forward = from < to, other_forward = start < end;
+    const auto& lo = std::max(forward ? from : to, other_forward ? start : end);
+    const auto& hi = std::min(forward ? to : from, other_forward ? end : start);
+    if (!(lo < hi) || !sameSupportingLine(a, b, c, d)) return {};
+    return SharedEdgeSpan{from, to, forward ? lo : hi, forward ? hi : lo, forward != other_forward};
+}
+
 std::optional<Interval> sharedInterval(const Vertex& a, const Vertex& b, const Vertex& c, const Vertex& d)
 {
-    if (orient(a, b, c) != 0 || orient(a, b, d) != 0)
-        return {};
-    const bool use_x = a.x != b.x;
-    const auto coordinate = [&](const Vertex& v) -> Rational {
-        return use_x ? Rational((v.x - a.x) / (b.x - a.x)) : Rational((v.y - a.y) / (b.y - a.y));
-    };
-    auto lo = coordinate(c), hi = coordinate(d);
-    if (hi < lo)
-        std::swap(lo, hi);
-    lo = std::max(lo, Rational(0));
-    hi = std::min(hi, Rational(1));
-    if (lo < hi)
-        return Interval{lo, hi};
+    if (const auto span = sharedEdgeSpan(a, b, c, d)) return span->parameters();
     return {};
 }
 
@@ -357,7 +403,7 @@ bool connected(const Polygon& a, const Polygon& b)
 {
     for (std::size_t i = 0; i < a.size(); ++i) {
         for (std::size_t j = 0; j < b.size(); ++j) {
-            if (sharedInterval(a[i], a[(i + 1) % a.size()], b[j], b[(j + 1) % b.size()]))
+            if (sharedEdgeSpan(a[i], a[(i + 1) % a.size()], b[j], b[(j + 1) % b.size()]))
                 return true;
         }
     }
@@ -713,10 +759,8 @@ std::vector<Interval> exposedIntervals(const Vertex& a, const Vertex& b, const S
         for (std::size_t j = 0; j < 3; ++j) {
             const auto& c = q[j];
             const auto& d = q[(j + 1) % 3];
-            if ((b.x - a.x) * (d.x - c.x) + (b.y - a.y) * (d.y - c.y) >= 0)
-                continue;
-            if (auto span = sharedInterval(a, b, c, d))
-                covered.push_back(*span);
+            if (const auto span = sharedEdgeSpan(a, b, c, d); span && span->opposed)
+                covered.push_back(span->parameters());
         }
     }
     std::sort(covered.begin(), covered.end(), [](const auto& l, const auto& r) { return l.first < r.first; });
@@ -745,9 +789,9 @@ std::vector<Segment> exposedSegments(const Parent& parent, const std::vector<Pie
             bool exterior = false;
             for (std::size_t j = 0; j < 3; ++j) {
                 const auto next = (j + 1) % 3;
-                if (sharedInterval(a, b, piece.image_in_parent[j], piece.image_in_parent[next]))
+                if (sharedEdgeSpan(a, b, piece.image_in_parent[j], piece.image_in_parent[next]))
                     source_edge = piece.source->data.interface_edges[j];
-                if (parent.exterior[j] && sharedInterval(a, b, reference[j], reference[next]))
+                if (parent.exterior[j] && sharedEdgeSpan(a, b, reference[j], reference[next]))
                     exterior = true;
             }
             if (!source_edge)
