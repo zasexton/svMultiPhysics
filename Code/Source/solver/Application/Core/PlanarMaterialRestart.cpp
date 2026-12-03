@@ -12,6 +12,8 @@
 #include <array>
 #include <bit>
 #include <chrono>
+#include <charconv>
+#include <set>
 #include <cerrno>
 #include <cmath>
 #include <fstream>
@@ -20,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -41,7 +44,9 @@ using View = std::span<const std::uint64_t>;
 using Comm = systems::CollectiveCommunicator;
 constexpr std::uint64_t first_format = 0x53564d5046525331ull; // SVMPFRS1
 constexpr std::uint64_t lexical_format = 0x53564d5046525332ull; // SVMPFRS2
-constexpr std::uint64_t current_format = 0x53564d5046525333ull; // SVMPFRS3
+constexpr std::uint64_t physical_format = 0x53564d5046525333ull; // SVMPFRS3
+constexpr std::uint64_t policy_format = 0x53564d5046525334ull; // SVMPFRS4
+constexpr std::uint64_t budget_format = 0x53564d5046525335ull; // SVMPFRS5
 
 template <class F>
 void collective(const Comm& comm, const char* operation, F&& work)
@@ -92,6 +97,102 @@ std::string takeString(View& words)
     return result;
 }
 
+void appendBytes(Words& words, std::string_view bytes)
+{
+    words.push_back(bytes.size());
+    for (std::size_t offset = 0; offset < bytes.size(); offset += 8) {
+        std::uint64_t word{};
+        for (std::size_t j = 0; j < std::min<std::size_t>(8, bytes.size()-offset); ++j)
+            word |= static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[offset+j])) << (8*j);
+        words.push_back(word);
+    }
+}
+
+std::string takeBytes(View& words)
+{
+    const auto count = take(words);
+    const auto n = count / 8 + (count % 8 != 0);
+    if (n > words.size() || (count % 8 && (words[n-1] >> (8*(count%8))) != 0))
+        throw std::invalid_argument("invalid packed scalar history in material restart");
+    std::string bytes(static_cast<std::size_t>(count), '\0');
+    for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>((words[i/8] >> (8*(i%8))) & 255);
+    words = words.subspan(n);
+    return bytes;
+}
+
+std::string_view csvHeader(std::string_view bytes)
+{
+    const auto end = bytes.find('\n');
+    if (end == bytes.npos) throw std::invalid_argument("incomplete scalar history header");
+    auto header = bytes.substr(0, end);
+    if (header.ends_with('\r')) header.remove_suffix(1);
+    return header;
+}
+
+std::string_view csvField(std::string_view& row)
+{
+    const auto comma = row.find(',');
+    const auto value = row.substr(0, comma);
+    row = comma == row.npos ? std::string_view{} : row.substr(comma+1);
+    return value;
+}
+
+template<class T> T csvNumber(std::string_view text)
+{
+    if (text.empty()) throw std::invalid_argument("empty scalar history value");
+    T value{};
+    const auto [end, error] = std::from_chars(text.data(), text.data()+text.size(), value);
+    if (error != std::errc{} || end != text.data()+text.size())
+        throw std::invalid_argument("invalid number in scalar history");
+    return value;
+}
+
+struct AcceptedCsvPrefix {
+    std::size_t size, rows;
+    int last_step;
+};
+
+// Keep the original bytes. A live file can contain later steps from an abandoned branch.
+AcceptedCsvPrefix acceptedCsvPrefix(std::string_view bytes, int accepted_step, double accepted_time, bool archived)
+{
+    auto names = csvHeader(bytes);
+    if (names.ends_with(',') || csvField(names) != "step" || csvField(names) != "time")
+        throw std::invalid_argument("invalid scalar history header");
+    std::set<std::string_view> columns{"step", "time"};
+    while (!names.empty()) {
+        const auto name = csvField(names);
+        if (name.find_first_not_of(" \t") == name.npos || name.find_first_of("\"\r\n") != name.npos ||
+            name.find('\0') != name.npos || !columns.insert(name).second)
+            throw std::invalid_argument("invalid scalar history column");
+    }
+    std::size_t offset = bytes.find('\n')+1;
+    std::size_t rows = 0;
+    int last_step = 0;
+    double last_time = -std::numeric_limits<double>::infinity();
+    while (offset < bytes.size()) {
+        const auto end = bytes.find('\n', offset);
+        auto row = bytes.substr(offset, end == bytes.npos ? bytes.npos : end-offset);
+        if (row.ends_with('\r')) row.remove_suffix(1);
+        const auto count = static_cast<std::size_t>(std::count(row.begin(),row.end(),','))+1;
+        const auto step = csvNumber<int>(csvField(row));
+        if (!archived && step > accepted_step) break;
+        if (end == bytes.npos || count != columns.size())
+            throw std::invalid_argument("incomplete row or wrong scalar history schema");
+        const auto time = csvNumber<double>(csvField(row));
+        if (step <= last_step || step > accepted_step || !std::isfinite(time) || time <= last_time ||
+            (step == accepted_step ? time != accepted_time : time >= accepted_time))
+            throw std::invalid_argument("scalar history step or time disagrees with the material checkpoint");
+        for (std::size_t i=2; i<count; ++i) (void)csvNumber<double>(csvField(row));
+        last_step = step;
+        last_time = time;
+        ++rows;
+        offset = end+1;
+    }
+    if (archived && last_step != accepted_step)
+        throw std::invalid_argument("archived scalar history does not end at the material checkpoint");
+    return {offset, rows, last_step};
+}
+
 std::uint64_t bits(double value) { return std::bit_cast<std::uint64_t>(value); }
 double number(std::uint64_t value) { return std::bit_cast<double>(value); }
 
@@ -102,6 +203,19 @@ void validate(const PlanarMaterialRestart& s)
         !std::isfinite(s.density) || s.density <= 0 || s.geometry.empty() ||
         s.history.empty() || s.background.empty())
         throw std::invalid_argument("invalid accepted material restart state");
+    if (s.policy && (!(s.policy->nominal_dt > 0) || !std::isfinite(s.policy->nominal_dt) ||
+                     !std::isfinite(s.policy->accepted_time) || s.policy->controller.empty()))
+        throw std::invalid_argument("invalid material restart schedule");
+    if (s.policy && s.policy->budget_origin) {
+        const auto& origin = *s.policy->budget_origin;
+        if (origin.step < 0 || origin.step > s.accepted_step || !std::isfinite(origin.time) ||
+            (origin.step == s.accepted_step ? origin.time != s.policy->accepted_time : origin.time >= s.policy->accepted_time))
+            throw std::invalid_argument("invalid material restart step budget origin");
+    }
+    if (s.scalar_history) {
+        if (!s.policy) throw std::invalid_argument("scalar history requires a material restart schedule");
+        (void)acceptedCsvPrefix(*s.scalar_history, s.accepted_step, s.policy->accepted_time, true);
+    }
     for (const auto& [key, volume] : s.initial_wet_volume)
         if (key.empty() || !std::isfinite(volume) || volume < 0)
             throw std::invalid_argument("invalid initial wet volume in material restart");
@@ -120,7 +234,8 @@ fs::path relativeTo(const fs::path& absolute_path, const fs::path& directory)
 Words encode(const PlanarMaterialRestart& s, const fs::path& prefix)
 {
     validate(s);
-    Words w{current_format, s.scheme, bits(s.spectral_radius), bits(s.density), bits(s.map_elapsed), bits(s.next_dt),
+    const auto format = !s.policy ? physical_format : (s.policy->budget_origin ? budget_format : policy_format);
+    Words w{format, s.scheme, bits(s.spectral_radius), bits(s.density), bits(s.map_elapsed), bits(s.next_dt),
             static_cast<std::uint64_t>(s.accepted_step), s.maintenance_sequence, s.energy_sequence,
             s.energy_history_contiguous};
     for (const auto* block : {&s.geometry, &s.history, &s.background}) append(w, *block);
@@ -137,6 +252,17 @@ Words encode(const PlanarMaterialRestart& s, const fs::path& prefix)
         w.push_back(output.part);
         append(w, output.file);
     }
+    if (s.policy) {
+        w.push_back(bits(s.policy->nominal_dt));
+        w.push_back(bits(s.policy->accepted_time));
+        append(w, s.policy->controller);
+        w.push_back(s.scalar_history.has_value());
+        if (s.scalar_history) appendBytes(w, *s.scalar_history);
+        if (s.policy->budget_origin) {
+            w.push_back(static_cast<std::uint64_t>(s.policy->budget_origin->step));
+            w.push_back(bits(s.policy->budget_origin->time));
+        }
+    }
     w.push_back(systems::planarMaterialWordDigest(w));
     return w;
 }
@@ -147,7 +273,7 @@ PlanarMaterialRestart decode(View w)
         throw std::invalid_argument("corrupt or incomplete material restart file");
     w = w.first(w.size() - 1);
     const auto format = take(w);
-    if (format != first_format && format != lexical_format && format != current_format)
+    if (format < first_format || format > budget_format)
         throw std::invalid_argument("unrecognized material restart format");
     PlanarMaterialRestart s;
     s.scheme = take(w);
@@ -184,6 +310,17 @@ PlanarMaterialRestart decode(View w)
         const auto part = take(w);
         if (part > std::numeric_limits<unsigned>::max()) throw std::invalid_argument("invalid restart output part");
         s.outputs.push_back({time, takeString(w), static_cast<unsigned>(part)});
+    }
+    if (format >= policy_format) {
+        s.policy = PlanarMaterialRestartPolicy{number(take(w)), number(take(w)), takeString(w)};
+        const auto has_csv = take(w);
+        if (has_csv > 1) throw std::invalid_argument("invalid scalar history flag in material restart");
+        if (has_csv) s.scalar_history = takeBytes(w);
+        if (format == budget_format) {
+            const auto origin_step = take(w);
+            if (origin_step > step) throw std::invalid_argument("invalid material restart step budget origin");
+            s.policy->budget_origin = PlanarMaterialScheduleOrigin{static_cast<int>(origin_step), number(take(w))};
+        }
     }
     if (!w.empty()) throw std::invalid_argument("trailing data in material restart file");
     validate(s);
@@ -264,20 +401,48 @@ void createRestartDirectory(const fs::path& directory)
 #endif
 }
 
+struct StagingDirectory {
+    fs::path path;
+    explicit StagingDirectory(const fs::path& target)
+    {
+        createRestartDirectory(target.parent_path());
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        for (std::size_t i = 0; ; ++i) {
+            path = target.string() + ".tmp-" + std::to_string(stamp) + "-" + std::to_string(i);
+            if (fs::create_directory(path)) break;
+        }
+    }
+    ~StagingDirectory() { std::error_code ignored; fs::remove_all(path, ignored); }
+};
+
+std::string readCsv(const fs::path& path)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    input.exceptions(std::ios::badbit | std::ios::failbit);
+    const std::streamoff size = input.tellg();
+    if (size < 0) throw std::runtime_error("cannot read scalar history " + path.string());
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    input.seekg(0);
+    input.read(bytes.data(), size);
+    return bytes;
+}
+
+std::vector<fs::path> outputOrigins(const PlanarMaterialRestart& state, const fs::path& prefix)
+{
+    std::vector<fs::path> origins;
+    if (state.output_directory) {
+        if (state.legacy_lexical_output_directory)
+            origins.push_back((fs::absolute(prefix).parent_path() / *state.output_directory).lexically_normal());
+        origins.push_back(fs::canonical(prefix.string() + "_last.bin").parent_path() / *state.output_directory);
+    }
+    return origins;
+}
+
 void publish(const fs::path& prefix, bool overwrite, int step, Words words)
 {
     if (prefix.filename().empty()) throw std::invalid_argument("material restart requires a filename prefix");
-    createRestartDirectory(prefix.parent_path());
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    fs::path tmp;
-    for (std::size_t attempt = 0; ; ++attempt) {
-        tmp = prefix.string() + ".tmp-" + std::to_string(stamp) + "-" + std::to_string(attempt);
-        if (fs::create_directory(tmp)) break;
-    }
-    struct Cleanup {
-        fs::path own_directory;
-        ~Cleanup() { std::error_code ignored; fs::remove_all(own_directory, ignored); }
-    } cleanup{tmp};
+    const StagingDirectory staging(prefix);
+    const auto& tmp = staging.path;
     const auto data = tmp / "checkpoint";
     littleEndian(words);
     std::ofstream stream(data, std::ios::binary);
@@ -389,12 +554,7 @@ std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection& collection,
     collective(comm, "restore material output references", [&] {
         if (comm.rank() != 0) return;
         const auto destination = fs::absolute(collection.pvd_path).parent_path();
-        std::vector<fs::path> directories;
-        if (state.output_directory) {
-            if (state.legacy_lexical_output_directory)
-                directories.push_back((fs::absolute(prefix).parent_path() / *state.output_directory).lexically_normal());
-            directories.push_back(fs::canonical(prefix.string() + "_last.bin").parent_path() / *state.output_directory);
-        }
+        auto directories = outputOrigins(state, prefix);
         directories.push_back(destination);
         collection.entries.clear();
         for (auto entry : state.outputs) {
@@ -410,6 +570,78 @@ std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection& collection,
         }
     });
     return missing;
+}
+
+std::string restoreMaterialScalarHistory(const fs::path& destination, const std::string& header,
+    const PlanarMaterialRestart& state, const fs::path& prefix, double accepted_time, const Comm& comm,
+    bool& new_segment)
+{
+    std::string restored;
+    new_segment = false;
+    collective(comm, "restore accepted scalar history", [&] {
+        if (comm.rank() != 0) return;
+        const auto schema = csvHeader(header);
+        std::optional<std::string> current;
+        if (fs::exists(destination)) {
+            current = readCsv(destination);
+            if (csvHeader(*current) != schema)
+                throw std::invalid_argument("incompatible scalar history schema in " + destination.string());
+        }
+        restored = header;
+        new_segment = true;
+        if (state.scalar_history) {
+            if (csvHeader(*state.scalar_history) == schema) {
+                restored = *state.scalar_history;
+                new_segment = false;
+            } else if (current) {
+                throw std::invalid_argument("changed scalar history schema requires a new results directory");
+            }
+        } else {
+            // A disabled writer can leave a valid earlier segment in this destination.
+            // Legacy packets may also reference a different recorded output directory.
+            std::exception_ptr invalid_history;
+            std::optional<AcceptedCsvPrefix> best;
+            const auto rank = [&](const AcceptedCsvPrefix& p) {
+                return std::tuple{p.last_step == state.accepted_step, p.rows, p.last_step};
+            };
+            const auto consider = [&](const std::string& bytes) {
+                try {
+                    if (csvHeader(bytes) != schema) return;
+                    const auto candidate = acceptedCsvPrefix(bytes, state.accepted_step, accepted_time, false);
+                    if (!best || rank(candidate) > rank(*best)) {
+                        best = candidate;
+                        restored.assign(bytes, 0, candidate.size);
+                        new_segment = candidate.rows == 0;
+                    }
+                } catch (const std::invalid_argument&) {
+                    if (!invalid_history) invalid_history = std::current_exception();
+                }
+            };
+            if (!state.policy) {
+                auto origins = outputOrigins(state, prefix);
+                origins.push_back(fs::canonical(prefix.string() + "_last.bin").parent_path());
+                for (const auto& origin : origins) {
+                    const auto file = origin / "scalar_history.csv";
+                    if (fs::is_regular_file(file)) consider(readCsv(file));
+                }
+            }
+            if (current) consider(*current);
+            if (!best && invalid_history) std::rethrow_exception(invalid_history);
+        }
+        if (current && *current == restored) return;
+        const StagingDirectory staging(destination);
+        const auto file = staging.path / "history";
+        std::ofstream output(file, std::ios::binary);
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.write(restored.data(), static_cast<std::streamsize>(restored.size()));
+        output.close();
+        syncFile(file);
+        publishName(file, destination);
+#ifndef _WIN32
+        syncPath(fs::absolute(destination).parent_path(), true);
+#endif
+    });
+    return restored;
 }
 
 std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponents& sim, FieldId phi)

@@ -35,6 +35,8 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <bit>
+#include "FE/Auxiliary/AuxiliaryStateManager.h"
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -1725,7 +1727,324 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 #endif
 }
 
-void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, bool restart = false, bool driven = true)
+enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary, DecimalClock, ScalarGap, StepBudget };
+
+struct ContinuationDeck {
+  double dt{1./1024}, min_dt{}, max_dt{};
+  int interval{1};
+  bool scalars{true}, adaptive{}, rcr{}, resolve{};
+  double increase_factor{2.};
+  int max_steps_multiplier{8};
+};
+
+void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& options)
+{
+  auto* deck = xml.RootElement();
+  auto* general = deck->FirstChildElement("GeneralSimulationParameters");
+  const auto set = [&](auto* parent, const char* key, auto value) {
+    auto* entry = parent->FirstChildElement(key);
+    if (!entry) entry = parent->InsertNewChildElement(key);
+    entry->SetText(value);
+  };
+  set(general, "Start_time", 0.);
+  set(general, "Time_step_size", options.dt);
+  set(general, "Save_results_to_VTK_format", false);
+  set(general, "Combine_time_series", false);
+  set(general, "Write_scalar_history", options.scalars);
+  set(general, "Increment_in_saving_restart_files", options.interval);
+  set(general, "Enable_adaptive_time_loop", options.adaptive);
+  set(general, "Adaptive_time_loop_min_dt", options.min_dt);
+  set(general, "Adaptive_time_loop_max_dt", options.max_dt);
+  set(general, "Adaptive_time_loop_increase_factor", options.increase_factor);
+  set(general, "Adaptive_time_loop_max_steps_multiplier", options.max_steps_multiplier);
+  set(general, "Adaptive_time_loop_target_newton_iterations", 100);
+  auto* fluid = deck->FirstChildElement("Add_equation");
+  set(fluid, "Force_x", 0.);
+  set(fluid->FirstChildElement("Add_BC"), "External_pressure", 0.);
+  if (options.scalars) {
+    auto* output = fluid->InsertNewChildElement("Output");
+    output->SetAttribute("type", "Volume_integral");
+    set(output, "Volume", true);
+  }
+  if (options.rcr) {
+    auto* face = deck->FirstChildElement("Add_mesh")->InsertNewChildElement("Add_face");
+    face->SetAttribute("name", "outlet");
+    set(face, "Face_file_path", "outlet.vtp");
+    auto* bc = fluid->InsertNewChildElement("Add_BC");
+    bc->SetAttribute("name", "outlet");
+    set(bc, "Type", "Neu");
+    set(bc, "Time_dependence", "RCR");
+    auto* rcr = bc->InsertNewChildElement("RCR_values");
+    for (const auto* key : {"Capacitance", "Proximal_resistance", "Distal_resistance", "Initial_pressure"})
+      set(rcr, key, 1.);
+    set(rcr, "Distal_pressure", 0.);
+  }
+}
+
+template<class Run>
+void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm, Run run)
+{
+  using namespace application::core;
+  constexpr double unit = 1./1024;
+  const bool root = comm.rank() == 0;
+  const auto sync = [&] {
+#if FE_HAS_MPI
+    if (comm.is_parallel()) MPI_Barrier(comm.native());
+#endif
+  };
+#if FE_HAS_MPI
+  const svmp::FE::systems::CollectiveCommunicator fe_comm(comm.native());
+#else
+  const svmp::FE::systems::CollectiveCommunicator fe_comm;
+#endif
+  const auto bytes = [](const fs::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) throw std::runtime_error("missing test file " + path.string());
+    return std::string(std::istreambuf_iterator<char>(stream), {});
+  };
+  const auto rows = [&](const std::string& name) {
+    std::istringstream input(bytes(fs::path(name) / "scalar_history.csv"));
+    std::string line;
+    std::getline(input, line);
+    std::vector<std::pair<int,double>> out;
+    while (std::getline(input, line)) {
+      const auto comma = line.find(',');
+      out.emplace_back(std::stoi(line.substr(0, comma)), std::stod(line.substr(comma+1)));
+    }
+    return out;
+  };
+  const auto stage = [&](const fs::path& packet, const std::string& folder) {
+    if (root) {
+      fs::create_directories(folder);
+      fs::copy_file(packet, fs::path(folder)/"state_last.bin", fs::copy_options::overwrite_existing);
+    }
+    sync();
+  };
+  ContinuationDeck fixed;
+  if (test == ContinuationCheck::DecimalClock) {
+    fixed.dt = .1;
+    run(6, false, "decimal", "state", &fixed);
+    const auto packet = readPlanarMaterialRestart("decimal/state", fe_comm);
+    ASSERT_TRUE(packet.policy);
+    EXPECT_EQ(packet.accepted_step, 6);
+    EXPECT_EQ(packet.policy->accepted_time, 6 * fixed.dt);
+    EXPECT_EQ(rows("decimal").back(), (std::pair<int,double>{6, 6 * fixed.dt}));
+    const auto csv = bytes("decimal/scalar_history.csv"), archive = bytes("decimal/state_last.bin");
+    run(6, true, "decimal", "state", &fixed);
+    EXPECT_EQ(bytes("decimal/scalar_history.csv"), csv);
+    EXPECT_EQ(bytes("decimal/state_last.bin"), archive);
+    return;
+  }
+  if (test == ContinuationCheck::ScalarGap) {
+    run(2, false, "gap", "state", &fixed);
+    const auto first = bytes("gap/scalar_history.csv");
+    auto disabled = fixed;
+    disabled.scalars = false;
+    run(3, true, "gap", "state", &disabled);
+    ASSERT_EQ(bytes("gap/scalar_history.csv"), first);
+    run(3, true, "gap", "state", &fixed);
+    EXPECT_EQ(bytes("gap/scalar_history.csv"), first);
+    run(4, true, "gap", "state", &fixed);
+    EXPECT_TRUE(bytes("gap/scalar_history.csv").starts_with(first));
+    EXPECT_EQ(rows("gap"), (std::vector<std::pair<int,double>>{{1,unit}, {2,2*unit}, {4,4*unit}}));
+    stage("gap/state_004.bin", "gap_branch");
+    run(4, true, "gap_branch", "state", &fixed);
+    EXPECT_EQ(bytes("gap_branch/scalar_history.csv"), bytes("gap/scalar_history.csv"));
+    return;
+  }
+  if (test == ContinuationCheck::StepBudget) {
+    constexpr double h = 1./64;
+    auto budget = fixed;
+    budget.dt = h;
+    budget.adaptive = true;
+    budget.max_dt = 3*h/8;
+    budget.increase_factor = 1.;
+    budget.max_steps_multiplier = 2;
+    run(2, false, "budget", "state", &budget);
+    EXPECT_EQ(rows("budget"), (std::vector<std::pair<int,double>>{{1,h}, {2,11*h/8}, {3,7*h/4}, {4,2*h}}));
+    stage("budget/state_001.bin", "budget_resume");
+    run(2, true, "budget_resume", "state", &budget);
+    EXPECT_EQ(bytes("budget_resume/scalar_history.csv"), bytes("budget/scalar_history.csv"));
+    EXPECT_EQ(readPlanarMaterialRestart("budget_resume/state", fe_comm).history,
+              readPlanarMaterialRestart("budget/state", fe_comm).history);
+
+    budget.max_dt = h/4;
+    EXPECT_THROW(run(2, false, "limited", "state", &budget), std::exception);
+    stage("limited/state_003.bin", "limited_resume");
+    EXPECT_THROW(run(2, true, "limited_resume", "state", &budget), std::exception);
+    EXPECT_EQ(rows("limited_resume"), rows("limited"));
+    EXPECT_FALSE(fs::exists("limited_resume/state_005.bin"));
+
+    // A deliberately changed policy starts at absolute step 8 and gets three
+    // more accepted intervals. Its next restart must remember that baseline.
+    fixed.dt = h/8;
+    run(8, false, "older", "state", &fixed);
+    stage("older/state_008.bin", "rebased");
+    budget.max_dt = 3*h/8;
+    budget.max_steps_multiplier = 3;
+    run(2, true, "rebased", "state", &budget);
+    ASSERT_EQ(rows("rebased").back(), (std::pair<int,double>{11,2*h}));
+    stage("rebased/state_009.bin", "rebased_resume");
+    run(2, true, "rebased_resume", "state", &budget);
+    EXPECT_EQ(rows("rebased_resume"), rows("rebased"));
+    return;
+  }
+  if (test == ContinuationCheck::Scalars) {
+    run(4, false, "series", "state", &fixed);
+    const auto original = bytes("series/scalar_history.csv");
+    const auto history = rows("series");
+    ASSERT_EQ(history.size(), 4u);
+    for (int i=0; i<4; ++i) EXPECT_EQ(history[i], (std::pair<int,double>{i+1, (i+1)*unit}));
+    run(4, true, "series", "state", &fixed);
+    EXPECT_EQ(bytes("series/scalar_history.csv"), original);
+    stage("series/state_002.bin", "branch");
+    run(4, true, "branch", "state", &fixed);
+    EXPECT_EQ(bytes("branch/scalar_history.csv"), original);
+    stage("series/state_002.bin", "series");
+    run(2, true, "series", "state", &fixed);
+    EXPECT_EQ(rows("series").size(), 2u);
+    run(4, true, "series", "state", &fixed);
+    run(4, true, "series", "state", &fixed);
+    EXPECT_EQ(bytes("series/scalar_history.csv"), original);
+    stage("series/state_002.bin", "wrong");
+    if (root) std::ofstream("wrong/scalar_history.csv") << "step,time,other\n2,0.1,123\n";
+    sync();
+    const auto wrong = bytes("wrong/scalar_history.csv");
+    EXPECT_THROW(run(4, true, "wrong", "state", &fixed), std::exception);
+    EXPECT_EQ(bytes("wrong/scalar_history.csv"), wrong);
+    auto disabled=fixed; disabled.scalars=false;
+    run(4, true, "wrong", "state", &disabled);
+    EXPECT_EQ(bytes("wrong/scalar_history.csv"), wrong);
+    run(2, false, "disabled", "state", &disabled);
+    stage("disabled/state_002.bin", "enabled");
+    run(4, true, "enabled", "state", &fixed);
+    ASSERT_EQ(rows("enabled").size(), 2u);
+    EXPECT_EQ(rows("enabled").front().first, 3);
+    return;
+  }
+  if (test == ContinuationCheck::Auxiliary) {
+    run(1, false, "rcr", "state", &fixed);
+    const auto last=bytes("rcr/state_last.bin"), archived=bytes("rcr/state_001.bin");
+    const auto csv=bytes("rcr/scalar_history.csv");
+    if (root) std::ofstream("outlet.vtp") << R"xml(<VTKFile type="PolyData" version="0.1" byte_order="LittleEndian"><PolyData><Piece NumberOfPoints="2" NumberOfVerts="0" NumberOfLines="1" NumberOfStrips="0" NumberOfPolys="0"><Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">1 0 0 1 1 0</DataArray></Points><Lines><DataArray type="Int32" Name="connectivity" format="ascii">0 1</DataArray><DataArray type="Int32" Name="offsets" format="ascii">2</DataArray></Lines></Piece></PolyData></VTKFile>)xml";
+    sync();
+    auto rcr = fixed; rcr.rcr = true; rcr.resolve = true;
+    run(2, false, "rcr", "state", &rcr);
+    Parameters params; params.read_xml("solver.xml");
+    auto sim = SimulationBuilder(params).build();
+    const auto* aux = sim.fe_system->auxiliaryStateManagerIfPresent();
+    bool found = false;
+    if (aux) for (std::size_t i=0; i<aux->blockCount(); ++i) {
+      const auto& block = aux->state().block(i);
+      const auto values = block.committed();
+      found |= std::find(values.begin(), values.end(), 1.) != values.end();
+    }
+    ASSERT_TRUE(svmp::FE::systems::collectiveAnyTrue(found, fe_comm));
+    rcr.resolve = false;
+    for (const bool resume : {false, true}) {
+      rcr.interval = resume ? 0 : 1;
+      try { run(2, resume, "rcr", "state", &rcr); ADD_FAILURE() << "accepted incomplete auxiliary persistence"; }
+      catch (const std::exception& e) { EXPECT_NE(std::string_view(e.what()).find("auxiliary"), std::string_view::npos) << e.what(); }
+      EXPECT_EQ(bytes("rcr/state_last.bin"), last);
+      EXPECT_EQ(bytes("rcr/state_001.bin"), archived);
+      EXPECT_EQ(bytes("rcr/scalar_history.csv"), csv);
+      EXPECT_FALSE(fs::exists("rcr/state_002.bin"));
+    }
+    // The unsupported persistence boundary is independent of ordinary model setup.
+    rcr.interval=0;
+    try { run(1,false,"rcr_no_persistence","state",&rcr); }
+    catch (const std::exception& error) {
+      EXPECT_EQ(std::string_view(error.what()).find("restart auxiliary state"), std::string_view::npos) << error.what();
+      EXPECT_EQ(std::string_view(error.what()).find("persist auxiliary state"), std::string_view::npos) << error.what();
+    }
+    EXPECT_FALSE(fs::exists("rcr_no_persistence/state_last.bin"));
+    return;
+  }
+  auto adaptive=fixed;
+  adaptive.dt=4*unit; adaptive.adaptive=true; adaptive.max_dt=8*unit;
+  run(5, false, "adaptive", "state", &adaptive);
+  stage("adaptive/state_001.bin", "seed");
+  const auto first=readPlanarMaterialRestart("seed/state", fe_comm);
+  EXPECT_EQ(first.next_dt, 8*unit);
+  if (test == ContinuationCheck::Schedule) {
+    auto twice=fixed; twice.dt=2*unit;
+    auto bounded=adaptive; bounded.max_dt=2*unit;
+    for (const auto& [name, config] : std::vector<std::pair<std::string,ContinuationDeck>>{
+           {"same", adaptive}, {"fixed", twice}, {"bounded", bounded}}) {
+      stage("adaptive/state_001.bin", name);
+      run(5, true, name, "state", &config);
+      const auto actual=rows(name);
+      ASSERT_GE(actual.size(), 2u);
+      EXPECT_EQ(actual[1].second-actual[0].second, name=="same" ? 8*unit : 2*unit);
+      if (name=="same") EXPECT_EQ(readPlanarMaterialRestart("same/state", fe_comm).history,
+                                  readPlanarMaterialRestart("adaptive/state", fe_comm).history);
+    }
+    run(8, false, "short", "state", &fixed);
+    stage("short/state_008.bin", "extended");
+    auto coarse=fixed; coarse.dt=4*unit;
+    run(4, true, "extended", "state", &coarse);
+    EXPECT_EQ(rows("extended").back(), (std::pair<int,double>{10,16*unit}));
+
+    stage("short/state_001.bin", "floor");
+    auto floored = adaptive;
+    floored.dt=2*unit; floored.min_dt=3*unit;
+    run(4,true,"floor","state",&floored);
+    ASSERT_GE(rows("floor").size(), 2u);
+    EXPECT_EQ(rows("floor")[1].second, 4*unit);
+
+    stage("adaptive/state_001.bin", "tail");
+    auto capped=bounded; capped.dt=6*unit+unit/128;
+    run(1,true,"tail","state",&capped);
+    const auto tail=rows("tail");
+    ASSERT_EQ(tail.size(), 3u);
+    EXPECT_EQ(tail[1].second, 6*unit);
+    EXPECT_EQ(tail[2].second, 6*unit+unit/128);
+
+    stage("adaptive/state_001.bin", "clipped");
+    auto clipped=fixed; clipped.dt=3*unit;
+    run(2,true,"clipped","state",&clipped);
+    EXPECT_EQ(readPlanarMaterialRestart("clipped/state",fe_comm).next_dt, 3*unit);
+    run(3,true,"clipped","state",&clipped);
+    EXPECT_EQ(rows("clipped").back().second, 9*unit);
+    return;
+  }
+  // Encode the legacy outer layout around a real four-cell mesh, field and history.
+  for (unsigned version : {1u,2u,3u}) {
+    for (const bool bounded : {false,true}) {
+      const auto name = "legacy"+std::to_string(version)+(bounded?"a":"f");
+      stage("adaptive/state_001.bin", name);
+      if (root) {
+        std::vector<std::uint64_t> w{0x53564d5046525330ull+version, first.scheme,
+          std::bit_cast<std::uint64_t>(first.spectral_radius), std::bit_cast<std::uint64_t>(first.density),
+          std::bit_cast<std::uint64_t>(first.map_elapsed), std::bit_cast<std::uint64_t>(first.next_dt),
+          1,first.maintenance_sequence,first.energy_sequence,first.energy_history_contiguous};
+        for (const auto* part : {&first.geometry,&first.history,&first.background}) {
+          w.push_back(part->size()); w.insert(w.end(),part->begin(),part->end());
+        }
+        const auto text = [&](const std::string& x) {w.push_back(x.size());w.insert(w.end(),x.begin(),x.end());};
+        w.push_back(first.initial_wet_volume.size());
+        for (const auto& [key,value] : first.initial_wet_volume) {text(key);w.push_back(std::bit_cast<std::uint64_t>(value));}
+        if(version>1) text("../adaptive");
+        w.push_back(0); w.push_back(svmp::FE::systems::planarMaterialWordDigest(w));
+        std::ofstream out(fs::path(name)/"state_last.bin",std::ios::binary|std::ios::trunc);
+        for(auto word:w) for(unsigned j=0;j<8;++j) out.put(static_cast<char>(word>>(j*8)));
+      }
+      sync();
+      auto current=fixed;current.dt=2*unit;current.adaptive=bounded;current.max_dt=2*unit;
+      run(4,true,name,"state",&current);
+      const auto actual=rows(name);
+      ASSERT_FALSE(actual.empty());
+      auto second=std::find_if(actual.begin(),actual.end(),[](const auto& r){return r.first==2;});
+      ASSERT_NE(second,actual.end()); EXPECT_EQ(second->second,6*unit);
+      EXPECT_EQ(actual.front().first,version==1?2:1);
+      run(5,true,name,"state",&current);
+      EXPECT_EQ(rows(name).back().second,10*unit);
+    }
+  }
+}
+
+void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, bool restart = false, bool driven = true,
+                                   ContinuationCheck continuation = ContinuationCheck::None)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && FE_HAS_EIGEN)
   GTEST_SKIP() << "Requires the native Triangle3 mesh and Eigen";
@@ -1773,7 +2092,8 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
 <DataArray type="UInt8" Name="types" format="ascii">5 5</DataArray></Cells>
 </Piece></UnstructuredGrid></VTKFile>)xml";
   }
-  const auto run = [&](int steps, bool resume, std::string_view folder, std::string_view restart_prefix) {
+  const auto run = [&](int steps, bool resume, std::string_view folder, std::string_view restart_prefix,
+                       const ContinuationDeck* settings = nullptr) {
   if (root) {
   std::ofstream("solver.xml") << R"xml(<?xml version="1.0"?>
 <svMultiPhysicsFile version="0.1"><GeneralSimulationParameters>
@@ -1807,8 +2127,22 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
 #if FE_HAS_MPI
   if (comm.is_parallel()) MPI_Barrier(comm.native());
 #endif
-  application::core::ApplicationDriver::run((temp/"solver.xml").string());
+  if (root && settings) {
+    tinyxml2::XMLDocument doc;
+    if (doc.LoadFile("solver.xml") != tinyxml2::XML_SUCCESS) throw std::runtime_error("cannot read fixture XML");
+    editContinuationDeck(doc, *settings);
+    if (doc.SaveFile("solver.xml") != tinyxml2::XML_SUCCESS) throw std::runtime_error("cannot save fixture XML");
+  }
+#if FE_HAS_MPI
+  if (comm.is_parallel()) MPI_Barrier(comm.native());
+#endif
+  using Driver = application::core::ApplicationDriver;
+  Driver::run((temp/"solver.xml").string(), settings && settings->resolve ? Driver::RunMode::ResolveOnly : Driver::RunMode::Full);
   };
+  if (continuation != ContinuationCheck::None) {
+    checkCarriedContinuation(continuation, comm, run);
+    return;
+  }
   if (restart) {
     const auto initial_output = temp / (driven ? "results" : "original&water");
     const auto initial_xml_folder = driven ? "results" : "original&amp;water";
@@ -1986,6 +2320,44 @@ TEST(OpenVesselExamples, QuiescentCarriedFreeSurfaceRestoresItsOutputHistory)
   checkCarriedFreeSurfaceOutput("GeneralizedAlpha", true, true, false);
 }
 
+TEST(OpenVesselExamples, CarriedRestartRetainsAcceptedScalarHistory)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Scalars);
+}
+
+TEST(OpenVesselExamples, CarriedRestartUsesTheRequestedPhysicalSchedule)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Schedule);
+}
+
+TEST(OpenVesselExamples, CarriedRestartReadsLegacyScalarAndSchedule)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Legacy);
+}
+
+TEST(OpenVesselExamples, CarriedRestartRefusesUnencodedRcrState)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::Auxiliary);
+}
+
+TEST(OpenVesselExamples, CarriedRestartUsesOneTerminalClockForDecimalSteps)
+{
+  for (const auto* scheme : {"BackwardEuler", "GeneralizedAlpha"}) {
+    SCOPED_TRACE(scheme);
+    checkCarriedFreeSurfaceOutput(scheme, false, true, true, ContinuationCheck::DecimalClock);
+  }
+}
+
+TEST(OpenVesselExamples, CarriedRestartPreservesScalarRowsAcrossAnOutputGap)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::ScalarGap);
+}
+
+TEST(OpenVesselExamples, CarriedRestartRetainsThePhysicalStepBudget)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::StepBudget);
+}
+
 TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfiguredPrefix)
 {
   const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -2038,6 +2410,39 @@ TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfigured
   EXPECT_TRUE(fs::equivalent(series.pvd_path.parent_path() / series.entries[1].file,
                              temp / "deep" / "first" / "physical.vtu"));
 
+  // Both relocation candidates exist. Only the physical CSV belongs to the accepted step.
+  std::ofstream(temp/"first"/"scalar_history.csv") << "step,time,mass\n1,0.75,10\n";
+  std::ofstream(temp/"deep"/"first"/"scalar_history.csv") << "step,time,mass\n1,0.5,3.2500\n2,0.75,7\n";
+  bool new_segment = true;
+  const auto csv = application::core::restoreMaterialScalarHistory(temp/"continued"/"scalar_history.csv",
+      "step,time,mass\n", state, prefix, .5, comm, new_segment);
+  EXPECT_FALSE(new_segment);
+  EXPECT_EQ(csv, "step,time,mass\n1,0.5,3.2500\n");
+
+  // Relocated V2 packets can have three compatible but different prefixes.
+  const auto lexical = temp/"first"/"scalar_history.csv";
+  const auto physical = temp/"deep"/"first"/"scalar_history.csv";
+  const auto destination = temp/"continued"/"scalar_history.csv";
+  const std::string header = "step,time,mass\n";
+  const auto one_row = header + "1,0.125,2.5000\n";
+  const auto two_rows = one_row + "2,0.25,4\n";
+  const auto full = two_rows + "3,0.5,3.2500\n";
+  auto scalar_state = state;
+  scalar_state.accepted_step = 3;
+  const auto restore = [&] {
+    return application::core::restoreMaterialScalarHistory(destination, header, scalar_state, prefix, .5, comm, new_segment);
+  };
+  std::ofstream(lexical, std::ios::binary) << header;
+  std::ofstream(physical, std::ios::binary) << full;
+  std::ofstream(destination, std::ios::binary) << one_row;
+  EXPECT_EQ(restore(), full);
+  std::ofstream(lexical, std::ios::binary) << one_row;
+  std::ofstream(physical, std::ios::binary) << two_rows;
+  std::ofstream(destination, std::ios::binary) << full;
+  EXPECT_EQ(restore(), full);
+  std::ofstream(destination, std::ios::binary) << header;
+  EXPECT_EQ(restore(), two_rows);
+
   state.output_directory = temp / "deep" / "first";
   application::core::writePlanarMaterialRestart(prefix, true, state, comm);
   const auto current = application::core::readPlanarMaterialRestart(prefix, comm);
@@ -2045,6 +2450,50 @@ TEST(OpenVesselExamples, LegacyMaterialCheckpointResolvesFramesFromItsConfigured
   ASSERT_EQ(series.entries.size(), 2u);
   EXPECT_TRUE(fs::equivalent(series.pvd_path.parent_path() / series.entries[0].file,
                              temp / "deep" / "first" / "old.vtu"));
+}
+
+TEST(OpenVesselExamples,
+     CarriedRestartRoundTripsBudgetOriginsAndRecoversDisabledScalarHistory)
+{
+  using namespace application::core;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto temp = fs::temp_directory_path() / ("svmp_carried_budget_" + std::to_string(stamp));
+  ASSERT_TRUE(fs::create_directory(temp));
+  struct Cleanup {
+    fs::path directory;
+    ~Cleanup() { std::error_code ec; fs::remove_all(directory, ec); }
+  } cleanup{temp};
+  const auto prefix = temp/"state", csv = temp/"scalar_history.csv";
+  PlanarMaterialRestart s;
+  s.scheme = 1;
+  s.density = s.spectral_radius = 1.;
+  s.map_elapsed = s.next_dt = .125;
+  s.accepted_step = 7;
+  s.geometry = {1}; s.history = {2}; s.background = {3};
+  s.policy = PlanarMaterialRestartPolicy{.25, .875, "fixed", PlanarMaterialScheduleOrigin{3, .5}};
+  writePlanarMaterialRestart(prefix, true, s, {});
+  const auto saved = readPlanarMaterialRestart(prefix, {});
+  ASSERT_TRUE(saved.policy && saved.policy->budget_origin);
+  EXPECT_EQ(saved.policy->budget_origin->step, 3);
+  EXPECT_EQ(saved.policy->budget_origin->time, .5);
+  const std::string header = "step,time,mass\n", rows = header + "1,0.125,2.000\n2,0.25,3.2500\n";
+  std::ofstream(csv, std::ios::binary) << rows << "8,1,9\n";
+  bool new_segment = true;
+  EXPECT_EQ(restoreMaterialScalarHistory(csv, header, saved, prefix, .875, {}, new_segment), rows);
+  EXPECT_FALSE(new_segment);
+  for (const auto invalid : {PlanarMaterialScheduleOrigin{-1, .2}, PlanarMaterialScheduleOrigin{8, .5},
+                             PlanarMaterialScheduleOrigin{3, .875}}) {
+    s.policy->budget_origin = invalid;
+    EXPECT_THROW(writePlanarMaterialRestart(prefix, true, s, {}), std::invalid_argument);
+    EXPECT_EQ(readPlanarMaterialRestart(prefix, {}).policy->budget_origin->step, 3);
+  }
+  // V4 stored the controller and nominal interval without an allowance origin.
+  s.policy->budget_origin.reset();
+  writePlanarMaterialRestart(prefix, true, s, {});
+  const auto previous = readPlanarMaterialRestart(prefix, {});
+  ASSERT_TRUE(previous.policy);
+  EXPECT_FALSE(previous.policy->budget_origin);
+  EXPECT_EQ(previous.policy->nominal_dt, s.policy->nominal_dt);
 }
 
 TEST(OpenVesselExamples,

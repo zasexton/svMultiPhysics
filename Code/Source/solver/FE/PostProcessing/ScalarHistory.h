@@ -58,6 +58,7 @@
 
 #include <cstdint>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -156,6 +157,13 @@ public:
                         std::string path,
                         systems::CollectiveCommunicator comm);
 
+    /// Append to an already installed prefix, or start a fresh file. When
+    /// requested, retain flushed bytes on rank zero for an accepted checkpoint.
+    ScalarHistoryWriter(const systems::FESystem& system, std::string path,
+                        systems::CollectiveCommunicator comm, std::optional<std::string> installed_prefix,
+                        bool retain_prefix);
+    [[nodiscard]] const std::optional<std::string>& acceptedPrefix() const noexcept { return accepted_prefix_; }
+
     /// Accepted.
     [[nodiscard]] timestepping::StepHook hooks() const noexcept override;
 
@@ -171,6 +179,7 @@ private:
     std::string path_{};
     systems::CollectiveCommunicator comm_{};
     std::ofstream out_{};
+    std::optional<std::string> accepted_prefix_;
 };
 
 } // namespace post

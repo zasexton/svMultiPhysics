@@ -551,19 +551,19 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     const std::function<PlanarMaterialFlowSolvers()>& make_solvers,
     const std::function<void(const ts::TimeHistory&)>& refresh, const ts::TimeLoopCallbacks& observers,
     const std::function<void(const PlanarMaterialCut&, const PlanarMaterialP1Layout&, Real, Real)>& on_material_accepted,
-    const PlanarMaterialFlowBalanceObserver& on_component_balance)
+    const PlanarMaterialFlowBalanceObserver& on_component_balance, Real initial_step_ceiling)
 {
     const auto comm = flowCommunicator(transient.system());
     prepareCollectively(comm, "validate carried flow schedule", [&] {
         const ts::TimeLoop validated(schedule);
     });
-    const std::array<std::uint64_t, 11> schedule_words{
+    const std::array<std::uint64_t, 12> schedule_words{
         std::bit_cast<std::uint64_t>(schedule.t0), std::bit_cast<std::uint64_t>(schedule.t_end), std::bit_cast<std::uint64_t>(schedule.dt),
         static_cast<std::uint64_t>(schedule.max_steps), schedule.adjust_last_step,
         std::bit_cast<std::uint64_t>(schedule.last_step_absorb_fraction), bool(schedule.step_controller),
         std::bit_cast<std::uint64_t>(committed.time()), std::bit_cast<std::uint64_t>(committed.dtPrev()),
         static_cast<std::uint64_t>(committed.stepIndex()),
-        bool(observers.on_step_completed)};
+        bool(observers.on_step_completed), std::bit_cast<std::uint64_t>(initial_step_ceiling)};
     if (!FE::systems::collectiveCanonicalWordsAgree(schedule_words, comm, "carried flow schedule"))
         throw std::invalid_argument("ranks selected different physical carried flow schedules");
     const bool refresh_after_accept = FE::systems::collectiveAnyTrue(bool(observers.on_step_accepted), comm);
@@ -585,7 +585,11 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         for (int attempt = 0; ; ++attempt) {
             Real dt = next_dt;
             const auto remaining = schedule.t_end - committed.time();
-            if (schedule.adjust_last_step && remaining <= dt * (1 + schedule.last_step_absorb_fraction))
+            // Use the terminal interval in the solve itself so the stage, accepted
+            // histories, scalar outputs and checkpoint all observe the same epoch.
+            if (schedule.adjust_last_step && (remaining <= dt * (1 + schedule.last_step_absorb_fraction) ||
+                                              committed.time() + dt + time_tol >= schedule.t_end) &&
+                (report.steps_taken || initial_step_ceiling <= 0 || remaining <= initial_step_ceiling))
                 dt = remaining;
             auto options = schedule;
             options.dt = dt;
@@ -650,8 +654,6 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             linear = std::move(step.solvers.linear);
             factory = std::move(step.solvers.factory);
             if (observers.on_step_accepted) observers.on_step_accepted(committed);
-            if (schedule.adjust_last_step && committed.time() + time_tol >= schedule.t_end)
-                committed.setTime(schedule.t_end);
             if (refresh_after_accept) ts::utils::distributeAcceptedMasterBearingState(transient.system(), committed);
             if (measure_components)
                 prepareCollectively(comm, "publish accepted material component balance", [&] {
@@ -673,7 +675,6 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         }
     }
     report.success = committed.time() + time_tol >= schedule.t_end;
-    if (report.steps_taken == 0 && report.success && schedule.adjust_last_step) committed.setTime(schedule.t_end);
     report.final_time = committed.time();
     if (!report.success) report.message = "carried flow reached its step limit";
     return report;

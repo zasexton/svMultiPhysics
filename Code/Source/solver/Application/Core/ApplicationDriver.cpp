@@ -35,6 +35,7 @@
 #include "FE/Assembly/MeshAccess.h"
 #include "Application/Core/PlanarMaterialResults.h"
 #include "Application/Core/PlanarMaterialRestart.h"
+#include "FE/Auxiliary/AuxiliaryStateManager.h"
 #include "FE/LevelSet/LevelSetCellEvaluator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseOperator.h"
 #include "FE/LevelSet/LevelSetConservativePhaseArtifact.h"
@@ -284,7 +285,8 @@ void writeEffectiveConfigurationArtifact(
 // key is off.
 std::shared_ptr<svmp::FE::post::ScalarHistoryWriter> makeScalarHistoryWriter(
     const application::core::SimulationComponents& sim,
-    const Parameters& params)
+    const Parameters& params, const application::core::PlanarMaterialRestart* restart = nullptr,
+    const std::filesystem::path& prefix = {}, bool retain_prefix = false)
 {
   const auto& general = params.general_simulation_parameters;
   if (!general.write_scalar_history.value()) {
@@ -295,12 +297,23 @@ std::shared_ptr<svmp::FE::post::ScalarHistoryWriter> makeScalarHistoryWriter(
       !general.save_results_in_folder.value().empty()) {
     directory = general.save_results_in_folder.value();
   }
-  std::filesystem::create_directories(directory);
+  const svmp::FE::systems::CollectiveCommunicator comm(svmp::FE::systems::activeMeshCommunicator(*sim.fe_system));
+  std::exception_ptr failure;
+  if (comm.rank() == 0) try { std::filesystem::create_directories(directory); }
+  catch (...) { failure = std::current_exception(); }
+  svmp::FE::systems::requireCollectivePhasePreparation(failure, comm, "prepare scalar history directory");
   const auto path = directory / "scalar_history.csv";
+  std::optional<std::string> installed;
+  if (restart) {
+    bool new_segment = false;
+    installed = application::core::restoreMaterialScalarHistory(path, svmp::FE::post::scalarHistoryHeader(*sim.fe_system),
+        *restart, prefix, sim.time_history->time(), comm, new_segment);
+    if (new_segment && comm.rank() == 0)
+      application::core::oopCout() << "[svMultiPhysics::Application] Starting a scalar history segment at accepted step "
+                << static_cast<std::int64_t>(restart->accepted_step)+1 << std::endl;
+  }
   auto writer = std::make_shared<svmp::FE::post::ScalarHistoryWriter>(
-      *sim.fe_system, path.string(),
-      svmp::FE::systems::CollectiveCommunicator(
-          svmp::FE::systems::activeMeshCommunicator(*sim.fe_system)));
+      *sim.fe_system, path.string(), comm, std::move(installed), retain_prefix);
   svmp::FE::logRecord(
       svmp::FE::LogRecord("ApplicationDriver", "writing scalar history")
           .diagnostic("scalar_history")
@@ -6918,7 +6931,7 @@ void ApplicationDriver::runWithParameters(const Parameters& params, RunMode mode
          "single <Add_mesh>; steady constant BCs; selected file-driven temporal BCs; transient time loop (Generalized-α)."
       << std::endl;
   oopCout() << "[svMultiPhysics::Application] Not supported yet: Domain_file_path, multiple domains, "
-               "general spatial/temporal BC files, user-defined profiles, restart/continuation, FSI/etc. "
+               "general spatial/temporal BC files, user-defined profiles, restart outside carried planar flow, FSI/etc. "
                "Set <Use_new_OOP_solver>false</Use_new_OOP_solver> to use the legacy solver."
             << std::endl;
 
@@ -6937,6 +6950,22 @@ void ApplicationDriver::runWithParameters(const Parameters& params, RunMode mode
   SimulationBuilder builder(params);
   auto sim = builder.build();
   const auto& general = params.general_simulation_parameters;
+  if (mode != RunMode::ResolveOnly && sim.fe_system &&
+      (general.increment_in_saving_restart_files.value() > 0 ||
+       (general.continue_previous_simulation.defined() && general.continue_previous_simulation.value())) &&
+      sim.fe_system->findAttachment<svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>()) {
+    std::exception_ptr failure;
+    try {
+      if (const auto* aux = sim.fe_system->auxiliaryStateManagerIfPresent()) {
+        for (std::size_t i = 0; i < aux->blockCount(); ++i) {
+          const auto& block = aux->state().block(i);
+          if (block.storageSize())
+            throw std::invalid_argument("Carried material restart cannot persist auxiliary state block " + block.name());
+        }
+      }
+    } catch (...) { failure = std::current_exception(); }
+    svmp::FE::systems::requireCollectivePhasePreparation(failure, comm, "check carried material restart auxiliary state");
+  }
   if (mode != RunMode::ResolveOnly && general.increment_in_saving_restart_files.value() > 0 &&
       general.save_results_in_folder.defined() && sim.fe_system &&
       sim.fe_system->findAttachment<svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>())
@@ -7467,8 +7496,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   const bool adaptive_time_loop_from_xml =
       general_params.enable_adaptive_time_loop.defined() &&
       general_params.enable_adaptive_time_loop.value();
+  std::optional<svmp::FE::timestepping::SimpleStepControllerOptions> adaptive_policy;
+  int max_steps_multiplier = 1;
+  double resumed_step_ceiling = 0.;
+  PlanarMaterialScheduleOrigin budget_origin{sim.time_history->stepIndex(), opts.t0};
   if (adaptive_time_loop_from_xml) {
-    svmp::FE::timestepping::SimpleStepControllerOptions controller_opts{};
+    auto& controller_opts = adaptive_policy.emplace();
     controller_opts.min_dt =
         general_params.adaptive_time_loop_min_dt.defined()
             ? general_params.adaptive_time_loop_min_dt.value()
@@ -7495,11 +7528,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                : 6);
     opts.step_controller =
         std::make_shared<svmp::FE::timestepping::SimpleStepController>(controller_opts);
-    const int max_steps_multiplier = std::max(
+    max_steps_multiplier = std::max(
         1, general_params.adaptive_time_loop_max_steps_multiplier.defined()
                ? general_params.adaptive_time_loop_max_steps_multiplier.value()
                : 8);
-    opts.max_steps = std::max(opts.max_steps, num_steps * max_steps_multiplier);
+    opts.max_steps = static_cast<int>(std::min<std::int64_t>(std::numeric_limits<int>::max(),
+        static_cast<std::int64_t>(num_steps) * max_steps_multiplier));
     oopCout() << "[svMultiPhysics::Application] TimeLoop adaptive controller enabled:"
               << " min_dt=" << controller_opts.min_dt
               << " max_dt=" << controller_opts.max_dt
@@ -7730,13 +7764,39 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     auto solvers = createSimulationSolvers(params, system, false);
     auto restored = material_flow::restorePlanarMaterialTimeHistory(system, *solvers.backend, carried_flow->velocity,
         carried_flow->pressure, *stage.layout, *cut, restart->history);
+    const double time_tolerance = 1000 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(opts.t_end));
     if (restored.stepIndex() != restart->accepted_step || restored.time() < opts.t0 ||
-        restored.time() > opts.t_end + 1000 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(opts.t_end)) ||
-        restored.stepIndex() > opts.max_steps)
+        (restart->policy && restart->policy->accepted_time != restored.time()) ||
+        restored.time() > opts.t_end + time_tolerance)
       throw std::invalid_argument("Carried material checkpoint lies outside the requested time schedule");
-    opts.max_steps = std::max(1, opts.max_steps - restored.stepIndex());
+    const auto signature = opts.step_controller ? opts.step_controller->checkpointSignature() : std::string{"fixed"};
+    const bool same_policy = restart->policy && restart->policy->nominal_dt == dt &&
+                             restart->policy->controller == signature;
+    budget_origin = same_policy && restart->policy->budget_origin ? *restart->policy->budget_origin
+        : PlanarMaterialScheduleOrigin{restored.stepIndex(), restored.time()};
+    // Count the entire requested schedule from its origin, then subtract the
+    // physical steps already spent under it. The XML gives the exact nominal
+    // count when the schedule started at its configured initial time.
+    const double nominal_steps = budget_origin.time == opts.t0 ? num_steps
+        : std::ceil(std::max(0., opts.t_end - budget_origin.time) / dt);
+    const int allowance = static_cast<int>(std::min<double>(std::numeric_limits<int>::max() - budget_origin.step,
+                                                            nominal_steps * max_steps_multiplier));
+    const int steps_left = allowance - (restored.stepIndex() - budget_origin.step);
+    if (steps_left <= 0 && restored.time() + time_tolerance < opts.t_end)
+      throw std::invalid_argument("Carried material continuation exhausted its physical step budget");
+    opts.max_steps = std::max(1, steps_left);
     opts.t0 = restored.time();
-    opts.dt = restart->next_dt;
+    if (same_policy) {
+      opts.dt = restart->next_dt;
+    } else {
+      opts.dt = adaptive_policy
+          ? svmp::FE::timestepping::utils::clampDt(restart->policy ? dt : restart->next_dt,
+                adaptive_policy->min_dt, adaptive_policy->max_dt)
+          : dt;
+      if (adaptive_policy) resumed_step_ceiling = adaptive_policy->max_dt;
+      oopCout() << "[svMultiPhysics::Application] " << (restart->policy ? "Changed" : "Legacy")
+                << " carried step policy, first proposed dt=" << opts.dt << std::endl;
+    }
     system.updateConstraints(restored.time(), restored.dtPrev());
     *sim.time_history = std::move(restored);
     sim.backend = std::move(solvers.backend);
@@ -10314,10 +10374,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   callbacks = cut_geometry_step_participants.callbacks(std::move(callbacks));
   // The scalar history (<Write_scalar_history>), after every other
   // participant of an accepted step.
-  if (auto scalar_history = makeScalarHistoryWriter(sim, params)) {
+  const auto scalar_history = makeScalarHistoryWriter(sim, params, restart ? &*restart : nullptr,
+      restart_prefix, carried_flow && restart_interval > 0);
+  if (scalar_history) {
     svmp::FE::timestepping::StepParticipantList scalar_history_participants;
     scalar_history_participants.add(
-        std::move(scalar_history), svmp::FE::timestepping::StepParticipantOrder::AfterBase);
+        scalar_history, svmp::FE::timestepping::StepParticipantOrder::AfterBase);
     callbacks = scalar_history_participants.callbacks(std::move(callbacks));
   }
 
@@ -10358,14 +10420,24 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         accepted.history = material_flow::packPlanarMaterialTimeHistory(*sim.fe_system, history, carried_flow->velocity,
             carried_flow->pressure, layout, cut);
         accepted.background = packMaterialBackgroundField(sim, carried_flow->level_set);
-        accepted.initial_wet_volume = initial_wet_volume_by_key;
-        accepted.maintenance_sequence = level_set_maintenance_transaction_sequence;
-        accepted.energy_sequence = energy.free_surface_energy_transaction_sequence;
-        accepted.energy_history_contiguous = energy.free_surface_energy_history_contiguous;
-        if (pvd && material_comm.rank() == 0) {
-          accepted.outputs = pvd->entries;
-          accepted.output_directory = pvd->pvd_path.has_parent_path() ? pvd->pvd_path.parent_path() : std::filesystem::path{"."};
-        }
+        std::exception_ptr metadata_failure;
+        if (material_comm.rank() == 0) try {
+          accepted.policy = PlanarMaterialRestartPolicy{dt, history.time(),
+              opts.step_controller ? opts.step_controller->checkpointSignature() : std::string{"fixed"}, budget_origin};
+          accepted.initial_wet_volume = initial_wet_volume_by_key;
+          accepted.maintenance_sequence = level_set_maintenance_transaction_sequence;
+          accepted.energy_sequence = energy.free_surface_energy_transaction_sequence;
+          accepted.energy_history_contiguous = energy.free_surface_energy_history_contiguous;
+          if (scalar_history) {
+            accepted.scalar_history = scalar_history->acceptedPrefix().value();
+            accepted.output_directory = restart_directory.empty() ? std::filesystem::path{"."} : restart_directory;
+          }
+          if (pvd) {
+            accepted.outputs = pvd->entries;
+            accepted.output_directory = pvd->pvd_path.has_parent_path() ? pvd->pvd_path.parent_path() : std::filesystem::path{"."};
+          }
+        } catch (...) { metadata_failure = std::current_exception(); }
+        svmp::FE::systems::requireCollectivePhasePreparation(metadata_failure, material_comm, "capture carried checkpoint metadata");
         writePlanarMaterialRestart(restart_prefix, restart_options.overwrite_restart_file.value(), accepted, material_comm);
       };
       material_flow::PlanarMaterialFlowBalanceObserver report_components;
@@ -10376,7 +10448,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       energy.recordInitialBaseline(*sim.time_history);
       rep = material_flow::runPlanarMaterialFlow(transient, *cut_geometry, *sim.time_history, sim.backend,
           sim.linear_solver, opts, max_geometry_iterations, carried_flow->displacement_tolerance,
-          make_solvers, refresh, callbacks, save, report_components);
+          make_solvers, refresh, callbacks, save, report_components, resumed_step_ceiling);
     } else {
       rep = loop.run(transient, *sim.backend, *sim.linear_solver, *sim.time_history, callbacks);
     }
