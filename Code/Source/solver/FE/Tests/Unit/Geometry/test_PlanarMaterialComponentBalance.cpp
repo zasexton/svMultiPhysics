@@ -466,6 +466,54 @@ TEST(PlanarMaterialComponentBalance, ResolvesExteriorCapBelowAnEndpointAreaUlp)
     }
 }
 
+TEST(PlanarMaterialComponentBalance, IntegratesRegionalFieldsBeforeRoundingClippedCoordinatesOrWeights)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    const Real eps = std::ldexp(1., -55);
+    for (bool reverse : {false, true}) {
+        // Distinct native corner order and ownership on the receiving partition.
+        const auto old_native = square(comm, 0, reverse);
+        const auto new_native = square(comm, 0, !reverse, true);
+        const assembly::MeshAccess old_mesh(*old_native), new_mesh(*new_native);
+        const auto initial = [&](const assembly::IMeshAccess& mesh, bool flipped) {
+            std::vector<Triangle> pieces;
+            if (!comm.isParallel() || comm.rank() == static_cast<int>(flipped))
+                pieces.push_back(seed(1, {{{.75,.125,0}, {.8125,.125,0}, {.8125,.1875,0}}}));
+            return buildDistributedPlanarMaterialCut(epoch(1), mesh, pieces, comm);
+        };
+        const auto old = initial(old_mesh, reverse);
+        const auto source = dofs::buildPlanarMaterialP1Layout(old, old_mesh, comm);
+        const auto migrated = initial(new_mesh, !reverse);
+        auto motion = migrated.mapVertices(new_mesh, [](const auto&, const Point&, const Point& x) { return x; });
+        for (auto& triangle : motion) triangle = shift(std::nextafter(.25, 0.), 0)(triangle);
+        const auto now = buildDistributedPlanarMaterialCut(epoch(2), new_mesh, motion, comm);
+        const auto target = dofs::buildPlanarMaterialP1Layout(now, new_mesh, comm);
+        const auto x = [](const auto& layout, GlobalIndex row) -> Real {
+            const auto id = layout.key(row).vertex_global_id;
+            return id == 1 || id == 3 ? 1 : 0;
+        };
+        // A tip of width eps lies at x=3/4 in the old frame and x=1 in the new.
+        const PlanarMaterialTransferFields fields{2, .5,
+            [&](GlobalIndex row, std::size_t c) { return c ? std::ldexp(1., -962) : 2 * (x(source, row) - .75); },
+            [&](GlobalIndex row, std::size_t c) { return c ? -std::ldexp(1., -962) : 2 * (1 - x(target, row)); }};
+        const auto balance = measurePlanarMaterialFieldBalance(old, source, now, target, motion,
+                                                               old_mesh, new_mesh, 1., fields, comm);
+        ASSERT_EQ(balance.integrals.size(), 1u);
+        const auto& [ids, integrals] = *balance.integrals.begin();
+        EXPECT_EQ(balance.geometry.transfers.at(ids).arrival.area, eps * eps / 2);
+        ASSERT_EQ(integrals.size(), 2u);
+        EXPECT_EQ(integrals[0][0], eps * eps * eps / 3);
+        EXPECT_EQ(integrals[0][1], eps * eps * eps / 6);
+        EXPECT_EQ(integrals[1][0], std::numeric_limits<Real>::denorm_min());
+        EXPECT_EQ(integrals[1][1], -std::numeric_limits<Real>::denorm_min());
+    }
+}
+
 TEST(PlanarMaterialComponentBalance, ReportsRepresentableSubnormalLossAndRejectsNonzeroUnderflow)
 {
     auto edge = seed(3, {{{.75, .5, 0}, {1., .5, 0}, {.75, .75, 0}}});
@@ -485,6 +533,48 @@ TEST(PlanarMaterialComponentBalance, ReportsRepresentableSubnormalLossAndRejects
     if (comm.size() <= 2) {
         EXPECT_THROW((void)step({edge}, shift(std::ldexp(1., -537), 0), comm, 0, false), std::exception);
     }
+}
+
+TEST(PlanarMaterialComponentBalance, SumsBothOwnersBeforeConvertingAFieldIntegral)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    const auto native = square(comm, 0, false);
+    const assembly::MeshAccess mesh(*native);
+    std::vector<Triangle> seeds;
+    auto lower = seed(1, {{{0,0,0}, {1,0,0}, {0,1,0}}});
+    auto upper = seed(2, {{{1,0,0}, {1,1,0}, {0,1,0}}});
+    upper.source_parent_global_id = 1;
+    upper.source_coordinates = lower.source_coordinates;
+    lower.interface_edges[1] = upper.interface_edges[2] = 0;
+    if (!comm.isParallel() || comm.rank() == 0) seeds.push_back(lower);
+    if (!comm.isParallel() || comm.rank() == 1) seeds.push_back(upper);
+    const auto old = buildDistributedPlanarMaterialCut(epoch(1), mesh, seeds, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    const auto motion = old.mapVertices(mesh, [](const auto&, const Point&, const Point& x) { return x; });
+    const auto now = buildDistributedPlanarMaterialCut(epoch(2), mesh, motion, comm);
+    const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
+    const Real least = std::numeric_limits<Real>::denorm_min();
+    const auto constant = [=](GlobalIndex, std::size_t) { return least; };
+    const auto measure = [&](const PlanarMaterialTransferFields& fields) {
+        return measurePlanarMaterialFieldBalance(old, source, now, target, motion, mesh, mesh, 1., fields, comm);
+    };
+    // The two parent cells each cover 1/2. Separately rounded, both
+    // contributions would equal zero by the even tie rule.
+    const auto balance = measure({1, 1, constant, constant});
+    ASSERT_EQ(balance.integrals.size(), 1u);
+    EXPECT_EQ(balance.geometry.targets.begin()->second.area, 1.);
+    EXPECT_EQ(balance.integrals.begin()->second.front(), (std::array<Real, 2>{least, least}));
+    EXPECT_THROW((void)measure({1, .5, constant, constant}), std::range_error);
+    const auto invalid = [&](GlobalIndex, std::size_t) {
+        return comm.rank() == 0 ? std::numeric_limits<Real>::infinity() : 0.;
+    };
+    EXPECT_ANY_THROW((void)measure({1, 1, constant, invalid}));
+    if (comm.isParallel()) EXPECT_ANY_THROW((void)measure({1, Real(1 + comm.rank()), constant, constant}));
 }
 
 TEST(PlanarMaterialComponentBalance, CurvedClippingIsInvariantUnderReorderedOwnerCorners)

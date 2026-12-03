@@ -199,6 +199,100 @@ PlanarMaterialComponentBalance combine(const Records& records, const Layout& sou
     return ledger;
 }
 
+using ComponentPair = std::pair<GlobalIndex, GlobalIndex>;
+using FieldSums = std::map<ComponentPair, std::vector<std::array<Rational, 2>>>;
+
+// Each triple is the constant, x and y coefficient in physical coordinates.
+// The source and receiving owners may store a parent in different corner orders.
+std::vector<Moment> affineFields(const assembly::IMeshAccess& mesh, GlobalIndex local, const Layout::Rows& rows,
+                                 std::size_t channels, const PlanarMaterialTransferFields::Value& value)
+{
+    std::vector<std::array<Real, 3>> vertices;
+    mesh.getCellCoordinates(local, vertices);
+    if (vertices.size() != 3) throw std::invalid_argument("expected a Triangle3 field parent");
+    const Rational x0(vertices[0][0]), y0(vertices[0][1]);
+    const Rational dx1 = Rational(vertices[1][0]) - x0, dy1 = Rational(vertices[1][1]) - y0;
+    const Rational dx2 = Rational(vertices[2][0]) - x0, dy2 = Rational(vertices[2][1]) - y0;
+    const Rational determinant = dx1 * dy2 - dx2 * dy1;
+    if (determinant == 0) throw std::invalid_argument("degenerate planar field parent");
+    std::vector<Moment> fields(channels);
+    for (std::size_t c = 0; c < channels; ++c) {
+        Moment nodal;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const Real u = value(rows[i], c);
+            if (!std::isfinite(u)) throw std::invalid_argument("nonfinite planar P1 coefficient");
+            nodal[i] = u;
+        }
+        auto& [constant, slope_x, slope_y] = fields[c];
+        slope_x = ((nodal[1] - nodal[0]) * dy2 - (nodal[2] - nodal[0]) * dy1) / determinant;
+        slope_y = (dx1 * (nodal[2] - nodal[0]) - dx2 * (nodal[1] - nodal[0])) / determinant;
+        constant = nodal[0] - slope_x * x0 - slope_y * y0;
+    }
+    return fields;
+}
+
+// All ranks have the exact retained overlap records. Only each region's owner
+// evaluates its coefficients, once per participating region. No callback is
+// needed for material that left the domain or for a rank with no such parent.
+FieldSums integrateOwnedFields(const Records& records, const PlanarMaterialComponentBalance& geometry,
+                               const Layout& source, const Layout& target, const assembly::IMeshAccess& source_mesh,
+                               const assembly::IMeshAccess& target_mesh, const PlanarMaterialTransferFields& fields)
+{
+    FieldSums sums;
+    if (geometry.transfers.empty()) return sums;
+    const auto integrate = [&](std::size_t side, const Layout& layout, const assembly::IMeshAccess& mesh,
+                               const PlanarMaterialTransferFields::Value& value) {
+        std::map<GlobalIndex, GlobalIndex> parents;
+        mesh.forEachOwnedCell([&](GlobalIndex local) { parents.emplace(mesh.getCellGlobalId(local), local); });
+        std::map<std::pair<GlobalIndex, std::uint64_t>, std::vector<Moment>> coefficients;
+        for (const auto& [key, record] : records) {
+            if (key.kind != Kind::Overlap) continue;
+            const auto id = side == 0 ? std::pair{key.chart.parent, key.chart.region}
+                                      : std::pair{key.target_parent, key.target_region};
+            const auto owner = parents.find(id.first);
+            if (owner == parents.end()) continue;
+            auto [found, first] = coefficients.try_emplace(id);
+            if (first) found->second = affineFields(mesh, owner->second, layout.ownerVolumeRows(id.first, id.second),
+                                                     fields.channels, value);
+            const ComponentPair pair{component(source, geometry.source_component_for_row, key.chart.parent, key.chart.region),
+                                     component(target, geometry.target_component_for_row, key.target_parent, key.target_region)};
+            auto& total = sums.try_emplace(pair, fields.channels).first->second;
+            const auto& moment = side == 0 ? record.old : record.now;
+            for (std::size_t c = 0; c < fields.channels; ++c)
+                for (std::size_t i = 0; i < moment.size(); ++i)
+                    total[c][side] += found->second[c][i] * moment[i];
+        }
+    };
+    integrate(0, source, source_mesh, fields.source);
+    integrate(1, target, target_mesh, fields.target);
+    return sums;
+}
+
+Words packFieldSums(const FieldSums& sums)
+{
+    Words words;
+    for (const auto& [ids, channels] : sums) {
+        words.insert(words.end(), {static_cast<std::uint64_t>(ids.first), static_cast<std::uint64_t>(ids.second)});
+        for (const auto& sides : channels)
+            for (const auto& value : sides) interfaces::detail::appendPlanarRational(words, value);
+    }
+    return words;
+}
+
+FieldSums sumFields(std::span<const std::uint64_t> words, std::size_t channels)
+{
+    FieldSums sums;
+    while (!words.empty()) {
+        if (words.size() < 2) throw std::invalid_argument("invalid planar field integral record");
+        const ComponentPair ids{static_cast<GlobalIndex>(words[0]), static_cast<GlobalIndex>(words[1])};
+        words = words.subspan(2);
+        auto& total = sums.try_emplace(ids, channels).first->second;
+        for (auto& sides : total)
+            for (auto& value : sides) value += interfaces::detail::readPlanarRational(words);
+    }
+    return sums;
+}
+
 void appendEpoch(Words& words, const Cut& cut, const Layout& layout)
 {
     const auto& r = cut.domain.request();
@@ -213,16 +307,19 @@ void appendEpoch(Words& words, const Cut& cut, const Layout& layout)
 }
 } // namespace
 
-PlanarMaterialComponentBalance measurePlanarMaterialComponentBalance(
+PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
     const Cut& accepted, const Layout& source, const Cut& arriving, const Layout& target,
     std::span<const interfaces::PlanarMaterialTriangle> owned_motion, const assembly::IMeshAccess& source_mesh,
-    const assembly::IMeshAccess& target_mesh, Real elapsed, const CollectiveCommunicator& comm)
+    const assembly::IMeshAccess& target_mesh, Real elapsed, const PlanarMaterialTransferFields& fields,
+    const CollectiveCommunicator& comm)
 {
     Words identity, words, departures;
     std::exception_ptr failure;
     try {
+        if (!std::isfinite(fields.scale)) throw std::invalid_argument("nonfinite planar transfer field scale");
         if (comm.isParallel()) {
-            identity.push_back(std::bit_cast<std::uint64_t>(elapsed));
+            identity.insert(identity.end(), {std::bit_cast<std::uint64_t>(elapsed), fields.channels,
+                                             std::bit_cast<std::uint64_t>(fields.scale)});
             appendEpoch(identity, accepted, source);
             appendEpoch(identity, arriving, target);
         }
@@ -232,20 +329,50 @@ PlanarMaterialComponentBalance measurePlanarMaterialComponentBalance(
         failure = std::current_exception();
     }
     requireCollectivePhasePreparation(failure, comm, "planar component balance integrations");
-    if (!collectiveCanonicalWordsAgree(identity, comm, "planar component balance epochs and elapsed time"))
-        throw std::invalid_argument("planar component balance epochs or interval differ between ranks");
+    if (!collectiveCanonicalWordsAgree(identity, comm, "planar component balance parameters"))
+        throw std::invalid_argument("planar component balance epochs, interval or field parameters differ between ranks");
     if (comm.isParallel()) {
         words = collectiveGatherWords(words, comm, "planar component balance ownership");
         departures = collectiveGatherWords(departures, comm, "planar component balance departure charts");
     }
-    PlanarMaterialComponentBalance ledger;
+    PlanarMaterialFieldBalance ledger;
+    FieldSums sums;
+    Words field_words;
     try {
         Builder::validateBalanceDepartures(accepted, source_mesh, departures);
-        ledger = combine(unpack(words), source, target);
+        const auto records = unpack(words);
+        ledger.geometry = combine(records, source, target);
+        if (fields.channels) {
+            sums = integrateOwnedFields(records, ledger.geometry, source, target, source_mesh, target_mesh, fields);
+            if (comm.isParallel()) field_words = packFieldSums(sums);
+        }
     } catch (...) {
         failure = std::current_exception();
     }
     requireCollectivePhasePreparation(failure, comm, "planar component balance lineage");
+    if (!fields.channels || ledger.geometry.transfers.empty()) return ledger;
+    if (comm.isParallel()) field_words = collectiveGatherWords(field_words, comm, "planar field integral ownership");
+    try {
+        if (comm.isParallel()) sums = sumFields(field_words, fields.channels);
+        const Rational scale(fields.scale);
+        for (const auto& [ids, channels] : sums) {
+            auto& values = ledger.integrals[ids];
+            for (const auto& sides : channels)
+                values.push_back({representable(sides[0] * scale), representable(sides[1] * scale)});
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    requireCollectivePhasePreparation(failure, comm, "planar component field integrals");
     return ledger;
+}
+
+PlanarMaterialComponentBalance measurePlanarMaterialComponentBalance(
+    const Cut& accepted, const Layout& source, const Cut& arriving, const Layout& target,
+    std::span<const interfaces::PlanarMaterialTriangle> owned_motion, const assembly::IMeshAccess& source_mesh,
+    const assembly::IMeshAccess& target_mesh, Real elapsed, const CollectiveCommunicator& comm)
+{
+    return measurePlanarMaterialFieldBalance(accepted, source, arriving, target, owned_motion,
+                                            source_mesh, target_mesh, elapsed, {}, comm).geometry;
 }
 } // namespace svmp::FE::systems
