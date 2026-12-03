@@ -11,6 +11,7 @@
 #include "Assembly/TimeIntegrationContext.h"
 #include "Core/FEException.h"
 #include "Core/Logger.h"
+#include "Dofs/EntityDofMap.h"
 #include "Forms/FormExpr.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
@@ -30,6 +31,10 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+#include "Mesh/Mesh.h"
+#endif
 
 namespace svmp {
 namespace FE {
@@ -192,7 +197,87 @@ std::vector<GlobalIndex> without(std::span<const GlobalIndex> a, std::span<const
     return out;
 }
 
-/// A deterministic probe on @p dofs (a function of the global index only).
+/// A key of @p dof that depends neither on the DOF numbering nor on the
+/// partition: the DOF's field, the kind and global identity of the mesh entity
+/// that holds it (vertex or cell global id; the sorted vertex global ids of an
+/// edge or a face) and its position among that entity's DOFs of the field.  A
+/// DOF without an entity record keys on its global index.
+std::uint64_t persistentDofKey(const systems::FESystem& system, GlobalIndex dof)
+{
+    const auto mix = [](std::uint64_t h, std::uint64_t v) {
+        v += 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        v = (v ^ (v >> 27)) * 0x94D049BB133111EBULL;
+        return h ^ (v ^ (v >> 31));
+    };
+    const auto by_index = mix(0x2545F4914F6CDD1DULL, static_cast<std::uint64_t>(dof));
+    const auto located = system.fieldMap().globalToField(dof);
+    if (!located) {
+        return by_index;
+    }
+    const auto field_index = static_cast<std::size_t>(located->first);
+    const auto field = system.findFieldByName(system.fieldMap().getField(field_index).name);
+    if (field == INVALID_FIELD_ID) {
+        return by_index;
+    }
+    const auto* entities = system.fieldDofHandler(field).getEntityDofMap();
+    const auto entity = entities != nullptr ? entities->getDofEntity(located->second) : std::nullopt;
+    if (!entity) {
+        return by_index;
+    }
+    const auto on_entity = entities->getEntityDofs(entity->kind, entity->id);
+    const auto position = std::find(on_entity.begin(), on_entity.end(), located->second) - on_entity.begin();
+    std::vector<std::uint64_t> identity;
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    if (const auto* mesh = system.mesh()) {
+        const auto& local = mesh->local_mesh();
+        const auto& vertex_gids = local.vertex_gids();
+        const auto vertex_gid = [&](svmp::index_t v) {
+            return static_cast<std::uint64_t>(static_cast<std::size_t>(v) < vertex_gids.size()
+                                                  ? vertex_gids[static_cast<std::size_t>(v)]
+                                                  : static_cast<svmp::gid_t>(v));
+        };
+        const auto id = static_cast<svmp::index_t>(entity->id);
+        switch (entity->kind) {
+            case dofs::EntityKind::Vertex:
+                identity.push_back(vertex_gid(id));
+                break;
+            case dofs::EntityKind::Cell:
+                if (static_cast<std::size_t>(id) < local.cell_gids().size()) {
+                    identity.push_back(static_cast<std::uint64_t>(local.cell_gids()[static_cast<std::size_t>(id)]));
+                }
+                break;
+            case dofs::EntityKind::Edge:
+                if (static_cast<std::size_t>(id) < local.n_edges()) {
+                    for (const auto v : local.edge_vertices(id)) identity.push_back(vertex_gid(v));
+                }
+                break;
+            case dofs::EntityKind::Face:
+                if (static_cast<std::size_t>(id) < local.n_faces()) {
+                    for (const auto v : local.face_vertices(id)) identity.push_back(vertex_gid(v));
+                }
+                break;
+        }
+        std::sort(identity.begin(), identity.end());
+    }
+#endif
+    if (identity.empty()) {
+        // A mesh without global ids is one rank's whole mesh: its cell ids
+        // (and local entity ids) are global.
+        identity.push_back(static_cast<std::uint64_t>(entity->kind == dofs::EntityKind::Cell
+                                                          ? system.meshAccess().getCellGlobalId(entity->id)
+                                                          : entity->id));
+    }
+    std::uint64_t h = mix(mix(0x2545F4914F6CDD1DULL, field_index), static_cast<std::uint64_t>(entity->kind));
+    for (const auto v : identity) {
+        h = mix(h, v);
+    }
+    return mix(h, static_cast<std::uint64_t>(position));
+}
+
+/// A deterministic probe on @p dofs: a function of each DOF's persistent key,
+/// so its gains, the round-off floors taken from them and the decisions they
+/// enter are the same for every numbering and rank count.
 void setProbe(backends::GenericVector& vec, const systems::FESystem& system, std::span<const GlobalIndex> dofs,
               double phase)
 {
@@ -203,7 +288,7 @@ void setProbe(backends::GenericVector& vec, const systems::FESystem& system, std
     view->beginAssemblyPhase();
     for (const auto dof : dofs) {
         if (owned.contains(dof)) {
-            const double x = static_cast<double>(dof);
+            const double x = static_cast<double>(persistentDofKey(system, dof) % 1000003u);
             const double value = std::sin(1.2345 * x + phase) + 0.3 * std::cos(0.731 * x + 2.0 * phase) + 0.05;
             view->addVectorEntry(dof, static_cast<Real>(value), assembly::AddMode::Insert);
         }

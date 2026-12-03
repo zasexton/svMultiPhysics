@@ -290,7 +290,9 @@ total, but the generalized-alpha predictor, the candidate-stage observers and
 every history slot and the rates into `uDot` only when they meet every row of
 the installed operator (`OverlapInitializationReport`: the structure checks,
 among them the derived rows against the installed ones at the given state, and
-the defects of the given and the returned data). Installs on the operator after
+the defects of the given and the returned data; their round-off floors come from
+the gains of the installed operators on a probe keyed by each DOF's field,
+holding entity and position, the same for every numbering and rank count). Installs on the operator after
 the declaration are detected and refused at initialization. The first-order
 generalized-alpha start-up rate solve of the time loop refuses, before the step
 loop, a pair declared on its residual operator whose rate is not initialized.

@@ -17,7 +17,12 @@
  *  - a per-cell ODE (a cell-local vector field next to a nodal scalar field):
  *    residual and Jacobian action before any solve (ghost entries poisoned
  *    until their update), then BDF2 and first-order generalized-alpha runs
- *    with a forced rejection and retry.
+ *    with a forced rejection and retry;
+ *  - a saddle point with a dynamic subscale closure (constrained field,
+ *    multiplier, cell-local copy of the constrained field's space): the
+ *    declared overlap start, its round-off floors and decisions, then
+ *    generalized-alpha steps: Newton counts, accepted states, rates and
+ *    every history level.
  */
 
 #include <gtest/gtest.h>
@@ -27,6 +32,8 @@
 #include "Backends/Interfaces/BackendFactory.h"
 #include "Backends/Interfaces/DofPermutation.h"
 #include "Backends/Interfaces/LinearSolver.h"
+#include "Constraints/DirichletBC.h"
+#include "Forms/DynamicSubscale.h"
 #include "Forms/FormExpr.h"
 #include "Forms/JIT/JITKernelWrapper.h"
 #include "Forms/MonolithicCellKernel.h"
@@ -39,6 +46,8 @@
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 #include "Tests/Unit/Assembly/DistributedLayoutTestHelpers.h"
+#include "TimeStepping/GeneralizedAlpha.h"
+#include "TimeStepping/OverlappingFieldInitialization.h"
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
@@ -314,6 +323,8 @@ struct Run {
     std::vector<int> newton;
     int rejected{0};
     std::map<std::string, std::map<DofKey, double>> fields;
+    ts::OverlapInitializationReport start{};
+    long long constrained{0};
 };
 
 void expectSameRun(const Run& distributed, const Run& serial, double tolerance, const std::string& label)
@@ -444,6 +455,218 @@ TEST(CellLocalFieldDistributedLayoutMPI, PerCellOdeDoesNotDependOnTheRankCount)
                                       (scheme == ts::SchemeKind::BDF2 ? "BDF2" : "GA");
             EXPECT_EQ(distributed.rejected, 1) << label << ": the forced rejection";
             expectSameRun(distributed, serial, 1e-12, label);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The saddle point with a dynamic subscale closure (the model of
+// test_DynamicSubscaleSaddlePoint.cpp): rho dt(u) - div(2 mu eps(u)) +
+// grad p = rho f, div u = 0, z the cell-local copy of the space of u.
+// ---------------------------------------------------------------------------
+
+struct SaddleModel {
+    std::unique_ptr<systems::FESystem> sys;
+    FieldId u{INVALID_FIELD_ID};
+    FieldId p{INVALID_FIELD_ID};
+    FieldId z{INVALID_FIELD_ID};
+};
+
+SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
+                        const systems::SetupOptions& setup)
+{
+    SaddleModel m;
+    m.sys = std::make_unique<systems::FESystem>(mesh);
+    auto& sys = *m.sys;
+    systems::FieldBinding fields(sys, "cell-local layout test");
+    const auto U = fields.unknown("u", spaces::Space(spaces::SpaceType::H1, ElementType::Triangle3, 1, 2));
+    const auto P = fields.unknown("p", spaces::Space(spaces::SpaceType::H1, ElementType::Triangle3, 1, 1));
+    const auto Z = fields.unknown("z", spaces::Space(spaces::SpaceType::L2, ElementType::Triangle3, 1, 2));
+    m.u = U.id;
+    m.p = P.id;
+    m.z = Z.id;
+    const auto x = forms::component(forms::x(), 0);
+    const auto y = forms::component(forms::x(), 1);
+    const auto t = forms::t();
+    const auto f = forms::as_vector({t * (c(1.0) + y * y), t * x * (c(1.0) - x)});
+    const auto symDiv = [&](const forms::FormExpr& s) { return forms::div(c(2.0) * forms::symgrad(s)); };
+    forms::FormExpr residual = forms::inner(forms::dt(U.state), U.test).dx() +
+                               (c(2.0) * forms::inner(forms::symgrad(U.state), forms::symgrad(U.test))).dx() -
+                               (P.state * forms::div(U.test)).dx() + (P.test * forms::div(U.state)).dx() -
+                               forms::inner(f, U.test).dx();
+    forms::DynamicSubscaleInput in;
+    in.resolved = U.state;
+    in.resolved_test = U.test;
+    in.subscale = Z.state;
+    in.subscale_test = Z.test;
+    in.rate_weight = c(1.0);
+    in.spatial_residual = -symDiv(U.state) + forms::grad(P.state) - f;
+    in.adjoint = {-symDiv(U.test), -forms::grad(P.test)};
+    in.damping = c(16.0) / (forms::h() * forms::h());
+    residual = residual + forms::dynamicSubscaleForms(in).residual();
+    sys.addOperator("op");
+    (void)systems::installFormulation(sys, "op", {m.u, m.p, m.z}, residual, compiledInstall());
+    ts::declareOverlappingFields(sys, "op", m.u, m.z, compiledInstall());
+
+    // Zero values of u on the boundary vertices, p fixed at the origin
+    // (vertex gid 0): rank-count independent constraints.
+    const auto& local = mesh->local_mesh();
+    const auto& X = local.X_ref();
+    const auto on_boundary = [](double s) { return std::abs(s) < 1e-12 || std::abs(s - 1.0) < 1e-12; };
+    std::vector<GlobalIndex> walls;
+    std::vector<GlobalIndex> pin;
+    (void)partitioned;
+    // The field DOF handlers exist after setup only: set up once to read them.
+    sys.setup(setup);
+    const auto u_offset = sys.fieldDofOffset(m.u);
+    const auto p_offset = sys.fieldDofOffset(m.p);
+    for (svmp::index_t v = 0; v < static_cast<svmp::index_t>(local.n_vertices()); ++v) {
+        const double xv = X[2 * static_cast<std::size_t>(v)];
+        const double yv = X[2 * static_cast<std::size_t>(v) + 1];
+        if (on_boundary(xv) || on_boundary(yv)) {
+            for (const auto d : sys.fieldDofHandler(m.u).getEntityDofMap()->getVertexDofs(static_cast<GlobalIndex>(v))) {
+                walls.push_back(u_offset + d);
+            }
+        }
+        if (local.vertex_gids()[static_cast<std::size_t>(v)] == 0) {
+            for (const auto d : sys.fieldDofHandler(m.p).getEntityDofMap()->getVertexDofs(static_cast<GlobalIndex>(v))) {
+                pin.push_back(p_offset + d);
+            }
+        }
+    }
+    sys.addConstraint(std::make_unique<constraints::DirichletBC>(std::move(walls), 0.0));
+    sys.addConstraint(std::make_unique<constraints::DirichletBC>(std::move(pin), 0.0));
+    sys.setup(setup);
+    return m;
+}
+
+Run runSaddle(bool partitioned, const systems::SetupOptions& setup, bool time_loop)
+{
+    Run out;
+    auto mesh = buildMesh(squareTri3(6), partitioned);
+    auto m = buildSaddle(mesh, partitioned, setup);
+    auto& sys = *m.sys;
+    const auto n = sys.dofHandler().getNumDofs();
+    out.interpreted = interpretedCellTerms(sys, "op");
+    {
+        long long constrained = 0;
+        for (const auto row : sys.dofHandler().getPartition().locallyOwned().toVector()) {
+            if (sys.constraints().isConstrained(row)) ++constrained;
+        }
+        out.constrained = partitioned ? sumOverRanks(constrained) : constrained;
+    }
+    const auto keys = keyDofs(sys, *mesh, partitioned, {m.u, m.p}, {m.z});
+    auto factory = makeFactory(sys, partitioned, "op");
+    auto linear = factory->createLinearSolver(directSolve());
+    constexpr double t0 = 0.1;
+    constexpr double dt = 1e-2;
+    auto history = ts::TimeHistory::allocate(*factory, n);
+    history.u().zero();
+    history.setTime(t0);
+    sys.updateConstraints(t0, dt);
+    sys.constraints().distribute(history.u());
+    history.u().updateGhosts();
+    for (int k = 1; k <= history.historyDepth(); ++k) history.uPrevK(k).copyFrom(history.u());
+    history.primeDtHistory(dt);
+    try {
+        out.start = ts::initializeOverlappingFields(sys, *factory, *linear, history, {.time = t0});
+    } catch (const std::exception& e) {
+        out.message = e.what();
+        return out;
+    }
+    out.fields["start"] = readKeyed(history.u(), keys, partitioned);
+    if (history.hasUDotState()) out.fields["start_rate"] = readKeyed(history.uDot(), keys, partitioned);
+    if (!time_loop) {
+        out.success = true;
+        return out;
+    }
+    const auto ga = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+    auto integrator = std::make_shared<ts::GeneralizedAlphaFirstOrderIntegrator>(
+        ts::GeneralizedAlphaFirstOrderIntegratorOptions{
+            .alpha_m = ga.alpha_m, .alpha_f = ga.alpha_f, .gamma = ga.gamma, .history_rate_order = 0});
+    systems::TransientSystem transient(sys, integrator);
+    ts::TimeLoopOptions loop;
+    loop.scheme = ts::SchemeKind::GeneralizedAlpha;
+    loop.generalized_alpha_rho_inf = 0.5;
+    loop.t0 = t0;
+    loop.t_end = t0 + 10 * dt;
+    loop.dt = dt;
+    loop.max_steps = 10;
+    loop.newton.residual_op = loop.newton.jacobian_op = "op";
+    loop.newton.abs_tolerance = 1e-11;
+    loop.newton.rel_tolerance = 1e-10;
+    ts::TimeLoopCallbacks callbacks;
+    int iterations = 0;
+    callbacks.on_nonlinear_done = [&](const ts::TimeHistory&, const ts::NewtonReport& r) { iterations = r.iterations; };
+    callbacks.on_step_accepted = [&](const ts::TimeHistory&) { out.newton.push_back(iterations); };
+    callbacks.on_step_rejected = [&](const ts::TimeHistory&, ts::StepRejectReason, const ts::NewtonReport&) {
+        ++out.rejected;
+    };
+    try {
+        const auto report = ts::TimeLoop(loop).run(transient, *factory, *linear, history, callbacks);
+        out.success = report.success;
+        out.message = report.message;
+    } catch (const std::exception& e) {
+        out.message = e.what();
+        return out;
+    }
+    for (int k = 1; k <= history.historyDepth(); ++k) {
+        out.fields["history" + std::to_string(k)] = readKeyed(history.uPrevK(k), keys, partitioned);
+    }
+    if (history.hasUDotState()) out.fields["rate"] = readKeyed(history.uDot(), keys, partitioned);
+    return out;
+}
+
+/// The start's decisions and round-off floors (the gains of the installed
+/// operators on its probe) agree.
+void expectSameStart(const Run& a, const Run& b, const std::string& label)
+{
+    EXPECT_EQ(a.start.projection_iterations, b.start.projection_iterations) << label;
+    EXPECT_EQ(a.start.split_iterations, b.start.split_iterations) << label;
+    const auto rel = [](double x, double y) { return std::abs(x - y) / std::max({std::abs(x), std::abs(y), 1e-300}); };
+    if (worldRank() == 0) {
+        std::cout << std::setprecision(17) << label << " ranks=" << worldSize()
+                  << " projection_iterations=" << a.start.projection_iterations
+                  << " split_iterations=" << a.start.split_iterations
+                  << " residual_roundoff=" << a.start.residual_roundoff << " vs " << b.start.residual_roundoff
+                  << " rate_roundoff=" << a.start.rate_roundoff << " vs " << b.start.rate_roundoff << '\n';
+    }
+    EXPECT_GT(a.start.residual_roundoff, 0.0) << label;
+    EXPECT_LE(rel(a.start.residual_roundoff, b.start.residual_roundoff), 1e-10) << label << ": residual floor";
+    EXPECT_LE(rel(a.start.rate_roundoff, b.start.rate_roundoff), 1e-10) << label << ": rate floor";
+}
+
+TEST(CellLocalFieldDistributedLayoutMPI, SaddlePointSubscaleClosureDoesNotDependOnTheRankCount)
+{
+    const auto distributed = runSaddle(/*partitioned=*/true, setupOptions(true), /*time_loop=*/true);
+    const auto serial = runSaddle(/*partitioned=*/false, setupOptions(false), /*time_loop=*/true);
+    // 24 boundary vertices of the 6 x 6 square, two components each, and the pin.
+    EXPECT_EQ(serial.constrained, 49);
+    EXPECT_EQ(distributed.constrained, 49);
+    expectSameStart(distributed, serial, "saddle start");
+    expectSameRun(distributed, serial, 1e-10, "saddle GA");
+}
+
+TEST(CellLocalFieldDistributedLayoutMPI, OverlapStartDoesNotDependOnTheDofNumbering)
+{
+    // One rank, three numberings of the same system: the start's decisions,
+    // floors and data agree.
+    auto spatial = setupOptions(false);
+    auto plain = setupOptions(false);
+    plain.dof_options.enable_spatial_locality_ordering = false;
+    auto dense = setupOptions(false);
+    dense.dof_options.global_numbering = dofs::GlobalNumberingMode::DenseGlobalIds;
+    const auto a = runSaddle(false, spatial, /*time_loop=*/false);
+    const auto b = runSaddle(false, plain, /*time_loop=*/false);
+    const auto d = runSaddle(false, dense, /*time_loop=*/false);
+    ASSERT_TRUE(a.success) << a.message;
+    ASSERT_TRUE(b.success) << b.message;
+    ASSERT_TRUE(d.success) << d.message;
+    expectSameStart(b, a, "numbering (no spatial ordering)");
+    expectSameStart(d, a, "numbering (dense global ids)");
+    for (const auto& [name, values] : a.fields) {
+        for (const auto& [field, worst] : relativeDifferences(b.fields.at(name), values)) {
+            EXPECT_LE(worst, 1e-12) << name << " of field " << field;
         }
     }
 }
