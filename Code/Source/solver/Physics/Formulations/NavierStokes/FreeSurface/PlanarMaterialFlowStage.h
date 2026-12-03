@@ -3,8 +3,11 @@
  */
 #pragma once
 #include "FE/Core/Types.h"
+#include "FE/Forms/FormExpr.h"
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace svmp::FE::assembly { class CutIntegrationContext; }
 namespace svmp::FE::dofs { class PlanarMaterialP1Layout; }
@@ -27,6 +30,17 @@ struct PlanarMaterialFlowStage {
     std::shared_ptr<const FE::dofs::PlanarMaterialP1Layout> layout;
     std::shared_ptr<const FE::assembly::CutIntegrationContext> context;
 };
+
+/// Reject reads of current liquid pressure outside the verified pressure terms,
+/// including reads through auxiliary inputs and deployed model values.
+/// The formulation supplies its own symbol for the verified pressure occurrences.
+void requireCarriedPressureIndependent(const FE::systems::FESystem&, const FE::forms::FormExpr& dimensioned_expression,
+    const FE::forms::FormExpr& pressure_test, FE::FieldId pressure, std::string_view subject,
+    const FE::forms::FormExprNode* intrinsic_pressure = nullptr);
+
+/// Check the pressure constants when a frozen P1 stage is set up.
+void requirePlanarMaterialPressureWork(FE::systems::FESystem&, const std::string& operator_tag,
+    const PlanarMaterialFlowDomain&, std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls);
 
 /// Build the velocity and pressure maps on the same frozen support and frame
 /// as the native weak forms. Collective on the FE system's communicator.

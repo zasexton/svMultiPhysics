@@ -493,7 +493,7 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
             u_id, p_id, system.findFieldByName(liquid->level_set_field_name), liquid->interface_marker,
             liquid->generated_interface_domain_id, o.density, liquid->material_interface_displacement_tolerance};
     }
-    if (cut_liquid && isExteriorOnePhaseBoundary(*liquid)) {
+    if (cut_liquid && !carried && isExteriorOnePhaseBoundary(*liquid)) {
         plan.anchorGauge(o.operator_tag, Factories::freeSurfacePressureAnchor(p_id, *liquid));
     }
     // The carried fields already contain exactly the connected wet supports.
@@ -658,7 +658,22 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
                                                 o.generated_boundary_nitsche_minimum_energy_ratio);
     }
     F.configure(ale);
-    (void)F.install({u_id, p_id}, M + C);
+    const auto residual = M + C;
+    if (carried) {
+        // The analytic check accounts for uses of this formulation's own
+        // pressure symbol in its volume, stabilization and Nitsche forms.
+        // Any separate current-pressure read in the finished operator changes
+        // the physical work and lies outside that check's assumptions.
+        free_surface::requireCarriedPressureIndependent(system, sumOf(residual, pspg_grad_p),
+                                                        q, p_id, "residual coefficient", p.node());
+        std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls;
+        for (const auto& boundary : preflight.prepared_weak_velocity_boundaries)
+            weak_walls.push_back(boundary.target.exteriorMeasure().value_or(
+                FE::forms::ExteriorBoundaryMeasure::fullPhysical(boundary.target.marker())));
+        free_surface::requirePlanarMaterialPressureWork(system, o.operator_tag,
+            *system.findAttachment<free_surface::PlanarMaterialFlowDomain>(), std::move(weak_walls));
+    }
+    (void)F.install({u_id, p_id}, residual);
     if (preflight.has_exterior_free_surface) {
         post::declareFreeSurfaceExternalBoundaryEnergy(system, o);
         post::installResidualWork(F, o, u_id, p_id, work,

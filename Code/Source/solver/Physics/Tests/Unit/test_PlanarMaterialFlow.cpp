@@ -3,13 +3,22 @@
  */
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
+#include <map>
+#include <optional>
 
 #if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Assembly/GlobalSystemView.h"
+#include "FE/Auxiliary/AuxiliaryModelDSL.h"
 #include "FE/Dofs/PlanarMaterialP1Layout.h"
+#include "FE/Constraints/GaugeRegistry.h"
+#include "FE/Constraints/NormalComponentConstraint.h"
+#include "FE/Constraints/StrongDirichletConstraint.h"
+#include "FE/Constitutive/ExpressionLaw.h"
 #include "FE/Forms/Vocabulary.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Spaces/H1Space.h"
@@ -25,43 +34,270 @@ namespace {
 namespace ns = formulations::navier_stokes;
 namespace ts = FE::timestepping;
 
-void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
+enum class WettedWalls { None, ClampedCorner, ClampedCornerWithPressure, ClampedCornerWithAffinePressure, SingleNormal };
+enum class PackedOutput { None, Named, Bound, BoundAndNamed };
+struct FlowCaseOptions {
+    bool retry = false;
+    PackedOutput packed = PackedOutput::None;
+};
+enum class ExteriorLoad {
+    Constant, Pressure, PressureAndVelocity, Velocity, SpaceTimeLaw, CapturedFrozenPressure, PressureBodyForce,
+    PressureNaturalTraction, PressureRobinTraction, PressureViscosity,
+    PressureReduction, DerivedPressureReduction, VelocityReduction, MissingAuxiliaryDependency, CyclicAuxiliaryDependency,
+    PressureOutput, AlgebraicPressureOutput, VelocityOutput, AlgebraicVelocityOutput, DifferentialVelocityOutput,
+    CyclicStateOutput, OpaqueOutput, DamGrid
+};
+
+class OpaqueDatumModel final : public FE::systems::AuxiliaryStateModel {
+public:
+    std::string modelName() const override { return "opaque_datum"; }
+    int dimension() const override { return 1; }
+    FE::systems::AuxiliaryStructuralMetadata structuralMetadata() const override
+    {
+        return {.variable_kinds={FE::systems::AuxiliaryVariableKind::Differential}};
+    }
+    void evaluateResidual(const FE::systems::AuxiliaryLocalContext& context,
+                          FE::systems::AuxiliaryResidualRequest& request) const override
+    {
+        request.residual[0] = context.xdot[0];
+    }
+    int outputCount() const override { return 1; }
+    std::vector<std::string> outputNames() const override { return {"datum"}; }
+    void evaluateOutputs(const FE::systems::AuxiliaryLocalContext&, std::span<FE::Real> values) const override
+    {
+        values[0] = 1.75;
+    }
+};
+
+class CandidateConstraint final : public FE::constraints::ISystemConstraint {
+public:
+    using Apply = std::function<void(const FE::systems::FESystem&, FE::constraints::AffineConstraints&)>;
+    explicit CandidateConstraint(Apply apply) : apply_(std::move(apply)) {}
+    void apply(const FE::systems::FESystem& system, FE::constraints::AffineConstraints& rows) override
+    {
+        apply_(system, rows);
+    }
+    bool updateValues(const FE::systems::FESystem&, FE::constraints::AffineConstraints&, double, double) override
+    {
+        return false;
+    }
+    bool isTimeDependent() const noexcept override { return false; }
+    FE::systems::SetupStorageRequirements storageRequirements() const noexcept override { return {}; }
+private:
+    Apply apply_;
+};
+
+void checkConstraintRollback(FE::systems::FESystem& system, const FE::backends::BackendFactory& factory,
+                             const FE::systems::CollectiveCommunicator& comm,
+                             const std::shared_ptr<const FE::assembly::CutIntegrationContext>& context,
+                             std::span<const std::size_t> wedge, bool& clamp, double dt, double exterior)
 {
+    const auto u0 = system.fieldDofOffset(system.findFieldByName("u"));
+    const auto p0 = system.fieldDofOffset(system.findFieldByName("p"));
+    const auto n = system.dofHandler().getNumDofs();
+    std::vector<FE::Real> coefficients(n, 0.);
+    std::fill(coefficients.begin() + p0, coefficients.end(), exterior);
+    auto solution = factory.createVector(n);
+    auto residual = factory.createVector(n);
+    FE::systems::assignFeOrderedVectorCollectively(*solution, coefficients, comm);
+    auto assemble = [&] {
+        auto view = residual->createAssemblyView();
+        FE::systems::SystemStateView state{.time=dt, .dt=dt, .u_vector=solution.get(), .u_prev_vector=solution.get()};
+        const FE::systems::BackwardDifferenceIntegrator integrator;
+        const auto time_context = integrator.buildContext(1, state);
+        state.time_integration = &time_context;
+        const FE::systems::AssemblyRequest request{.op="equations", .want_vector=true,
+                                                  .suppress_constraint_inhomogeneity=true};
+        (void)system.assemble(request, state, nullptr, view.get());
+    };
+
+    const auto accepted = system.feLayoutRevisionState().constraint_layout;
+    system.beginCutIntegrationContextTransaction();
+    system.setCutIntegrationContext(context);
+    system.rebuildConstraintState();
+    const auto trial = system.feLayoutRevisionState().constraint_layout;
+    EXPECT_GT(trial, accepted);
+    ASSERT_NO_THROW(assemble());
+    system.rollbackCutIntegrationContextTransaction();
+    EXPECT_EQ(system.feLayoutRevisionState().constraint_layout, accepted);
+
+    clamp = true;
+    system.beginCutIntegrationContextTransaction();
+    system.setCutIntegrationContext(context);
+    system.rebuildConstraintState();
+    EXPECT_EQ(system.feLayoutRevisionState().constraint_layout, trial);
+    const auto& owned = system.dofHandler().getPartition().locallyOwned();
+    for (const auto scalar : wedge) {
+        for (int axis = 0; axis < 2; ++axis) {
+            const auto row = u0 + 2 * static_cast<FE::GlobalIndex>(scalar) + axis;
+            if (owned.contains(row)) {
+                const auto line = system.constraints().getConstraint(row);
+                ASSERT_TRUE(line);
+                EXPECT_TRUE(line->isDirichlet());
+            }
+        }
+    }
+    try {
+        assemble();
+        ADD_FAILURE() << "a retry at the same revision reused the free wedge's pressure certificate";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(std::string_view(error.what()).find("zero work on all admissible test directions"),
+                  std::string_view::npos) << error.what();
+    }
+    system.rollbackCutIntegrationContextTransaction();
+    clamp = false;
+    EXPECT_NO_THROW(assemble());
+}
+
+void checkPressureShift(FE::systems::FESystem& system, std::span<const std::size_t> support,
+                        std::optional<FE::GlobalIndex> free_velocity_row, FE::Real expected_on_free_row,
+                        double dt, double exterior_pressure, bool frozen_exterior = false,
+                        bool refresh_auxiliary = false, bool expect_rest = true)
+{
+    const auto n = system.dofHandler().getNumDofs();
+    const auto pressure = system.findFieldByName("p");
+    const auto p0 = system.fieldDofOffset(pressure);
+    const auto u0 = system.fieldDofOffset(system.findFieldByName("u"));
+    std::vector<FE::Real> rest(static_cast<std::size_t>(n), 0.0);
+    std::fill(rest.begin() + p0, rest.end(), exterior_pressure);
+    FE::systems::SystemStateView state{.time=dt, .dt=dt, .u=rest, .u_prev=rest};
+    const FE::systems::BackwardDifferenceIntegrator integrator;
+    const auto time_context = integrator.buildContext(1, state);
+    state.time_integration = &time_context;
+    FE::systems::AssemblyRequest request{.op="equations", .want_vector=true,
+                                        .suppress_constraint_inhomogeneity=true,
+                                        .is_nonlinear_iteration=refresh_auxiliary};
+    FE::assembly::DenseVectorView residual(n);
+    (void)system.assemble(request, state, nullptr, &residual);
+    if (expect_rest)
+        for (FE::GlobalIndex i = 0; i < n; ++i)
+            EXPECT_NEAR(residual.getVectorEntry(i), 0., 1.e-11);
+
+    auto shifted = rest;
+    for (const auto scalar_row : support) shifted.at(p0 + scalar_row) += 1.;
+    state.u = shifted;
+    FE::assembly::DenseVectorView shifted_residual(n);
+    FE::assembly::DenseMatrixView jacobian(n);
+    request.want_matrix = true;
+    (void)system.assemble(request, state, &jacobian, &shifted_residual);
+    FE::Real max_action = 0.;
+    for (FE::GlobalIndex i = 0; i < n; ++i) {
+        FE::Real derivative = 0.;
+        for (const auto scalar_row : support) derivative += jacobian.getMatrixEntry(i, p0 + scalar_row);
+        max_action = std::max(max_action, std::abs(derivative));
+        const auto shift = shifted_residual.getVectorEntry(i) - residual.getVectorEntry(i);
+        if (frozen_exterior) {
+            EXPECT_NEAR(shift, 0., 1.e-11);
+        } else {
+            EXPECT_NEAR(shift, derivative, 1.e-11);
+            if (!free_velocity_row || i >= p0 ||
+                !std::binary_search(support.begin(), support.end(), (i - u0) / 2))
+                EXPECT_NEAR(derivative, 0., 1.e-11);
+        }
+    }
+    if (frozen_exterior)
+        EXPECT_NEAR(max_action, 1./32., 1.e-11);
+    if (free_velocity_row)
+        EXPECT_NEAR(shifted_residual.getVectorEntry(*free_velocity_row) -
+                    residual.getVectorEntry(*free_velocity_row), expected_on_free_row, 1.e-11);
+}
+
+void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
+                       WettedWalls walls = WettedWalls::None, bool add_ordinary_field = false,
+                       ExteriorLoad load = ExteriorLoad::Constant, FlowCaseOptions options = {})
+{
+    const auto [retry, packed] = options;
     constexpr double dt = .0125, applied_pressure = 1.75;
     const CellShape tri{CellFamily::Triangle, 3, 1};
-    const std::vector<FE::Real> coordinates{0, 0, 1, 0, 0, 1, 1, 1};
-    const std::vector<index_t> vertices{0, 1, 2, 1, 3, 2};
+    std::vector<FE::Real> coordinates{0, 0, 1, 0, 0, 1, 1, 1};
+    std::vector<index_t> vertices{0, 1, 2, 1, 3, 2};
+    std::vector<offset_t> offsets{0, 3, 6};
+    std::vector<CellShape> shapes{tri, tri};
+    if (add_ordinary_field) {
+        coordinates.insert(coordinates.end(), {2, 0, 3, 0, 2, 1});
+        vertices.insert(vertices.end(), {4, 5, 6});
+        offsets.push_back(9);
+        shapes.push_back(tri);
+    }
+    const bool single_parent = !comm.isParallel() && walls == WettedWalls::ClampedCorner;
+    if (single_parent) {
+        coordinates.resize(6);
+        vertices.resize(3);
+        offsets.resize(2);
+        shapes.resize(1);
+    }
+    // Shear the single-wall case so its normal holds u_x in terms of u_y.
+    const auto shear = [&](FE::Real x, FE::Real y) {
+        if (walls == WettedWalls::SingleNormal)
+            return std::array<FE::Real, 2>{x - .5*y, y};
+        return std::array<FE::Real, 2>{x,y};
+    };
+    const auto to_chart = [&](FE::Real x, FE::Real y) {
+        if (walls == WettedWalls::SingleNormal)
+            return std::array<FE::Real, 2>{x + .5*y, y};
+        return std::array<FE::Real, 2>{x,y};
+    };
+    for (std::size_t i = 0; i < coordinates.size(); i += 2) {
+        const auto [x, y] = shear(coordinates[i], coordinates[i+1]);
+        coordinates[i] = x;
+        coordinates[i+1] = y;
+    }
     std::shared_ptr<Mesh> mesh;
 #if FE_HAS_MPI
     if (comm.isParallel()) {
         mesh = std::make_shared<Mesh>(MeshComm(comm.native()));
-        mesh->build_from_arrays_global_and_partition(2, coordinates, {0, 3, 6}, vertices,
-            {tri, tri}, PartitionHint::Cells, 1, {{"partition_method", "block"}});
+        mesh->build_from_arrays_global_and_partition(2, coordinates, offsets, vertices,
+            shapes, PartitionHint::Cells, 1, {{"partition_method", "block"}});
     } else
 #endif
     {
         auto base = std::make_shared<MeshBase>();
-        base->build_from_arrays(2, coordinates, {0, 3, 6}, vertices, {tri, tri});
+        base->build_from_arrays(2, coordinates, offsets, vertices, shapes);
         base->finalize();
         mesh = create_mesh(base);
     }
-    constexpr int vertical_wall = 7;
+    constexpr int vertical_wall = 7, horizontal_wall = 8;
     for (index_t face = 0; face < static_cast<index_t>(mesh->n_faces()); ++face) {
         const auto [vertices, n] = mesh->face_vertices_span(face);
-        if (n == 2 && mesh->get_vertex_coords(vertices[0])[0] == 0. &&
-                      mesh->get_vertex_coords(vertices[1])[0] == 0.)
+        if (n != 2) continue;
+        const auto a = mesh->get_vertex_coords(vertices[0]);
+        const auto b = mesh->get_vertex_coords(vertices[1]);
+        const auto [ax, ay] = to_chart(a[0], a[1]);
+        const auto [bx, by] = to_chart(b[0], b[1]);
+        if (std::abs(ax) < 1.e-14 && std::abs(bx) < 1.e-14)
             mesh->set_boundary_label(face, vertical_wall);
+        if (std::abs(ay) < 1.e-14 && std::abs(by) < 1.e-14)
+            mesh->set_boundary_label(face, horizontal_wall);
     }
+    std::vector<std::size_t> wedge_rows;
+    bool clamp = false;
     FE::systems::FESystem system(mesh);
     const auto scalar = std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1);
     const auto vector = std::make_shared<FE::spaces::ProductSpace>(scalar, 2);
     const auto phi = system.addField({.name="phi", .space=scalar, .source_kind=FE::systems::FieldSourceKind::PrescribedData});
+    FE::FieldId ordinary = FE::INVALID_FIELD_ID;
+    if (add_ordinary_field) {
+        ordinary = system.addField({.name="ordinary", .space=scalar});
+        system.gaugeRegistry().addCandidate({.field=ordinary,
+            .family=FE::gauge::NullspaceModeFamily::ScalarConstant,
+            .reason="an unrelated scalar field with a constant mode"});
+        system.addSystemConstraint(std::make_unique<FE::constraints::StrongDirichletConstraint>(
+            ordinary, vertical_wall, FE::forms::FormExpr::constant(0.0)));
+    }
     constexpr int marker = 27891;
     auto geometry = FE::level_set::cutGeometry(system, *mesh, {.level_set_field_name="phi",
             .domain_id="drops", .interface_marker=marker});
     (void)geometry.side(FE::forms::CutVolumeSide::Negative);
     ns::IncompressibleNavierStokesVMSOptions physics;
-    physics.velocity_dirichlet.push_back({.boundary_marker=vertical_wall, .active_components={true,false,false}});
+    const bool affine_datum = walls == WettedWalls::ClampedCornerWithAffinePressure;
+    if (walls == WettedWalls::ClampedCorner || walls == WettedWalls::ClampedCornerWithPressure || affine_datum) {
+        physics.velocity_dirichlet.push_back({.boundary_marker=vertical_wall});
+        physics.velocity_dirichlet.push_back({.boundary_marker=horizontal_wall});
+    } else if (walls == WettedWalls::None) {
+        physics.velocity_dirichlet.push_back({.boundary_marker=vertical_wall, .active_components={true,false,false}});
+    }
+    if (walls == WettedWalls::ClampedCornerWithPressure)
+        physics.pressure_dirichlet.push_back({.boundary_marker=vertical_wall, .value=applied_pressure});
     physics.density = 1.1;
     physics.viscosity = .02;
     // A rigid rotation has zero viscous stress. With w equal to each
@@ -69,7 +305,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     // acceleration plus the rotation of the imposed velocity increment.
     constexpr double omega = .5, ax = .2, ay = -.1;
     const auto x = FE::forms::FormExpr::coordinate();
-    physics.has_body_force_spacetime = true;
+    physics.has_body_force_spacetime = walls == WettedWalls::None;
     physics.body_force_spacetime = {
         ax - omega * ay * dt - omega * omega * (FE::forms::component(x, 0) - .25),
         ay + omega * ax * dt - omega * omega * (FE::forms::component(x, 1) - .2), 0.};
@@ -82,15 +318,253 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     free_surface.generated_interface_domain_id = "drops";
     free_surface.active_domain = ns::FreeSurfaceActiveDomain::LevelSetNegative;
     free_surface.external_pressure = applied_pressure;
+    const bool frozen_exterior = load == ExteriorLoad::CapturedFrozenPressure;
+    const bool pressure_body_force = load == ExteriorLoad::PressureBodyForce;
+    const bool pressure_natural_traction = load == ExteriorLoad::PressureNaturalTraction;
+    const bool pressure_robin_traction = load == ExteriorLoad::PressureRobinTraction;
+    const bool pressure_viscosity = load == ExteriorLoad::PressureViscosity;
+    const bool derived_pressure_reduction = load == ExteriorLoad::DerivedPressureReduction;
+    const bool pressure_reduction = load == ExteriorLoad::PressureReduction || derived_pressure_reduction;
+    const bool velocity_reduction = load == ExteriorLoad::VelocityReduction;
+    const bool pressure_output = load == ExteriorLoad::PressureOutput || load == ExteriorLoad::AlgebraicPressureOutput;
+    const bool velocity_output = load == ExteriorLoad::VelocityOutput || load == ExteriorLoad::AlgebraicVelocityOutput ||
+                                 load == ExteriorLoad::DifferentialVelocityOutput;
+    const bool uses_model = pressure_output || velocity_output;
+    const bool cyclic_model = load == ExteriorLoad::CyclicStateOutput;
+    const bool opaque_model = load == ExteriorLoad::OpaqueOutput;
+    const bool dam_grid = load == ExteriorLoad::DamGrid;
+    const bool uses_reduction = pressure_reduction || velocity_reduction || uses_model;
+    const bool single_wedge = uses_reduction && !comm.isParallel();
+    const bool separate_parent_drop = uses_reduction && comm.isParallel();
+    const bool missing_dependency = load == ExteriorLoad::MissingAuxiliaryDependency;
+    const bool cyclic_dependency = load == ExteriorLoad::CyclicAuxiliaryDependency;
+    const bool lowered_pressure_output = packed == PackedOutput::Named || packed == PackedOutput::BoundAndNamed;
+    const bool cancels_pressure_work = load == ExteriorLoad::Pressure || load == ExteriorLoad::PressureAndVelocity ||
+                                       frozen_exterior || pressure_body_force || pressure_reduction || pressure_output ||
+                                       lowered_pressure_output;
+    const bool pressure_dependent_load = cancels_pressure_work || pressure_natural_traction ||
+                                         pressure_robin_traction || pressure_viscosity;
+    if (load != ExteriorLoad::Constant) {
+        const auto u = system.addField({.name="u", .space=vector, .components=2});
+        const auto p = system.addField({.name="p", .space=scalar});
+        const auto pressure = FE::forms::StateField(p, *scalar, "p");
+        const auto ux = FE::forms::component(FE::forms::StateField(u, *vector, "u"), 0);
+        if (load == ExteriorLoad::Pressure) free_surface.external_pressure = pressure;
+        if (load == ExteriorLoad::PressureAndVelocity) free_surface.external_pressure = pressure + ux;
+        if (load == ExteriorLoad::Velocity) free_surface.external_pressure = applied_pressure + ux;
+        if (dam_grid) {
+            // Literal coefficients from the production dam grid.
+            physics.density = 997.;
+            physics.viscosity = .00088733;
+            physics.body_force = {0., -9.81, 0.};
+            free_surface.external_pressure = 0.;
+        }
+        if (opaque_model) {
+            using namespace FE::systems;
+            const auto instance = system.deploy(use(std::make_shared<OpaqueDatumModel>()).name("wall_datum")
+                .global().partitioned("BackwardEuler").initialize({0.}));
+            free_surface.external_pressure = instance.output("datum");
+        }
+        if (cyclic_model) {
+            using namespace FE::systems;
+            const auto model = aux::model("cyclic_datum", [](ModelFacade& m) {
+                const auto a = m.state("a", AuxiliaryVariableKind::Algebraic);
+                const auto b = m.state("b", AuxiliaryVariableKind::Algebraic);
+                m << alg(a) == a - b;
+                m << alg(b) == b - a;
+                m << out("datum") == a;
+            });
+            const auto instance = system.deploy(use(model).name("wall_datum")
+                .global().partitioned("BackwardEuler").initialize({0., 0.}));
+            free_surface.external_pressure = instance.output("datum");
+        }
+        if (uses_reduction || missing_dependency || cyclic_dependency) {
+            using FE::forms::FormExpr;
+            constexpr auto refresh = FE::systems::AuxiliaryInputUpdateSchedule::EachNonlinearIteration;
+            if (uses_reduction) {
+                // Use the same interpreted kernels as the flow operator.
+                FE::forms::SymbolicOptions reduction_options;
+                reduction_options.jit.enable = false;
+                system.boundaryReductionService(p).setCompilerOptions(reduction_options);
+                system.boundaryReductionService(u).setCompilerOptions(reduction_options);
+                // The velocity-only coefficient never reads the pressure producer.
+                system.registerBoundaryIntegralInput("wet_wall_pressure", FE::forms::frozen(pressure),
+                    vertical_wall, FE::forms::BoundaryFunctional::Reduction::Average, refresh);
+                if (uses_model) {
+                    using namespace FE::systems;
+                    system.registerBoundaryIntegralInput("wet_wall_velocity", FE::forms::frozen(ux),
+                        vertical_wall, FE::forms::BoundaryFunctional::Reduction::Average, refresh);
+                    (void)system.derivedInput("velocity_ambient_pressure",
+                        applied_pressure + FormExpr::auxiliaryInput("wet_wall_velocity"), refresh);
+                    const bool algebraic = load == ExteriorLoad::AlgebraicPressureOutput ||
+                                           load == ExteriorLoad::AlgebraicVelocityOutput;
+                    const bool differential = load == ExteriorLoad::DifferentialVelocityOutput;
+                    const auto model = aux::model("wall_datum_model", [=](ModelFacade& m) {
+                        if (packed != PackedOutput::None)
+                            (void)m.optionalInput("offset", 0., 2);
+                        const auto measurement = m.input("measurement");
+                        const auto other_measurement = m.input("other_measurement");
+                        if (algebraic) {
+                            const auto z = m.state("datum_state", AuxiliaryVariableKind::Algebraic);
+                            m << alg(z) == z - measurement;
+                            m << out("datum") == z;
+                        } else if (differential) {
+                            const auto z = m.state("datum_state");
+                            const auto memory = m.state("memory");
+                            const auto unused = m.state("other_state");
+                            m << ddt(z) == measurement + memory - 2. * z;
+                            m << ddt(memory) == z - memory;
+                            m << ddt(unused) == other_measurement - unused;
+                            m << out("unused_state") == unused;
+                            m << out("datum") == z;
+                        } else {
+                            const auto memory = m.state("memory");
+                            m << ddt(memory) == FormExpr::constant(0.);
+                            m << out("datum") == measurement;
+                        }
+                        m << out("unused_pressure") == other_measurement;
+                    });
+                    const auto instance = system.deploy(use(model).name("wall_datum").global()
+                        .partitioned("BackwardEuler")
+                        .bind("measurement", pressure_output ? "wet_wall_pressure" : "velocity_ambient_pressure")
+                        .bind("other_measurement", pressure_output && packed == PackedOutput::Bound
+                            ? "velocity_ambient_pressure" : "wet_wall_pressure")
+                        .initialize(differential ? std::vector<FE::Real>{applied_pressure, applied_pressure, 0.}
+                                                 : std::vector<FE::Real>{0.}));
+                    const auto named = instance.output("datum");
+                    auto datum = named;
+                    if (packed == PackedOutput::Bound || packed == PackedOutput::BoundAndNamed) {
+                        const auto id = system.auxiliaryOutputIdOf("wall_datum", "datum");
+                        datum = FormExpr::auxiliaryOutputRef(static_cast<std::uint32_t>(id));
+                        if (packed == PackedOutput::BoundAndNamed)
+                            datum = datum + named - applied_pressure;
+                    }
+                    free_surface.external_pressure = algebraic ? datum + ux : datum;
+                } else if (derived_pressure_reduction) {
+                    const auto slot = system.auxiliaryInputRegistry().slotOf("wet_wall_pressure");
+                    (void)system.derivedInput("pressure_ambient", FormExpr::auxiliaryInputRef(static_cast<std::uint32_t>(slot)),
+                                              refresh);
+                    system.auxiliaryInputRegistry().addDependency("pressure_ambient", "wet_wall_pressure");
+                    free_surface.external_pressure = FormExpr::auxiliaryInput("pressure_ambient");
+                } else if (pressure_reduction) {
+                    free_surface.external_pressure = FormExpr::auxiliaryInput("wet_wall_pressure");
+                } else {
+                    system.registerBoundaryIntegralInput("wet_wall_velocity", FE::forms::frozen(ux),
+                        vertical_wall, FE::forms::BoundaryFunctional::Reduction::Average, refresh);
+                    (void)system.derivedInput("velocity_ambient_pressure",
+                        applied_pressure + FormExpr::auxiliaryInput("wet_wall_velocity"), refresh);
+                    free_surface.external_pressure = FormExpr::auxiliaryInput("velocity_ambient_pressure");
+                }
+            } else {
+                (void)system.derivedInput("exterior_datum", FormExpr::auxiliaryInput("wall_datum"), refresh);
+                if (cyclic_dependency)
+                    (void)system.derivedInput("wall_datum", FormExpr::auxiliaryInput("exterior_datum"), refresh);
+                free_surface.external_pressure = FormExpr::auxiliaryInput("exterior_datum");
+            }
+        }
+        if (frozen_exterior || load == ExteriorLoad::SpaceTimeLaw) {
+            const auto body = frozen_exterior
+                ? FE::forms::frozen(pressure)
+                : applied_pressure + (FE::forms::FormExpr::time() - dt) * FE::forms::component(x, 0);
+            using Kind = FE::forms::Value<FE::Real>::Kind;
+            const auto law = FE::forms::law("carried_exterior_load", Kind::Scalar, Kind::Scalar,
+                [body](const FE::forms::FormExpr&, int) { return body; });
+            free_surface.external_pressure = law(FE::forms::FormExpr::constant(0.));
+        }
+        if (pressure_body_force) {
+            // The stationary physical triangle has centroid (-1/48, 5/24)
+            // and position covariance inverse [[384, 384], [384, 672]].
+            // This force cancels the full P1 pressure work on the wedge.
+            const auto dx = FE::forms::component(x, 0) + 1./48.;
+            const auto dy = FE::forms::component(x, 1) - 5./24.;
+            const auto scale = -(pressure - applied_pressure) / physics.density;
+            physics.enable_convection = false;
+            physics.has_body_force_spacetime = true;
+            physics.body_force_spacetime = {scale * (384.*dx + 384.*dy), scale * (384.*dx + 672.*dy), 0.};
+        }
+        if (pressure_natural_traction)
+            physics.traction_neumann.push_back({.boundary_marker=vertical_wall, .traction={0., pressure, 0.}});
+        if (pressure_robin_traction)
+            physics.traction_robin.push_back({.boundary_marker=vertical_wall, .alpha=1., .rhs={0., pressure, 0.}});
+        if (pressure_viscosity) {
+            using Kind = FE::forms::Value<FE::Real>::Kind;
+            const auto deviation = FE::forms::frozen(pressure) - applied_pressure;
+            physics.viscosity_model = FE::forms::law("pressure_viscosity", Kind::Scalar, Kind::Scalar,
+                [deviation](const FE::forms::FormExpr&, int) { return .02 + deviation * deviation; }).model();
+        }
+    }
     free_surface.cut_cell_stabilization.enabled = true;
     free_surface.carry_material_interface = true;
     physics.free_surface.push_back(free_surface);
-    ns::IncompressibleNavierStokesVMSModule(vector, scalar, physics).registerOn(system);
+    try {
+        ns::IncompressibleNavierStokesVMSModule(vector, scalar, physics).registerOn(system);
+    } catch (const std::invalid_argument& error) {
+        if (cyclic_model || opaque_model) {
+            const auto reason = cyclic_model ? "cyclic auxiliary state" : "cannot establish pressure independence";
+            EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos) << error.what();
+            return;
+        }
+        if (missing_dependency || cyclic_dependency) {
+            EXPECT_NE(std::string_view(error.what()).find(missing_dependency ? "unresolved auxiliary input" :
+                                                                             "cyclic auxiliary input"),
+                      std::string_view::npos) << error.what();
+            return;
+        }
+        ASSERT_TRUE(pressure_dependent_load) << error.what();
+        if (pressure_output || lowered_pressure_output)
+            EXPECT_NE(std::string_view(error.what()).find("wet_wall_pressure"), std::string_view::npos) << error.what();
+        if (!pressure_viscosity) EXPECT_FALSE(system.hasOperator("equations"));
+        std::string_view subject = "exterior pressure";
+        if (pressure_body_force) subject = "body force";
+        if (pressure_natural_traction) subject = "natural traction";
+        if (pressure_robin_traction) subject = "Robin traction";
+        if (pressure_viscosity) subject = "residual coefficient";
+        const auto reason = std::string(subject) + " reads the current liquid pressure";
+        EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos) << error.what();
+        return;
+    }
+    if (missing_dependency || cyclic_dependency || cyclic_model || opaque_model) {
+        ADD_FAILURE() << "the exterior pressure certificate accepted an unresolved auxiliary dependency graph";
+        return;
+    }
+    if (walls == WettedWalls::SingleNormal) {
+        system.addSystemConstraint(std::make_unique<FE::constraints::NormalComponentConstraint>(
+            system.findFieldByName("u"), std::vector<int>{vertical_wall}));
+    }
+    if (retry || affine_datum) {
+        system.addSystemConstraint(std::make_unique<CandidateConstraint>(
+            [&](const auto& candidate, auto& constraints) {
+                if (wedge_rows.empty()) return;
+                const auto& owned = candidate.dofHandler().getPartition().locallyOwned();
+                if (affine_datum) {
+                    const auto p0 = candidate.fieldDofOffset(candidate.findFieldByName("p"));
+                    const auto slave = p0 + static_cast<FE::GlobalIndex>(wedge_rows[0]);
+                    const auto master = p0 + static_cast<FE::GlobalIndex>(wedge_rows[1]);
+                    if (owned.contains(slave)) {
+                        constraints.addLine(slave);
+                        constraints.addEntry(slave, master, .25);
+                        constraints.setInhomogeneity(slave, .75 * applied_pressure);
+                    }
+                }
+                if (clamp) {
+                    const auto u0 = candidate.fieldDofOffset(candidate.findFieldByName("u"));
+                    for (const auto scalar : wedge_rows) {
+                        for (int axis = 0; axis < 2; ++axis) {
+                            const auto row = u0 + 2 * static_cast<FE::GlobalIndex>(scalar) + axis;
+                            if (owned.contains(row) && !constraints.isConstrained(row))
+                                constraints.addDirichlet(row, 0.);
+                        }
+                    }
+                }
+            }));
+    }
     system.setup();
+    if (uses_model) system.finalizeAuxiliaryLayout();
     std::vector<FE::Real> phi_vertices(mesh->n_vertices());
     for (std::size_t i = 0; i < phi_vertices.size(); ++i) {
         const auto x = mesh->get_vertex_coords(static_cast<index_t>(i));
-        phi_vertices[i] = x[0] + x[1] - .2;
+        const auto [ax, ay] = to_chart(x[0], x[1]);
+        phi_vertices[i] = ax + ay - .2;
     }
     std::vector<FE::Real> phi_coefficients(system.fieldDofHandler(phi).getNumDofs());
     (void)system.projectMeshVertexValuesToFieldCoefficients(phi, phi_vertices, 1, phi_coefficients);
@@ -98,23 +572,50 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     (void)geometry.refresh();
     auto request = system.cutIntegrationContext()->levelSetGeometrySnapshots().front()->interfaceDomain().request();
     ++request.source.value_revision;
-    std::array<FE::interfaces::PlanarMaterialTriangle, 2> drops;
+    std::vector<FE::interfaces::PlanarMaterialTriangle> drops(single_wedge ? 1u : 2u);
     for (std::size_t k = 0; k < drops.size(); ++k) {
         auto& t = drops[k];
         t.source_parent_global_id = 0;
         t.source_region = 1 + k;
-        const double x = k == 0 ? .05 : .5;
-        const double y = k == 0 ? .05 : .3;
-        t.source_coordinates = t.departure = {{{x,y,0}, {x+.2,y,0}, {x,y+.2,0}}};
+        const double x = k == 0 ? .05 : (single_parent ? .45 : .5);
+        const double y = k == 0 ? .05 : (walls == WettedWalls::SingleNormal || single_parent ? .25 : .3);
+        const double edge = walls == WettedWalls::SingleNormal ? .25 : .2;
+        t.source_coordinates = t.departure = {{{x,y,0}, {x+edge,y,0}, {x,y+edge,0}}};
         t.arrival = t.departure;
         for (auto& point : t.arrival) point[0] += k * dt;
         t.interface_edges = {10 + 3*k, 11 + 3*k, 12 + 3*k};
+        if (separate_parent_drop && k == 1) {
+            // Give each rank a liquid component and a single trace per
+            // parent. The physical boundary reduction integrates cell 0.
+            t.source_parent_global_id = 1;
+            t.departure = t.arrival = {{{.625,.625,0}, {.875,.625,0}, {.625,.875,0}}};
+            t.source_coordinates = {{{.25,.375,0}, {.5,.125,0}, {.5,.375,0}}};
+        }
     }
-    bool owns_source = false;
+    if (walls != WettedWalls::None) {
+        drops[0].source_coordinates = drops[0].departure = drops[0].arrival =
+            {{{0,0,0}, {.2,0,0}, {0,.2,0}}};
+        drops[0].interface_edges = {0, 11, 0};
+        if (walls == WettedWalls::SingleNormal) {
+            drops[0].source_coordinates = drops[0].departure = drops[0].arrival =
+                {{{0,.125,0}, {.25,.125,0}, {0,.375,0}}};
+            drops[0].interface_edges[0] = 10;
+        }
+    }
+    for (auto& drop : drops) {
+        for (auto* points : {&drop.departure, &drop.arrival}) {
+            for (auto& point : *points) {
+                const auto [x, y] = shear(point[0], point[1]);
+                point = {x,y,0.};
+            }
+        }
+    }
+    std::vector<FE::interfaces::PlanarMaterialTriangle> owned_drops;
     system.meshAccess().forEachOwnedCell([&](FE::GlobalIndex cell) {
-        owns_source |= system.meshAccess().getCellGlobalId(cell) == 0;
+        const auto parent = system.meshAccess().getCellGlobalId(cell);
+        for (const auto& drop : drops)
+            if (drop.source_parent_global_id == parent) owned_drops.push_back(drop);
     });
-    const auto owned_drops = std::span(drops).first(owns_source ? drops.size() : 0);
     const auto cut = std::make_shared<FE::interfaces::PlanarMaterialCut>(
         FE::systems::buildDistributedPlanarMaterialCut(request, system.meshAccess(), owned_drops, comm));
     geometry.service()->setMaterialSource("drops", cut);
@@ -134,9 +635,86 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     stage = ns::free_surface::preparePlanarMaterialFlowStage(system, *cut, dt, dt);
     EXPECT_TRUE(stage.context->fieldDofMaps()->contains(background.get()));
     system.setCutIntegrationContext(stage.context);
+    if (retry || affine_datum || cancels_pressure_work || velocity_output || dam_grid) {
+        for (const auto& piece : cut->overlaps) {
+            if (piece.source_region != 1) continue;
+            const auto& rows = stage.layout->volumeRows(
+                system.meshAccess().getCellGlobalId(piece.target_parent), piece.target_region);
+            wedge_rows.insert(wedge_rows.end(), rows.begin(), rows.end());
+        }
+        wedge_rows = FE::systems::collectiveIndexUnion(std::move(wedge_rows), stage.layout->numRows(),
+                                                       comm, "stationary wedge support");
+        ASSERT_EQ(wedge_rows.size(), 3u);
+    }
+    if (walls == WettedWalls::ClampedCorner) {
+        // The free edge has length sqrt(.08), but its pressure work vanishes
+        // after the two walls clamp all three velocity basis nodes.
+        FE::Real wedge_interface = 0.;
+        for (const auto& segment : cut->domain.fragments()) {
+            if (system.meshAccess().isOwnedCell(segment.parent_cell) &&
+                std::any_of(cut->overlaps.begin(), cut->overlaps.end(), [&](const auto& overlap) {
+                    return overlap.source_region == 1 && segment.volume_incidence &&
+                           overlap.target_region == segment.volume_incidence->negative;
+                }))
+                wedge_interface += segment.measure;
+        }
+        EXPECT_NEAR(FE::systems::collectiveSumDouble(wedge_interface, comm), std::sqrt(.08), 1.e-12);
+        try {
+            system.setup();
+            if (!comm.isParallel()) {
+                const auto wedge = std::find_if(cut->overlaps.begin(), cut->overlaps.end(),
+                    [](const auto& overlap) { return overlap.source_region == 1; });
+                ASSERT_NE(wedge, cut->overlaps.end());
+                const auto& rows = stage.layout->volumeRows(0, wedge->target_region);
+                const std::vector<std::size_t> support(rows.begin(), rows.end());
+                checkPressureShift(system, support, std::nullopt, 0., dt, applied_pressure);
+            }
+            ADD_FAILURE() << "the clamped wet wedge was certified by the detached drop";
+        } catch (const std::runtime_error& e) {
+            EXPECT_FALSE(system.isSetup());
+            const std::string_view diagnostic(e.what());
+            EXPECT_NE(diagnostic.find("wet component at pressure support row"), std::string_view::npos) << e.what();
+            EXPECT_NE(diagnostic.find("zero work on all admissible test directions"), std::string_view::npos) << e.what();
+        }
+        return;
+    }
     system.setup();
-    ASSERT_EQ(stage.layout->numRows(), 7);
-    ASSERT_EQ(system.constraints().numConstraints(), 0u);
+    ASSERT_EQ(stage.layout->numRows(), single_wedge ? 3 : (separate_parent_drop ? 6 : 7));
+    if (uses_reduction) {
+        EXPECT_FALSE(system.hasBorderedGlobalFields());
+        EXPECT_EQ(system.fieldMap().totalDofs(), system.dofHandler().getNumDofs());
+    }
+    if (packed != PackedOutput::None)
+        ASSERT_EQ(system.dofHandler().getNumDofs(), 9); // six velocity rows and three pressure rows
+    if (pressure_dependent_load) {
+        if (!comm.isParallel() && cancels_pressure_work)
+            checkPressureShift(system, wedge_rows, std::nullopt, 0., dt, applied_pressure,
+                               frozen_exterior || pressure_reduction || pressure_output || lowered_pressure_output,
+                               uses_reduction);
+        ADD_FAILURE() << "a pressure-dependent residual coefficient was certified";
+        return;
+    }
+    if ((velocity_output && !comm.isParallel()) || dam_grid) {
+        const auto u0 = system.fieldDofOffset(system.findFieldByName("u"));
+        for (const auto row : wedge_rows) {
+            if (stage.layout->key(row).vertex_global_id != 1) continue;
+            checkPressureShift(system, wedge_rows, u0 + 2 * static_cast<FE::GlobalIndex>(row),
+                               -1./32., dt, dam_grid ? 0. : applied_pressure, false, velocity_output, !dam_grid);
+            return;
+        }
+        FAIL() << "the sheared wedge must have a free velocity row";
+    }
+    if (add_ordinary_field) {
+        ASSERT_EQ(system.dofHandler().getEntityDofMap(), nullptr);
+        std::map<int, FE::gauge::GaugeStatus> statuses;
+        for (const auto& mode : system.gaugeRegistry().resolvedModes())
+            if (mode.candidate.field == ordinary)
+                statuses.emplace(mode.candidate.region, mode.status);
+        EXPECT_EQ(statuses, (std::map<int, FE::gauge::GaugeStatus>{
+            {0, FE::gauge::GaugeStatus::Anchored}, {1, FE::gauge::GaugeStatus::ExactNullspace}}));
+        return;
+    }
+    if (walls == WettedWalls::None) ASSERT_EQ(system.constraints().numConstraints(), 0u);
     const auto u = system.findFieldByName("u"), p = system.findFieldByName("p");
     const auto u_field = system.fieldMap().getFieldIndex(system.fieldRecord(u).name);
     const auto p_field = system.fieldMap().getFieldIndex(system.fieldRecord(p).name);
@@ -167,6 +745,10 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
         ASSERT_NE(pattern, nullptr);
         (void)factory->createMatrix(*pattern);
     }
+    if (retry) {
+        checkConstraintRollback(system, *factory, comm, stage.context, wedge_rows, clamp, dt, applied_pressure);
+        return;
+    }
     auto linear = factory->createLinearSolver(lin);
     auto history = ts::TimeHistory::allocate(*factory, system.dofHandler().getNumDofs());
     // The two components share background vertices. Recover which rows
@@ -181,11 +763,36 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     }
     translating = FE::systems::collectiveIndexUnion(std::move(translating), stage.layout->numRows(),
                                                      comm, "translating droplet support");
-    ASSERT_EQ(translating.size(), 4u);
+    ASSERT_EQ(translating.size(), single_wedge ? 0u : (separate_parent_drop ? 3u : 4u));
+    if (!comm.isParallel() && walls == WettedWalls::SingleNormal) {
+        std::vector<std::size_t> wedge;
+        FE::GlobalIndex free_row = -1;
+        bool found_affine_normal = false;
+        for (FE::GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
+            if (std::binary_search(translating.begin(), translating.end(), row)) continue;
+            wedge.push_back(static_cast<std::size_t>(row));
+            const auto vertex = stage.layout->key(row).vertex_global_id;
+            if (vertex == 1) free_row = u_row(row, 0);
+            if (vertex == 0) {
+                const auto line = system.constraints().getConstraint(u_row(row, 0));
+                ASSERT_TRUE(line);
+                ASSERT_EQ(line->entries.size(), 1u);
+                EXPECT_EQ(line->entries.front().master_dof, u_row(row, 1));
+                EXPECT_NEAR(line->entries.front().weight, -.5, 1.e-12);
+                found_affine_normal = true;
+            }
+        }
+        ASSERT_TRUE(found_affine_normal);
+        ASSERT_GE(free_row, 0);
+        // The free x test at background vertex (1,0) has div(v) = 1
+        // on the sheared wedge of area 1/32.
+        checkPressureShift(system, wedge, free_row, -1./32., dt, applied_pressure, false, velocity_reduction);
+    }
     std::vector<FE::Real> initial(system.dofHandler().getNumDofs(), 0.);
     for (FE::GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
         const auto vertex = stage.layout->key(row).vertex_global_id;
         const auto translating_speed = std::binary_search(translating.begin(), translating.end(), row) ? 1. : 0.;
+        if (walls != WettedWalls::None) continue;
         initial.at(u_row(row, 0)) = translating_speed - omega * (coordinates.at(2 * vertex + 1) - .2);
         initial.at(u_row(row, 1)) = omega * (coordinates.at(2 * vertex) - .25);
     }
@@ -205,8 +812,9 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm)
     ASSERT_EQ(report.steps_taken, 1);
     const auto endpoint = FE::systems::captureFeOrderedVectorCollectively(history.uPrev(), comm);
     for (FE::GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
-        EXPECT_NEAR(endpoint.at(u_row(row, 0)), initial.at(u_row(row, 0)) + ax*dt, 1.e-9);
-        EXPECT_NEAR(endpoint.at(u_row(row, 1)), initial.at(u_row(row, 1)) + ay*dt, 1.e-9);
+        const bool driven = walls == WettedWalls::None;
+        EXPECT_NEAR(endpoint.at(u_row(row, 0)), initial.at(u_row(row, 0)) + (driven ? ax*dt : 0.), 1.e-9);
+        EXPECT_NEAR(endpoint.at(u_row(row, 1)), initial.at(u_row(row, 1)) + (driven ? ay*dt : 0.), 1.e-9);
         EXPECT_NEAR(endpoint.at(p_row(row)), applied_pressure, 1.e-9);
     }
 
@@ -273,6 +881,132 @@ TEST(PlanarMaterialFlow, RejectsUnboundRegionalBoundaryDataBeforeRegisteringFiel
     }
 }
 
+TEST(PlanarMaterialFlow, RejectsTheClampedWetWedgeDespiteTheDetachedDrop)
+{
+    checkNativeNewton({}, WettedWalls::ClampedCorner);
+}
+
+TEST(PlanarMaterialFlow, PrescribedPressureFixesTheClampedWetWedge)
+{
+    checkNativeNewton({}, WettedWalls::ClampedCornerWithPressure);
+}
+
+TEST(PlanarMaterialFlow, WallNormalConstraintLeavesFreeSurfacePressureWork)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal);
+}
+
+TEST(PlanarMaterialFlow, RejectsExteriorPressureThatReadsLiquidPressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::Pressure);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureAndVelocity);
+}
+
+TEST(PlanarMaterialFlow, VelocityDependentExteriorLoadRetainsAbsolutePressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::Velocity);
+}
+
+TEST(PlanarMaterialFlow, RejectsFrozenPressureCapturedByExteriorScalarLaw)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::CapturedFrozenPressure);
+}
+
+TEST(PlanarMaterialFlow, RejectsExteriorPressureFromCurrentWallPressureReduction)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureReduction);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::DerivedPressureReduction);
+}
+
+TEST(PlanarMaterialFlow, DerivedVelocityReductionRetainsAbsolutePressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityReduction);
+}
+
+TEST(PlanarMaterialFlow, RejectsCurrentPressureThroughDeployedOutputs)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureOutput);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::AlgebraicPressureOutput);
+}
+
+TEST(PlanarMaterialFlow, VelocityFedOutputsRetainAbsolutePressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityOutput);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::AlgebraicVelocityOutput);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::DifferentialVelocityOutput);
+}
+
+TEST(PlanarMaterialFlow, BoundVelocityOutputsRetainPressureWorkAfterVectorPort)
+{
+    for (const auto load : {ExteriorLoad::VelocityOutput, ExteriorLoad::AlgebraicVelocityOutput}) {
+        SCOPED_TRACE(load == ExteriorLoad::VelocityOutput ? "direct output" : "algebraic state output");
+        checkNativeNewton({}, WettedWalls::SingleNormal, false, load, {.packed=PackedOutput::Bound});
+    }
+}
+
+TEST(PlanarMaterialFlow, BoundPressureOutputsRejectCurrentPressureAfterVectorPort)
+{
+    for (const auto load : {ExteriorLoad::PressureOutput, ExteriorLoad::AlgebraicPressureOutput}) {
+        SCOPED_TRACE(load == ExteriorLoad::PressureOutput ? "direct output" : "algebraic state output");
+        checkNativeNewton({}, WettedWalls::SingleNormal, false, load, {.packed=PackedOutput::Bound});
+    }
+}
+
+TEST(PlanarMaterialFlow, NamedOutputLoweringReadsPressureAfterVectorPort)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityOutput, {.packed=PackedOutput::Named});
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityOutput, {.packed=PackedOutput::BoundAndNamed});
+}
+
+TEST(PlanarMaterialFlow, RejectsOpaqueAndCyclicDeployedOutputDependencies)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::OpaqueOutput);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::CyclicStateOutput);
+}
+
+TEST(PlanarMaterialFlow, ProductionDamGridCoefficientsRetainAbsolutePressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::DamGrid);
+}
+
+TEST(PlanarMaterialFlow, RejectsUnresolvedExteriorPressureAuxiliaryDependencies)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::MissingAuxiliaryDependency);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::CyclicAuxiliaryDependency);
+}
+
+TEST(PlanarMaterialFlow, RejectsBodyForceThatCancelsPressureWork)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureBodyForce);
+}
+
+TEST(PlanarMaterialFlow, RejectsPressureReadsInBoundaryTractionAndViscosity)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureNaturalTraction);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureRobinTraction);
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::PressureViscosity);
+}
+
+TEST(PlanarMaterialFlow, SpaceTimeExteriorScalarLawRetainsAbsolutePressure)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::SpaceTimeLaw);
+}
+
+TEST(PlanarMaterialFlow, AffinePressureDatumFixesTheClampedWetWedge)
+{
+    checkNativeNewton({}, WettedWalls::ClampedCornerWithAffinePressure);
+}
+
+TEST(PlanarMaterialFlow, RetriedConstraintLayoutRechecksPressureWork)
+{
+    checkNativeNewton({}, WettedWalls::SingleNormal, false, ExteriorLoad::Constant, {.retry=true});
+}
+
+TEST(PlanarMaterialFlow, OrdinaryGaugeUsesPhysicalRegionsAlongsideRestrictedFields)
+{
+    checkNativeNewton({}, WettedWalls::None, true);
+}
+
 #if FE_HAS_MPI && defined(FE_HAS_FSILS)
 TEST(PlanarMaterialFlowMPI, NativeNewtonSolvesAcrossTwoWetCellOwners)
 {
@@ -280,6 +1014,75 @@ TEST(PlanarMaterialFlowMPI, NativeNewtonSolvesAcrossTwoWetCellOwners)
     if (comm.size() != 2)
         GTEST_SKIP() << "requires two cell owners";
     checkNativeNewton(comm);
+}
+
+TEST(PlanarMaterialFlowMPI, WallNormalConstraintLeavesFreeSurfacePressureWork)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal);
+}
+
+TEST(PlanarMaterialFlowMPI, ResolvesExteriorLoadDependenciesOnBothRanks)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::Pressure);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::PressureAndVelocity);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::Velocity);
+}
+
+TEST(PlanarMaterialFlowMPI, AffinePressureDatumFixesTheClampedWetWedge)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::ClampedCornerWithAffinePressure);
+}
+
+TEST(PlanarMaterialFlowMPI, RejectsPressureDependentScalarLawAndBodyForce)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::CapturedFrozenPressure);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::PressureBodyForce);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::SpaceTimeLaw);
+}
+
+TEST(PlanarMaterialFlowMPI, ResolvesExteriorPressureAuxiliaryDependenciesOnBothRanks)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two parent owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::PressureReduction);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityReduction);
+}
+
+TEST(PlanarMaterialFlowMPI, ResolvesDeployedExteriorPressureDependenciesOnBothRanks)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2) GTEST_SKIP() << "two parent owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::PressureOutput);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::AlgebraicPressureOutput);
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::VelocityOutput);
+}
+
+TEST(PlanarMaterialFlowMPI, RetriedConstraintLayoutRechecksPressureWork)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::SingleNormal, false, ExteriorLoad::Constant, {.retry=true});
+}
+
+TEST(PlanarMaterialFlowMPI, RejectsTheClampedWetWedgeCollectively)
+{
+    const FE::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "requires two cell owners";
+    checkNativeNewton(comm, WettedWalls::ClampedCorner);
 }
 #endif
 } // namespace
