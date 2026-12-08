@@ -100,7 +100,9 @@ TEST(PlanarMaterialP1ProjectionMPI, ChecksVelocityCorrectionRangeAcrossSourceOwn
 }
 
 #if defined(FE_HAS_EIGEN)
-void checkTinySupportProjection(std::size_t channels)
+constexpr std::array<Real, 4> uniformHistory{2.8113708134818927, -9.5069744540186925, 1.8953174841007017, 0.};
+
+void checkTinySupportProjection(std::span<const Real> uniform, bool include_history = true, Real thin_shift = 0.)
 {
     using Point = std::array<Real, 3>;
     const CollectiveCommunicator comm(MPI_COMM_WORLD);
@@ -128,10 +130,12 @@ void checkTinySupportProjection(std::size_t channels)
     });
     const auto old = buildDistributedPlanarMaterialCut(projectionRequest(1), mesh, seeds, comm);
     const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
-    const auto moved = old.mapVertices(mesh, [](const auto& region, const Point&, Point x) {
+    const auto moved = old.mapVertices(mesh, [thin_shift](const auto& region, const Point&, Point x) {
         if (region.parent_cell_global_id == 1) {
             x[0] += 1. / 64;
             x[1] += 1. / 128;
+        } else {
+            x[0] += thin_shift;
         }
         return x;
     });
@@ -144,7 +148,7 @@ void checkTinySupportProjection(std::size_t channels)
 
     // Three incoming scalar samples from a native history, on this reduced geometry.
     const std::array<Real, 3> history{-9.5069744540186925, 0., 2.8113708134818927};
-    const std::array<Real, 4> uniform{2.8113708134818927, -9.5069744540186925, 1.8953174841007017, 0.};
+    const auto channels = uniform.size();
     const std::size_t history_channel = channels == 1 ? 0 : 2;
     std::vector<Real> accepted(static_cast<std::size_t>(source.numRows()) * channels);
     std::vector<Real> control(static_cast<std::size_t>(source.numRows()));
@@ -153,7 +157,7 @@ void checkTinySupportProjection(std::size_t channels)
         control[row] = 1 + static_cast<Real>(key.vertex_global_id);
         for (std::size_t k = 0; k < channels; ++k)
             accepted[static_cast<std::size_t>(row) * channels + k] =
-                key.anchor_parent_global_id == 0 && k == history_channel
+                include_history && key.anchor_parent_global_id == 0 && k == history_channel
                     ? history.at(key.vertex_global_id) : uniform[k];
         if (channels == 4)
             accepted[static_cast<std::size_t>(row) * channels + 1] = control[row];
@@ -167,8 +171,9 @@ void checkTinySupportProjection(std::size_t channels)
         const auto& key = target.key(row);
         for (std::size_t k = 0; k < channels; ++k) {
             const Real value = projected[static_cast<std::size_t>(row) * channels + k];
-            if (key.anchor_parent_global_id == 0 && k == history_channel) {
+            if (key.anchor_parent_global_id == 0 && k == history_channel)
                 stationary.at(key.vertex_global_id) = value;
+            if (include_history && key.anchor_parent_global_id == 0 && k == history_channel) {
                 EXPECT_NEAR(value, history.at(key.vertex_global_id), 5e-13);
             } else {
                 const Real expected = channels == 4 && k == 1 ? control[row] : uniform[k];
@@ -178,7 +183,15 @@ void checkTinySupportProjection(std::size_t channels)
     }
     // Exact averages of y times each parent basis function on the dyadic
     // stationary triangle. The area cancels from the relative moment test.
-    const Real m0 = 55 * h * h / 96, m2 = 9 * h * h / 32, m1 = h / 2 - m0 - m2;
+    const Real m0 = 55 * h * h / 96 - thin_shift * h / 2, m2 = 9 * h * h / 32, m1 = h / 2 - m0 - m2;
+    if (!include_history) {
+        // Divide by the known nonzero constant before integrating. Its weak
+        // moment on the thin patch can be subnormal in physical units.
+        const Real c = uniform[history_channel];
+        EXPECT_NEAR(m0 * (stationary[0] / c) + m1 * (stationary[1] / c) + m2 * (stationary[2] / c),
+                    h / 2, 1e-11 * h / 2);
+        return;
+    }
     const Real source_moment = m0 * history[0] + m2 * history[2];
     EXPECT_NEAR(m0 * stationary[0] + m1 * stationary[1] + m2 * stationary[2],
                 source_moment, 1e-11 * std::abs(source_moment));
@@ -186,13 +199,32 @@ void checkTinySupportProjection(std::size_t channels)
 
 TEST(PlanarMaterialP1ProjectionMPI, TransfersScalarOnTinyWetSupportWithDisconnectedTranslation)
 {
-    checkTinySupportProjection(1);
+    checkTinySupportProjection(std::span(uniformHistory).first(1));
 }
 
 TEST(PlanarMaterialP1ProjectionMPI, TransfersMultipleChannelsOnTinyWetSupportWithDisconnectedTranslation)
 {
-    checkTinySupportProjection(3);
-    checkTinySupportProjection(4); // Also compare an independent nonuniform field and an exactly zero field.
+    checkTinySupportProjection(std::span(uniformHistory).first(3));
+    checkTinySupportProjection(uniformHistory); // Compare an independent nonuniform field and an exactly zero field.
+}
+
+TEST(PlanarMaterialP1ProjectionMPI, PreservesUniformTranslationWithSubnormalAbsoluteMoments)
+{
+    for (const Real value : {std::ldexp(1., -925), std::ldexp(1., -960), std::ldexp(2.8113708134818927, -965),
+                             std::ldexp(1., -980), -std::ldexp(1., -980)}) {
+        SCOPED_TRACE(value);
+        checkTinySupportProjection(std::array{value}, false, -std::ldexp(1., -26));
+    }
+}
+
+TEST(PlanarMaterialP1ProjectionMPI, PreservesSmallUniformFieldsWhileRefiningAnotherChannel)
+{
+    auto uniform = uniformHistory;
+    for (const Real value : {std::ldexp(1., -980), -std::ldexp(1., -980)}) {
+        SCOPED_TRACE(value);
+        uniform[3] = value;
+        checkTinySupportProjection(uniform);
+    }
 }
 
 TEST(PlanarMaterialP1ProjectionMPI, DryPeerRejectsAHiddenSourceMassLossOrEqualAreaSubstitution)
