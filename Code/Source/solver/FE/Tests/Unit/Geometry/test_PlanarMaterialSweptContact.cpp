@@ -200,6 +200,57 @@ TEST(PlanarMaterialSweep, SimultaneousAdmissibleAndClipped) {
     EXPECT_FALSE(forged);
 }
 
+TEST(PlanarMaterialSweep, ReceivingChartWithReusedIdentifiersMustMatchTheIncomingMaterial)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    interfaces::CutInterfaceDomainRequest req;
+    req.generated_domain_id = "provenance";
+    req.interface_marker = 1;
+    req.source = interfaces::LevelSetInterfaceSource::fromEvaluator("provenance",1,1);
+    req.quadrature_order = 2;
+    const auto pair = [](Real speed) {
+        return std::array{reaching(11,.75,.0625,.09375,{.71875,.078125,0},{speed,0,0},true),
+            reaching(12,.75,.0625,.09375,{.78125,.078125,0},{-speed,0,0},false)};
+    };
+    const auto a = pair(.03125), b = pair(.015625);
+    const auto hit_a = firstDistributedPlanarMaterialContact(a,0,0,1,{});
+    const auto hit_b = firstDistributedPlanarMaterialContact(b,0,0,1,{});
+    ASSERT_TRUE(hit_a && hit_b);
+    EXPECT_FALSE(hit_a->sameMaterialEvent(*hit_b));
+    const auto cut = buildDistributedPlanarMaterialCut(req,mesh,b,{});
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
+    EXPECT_TRUE(planarMaterialContactSharesSupport(*hit_b,cut,layout,mesh,{}));
+    EXPECT_FALSE(planarMaterialContactSharesSupport(*hit_a,cut,layout,mesh,{}));
+}
+
+TEST(PlanarMaterialSweep, ACorrectedExtensionMustRetainWetMaterialFromTheRequestedInterval)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    interfaces::CutInterfaceDomainRequest req;
+    req.generated_domain_id = "extension";
+    req.interface_marker = 1;
+    req.source = interfaces::LevelSetInterfaceSource::fromEvaluator("extension",1,1);
+    req.quadrature_order = 2;
+    const auto pair = [](double lo) {
+        return std::array{reaching(11,.375,lo,.75,{.1875,.5,0},{.0625,.25,0},true),
+            reaching(12,.375,lo,.75,{.5,.3125,0},{-.0625,.25,0},false)};
+    };
+    const auto corrected = pair(.59375);
+    const auto actual = firstDistributedPlanarMaterialContact(corrected,0,0,1,{});
+    ASSERT_TRUE(actual && actual->positive_span);
+    const auto cut = buildDistributedPlanarMaterialCut(req,mesh,corrected,{});
+    const auto layout = dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
+    for (double lo : {.609375,.625,.6875}) {
+        const auto selected = firstDistributedPlanarMaterialContact(pair(lo),0,0,1,{});
+        ASSERT_TRUE(selected && selected->positive_span);
+        ASSERT_TRUE(actual->coversMaterialEvent(*selected));
+        EXPECT_FALSE(selected->coversMaterialEvent(*actual));
+        interfaces::PlanarMaterialContact wet;
+        ASSERT_TRUE(planarMaterialContactSharesSupport(*actual,cut,layout,mesh,{},nullptr,&wet));
+        EXPECT_EQ(wet.intersectsEachMaterialSpan(*selected),lo<.625);
+    }
+}
+
 TEST(PlanarMaterialSweep, APositiveWetRemainderSurvivesClippingWhileASingleEndpointDoesNot)
 {
     forms::test::SingleTriangleMeshAccess mesh;

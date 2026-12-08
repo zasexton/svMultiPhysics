@@ -1622,6 +1622,21 @@ std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedContactTraces(
                         const auto d=affinePoint(parent,chart.image_in_parent[(k+1)%3]);
                         const auto original=sharedEdgeSpan(a,b,c,d);
                         if (!original) continue;
+                        // Pull both reported span endpoints through this immutable
+                        // receiving simplex to the accepted material time. Equality
+                        // at two points certifies the affine pairing along the span.
+                        bool matches = true;
+                        for (unsigned j = 0; j < 2; ++j) {
+                            const auto& x = j ? b : a;
+                            const auto xi = inversePoint(chart.image_in_parent,inversePoint(parent,x));
+                            const auto old = affinePoint(chart.old_physical,xi);
+                            const auto curvature = chart.motion ? affinePoint(chart.motion->k,xi) : Vertex{};
+                            const auto& s = w.step_origin;
+                            const auto& material = w.departure[side][j];
+                            matches &= old.x+s*(x.x-old.x+(s-1)*curvature.x) == material[0] &&
+                                       old.y+s*(x.y-old.y+(s-1)*curvature.y) == material[1];
+                        }
+                        if (!matches) continue;
                         const auto tip=affinePoint(parent,chart.image_in_parent[(k+2)%3]);
                         const bool left=orient(a,b,tip)>0;
                         for (std::size_t n=0; n<polygon.size(); ++n) {
