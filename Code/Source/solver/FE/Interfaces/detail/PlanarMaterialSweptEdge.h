@@ -19,20 +19,27 @@ struct PlanarMaterialSweptEdge {
     std::uint64_t edge_id{};
 };
 
+std::array<ExactPlanarPoint,3> materialTriangleAtStepOrigin(const PlanarMaterialTriangle& triangle,
+    const boost::multiprecision::cpp_rational& origin);
+
 void appendPlanarMaterialSweptEdges(const PlanarMaterialTriangle& triangle, Real elapsed,
                                      std::vector<PlanarMaterialSweptEdge>& edges);
 
 struct PlanarContactSpan {
     std::array<PlanarMaterialSourceId, 2> sources; // current leg only
+    std::array<std::array<std::uint64_t,2>,2> donors; // same side order as sources and departure
     std::array<std::uint64_t, 2> edges;
     Real elevation;
     std::array<ExactPlanarPoint, 2> location;
+    std::array<bool,2> wet_left{}; // material lies left of the lexicographically directed original face
+    std::array<bool,2> junction{}; // separate boundary branches meet at this material vertex
     boost::multiprecision::cpp_rational step_origin; // normalized time of the accepted state on this leg
     // For each incoming edge, the material coordinates of the two span
     // endpoints at physical step start, including a GA continuation's pullback.
     std::array<std::array<ExactPlanarPoint, 2>, 2> departure;
 };
 struct PlanarMaterialContactEvidence {
+    bool stable_donors{};
     std::vector<PlanarContactSpan> spans;
     void appendWetInterval(const PlanarContactSpan& span, const boost::multiprecision::cpp_rational& lo,
                            const boost::multiprecision::cpp_rational& hi);
@@ -54,7 +61,8 @@ struct SweptContactFinding {
 void appendSweptContact(std::vector<std::uint64_t>& words, const SweptContactFinding&);
 [[nodiscard]] SweptContactFinding readSweptContact(std::span<const std::uint64_t>& words);
 [[nodiscard]] int compareSweptContactTime(const SweptContactFinding&, const SweptContactFinding&);
-[[nodiscard]] PlanarMaterialContact resolveSimultaneousContacts(std::span<const SweptContactFinding>);
+[[nodiscard]] PlanarMaterialContact resolveSimultaneousContacts(std::span<const SweptContactFinding>,
+                                                                    bool stable_donors = false);
 
 [[nodiscard]] std::optional<SweptContactFinding> firstPlanarMaterialEdgeContact(
     const PlanarMaterialSweptEdge& a, const PlanarMaterialSweptEdge& b,
