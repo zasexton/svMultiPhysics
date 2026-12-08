@@ -226,12 +226,36 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
     // Check the returned coefficients in the scaled equations. Componentwise
     // backward error prevents a large neighboring row or field from hiding
     // excessive residual on a small support.
-    for (int k = 0; k < channels; ++k) {
-        const Eigen::VectorXd scaled = result.col(k).cwiseProduct(scale);
+    const auto failedRows = [&](int k, const Eigen::VectorXd& scaled) {
         const Eigen::VectorXd residual = (mass * scaled - rhs.col(k)).cwiseAbs();
         const Eigen::VectorXd magnitude = mass.cwiseAbs() * scaled.cwiseAbs() + rhs.col(k).cwiseAbs();
-        if (!residual.allFinite() || !magnitude.allFinite() ||
-            (residual.array() > 1e-11 * magnitude.array()).any())
+        if (!residual.allFinite() || !magnitude.allFinite())
+            throw std::runtime_error("material projection weighted residual exceeds tolerance");
+        return (residual.array() > 1e-11 * magnitude.array()).eval();
+    };
+    for (int k = 0; k < channels; ++k) {
+        const Eigen::VectorXd scaled = result.col(k).cwiseProduct(scale);
+        const auto failed = failedRows(k, scaled);
+        if (!failed.any())
+            continue;
+
+        // Restoring the local datum can expose cancellation in a small absolute
+        // moment. Refine against the stored absolute RHS only on failed rows.
+        Eigen::Matrix<long double, Eigen::Dynamic, 1> defect = failed.select(rhs.col(k), 0.).cast<long double>();
+        for (int col = 0; col < rows; ++col)
+            for (Matrix::InnerIterator it(mass, col); it; ++it)
+                if (failed[it.row()])
+                    defect[it.row()] -= static_cast<long double>(it.value()) * scaled[col];
+        const Eigen::VectorXd update = factor.solve(defect.cast<Real>()).cwiseQuotient(scale);
+        if (!update.allFinite())
+            throw std::runtime_error("material projection correction exceeds representable range");
+        for (int row = 0; row < rows; ++row)
+            if (update[row] != 0)
+                result(row, k) += update[row];
+
+        // The solve can change neighboring coefficients. Apply the original
+        // componentwise test to every row of the returned field again.
+        if (failedRows(k, result.col(k).cwiseProduct(scale)).any())
             throw std::runtime_error("material projection weighted residual exceeds tolerance");
     }
     return {result.data(), result.data() + result.size()};
