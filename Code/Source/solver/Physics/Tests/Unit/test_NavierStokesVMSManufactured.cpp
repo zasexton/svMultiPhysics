@@ -2236,6 +2236,53 @@ std::array<double, 3> nestedErrors(int n, const Result& coarse, int n_ref, const
     return {std::sqrt(velocity_l2), std::sqrt(velocity_l2 + gradient), std::sqrt(pressure_l2)};
 }
 
+/// The rates of errors e_k on the nested squares sizes[k], each twice the
+/// previous, in the three quantities of nestedErrors: log2(e_k / e_k+1) for
+/// each pair, the finest pair's rate and the least-squares slope of -log2 e
+/// over log2 N, printed as "rate <label> ...".
+struct SpatialRates {
+    std::array<double, 3> finest{};
+    std::array<double, 3> least_squares{};
+};
+
+SpatialRates spatialRates(const std::string& label, const std::vector<int>& sizes,
+                          const std::vector<std::array<double, 3>>& errors)
+{
+    SpatialRates result;
+    std::cout << std::setprecision(6);
+    for (int q = 0; q < 3; ++q) {
+        for (std::size_t k = 0; k + 1 < errors.size(); ++k) {
+            std::cout << "rate " << label << ' ' << sizes[k] << "->" << sizes[k + 1] << " quantity " << q << ' '
+                      << std::log2(errors[k][q] / errors[k + 1][q]) << '\n';
+        }
+        result.finest[q] = std::log2(errors[errors.size() - 2][q] / errors.back()[q]);
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (std::size_t k = 0; k < errors.size(); ++k) {
+            const double x = std::log2(static_cast<double>(sizes[k])), y = -std::log2(errors[k][q]);
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+        }
+        const double m = static_cast<double>(errors.size());
+        result.least_squares[q] = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+    }
+    std::cout << "rate " << label << " finest " << result.finest[0] << ' ' << result.finest[1] << ' '
+              << result.finest[2] << " least_squares " << result.least_squares[0] << ' ' << result.least_squares[1]
+              << ' ' << result.least_squares[2] << '\n';
+    return result;
+}
+
+/// The rates of the errors against the exact solution between the squares N
+/// and 2N: velocity L2, velocity H1, pressure L2.
+void printExactRate(int n, const Result& coarse, int n_fine, const Result& fine)
+{
+    std::cout << "rate exact " << n << "->" << n_fine << ' '
+              << std::log2(coarse.error.velocity_l2 / fine.error.velocity_l2) << ' '
+              << std::log2(coarse.error.velocity_h1 / fine.error.velocity_h1) << ' '
+              << std::log2(coarse.error.pressure_l2 / fine.error.pressure_l2) << '\n';
+}
+
 // Phase 3 (c): spatial rates at a fixed step (dt = 1e-2) from consecutive
 // differences of nested solutions, d_N = |u_N - u_2N| (the time-discrete
 // reference of each level is the next finer one), N = 8 ... 64 with N = 128 as
@@ -2259,36 +2306,60 @@ TEST(NavierStokesVMSManufactured, DISABLED_DynamicSubgridScalesSpatialConvergenc
                   << differences.back()[0] << " u_H1=" << differences.back()[1] << " p_L2=" << differences.back()[2]
                   << '\n';
     }
-    std::array<double, 3> finest{}, fit{};
-    for (int q = 0; q < 3; ++q) {
-        for (std::size_t k = 0; k + 1 < differences.size(); ++k) {
-            std::cout << "rate consecutive " << sizes[k] << "->" << sizes[k + 1] << " quantity " << q << ' '
-                      << std::log2(differences[k][q] / differences[k + 1][q]) << '\n';
-        }
-        finest[q] = std::log2(differences[differences.size() - 2][q] / differences.back()[q]);
-        double sx = 0, sy = 0, sxx = 0, sxy = 0;
-        for (std::size_t k = 0; k < differences.size(); ++k) {
-            const double x = std::log2(static_cast<double>(sizes[k])), y = -std::log2(differences[k][q]);
-            sx += x;
-            sy += y;
-            sxx += x * x;
-            sxy += x * y;
-        }
-        const double m = static_cast<double>(differences.size());
-        fit[q] = (m * sxy - sx * sy) / (m * sxx - sx * sx);
-    }
-    std::cout << "rate consecutive finest " << finest[0] << ' ' << finest[1] << ' ' << finest[2] << " least_squares "
-              << fit[0] << ' ' << fit[1] << ' ' << fit[2] << '\n';
+    const auto measured = spatialRates("consecutive", sizes, differences);
     for (std::size_t k = 0; k + 2 < sizes.size(); ++k) {
-        std::cout << "rate exact " << sizes[k] << "->" << sizes[k + 1] << ' '
-                  << std::log2(runs[k].error.velocity_l2 / runs[k + 1].error.velocity_l2) << ' '
-                  << std::log2(runs[k].error.velocity_h1 / runs[k + 1].error.velocity_h1) << ' '
-                  << std::log2(runs[k].error.pressure_l2 / runs[k + 1].error.pressure_l2) << '\n';
+        printExactRate(sizes[k], runs[k], sizes[k + 1], runs[k + 1]);
     }
-    for (const auto& rate : {finest, fit}) {
+    for (const auto& rate : {measured.finest, measured.least_squares}) {
         EXPECT_GE(rate[0], 1.7);
         EXPECT_GE(rate[1], 0.85);
         EXPECT_GE(rate[2], 0.85);
+    }
+}
+
+// Phase 3 (c) against a time-discrete fine reference: N = 8 ... 64 at the step
+// of the consecutive test (dt = 1e-2, 25 steps), each against the same-step
+// solution on N_ref = 256, four times the finest level; the rates per pair, the
+// finest pair's rate and the least-squares rate, and the errors against the
+// exact solution.  For errors C h^p of one sign the reference lowers e_N by the
+// factor 1 - (N / N_ref)^p, which raises the finest pair's rate by
+// log2((1 - 8^-p) / (1 - 4^-p)): 0.07 for p = 2 and 0.22 for p = 1 (0.32 and
+// 0.58 with N_ref = 128).  The reference needs far more memory than the levels
+// (its start-up solves peak at about 18.2 GB, where N = 128 peaks at 3.3 GB).
+// Long: run on demand, by its full name, on a machine with the memory.
+TEST(NavierStokesVMSManufactured, DISABLED_DynamicSubgridScalesSpatialConvergenceAgainstReference)
+{
+    constexpr int steps = 25;
+    constexpr int reference_size = 256;
+    const std::vector<int> sizes{8, 16, 32, 64};
+    const auto run = [&](int n) {
+        auto result = solve(ManufacturedRun{.n = n, .steps = steps, .stabilization = dynamic_subscales});
+        std::cout << std::setprecision(6) << "spatial N=" << n << " exact: u_L2=" << result.error.velocity_l2
+                  << " u_H1=" << result.error.velocity_h1 << " p_L2=" << result.error.pressure_l2
+                  << " newton=" << result.newton_iterations << '\n';
+        return result;
+    };
+    std::vector<Result> runs;
+    for (const int n : sizes) {
+        runs.push_back(run(n));
+    }
+    const auto reference = run(reference_size);
+    std::vector<std::array<double, 3>> errors;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        errors.push_back(nestedErrors(sizes[i], runs[i], reference_size, reference));
+        std::cout << std::setprecision(6) << "reference N=" << sizes[i] << " |u_N - u_" << reference_size
+                  << "|: u_L2=" << errors.back()[0] << " u_H1=" << errors.back()[1] << " p_L2=" << errors.back()[2]
+                  << '\n';
+    }
+    const auto measured = spatialRates("reference", sizes, errors);
+    for (std::size_t k = 0; k + 1 < sizes.size(); ++k) {
+        printExactRate(sizes[k], runs[k], sizes[k + 1], runs[k + 1]);
+    }
+    for (const auto& [kind, rate] :
+         {std::pair{"finest pair", measured.finest}, std::pair{"least squares", measured.least_squares}}) {
+        EXPECT_GE(rate[0], 1.7) << "velocity L2, " << kind;
+        EXPECT_GE(rate[1], 0.85) << "velocity H1, " << kind;
+        EXPECT_GE(rate[2], 0.85) << "pressure L2, " << kind;
     }
 }
 
