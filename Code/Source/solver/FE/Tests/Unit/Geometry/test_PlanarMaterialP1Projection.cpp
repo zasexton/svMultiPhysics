@@ -8,6 +8,8 @@
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialP1Projection.h"
 
+#include <limits>
+
 namespace svmp::FE::systems
 {
 namespace
@@ -202,6 +204,12 @@ TEST(PlanarMaterialP1Projection, ResolvesTinyPositiveSupportAndAcceptsACompletel
     const auto now = buildPlanarMaterialCut(epoch(2), mesh, moved);
     const auto target = buildPlanarMaterialP1Layout(now, mesh);
     const std::array<Real, 3> accepted{1, -2 / h, 3 / h};
+    auto nonfinite = accepted;
+    nonfinite[1] = std::numeric_limits<Real>::quiet_NaN();
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, nonfinite, 1, 2),
+                 std::invalid_argument);
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, accepted, 1u << 22, 2),
+                 std::length_error);
     const auto result = projectPlanarMaterialP1(source, target, now, mesh, accepted, 1, 2);
     ASSERT_EQ(result.size(), 3u);
     for (std::size_t i = 0; i < 3; ++i)
