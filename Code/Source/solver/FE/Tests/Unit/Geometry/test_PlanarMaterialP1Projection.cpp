@@ -8,6 +8,9 @@
 #include "Mesh/Mesh.h"
 #include "Systems/PlanarMaterialP1Projection.h"
 
+#include <bit>
+#include <limits>
+
 namespace svmp::FE::systems
 {
 namespace
@@ -202,6 +205,12 @@ TEST(PlanarMaterialP1Projection, ResolvesTinyPositiveSupportAndAcceptsACompletel
     const auto now = buildPlanarMaterialCut(epoch(2), mesh, moved);
     const auto target = buildPlanarMaterialP1Layout(now, mesh);
     const std::array<Real, 3> accepted{1, -2 / h, 3 / h};
+    auto nonfinite = accepted;
+    nonfinite[1] = std::numeric_limits<Real>::quiet_NaN();
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, nonfinite, 1, 2),
+                 std::invalid_argument);
+    EXPECT_THROW((void)projectPlanarMaterialP1(source, target, now, mesh, accepted, 1u << 22, 2),
+                 std::length_error);
     const auto result = projectPlanarMaterialP1(source, target, now, mesh, accepted, 1, 2);
     ASSERT_EQ(result.size(), 3u);
     for (std::size_t i = 0; i < 3; ++i)
@@ -227,6 +236,36 @@ TEST(PlanarMaterialP1Projection, ResolvesTinyPositiveSupportAndAcceptsACompletel
     const auto dry = buildPlanarMaterialCut(epoch(3), mesh, {});
     const auto empty = buildPlanarMaterialP1Layout(dry, mesh);
     EXPECT_TRUE(projectPlanarMaterialP1(empty, empty, dry, mesh, {}, 5, 2).empty());
+}
+
+TEST(PlanarMaterialP1Projection, PreservesOrRejectsUniformFieldsAtTheScaledEquationRangeLimit)
+{
+    const Real side = std::ldexp(1.75, -24);
+    const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
+    auto base = std::make_shared<svmp::MeshBase>();
+    base->build_from_arrays(2, {0, 0, side, 0, 0, side}, {0, 3}, {0, 1, 2}, {tri});
+    base->finalize();
+    const auto native = svmp::create_mesh(std::move(base));
+    const assembly::MeshAccess mesh(*native);
+    auto t = patch(1, {{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}});
+    t.departure = t.arrival = {{{0, 0, 0}, {side, 0, 0}, {0, side, 0}}};
+    const auto old = buildPlanarMaterialCut(epoch(1), mesh, {&t, 1});
+    const auto source = buildPlanarMaterialP1Layout(old, mesh);
+    const auto moved = old.mapVertices(mesh, [](const auto&, const Point&, const Point& x) { return x; });
+    const auto now = buildPlanarMaterialCut(epoch(2), mesh, moved);
+    const auto target = buildPlanarMaterialP1Layout(now, mesh);
+    const Real minimum = std::numeric_limits<Real>::min();
+    for (Real value : {minimum, -minimum}) {
+        std::vector<Real> result;
+        try {
+            result = projectPlanarMaterialP1(source, target, now, mesh, std::array{value, value, value}, 1, 2);
+        } catch (const std::range_error&) {
+            continue;
+        }
+        ASSERT_EQ(result.size(), 3u);
+        for (Real coefficient : result)
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(coefficient), std::bit_cast<std::uint64_t>(value));
+    }
 }
 } // namespace
 } // namespace svmp::FE::systems
