@@ -9035,6 +9035,17 @@ TEST(MovingDomainPhysics,
         "\"operator_source\":\"Fitted free-surface prescribed tangential "
         "mesh velocity on marker 172\","
         "\"policy_qualification\":\"supported_configuration_envelope\"");
+    // The carried material interface options follow the generated interface
+    // geometry.
+    constexpr std::string_view generated_geometry_fragment =
+        "\"generated_interface_geometry\":\"LinearCorner\"";
+    const auto generated_geometry =
+        expected_with_aggregation_guards.find(generated_geometry_fragment);
+    ASSERT_NE(generated_geometry, std::string::npos);
+    expected_with_aggregation_guards.insert(
+        generated_geometry + generated_geometry_fragment.size(),
+        ",\"carry_material_interface\":false,"
+        "\"material_interface_displacement_tolerance\":1.0000000000000001e-09");
     // The resolved section (decision D47) follows the keys above, which are
     // unchanged.
     constexpr std::string_view resolved_fragment = ",\"resolved\":";
