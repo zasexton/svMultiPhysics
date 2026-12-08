@@ -1439,8 +1439,8 @@ TEST(OpenVesselExamples,
            .transient_scheme = "BackwardEuler",
            .continue_previous_simulation = true},
        ExceptionCategory::RuntimeError,
-       "[svMultiPhysics::Application] <Continue_previous_simulation> is not "
-       "supported by the new solver yet. Set <Use_new_OOP_solver>false"
+       "[svMultiPhysics::Application] <Continue_previous_simulation> requires "
+       "a carried planar material restart. Set <Use_new_OOP_solver>false"
        "</Use_new_OOP_solver> to use the legacy solver.",
        true,
        true},
