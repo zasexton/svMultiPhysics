@@ -3,6 +3,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <bit>
+#include <cmath>
 #include <limits>
 
 #if SVMP_FE_WITH_MESH
@@ -98,6 +100,101 @@ TEST(PlanarMaterialP1ProjectionMPI, ChecksVelocityCorrectionRangeAcrossSourceOwn
 }
 
 #if defined(FE_HAS_EIGEN)
+void checkTinySupportProjection(std::size_t channels)
+{
+    using Point = std::array<Real, 3>;
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two region owners";
+    const auto native = projectedSquare(0, comm.rank());
+    const assembly::MeshAccess mesh(*native);
+    const Real h = std::ldexp(1., -23);
+    std::vector<interfaces::PlanarMaterialTriangle> seeds;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        const auto parent = mesh.getCellGlobalId(cell);
+        auto& t = seeds.emplace_back();
+        t.source_parent_global_id = parent;
+        t.source_region = 1;
+        if (parent == 0)
+            t.arrival = {{{1 - 2 * h, h / 4, 0}, {1 - h, h / 4, 0}, {1 - 2 * h, h, 0}}};
+        else
+            t.arrival = {{{.75, .5, 0}, {.875, .5, 0}, {.75, .625, 0}}};
+        t.source_coordinates = t.departure = t.arrival;
+        if (parent == 1)
+            for (auto& x : t.source_coordinates)
+                x = {x[0] + x[1] - 1, 1 - x[0], 0};
+        const auto edge = static_cast<std::uint64_t>(3 * parent + 1);
+        t.interface_edges = {edge, edge + 1, edge + 2};
+    });
+    const auto old = buildDistributedPlanarMaterialCut(projectionRequest(1), mesh, seeds, comm);
+    const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+    const auto moved = old.mapVertices(mesh, [](const auto& region, const Point&, Point x) {
+        if (region.parent_cell_global_id == 1) {
+            x[0] += 1. / 64;
+            x[1] += 1. / 128;
+        }
+        return x;
+    });
+    const auto arriving = buildDistributedPlanarMaterialCut(projectionRequest(2), mesh, moved, comm);
+    const auto target = dofs::buildPlanarMaterialP1Layout(arriving, mesh, comm);
+    ASSERT_EQ(source.numRows(), 6);
+    ASSERT_EQ(target.numRows(), 6);
+    ASSERT_FALSE(collectiveAnyTrue(arriving.overlaps.size() != 1 ||
+        !(arriving.overlaps.front().source_measure > 0), comm));
+
+    // Three incoming scalar samples from a native history, on this reduced geometry.
+    const std::array<Real, 3> history{-9.5069744540186925, 0., 2.8113708134818927};
+    const std::array<Real, 4> uniform{2.8113708134818927, -9.5069744540186925, 1.8953174841007017, 0.};
+    const std::size_t history_channel = channels == 1 ? 0 : 2;
+    std::vector<Real> accepted(static_cast<std::size_t>(source.numRows()) * channels);
+    std::vector<Real> control(static_cast<std::size_t>(source.numRows()));
+    for (GlobalIndex row = 0; row < source.numRows(); ++row) {
+        const auto& key = source.key(row);
+        control[row] = 1 + static_cast<Real>(key.vertex_global_id);
+        for (std::size_t k = 0; k < channels; ++k)
+            accepted[static_cast<std::size_t>(row) * channels + k] =
+                key.anchor_parent_global_id == 0 && k == history_channel
+                    ? history.at(key.vertex_global_id) : uniform[k];
+        if (channels == 4)
+            accepted[static_cast<std::size_t>(row) * channels + 1] = control[row];
+    }
+    if (channels == 4)
+        control = projectPlanarMaterialP1(source, target, arriving, mesh, control, 1, 2, comm);
+    const auto projected = projectPlanarMaterialP1(source, target, arriving, mesh, accepted, channels, 2, comm);
+    ASSERT_EQ(projected.size(), accepted.size());
+    std::array<Real, 3> stationary{};
+    for (GlobalIndex row = 0; row < target.numRows(); ++row) {
+        const auto& key = target.key(row);
+        for (std::size_t k = 0; k < channels; ++k) {
+            const Real value = projected[static_cast<std::size_t>(row) * channels + k];
+            if (key.anchor_parent_global_id == 0 && k == history_channel) {
+                stationary.at(key.vertex_global_id) = value;
+                EXPECT_NEAR(value, history.at(key.vertex_global_id), 5e-13);
+            } else {
+                const Real expected = channels == 4 && k == 1 ? control[row] : uniform[k];
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(value), std::bit_cast<std::uint64_t>(expected));
+            }
+        }
+    }
+    // Exact averages of y times each parent basis function on the dyadic
+    // stationary triangle. The area cancels from the relative moment test.
+    const Real m0 = 55 * h * h / 96, m2 = 9 * h * h / 32, m1 = h / 2 - m0 - m2;
+    const Real source_moment = m0 * history[0] + m2 * history[2];
+    EXPECT_NEAR(m0 * stationary[0] + m1 * stationary[1] + m2 * stationary[2],
+                source_moment, 1e-11 * std::abs(source_moment));
+}
+
+TEST(PlanarMaterialP1ProjectionMPI, TransfersScalarOnTinyWetSupportWithDisconnectedTranslation)
+{
+    checkTinySupportProjection(1);
+}
+
+TEST(PlanarMaterialP1ProjectionMPI, TransfersMultipleChannelsOnTinyWetSupportWithDisconnectedTranslation)
+{
+    checkTinySupportProjection(3);
+    checkTinySupportProjection(4); // Also compare an independent nonuniform field and an exactly zero field.
+}
+
 TEST(PlanarMaterialP1ProjectionMPI, DryPeerRejectsAHiddenSourceMassLossOrEqualAreaSubstitution)
 {
     using Point = std::array<Real, 3>;
