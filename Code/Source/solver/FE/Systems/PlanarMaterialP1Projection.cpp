@@ -13,9 +13,14 @@
 
 #include <algorithm>
 #include <bit>
+#include <cfloat>
 #include <cmath>
 #include <limits>
 #include <map>
+
+#if LDBL_MIN_EXP == DBL_MIN_EXP
+#include <boost/multiprecision/cpp_bin_float.hpp>
+#endif
 
 namespace svmp::FE::systems
 {
@@ -26,13 +31,20 @@ using Words = std::vector<std::uint64_t>;
 using Point = std::array<Real, 3>;
 constexpr std::size_t field_limit = 1u << 22;
 constexpr std::size_t word_limit = 1u << 23;
+// Keep the full exponent range of a product of two binary64 inputs during assembly.
+#if LDBL_MIN_EXP == DBL_MIN_EXP
+using AbsoluteMoment = boost::multiprecision::cpp_bin_float_quad;
+#else
+using AbsoluteMoment = long double;
+#endif
+const Real small_moment_factor = std::ldexp(Real{1}, std::numeric_limits<Real>::digits);
 
 struct RegionBlock {
     Layout::Rows rows;
     long double expected_area;
     long double covered_area{};
     std::array<long double, 9> mass{};
-    std::vector<long double> rhs;
+    std::vector<AbsoluteMoment> rhs;
     std::vector<Real> datum;
     std::vector<long double> relative_rhs;
 };
@@ -61,7 +73,7 @@ void checkChart(const interfaces::PlanarTriangleCoordinates& chart)
 
 Words assembleOwned(const Layout& source, const Layout& target, const interfaces::PlanarMaterialCut& cut,
                     const assembly::IMeshAccess& mesh, std::span<const Real> accepted,
-                    std::size_t channels, int order, const PlanarMaterialSourceDensity& density)
+                    std::size_t channels, int order, const PlanarMaterialSourceDensity& density, Words& small_moments)
 {
     cut.validateRegisteredOverlaps();
     const auto& request = cut.domain.request();
@@ -90,7 +102,7 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
                           r.measure * parentJacobian(mesh, r.parent_cell),
                           0,
                           {},
-                          std::vector<long double>(3 * channels),
+                          std::vector<AbsoluteMoment>(3 * channels),
                           {},
                           std::vector<long double>(3 * channels)};
         if (!blocks.emplace(std::pair{r.parent_cell, r.stable_id}, std::move(block)).second)
@@ -117,7 +129,7 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
                 const long double coupling = transfer.source_coupling[3 * i + j];
                 const auto start = static_cast<std::size_t>(old_rows[j]) * channels;
                 for (std::size_t k = 0; k < channels; ++k) {
-                    b.rhs[i * channels + k] += coupling * accepted[start + k];
+                    b.rhs[i * channels + k] += static_cast<AbsoluteMoment>(coupling) * accepted[start + k];
                     const long double difference = static_cast<long double>(accepted[start + k]) - b.datum[k];
                     b.relative_rhs[i * channels + k] += coupling * difference;
                 }
@@ -125,7 +137,7 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
     }
     Words words;
     words.reserve(stride * blocks.size());
-    const auto append_value = [&](long double value) {
+    const auto append_value = [&](const auto& value) {
         const auto v = static_cast<Real>(value);
         if (!std::isfinite(v) || (v == 0 && value != 0))
             throw std::runtime_error("material projection integral exceeds representable range");
@@ -140,8 +152,21 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
             words.push_back(static_cast<std::uint64_t>(row));
         for (const auto v : b.mass)
             append_value(v);
-        for (const auto v : b.rhs)
-            append_value(v);
+        for (std::size_t i = 0; i < b.rhs.size(); ++i) {
+            const auto& value = b.rhs[i];
+            if (std::fpclassify(static_cast<Real>(value)) != FP_SUBNORMAL) {
+                append_value(value);
+                continue;
+            }
+            // A subnormal absolute moment can lose most of its significand in
+            // transit. Send it in power-of-two units until the row is equilibrated.
+            if (stride * blocks.size() + small_moments.size() + 2 > word_limit)
+                throw std::length_error("replicated material projection exceeds owner record limit");
+            words.push_back(std::bit_cast<std::uint64_t>(Real{0}));
+            small_moments.push_back(static_cast<std::uint64_t>(b.rows[i / channels]) * channels + i % channels);
+            const auto normalized = static_cast<Real>(value * small_moment_factor);
+            small_moments.push_back(std::bit_cast<std::uint64_t>(normalized));
+        }
         for (const auto v : b.datum)
             append_value(v);
         for (const auto v : b.relative_rhs)
@@ -150,7 +175,8 @@ Words assembleOwned(const Layout& source, const Layout& target, const interfaces
     return words;
 }
 
-std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int channels)
+std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int channels,
+                        std::span<const std::uint64_t> small_moments)
 {
     if (rows == 0)
         return {};
@@ -210,6 +236,40 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
         rhs.row(col) /= scale[col];
         relative_rhs.row(col) /= scale[col];
     }
+    // Retain independent absolute source moments through equilibration. An
+    // absolute moment can remain subnormal even after diagonal scaling.
+    struct SmallRow {
+        AbsoluteMoment rhs{};
+        AbsoluteMoment defect{};
+        AbsoluteMoment magnitude{};
+    };
+    std::map<int, std::map<int, SmallRow>> small_rows;
+    for (std::size_t i = 0; i < small_moments.size(); i += 2) {
+        const auto row = static_cast<int>(small_moments[i] / count);
+        const auto channel = static_cast<int>(small_moments[i] % count);
+        small_rows[channel][row].rhs += std::bit_cast<Real>(small_moments[i + 1]);
+    }
+    if (!small_rows.empty()) {
+        for (auto& [channel, group] : small_rows)
+            for (auto& [row, entry] : group)
+                entry.rhs /= small_moment_factor;
+        // A neighboring region can also contribute an ordinary packed moment to
+        // the same row. Accumulate both parts before dividing by the row scale.
+        for (std::size_t offset = 0; offset < records.size(); offset += stride) {
+            const auto block = records.subspan(offset, stride);
+            for (auto& [channel, group] : small_rows)
+                for (std::size_t i = 0; i < 3; ++i) {
+                    auto row = group.find(static_cast<int>(block[i]));
+                    if (row != group.end())
+                        row->second.rhs += std::bit_cast<Real>(block[12 + i * count + channel]);
+                }
+        }
+        for (auto& [channel, group] : small_rows)
+            for (auto& [row, entry] : group) {
+                entry.rhs /= scale[row];
+                rhs(row, channel) = static_cast<Real>(entry.rhs);
+            }
+    }
     Eigen::SimplicialLDLT<Matrix> factor;
     factor.compute(mass);
     if (factor.info() != Eigen::Success || !factor.vectorD().allFinite() ||
@@ -231,7 +291,36 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
         const Eigen::VectorXd magnitude = mass.cwiseAbs() * scaled.cwiseAbs() + rhs.col(k).cwiseAbs();
         if (!residual.allFinite() || !magnitude.allFinite())
             throw std::runtime_error("material projection weighted residual exceeds tolerance");
-        return (residual.array() > 1e-11 * magnitude.array()).eval();
+        auto failed = (residual.array() > 1e-11 * magnitude.array()).eval();
+        const auto field = small_rows.find(k);
+        if (field == small_rows.end())
+            return failed;
+        // Evaluate the same absolute row test in the exponent range of the
+        // source integral. Both the coefficient scaling and the tolerance can
+        // otherwise lose significant bits before the comparison.
+        using std::abs;
+        using std::isfinite;
+        for (auto& [row, entry] : field->second) {
+            entry.defect = entry.rhs;
+            entry.magnitude = abs(entry.rhs);
+        }
+        for (int col = 0; col < rows; ++col) {
+            const AbsoluteMoment value = static_cast<AbsoluteMoment>(result(col, k)) * scale[col];
+            for (Matrix::InnerIterator it(mass, col); it; ++it) {
+                auto row = field->second.find(static_cast<int>(it.row()));
+                if (row != field->second.end()) {
+                    const AbsoluteMoment term = it.value() * value;
+                    row->second.defect -= term;
+                    row->second.magnitude += abs(term);
+                }
+            }
+        }
+        for (const auto& [row, entry] : field->second) {
+            if (!isfinite(entry.defect) || !isfinite(entry.magnitude))
+                throw std::runtime_error("material projection weighted residual exceeds tolerance");
+            failed[row] = abs(entry.defect) > 1e-11 * entry.magnitude;
+        }
+        return failed;
     };
     for (int k = 0; k < channels; ++k) {
         const Eigen::VectorXd scaled = result.col(k).cwiseProduct(scale);
@@ -246,7 +335,15 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
             for (Matrix::InnerIterator it(mass, col); it; ++it)
                 if (failed[it.row()])
                     defect[it.row()] -= static_cast<long double>(it.value()) * scaled[col];
-        const Eigen::VectorXd update = factor.solve(defect.cast<Real>()).cwiseQuotient(scale);
+        Eigen::VectorXd correction_rhs = defect.cast<Real>();
+        if (const auto field = small_rows.find(k); field != small_rows.end())
+            for (const auto& [row, entry] : field->second)
+                if (failed[row]) {
+                    correction_rhs[row] = static_cast<Real>(entry.defect);
+                    if (correction_rhs[row] == 0 || !std::isfinite(correction_rhs[row]))
+                        throw std::range_error("material projection correction exceeds representable range");
+                }
+        const Eigen::VectorXd update = factor.solve(correction_rhs).cwiseQuotient(scale);
         if (!update.allFinite())
             throw std::runtime_error("material projection correction exceeds representable range");
         for (int row = 0; row < rows; ++row)
@@ -267,7 +364,7 @@ std::vector<Real> projectPlanarMaterialP1(const Layout& source, const Layout& ta
     std::span<const Real> accepted, std::size_t channels, int order,
     const CollectiveCommunicator& comm, const PlanarMaterialSourceDensity& density)
 {
-    Words identity, local;
+    Words identity, local, small_moments;
     std::exception_ptr failure;
     try {
         if (mesh.parallelRank() != comm.rank() || mesh.parallelSize() != comm.size())
@@ -299,18 +396,21 @@ std::vector<Real> projectPlanarMaterialP1(const Layout& source, const Layout& ta
     if (!collectiveCanonicalWordsAgree(identity, comm, "replicated material projection fields"))
         throw std::invalid_argument("material projection inputs differ between ranks");
     try {
-        local = assembleOwned(source, target, arriving, mesh, accepted, channels, order, density);
+        local = assembleOwned(source, target, arriving, mesh, accepted, channels, order, density, small_moments);
     } catch (...) {
         failure = std::current_exception();
     }
     requireCollectivePhasePreparation(failure, comm, "material projection overlap integration");
-    if (collectiveSumSize(local.size(), comm) > word_limit)
+    const auto total_words = collectiveSumSize(local.size() + small_moments.size(), comm);
+    if (total_words > word_limit)
         throw std::length_error("replicated material projection exceeds global owner record limit");
     const auto records = comm.isParallel() ? collectiveGatherWords(local, comm, "material projection records")
                                            : std::move(local);
+    if (comm.isParallel() && records.size() < total_words)
+        small_moments = collectiveGatherWords(small_moments, comm, "material projection small moments");
     std::vector<Real> result;
     try {
-        result = solve(records, static_cast<int>(target.numRows()), static_cast<int>(channels));
+        result = solve(records, static_cast<int>(target.numRows()), static_cast<int>(channels), small_moments);
     } catch (...) {
         failure = std::current_exception();
     }
