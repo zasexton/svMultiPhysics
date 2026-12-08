@@ -8053,15 +8053,29 @@ TEST(MovingDomainPhysics, NavierStokesActiveDomainResidualFollowsNewtonLevelSetS
         std::uint64_t value_revision{0};
     };
 
+    // phi is prescribed data: it has no slots in the unknown vector (its
+    // monolithic offset is that of the next unknown field), so each iterate
+    // sets its coefficients through the system's prescribed buffer.
+    const auto& phi_dof_handler = system.fieldDofHandler(phi_id);
+    const auto* phi_dofs = phi_dof_handler.getEntityDofMap();
+    ASSERT_NE(phi_dofs, nullptr);
+
     const auto residual_for_phi = [&](const std::array<FE::Real, 4>& phi_values) {
         std::vector<FE::Real> solution(
             static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
+        std::vector<FE::Real> phi_coefficients(
+            static_cast<std::size_t>(phi_dof_handler.getNumDofs()), 0.0);
         for (FE::GlobalIndex vertex = 0; vertex < 4; ++vertex) {
             const auto x = mesh->getNodeCoordinates(vertex);
             setFieldComponentValue(solution, system, u_id, vertex, 0, x[0]);
-            setFieldComponentValue(solution, system, phi_id, vertex, 0,
-                                   phi_values[static_cast<std::size_t>(vertex)]);
+            const auto vertex_dofs = phi_dofs->getVertexDofs(vertex);
+            if (vertex_dofs.empty()) {
+                throw std::runtime_error("phi has no DOF at a vertex");
+            }
+            phi_coefficients.at(static_cast<std::size_t>(vertex_dofs[0])) =
+                phi_values[static_cast<std::size_t>(vertex)];
         }
+        system.setPrescribedFieldCoefficients(phi_id, phi_coefficients);
 
         const auto result = lifecycle.build(system, cut_options, solution);
         EXPECT_TRUE(result.success) << result.diagnostic;
