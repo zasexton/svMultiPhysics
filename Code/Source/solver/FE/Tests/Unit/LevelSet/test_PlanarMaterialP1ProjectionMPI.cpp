@@ -227,6 +227,107 @@ TEST(PlanarMaterialP1ProjectionMPI, PreservesSmallUniformFieldsWhileRefiningAnot
     }
 }
 
+TEST(PlanarMaterialP1ProjectionMPI, PreservesSmallSignedSourceMomentsAcrossCancelingCells)
+{
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() > 2)
+        GTEST_SKIP() << "one or two region owners";
+    using Point = std::array<Real, 3>;
+    const std::array<Point, 6> vertices{{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0}, {1, 1, 0}}};
+    using Cell = std::array<svmp::index_t, 3>;
+    const std::array<Cell, 5> cells{{{0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 1}, {5, 2, 1}}};
+    std::vector<Real> coordinates;
+    for (const auto& p : vertices)
+        coordinates.insert(coordinates.end(), p.begin(), p.begin() + 2);
+    const svmp::CellShape triangle{svmp::CellFamily::Triangle, 3, 1};
+    const std::array<std::array<int, 5>, 2> orders{{{0, 1, 2, 3, 4}, {4, 2, 0, 3, 1}}};
+    for (const auto& order : orders) {
+        SCOPED_TRACE(order[0]);
+        std::vector<svmp::index_t> connectivity;
+        std::array<Point, 5> vertex_sums{};
+        for (std::size_t parent = 0; parent < order.size(); ++parent) {
+            const auto& ids = cells[order[parent]];
+            connectivity.insert(connectivity.end(), ids.begin(), ids.end());
+            for (auto id : ids)
+                for (int d = 0; d < 2; ++d)
+                    vertex_sums[parent][d] += vertices[id][d];
+        }
+        auto native = std::make_shared<svmp::Mesh>(svmp::MeshComm(MPI_COMM_WORLD));
+        native->build_from_arrays_global_and_partition(2, coordinates, {0, 3, 6, 9, 12, 15}, connectivity,
+            std::vector<svmp::CellShape>(cells.size(), triangle), svmp::PartitionHint::Cells, 0,
+            {{"partition_method", "block"}});
+        const assembly::MeshAccess mesh(*native);
+        std::vector<interfaces::PlanarMaterialTriangle> seeds;
+        mesh.forEachOwnedCell([&](GlobalIndex local) {
+            const auto parent = mesh.getCellGlobalId(local);
+            const auto& ids = cells[order[parent]];
+            auto& t = seeds.emplace_back();
+            t.source_parent_global_id = parent;
+            t.source_region = static_cast<std::uint64_t>(100 + parent);
+            const auto edge = static_cast<std::uint64_t>(3 * parent + 1);
+            t.interface_edges = {edge, edge + 1, edge + 2};
+            t.source_coordinates = {{{.25, .25, 0}, {.5, .25, 0}, {.25, .5, 0}}};
+            for (int i = 0; i < 3; ++i)
+                for (int d = 0; d < 2; ++d)
+                    t.departure[i][d] = (vertices[ids[i]][d] + vertex_sums[parent][d]) / 4;
+            t.arrival = t.departure;
+        });
+        const auto old = buildDistributedPlanarMaterialCut(projectionRequest(1), mesh, seeds, comm);
+        const auto source = dofs::buildPlanarMaterialP1Layout(old, mesh, comm);
+        const auto moved = old.mapVertices(mesh, [&](const auto& region, const Point&, Point x) {
+            for (int d = 0; d < 2; ++d)
+                x[d] = 4 * x[d] - vertex_sums[region.parent_cell_global_id][d];
+            return x;
+        });
+        const auto now = buildDistributedPlanarMaterialCut(projectionRequest(2), mesh, moved, comm);
+        const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
+        ASSERT_EQ(source.numRows(), 15);
+        ASSERT_EQ(target.numRows(), 6);
+        ASSERT_EQ(collectiveSumSize(now.overlaps.size(), comm), 5u);
+        for (const auto& overlap : now.overlaps) {
+            EXPECT_GT(overlap.source_measure, 0);
+            EXPECT_GT(overlap.jacobian, 0);
+        }
+        const Real large = std::ldexp(1.125, -880), small = std::ldexp(1., -1021);
+        std::vector<Real> accepted(2 * source.numRows());
+        for (GlobalIndex row = 0; row < source.numRows(); ++row) {
+            const auto& key = source.key(row);
+            const auto cell = order[key.anchor_parent_global_id];
+            Real value = small;
+            if (cell != 4) {
+                value = cell % 2 == 0 ? large : -large;
+                if (key.vertex_global_id == 0)
+                    value = 0;
+            }
+            accepted[2 * row] = value;
+            accepted[2 * row + 1] = -value;
+        }
+        const auto projected = projectPlanarMaterialP1(source, target, now, mesh, accepted, 2, 2, comm);
+        ASSERT_EQ(projected.size(), 12u);
+        // Each source triangle has area 1/32. Expansion preserves its mass.
+        // In units of small/384, the P1 mass has diagonal 2 and off-diagonal 1.
+        // The four alternating fields cancel. The fifth loads each of its
+        // vertices by 4. Scaling first keeps the independent weak test normal.
+        for (int k = 0; k < 2; ++k) {
+            std::array<Real, 6> field{}, moment{}, magnitude{}, expected{};
+            for (GlobalIndex row = 0; row < target.numRows(); ++row)
+                field[target.key(row).vertex_global_id] = projected[2 * row + k] / small;
+            for (const auto& ids : cells)
+                for (auto i : ids)
+                    for (auto j : ids) {
+                        const Real term = (i == j ? 2 : 1) * field[j];
+                        moment[i] += term;
+                        magnitude[i] += std::abs(term);
+                    }
+            for (auto i : cells.back())
+                expected[i] = k == 0 ? 4 : -4;
+            for (std::size_t i = 0; i < field.size(); ++i)
+                EXPECT_LE(std::abs(moment[i] - expected[i]), 1e-11 * (magnitude[i] + std::abs(expected[i])))
+                    << "vertex " << i << ", field " << k;
+        }
+    }
+}
+
 TEST(PlanarMaterialP1ProjectionMPI, DryPeerRejectsAHiddenSourceMassLossOrEqualAreaSubstitution)
 {
     using Point = std::array<Real, 3>;

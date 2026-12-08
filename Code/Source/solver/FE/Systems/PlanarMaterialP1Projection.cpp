@@ -239,6 +239,7 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
     // Retain independent absolute source moments through equilibration. An
     // absolute moment can remain subnormal even after diagonal scaling.
     struct SmallRow {
+        boost::multiprecision::cpp_rational source{};
         AbsoluteMoment rhs{};
         AbsoluteMoment defect{};
         AbsoluteMoment magnitude{};
@@ -247,26 +248,27 @@ std::vector<Real> solve(std::span<const std::uint64_t> records, int rows, int ch
     for (std::size_t i = 0; i < small_moments.size(); i += 2) {
         const auto row = static_cast<int>(small_moments[i] / count);
         const auto channel = static_cast<int>(small_moments[i] % count);
-        small_rows[channel][row].rhs += std::bit_cast<Real>(small_moments[i + 1]);
+        small_rows[channel][row].source += std::bit_cast<Real>(small_moments[i + 1]);
     }
     if (!small_rows.empty()) {
         for (auto& [channel, group] : small_rows)
             for (auto& [row, entry] : group)
-                entry.rhs /= small_moment_factor;
-        // A neighboring region can also contribute an ordinary packed moment to
-        // the same row. Accumulate both parts before dividing by the row scale.
+                entry.source /= small_moment_factor;
+        // Ordinary contributions can cancel across owners. Accumulate both
+        // packet parts exactly so that order cannot erase a smaller remainder.
         for (std::size_t offset = 0; offset < records.size(); offset += stride) {
             const auto block = records.subspan(offset, stride);
             for (auto& [channel, group] : small_rows)
                 for (std::size_t i = 0; i < 3; ++i) {
                     auto row = group.find(static_cast<int>(block[i]));
                     if (row != group.end())
-                        row->second.rhs += std::bit_cast<Real>(block[12 + i * count + channel]);
+                        row->second.source += std::bit_cast<Real>(block[12 + i * count + channel]);
                 }
         }
         for (auto& [channel, group] : small_rows)
             for (auto& [row, entry] : group) {
-                entry.rhs /= scale[row];
+                entry.source /= scale[row];
+                entry.rhs = entry.source.convert_to<AbsoluteMoment>();
                 rhs(row, channel) = static_cast<Real>(entry.rhs);
             }
     }
