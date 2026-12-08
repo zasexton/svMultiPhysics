@@ -222,14 +222,15 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     const auto source = geometry.captureMaterialSource(fluid->domain_id);
     std::optional<FE::interfaces::PlanarMaterialContact> endpoint_contact;
     FE::interfaces::PlanarMaterialContact retained_contact{};
+    const auto source_layout = FE::dofs::buildPlanarMaterialP1Layout(*source, mesh, comm);
+    std::optional<std::vector<FE::GlobalIndex>> components;
     const auto check_sweep = [&](std::span<const PlanarMaterialTriangle> trial, Real begin, Real end,
-                                 const PlanarMaterialP1Layout& layout) {
-        std::optional<std::vector<FE::GlobalIndex>> components;
+                                 std::span<const FE::interfaces::PlanarMaterialSourceId> origins) {
         const auto event = FE::systems::firstDistributedPlanarMaterialContact(trial, start_time, begin, end, comm,
             [&](auto parent, auto region) {
-                if (!components) components = layout.componentRows();
-                return components->at(layout.volumeRows(parent,region)[0]);
-            });
+                if (!components) components = source_layout.componentRows();
+                return components->at(source_layout.ownerVolumeRows(parent,region)[0]);
+            },origins);
         if (!event) return;
         if (event->positive_span && event->at_leg_end && end == dt &&
             event->time[0] == end_time && event->time[1] == end_time) {
@@ -255,17 +256,16 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
         throw RejectedMaterialImage(message.str());
     };
     const auto stage_images = [&](const PlanarMaterialCut& from, std::span<const PlanarMaterialTriangle> trial,
-                                  Real begin, Real end, const PlanarMaterialP1Layout& layout) {
+                                  Real begin, Real end, std::span<const FE::interfaces::PlanarMaterialSourceId> origins = {}) {
         // A stage may itself land on the merged layout. Check the incoming
         // trajectories before installing it or invoking a Newton solve there.
-        check_sweep(trial, begin, end, layout);
+        check_sweep(trial, begin, end, origins);
         try {
             return geometry.stageMaterialImages(from, trial);
         } catch (const FE::interfaces::PlanarMaterialImageConflict& conflict) {
             throw RejectedMaterialImage(conflict.what());
         }
     };
-    const auto source_layout = FE::dofs::buildPlanarMaterialP1Layout(*source, mesh, comm);
     const auto saved = capturePlanarMaterialFlowHistory(system, committed, fluid->velocity, fluid->pressure, source_layout, *source);
     const FE::systems::PlanarMaterialSourceDensity density = [rho = fluid->density](auto, auto, const auto&) { return rho; };
     auto images = FE::systems::conformingPlanarMaterialSources(*source, mesh, comm);
@@ -325,7 +325,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     }
                 }
             });
-            auto arriving = stage_images(*source, trial, 0, stage_elapsed, source_layout);
+            auto arriving = stage_images(*source, trial, 0, stage_elapsed);
             auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
                 prepareCollectively(comm, "refresh material geometry", [&] { refresh_geometry(previous); });
                 auto stage = preparePlanarMaterialFlowStage(system, cut, elapsed, elapsed);
@@ -433,11 +433,12 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 // the endpoint geometry, algebra and projection all succeed.
                 try {
                     std::vector<PlanarMaterialTriangle> continuation;
+                    std::vector<FE::interfaces::PlanarMaterialSourceId> origins;
                     prepareCollectively(comm, "continue converged material to the endpoint", [&] {
-                        continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt);
+                        continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt, &origins);
                     });
                     endpoint_install_started = true;
-                    auto cut = stage_images(*arriving, continuation, stage_elapsed, dt, *stage.layout);
+                    auto cut = stage_images(*arriving, continuation, stage_elapsed, dt, origins);
                     if (run && run->balances) endpoint_motion = std::move(continuation);
                     auto endpoint = install(*cut, dt - stage_elapsed, pending);
                     verify_contact_support(*cut, *endpoint.layout);

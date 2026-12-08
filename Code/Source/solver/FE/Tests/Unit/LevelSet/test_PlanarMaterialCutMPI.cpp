@@ -55,6 +55,156 @@ CutInterfaceDomainRequest materialRequest()
     return r;
 }
 
+TEST(PlanarMaterialCutMPI, IndependentDonorsOnAdjoiningContactSpansRequireTheirOwnWetTraces)
+{
+    using T = PlanarMaterialTriangle;
+    using P = std::array<Real,3>;
+    using C = PlanarTriangleCoordinates;
+    using SourceKey = std::pair<GlobalIndex,std::uint64_t>;
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size()!=2) GTEST_SKIP();
+    const CellShape tri{CellFamily::Triangle,3,1};
+    auto mb=std::make_shared<Mesh>(MeshComm(comm.native()));
+    mb->build_from_arrays_global_and_partition(2,{0,0,1,0,0,1,.375,0,.375,.625},
+        {0,3,6,9},{0,3,4,0,4,2,3,1,4},{tri,tri,tri},PartitionHint::Cells,0,{{"partition_method","block"}});
+    assembly::MeshAccess mesh(*mb);
+    const auto req=materialRequest();
+    for (bool reuse : {false,true}) {
+        SCOPED_TRACE(reuse ? "reused front tags" : "distinct front tags");
+        std::vector<T> seeds;
+        mesh.forEachOwnedCell([&](GlobalIndex local){
+            const auto id=mesh.getCellGlobalId(local);
+            if (id==1) return;
+            const bool left=id==0;
+            const double sx=left ? .0625 : -.0625;
+            for (int band : {0,1}) {
+                T t;
+                t.source_parent_global_id=id;
+                t.source_region=11+2*band+!left;
+                auto& z=t.departure;
+                const Real low= .5+band*.125,high=low+.125;
+                const P tip=(!band ? (left?P{.34375,.53125,0}:P{.40625,.53125,0}) :
+                                           (left?P{.3125,.650390625,0}:P{.5,.4375,0}));
+                z=left?C{P{.375,low,0},P{.375,high,0},tip}:C{P{.375,high,0},P{.375,low,0},tip};
+                for(int i=0;i<3;++i){
+                    z[i][0]-=sx;
+                    z[i][1]-=.25;
+                    const auto x=z[i][0], y=z[i][1];
+                    t.source_coordinates[i]=left?P{x/.375-y/.625,y/.625,0}:P{(x-.375)/.625,y/.625,0};
+                    EXPECT_GE(t.source_coordinates[i][0],0);
+                    EXPECT_GE(t.source_coordinates[i][1],0);
+                    EXPECT_LE(t.source_coordinates[i][0]+t.source_coordinates[i][1],1);
+                }
+                t.arrival=z;
+                t.interface_edges={3*t.source_region+1,3*t.source_region+2,3*t.source_region+3};
+                if(reuse&&band)t.interface_edges[0]-=6;
+                seeds.push_back(t);
+            }
+        });
+        const auto init=systems::buildDistributedPlanarMaterialCut(req,mesh,seeds,comm);
+        const auto frozen=dofs::buildPlanarMaterialP1Layout(init,mesh,comm);
+        std::map<SourceKey,std::uint64_t> original;
+        for(const auto& o:init.overlaps)
+            original[{mesh.getCellGlobalId(o.target_parent),o.target_region}]=o.source_region;
+        const auto n_components=[](const auto& layout){
+            const auto rows=layout.componentRows();
+            return std::set<GlobalIndex>(rows.begin(),rows.end()).size();
+        };
+        EXPECT_EQ(n_components(frozen),4);
+        const auto stable=frozen.componentRows();
+        auto label=[&](GlobalIndex parent,std::uint64_t region){return stable.at(frozen.volumeRows(parent,region)[0]);};
+        std::vector<T> moving,lo,hi,selected,selected_lo,selected_hi,stage;
+        for(auto t:systems::conformingPlanarMaterialSources(init,mesh,comm)){
+            const auto g=original.at({t.source_parent_global_id,t.source_region});
+            const double dx=g%2 ? .0625 : -.0625;
+            C u0,u1;
+            u0.fill({dx,.125,0});
+            u1.fill({dx,.375,0});
+            C stage_rate;
+            stage_rate.fill({dx,.15625,0});
+            stage.push_back(t.withLinearVelocityInTime(.125,u0,stage_rate));
+            auto predicted=t.withLinearVelocityInTime(1,u0,u0);
+            selected.push_back(predicted);
+            (g<13?selected_lo:selected_hi).push_back(predicted);
+            t=t.withLinearVelocityInTime(1,u0,u1);
+            moving.push_back(t);
+            (g<13?lo:hi).push_back(t);
+        }
+        const auto pred_end=systems::buildDistributedPlanarMaterialCut(req,mesh,selected,comm);
+        const auto pred_layout=dofs::buildPlanarMaterialP1Layout(pred_end,mesh,comm);
+        EXPECT_EQ(n_components(pred_layout),2);
+        const auto end=systems::buildDistributedPlanarMaterialCut(req,mesh,moving,comm);
+        const auto layout=dofs::buildPlanarMaterialP1Layout(end,mesh,comm);
+        EXPECT_EQ(n_components(layout),3);
+        const auto verify_lineage = [&](const auto& cut,const auto& target,bool both_join) {
+            const auto labels=target.componentRows();
+            std::vector<std::uint64_t> local;
+            for (const auto& overlap : cut.overlaps) {
+                const auto donor=label(overlap.source_parent_global_id,overlap.source_region);
+                const auto row=target.volumeRows(mesh.getCellGlobalId(overlap.target_parent),overlap.target_region)[0];
+                local.insert(local.end(),{1,std::uint64_t(donor),std::uint64_t(labels.at(row))});
+            }
+            for (const auto& [key,g] : original)
+                local.insert(local.end(),{0,g,std::uint64_t(label(key.first,key.second))});
+            const auto words=systems::collectiveGatherWords(local,comm,"verify wet donor lineage");
+            std::map<std::uint64_t,std::set<std::uint64_t>> received;
+            std::map<std::uint64_t,std::uint64_t> source_components;
+            for (std::size_t j=0; j<words.size(); j+=3) {
+                if (words[j]==0) source_components[words[j+1]]=words[j+2];
+                else received[words[j+1]].insert(words[j+2]);
+            }
+            ASSERT_EQ(source_components.size(),4u);
+            std::array<std::uint64_t,4> destination;
+            for (unsigned i=0; i<4; ++i) {
+                const auto& targets=received.at(source_components.at(11+i));
+                ASSERT_EQ(targets.size(),1u);
+                destination[i]=*targets.begin();
+            }
+            EXPECT_EQ(destination[0],destination[1]);
+            EXPECT_NE(destination[0],destination[2]);
+            EXPECT_NE(destination[0],destination[3]);
+            EXPECT_EQ(destination[2]==destination[3],both_join);
+        };
+        verify_lineage(pred_end,pred_layout,true);
+        verify_lineage(end,layout,false);
+        const auto arriving=systems::buildDistributedPlanarMaterialCut(req,mesh,stage,comm);
+        std::vector<PlanarMaterialSourceId> origins;
+        const auto continuation=arriving.continueTrajectory(mesh,.125,1,&origins);
+        ASSERT_EQ(continuation.size(),origins.size());
+        const auto continued=systems::firstDistributedPlanarMaterialContact(continuation,0,.125,1,comm,label,origins);
+        ASSERT_TRUE(continued && continued->positive_span);
+        for (bool use_labels : {false,true}) {
+            const auto event=[&](const auto& paths) {
+                return use_labels ? systems::firstDistributedPlanarMaterialContact(paths,0,0,1,comm,label)
+                                  : systems::firstDistributedPlanarMaterialContact(paths,0,0,1,comm);
+            };
+            const auto total=event(moving),low=event(lo),high=event(hi);
+            const auto requested=event(selected),requested_lo=event(selected_lo),requested_hi=event(selected_hi);
+            ASSERT_TRUE(requested && requested_lo && requested_hi && requested->positive_span &&
+                        requested_lo->positive_span && requested_hi->positive_span);
+            ASSERT_TRUE(total && low && high && total->positive_span && low->positive_span && high->positive_span);
+            if (use_labels) EXPECT_TRUE(continued->sameMaterialEvent(*total));
+            EXPECT_EQ(total->time,(std::array<Real,2>{1.,1.}));
+            EXPECT_TRUE(systems::planarMaterialContactSharesSupport(*requested_lo,pred_end,pred_layout,mesh,comm));
+            EXPECT_TRUE(systems::planarMaterialContactSharesSupport(*requested_hi,pred_end,pred_layout,mesh,comm));
+            interfaces::PlanarMaterialContact wet{};
+            const auto ok_lo=systems::planarMaterialContactSharesSupport(*low,end,layout,mesh,comm);
+            const auto ok_hi=systems::planarMaterialContactSharesSupport(*high,end,layout,mesh,comm);
+            const auto both=systems::planarMaterialContactSharesSupport(*total,end,layout,mesh,comm,nullptr,&wet);
+            const auto gate=both&&total->coversMaterialEvent(*requested)&&wet.intersectsEachMaterialSpan(*requested);
+            interfaces::PlanarMaterialContact wet_lower;
+            ASSERT_TRUE(systems::planarMaterialContactSharesSupport(*low,end,layout,mesh,comm,nullptr,&wet_lower));
+            EXPECT_TRUE(wet_lower.intersectsEachMaterialSpan(*requested_lo));
+            EXPECT_FALSE(wet_lower.intersectsEachMaterialSpan(*requested_hi));
+            EXPECT_FALSE(wet_lower.intersectsEachMaterialSpan(*requested));
+            EXPECT_TRUE(ok_lo);
+            EXPECT_FALSE(ok_hi);
+            EXPECT_FALSE(both);
+            EXPECT_FALSE(gate);
+        }
+    }
+}
+
 TEST(PlanarMaterialCutMPI, ExactWetContactHasOppositeTracesAcrossTwoZeroHaloOwners)
 {
     const CollectiveCommunicator comm(MPI_COMM_WORLD);

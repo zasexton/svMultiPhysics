@@ -184,7 +184,9 @@ void appendSweptContact(std::vector<std::uint64_t>& words, const SweptContactFin
     for (Real x : e.bounds) words.push_back(std::bit_cast<std::uint64_t>(x));
     words.push_back(bool(f.material));
     if (f.material) {
+        for (const auto& donor : f.material->donors) words.insert(words.end(),donor.begin(),donor.end());
         words.insert(words.end(),{f.material->edges[0],f.material->edges[1],std::bit_cast<std::uint64_t>(f.material->elevation)});
+        words.insert(words.end(),{f.material->wet_left[0],f.material->wet_left[1]});
         appendPlanarRational(words,f.material->step_origin);
         for (const auto& side : f.material->departure)
             for (const auto& point : side)
@@ -213,12 +215,18 @@ SweptContactFinding readSweptContact(std::span<const std::uint64_t>& words)
     const bool has_material = words[22];
     words = words.subspan(23);
     if (has_material) {
-        if (words.size()<3 || f.geometry.empty()) throw std::invalid_argument("truncated material contact span");
+        if (words.size()<9 || f.geometry.empty()) throw std::invalid_argument("truncated material contact span");
         auto& span = f.material.emplace();
         span.sources = e.sources;
+        for (auto& donor : span.donors) {
+            donor = {words[0],words[1]};
+            words = words.subspan(2);
+        }
         span.edges = {words[0],words[1]};
         span.elevation = std::bit_cast<Real>(words[2]);
         words = words.subspan(3);
+        span.wet_left={bool(words[0]),bool(words[1])};
+        words=words.subspan(2);
         span.step_origin = readPlanarRational(words);
         for (auto& side : span.departure)
             for (auto& point : side)
@@ -290,7 +298,7 @@ bool sameMaterialPoint(const SweptContactFinding& point, const SweptContactFindi
 
 }
 
-PlanarMaterialContact resolveSimultaneousContacts(std::span<const SweptContactFinding> events)
+PlanarMaterialContact resolveSimultaneousContacts(std::span<const SweptContactFinding> events, bool stable_donors)
 {
     const auto precedes = [](const auto& a, const auto& b) {
         return std::tie(a.event.sources, a.event.bounds)<std::tie(b.event.sources, b.event.bounds);
@@ -312,9 +320,10 @@ PlanarMaterialContact resolveSimultaneousContacts(std::span<const SweptContactFi
     if (unresolved) return unresolved->event;
     auto result = span->event;
     auto evidence = std::make_shared<PlanarMaterialContactEvidence>();
+    evidence->stable_donors = stable_donors;
     for (const auto& f : events)
         if (f.event.positive_span && f.material) evidence->spans.push_back(*f.material);
-    const auto key=[](const auto& w){ return std::tie(w.sources,w.edges,w.elevation,w.location,w.departure); };
+    const auto key=[](const auto& w){ return std::tie(w.sources,w.donors,w.edges,w.elevation,w.location,w.departure,w.wet_left,w.junction); };
     std::sort(evidence->spans.begin(),evidence->spans.end(),[&](const auto& a,const auto& b){return key(a)<key(b);});
     evidence->spans.erase(std::unique(evidence->spans.begin(),evidence->spans.end(),
         [&](const auto& a,const auto& b){return key(a)==key(b);}),evidence->spans.end());
@@ -391,14 +400,17 @@ std::optional<SweptContactFinding> firstPlanarMaterialEdgeContact(
                     for (unsigned side=0; side<2; ++side) {
                         const unsigned first=2*side, last=first+1;
                         const unsigned slot = a.source < b.source ? side : 1-side;
+                        witness.donors[slot] = side ? b.component : a.component;
                         witness.edges[slot] = side ? b.edge_id : a.edge_id;
+                        const ExactPlanarPoint old_a{paths[first][0](witness.step_origin),paths[first][1](witness.step_origin)};
+                        const ExactPlanarPoint old_b{paths[last][0](witness.step_origin),paths[last][1](witness.step_origin)};
+                        witness.wet_left[slot]=old_a<old_b;
                         const unsigned axis = points[first][0]!=points[last][0] ? 0 : 1;
                         for (unsigned j=0; j<2; ++j) {
                             const R u=(witness.location[j][axis]-points[first][axis]) /
                                 (points[last][axis]-points[first][axis]);
                             for (unsigned d=0; d<2; ++d) {
-                                const R left=paths[first][d](witness.step_origin), right=paths[last][d](witness.step_origin);
-                                witness.departure[slot][j][d]=left+u*(right-left);
+                                witness.departure[slot][j][d]=old_a[d]+u*(old_b[d]-old_a[d]);
                             }
                         }
                     }
@@ -461,14 +473,16 @@ namespace svmp::FE::interfaces {
 namespace {
 using R = boost::multiprecision::cpp_rational;
 using Interval = std::pair<R,R>;
-using MaterialSpanGroups = std::map<std::pair<std::vector<R>,Interval>,std::vector<std::size_t>>;
+using MaterialSpanGroups = std::multimap<std::pair<std::vector<R>,Interval>,std::vector<std::size_t>>;
 
 enum class SpanCoordinates { ReceivingAndMaterial, Material };
 
 MaterialSpanGroups materialSpans(const detail::PlanarMaterialContactEvidence& evidence,
                                  SpanCoordinates coordinates)
 {
-    std::map<std::vector<R>,std::vector<std::pair<Interval,std::size_t>>> spans;
+    using DonorPair = decltype(detail::PlanarContactSpan::donors);
+    using Fragment = std::tuple<Interval,std::size_t,bool,bool>;
+    std::map<std::pair<std::vector<R>,DonorPair>,std::vector<Fragment>> spans;
     for (std::size_t index = 0; index < evidence.spans.size(); ++index) {
         const auto& w = evidence.spans[index];
         // The material segment lives in the product of its two departure faces.
@@ -490,7 +504,7 @@ MaterialSpanGroups materialSpans(const detail::PlanarMaterialContactEvidence& ev
             const auto axis = std::mismatch(a.begin(),a.end(),b.begin()).first-a.begin();
             if (axis == static_cast<std::ptrdiff_t>(a.size()))
                 throw std::invalid_argument("degenerate exact material contact interval");
-            std::vector<R> key{w.elevation,w.edges[first],w.edges[1-first],axis};
+            std::vector<R> key{w.elevation,w.edges[first],w.edges[1-first],w.wet_left[first],w.wet_left[1-first],axis};
             for (std::size_t k = 0; k < a.size(); ++k) {
                 const R slope = (b[k]-a[k])/(b[axis]-a[axis]);
                 key.push_back(slope);
@@ -499,7 +513,15 @@ MaterialSpanGroups materialSpans(const detail::PlanarMaterialContactEvidence& ev
             // Equal tags can identify two disjoint branches of one interface.
             // Include both side orders so neither source numbering nor subdivision
             // decides which incoming material coordinate parameterizes the line.
-            spans[key].emplace_back(Interval{std::min(a[axis],b[axis]),std::max(a[axis],b[axis])},index);
+            const DonorPair donors{w.donors[first],w.donors[1-first]};
+            // Local parent-region names separate independent encounters within a
+            // sweep. A caller-supplied accepted component also survives a refit
+            // or a new source namespace and can participate in cross-sweep identity.
+            if (evidence.stable_donors) for (const auto& donor : donors)
+                key.insert(key.end(),donor.begin(),donor.end());
+            const unsigned lo = a[axis] < b[axis] ? 0 : 1;
+            spans[{std::move(key),donors}].emplace_back(Interval{points[lo][axis],points[1-lo][axis]},index,
+                                                        w.junction[lo],w.junction[1-lo]);
         }
     }
     // Independent material encounters can share a clock or an entire line.
@@ -509,13 +531,19 @@ MaterialSpanGroups materialSpans(const detail::PlanarMaterialContactEvidence& ev
     for (auto& [key,parts] : spans) {
         std::sort(parts.begin(),parts.end());
         for (auto it = parts.begin(); it != parts.end();) {
-            auto [range,index] = *it++;
+            auto [range,index,begin_junction,end_junction] = *it++;
             std::vector<std::size_t> members{index};
-            while (it != parts.end() && it->first.first <= range.second) {
-                range.second = std::max(range.second,it->first.second);
-                members.push_back(it++->second);
+            while (it != parts.end()) {
+                const auto& [next,member,stop_lo,stop_hi]=*it;
+                if (next.first>range.second || (next.first==range.second && (end_junction || stop_lo))) break;
+                if (next.second>=range.second) {
+                    end_junction=(next.second==range.second && end_junction) || stop_hi;
+                    range.second=next.second;
+                }
+                members.push_back(member);
+                ++it;
             }
-            result.emplace(std::make_pair(key,range),std::move(members));
+            result.emplace(std::make_pair(key.first,range),std::move(members));
         }
     }
     return result;
@@ -537,6 +565,7 @@ void detail::PlanarMaterialContactEvidence::appendWetInterval(const PlanarContac
     };
     auto& wet = spans.emplace_back(span);
     wet.location = restrict(span.location);
+    wet.junction={span.junction[0] && lo==start,span.junction[1] && hi==span.location[1][axis]};
     for (unsigned side = 0; side < 2; ++side) wet.departure[side] = restrict(span.departure[side]);
 }
 
@@ -557,20 +586,33 @@ bool matchesMaterialSpans(const PlanarMaterialContact& contact, const PlanarMate
 {
     if (!contact.positive_span || !required.positive_span || contact.time != required.time ||
         contact.step_elapsed != required.step_elapsed || !contact.evidence || !required.evidence ||
-        contact.evidence->spans.empty() || required.evidence->spans.empty()) return false;
+        contact.evidence->spans.empty() || required.evidence->spans.empty() ||
+        contact.evidence->stable_donors != required.evidence->stable_donors) return false;
 
     const auto actual = materialSpans(*contact.evidence,SpanCoordinates::Material);
     const auto expected = materialSpans(*required.evidence,SpanCoordinates::Material);
-    auto it = actual.begin();
+    auto next = actual.begin();
+    const std::vector<R>* previous_line=nullptr;
+    std::optional<R> furthest;
     for (const auto& [span,members] : expected) {
-        const auto& [line,interval] = span;
-        while (it != actual.end() && (it->first.first < line ||
-               (it->first.first == line && it->first.second.second <= interval.first))) ++it;
-        if (it == actual.end() || it->first.first != line || it->first.second.first >= interval.second)
+        const auto& [line,interval]=span;
+        if (!previous_line || *previous_line!=line) {
+            while (next!=actual.end() && next->first.first<line) ++next;
+            previous_line=&line;
+            furthest.reset();
+        }
+        // Each candidate remains one donor-specific interval, even when the
+        // local parent/region names differ across two unlabelled queries.
+        while (next!=actual.end() && next->first.first==line && next->first.second.first<=interval.first) {
+            const auto& end=next++->first.second.second;
+            if (!furthest || end>*furthest) furthest=end;
+        }
+        if (match==MaterialMatch::Containment) {
+            if (!furthest || *furthest<interval.second) return false;
+        } else if ((!furthest || *furthest<=interval.first) &&
+                   (next==actual.end() || next->first.first!=line || next->first.second.first>=interval.second)) {
             return false;
-        if (match == MaterialMatch::Containment &&
-            (it->first.second.first > interval.first || it->first.second.second < interval.second))
-            return false;
+        }
     }
     return true;
 }

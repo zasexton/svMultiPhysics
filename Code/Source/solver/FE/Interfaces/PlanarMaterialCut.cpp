@@ -1063,6 +1063,7 @@ struct TrajectoryPiece {
 // Exact inverse of an incoming source simplex in the stage parent's
 // coordinate system. Only its receiving owner emits endpoint sources.
 struct StagePullback {
+    PlanarMaterialSourceId source;
     Triangle image_in_parent, old_physical;
     std::optional<QuadraticMotion> motion;
     int publisher;
@@ -1489,7 +1490,7 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
         if (parent.owned)
-            field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure, piece.source->motion,
+            field.stage_pullbacks.push_back({detail::sourceId(piece.source->data),piece.image_in_parent, piece.source->departure, piece.source->motion,
                                             piece.source->publisher,piece.source->data.interface_edges});
     }
     field.prepareDistanceQueries(dry.empty());
@@ -1639,6 +1640,8 @@ std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedContactTraces(
                         if (!matches) continue;
                         const auto tip=affinePoint(parent,chart.image_in_parent[(k+2)%3]);
                         const bool left=orient(a,b,tip)>0;
+                        const auto& material=w.departure[side];
+                        if ((material[0]<material[1] ? left : !left)!=w.wet_left[side]) continue;
                         for (std::size_t n=0; n<polygon.size(); ++n) {
                             const auto& u=polygon[n];
                             const auto& v=polygon[(n+1)%polygon.size()];
@@ -2791,6 +2794,20 @@ std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
     return box;
 }
 
+std::array<detail::ExactPlanarPoint,3> detail::materialTriangleAtStepOrigin(const PlanarMaterialTriangle& t,
+    const Rational& s)
+{
+    auto xi=exactTriangle(t.source_coordinates), old=exactTriangle(t.departure), end=exactTriangle(t.arrival);
+    const auto motion=restoreChart(t,xi,old,end);
+    std::array<ExactPlanarPoint,3> result;
+    for (unsigned j=0; j<3; ++j) {
+        const auto k=motion ? motion->k[j] : Vertex{};
+        result[j]={old[j].x+s*(end[j].x-old[j].x+(s-1)*k.x),
+                   old[j].y+s*(end[j].y-old[j].y+(s-1)*k.y)};
+    }
+    return result;
+}
+
 void detail::appendPlanarMaterialSweptEdges(const PlanarMaterialTriangle& t, Real elapsed,
                                             std::vector<PlanarMaterialSweptEdge>& edges)
 {
@@ -2805,10 +2822,12 @@ void detail::appendPlanarMaterialSweptEdges(const PlanarMaterialTriangle& t, Rea
         paths[j] = {{{old[j].x, old[j].y}, {end[j].x - old[j].x - k.x, end[j].y - old[j].y - k.y},
                      {k.x, k.y}}};
     }
+    const bool clockwise=orient(old[0],old[1],old[2])<0;
     for (unsigned i = 0; i < 3; ++i) {
         if (!t.interface_edges[i]) continue;
         auto& e = edges.emplace_back(PlanarMaterialSweptEdge{{t.source_parent_global_id, t.source_region,
             t.source_simplex}, {std::uint64_t(t.source_parent_global_id), t.source_region}, t.departure[i][2], {paths[i], paths[(i+1)%3]}, {}, t.interface_edges[i]});
+        if (clockwise) std::swap(e.vertices[0],e.vertices[1]); // wet material is on the left
         // A quadratic Bézier curve stays in its control hull at every time.
         for (unsigned d = 0; d < 2; ++d) {
             Rational lo = e.vertices[0][0][d], hi = lo;
@@ -3423,6 +3442,7 @@ class SharedEdgeVertices
 };
 
 struct ContinuationInterval {
+    std::vector<PlanarMaterialSourceId>* origins;
     Real stage, tail;
     Rational ratio;
 };
@@ -3590,6 +3610,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             }
             retainChart(destination, vertices, exact_departure, (displacement || pullback) ? &exact_image : nullptr,
                         tail ? &*tail : nullptr);
+            if (continuation && continuation->origins) continuation->origins->push_back(pullback->source);
             result.push_back(destination);
         };
         for (std::size_t j = 0; j < triangles.size(); ++j) {
@@ -3868,14 +3889,24 @@ std::vector<PlanarMaterialTriangle> detail::PlanarMaterialCutBuilder::conforming
 std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
     const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const
 {
+    return continueTrajectory(mesh,stage_elapsed,endpoint_elapsed,nullptr);
+}
+
+std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
+    const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed,
+    std::vector<PlanarMaterialSourceId>* original_sources) const
+{
     if (!(stage_elapsed > 0) || !std::isfinite(stage_elapsed) || !std::isfinite(endpoint_elapsed) ||
         endpoint_elapsed < stage_elapsed)
         throw std::invalid_argument("invalid material continuation intervals");
     if (!matchesTrajectoryDomain(domain))
         throw std::invalid_argument("material continuation requires its frozen stage geometry");
-    const ContinuationInterval interval{stage_elapsed, endpoint_elapsed - stage_elapsed,
+    std::vector<PlanarMaterialSourceId> origins;
+    const ContinuationInterval interval{original_sources ? &origins : nullptr,stage_elapsed, endpoint_elapsed - stage_elapsed,
                                         Rational(endpoint_elapsed) / Rational(stage_elapsed)};
-    return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &interval);
+    auto result=traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &interval);
+    if (original_sources) *original_sources=std::move(origins);
+    return result;
 }
 
 

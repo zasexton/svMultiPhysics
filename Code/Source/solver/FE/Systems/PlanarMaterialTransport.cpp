@@ -21,6 +21,7 @@
 #include <new>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <stdexcept>
 
@@ -627,21 +628,151 @@ std::vector<PlanarMaterialTriangle> conformingPlanarMaterialSources(const interf
     return result;
 }
 
+namespace {
+// At an adjoining endpoint, test the material sector on each incident wet
+// side. Internal triangle spokes cancel even on opposite owners and when
+// one side of a shared edge has an extra vertex. A surviving boundary ray
+// inside the wet half-plane separates two arms that only touch at the vertex.
+template<class Donor>
+void separateMaterialJunctions(std::vector<interfaces::detail::SweptContactFinding>& findings,
+                               std::span<const PlanarMaterialTriangle> owned, const Donor& donor,
+                               const CollectiveCommunicator& comm)
+{
+    using XY=interfaces::detail::ExactPlanarPoint;
+    using R=interfaces::detail::PlanarRational;
+    using Group=std::pair<std::array<std::uint64_t,2>,Real>;
+    struct End {std::size_t finding; unsigned side,vertex;};
+    struct Joint {XY point; std::vector<End> ends; std::map<XY,std::int64_t> rays;};
+    std::vector<Joint> joints;
+    std::vector<std::uint64_t> local;
+    collectivePreparation(comm,"inspect the accepted material sectors at adjoining swept spans",[&] {
+        std::map<std::pair<Group,XY>,std::vector<End>> requests;
+        R origin;
+        for (std::size_t i=0; i<findings.size(); ++i) {
+            const auto& f=findings[i];
+            if (!f.event.positive_span || !f.material) continue;
+            const auto& w=*f.material;
+            origin=w.step_origin;
+            for (unsigned side=0; side<2; ++side) for (unsigned end=0; end<2; ++end)
+                requests[{{w.donors[side],w.elevation},w.departure[side][end]}].push_back({i,side,end});
+        }
+        using Coordinate=std::pair<R,std::size_t>;
+        std::map<Group,std::array<std::vector<Coordinate>,2>> by_axis;
+        for (auto& [vertex,ends] : requests) {
+            if (ends.size()<2) continue;
+            const auto& [group,point]=vertex;
+            auto& axes=by_axis[group];
+            for (unsigned d=0; d<2; ++d) axes[d].emplace_back(point[d],joints.size());
+            joints.push_back({point,std::move(ends),{}});
+        }
+        if (joints.empty()) return;
+        for (auto& [group,axes] : by_axis)
+            for (auto& axis : axes) std::sort(axis.begin(),axis.end());
+        for (std::size_t i=0; i<owned.size(); ++i) {
+            const auto group=by_axis.find({donor(i),owned[i].departure[0][2]});
+            if (group==by_axis.end()) continue;
+            auto t=interfaces::detail::materialTriangleAtStepOrigin(owned[i],origin);
+            if ((t[1][0]-t[0][0])*(t[2][1]-t[0][1]) < (t[1][1]-t[0][1])*(t[2][0]-t[0][0]))
+                std::swap(t[1],t[2]);
+            for (unsigned k=0; k<3; ++k) {
+                const auto& a=t[k]; const auto& b=t[(k+1)%3];
+                const auto range=[&](unsigned d) {
+                    const auto& axis=group->second[d];
+                    const auto lo=std::lower_bound(axis.begin(),axis.end(),Coordinate{std::min(a[d],b[d]),0});
+                    const auto hi=std::upper_bound(lo,axis.end(),Coordinate{std::max(a[d],b[d]),joints.size()});
+                    return std::ranges::subrange(lo,hi);
+                };
+                const auto x=range(0), y=range(1);
+                const auto candidates=x.size()<=y.size() ? x : y;
+                for (const auto& [coordinate,index] : candidates) {
+                    auto& joint=joints[index]; const auto& p=joint.point;
+                    if (p[0]<std::min(a[0],b[0]) || p[0]>std::max(a[0],b[0]) ||
+                        p[1]<std::min(a[1],b[1]) || p[1]>std::max(a[1],b[1]) ||
+                        (p[0]-a[0])*(b[1]-a[1])!=(p[1]-a[1])*(b[0]-a[0])) continue;
+                    const auto add=[&](const XY& endpoint,int sign) {
+                        if (endpoint==p) return;
+                        XY ray{endpoint[0]-p[0],endpoint[1]-p[1]};
+                        const R norm=abs(ray[0]!=0 ? ray[0] : ray[1]);
+                        ray[0]/=norm; ray[1]/=norm;
+                        joint.rays[ray]+=sign;
+                    };
+                    add(b,1);
+                    add(a,-1);
+                }
+            }
+        }
+        for (std::size_t i=0; i<joints.size(); ++i) {
+            for (const auto& [ray,count] : joints[i].rays) {
+                if (!count) continue;
+                local.insert(local.end(),{i,std::bit_cast<std::uint64_t>(count)});
+                for (const auto& x : ray) interfaces::detail::appendPlanarRational(local,x);
+            }
+            joints[i].rays.clear();
+        }
+    });
+    if (joints.empty()) return;
+    const auto all=collectiveGatherWords(local,comm,"reconcile incident material sectors across owners");
+    collectivePreparation(comm,"identify independent wet branches at material vertices",[&] {
+        std::span<const std::uint64_t> words=all;
+        while (!words.empty()) {
+            if (words.size()<2) throw std::invalid_argument("truncated material sector");
+            auto& joint=joints.at(words[0]);
+            const auto count=std::bit_cast<std::int64_t>(words[1]);
+            words=words.subspan(2);
+            XY ray;
+            for (auto& x : ray) x=interfaces::detail::readPlanarRational(words);
+            joint.rays[ray]+=count;
+        }
+        for (const auto& joint : joints) for (const auto& end : joint.ends) {
+            auto& w=*findings[end.finding].material;
+            const auto& xy=w.departure[end.side];
+            const auto [a,b]=std::minmax(xy[0],xy[1]);
+            for (const auto& [ray,count] : joint.rays) {
+                if (!count) continue;
+                const R side=(b[0]-a[0])*ray[1]-(b[1]-a[1])*ray[0];
+                if (side!=0 && (side>0)==w.wet_left[end.side]) {
+                    w.junction[end.vertex]=true;
+                    break;
+                }
+            }
+        }
+    });
+}
+}
+
 std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialContact(
     std::span<const PlanarMaterialTriangle> owned, Real start, Real leg_begin, Real leg_end,
-    const CollectiveCommunicator& comm, const std::function<GlobalIndex(GlobalIndex, std::uint64_t)>& component)
+    const CollectiveCommunicator& comm, const std::function<GlobalIndex(GlobalIndex,std::uint64_t)>& component)
+{
+    return firstDistributedPlanarMaterialContact(owned,start,leg_begin,leg_end,comm,component,{});
+}
+
+std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialContact(
+    std::span<const PlanarMaterialTriangle> owned, Real start, Real leg_begin, Real leg_end,
+    const CollectiveCommunicator& comm, const std::function<GlobalIndex(GlobalIndex, std::uint64_t)>& component,
+    std::span<const interfaces::PlanarMaterialSourceId> origins)
 {
     using Edge = interfaces::detail::PlanarMaterialSweptEdge;
     using Finding = interfaces::detail::SweptContactFinding;
     std::vector<Edge> edges;
+    const auto donor_for=[&](std::size_t i) {
+        const auto id=origins.empty() ? interfaces::detail::sourceId(owned[i]) : origins[i];
+        return component ? std::array<std::uint64_t,2>{std::uint64_t(component(id.parent,id.region)),0}
+                         : std::array<std::uint64_t,2>{std::uint64_t(id.parent),id.region};
+    };
     collectivePreparation(comm, "prepare material boundary sweep", [&] {
         if (!std::isfinite(start) || !std::isfinite(leg_begin) || !std::isfinite(leg_end) ||
             leg_begin < 0 || leg_end <= leg_begin || !std::isfinite(start+leg_end))
             throw std::invalid_argument("invalid material sweep interval");
-        for (const auto& t : owned)
-            interfaces::detail::appendPlanarMaterialSweptEdges(t, leg_end-leg_begin, edges);
-        if (component)
-            for (auto& e : edges) e.component = {std::uint64_t(component(e.source.parent, e.source.region)), 0};
+        if (!origins.empty() && origins.size() != owned.size())
+            throw std::invalid_argument("material sweep origin count differs from the number of source charts");
+        for (std::size_t i = 0; i < owned.size(); ++i) {
+            const auto first = edges.size();
+            interfaces::detail::appendPlanarMaterialSweptEdges(owned[i],leg_end-leg_begin,edges);
+            if (first == edges.size()) continue;
+            const auto donor=donor_for(i);
+            for (std::size_t j = first; j < edges.size(); ++j) edges[j].component = donor;
+        }
     });
     if (comm.isParallel()) {
         const std::array<std::uint64_t, 4> clock{std::bit_cast<std::uint64_t>(start),
@@ -752,9 +883,11 @@ std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialC
             while (!words.empty()) consider(interfaces::detail::readSweptContact(words));
         });
     }
+    if (std::count_if(earliest.begin(),earliest.end(),[](const auto& f){ return f.event.positive_span && f.material; })>1)
+        separateMaterialJunctions(earliest,owned,donor_for,comm);
     std::optional<interfaces::PlanarMaterialContact> result;
     collectivePreparation(comm,"resolve material contact incidences", [&] {
-        if (!earliest.empty()) result = interfaces::detail::resolveSimultaneousContacts(earliest);
+        if (!earliest.empty()) result = interfaces::detail::resolveSimultaneousContacts(earliest,bool(component));
     });
     return result;
 }
@@ -777,7 +910,9 @@ bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact&
     if (comm.isParallel()) {
         std::vector<std::uint64_t> requested;
         collectivePreparation(comm,"identify all requested contact traces",[&] {
+            requested.push_back(contact.evidence->stable_donors);
             for (const auto& w : contact.evidence->spans) {
+                for (const auto& donor : w.donors) requested.insert(requested.end(),donor.begin(),donor.end());
                 for (const auto& id : w.sources)
                     requested.insert(requested.end(),{std::uint64_t(id.parent),id.region,std::uint64_t(id.simplex)});
                 requested.insert(requested.end(),{w.edges[0],w.edges[1],std::bit_cast<std::uint64_t>(w.elevation)});
@@ -785,6 +920,7 @@ bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact&
                     for (const auto& point : points)
                         for (const auto& x : point) interfaces::detail::appendPlanarRational(requested,x);
                 };
+                requested.insert(requested.end(),{w.junction[0],w.junction[1],w.wet_left[0],w.wet_left[1]});
                 interfaces::detail::appendPlanarRational(requested,w.step_origin);
                 append_points(w.location);
                 for (const auto& side : w.departure) append_points(side);
@@ -805,6 +941,7 @@ bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact&
         using Key=std::array<std::uint64_t,5>; // witness, wet orientation for side 0, support triple
         std::map<Key,std::array<Intervals,2>> groups;
         auto wet = retained ? std::make_shared<interfaces::detail::PlanarMaterialContactEvidence>() : nullptr;
+        if (wet) wet->stable_donors=contact.evidence->stable_donors;
         std::vector<bool> joined(contact.evidence->spans.size());
         std::span<const std::uint64_t> words=traces;
         while (!words.empty()) {

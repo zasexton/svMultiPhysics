@@ -221,6 +221,12 @@ TEST(PlanarMaterialSweep, ReceivingChartWithReusedIdentifiersMustMatchTheIncomin
     const auto layout = dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
     EXPECT_TRUE(planarMaterialContactSharesSupport(*hit_b,cut,layout,mesh,{}));
     EXPECT_FALSE(planarMaterialContactSharesSupport(*hit_a,cut,layout,mesh,{}));
+    const std::array swapped{
+        reaching(11,.75,.0625,.09375,{.78125,.078125,0},{.03125,0,0},true),
+        reaching(12,.75,.0625,.09375,{.71875,.078125,0},{-.03125,0,0},false)};
+    const auto reversed=buildDistributedPlanarMaterialCut(req,mesh,swapped,{});
+    const auto reversed_layout=dofs::buildPlanarMaterialP1Layout(reversed,mesh,{});
+    EXPECT_FALSE(planarMaterialContactSharesSupport(*hit_a,reversed,reversed_layout,mesh,{}));
 }
 
 TEST(PlanarMaterialSweep, ACorrectedExtensionMustRetainWetMaterialFromTheRequestedInterval)
@@ -296,6 +302,39 @@ TEST(PlanarMaterialSweep, SubdividingAPartlyClippedWetSpanPreservesItsReceivingI
     EXPECT_TRUE(planarMaterialContactSharesSupport(*event,cut,layout,mesh,{}));
 }
 
+TEST(PlanarMaterialSweep, AnExteriorBranchAtTheSubdivisionVertexPreservesTheInteriorWetSector)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    interfaces::CutInterfaceDomainRequest request;
+    request.generated_domain_id="outer_branch";
+    request.interface_marker=1;
+    request.source=interfaces::LevelSetInterfaceSource::fromEvaluator("outer_branch",1,1);
+    request.quadrature_order=2;
+    const P tip{.1875,.5,0}, velocity{.0625,.25,0};
+    auto lower=reaching(11,.375,.59375,.6875,tip,velocity,true);
+    auto upper=reaching(11,.375,.6875,.75,tip,velocity,true);
+    lower.interface_edges[1]=upper.interface_edges[2]=0;
+    upper.source_simplex=1;
+    const auto other=reaching(12,.375,.59375,.75,{.5,.3125,0},{-.0625,.25,0},false);
+    // This additional triangle in the same unlabelled parent region touches
+    // the split front at its accepted midpoint. It occupies the opposite
+    // sector and advects completely outside the receiving host.
+    T lobe;
+    lobe.source_parent_global_id=0;
+    lobe.source_region=11;
+    lobe.source_simplex=2;
+    lobe.interface_edges={41,42,43};
+    lobe.arrival=lobe.departure=lobe.source_coordinates={{{.3125,.4375,0},{.328125,.4375,0},{.328125,.453125,0}}};
+    C upward; upward.fill({.0625,.625,0});
+    const std::array paths{lower,upper,other,lobe.withLinearVelocityInTime(1,upward,upward)};
+    const auto contact=firstDistributedPlanarMaterialContact(paths,0,0,1,{});
+    ASSERT_TRUE(contact && contact->positive_span);
+    EXPECT_EQ(contact->time,(std::array<Real,2>{1,1}));
+    const auto cut=buildDistributedPlanarMaterialCut(request,mesh,paths,{});
+    const auto layout=dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
+    EXPECT_TRUE(planarMaterialContactSharesSupport(*contact,cut,layout,mesh,{}));
+}
+
 TEST(PlanarMaterialSweep, LocalizationMatchesPhysicalAndMaterialSpanUnionsAcrossChangedSimplexIds)
 {
     auto a=branch(true,1), b=move(branch(false,1),1,1,1);
@@ -320,6 +359,71 @@ TEST(PlanarMaterialSweep, LocalizationMatchesPhysicalAndMaterialSpanUnionsAcross
     const auto different_particles=event(std::array{a,different_departure});
     ASSERT_TRUE(different_particles);
     EXPECT_FALSE(original->sameMaterialEvent(*different_particles));
+}
+
+TEST(PlanarMaterialSweep, TwoContactsOfTheSameConnectedDonorsStayIndependentAtAPinchedBoundary)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    interfaces::CutInterfaceDomainRequest request;
+    request.generated_domain_id="pinched";
+    request.interface_marker=1;
+    request.source=interfaces::LevelSetInterfaceSource::fromEvaluator("pinched",1,1);
+    request.quadrature_order=2;
+    for (double gap : {0.,1./64}) {
+        std::vector<T> seeds,paths;
+        for (bool left : {false,true}) {
+            const double sign=left ? 1 : -1;
+            const double velocity=sign/16;
+            const auto point=[&](double depth,double y) { return P{.375-sign*depth-velocity,y-.25,0}; };
+            std::vector<C> triangles;
+            const auto quad=[&](P a,P b,P c,P d) {
+                if (left) { triangles.push_back({a,b,c}); triangles.push_back({a,c,d}); }
+                else { triangles.push_back({c,b,a}); triangles.push_back({d,c,a}); }
+            };
+            const std::array<double,4> rear_y{.515625,.546875,.6875,.71875};
+            for (unsigned i=1; i<rear_y.size(); ++i)
+                quad(point(.0625,rear_y[i-1]),point(.03125,rear_y[i-1]),
+                     point(.03125,rear_y[i]),point(.0625,rear_y[i]));
+            // The rear strip connects each donor's two arms. At zero gap
+            // the arms also touch at a single vertex of the front boundary.
+            quad(point(.03125,rear_y[0]),point(0,.5),point(0,.625),point(.03125,rear_y[1]));
+            quad(point(.03125,rear_y[2]),point(0,.625+gap),point(0,.75),point(.03125,rear_y[3]));
+            std::map<std::pair<P,P>,int> count;
+            for (const auto& tri : triangles)
+                for (unsigned i=0; i<3; ++i) ++count[std::minmax(tri[i],tri[(i+1)%3])];
+            for (const auto& tri : triangles) {
+                T t;
+                t.source_parent_global_id=0;
+                t.source_region=left ? 11 : 12;
+                t.source_simplex=seeds.size();
+                t.arrival=t.departure=t.source_coordinates=tri;
+                for (unsigned i=0; i<3; ++i)
+                    if (count.at(std::minmax(tri[i],tri[(i+1)%3]))==1) t.interface_edges[i]=t.source_region;
+                seeds.push_back(t);
+                C u; u.fill({velocity,.25,0});
+                paths.push_back(t.withLinearVelocityInTime(1,u,u));
+            }
+        }
+        const auto initial=buildDistributedPlanarMaterialCut(request,mesh,seeds,{});
+        const auto before=dofs::buildPlanarMaterialP1Layout(initial,mesh,{}).componentRows();
+        ASSERT_EQ(std::set<GlobalIndex>(before.begin(),before.end()).size(),2u);
+        const auto event=firstDistributedPlanarMaterialContact(paths,0,0,1,{},
+            [](GlobalIndex,std::uint64_t region){return GlobalIndex(region);});
+        ASSERT_TRUE(event && event->positive_span);
+        EXPECT_EQ(event->time,(std::array<Real,2>{1,1}));
+        const auto cut=buildDistributedPlanarMaterialCut(request,mesh,paths,{});
+        const auto layout=dofs::buildPlanarMaterialP1Layout(cut,mesh,{});
+        EXPECT_FALSE(planarMaterialContactSharesSupport(*event,cut,layout,mesh,{})) << gap;
+        // Exposed interface tags select the faces to sweep. Untagged side
+        // edges can also bound an actual gap in the incident material fan.
+        auto fronts=paths;
+        for (auto& t : fronts) for (unsigned j=0; j<3; ++j)
+            if (t.arrival[j][0]!=.375 || t.arrival[(j+1)%3][0]!=.375) t.interface_edges[j]=0;
+        const auto only_front=firstDistributedPlanarMaterialContact(fronts,0,0,1,{},
+            [](GlobalIndex,std::uint64_t region){return GlobalIndex(region);});
+        ASSERT_TRUE(only_front && only_front->positive_span);
+        EXPECT_FALSE(planarMaterialContactSharesSupport(*only_front,cut,layout,mesh,{})) << gap;
+    }
 }
 
 TEST(PlanarMaterialSweep, ConnectedSelfContactOutsideTheReceivingMesh){

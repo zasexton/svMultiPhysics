@@ -238,6 +238,10 @@ class PlanarMaterialCut
     /// regions, so endpoint coefficients can be transferred from the solved layout.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(
         const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const;
+    /// Original IDs identify the pre-stage donor simplex of each emitted chart.
+    [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(
+        const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed,
+        std::vector<PlanarMaterialSourceId>* original_sources) const;
 
   private:
     Real measureTrajectoryMismatch(Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity,
