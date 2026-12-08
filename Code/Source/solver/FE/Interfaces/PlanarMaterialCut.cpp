@@ -4,6 +4,7 @@
 
 #include "Interfaces/detail/PlanarMaterialBalanceGeometry.h"
 #include "Interfaces/detail/PlanarMaterialBoundaryPoint.h"
+#include "Interfaces/detail/PlanarMaterialSweptEdge.h"
 
 #include "Assembly/Assembler.h"
 #if SVMP_FE_WITH_MESH
@@ -1062,9 +1063,11 @@ struct TrajectoryPiece {
 // Exact inverse of an incoming source simplex in the stage parent's
 // coordinate system. Only its receiving owner emits endpoint sources.
 struct StagePullback {
+    PlanarMaterialSourceId source;
     Triangle image_in_parent, old_physical;
     std::optional<QuadraticMotion> motion;
     int publisher;
+    std::array<std::uint64_t,3> interface_edges;
 };
 
 constexpr unsigned all_chart_vertices = 7u;
@@ -1487,8 +1490,8 @@ void appendCell(PlanarMaterialCut& result, RepresentedCell& field, const Parent&
     for (const auto& piece : wet) {
         field.material.push_back(piece.polygon);
         if (parent.owned)
-            field.stage_pullbacks.push_back({piece.image_in_parent, piece.source->departure, piece.source->motion,
-                                            piece.source->publisher});
+            field.stage_pullbacks.push_back({detail::sourceId(piece.source->data),piece.image_in_parent, piece.source->departure, piece.source->motion,
+                                            piece.source->publisher,piece.source->data.interface_edges});
     }
     field.prepareDistanceQueries(dry.empty());
     LevelSetCellCutInput corners;
@@ -1582,6 +1585,94 @@ struct PlanarMaterialCut::Storage {
     std::vector<PlanarMaterialOverlap> registered_overlaps;
     std::vector<std::uint64_t> registered_interface_edges;
 };
+
+std::vector<std::uint64_t> detail::PlanarMaterialCutBuilder::ownedContactTraces(
+    const PlanarMaterialCut& cut, const PlanarMaterialContactEvidence& evidence,
+    const assembly::IMeshAccess& mesh,
+    const std::function<std::array<GlobalIndex,3>(GlobalIndex,std::uint64_t)>& rows)
+{
+    (void)validateLayoutCharts(cut,mesh);
+    std::map<PlanarMaterialSourceId,std::vector<std::pair<std::size_t,unsigned>>> wanted;
+    for (std::size_t j=0; j<evidence.spans.size(); ++j)
+        for (unsigned side=0; side<2; ++side) wanted[evidence.spans[j].sources[side]].emplace_back(j,side);
+
+    std::vector<std::uint64_t> words;
+    const auto& geometry=*cut.geometry_;
+    for (const auto& [local,cell] : geometry.cells) {
+        if (!cell.owned) continue;
+        const auto parent=exactTriangle(cell.chart.coordinates);
+        for (const auto& [region,fans] : cell.trajectories) {
+            std::optional<std::size_t> previous;
+            for (const auto& fan : fans) {
+                if (previous==fan.polygon_index) continue;
+                previous=fan.polygon_index;
+                const auto& o=geometry.registered_overlaps.at(fan.overlap_index);
+                const auto it=wanted.find({o.source_parent_global_id,o.source_region,o.source_simplex});
+                if (it==wanted.end()) continue;
+                const auto& polygon=cell.material.at(fan.polygon_index);
+                const auto& chart=cell.stage_pullbacks.at(fan.polygon_index);
+                for (const auto& [j,side] : it->second) {
+                    const auto& w=evidence.spans[j];
+                    if (w.elevation!=cell.chart.coordinates[0][2]) continue;
+                    const Vertex a{w.location[0][0],w.location[0][1]}, b{w.location[1][0],w.location[1][1]};
+                    // Restrict the witness first to its original tagged simplex
+                    // edge, then to the boundary of its positive-area clipped polygon.
+                    for (unsigned k=0; k<3; ++k) {
+                        if (chart.interface_edges[k]!=w.edges[side]) continue;
+                        const auto c=affinePoint(parent,chart.image_in_parent[k]);
+                        const auto d=affinePoint(parent,chart.image_in_parent[(k+1)%3]);
+                        const auto original=sharedEdgeSpan(a,b,c,d);
+                        if (!original) continue;
+                        // Pull both reported span endpoints through this immutable
+                        // receiving simplex to the accepted material time. Equality
+                        // at two points certifies the affine pairing along the span.
+                        bool matches = true;
+                        for (unsigned j = 0; j < 2; ++j) {
+                            const auto& x = j ? b : a;
+                            const auto xi = inversePoint(chart.image_in_parent,inversePoint(parent,x));
+                            const auto old = affinePoint(chart.old_physical,xi);
+                            const auto curvature = chart.motion ? affinePoint(chart.motion->k,xi) : Vertex{};
+                            const auto& s = w.step_origin;
+                            const auto& material = w.departure[side][j];
+                            matches &= old.x+s*(x.x-old.x+(s-1)*curvature.x) == material[0] &&
+                                       old.y+s*(x.y-old.y+(s-1)*curvature.y) == material[1];
+                        }
+                        if (!matches) continue;
+                        const auto tip=affinePoint(parent,chart.image_in_parent[(k+2)%3]);
+                        const bool left=orient(a,b,tip)>0;
+                        const auto& material=w.departure[side];
+                        if ((material[0]<material[1] ? left : !left)!=w.wet_left[side]) continue;
+                        for (std::size_t n=0; n<polygon.size(); ++n) {
+                            const auto& u=polygon[n];
+                            const auto& v=polygon[(n+1)%polygon.size()];
+                            const auto x=affinePoint(parent,u), y=affinePoint(parent,v);
+                            const auto clipped=sharedEdgeSpan(a,b,x,y);
+                            if (!clipped) continue;
+                            const Rational lo=std::max(original->first,clipped->first);
+                            const Rational hi=std::min(original->last,clipped->last);
+                            if (lo>=hi) continue;
+                            const unsigned mask=parentFacetMask(u)&parentFacetMask(v);
+                            std::array<std::uint64_t,3> support{0,std::uint64_t(cell.chart.global),region};
+                            if (mask) {
+                                // Distinct parents must actually share the two
+                                // regional basis rows on this background facet.
+                                const unsigned facet=std::countr_zero(mask);
+                                const auto row=rows(cell.chart.global,region);
+                                const auto ids=std::minmax(row[facet],row[(facet+1)%3]);
+                                support={1,std::uint64_t(ids.first),std::uint64_t(ids.second)};
+                            }
+                            words.insert(words.end(),{j,side,left});
+                            words.insert(words.end(),support.begin(),support.end());
+                            appendPlanarRational(words,lo);
+                            appendPlanarRational(words,hi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return words;
+}
 
 std::string PlanarMaterialSourceId::description() const
 {
@@ -2703,6 +2794,57 @@ std::array<Real, 4> PlanarMaterialTriangle::arrivalBounds() const
     return box;
 }
 
+std::array<detail::ExactPlanarPoint,3> detail::materialTriangleAtStepOrigin(const PlanarMaterialTriangle& t,
+    const Rational& s)
+{
+    auto xi=exactTriangle(t.source_coordinates), old=exactTriangle(t.departure), end=exactTriangle(t.arrival);
+    const auto motion=restoreChart(t,xi,old,end);
+    std::array<ExactPlanarPoint,3> result;
+    for (unsigned j=0; j<3; ++j) {
+        const auto k=motion ? motion->k[j] : Vertex{};
+        result[j]={old[j].x+s*(end[j].x-old[j].x+(s-1)*k.x),
+                   old[j].y+s*(end[j].y-old[j].y+(s-1)*k.y)};
+    }
+    return result;
+}
+
+void detail::appendPlanarMaterialSweptEdges(const PlanarMaterialTriangle& t, Real elapsed,
+                                            std::vector<PlanarMaterialSweptEdge>& edges)
+{
+    if (std::ranges::none_of(t.interface_edges, [](auto id) { return id != 0; })) return;
+    auto xi = exactTriangle(t.source_coordinates), old = exactTriangle(t.departure), end = exactTriangle(t.arrival);
+    const auto motion = restoreChart(t, xi, old, end);
+    if (motion && motion->elapsed != elapsed)
+        throw std::invalid_argument("material sweep duration differs from the recorded trajectory");
+    std::array<PlanarVertexPath, 3> paths;
+    for (unsigned j = 0; j < 3; ++j) {
+        const auto k = motion ? motion->k[j] : Vertex{};
+        paths[j] = {{{old[j].x, old[j].y}, {end[j].x - old[j].x - k.x, end[j].y - old[j].y - k.y},
+                     {k.x, k.y}}};
+    }
+    const bool clockwise=orient(old[0],old[1],old[2])<0;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!t.interface_edges[i]) continue;
+        auto& e = edges.emplace_back(PlanarMaterialSweptEdge{{t.source_parent_global_id, t.source_region,
+            t.source_simplex}, {std::uint64_t(t.source_parent_global_id), t.source_region}, t.departure[i][2], {paths[i], paths[(i+1)%3]}, {}, t.interface_edges[i]});
+        if (clockwise) std::swap(e.vertices[0],e.vertices[1]); // wet material is on the left
+        // A quadratic Bézier curve stays in its control hull at every time.
+        for (unsigned d = 0; d < 2; ++d) {
+            Rational lo = e.vertices[0][0][d], hi = lo;
+            for (const auto& path : e.vertices) {
+                for (const Rational& x : std::array<Rational,3>{path[0][d], path[0][d] + path[1][d]/2,
+                        path[0][d] + path[1][d] + path[2][d]}) {
+                    lo = std::min(lo, x);
+                    hi = std::max(hi, x);
+                }
+            }
+            constexpr auto inf = std::numeric_limits<Real>::infinity();
+            e.bounds[d] = std::nextafter(Real(lo), -inf);
+            e.bounds[d+2] = std::nextafter(Real(hi), inf);
+        }
+    }
+}
+
 void PlanarMaterialTriangle::validate() const
 {
     (void)Source{*this};
@@ -3300,6 +3442,7 @@ class SharedEdgeVertices
 };
 
 struct ContinuationInterval {
+    std::vector<PlanarMaterialSourceId>* origins;
     Real stage, tail;
     Rational ratio;
 };
@@ -3467,6 +3610,7 @@ std::vector<PlanarMaterialTriangle> traceMaterialVertices(const LevelSetInterfac
             }
             retainChart(destination, vertices, exact_departure, (displacement || pullback) ? &exact_image : nullptr,
                         tail ? &*tail : nullptr);
+            if (continuation && continuation->origins) continuation->origins->push_back(pullback->source);
             result.push_back(destination);
         };
         for (std::size_t j = 0; j < triangles.size(); ++j) {
@@ -3745,14 +3889,24 @@ std::vector<PlanarMaterialTriangle> detail::PlanarMaterialCutBuilder::conforming
 std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
     const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const
 {
+    return continueTrajectory(mesh,stage_elapsed,endpoint_elapsed,nullptr);
+}
+
+std::vector<PlanarMaterialTriangle> PlanarMaterialCut::continueTrajectory(
+    const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed,
+    std::vector<PlanarMaterialSourceId>* original_sources) const
+{
     if (!(stage_elapsed > 0) || !std::isfinite(stage_elapsed) || !std::isfinite(endpoint_elapsed) ||
         endpoint_elapsed < stage_elapsed)
         throw std::invalid_argument("invalid material continuation intervals");
     if (!matchesTrajectoryDomain(domain))
         throw std::invalid_argument("material continuation requires its frozen stage geometry");
-    const ContinuationInterval interval{stage_elapsed, endpoint_elapsed - stage_elapsed,
+    std::vector<PlanarMaterialSourceId> origins;
+    const ContinuationInterval interval{original_sources ? &origins : nullptr,stage_elapsed, endpoint_elapsed - stage_elapsed,
                                         Rational(endpoint_elapsed) / Rational(stage_elapsed)};
-    return traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &interval);
+    auto result=traceMaterialVertices(domain, mesh, {}, &geometry_->cells, {}, &interval);
+    if (original_sources) *original_sources=std::move(origins);
+    return result;
 }
 
 

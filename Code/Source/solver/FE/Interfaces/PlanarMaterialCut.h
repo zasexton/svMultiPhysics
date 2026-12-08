@@ -11,6 +11,7 @@
 #include <compare>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -19,7 +20,7 @@
 namespace svmp::FE::interfaces
 {
 
-namespace detail { struct PlanarMaterialCutBuilder; }
+namespace detail { struct PlanarMaterialCutBuilder; struct PlanarMaterialContactEvidence; }
 
 using PlanarTriangleCoordinates = std::array<std::array<Real, 3>, 3>;
 
@@ -36,6 +37,25 @@ struct PlanarMaterialSourceId {
     LocalIndex simplex;
     auto operator<=>(const PlanarMaterialSourceId&) const = default;
     [[nodiscard]] std::string description() const;
+};
+
+/// First change at an exposed material boundary. The clock and physical step
+/// duration enclosures each contain either one exact Real or adjacent Reals.
+/// A point followed by interpenetration has no positive span at its onset.
+struct PlanarMaterialContact {
+    std::array<Real, 2> time, step_elapsed;
+    bool positive_span, at_leg_end;
+    std::array<PlanarMaterialSourceId, 2> sources;
+    std::array<Real, 4> bounds; // common swept xy bounding box
+    std::shared_ptr<const detail::PlanarMaterialContactEvidence> evidence;
+    /// True when the corrected contact covers every required pair of material
+    /// intervals at the same physical and elapsed clocks.
+    [[nodiscard]] bool coversMaterialEvent(const PlanarMaterialContact& required) const;
+    /// True when each distinct required material interval intersects this event
+    /// in positive length. Used with the actually retained wet traces.
+    [[nodiscard]] bool intersectsEachMaterialSpan(const PlanarMaterialContact& required) const;
+    /// Equal paired material intervals, independent of their new physical position.
+    [[nodiscard]] bool sameMaterialEvent(const PlanarMaterialContact& other) const;
 };
 
 /// One affine trajectory of a material triangle. The three arrays use the
@@ -218,6 +238,10 @@ class PlanarMaterialCut
     /// regions, so endpoint coefficients can be transferred from the solved layout.
     [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(
         const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed) const;
+    /// Original IDs identify the pre-stage donor simplex of each emitted chart.
+    [[nodiscard]] std::vector<PlanarMaterialTriangle> continueTrajectory(
+        const assembly::IMeshAccess& mesh, Real stage_elapsed, Real endpoint_elapsed,
+        std::vector<PlanarMaterialSourceId>* original_sources) const;
 
   private:
     Real measureTrajectoryMismatch(Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity,

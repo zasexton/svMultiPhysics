@@ -8,6 +8,7 @@
 #include "Systems/SystemCollectives.h"
 
 namespace svmp::FE::assembly { class MeshAccess; }
+namespace svmp::FE::dofs { class PlanarMaterialP1Layout; }
 
 namespace svmp::FE::systems
 {
@@ -21,6 +22,33 @@ namespace svmp::FE::systems
 [[nodiscard]] interfaces::PlanarMaterialCut buildDistributedPlanarMaterialCut(
     interfaces::CutInterfaceDomainRequest request, const assembly::IMeshAccess& mesh,
     std::span<const interfaces::PlanarMaterialTriangle> owned, const CollectiveCommunicator& comm);
+
+/// Find the first newly shared wet span or onset of interpenetration on
+/// tagged exposed edges. Supply unique source-owner trajectories and offsets
+/// from the physical step start. The optional component label identifies
+/// connected material supports in the accepted state, consistently across queries.
+/// Without explicit labels, each local parent-region pair delimits a donor within
+/// a sweep. Across unlabelled partitions comparisons use their separate paired
+/// particle intervals. Labelled comparisons require the same stable label namespace.
+/// Empty owners participate in the exchange.
+[[nodiscard]] std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialContact(
+    std::span<const interfaces::PlanarMaterialTriangle> owned, Real step_start, Real leg_begin, Real leg_end,
+    const CollectiveCommunicator& comm,
+    const std::function<GlobalIndex(GlobalIndex,std::uint64_t)>& component = {});
+/// A stage continuation retains its original donor for each emitted simplex.
+[[nodiscard]] std::optional<interfaces::PlanarMaterialContact> firstDistributedPlanarMaterialContact(
+    std::span<const interfaces::PlanarMaterialTriangle> owned, Real step_start, Real leg_begin, Real leg_end,
+    const CollectiveCommunicator& comm, const std::function<GlobalIndex(GlobalIndex,std::uint64_t)>& component,
+    std::span<const interfaces::PlanarMaterialSourceId> origins);
+
+/// Verify each simultaneous wet span on both incident, immutable clipped
+/// source polygons and matching receiving support. The receiving chart must pull
+/// the contacted physical faces back to the same material points at step start.
+/// Optionally report a failing witness or the actually retained paired intervals.
+[[nodiscard]] bool planarMaterialContactSharesSupport(const interfaces::PlanarMaterialContact& contact,
+    const interfaces::PlanarMaterialCut& cut, const dofs::PlanarMaterialP1Layout& target_layout,
+    const assembly::IMeshAccess& mesh, const CollectiveCommunicator& comm,
+    interfaces::PlanarMaterialContact* failure = nullptr, interfaces::PlanarMaterialContact* retained = nullptr);
 
 /// Initial stationary source charts for independent per-vertex updates. Every
 /// positive-length shared material edge has the same exact partition on both
