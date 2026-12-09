@@ -702,6 +702,31 @@ TEST(FormCompilerTest, MultipleDtOccurrencesInAdditiveContextAllowed)
     EXPECT_EQ(ir.terms()[0].time_derivative_order, 1);
 }
 
+TEST(FormCompilerTest, TheRateOfASumOfFieldsIsOneRateTermOfItsOrder)
+{
+    // dt(u + z, k) of a field and a cell-local field, as in a dynamic subscale
+    // closure (rho dt(U), v) with U = u + z: one integral term, a rate term of
+    // order k, the same as the hand-written sum of the two rates.
+    spaces::H1Space space(ElementType::Tetra4, 1);
+    spaces::L2Space cell_space(ElementType::Tetra4, 1);
+    const auto u = FormExpr::trialFunction(space, "u");
+    const auto z = FormExpr::stateField(1, cell_space, "z");
+    const auto v = FormExpr::testFunction(space, "v");
+    const auto rho = FormExpr::constant(1.5);
+    for (const int order : {1, 2}) {
+        FormCompiler compiler;
+        const auto ir = compiler.compileResidual((rho * dt(u + z, order) * v).dx());
+        EXPECT_EQ(ir.maxTimeDerivativeOrder(), order);
+        ASSERT_EQ(ir.terms().size(), 1u);
+        EXPECT_EQ(ir.terms()[0].time_derivative_order, order);
+
+        FormCompiler by_hand;
+        const auto written = by_hand.compileResidual((rho * (dt(u, order) + dt(z, order)) * v).dx());
+        ASSERT_EQ(written.terms().size(), 1u);
+        EXPECT_EQ(ir.terms()[0].integrand.toString(), written.terms()[0].integrand.toString());
+    }
+}
+
 TEST(FormCompilerTest, MultipleDtFactorsAllowedInResidual)
 {
     FormCompiler compiler;

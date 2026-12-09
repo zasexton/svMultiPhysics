@@ -180,6 +180,7 @@ enum class AdrVariant {
     Builder,                  ///< the builder's closure
     AdjointNegated,           ///< the builder given -L* (wrong coarse-correction sign)
     NoResolvedRateInSubscale, ///< the subscale row without (dt(u_h), w)
+    TotalRate,                ///< the builder's rows with the rate written once per row, (dt(u_h + z), .)
 };
 
 struct AdrOptions {
@@ -233,7 +234,7 @@ std::unique_ptr<AdrModel> buildAdr(const AdrOptions& o)
     const auto beta = c(12.0) * eps / (hK * hK) + c(2.0 * speed) / hK + sigma;
 
     std::vector<FormExpr> galerkin{
-        (forms::dt(u) * v).dx(),
+        o.variant == AdrVariant::TotalRate ? (forms::dt(u + z) * v).dx() : (forms::dt(u) * v).dx(),
         (forms::inner(a, forms::grad(u)) * v).dx(),
         (eps * forms::inner(forms::grad(u), forms::grad(v))).dx(),
         (sigma * u * v).dx(),
@@ -255,12 +256,21 @@ std::unique_ptr<AdrModel> buildAdr(const AdrOptions& o)
     m->closure = forms::dynamicSubscaleForms(in);
 
     std::vector<FormExpr> terms = galerkin;
-    for (const auto& t : m->closure.terms()) {
-        if (o.variant == AdrVariant::NoResolvedRateInSubscale &&
-            t.toString() == m->closure.subscale_resolved_rate.toString()) {
-            continue;
+    if (o.variant == AdrVariant::TotalRate) {
+        // The coarse rate (dt(z), v) joined the Galerkin rate above; the
+        // subscale row's two rates are one, (dt(u + z), w).
+        for (const auto& t : m->closure.coarse_correction) terms.push_back(t);
+        terms.push_back((forms::dt(u + z) * w).dx());
+        terms.push_back(m->closure.subscale_residual);
+        terms.push_back(m->closure.subscale_damping);
+    } else {
+        for (const auto& t : m->closure.terms()) {
+            if (o.variant == AdrVariant::NoResolvedRateInSubscale &&
+                t.toString() == m->closure.subscale_resolved_rate.toString()) {
+                continue;
+            }
+            terms.push_back(t);
         }
-        terms.push_back(t);
     }
     FormExpr residual;
     FormExpr spatial;
@@ -930,6 +940,72 @@ TEST(DynamicSubscaleAdvectionDiffusion, EnergyLawHoldsWithTheBuilderSignsOnEvery
     printEnergy("BDF2 with -L*", run, e);
     ASSERT_TRUE(e.report.max_balance_defect.has_value());
     EXPECT_GE(*e.report.max_balance_defect, 1e-3);
+}
+
+TEST(DynamicSubscaleAdvectionDiffusion, TheRateOfTheTotalWrittenOncePerRowRunsAsTheBuilderRows)
+{
+    // (dt(u + z), v) and (dt(u + z), w) are built as (dt(u) + dt(z), .): one
+    // rate integral per row, where the builder writes two, each holding the
+    // rates of two fields.  The rows are the same, so every integrator must
+    // run them the same, including the Crank-Nicolson start of BDF2, which
+    // weights each integral by whether it holds dt().
+    AdrOptions o;
+    o.cells = 4;
+    o.warp = 0.06;
+    o.manufactured = false;
+    o.natural_flux = false;
+    auto builder = buildAdr(o);
+    o.variant = AdrVariant::TotalRate;
+    auto total = buildAdr(o);
+    ASSERT_EQ(builder->n, total->n);
+
+    int kernels = 0;
+    const auto interpreted = sub::interpretedCellTerms(*total->sys, "op", &kernels);
+    EXPECT_GT(kernels, 0);
+    EXPECT_TRUE(interpreted.empty()) << interpreted;
+
+    const std::vector<Real> zero(builder->n, 0.0);
+    const auto builder_mass = sub::steadyJacobian(*builder->sys, "mass", zero);
+    const auto total_mass = sub::steadyJacobian(*total->sys, "mass", zero);
+    const EndpointRates builder_rates(*builder, builder_mass);
+    const EndpointRates total_rates(*total, total_mass);
+
+    struct Case {
+        SchemeKind scheme;
+        double dt;
+        const char* label;
+    };
+    const auto largest_difference = [](const std::vector<std::vector<Real>>& a,
+                                       const std::vector<std::vector<Real>>& b, Real* scale) {
+        Real worst = 0.0;
+        for (std::size_t j = 0; j < a.size(); ++j) {
+            for (std::size_t i = 0; i < a[j].size(); ++i) {
+                worst = std::max(worst, std::abs(a[j][i] - b[j][i]));
+                *scale = std::max(*scale, std::abs(a[j][i]));
+            }
+        }
+        return worst;
+    };
+    for (const auto& k : std::vector<Case>{{SchemeKind::BDF2, 0.05, "BDF2+CN dt=0.05"},
+                                           {SchemeKind::BDF2, 1e-4, "BDF2+CN dt=1e-4"},
+                                           {SchemeKind::GeneralizedAlpha, 0.05, "GA(0.5) dt=0.05"},
+                                           {SchemeKind::BackwardEuler, 0.05, "BDF1 dt=0.05"}}) {
+        const auto a = runEnergy(*builder, k.scheme, k.dt, 8, builder_rates);
+        const auto b = runEnergy(*total, k.scheme, k.dt, 8, total_rates);
+        ASSERT_TRUE(a.success) << k.label << ": " << a.message;
+        ASSERT_TRUE(b.success) << k.label << ": " << b.message;
+        ASSERT_EQ(a.sequence.states.size(), b.sequence.states.size()) << k.label;
+        ASSERT_EQ(a.sequence.rates.size(), b.sequence.rates.size()) << k.label;
+        Real state_scale = 0.0, rate_scale = 0.0;
+        const auto state_difference = largest_difference(a.sequence.states, b.sequence.states, &state_scale);
+        const auto rate_difference = largest_difference(a.sequence.rates, b.sequence.rates, &rate_scale);
+        std::printf("[total rate] %-16s states %.3e of %.3e, rates %.3e of %.3e\n", k.label,
+                    static_cast<double>(state_difference), static_cast<double>(state_scale),
+                    static_cast<double>(rate_difference), static_cast<double>(rate_scale));
+        EXPECT_GT(state_scale, 0.0) << k.label;
+        EXPECT_LE(state_difference, 1e-12 * state_scale) << k.label;
+        EXPECT_LE(rate_difference, 1e-12 * rate_scale) << k.label;
+    }
 }
 
 TEST(DynamicSubscaleAdvectionDiffusion, ClosureKernelsRunCompiled)

@@ -2755,24 +2755,130 @@ FormExpr FormExpr::hessian() const
     return FormExpr(std::make_shared<HessianNode>(node_));
 }
 
+namespace {
+
+bool isTimeDerivativeField(FormExprType type) noexcept
+{
+    return type == FormExprType::TrialFunction || type == FormExprType::StateField ||
+           type == FormExprType::DiscreteField;
+}
+
+// A factor that does not change in time: Constant terminals combined by
+// arithmetic.  Parameters, coefficients, time and geometry may change in time
+// and stay outside dt().
+bool isConstantFactor(const FormExprNode& n)
+{
+    switch (n.type()) {
+        case FormExprType::Constant:
+            return true;
+        case FormExprType::Negate:
+        case FormExprType::Add:
+        case FormExprType::Subtract:
+        case FormExprType::Multiply:
+        case FormExprType::Divide: {
+            const auto kids = n.childrenShared();
+            if (kids.empty()) return false;
+            for (const auto& kid : kids) {
+                if (!kid || !isConstantFactor(*kid)) return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+/// The part of a dt() operand that is not a linear combination of fields.
+struct TimeDerivativeBlocker {
+    std::string expression{};
+    std::string reason{};
+};
+
+// dt(n, order) distributed over the linear structure of n: a field gets the
+// stencil node, and sums, differences, negation, and products with and
+// quotients by a constant factor are kept around the derivatives of their
+// operands.  Null, with the offending part in blocker, for anything else.
+std::shared_ptr<FormExprNode> distributeTimeDerivative(const std::shared_ptr<FormExprNode>& n, int order,
+                                                       TimeDerivativeBlocker& blocker)
+{
+    const auto type = n->type();
+    if (isTimeDerivativeField(type)) {
+        return std::make_shared<TimeDerivativeNode>(n, order);
+    }
+    const auto kids = n->childrenShared();
+    const auto operand = [&](std::size_t k) -> std::shared_ptr<FormExprNode> {
+        return k < kids.size() && kids[k] ? distributeTimeDerivative(kids[k], order, blocker) : nullptr;
+    };
+    if (isConstantFactor(*n)) {
+        blocker = {n->toString(), "holds no field (its time derivative is zero: leave it out of dt())"};
+        return nullptr;
+    }
+    switch (type) {
+        case FormExprType::Negate: {
+            auto a = operand(0);
+            return a ? std::make_shared<NegateNode>(std::move(a)) : nullptr;
+        }
+        case FormExprType::Add:
+        case FormExprType::Subtract: {
+            auto a = operand(0);
+            if (!a) return nullptr;
+            auto b = operand(1);
+            if (!b) return nullptr;
+            if (type == FormExprType::Add) return std::make_shared<AddNode>(std::move(a), std::move(b));
+            return std::make_shared<SubtractNode>(std::move(a), std::move(b));
+        }
+        case FormExprType::Multiply:
+            if (kids.size() == 2u && kids[0] && kids[1]) {
+                if (isConstantFactor(*kids[0])) {
+                    auto b = operand(1);
+                    return b ? std::make_shared<MultiplyNode>(kids[0], std::move(b)) : nullptr;
+                }
+                if (isConstantFactor(*kids[1])) {
+                    auto a = operand(0);
+                    return a ? std::make_shared<MultiplyNode>(std::move(a), kids[1]) : nullptr;
+                }
+            }
+            break;
+        case FormExprType::Divide:
+            if (kids.size() == 2u && kids[0] && kids[1] && isConstantFactor(*kids[1])) {
+                auto a = operand(0);
+                return a ? std::make_shared<DivideNode>(std::move(a), kids[1]) : nullptr;
+            }
+            break;
+        default:
+            break;
+    }
+    blocker = {n->toString(),
+               "is neither a field nor a sum, difference, negation, or product with or quotient by a constant of "
+               "fields"};
+    return nullptr;
+}
+
+} // namespace
+
 FormExpr FormExpr::dt(int order) const
 {
     if (!node_) return {};
     if (order <= 0) {
         throw std::invalid_argument("FormExpr::dt: order must be >= 1");
     }
-    // The stencil of dt() combines the history of a field, so its operand is
-    // a field terminal (as the form compiler requires); refuse anything else
-    // here, where the author builds it, rather than at installation.
-    const auto type = node_->type();
-    if (type != FormExprType::TrialFunction && type != FormExprType::StateField &&
-        type != FormExprType::DiscreteField) {
+    // The stencil of dt() combines the history of one field.  A linear
+    // combination of fields with constant coefficients is distributed here,
+    // where the author builds it: dt(u + z, k) is dt(u, k) + dt(z, k), so every
+    // time-derivative node the compiler and the integrators see holds a field
+    // terminal.  Anything else is refused here rather than at installation.
+    TimeDerivativeBlocker blocker;
+    auto distributed = distributeTimeDerivative(node_, order, blocker);
+    if (!distributed) {
         throw std::invalid_argument(
-            "FormExpr::dt: the operand of dt() is a field (StateField, TrialFunction or DiscreteField), "
-            "but it is '" + node_->toString() + "'; write the time derivative of a composite through the "
-            "fields it holds, e.g. dt(c * u) as c * dt(u) for a constant c");
+            "FormExpr::dt: the operand of dt() is a field (StateField, TrialFunction or DiscreteField) or a "
+            "linear combination of fields with constant coefficients, but '" + node_->toString() +
+            "' holds '" + blocker.expression + "', which " + blocker.reason +
+            "; write the time derivative of the rest through the fields it holds, e.g. rho * dt(u) for a "
+            "coefficient rho that does not change in time, and the product or chain rule for a nonlinear "
+            "operand");
     }
-    return FormExpr(std::make_shared<TimeDerivativeNode>(node_, order));
+    return FormExpr(std::move(distributed));
 }
 
 FormExpr FormExpr::minus() const
