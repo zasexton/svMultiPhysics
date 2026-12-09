@@ -426,6 +426,7 @@ struct EnergyRun {
     bool success{false};
     std::string message;
     Real split_defect{0.0};
+    std::vector<Real> residual_norms;   ///< the final Newton residual norm of each accepted step
 };
 
 std::vector<Real> endpointRate(SaddleModel& m, const std::vector<Real>& total_mass, double time,
@@ -478,13 +479,19 @@ EnergyRun runEnergy(SaddleModel& m, SchemeKind scheme, double dt, int steps, con
     run.options.newton.jacobian_op = "op";
     // At a small step the multiplier is O(f) and the state O(k): the residual
     // of one direct solve leaves a work of order eps |p| |B| |U| that is not
-    // small against the energy change.  Refinement removes it.
+    // small against the energy change.  Refinement reduces it to the floor
+    // of the solve, which evaluateEnergy bounds from the final residual.
     run.options.newton.max_iterations = 6;
     run.options.newton.min_iterations = 4;
     run.options.newton.abs_tolerance = 0.0;
     run.options.newton.rel_tolerance = 1e-14;
     TimeLoopCallbacks callbacks;
+    Real last_residual = 0.0;
+    callbacks.on_nonlinear_done = [&](const TimeHistory&, const NewtonReport& report) {
+        last_residual = static_cast<Real>(report.residual_norm);
+    };
     callbacks.on_step_accepted = [&](TimeHistory& h) {
+        run.residual_norms.push_back(last_residual);
         const auto s = h.uPrevSpan();
         run.sequence.states.emplace_back(s.begin(), s.end());
         if (carried) {
@@ -567,8 +574,16 @@ EnergyTerms expectedTerms(SaddleModel& m, const std::vector<Real>& D, const std:
     return {static_cast<Real>(fx - xdx), static_cast<Real>(fx_abs + xdx_abs + w1 + w2)};
 }
 
+/// The energy identity of each step of @p run.  @p solve_floor, when given,
+/// receives per step the floor the balance can reach with the step's final
+/// Newton residual r: where the law's pairing terms (weight w_t, tested state
+/// R_t) test the step's discrete equation, the balance defect is
+/// sum_t w_t (r, R_t), so |rhs - lhs| <= sum_t |w_t| |r| |R_t|, relative to
+/// the step's scale (the Crank-Nicolson start of BDF2 adds its endpoint-rate
+/// solves, whose defect the split check bounds).
 analysis::EnergyIdentityReport evaluateEnergy(SaddleModel& m, const EnergyRun& run, const std::vector<Real>& total_mass,
-                                              Real* product_scaled_balance = nullptr)
+                                              Real* product_scaled_balance = nullptr,
+                                              std::vector<Real>* solve_floor = nullptr)
 {
     const std::vector<Real> zero(m.n, 0.0);
     auto D = sub::steadyJacobian(*m.sys, "dissipation", zero);
@@ -596,6 +611,17 @@ analysis::EnergyIdentityReport evaluateEnergy(SaddleModel& m, const EnergyRun& r
         const auto products = analysis::evaluateEnergyIdentity(law, run.sequence, step, mass, rhs, terms);
         if (product_scaled_balance != nullptr) {
             *product_scaled_balance = std::max(*product_scaled_balance, products.balance_defect.value_or(0.0));
+        }
+        if (solve_floor != nullptr) {
+            Real bound = 0.0;
+            const Real residual = run.residual_norms.at(static_cast<std::size_t>(step));
+            for (const auto& term : law.pairing) {
+                const auto state = analysis::combineLevels(term.state, run.sequence, step);
+                Real norm = 0.0;
+                for (const auto x : state) norm += x * x;
+                bound += std::abs(term.weight) * residual * std::sqrt(norm);
+            }
+            solve_floor->push_back(own.scale > 0.0 ? bound / own.scale : bound);
         }
         analysis::appendEnergyIdentityStep(report, std::move(own));
     }
@@ -886,21 +912,28 @@ TEST(DynamicSubscaleSaddlePoint, MultiplierWorkCancelsInTheEnergyLaw)
                 const auto run = runEnergy(*m, scheme, dt, 6, total_mass);
                 ASSERT_TRUE(run.success) << k.label << ": " << run.message;
                 Real product_scaled = 0.0;
-                const auto report = evaluateEnergy(*m, run, total_mass, &product_scaled);
-                for (const auto& s : report.steps) {
+                std::vector<Real> solve_floor;
+                const auto report = evaluateEnergy(*m, run, total_mass, &product_scaled, &solve_floor);
+                ASSERT_EQ(solve_floor.size(), report.steps.size());
+                Real max_floor = 0.0;
+                for (std::size_t j = 0; j < report.steps.size(); ++j) {
+                    const auto& s = report.steps[j];
                     std::printf("[energy] %s %s dt=%.0e step %d E_n=%.6e E_n+1=%.6e lhs=%.6e rhs=%.6e "
-                                "identity=%.2e balance=%.2e\n",
+                                "identity=%.2e balance=%.2e solve floor=%.2e\n",
                                 k.label, scheme == SchemeKind::BDF2 ? "BDF2+CN" : "GA(0.5)", dt, s.step,
                                 s.energy_before, s.energy_after, s.left_side, s.right_side.value_or(0.0),
-                                s.identity_defect, s.balance_defect.value_or(-1.0));
+                                s.identity_defect, s.balance_defect.value_or(-1.0), solve_floor[j]);
+                    // The balance holds to 1e-12 above the floor of the step's
+                    // solve: the work of its final Newton residual.
+                    ASSERT_TRUE(s.balance_defect.has_value());
+                    EXPECT_LE(*s.balance_defect, 1e-12 + solve_floor[j]) << k.label << " dt=" << dt << " step " << s.step;
+                    max_floor = std::max(max_floor, solve_floor[j]);
                 }
-                std::printf("[energy] %s %s dt=%.0e max identity=%.2e max balance=%.2e (secondary: scaled by the "
-                            "absolute products of the cancelling terms %.2e) split=%.2e\n",
+                std::printf("[energy] %s %s dt=%.0e max identity=%.2e max balance=%.2e max solve floor=%.2e "
+                            "(secondary: scaled by the absolute products of the cancelling terms %.2e) split=%.2e\n",
                             k.label, scheme == SchemeKind::BDF2 ? "BDF2+CN" : "GA(0.5)", dt, report.max_identity_defect,
-                            report.max_balance_defect.value_or(-1.0), product_scaled, run.split_defect);
+                            report.max_balance_defect.value_or(-1.0), max_floor, product_scaled, run.split_defect);
                 EXPECT_LE(report.max_identity_defect, 1e-12);
-                ASSERT_TRUE(report.max_balance_defect.has_value());
-                EXPECT_LE(*report.max_balance_defect, 1e-12) << k.label << " dt=" << dt;
                 EXPECT_LE(run.split_defect, 1e-9) << k.label << " dt=" << dt;
                 EXPECT_GT(report.steps.back().energy_after, 0.0);
             }
