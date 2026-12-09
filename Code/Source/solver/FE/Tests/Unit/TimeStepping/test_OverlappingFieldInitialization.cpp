@@ -401,6 +401,11 @@ struct BuildOptions {
     /// Also install "plain": the same rows with each rate term in its own
     /// field's row only (a nonsingular mass, no overlap).
     bool second_operator{false};
+    /// The rate of u's rows on u alone, (dt(u), v) without (dt(z), v): the
+    /// rate rows no longer act on the sum (a malformed closure).  The u rows
+    /// then couple to z through (z, v / 2), as the coarse correction (z, L* v)
+    /// of a closure does.
+    bool covered_row_rate_on_u_only{false};
 };
 
 systems::FormInstallOptions compiledInstall()
@@ -433,14 +438,21 @@ Model buildModel(ElementType type, const BuildOptions& build = {})
                    : build.load == Load::Zero
                        ? (dim == 2 ? forms::as_vector({c(0.0), c(0.0)}) : forms::as_vector({c(0.0), c(0.0), c(0.0)}))
                        : (dim == 2 ? forms::as_vector({c(1.0), c(2.0)}) : forms::as_vector({c(1.0), c(2.0), c(3.0)}));
-    const auto rates = forms::inner(forms::dt(U.state), U.test).dx() + forms::inner(forms::dt(Z.state), U.test).dx() +
-                       forms::inner(forms::dt(U.state), Z.test).dx() + forms::inner(forms::dt(Z.state), Z.test).dx();
+    const auto rates =
+        build.covered_row_rate_on_u_only
+            ? forms::inner(forms::dt(U.state), U.test).dx() + forms::inner(forms::dt(U.state), Z.test).dx() +
+                  forms::inner(forms::dt(Z.state), Z.test).dx()
+            : forms::inner(forms::dt(U.state), U.test).dx() + forms::inner(forms::dt(Z.state), U.test).dx() +
+                  forms::inner(forms::dt(U.state), Z.test).dx() + forms::inner(forms::dt(Z.state), Z.test).dx();
     const auto spatial = (kappa * forms::inner(forms::grad(U.state), forms::grad(U.test))).dx() -
                          (P.state * forms::div(U.test)).dx() - forms::inner(f, U.test).dx() +
                          (beta * forms::inner(Z.state, Z.test)).dx() +
                          forms::inner(forms::grad(P.state), Z.test).dx() - forms::inner(f, Z.test).dx() +
                          (P.test * forms::div(U.state)).dx() - forms::inner(forms::grad(P.test), Z.state).dx();
-    (void)systems::installFormulation(*m.sys, "op", {m.u, m.z, m.p}, rates + spatial, compiledInstall());
+    const auto coarse_coupling = build.covered_row_rate_on_u_only
+                                     ? (c(0.5) * forms::inner(Z.state, U.test)).dx() + spatial
+                                     : spatial;
+    (void)systems::installFormulation(*m.sys, "op", {m.u, m.z, m.p}, rates + coarse_coupling, compiledInstall());
     if (build.second_operator) {
         m.sys->addOperator("plain");
         const auto own_rates =
@@ -947,10 +959,10 @@ struct ServiceResult {
     bool ok{false};
 };
 
-ServiceResult runService(ElementType type, const Vec& given)
+ServiceResult runService(ElementType type, const Vec& given, const BuildOptions& build = {})
 {
     ServiceResult r;
-    auto m = buildModel(type);
+    auto m = buildModel(type, build);
     auto factory = ts_test::createTestFactory();
     if (!factory) {
         r.message = "Eigen backend not available";
@@ -2105,5 +2117,28 @@ INSTANTIATE_TEST_SUITE_P(Elements, OverlappingFieldInitializationNonlinear,
                          [](const ::testing::TestParamInfo<ElementType>& param_info) {
                              return std::string(elementName(param_info.param));
                          });
+
+// A closure whose covered rows carry the rate of u alone, (dt(u), v) without
+// (dt(z), v), has a combined mass without the (v, -E v) kernel.  The service
+// refuses it by name, before writing any data (the dynamic-subscale builder,
+// Forms/DynamicSubscale.h, leaves the coarse rate (rho dt(u + z), v) to the
+// formulation and relies on this refusal).
+TEST(OverlappingFieldInitializationStructure, RateRowsNotActingOnTheSumAreRefused)
+{
+    for (const auto type : {ElementType::Triangle3, ElementType::Quad4}) {
+        SCOPED_TRACE(elementName(type));
+        const auto m = buildModel(type);
+        Vec given(m.n);
+        for (std::size_t i = 0; i < m.n; ++i) given[i] = 0.1 * std::sin(1.0 + 0.7 * static_cast<double>(i));
+        const auto refused = runService(type, given, {.covered_row_rate_on_u_only = true});
+        std::printf("[structure] %s coarse rate on u alone: %s\n", elementName(type), refused.message.c_str());
+        EXPECT_FALSE(refused.ok);
+        EXPECT_NE(refused.message.find("has no (v, -E v) kernel"), std::string::npos) << refused.message;
+        EXPECT_NE(refused.message.find("the rate rows do not act on the sum"), std::string::npos) << refused.message;
+        // The same data on the rows that act on the sum are accepted.
+        const auto accepted = runService(type, given);
+        EXPECT_TRUE(accepted.ok) << accepted.message;
+    }
+}
 
 } // namespace

@@ -53,6 +53,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -179,8 +180,8 @@ struct SpaceTimeSolution {
 enum class AdrVariant {
     Builder,                  ///< the builder's closure
     AdjointNegated,           ///< the builder given -L* (wrong coarse-correction sign)
-    NoResolvedRateInSubscale, ///< the subscale row without (dt(u_h), w)
-    TotalRate,                ///< the builder's rows with the rate written once per row, (dt(u_h + z), .)
+    NoResolvedRateInSubscale, ///< the subscale row with (dt(z), w) in place of (dt(u_h + z), w)
+    PerFieldRates,            ///< the same rows with each rate written per field, (dt(u_h), .) + (dt(z), .)
 };
 
 struct AdrOptions {
@@ -233,8 +234,9 @@ std::unique_ptr<AdrModel> buildAdr(const AdrOptions& o)
     const auto hK = forms::h();
     const auto beta = c(12.0) * eps / (hK * hK) + c(2.0 * speed) / hK + sigma;
 
+    // The coarse rate acts on the total u + z (the formulation's, with the closure).
     std::vector<FormExpr> galerkin{
-        o.variant == AdrVariant::TotalRate ? (forms::dt(u + z) * v).dx() : (forms::dt(u) * v).dx(),
+        o.variant == AdrVariant::PerFieldRates ? (forms::dt(u) * v).dx() : (forms::dt(u + z) * v).dx(),
         (forms::inner(a, forms::grad(u)) * v).dx(),
         (eps * forms::inner(forms::grad(u), forms::grad(v))).dx(),
         (sigma * u * v).dx(),
@@ -256,20 +258,21 @@ std::unique_ptr<AdrModel> buildAdr(const AdrOptions& o)
     m->closure = forms::dynamicSubscaleForms(in);
 
     std::vector<FormExpr> terms = galerkin;
-    if (o.variant == AdrVariant::TotalRate) {
-        // The coarse rate (dt(z), v) joined the Galerkin rate above; the
-        // subscale row's two rates are one, (dt(u + z), w).
+    if (o.variant == AdrVariant::PerFieldRates) {
+        // Every rate its own integral on one field: (dt(z), v) beside the
+        // Galerkin (dt(u), v), and (dt(u), w) + (dt(z), w) for the subscale row.
+        terms.push_back((forms::dt(z) * v).dx());
         for (const auto& t : m->closure.coarse_correction) terms.push_back(t);
-        terms.push_back((forms::dt(u + z) * w).dx());
+        terms.push_back((forms::dt(u) * w).dx());
+        terms.push_back((forms::dt(z) * w).dx());
         terms.push_back(m->closure.subscale_residual);
         terms.push_back(m->closure.subscale_damping);
     } else {
         for (const auto& t : m->closure.terms()) {
-            if (o.variant == AdrVariant::NoResolvedRateInSubscale &&
-                t.toString() == m->closure.subscale_resolved_rate.toString()) {
-                continue;
-            }
-            terms.push_back(t);
+            const bool subscale_rate = t.toString() == m->closure.subscale_rate.toString();
+            terms.push_back(o.variant == AdrVariant::NoResolvedRateInSubscale && subscale_rate
+                                ? (forms::dt(z) * w).dx()
+                                : t);
         }
     }
     FormExpr residual;
@@ -610,6 +613,10 @@ StripRun runStrip(Closure closure, double dt, double t_end)
     const auto U = fields.unknown("u", spaces::Space(spaces::SpaceType::H1, ElementType::Quad4, 1, 1));
     const auto& u = U.state;
     const auto& v = U.test;
+    std::optional<systems::BoundUnknown> Z;
+    if (closure == Closure::Dynamic) {
+        Z = fields.unknown("z", spaces::Space(spaces::SpaceType::L2, ElementType::Quad4, 1, 1));
+    }
 
     const auto a = forms::as_vector({c(1.0), c(0.0)});
     const auto eps = c(kLayerDiffusion);
@@ -619,19 +626,19 @@ StripRun runStrip(Closure closure, double dt, double t_end)
     const auto t = forms::t();
     const auto f = (c(4.0) - c(8.0) * t) * s + c(4.0) * t * (c(1.0) - t);
     const Real beta_s = 4.0 * kLayerDiffusion / (h * h) + 2.0 / h;
-    FormExpr residual = (forms::dt(u) * v).dx() + (forms::inner(a, forms::grad(u)) * v).dx() +
+    // The rate acts on the total u + z under the dynamic closure.
+    FormExpr residual = (forms::dt(Z ? u + Z->state : u) * v).dx() + (forms::inner(a, forms::grad(u)) * v).dx() +
                         (eps * forms::inner(forms::grad(u), forms::grad(v))).dx() - (f * v).dx();
     const auto spatial_residual = forms::inner(a, forms::grad(u)) - eps * forms::laplacian(u) - f;
     const auto adjoint = -forms::inner(a, forms::grad(v)) - eps * forms::laplacian(v);
     std::vector<FieldId> install_fields{U.id};
-    if (closure == Closure::Dynamic) {
-        const auto Z = fields.unknown("z", spaces::Space(spaces::SpaceType::L2, ElementType::Quad4, 1, 1));
-        install_fields.push_back(Z.id);
+    if (Z) {
+        install_fields.push_back(Z->id);
         forms::DynamicSubscaleInput in;
         in.resolved = u;
         in.resolved_test = v;
-        in.subscale = Z.state;
-        in.subscale_test = Z.test;
+        in.subscale = Z->state;
+        in.subscale_test = Z->test;
         in.spatial_residual = spatial_residual;
         in.adjoint = {adjoint};
         in.damping = c(beta_s);
@@ -719,19 +726,21 @@ TEST(DynamicSubscaleForms, EveryRateTermIsItsOwnIntegralAndTheSignsFollowTheConv
     const auto out = forms::dynamicSubscaleForms(in);
     const auto& rho = in.rate_weight;
 
-    // The expected trees, spelled out.
-    EXPECT_EQ(out.coarse_rate.toString(), forms::inner(rho * forms::dt(s.z), s.v).dx().toString());
+    // The expected trees, spelled out.  The subscale row's rate is the rate of
+    // the total, built as the rates of the two fields.
     ASSERT_EQ(out.coarse_correction.size(), 2u);
     EXPECT_EQ(out.coarse_correction[0].toString(), forms::inner(s.z, in.adjoint[0]).dx().toString());
     EXPECT_EQ(out.coarse_correction[1].toString(), forms::inner(s.z, in.adjoint[1]).dx().toString());
-    EXPECT_EQ(out.subscale_resolved_rate.toString(), forms::inner(rho * forms::dt(s.u), s.w).dx().toString());
-    EXPECT_EQ(out.subscale_rate.toString(), forms::inner(rho * forms::dt(s.z), s.w).dx().toString());
+    EXPECT_EQ(out.subscale_rate.toString(), forms::inner(rho * forms::dt(s.u + s.z), s.w).dx().toString());
+    EXPECT_EQ(out.subscale_rate.toString(),
+              forms::inner(rho * (forms::dt(s.u) + forms::dt(s.z)), s.w).dx().toString());
     EXPECT_EQ(out.subscale_residual.toString(), forms::inner(in.spatial_residual, s.w).dx().toString());
     EXPECT_EQ(out.subscale_damping.toString(), forms::inner(in.damping * s.z, s.w).dx().toString());
 
-    // terms(): every contribution, one integral each; exactly three hold dt().
+    // terms(): every contribution, one integral each; only the subscale rate
+    // holds dt() (the coarse rate (rho dt(u + z), v) is the formulation's).
     const auto terms = out.terms();
-    ASSERT_EQ(terms.size(), 7u);
+    ASSERT_EQ(terms.size(), 5u);
     int rate_terms = 0;
     for (const auto& t : terms) {
         ASSERT_TRUE(t.isValid());
@@ -739,10 +748,8 @@ TEST(DynamicSubscaleForms, EveryRateTermIsItsOwnIntegralAndTheSignsFollowTheConv
         if (holdsTimeDerivative(*t.node())) ++rate_terms;
         std::printf("[structure] %s\n", t.toString().c_str());
     }
-    EXPECT_EQ(rate_terms, 3);
-    for (const auto* t : {&out.coarse_rate, &out.subscale_resolved_rate, &out.subscale_rate}) {
-        EXPECT_TRUE(holdsTimeDerivative(*t->node()));
-    }
+    EXPECT_EQ(rate_terms, 1);
+    EXPECT_TRUE(holdsTimeDerivative(*out.subscale_rate.node()));
     for (const auto* t : {&out.subscale_residual, &out.subscale_damping, &out.coarse_correction[0],
                           &out.coarse_correction[1]}) {
         EXPECT_FALSE(holdsTimeDerivative(*t->node()));
@@ -752,8 +759,7 @@ TEST(DynamicSubscaleForms, EveryRateTermIsItsOwnIntegralAndTheSignsFollowTheConv
     auto unit = in;
     unit.rate_weight = FormExpr{};
     const auto plain = forms::dynamicSubscaleForms(unit);
-    EXPECT_EQ(plain.coarse_rate.toString(), forms::inner(forms::dt(s.z), s.v).dx().toString());
-    EXPECT_EQ(plain.subscale_resolved_rate.toString(), forms::inner(forms::dt(s.u), s.w).dx().toString());
+    EXPECT_EQ(plain.subscale_rate.toString(), forms::inner(forms::dt(s.u + s.z), s.w).dx().toString());
 }
 
 TEST(DynamicSubscaleForms, MalformedInputsAreRefusedNamingTheInput)
@@ -942,33 +948,34 @@ TEST(DynamicSubscaleAdvectionDiffusion, EnergyLawHoldsWithTheBuilderSignsOnEvery
     EXPECT_GE(*e.report.max_balance_defect, 1e-3);
 }
 
-TEST(DynamicSubscaleAdvectionDiffusion, TheRateOfTheTotalWrittenOncePerRowRunsAsTheBuilderRows)
+TEST(DynamicSubscaleAdvectionDiffusion, RatesWrittenPerFieldRunAsTheRateOfTheTotal)
 {
-    // (dt(u + z), v) and (dt(u + z), w) are built as (dt(u) + dt(z), .): one
-    // rate integral per row, where the builder writes two, each holding the
-    // rates of two fields.  The rows are the same, so every integrator must
-    // run them the same, including the Crank-Nicolson start of BDF2, which
-    // weights each integral by whether it holds dt().
+    // The formulation and the builder write each row's rate once, on the
+    // total: (dt(u + z), v) and (dt(u + z), w), built as (dt(u) + dt(z), .),
+    // one integral holding the rates of two fields.  Written per field instead,
+    // each rate its own integral on one field, the rows are the same, so every
+    // integrator must run them the same, including the Crank-Nicolson start of
+    // BDF2, which weights each integral by whether it holds dt().
     AdrOptions o;
     o.cells = 4;
     o.warp = 0.06;
     o.manufactured = false;
     o.natural_flux = false;
     auto builder = buildAdr(o);
-    o.variant = AdrVariant::TotalRate;
-    auto total = buildAdr(o);
-    ASSERT_EQ(builder->n, total->n);
+    o.variant = AdrVariant::PerFieldRates;
+    auto per_field = buildAdr(o);
+    ASSERT_EQ(builder->n, per_field->n);
 
     int kernels = 0;
-    const auto interpreted = sub::interpretedCellTerms(*total->sys, "op", &kernels);
+    const auto interpreted = sub::interpretedCellTerms(*builder->sys, "op", &kernels);
     EXPECT_GT(kernels, 0);
     EXPECT_TRUE(interpreted.empty()) << interpreted;
 
     const std::vector<Real> zero(builder->n, 0.0);
     const auto builder_mass = sub::steadyJacobian(*builder->sys, "mass", zero);
-    const auto total_mass = sub::steadyJacobian(*total->sys, "mass", zero);
+    const auto per_field_mass = sub::steadyJacobian(*per_field->sys, "mass", zero);
     const EndpointRates builder_rates(*builder, builder_mass);
-    const EndpointRates total_rates(*total, total_mass);
+    const EndpointRates per_field_rates(*per_field, per_field_mass);
 
     struct Case {
         SchemeKind scheme;
@@ -991,7 +998,7 @@ TEST(DynamicSubscaleAdvectionDiffusion, TheRateOfTheTotalWrittenOncePerRowRunsAs
                                            {SchemeKind::GeneralizedAlpha, 0.05, "GA(0.5) dt=0.05"},
                                            {SchemeKind::BackwardEuler, 0.05, "BDF1 dt=0.05"}}) {
         const auto a = runEnergy(*builder, k.scheme, k.dt, 8, builder_rates);
-        const auto b = runEnergy(*total, k.scheme, k.dt, 8, total_rates);
+        const auto b = runEnergy(*per_field, k.scheme, k.dt, 8, per_field_rates);
         ASSERT_TRUE(a.success) << k.label << ": " << a.message;
         ASSERT_TRUE(b.success) << k.label << ": " << b.message;
         ASSERT_EQ(a.sequence.states.size(), b.sequence.states.size()) << k.label;
@@ -999,7 +1006,7 @@ TEST(DynamicSubscaleAdvectionDiffusion, TheRateOfTheTotalWrittenOncePerRowRunsAs
         Real state_scale = 0.0, rate_scale = 0.0;
         const auto state_difference = largest_difference(a.sequence.states, b.sequence.states, &state_scale);
         const auto rate_difference = largest_difference(a.sequence.rates, b.sequence.rates, &rate_scale);
-        std::printf("[total rate] %-16s states %.3e of %.3e, rates %.3e of %.3e\n", k.label,
+        std::printf("[per-field rates] %-16s states %.3e of %.3e, rates %.3e of %.3e\n", k.label,
                     static_cast<double>(state_difference), static_cast<double>(state_scale),
                     static_cast<double>(rate_difference), static_cast<double>(rate_scale));
         EXPECT_GT(state_scale, 0.0) << k.label;

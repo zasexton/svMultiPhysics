@@ -218,7 +218,8 @@ std::unique_ptr<Model> build(std::shared_ptr<sub::CellListMesh> mesh, const Mode
         in.spatial_residual = spatial_residual;
         in.adjoint = {-symDiv(v), -forms::grad(q)};
         in.damping = beta;
-        residual = (rho * forms::inner(forms::dt(u), v)).dx() + galerkin_spatial +
+        // The coarse rate acts on the total u + z.
+        residual = (rho * forms::inner(forms::dt(u + Z.state), v)).dx() + galerkin_spatial +
                    forms::dynamicSubscaleForms(in).residual();
     } else {
         // The same rows with z = U - u: every rate is the rate of U.

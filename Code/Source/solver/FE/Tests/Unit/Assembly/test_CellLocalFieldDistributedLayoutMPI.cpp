@@ -495,7 +495,8 @@ SaddleModel buildSaddle(std::shared_ptr<svmp::Mesh> mesh, bool partitioned,
     const auto t = forms::t();
     const auto f = forms::as_vector({t * (c(1.0) + y * y), t * x * (c(1.0) - x)});
     const auto symDiv = [&](const forms::FormExpr& s) { return forms::div(c(2.0) * forms::symgrad(s)); };
-    forms::FormExpr residual = forms::inner(forms::dt(U.state), U.test).dx() +
+    // The coarse rate acts on the total u + z.
+    forms::FormExpr residual = forms::inner(forms::dt(U.state + Z.state), U.test).dx() +
                                (c(2.0) * forms::inner(forms::symgrad(U.state), forms::symgrad(U.test))).dx() -
                                (P.state * forms::div(U.test)).dx() + (P.test * forms::div(U.state)).dx() -
                                forms::inner(f, U.test).dx();
@@ -855,7 +856,8 @@ EdgeStart runEdgeStart(const GridArrays& grid, bool partitioned, const systems::
     const auto t = forms::t();
     const auto f = forms::as_vector({t * (c(1.0) + y * y), t * x * (c(1.0) - x)});
     const auto symDiv = [&](const forms::FormExpr& s) { return forms::div(c(2.0) * forms::symgrad(s)); };
-    forms::FormExpr residual = forms::inner(forms::dt(U.state), U.test).dx() +
+    // The coarse rate acts on the total u + z.
+    forms::FormExpr residual = forms::inner(forms::dt(U.state + Z.state), U.test).dx() +
                                (c(2.0) * forms::inner(forms::symgrad(U.state), forms::symgrad(U.test))).dx() -
                                (P.state * forms::div(U.test)).dx() + (P.test * forms::div(U.state)).dx() -
                                forms::inner(f, U.test).dx();

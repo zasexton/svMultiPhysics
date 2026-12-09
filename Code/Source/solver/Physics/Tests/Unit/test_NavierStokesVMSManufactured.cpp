@@ -1264,17 +1264,15 @@ std::unique_ptr<SubscaleModel> buildSubscaleModel(const SubscaleSetup& setup)
     const auto half = FormExpr::constant(0.5);
     const auto& closure = r.dynamic_subscale.value();
     std::vector<FormExpr> terms{
-        (rho * inner(dt(u), v)).dx(),
+        (rho * inner(dt(u + z), v)).dx(),
         r.convection.dx(),
         (FormExpr::constant(2.0) * mu * inner(symgrad(u), symgrad(v))).dx(),
         r.pressure.dx(),
         r.forcing.dx(),
         (q * component(grad(u), 0, 0)).dx(),
         (q * component(grad(u), 1, 1)).dx(),
-        closure.coarse_rate,
         closure.coarse_correction.at(0),
         closure.coarse_correction.at(1),
-        closure.subscale_resolved_rate,
         closure.subscale_rate,
         inner(rho * (advect(u, u) + half * div(u) * u), w).dx(),
         inner(-div(FormExpr::constant(2.0) * mu * symgrad(u)), w).dx(),

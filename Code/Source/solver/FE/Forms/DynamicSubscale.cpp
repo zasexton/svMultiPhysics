@@ -126,10 +126,7 @@ FormExpr rated(const FormExpr& weight, const FormExpr& field)
 
 std::vector<FormExpr> DynamicSubscaleForms::terms() const
 {
-    std::vector<FormExpr> out;
-    out.push_back(coarse_rate);
-    out.insert(out.end(), coarse_correction.begin(), coarse_correction.end());
-    out.push_back(subscale_resolved_rate);
+    std::vector<FormExpr> out(coarse_correction.begin(), coarse_correction.end());
     out.push_back(subscale_rate);
     out.push_back(subscale_residual);
     out.push_back(subscale_damping);
@@ -208,19 +205,16 @@ DynamicSubscaleForms dynamicSubscaleForms(const DynamicSubscaleInput& input)
     }
 
     const auto& u = input.resolved;
-    const auto& v = input.resolved_test;
     const auto& z = input.subscale;
     const auto& w = input.subscale_test;
     const auto& rho = input.rate_weight;
 
     DynamicSubscaleForms out;
-    // Each dt() term is its own integral holding only rho, the derivative and the test function.
-    out.coarse_rate = inner(rated(rho, z), v).dx();
     for (const auto& entry : input.adjoint) {
         out.coarse_correction.push_back(inner(z, entry).dx());
     }
-    out.subscale_resolved_rate = inner(rated(rho, u), w).dx();
-    out.subscale_rate = inner(rated(rho, z), w).dx();
+    // The rate of the total, its own integral holding only rho, the derivative and the test function.
+    out.subscale_rate = inner(rated(rho, u + z), w).dx();
     out.subscale_residual = inner(input.spatial_residual, w).dx();
     out.subscale_damping = inner(input.damping * z, w).dx();
     return out;

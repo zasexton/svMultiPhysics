@@ -11,13 +11,13 @@
 // with the constraint div(u) = 0, equal-order Lagrange spaces, and a vector
 // cell-local subscale z:
 //
-//   (rho dt(u), v) + (2 mu eps(u), eps(v)) - (p, div v) - (rho f, v)
-//       + (rho dt(z), v) + (z, -div(2 mu eps(v)))                     = 0
+//   (rho dt(u + z), v) + (2 mu eps(u), eps(v)) - (p, div v) - (rho f, v)
+//       + (z, -div(2 mu eps(v)))                                      = 0
 //   (q, div u) + (z, -grad q)                                         = 0
-//   (rho dt(u), w) + (rho dt(z), w) + (-div(2 mu eps(u)) + grad p - rho f, w) + (beta z, w) = 0
+//   (rho dt(u + z), w) + (-div(2 mu eps(u)) + grad p - rho f, w) + (beta z, w) = 0
 //
-// (the last two terms of the first row, the second of the second row and the
-// third row are the builder's).  Checks:
+// (the last term of the first row, the second of the second row and the third
+// row are the builder's).  Checks:
 //  - the checkerboard Schur ratios of the periodic 4 x 4 Quad4 grid against
 //    (rho lambda K_p^-1 + mu M_p^-1)^-1 are the exact rationals
 //    (rho lambda + 24 mu / h^2) / (rho lambda + c_nu mu / h^2), with lambda the
@@ -188,11 +188,10 @@ std::unique_ptr<SaddleModel> buildSaddle(std::shared_ptr<sub::CellListMesh> mesh
         in.adjoint = {-symDiv(v), o.coupling == Coupling::Builder ? -forms::grad(q) : forms::grad(q)};
         in.damping = beta;
         const auto closure = forms::dynamicSubscaleForms(in);
-        residual = residual + closure.residual();
+        // The coarse rate acts on the total u + z.
+        residual = (rho * forms::inner(forms::dt(u + z), v)).dx() + spatial + closure.residual();
         for (const auto& t : closure.terms()) {
-            if (t.toString() != closure.coarse_rate.toString() &&
-                t.toString() != closure.subscale_rate.toString() &&
-                t.toString() != closure.subscale_resolved_rate.toString()) {
+            if (t.toString() != closure.subscale_rate.toString()) {
                 spatial = spatial + t;
             }
         }

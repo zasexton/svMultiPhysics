@@ -355,10 +355,12 @@ NavierStokesVMSIntegrands navierStokesVMSIntegrands(const NavierStokesTerms& t,
         //       - (z, T_a v + D v)_h                                       = (rho f, v)
         //   (q, div u) - (grad q, z)_h                                     = 0
         //   (rho dt(U), w)_h + (T_a u - D u + grad p, w)_h + (beta z, w)_h = (rho f, w)_h
-        // The coarse rows hold the Galerkin forms (momentum, continuity); the
-        // dynamic-subscale builder writes the rest, each rate term its own
-        // integral.  The subscale is driven by the full strong residual, so
-        // an exact solution with z = 0 meets every row; the damping
+        // The coarse rows hold the Galerkin forms (momentum, continuity), the
+        // momentum rate on the total U; the dynamic-subscale builder writes
+        // the coarse correction and the subscale row, its rate on U as well,
+        // each rate term its own integral.  The subscale is driven by the full
+        // strong residual, so an exact solution with z = 0 meets every row;
+        // the damping
         //   beta = sqrt((c_nu mu / h^2)^2 + (c_a rho |a| / h)^2)
         // holds no time step, and every term enters the Newton tangent.
         // There are no static subscales, no PSPG group and no cross stress.
@@ -380,7 +382,8 @@ NavierStokesVMSIntegrands navierStokesVMSIntegrands(const NavierStokesTerms& t,
         const auto skew_convection =
             s.convection ? half * rho * (inner(advect(u, u), v) - inner(advect(u, v), u)) : FormExpr::constant(0.0);
         r.convection = skew_convection;
-        r.galerkin_momentum = inertia + skew_convection + viscous + pressure + forcing;
+        const auto total_inertia = rho * inner(dt(u + subscale.z), v);
+        r.galerkin_momentum = total_inertia + skew_convection + viscous + pressure + forcing;
         r.momentum = r.galerkin_momentum;
 
         const auto h = FE::forms::h();
@@ -707,12 +710,13 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     FormExpr M = r.momentum.dx(Omega);
     FormExpr C = r.continuity.dx(Omega);
     // Dynamic subgrid scales: the subscale closure over the whole (fitted)
-    // mesh (the preflight refuses a cut active domain); its velocity and
-    // subscale rows join M, its continuity coupling (adjoint entry 1) joins C.
+    // mesh (the preflight refuses a cut active domain); its velocity
+    // correction and subscale row join M, its continuity coupling (adjoint
+    // entry 1) joins C.
     if (r.dynamic_subscale) {
         const auto& closure = *r.dynamic_subscale;
-        M = M + closure.coarse_rate + closure.coarse_correction.at(0) + closure.subscale_resolved_rate +
-            closure.subscale_rate + closure.subscale_residual + closure.subscale_damping;
+        M = M + closure.coarse_correction.at(0) + closure.subscale_rate + closure.subscale_residual +
+            closure.subscale_damping;
         C = C + closure.coarse_correction.at(1);
     }
     // Continuous interior penalty: the facet terms over every interior facet
