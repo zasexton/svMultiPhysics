@@ -1,0 +1,193 @@
+{
+  "folders": {
+    "Physics/Formulations/NavierStokes": {
+      "files": 46,
+      "subfolders": [
+        "FreeSurface",
+        "TwoFluid"
+      ],
+      "target_files": 5,
+      "top_level_lines": {
+        "IncompressibleNavierStokesVMSModule.cpp": 1275,
+        "IncompressibleNavierStokesVMSModule.h": 1302,
+        "NavierStokesBCFactories.h": 1808,
+        "NavierStokesPostProcessing.h": 1109,
+        "NavierStokesRegister.cpp": 59
+      }
+    }
+  },
+  "include_graph": {
+    "dirs_l1": {
+      "components": [
+        [
+          "Analysis",
+          "Assembly",
+          "Auxiliary",
+          "Backends",
+          "Basis",
+          "Constitutive",
+          "Constraints",
+          "Dofs",
+          "Elements",
+          "Forms",
+          "Geometry",
+          "Interfaces",
+          "LevelSet",
+          "PostProcessing",
+          "Quadrature",
+          "Spaces",
+          "Sparsity",
+          "Systems",
+          "TimeStepping"
+        ]
+      ],
+      "largest": 19,
+      "members": 19
+    },
+    "dirs_l2": {
+      "components": [
+        [
+          "Analysis",
+          "Assembly",
+          "Assembly/JIT",
+          "Auxiliary",
+          "Backends/Eigen",
+          "Backends/FSILS",
+          "Backends/Interfaces",
+          "Backends/PETSc",
+          "Backends/Trilinos",
+          "Backends/Utils",
+          "Basis",
+          "Constitutive",
+          "Constraints",
+          "Dofs",
+          "Elements",
+          "Forms",
+          "Forms/JIT",
+          "Forms/Tensor",
+          "Geometry",
+          "Interfaces",
+          "Interfaces/detail",
+          "LevelSet",
+          "LevelSet/Maintenance",
+          "PostProcessing",
+          "Quadrature",
+          "Spaces",
+          "Sparsity",
+          "Systems",
+          "Systems/detail",
+          "TimeStepping"
+        ]
+      ],
+      "largest": 30,
+      "members": 30
+    },
+    "fe_includes_of_physics_or_application": 0,
+    "files": {
+      "components": [],
+      "largest": 0,
+      "members": 0
+    }
+  },
+  "scheme": {
+    "Application": {
+      "comment": {
+        "generalized_alpha": 4
+      },
+      "identifier": {
+        "SchemeKind": 20,
+        "alpha_f": 27,
+        "alpha_m": 1,
+        "generalized_alpha": 69
+      }
+    },
+    "FE/Analysis": {
+      "comment": {
+        "generalized_alpha": 2
+      }
+    },
+    "FE/Assembly": {
+      "comment": {
+        "generalized_alpha": 1
+      }
+    },
+    "FE/Forms": {
+      "comment": {
+        "generalized_alpha": 1
+      }
+    },
+    "FE/LevelSet": {
+      "comment": {
+        "generalized_alpha": 2
+      },
+      "identifier": {
+        "SchemeKind": 1,
+        "generalized_alpha": 3
+      }
+    },
+    "FE/PostProcessing": {
+      "comment": {
+        "alpha_f": 1,
+        "generalized_alpha": 1
+      }
+    },
+    "FE/Systems": {
+      "comment": {
+        "alpha_f": 4,
+        "alpha_m": 3,
+        "generalized_alpha": 16
+      },
+      "identifier": {
+        "alpha_f": 10,
+        "alpha_m": 8,
+        "effectiveGamma": 7,
+        "generalized_alpha": 23
+      }
+    },
+    "Physics": {
+      "comment": {
+        "alpha_f": 5,
+        "alpha_m": 2,
+        "generalized_alpha": 19
+      },
+      "identifier": {
+        "SchemeKind": 25,
+        "alpha_f": 48,
+        "alpha_m": 14,
+        "effectiveGamma": 2,
+        "generalized_alpha": 149
+      }
+    }
+  },
+  "vocabulary": {
+    "filenames": 20,
+    "terms": {
+      "air": 1,
+      "bubble": 114,
+      "contact angle": 4,
+      "contact line (borderline)": 91,
+      "density": 56,
+      "dry": 33,
+      "flow": 23,
+      "fluid": 29,
+      "free surface": 3,
+      "gas": 1,
+      "gravity": 3,
+      "hydrostatic": 9,
+      "incompressible": 4,
+      "inflow": 44,
+      "momentum": 463,
+      "navier": 3,
+      "outflow": 12,
+      "pressure": 75,
+      "stokes": 14,
+      "velocity": 2615,
+      "viscosity": 12,
+      "wall": 880,
+      "water": 2,
+      "wave": 33,
+      "wet": 108
+    },
+    "total": 4632
+  }
+}
