@@ -11,6 +11,7 @@
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/TimeIntegrationContext.h"
 #include "Constraints/DirichletBC.h"
+#include "Core/FEException.h"
 #include "Core/Types.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormKernels.h"
@@ -34,7 +35,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -467,6 +470,138 @@ TEST(TimeLoopStageTimes, StageTimeStepAndEffectiveStepPerScheme)
         ASSERT_NE(stage, res.ctxs.snapshots.end());
         EXPECT_NEAR(stage->dt, dt, 1e-15);
         EXPECT_NEAR(1.0 / std::abs(stage->dt1[0]), row.effective_dt, 1e-14);
+    }
+}
+
+// The clock of every converged attempt as the time loop hands it to
+// on_candidate_stage, bit for bit.  A run from t = 1 to 1.25 with dt = 0.1
+// takes steps of 0.1, 0.1 and the remainder 0.04999999999999982: the state
+// time of its first step minus the start is 0.10000000000000009, not dt, and
+// its third step has the generalized-alpha coordinates of unequal successive
+// steps.  A run from 0.2 to 0.9 ends at the requested end 0.9, while
+// 0.2 + 0.7 rounds to 0.8999999999999999; with alpha_f = 1 the stage is that
+// end.  BDF2, whose first step is the Crank-Nicolson starter, and VSVO-BDF
+// have no candidate stage, and the loop refuses an observer for them.
+TEST(TimeLoopStageTimes, CandidateStageClockKeepsItsBits)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    using svmp::FE::timestepping::SchemeKind;
+    using svmp::FE::timestepping::TimeLoopOptions;
+    using Coordinates = std::array<std::uint64_t, 3>; // alpha_f, alpha_m, gamma
+    struct Clock {
+        std::uint64_t start{0u};
+        std::uint64_t end{0u};
+        std::uint64_t state{0u};
+        std::uint64_t rate{0u};
+        std::uint64_t dt{0u};
+        std::optional<Coordinates> coordinates{};
+        bool operator==(const Clock&) const = default;
+    };
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    const auto observe = [&](SchemeKind scheme, double t0, double t_end, double dt,
+                             std::optional<double> rho_inf) {
+        std::vector<Clock> clocks;
+        svmp::FE::timestepping::TimeLoopCallbacks callbacks;
+        callbacks.on_candidate_stage =
+            [&](const svmp::FE::timestepping::CandidateStageObservation& stage) {
+                EXPECT_EQ(stage.step_index, static_cast<int>(clocks.size()) + 1);
+                EXPECT_EQ(stage.attempt_index, 0);
+                Clock clock{bits(stage.step_start_time), bits(stage.step_end_time),
+                            bits(stage.state_time), bits(stage.rate_time), bits(stage.dt),
+                            std::nullopt};
+                if (stage.generalized_alpha.has_value()) {
+                    clock.coordinates = Coordinates{bits(stage.generalized_alpha->alpha_f),
+                                                    bits(stage.generalized_alpha->alpha_m),
+                                                    bits(stage.generalized_alpha->gamma)};
+                }
+                clocks.push_back(clock);
+            };
+        (void)runOneStep(scheme, dt, /*lambda=*/1.0,
+                         [&](TimeLoopOptions& opts) {
+                             opts.t0 = t0;
+                             opts.t_end = t_end;
+                             if (rho_inf.has_value()) {
+                                 opts.generalized_alpha_rho_inf = *rho_inf;
+                             }
+                             if (scheme == SchemeKind::VSVO_BDF) {
+                                 svmp::FE::timestepping::VSVO_BDF_ControllerOptions controller;
+                                 controller.abs_tol = 1.0e3;
+                                 controller.rel_tol = 1.0e3;
+                                 controller.max_order = 2;
+                                 opts.step_controller =
+                                     std::make_shared<svmp::FE::timestepping::VSVO_BDF_Controller>(
+                                         controller);
+                             }
+                         },
+                         std::nullopt, callbacks);
+        return clocks;
+    };
+
+    constexpr std::uint64_t one = 0x3ff0000000000000u;
+    constexpr std::uint64_t t11 = 0x3ff199999999999au;       // 1.1
+    constexpr std::uint64_t t12 = 0x3ff3333333333334u;       // 1.2000000000000002
+    constexpr std::uint64_t t125 = 0x3ff4000000000000u;      // 1.25
+    constexpr std::uint64_t tenth = 0x3fb999999999999au;     // 0.1
+    constexpr std::uint64_t remainder = 0x3fa9999999999980u; // 0.04999999999999982
+    constexpr Coordinates rho_half{0x3fe5555555555555u, 0x3feaaaaaaaaaaaabu, 0x3fe5555555555557u};
+    constexpr Coordinates rho_half_shorter{0x3fe5555555555555u, 0x3feb6db6db6db6ddu,
+                                           0x3fe6db6db6db6db9u};
+    constexpr Coordinates rho_zero{one, 0x3ff8000000000000u, one};
+    constexpr Coordinates rho_zero_shorter{one, 0x3ff5555555555552u, one};
+
+    {
+        SCOPED_TRACE("backward Euler from t = 1");
+        const auto clocks = observe(SchemeKind::BackwardEuler, 1.0, 1.25, 0.1, std::nullopt);
+        const std::vector<Clock> expected{
+            {one, t11, t11, t11, tenth, std::nullopt},
+            {t11, t12, t12, t12, tenth, std::nullopt},
+            {t12, t125, t125, t125, remainder, std::nullopt},
+        };
+        EXPECT_EQ(clocks, expected);
+        ASSERT_FALSE(clocks.empty());
+        EXPECT_EQ(bits(std::bit_cast<double>(clocks[0].state) - std::bit_cast<double>(clocks[0].start)),
+                  0x3fb99999999999a0u);
+    }
+    {
+        SCOPED_TRACE("generalized-alpha rho_inf = 0.5 from t = 1");
+        const auto clocks = observe(SchemeKind::GeneralizedAlpha, 1.0, 1.25, 0.1, 0.5);
+        const std::vector<Clock> expected{
+            {one, t11, 0x3ff1111111111111u, 0x3ff1555555555555u, tenth, rho_half},
+            {t11, t12, 0x3ff2aaaaaaaaaaabu, 0x3ff2eeeeeeeeeeefu, tenth, rho_half},
+            {t12, t125, 0x3ff3bbbbbbbbbbbcu, 0x3ff3e2be2be2be2cu, remainder, rho_half_shorter},
+        };
+        EXPECT_EQ(clocks, expected);
+    }
+    {
+        SCOPED_TRACE("generalized-alpha rho_inf = 0 (alpha_f = 1) from t = 1");
+        const auto clocks = observe(SchemeKind::GeneralizedAlpha, 1.0, 1.25, 0.1, 0.0);
+        const std::vector<Clock> expected{
+            {one, t11, t11, 0x3ff2666666666666u, tenth, rho_zero},
+            {t11, t12, t12, t125, tenth, rho_zero},
+            {t12, t125, t125, 0x3ff4444444444444u, remainder, rho_zero_shorter},
+        };
+        EXPECT_EQ(clocks, expected);
+    }
+    constexpr std::uint64_t t02 = 0x3fc999999999999au; // 0.2
+    constexpr std::uint64_t t09 = 0x3feccccccccccccdu; // 0.9, not 0x3feccccccccccccc
+    constexpr std::uint64_t t07 = 0x3fe6666666666666u; // 0.7
+    {
+        SCOPED_TRACE("backward Euler from 0.2 to 0.9");
+        const auto clocks = observe(SchemeKind::BackwardEuler, 0.2, 0.9, 1.0, std::nullopt);
+        EXPECT_EQ(clocks, (std::vector<Clock>{{t02, t09, t09, t09, t07, std::nullopt}}));
+    }
+    {
+        SCOPED_TRACE("generalized-alpha alpha_f = 1 from 0.2 to 0.9");
+        const auto clocks = observe(SchemeKind::GeneralizedAlpha, 0.2, 0.9, 1.0, 0.0);
+        EXPECT_EQ(clocks,
+                  (std::vector<Clock>{{t02, t09, t09, 0x3ff3ffffffffffffu, t07, rho_zero}}));
+    }
+    for (const auto scheme : {SchemeKind::BDF2, SchemeKind::VSVO_BDF}) {
+        SCOPED_TRACE(scheme == SchemeKind::BDF2 ? "BDF2" : "VSVO-BDF");
+        EXPECT_THROW((void)observe(scheme, 1.0, 1.25, 0.1, std::nullopt),
+                     svmp::FE::NotImplementedException);
     }
 }
 
