@@ -81,6 +81,14 @@ if(Python3_Interpreter_FOUND AND TARGET ${SV_MULTIPHYSICS_EXE} AND
   set_tests_properties(Application_ALEMeshVelocityOutput PROPERTIES TIMEOUT 120)
 endif()
 
+# Self-test of Support/compare_run_outputs.py, the byte comparison of two runs
+# of the same decks, on synthetic run directories (standard library only).
+if(Python3_Interpreter_FOUND AND Python3_VERSION VERSION_GREATER_EQUAL 3.7)
+  add_test(NAME Application_RunOutputComparison
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/Support/test_compare_run_outputs.py)
+  set_tests_properties(Application_RunOutputComparison PROPERTIES TIMEOUT 120)
+endif()
+
 if(FE_ENABLE_MPI AND MPIEXEC_EXECUTABLE)
   add_executable(test_application_mpi
     Unit/test_ApplicationDriverLevelSetWorkflowsMPI.cpp
