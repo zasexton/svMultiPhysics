@@ -2,6 +2,7 @@ import importlib.util
 import json
 import math
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -19,6 +20,18 @@ RUNNER_PATH = (
 MATRIX_PATH = RUNNER_PATH.with_name(
     "free_surface_wp10_constant_state_matrix.json"
 )
+# The application tests embed one rendered case of this matrix.
+EMBEDDED_DECK_PATH = (
+    ROOT
+    / "Code"
+    / "Source"
+    / "solver"
+    / "Application"
+    / "Tests"
+    / "Support"
+    / "TwoFluidConstantStateDeck.h"
+)
+EMBEDDED_DECK_CASE = "x061_extreme_mpi2_negative"
 
 
 def load_runner():
@@ -232,6 +245,32 @@ def test_generated_inputs_bind_all_six_fields_and_two_fluid_model():
     assert "<Two_fluid_surface_tension>0" in solver
     assert "Conservative_phase_write_flux_artifacts" not in solver
     assert "Conservative_phase_flux_artifact_cadence_steps" not in solver
+
+
+def embedded_raw_string(header: str, delimiter: str) -> str:
+    matches = re.findall(
+        rf'R"{delimiter}\((.*?)\){delimiter}"', header, flags=re.DOTALL
+    )
+    assert len(matches) == 1, delimiter
+    return matches[0]
+
+
+def test_embedded_application_deck_is_the_rendered_case():
+    runner = load_runner()
+    matrix = runner.load_matrix(MATRIX_PATH)
+    (case,) = [
+        case
+        for case in matrix["cases"]
+        if case["case_id"] == EMBEDDED_DECK_CASE
+    ]
+    header = EMBEDDED_DECK_PATH.read_text(encoding="utf-8")
+
+    assert embedded_raw_string(header, "xml") == runner.render_solver(
+        matrix, case
+    )
+    assert embedded_raw_string(header, "vtu") == runner.render_mesh(
+        matrix, case
+    )
 
 
 def test_parser_and_exact_constant_state_gate_accept_complete_output():
