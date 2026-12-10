@@ -113,20 +113,29 @@ TEST(MeshNormalConstraintStageMeasurements, RecordsAreOneAttachmentOfTheSystem)
 TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGamma)
 {
     namespace systems = svmp::FE::systems;
+    namespace ts = svmp::FE::timestepping;
     const auto tokens = [](const auto& stage) {
         systems::record_support::MeshBoundaryConsensusTokens result;
         systems::record_support::appendOperatorStageMeasurementMetadata(result, stage);
         return result;
     };
-    systems::OperatorStageMeasurementMetadata old_record;
-    old_record.generalized_alpha = systems::OperatorStageGeneralizedAlphaMetadata{
-        .alpha_f = 0.75, .alpha_m = 1.0};
-    auto new_record = old_record;
-    new_record.generalized_alpha->gamma = 0.75;
+    // Records of alpha_f = 0.75 and alpha_m = 1 as the parameter level body
+    // issues them; the older record carries the gamma of the fallback,
+    // 0.5 + alpha_m - alpha_f.
+    const auto record = [](double gamma) {
+        const auto options = ts::test::schemeOptions(SchemeKind::GeneralizedAlpha);
+        return ts::generalizedAlphaTimeLevel(ts::operatorStageCapabilities(options),
+                                             ts::operatorStageRecordName(options),
+                                             {.alpha_m = 1.0, .alpha_f = 0.75, .gamma = gamma},
+                                             /*temporal_order=*/0, /*step=*/0u, /*attempt=*/0u, /*start=*/0.0,
+                                             /*end=*/0.0, /*dt=*/0.0, /*state_time=*/0.0, /*rate_time=*/0.0);
+    };
+    const auto old_record = record(0.5 + 1.0 - 0.75);
+    auto new_record = record(0.75);
     EXPECT_EQ(old_record, new_record);
     EXPECT_EQ(tokens(old_record), tokens(new_record));
 
-    new_record.generalized_alpha->gamma = 0.8;
+    new_record = record(0.8);
     EXPECT_NE(old_record, new_record);
     EXPECT_NE(tokens(old_record), tokens(new_record));
 }
@@ -318,14 +327,18 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
         value = std::nextafter(value, std::numeric_limits<Real>::infinity());
     };
 
-    auto generalized_alpha =
-        generalizedAlphaStage(kAlphaFHalf, kAlphaMHalf, kGammaHalf, kStepTenth);
-    generalized_alpha.prospective_accepted_step = 3u;
-    generalized_alpha.prospective_attempt = 1u;
-    generalized_alpha.step_start_time = fromBits(kOne);
-    generalized_alpha.step_end_time = fromBits(kOnePointOne);
-    generalized_alpha.state_time = fromBits(0x3ff1111111111111u);
-    generalized_alpha.rate_time = fromBits(0x3ff1555555555555u);
+    // The generalized-alpha level as the parameter body issues it; its
+    // parameters are (alpha_m, alpha_f, gamma, dt) in that order.
+    namespace ts = svmp::FE::timestepping;
+    const auto options = ts::test::schemeOptions(SchemeKind::GeneralizedAlpha);
+    auto generalized_alpha = ts::generalizedAlphaTimeLevel(
+        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options),
+        {.alpha_m = fromBits(kAlphaMHalf), .alpha_f = fromBits(kAlphaFHalf), .gamma = fromBits(kGammaHalf)},
+        /*temporal_order=*/1, /*step=*/3u, /*attempt=*/1u, fromBits(kOne), fromBits(kOnePointOne),
+        fromBits(kStepTenth), fromBits(0x3ff1111111111111u), fromBits(0x3ff1555555555555u));
+    constexpr std::size_t kAlphaM = 0;
+    constexpr std::size_t kAlphaF = 1;
+    constexpr std::size_t kGamma = 2;
     generalized_alpha.state_revision = 0x5151u;
     generalized_alpha.rate_revision = 0x5252u;
     generalized_alpha.derivative_fields = {1, 2};
@@ -350,12 +363,16 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
          },
          true, false},
         {"gamma missing, equal to its fallback",
-         [](Stage& s) { s.generalized_alpha->gamma.reset(); }, true, true},
-        {"alpha_f", [&](Stage& s) { next(s.generalized_alpha->alpha_f); }, false, true},
-        {"alpha_m", [&](Stage& s) { next(s.generalized_alpha->alpha_m); }, false, true},
-        {"gamma", [&](Stage& s) { next(*s.generalized_alpha->gamma); }, false, true},
+         [&](Stage& s) {
+             auto& p = s.integrator_parameters;
+             p[kGamma].second = Real{0.5} + p[kAlphaM].second - p[kAlphaF].second;
+         },
+         true, true},
+        {"alpha_f", [&](Stage& s) { next(s.integrator_parameters[kAlphaF].second); }, false, true},
+        {"alpha_m", [&](Stage& s) { next(s.integrator_parameters[kAlphaM].second); }, false, true},
+        {"gamma", [&](Stage& s) { next(s.integrator_parameters[kGamma].second); }, false, true},
         {"no generalized-alpha coordinates",
-         [](Stage& s) { s.generalized_alpha.reset(); }, false, true},
+         [](Stage& s) { s.integrator_parameters.clear(); }, false, true},
         {"dt", [&](Stage& s) { next(s.dt); }, false, false},
         {"step start time", [&](Stage& s) { next(s.step_start_time); }, false, false},
         {"step end time", [&](Stage& s) { next(s.step_end_time); }, false, false},
@@ -368,7 +385,7 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
     };
     for (const auto* base : {&generalized_alpha, &endpoint}) {
         for (const auto& row : rows) {
-            if (row.generalized_alpha_only && !base->generalized_alpha.has_value()) {
+            if (row.generalized_alpha_only && base->integrator_parameters.empty()) {
                 continue;
             }
             SCOPED_TRACE(base->scheme_name + ": " + row.name);
@@ -380,13 +397,44 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
     }
 
     // A recorded gamma that differs from the fallback disagrees with a
-    // record that carries none.
+    // record that carries the fallback.
     auto recorded = generalized_alpha;
-    recorded.generalized_alpha->gamma = fromBits(kAlphaFHalf);
+    recorded.integrator_parameters[kGamma].second = fromBits(kAlphaFHalf);
     auto fallback = generalized_alpha;
-    fallback.generalized_alpha->gamma.reset();
+    fallback.integrator_parameters[kGamma].second = Real{0.5} +
+                                                    fallback.integrator_parameters[kAlphaM].second -
+                                                    fallback.integrator_parameters[kAlphaF].second;
     EXPECT_FALSE(agree(recorded, fallback));
     EXPECT_FALSE(agree(fallback, recorded));
+}
+
+// The consensus words of a level carry the count of its integrator
+// parameters and then each issued value in the issued order, the step entry
+// included: equal levels give equal words, and a change of any one value or
+// of the count gives different words.
+TEST(OperatorStageMetadata, MeshBoundaryConsensusCoversEveryIssuedParameter)
+{
+    namespace systems = svmp::FE::systems;
+    const auto tokens = [](const systems::OperatorStageMeasurementMetadata& level) {
+        systems::record_support::MeshBoundaryConsensusTokens result;
+        systems::record_support::appendOperatorStageMeasurementMetadata(result, level);
+        return result;
+    };
+    const auto level = issuedParameterLevel(0.5);
+    ASSERT_EQ(level.integrator_parameters.size(), 4u);
+    EXPECT_EQ(tokens(level), tokens(issuedParameterLevel(0.5)));
+    for (std::size_t entry = 0; entry < level.integrator_parameters.size(); ++entry) {
+        SCOPED_TRACE(level.integrator_parameters[entry].first);
+        auto changed = level;
+        auto& value = changed.integrator_parameters[entry].second;
+        value = std::nextafter(value, std::numeric_limits<Real>::infinity());
+        EXPECT_NE(tokens(changed), tokens(level));
+    }
+    // A level without parameters encodes the count zero, as an endpoint level does.
+    auto without = level;
+    without.integrator_parameters.clear();
+    EXPECT_NE(tokens(without), tokens(level));
+    EXPECT_EQ(tokens(without).size() + level.integrator_parameters.size(), tokens(level).size());
 }
 
 TEST(MeshNormalConstraintStageMeasurements, RegistrationRequiresANormalRateRelation)

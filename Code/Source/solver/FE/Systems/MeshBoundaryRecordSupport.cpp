@@ -255,19 +255,14 @@ void appendOperatorStageMeasurementMetadata(
         generatedBoundaryTraceRealBits(metadata.rate_time));
     appendMeshBoundaryToken(
         tokens, generatedBoundaryTraceRealBits(metadata.dt));
+    // The integrator's parameters as it issued them: their count (the
+    // presence word), then each value in the integrator's record order.
     appendMeshBoundaryToken(
-        tokens, metadata.generalized_alpha.has_value() ? 1u : 0u);
-    if (metadata.generalized_alpha.has_value()) {
+        tokens,
+        static_cast<std::uint64_t>(metadata.integrator_parameters.size()));
+    for (const auto& parameter : metadata.integrator_parameters) {
         appendMeshBoundaryToken(
-            tokens,
-            generatedBoundaryTraceRealBits(
-                metadata.generalized_alpha->alpha_f));
-        appendMeshBoundaryToken(
-            tokens,
-            generatedBoundaryTraceRealBits(
-                metadata.generalized_alpha->alpha_m));
-        appendMeshBoundaryToken(tokens, generatedBoundaryTraceRealBits(
-            metadata.generalized_alpha->effectiveGamma()));
+            tokens, generatedBoundaryTraceRealBits(parameter.second));
     }
     // expected_stage_geometry is a rank-local observation-vector stamp.  It
     // is validated against the live adapter but excluded from MPI consensus.

@@ -8,6 +8,8 @@
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
+#include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
+#include "TimeStepping/StepIntegration.h"
 
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Mesh/Core/MeshComm.h"
@@ -495,21 +497,23 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
         GTEST_SKIP() << "needs at least two ranks";
     }
     using Stage = systems::OperatorStageMeasurementMetadata;
-    Stage base;
-    base.scheme_name = "GeneralizedAlphaFirstOrder";
-    base.temporal_order = 1;
-    base.prospective_accepted_step = 3u;
-    base.prospective_attempt = 1u;
-    base.step_start_time = 1.0;
-    base.step_end_time = std::bit_cast<double>(0x3ff199999999999aull);
-    base.state_time = std::bit_cast<double>(0x3ff1111111111111ull);
-    base.rate_time = std::bit_cast<double>(0x3ff1555555555555ull);
-    base.dt = std::bit_cast<double>(0x3fb999999999999aull);
-    base.generalized_alpha = systems::OperatorStageGeneralizedAlphaMetadata{
-        .alpha_f = std::bit_cast<double>(0x3fe5555555555555ull),
-        .alpha_m = std::bit_cast<double>(0x3feaaaaaaaaaaaabull),
-        .gamma = std::bit_cast<double>(0x3fe5555555555557ull),
-    };
+    // The generalized-alpha level as the parameter body issues it; its
+    // parameters are (alpha_m, alpha_f, gamma, dt) in that order.
+    namespace ts = svmp::FE::timestepping;
+    const auto options = ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha);
+    Stage base = ts::generalizedAlphaTimeLevel(
+        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options),
+        {.alpha_m = std::bit_cast<double>(0x3feaaaaaaaaaaaabull),
+         .alpha_f = std::bit_cast<double>(0x3fe5555555555555ull),
+         .gamma = std::bit_cast<double>(0x3fe5555555555557ull)},
+        /*temporal_order=*/1, /*step=*/3u, /*attempt=*/1u, /*start=*/1.0,
+        /*end=*/std::bit_cast<double>(0x3ff199999999999aull),
+        /*dt=*/std::bit_cast<double>(0x3fb999999999999aull),
+        /*state_time=*/std::bit_cast<double>(0x3ff1111111111111ull),
+        /*rate_time=*/std::bit_cast<double>(0x3ff1555555555555ull));
+    constexpr std::size_t kAlphaM = 0;
+    constexpr std::size_t kAlphaF = 1;
+    constexpr std::size_t kGamma = 2;
     base.state_revision = 0x5151u;
     base.rate_revision = 0x5252u;
     base.derivative_fields = {1, 2};
@@ -546,11 +550,15 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
          },
          true},
         {"gamma missing, equal to its fallback",
-         [](Stage& s) { s.generalized_alpha->gamma.reset(); }, true},
-        {"alpha_f", [&](Stage& s) { next(s.generalized_alpha->alpha_f); }, false},
-        {"alpha_m", [&](Stage& s) { next(s.generalized_alpha->alpha_m); }, false},
-        {"gamma", [&](Stage& s) { next(*s.generalized_alpha->gamma); }, false},
-        {"no generalized-alpha coordinates", [](Stage& s) { s.generalized_alpha.reset(); }, false},
+         [&](Stage& s) {
+             auto& p = s.integrator_parameters;
+             p[kGamma].second = 0.5 + p[kAlphaM].second - p[kAlphaF].second;
+         },
+         true},
+        {"alpha_f", [&](Stage& s) { next(s.integrator_parameters[kAlphaF].second); }, false},
+        {"alpha_m", [&](Stage& s) { next(s.integrator_parameters[kAlphaM].second); }, false},
+        {"gamma", [&](Stage& s) { next(s.integrator_parameters[kGamma].second); }, false},
+        {"no generalized-alpha coordinates", [](Stage& s) { s.integrator_parameters.clear(); }, false},
         {"dt", [&](Stage& s) { next(s.dt); }, false},
         {"step start time", [&](Stage& s) { next(s.step_start_time); }, false},
         {"step end time", [&](Stage& s) { next(s.step_end_time); }, false},

@@ -96,6 +96,14 @@ struct MeshBoundaryCollectiveContext {
 #endif
 };
 
+/**
+ * @brief Append the canonical tokens of an operator-stage time level: its
+ * record name, temporal order, step, attempt, times and dt, the count of its
+ * integrator parameters followed by their values in the issued order, its
+ * state and rate revisions and its derivative fields.
+ *
+ * The rank-local stage geometry stamp is excluded.
+ */
 void appendOperatorStageMeasurementMetadata(
     MeshBoundaryConsensusTokens& tokens,
     const OperatorStageMeasurementMetadata& metadata);

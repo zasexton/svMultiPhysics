@@ -193,6 +193,9 @@ void TwoFluidStageParticipant::onCandidateStage(
                   .gamma = observation.generalized_alpha->gamma,
               };
     }
+    // The record's consensus words encode the issued parameter list.
+    metadata.integrator_parameters =
+        observation.time_level.integrator_parameters;
     stage_metadata.emplace(std::move(metadata));
   } catch (...) {
     local_preparation_failure = std::current_exception();
