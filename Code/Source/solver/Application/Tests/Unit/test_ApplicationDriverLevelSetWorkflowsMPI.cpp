@@ -25,6 +25,7 @@
 #include "FE/Spaces/SpaceFactory.h"
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FormsInstaller.h"
+#include "FE/Tests/Support/CapturedLogLines.h"
 #include "Mesh/Mesh.h"
 #include "Mesh/Topology/DistributedTopology.h"
 #include "FE/Spaces/H1Space.h"
@@ -5701,6 +5702,232 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   EXPECT_THROW(
       sim.fe_system->setCutIntegrationContext(publication_candidate),
       svmp::FE::InvalidArgumentException);
+}
+
+// Byte golden of the rank scope of the accepted-functional recorder's
+// records at two ranks (F0.4).  The serial goldens of test_application cannot
+// pin it: that binary never initializes MPI.  A first accepted step with
+// kinetic work and no previously accepted endpoint prints, in order:
+// - the kinetic-work binding record (map entry R2.113, scope root): on the
+//   printing rank only, the bytes of the serial golden;
+// - the history record (R2.6) and the absolute-mass record (R2.12), each with
+//   a wall child line, both of scope every: the same bytes on every rank.
+// The console line after the records keeps the precision set before them.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     RecorderPrintsTheBindingRecordOnTheRootAndTheMassRecordOnEveryRank)
+{
+  int rank = 0;
+  int size = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    GTEST_SKIP() << "This record-scope fixture requires two ranks.";
+  }
+
+  constexpr int interface_marker = 731;
+  auto mesh = makePartitionedQuadStrip();
+  ASSERT_GT(mesh->n_ghost_vertices(), 0u);
+  (void)svmp::MeshFields::attach_field(
+      mesh->local_mesh(),
+      svmp::EntityKind::Vertex,
+      "phi",
+      svmp::FieldScalarType::Float64,
+      1);
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4,
+      /*order=*/1);
+  auto velocity_space =
+      std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "velocity", .space = velocity_space, .components = 2});
+  // The declaration of the serial recorder golden: the active-volume energy
+  // is the only optional channel, so the step carries kinetic work.
+  svmp::Physics::formulations::navier_stokes::free_surface::
+      FreeSurfaceDiscreteFunctionalParameters functional_parameters;
+  functional_parameters.active_side =
+      svmp::FE::geometry::CutIntegrationSide::Negative;
+  functional_parameters.surface_tension = svmp::FE::Real{0.65};
+  application_test::declared_free_surface_functionals::
+      declareFreeSurfaceFunctionalWithForms(
+          *system,
+          svmp::Physics::formulations::navier_stokes::free_surface::
+              FreeSurfaceDiscreteFunctionalDeclaration{
+                  .interface_marker = interface_marker,
+                  .level_set_field = phi,
+                  .velocity_field = velocity,
+                  .geometry_domain_id = "mpi_recorder_scope",
+                  .parameters = functional_parameters,
+                  .active_volume_energy_parameters =
+                      svmp::Physics::formulations::navier_stokes::
+                          free_surface::FreeSurfaceActiveVolumeEnergyParameters{
+                              .active_side = svmp::FE::geometry::
+                                  CutIntegrationSide::Negative,
+                              .density = svmp::FE::Real{2.0},
+                              .gravitational_acceleration =
+                                  {{0.0, -1.0, 0.0}},
+                          },
+                  .owner_component =
+                      "ApplicationDriverLevelSetWorkflowsMPI.RecorderScope",
+              },
+          velocity_space.get(),
+          /*dimension=*/2);
+  ASSERT_NO_THROW(
+      system->setup(partitionedWorkflowSetupOptions(rank, size)));
+
+  // phi = y - 1/2 on every vertex (the interface crosses both partitions),
+  // the velocity 1/2 at the accepted state and 1/4 at the previous one.
+  const auto solution_size =
+      static_cast<std::size_t>(system->dofHandler().getNumDofs());
+  std::vector<svmp::FE::Real> owned_phi(solution_size, 0.0);
+  const auto& phi_dofs = system->fieldDofHandler(phi);
+  const auto* phi_entity_map = phi_dofs.getEntityDofMap();
+  ASSERT_NE(phi_entity_map, nullptr);
+  const auto phi_offset = system->fieldDofOffset(phi);
+  ASSERT_GE(phi_offset, 0);
+  const auto& coordinates = mesh->X_ref();
+  for (std::size_t vertex = 0u; vertex < mesh->n_vertices(); ++vertex) {
+    const auto dofs = phi_entity_map->getVertexDofs(
+        static_cast<svmp::FE::GlobalIndex>(vertex));
+    ASSERT_EQ(dofs.size(), 1u);
+    if (!phi_dofs.getDofMap().isOwnedDof(dofs.front())) {
+      continue;
+    }
+    const auto index = static_cast<std::size_t>(phi_offset + dofs.front());
+    ASSERT_LT(index, owned_phi.size());
+    owned_phi[index] =
+        static_cast<svmp::FE::Real>(coordinates[2u * vertex + 1u]) -
+        svmp::FE::Real{0.5};
+  }
+  std::vector<svmp::FE::Real> accepted(solution_size, 0.0);
+  MPI_Allreduce(owned_phi.data(),
+                accepted.data(),
+                static_cast<int>(accepted.size()),
+                MPI_DOUBLE,
+                MPI_SUM,
+                MPI_COMM_WORLD);
+  auto previous = accepted;
+  const auto velocity_offset = system->fieldDofOffset(velocity);
+  ASSERT_GE(velocity_offset, 0);
+  const auto velocity_count =
+      system->fieldDofHandler(velocity).getNumDofs();
+  for (svmp::FE::GlobalIndex i = 0; i < velocity_count; ++i) {
+    const auto index = static_cast<std::size_t>(velocity_offset + i);
+    accepted[index] = svmp::FE::Real{0.5};
+    previous[index] = svmp::FE::Real{0.25};
+  }
+
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  auto params = parseMpiWorkflowParametersXml(R"xml(
+<svMultiPhysicsFile>
+  <Add_equation type="fluid">
+    <Add_BC name="free_surface">
+      <Type>Free_surface</Type>
+      <Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name>
+      <Generated_interface_domain_id>mpi_recorder_scope</Generated_interface_domain_id>
+      <Interface_marker>731</Interface_marker>
+      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
+      <Active_domain>LevelSetNegative</Active_domain>
+    </Add_BC>
+  </Add_equation>
+</svMultiPhysicsFile>
+)xml");
+  const std::span<const svmp::FE::Real> accepted_solution(
+      accepted.data(), accepted.size());
+  const std::span<const svmp::FE::Real> previous_solution(
+      previous.data(), previous.size());
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  ASSERT_NO_THROW((void)refreshActiveCutIntegrationContextFromSolution(
+      sim,
+      *params,
+      accepted_solution,
+      lifecycle,
+      "application-driver-mpi-recorder-scope"));
+  const auto state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(
+          accepted_solution, activeFESystemCommunicator(*sim.fe_system));
+
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange(
+      [&] {
+        ASSERT_NO_THROW((void)recordAcceptedFunctionals(
+            sim,
+            /*accepted_step=*/1u,
+            svmp::FE::Real{0.05},
+            svmp::FE::Real{0.05},
+            state_revision,
+            state_revision,
+            {},
+            accepted_solution,
+            previous_solution));
+      });
+
+  // Every rank prints the history record and the absolute-mass record, each
+  // with one child line for the labelled horizontal walls of the strip.
+  const std::vector<std::string> every_rank_lines{
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=1 accepted_time=0.05 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=11377539649519643957 "
+          "state_revision=11377539649519643957 extension_map_revision_available=false "
+          "extension_map_revision=0 interface_marker=731 level_set_field=0 velocity_field=1 "
+          "capillary_balance_method=unselected capillary_balance_qualification=unselected "
+          "geometry_source_id='field:0' geometry_domain_id='mpi_recorder_scope' geometry_isovalue=0 "
+          "source_layout_revision=2 source_value_revision=1 mesh_geometry_revision=8378366375073454331 "
+          "mesh_topology_revision=9683695365548188298 ownership_revision=15266936757698723507 "
+          "numbering_revision=15227311889734229068 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=1792601263639198726 cut_topology_revision=15022285252610601996 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=4 liquid_gas_area=8 wetted_wall_area=8 contact_measure=0 "
+          "liquid_gas_surface_energy=5.2 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=5.2 wall_count=1 owner='ApplicationDriverLevelSetWorkflowsMPI.RecorderScope' "
+          "active_volume_qpoints=48 active_volume_liquid_measure=4 kinetic_energy=2.0000000000000004 "
+          "gravitational_energy=2.0000000000000004 gravitational_potential_power=4 "
+          "active_volume_total_energy=4.000000000000001 "
+          "backward_euler_previous_velocity_revision=13546781538408915314 "
+          "backward_euler_endpoint_velocity_revision=16956503235468756594 "
+          "backward_euler_kinetic_before_on_endpoint_domain=0.5000000000000001 "
+          "backward_euler_kinetic_after=2.0000000000000004 "
+          "backward_euler_kinetic_change_on_endpoint_domain=1.5000000000000004 "
+          "backward_euler_step_integrated_inertia_work=2.0000000000000004 "
+          "backward_euler_time_discretization_loss=0.5000000000000001 "
+          "backward_euler_kinetic_identity_residual=-1.1102230246251565e-16",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_wall_history accepted_step=1 interface_marker=731 wall_marker=4242 "
+          "wall_equilibrium_contact_angle_radians=none wall_wetted_area=8 wall_contact_measure=0 "
+          "wall_young_energy=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=1 interface_marker=731 liquid_volume=4 "
+          "liquid_gas_area=8 liquid_gas_surface_energy=5.2 kinetic_energy=2.0000000000000004 "
+          "gravitational_energy=2.0000000000000004 gravitational_potential_power=4 "
+          "kinetic_energy_before_on_endpoint_domain=0.5000000000000001 "
+          "time_discretization_loss=0.5000000000000001",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass_wall accepted_step=1 interface_marker=731 wall_marker=4242 "
+          "wetted_area=8 contact_measure=0",
+  };
+  std::vector<std::string> expected;
+  const bool printing_rank = svmp::FE::rank_log::oopShouldLog();
+  if (printing_rank) {
+    expected.emplace_back(
+        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+        "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+        "reason=no_previously_accepted_endpoint action=record_unbound_and_continue");
+  }
+  expected.insert(
+      expected.end(), every_rank_lines.begin(), every_rank_lines.end());
+  if (printing_rank) {
+    expected.emplace_back(svmp::FE::test::kConsoleLineAfterPrecisionChange);
+  }
+  EXPECT_EQ(lines, expected) << "rank " << rank;
+  // A mismatch on any rank fails the test on every rank, so rank 0 reports it.
+  EXPECT_FALSE(svmp::FE::systems::collectiveAnyTrue(
+      lines != expected,
+      feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
+      << "a rank printed lines other than its golden";
 }
 
 TEST(ApplicationDriverLevelSetWorkflowsMPI,
