@@ -31,6 +31,10 @@
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Spaces/SpaceFactory.h"
 #include "FE/Systems/SnapshotFieldAccess.h"
+#include "FE/Systems/FormsInstaller.h"
+#include "FE/Systems/TimeIntegrator.h"
+#include "FE/Systems/TransientSystem.h"
+#include "FE/Forms/Vocabulary.h"
 #include "Mesh/Core/MeshBase.h"
 #include "Mesh/Fields/MeshFields.h"
 #include "Mesh/Mesh.h"
@@ -13438,6 +13442,1231 @@ TEST(ApplicationDriverLevelSetWorkflows,
        }) {
     EXPECT_TRUE(has_requirement(requirement)) << requirement;
   }
+}
+
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+namespace {
+
+namespace energy_golden {
+
+namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+namespace ts = svmp::FE::timestepping;
+using svmp::FE::Real;
+using svmp::FE::geometry::CutIntegrationSide;
+
+/// The operator of the one produced residual-work channel.
+constexpr const char* kWorkOperator = "energy_golden_work";
+
+/// Declares the residual-work channels and the exterior-boundary energy of
+/// the energy goldens (before setup).  The convection channel is produced by
+/// the mass form of dt(velocity), which also makes the system of temporal
+/// order one; the other six channels are inapplicable.  The exterior
+/// boundary does no work.
+void declareWorkAndBoundaryEnergy(
+    svmp::FE::systems::FESystem& system,
+    svmp::FE::FieldId velocity,
+    const svmp::FE::spaces::FunctionSpace& velocity_space)
+{
+  namespace forms = svmp::FE::forms;
+  svmp::FE::systems::FormInstallOptions options;
+  options.compiler_options.jit.enable = false;
+  (void)svmp::FE::systems::installFormulation(
+      system, kWorkOperator, {velocity},
+      forms::inner(forms::dt(forms::StateField(velocity, velocity_space, "u")),
+                   forms::TestField(velocity, velocity_space, "v"))
+          .dx(),
+      options);
+  auto records = fs::functionalRecords(system);
+  using Channel = fs::FreeSurfaceResidualWorkChannel;
+  for (const auto channel :
+       {Channel::Convection, Channel::PressureContinuity,
+        Channel::NonconservativeBodyForce, Channel::WeakBoundary,
+        Channel::VmsPspg, Channel::CutStabilization, Channel::GhostPenalty}) {
+    const bool produced = channel == Channel::Convection;
+    records.declareWorkChannel(fs::FreeSurfaceResidualWorkDeclaration{
+        .channel = channel,
+        .applicability =
+            produced ? fs::FreeSurfaceResidualWorkApplicability::Produced
+                     : fs::FreeSurfaceResidualWorkApplicability::NotApplicable,
+        .operator_tag = produced ? kWorkOperator : "",
+        .owner_component = std::string("EnergyGolden.") +
+                           fs::freeSurfaceResidualWorkChannelName(channel),
+    });
+  }
+  records.declareExternalBoundaryEnergy(
+      fs::FreeSurfaceExternalBoundaryEnergyDeclaration{
+          .imposed_traction =
+              fs::FreeSurfaceExternalBoundaryEnergyApplicability::NotApplicable,
+          .open_boundary_flux =
+              fs::FreeSurfaceExternalBoundaryEnergyApplicability::NotApplicable,
+          .homogeneous_velocity_data = true,
+          .pressure_dirichlet_absent = true,
+          .owner_component = "EnergyGolden.Boundary",
+      });
+}
+
+/// What a time loop shares with its step participants: the FE system, a
+/// two-slot solution history and the backend, and a backward-Euler
+/// transient system.
+struct ParticipantRun {
+  application::core::SimulationComponents sim;
+  std::unique_ptr<svmp::FE::systems::TransientSystem> transient;
+
+  void start(std::shared_ptr<svmp::Mesh> mesh,
+             std::unique_ptr<svmp::FE::systems::FESystem> system)
+  {
+    sim.primary_mesh = std::move(mesh);
+    sim.fe_system = std::move(system);
+    sim.backend = svmp::FE::backends::BackendFactory::create(
+        svmp::FE::backends::BackendKind::Eigen);
+    sim.time_history = std::make_unique<ts::TimeHistory>(
+        ts::TimeHistory::allocate(*sim.backend,
+                                  sim.fe_system->dofHandler().getNumDofs(),
+                                  /*history_depth=*/2,
+                                  /*allocate_second_order_state=*/true));
+    transient = std::make_unique<svmp::FE::systems::TransientSystem>(
+        *sim.fe_system,
+        std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+  }
+
+  [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme,
+                                        std::string_view scheme_name)
+  {
+    return ts::StepContext{
+        .sim = sim,
+        .transient = *transient,
+        .opts = {scheme},
+        .transient_scheme = {scheme, scheme_name},
+        .active_comm = activeFESystemCommunicator(*sim.fe_system),
+        .current_velocity_extension_revision =
+            [] { return std::optional<std::uint64_t>{}; },
+    };
+  }
+
+  [[nodiscard]] ts::TimeHistory& history() { return *sim.time_history; }
+};
+
+/// The candidate-stage observation of a converged backward-Euler attempt
+/// on the live solution of @p history, as the time loop issues it.
+ts::CandidateStageObservation backwardEulerObservation(
+    const svmp::FE::systems::FESystem& system,
+    const ts::TimeHistory& history,
+    int step_index,
+    int attempt_index)
+{
+  const auto& mesh = system.meshAccess();
+  ts::CandidateStageObservation observation;
+  observation.scheme = ts::SchemeKind::BackwardEuler;
+  observation.temporal_order = 1;
+  observation.step_index = step_index;
+  observation.attempt_index = attempt_index;
+  observation.step_start_time = history.time();
+  observation.step_end_time = history.time() + history.dt();
+  observation.state_time = observation.step_end_time;
+  observation.rate_time = observation.step_end_time;
+  observation.dt = history.dt();
+  observation.mesh_revision = ts::CandidateStageMeshRevision{
+      .geometry_revision = mesh.geometryRevision(),
+      .topology_revision = mesh.topologyRevision(),
+      .ownership_revision = mesh.ownershipRevision(),
+      .numbering_revision = mesh.numberingRevision(),
+      .field_layout_revision = mesh.fieldLayoutRevision(),
+      .label_revision = mesh.labelRevision(),
+      .active_configuration_epoch = mesh.activeConfigurationEpoch(),
+      .coordinate_configuration_key = mesh.coordinateConfigurationKey(),
+  };
+  observation.state_vector = &history.u();
+  observation.rate_vector = &history.uDot();
+  return observation;
+}
+
+/// The lines @p emit prints after the console stream is set to its default
+/// precision, then the console line that shows the precision it left.
+template <class Emit>
+std::vector<std::string> linesFromDefaultPrecision(Emit&& emit)
+{
+  // An assembly reports the process memory in builds with assembly timing:
+  // a host measurement, not a record of the participant.
+  return svmp::FE::test::withoutDiagnostics(
+      svmp::FE::test::capturedLogLinesAfterPrecisionChange(
+          std::forward<Emit>(emit), svmp::FE::test::kDefaultConsolePrecision),
+      {"process_memory"});
+}
+
+/// The recorder golden's interface 707 (RecorderGoldenFixture) with every
+/// channel a complete energy record reads: the active-volume energy and
+/// dissipation, the exterior-pressure power and the endpoint functional
+/// power, with the residual-work and boundary declarations above.  The
+/// previous state has velocity (1, 0), the accepted state (2, -1); the level
+/// set is the same in both, and the cut context is refreshed at the
+/// accepted state.
+struct CompleteEnergyGoldenRun : ParticipantRun {
+  std::unique_ptr<Parameters> params;
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  std::vector<Real> previous;
+  std::vector<Real> accepted;
+  std::uint64_t accepted_revision{0};
+
+  CompleteEnergyGoldenRun()
+  {
+    constexpr int interface_marker = 707;
+    auto mesh = makeWorkflowBiquadraticQuadMesh();
+    (void)svmp::MeshFields::attach_field(
+        mesh->local_mesh(), svmp::EntityKind::Vertex, "phi",
+        svmp::FieldScalarType::Float64, 1);
+    auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+        svmp::FE::ElementType::Quad4, /*order=*/2);
+    auto velocity_space =
+        std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+    auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+    const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+        .name = "phi", .space = scalar_space, .components = 1});
+    const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+        .name = "Velocity", .space = velocity_space, .components = 2});
+    fs::FreeSurfaceDiscreteFunctionalParameters parameters;
+    parameters.active_side = CutIntegrationSide::Negative;
+    parameters.surface_tension = Real{0.65};
+    application_test::declared_free_surface_functionals::
+        declareFreeSurfaceFunctionalWithForms(
+            *system,
+            fs::FreeSurfaceDiscreteFunctionalDeclaration{
+                .interface_marker = interface_marker,
+                .level_set_field = phi,
+                .velocity_field = velocity,
+                .geometry_domain_id = "functional_interface",
+                .parameters = parameters,
+                .active_volume_energy_parameters =
+                    fs::FreeSurfaceActiveVolumeEnergyParameters{
+                        .active_side = CutIntegrationSide::Negative,
+                        .density = Real{2.0},
+                        .gravitational_acceleration = {{0.0, -1.0, 0.0}},
+                    },
+                .active_volume_dissipation_parameters =
+                    fs::FreeSurfaceActiveVolumeDissipationParameters{
+                        .active_side = CutIntegrationSide::Negative,
+                        .dynamic_viscosity = Real{0.5}},
+                .external_pressure_power_parameters =
+                    fs::FreeSurfaceExternalPressurePowerParameters{
+                        .active_side = CutIntegrationSide::Negative,
+                        .external_pressure = Real{2.5}},
+                .endpoint_functional_power_enabled = true,
+                .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::
+                    DiscreteEnergyVolumeStationarity,
+                .capillary_balance_qualification =
+                    fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
+                .owner_component =
+                    "ApplicationDriverLevelSetWorkflows.EnergyGolden",
+            },
+            velocity_space.get(),
+            /*dimension=*/2);
+    declareWorkAndBoundaryEnergy(*system, velocity, *velocity_space);
+    system->setup({});
+    std::vector<Real> phi_values(mesh->n_vertices(), 0.0);
+    std::vector<Real> velocity_values(mesh->n_vertices() * 2u, 0.0);
+    std::vector<Real> previous_velocity_values(mesh->n_vertices() * 2u, 0.0);
+    for (std::size_t vertex = 0; vertex < mesh->n_vertices(); ++vertex) {
+      phi_values[vertex] = workflowPhi(*mesh, vertex);
+      velocity_values[2u * vertex] = 2.0;
+      velocity_values[2u * vertex + 1u] = -1.0;
+      previous_velocity_values[2u * vertex] = 1.0;
+    }
+    accepted.assign(
+        static_cast<std::size_t>(system->dofHandler().getNumDofs()), 0.0);
+    writeWorkflowFieldSlice(
+        *system, phi,
+        projectWorkflowVertexValues(*system, phi, phi_values, 1u,
+                                    "energy golden phi"),
+        accepted);
+    previous = accepted;
+    writeWorkflowFieldSlice(
+        *system, velocity,
+        projectWorkflowVertexValues(*system, velocity, velocity_values, 2u,
+                                    "energy golden velocity"),
+        accepted);
+    writeWorkflowFieldSlice(
+        *system, velocity,
+        projectWorkflowVertexValues(*system, velocity,
+                                    previous_velocity_values, 2u,
+                                    "energy golden previous velocity"),
+        previous);
+    start(mesh, std::move(system));
+    params = parseWorkflowParametersXml(R"xml(
+<svMultiPhysicsFile>
+  <Add_equation type="fluid">
+    <Add_BC name="free_surface">
+      <Type>Free_surface</Type>
+      <Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name>
+      <Generated_interface_domain_id>functional_interface</Generated_interface_domain_id>
+      <Interface_marker>707</Interface_marker>
+      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
+      <Active_domain>LevelSetNegative</Active_domain>
+    </Add_BC>
+  </Add_equation>
+</svMultiPhysicsFile>
+)xml");
+    (void)refreshActiveCutIntegrationContextFromSolution(
+        sim, *params,
+        std::span<const Real>(accepted.data(), accepted.size()), lifecycle,
+        "energy-golden");
+    accepted_revision = collectiveLevelSetMaintenanceAlgebraicRevision(
+        accepted, activeFESystemCommunicator(*sim.fe_system));
+
+    // The solution history before step 1: the previous state in every slot,
+    // step 0 at time 0, dt 0.05.
+    auto& h = history();
+    scatterFeOrderedSolution(h.u(), previous);
+    scatterFeOrderedSolution(h.uPrev(), previous);
+    scatterFeOrderedSolution(h.uPrev2(), previous);
+    h.uDot().zero();
+    h.setStepIndex(0);
+    h.setDt(0.05);
+    h.setPrevDt(0.05);
+    h.primeDtHistory(0.05);
+    h.setTime(0.0);
+  }
+
+  /// One accepted maintenance transaction of step 1 (attempt 2): a transport
+  /// row that leaves the accepted state unchanged, with the values the
+  /// maintenance producer evaluates there.
+  [[nodiscard]] application::core::LevelSetMaintenanceWorkLedger
+  acceptedStepMaintenance()
+  {
+    const std::span<const Real> state(accepted.data(), accepted.size());
+    const auto states =
+        fs::evaluateDeclaredAcceptedFunctionals(sim, state, 0.05, 0.05);
+    const auto values =
+        fs::levelSetMaintenanceFunctionalValues(sim, states, state, 0.05, 0.05);
+    application::core::LevelSetMaintenanceWorkLedger maintenance;
+    maintenance.beginTransaction(
+        application::core::LevelSetMaintenanceWorkTransaction{
+            .transaction_id = 1u,
+            .step = 1u,
+            .attempt = 2u,
+            .time = 0.05,
+            .dt = 0.05,
+            .declared_stage = application::core::LevelSetMaintenanceDeclaredStage::
+                ProspectiveAcceptedEndpoint,
+        });
+    maintenance.stageRow(
+        application::core::LevelSetMaintenanceWorkSubstage::Transport,
+        accepted_revision, accepted_revision, values, values);
+    maintenance.commitTransaction();
+    return maintenance;
+  }
+};
+
+/// The residual-work declarations above without a declared functional: the
+/// participant stages and publishes residual work, and has no functional or
+/// complete energy record to print.  The velocity is (1, 0) before the step
+/// and (2, -1) after it.
+struct ResidualWorkGoldenRun : ParticipantRun {
+  std::vector<Real> previous;
+  std::vector<Real> accepted;
+
+  ResidualWorkGoldenRun()
+  {
+    auto mesh = makeWorkflowBiquadraticQuadMesh();
+    auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+        svmp::FE::ElementType::Quad4, /*order=*/2);
+    auto velocity_space =
+        std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+    auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+    const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+        .name = "Velocity", .space = velocity_space, .components = 2});
+    declareWorkAndBoundaryEnergy(*system, velocity, *velocity_space);
+    system->setup({});
+    std::vector<Real> velocity_values(mesh->n_vertices() * 2u, 0.0);
+    std::vector<Real> previous_velocity_values(mesh->n_vertices() * 2u, 0.0);
+    for (std::size_t vertex = 0; vertex < mesh->n_vertices(); ++vertex) {
+      velocity_values[2u * vertex] = 2.0;
+      velocity_values[2u * vertex + 1u] = -1.0;
+      previous_velocity_values[2u * vertex] = 1.0;
+    }
+    accepted.assign(
+        static_cast<std::size_t>(system->dofHandler().getNumDofs()), 0.0);
+    previous = accepted;
+    writeWorkflowFieldSlice(
+        *system, velocity,
+        projectWorkflowVertexValues(*system, velocity, velocity_values, 2u,
+                                    "residual work golden velocity"),
+        accepted);
+    writeWorkflowFieldSlice(
+        *system, velocity,
+        projectWorkflowVertexValues(*system, velocity,
+                                    previous_velocity_values, 2u,
+                                    "residual work golden previous velocity"),
+        previous);
+    start(mesh, std::move(system));
+    auto& h = history();
+    scatterFeOrderedSolution(h.u(), previous);
+    scatterFeOrderedSolution(h.uPrev(), previous);
+    scatterFeOrderedSolution(h.uPrev2(), previous);
+    h.uDot().zero();
+    h.setStepIndex(0);
+    h.setDt(0.05);
+    h.setPrevDt(0.05);
+    h.primeDtHistory(0.05);
+    h.setTime(0.0);
+  }
+};
+
+/// Surface energy 2^53 and Young-wall energy -(2^53 - 1): each interface's
+/// surface + wall is exactly 1, while their sums over interfaces round.
+constexpr Real kCancellingArea = 0x1p53;
+constexpr Real kCancellingWallArea = 0x1p53 - 1.0;
+/// cos(1e-9) is 1 in double precision, so the Young-wall energy of a wall
+/// of area A at tension 1 is exactly -A.
+constexpr Real kNearlyWettingAngle = 1.0e-9;
+
+/// Three declared interfaces of one level set (declarations and accepted
+/// groups of the functional records only, without forms), whose accepted
+/// group at step 7 cancels: interfaces 701 (the owner of the active-volume
+/// energies) and 703 have surface energy 2^53 and a wall of Young-wall
+/// energy -(2^53 - 1); interface 705 has surface energy 1.5 and no wall.
+/// Per interface, surface + wall is 1, 1 and 1.5 (sum 3.5); per channel, the
+/// surface energies sum to 2^54 and the wall energies to -(2^54 - 2) (sum 2).
+struct CancellingGroupRun : ParticipantRun {
+  svmp::FE::FieldId phi{svmp::FE::INVALID_FIELD_ID};
+  svmp::FE::FieldId velocity{svmp::FE::INVALID_FIELD_ID};
+
+  CancellingGroupRun()
+  {
+    auto mesh = makeWorkflowBiquadraticQuadMesh();
+    auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+        svmp::FE::ElementType::Quad4, /*order=*/1);
+    auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+    phi = system->addField(svmp::FE::systems::FieldSpec{
+        .name = "phi", .space = scalar_space, .components = 1});
+    velocity = system->addField(svmp::FE::systems::FieldSpec{
+        .name = "Velocity",
+        .space = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2),
+        .components = 2});
+    auto records = fs::functionalRecords(*system);
+    for (const int marker : {701, 703, 705}) {
+      records.declareFunctional(declaration(marker));
+    }
+    system->setup({});
+    start(mesh, std::move(system));
+  }
+
+  [[nodiscard]] fs::FreeSurfaceDiscreteFunctionalDeclaration declaration(
+      int marker) const
+  {
+    fs::FreeSurfaceDiscreteFunctionalParameters parameters;
+    parameters.active_side = CutIntegrationSide::Negative;
+    parameters.surface_tension = Real{1.0};
+    if (marker != 705) {
+      parameters.young_wall_coefficients = {
+          {.boundary_marker = 11,
+           .equilibrium_contact_angle_radians = kNearlyWettingAngle}};
+    }
+    fs::FreeSurfaceDiscreteFunctionalDeclaration result{
+        .interface_marker = marker,
+        .level_set_field = phi,
+        .geometry_domain_id = "cancelling_" + std::to_string(marker),
+        .parameters = parameters,
+        .owner_component = "ApplicationDriverLevelSetWorkflows.CancellingGroup",
+    };
+    if (marker == 701) {
+      result.velocity_field = velocity;
+      result.active_volume_energy_parameters =
+          fs::FreeSurfaceActiveVolumeEnergyParameters{
+              .active_side = CutIntegrationSide::Negative,
+              .density = Real{2.0},
+              .gravitational_acceleration = {{0.0, -1.0, 0.0}},
+          };
+    }
+    return result;
+  }
+
+  /// The accepted state of interface @p marker in the group.
+  [[nodiscard]] fs::AcceptedFreeSurfaceDiscreteFunctionalState state(
+      int marker) const
+  {
+    const std::uint64_t snapshot = 800u + static_cast<std::uint64_t>(marker);
+    fs::AcceptedFreeSurfaceDiscreteFunctionalState result{
+        .interface_marker = marker,
+        .geometry_revision =
+            svmp::FE::interfaces::LevelSetGeometryRevision{
+                .source_id = "field:" + std::to_string(phi),
+                .domain_id = "cancelling_" + std::to_string(marker),
+                .interface_marker = marker,
+                .isovalue = 0.0,
+                .source_layout_revision = 3u,
+                .source_value_revision = 4u,
+                .mesh_geometry_revision = 5u,
+                .mesh_topology_revision = 6u,
+                .ownership_revision = 7u,
+                .numbering_revision = 8u,
+                .quadrature_policy_key = 9u,
+                .snapshot_revision_key = snapshot,
+            },
+        .cut_topology_revision = 900u + static_cast<std::uint64_t>(marker),
+    };
+    auto& state = result.state;
+    state.snapshot_revision_key = snapshot;
+    state.active_side = CutIntegrationSide::Negative;
+    state.surface_tension = Real{1.0};
+    state.owned_liquid_volume = Real{0.25};
+    if (marker != 705) {
+      state.walls = {{.boundary_marker = 11,
+                      .equilibrium_contact_angle_radians = kNearlyWettingAngle,
+                      .owned_wetted_wall_area = kCancellingWallArea,
+                      .owned_contact_measure = Real{0.5},
+                      .young_wall_energy = -kCancellingWallArea}};
+      state.owned_liquid_gas_area = kCancellingArea;
+      state.owned_wetted_wall_area = kCancellingWallArea;
+      state.owned_contact_measure = Real{0.5};
+      state.young_wall_energy = -kCancellingWallArea;
+    } else {
+      state.owned_liquid_gas_area = Real{1.5};
+    }
+    state.liquid_gas_surface_energy = state.owned_liquid_gas_area;
+    state.total_potential =
+        state.liquid_gas_surface_energy + state.young_wall_energy;
+    if (marker == 701) {
+      result.active_volume_energy = fs::FreeSurfaceActiveVolumeEnergyState{
+          .snapshot_revision_key = snapshot,
+          .active_side = CutIntegrationSide::Negative,
+          .density = Real{2.0},
+          .gravitational_acceleration = {{0.0, -1.0, 0.0}},
+          .owned_quadrature_point_count = 4u,
+          .owned_liquid_volume = Real{0.25},
+          .kinetic_energy = Real{0.5},
+          .gravitational_energy = Real{-0.125},
+          .gravitational_potential_power = Real{0.25},
+          .total_energy = Real{0.5} + Real{-0.125},
+      };
+    }
+    return result;
+  }
+};
+
+} // namespace energy_golden
+
+} // namespace
+#endif
+
+// Byte goldens of the energy participant's records through one
+// backward-Euler step with a retry (F0.5): map entries R2.133 (residual work
+// stage: staged, discarded, accepted), R2.132 (the complete energy record,
+// rejected for attempt 1 and accepted for attempt 2) with R2.131 (its channel
+// sources), R2.135 and R2.139 (the accepted-step maintenance account and its
+// physical endpoint channels), R2.145 and R2.146 (the maintenance endpoint
+// against the accepted endpoint), with the functional records the recorder
+// prints between them (R2.6, R2.12).  The participant's methods are called
+// in the driver's order on the recorder golden's interface, with one
+// produced residual-work channel; the maintenance transaction is a transport
+// row that leaves the accepted state unchanged.  Each call starts from the
+// console stream's default precision, and the console line after it shows
+// the precision the call leaves: 17 digits after each call that prints a
+// record of the participant (staged, discarded, rejected, published), the
+// default after the baseline and the maintenance account.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantRecordsOfAStepWithARetryKeepTheirBytes)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using energy_golden::linesFromDefaultPrecision;
+  energy_golden::CompleteEnergyGoldenRun run;
+  auto& h = run.history();
+  fs::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  ASSERT_TRUE(energy.complete_free_surface_energy_connector_available);
+  fs::ContactStageParticipant contact(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"),
+      energy.has_dynamic_contact_stage, energy.free_surface_declarations,
+      run.sim.fe_system->dofHandler().getNumDofs());
+  const auto observation = [&](int attempt_index) {
+    return energy_golden::backwardEulerObservation(*run.sim.fe_system, h, 1,
+                                                   attempt_index);
+  };
+
+  const auto baseline =
+      linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
+  // Attempt 1 of step 1 is staged, discarded and rejected; attempt 2 is
+  // staged and accepted.
+  energy.requireNoResidualWorkStageAtStepStart();
+  energy.beginAttempt(h);
+  scatterFeOrderedSolution(h.u(), run.accepted);
+  const auto staged = linesFromDefaultPrecision(
+      [&] { energy.onCandidateStage(observation(0)); });
+  const auto discarded =
+      linesFromDefaultPrecision([&] { energy.discardCandidate(); });
+  const auto rejected = linesFromDefaultPrecision([&] {
+    energy.recordRejectedAttempt(
+        h, ts::StepRejectReason::NonlinearSolveFailed);
+  });
+  EXPECT_EQ(energy.free_surface_energy_ledger.rejectedAttempts().size(), 1u);
+  energy.requireNoResidualWorkStageAtStepStart();
+  energy.beginAttempt(h);
+  const auto restaged = linesFromDefaultPrecision(
+      [&] { energy.onCandidateStage(observation(1)); });
+  energy.requireStagedResidualWorkForAcceptance(h, 2u);
+  energy.requireStagedResidualWorkAtCommitReady(h, 2u);
+  h.acceptStep(h.dt());
+  ASSERT_EQ(h.stepIndex(), 1);
+  energy.requireAcceptedResidualWorkStage(h);
+  energy.bindAcceptedEndpoint(h, contact);
+  const auto maintenance = run.acceptedStepMaintenance();
+  const auto account = linesFromDefaultPrecision([&] {
+    energy.recordAcceptedStepMaintenanceAccount(h, maintenance, 0u, 0u, 2u);
+  });
+  const auto published =
+      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h, {}); });
+  EXPECT_EQ(energy.free_surface_energy_ledger.acceptedAttempts().size(), 1u);
+
+  const std::vector<std::string> expected_baseline{
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=0 accepted_time=0 dt=0 "
+          "pre_maintenance_endpoint_state_revision=2893168374572038224 state_revision=2893168374572038224 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=discrete_energy_volume_stationarity "
+          "capillary_balance_qualification=prerequisite_only geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.EnergyGolden' "
+          "endpoint_liquid_volume_power=1 endpoint_liquid_gas_area_power=0 endpoint_wetted_wall_area_power=0 "
+          "endpoint_liquid_gas_surface_energy_power=0 endpoint_young_wall_energy_power=0 "
+          "endpoint_volume_constraint_power=0 endpoint_total_functional_power=0 active_volume_qpoints=6 "
+          "active_volume_liquid_measure=0.25 kinetic_energy=0.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0 active_volume_total_energy=0.5 active_volume_dissipation_qpoints=6 "
+          "active_volume_dissipation_liquid_measure=0.25 bulk_viscous_dissipation_rate=4.6607504654171113e-32 "
+          "exterior_pressure_surface_qpoints=2 exterior_pressure_surface_area=1 "
+          "exterior_pressure_outward_liquid_flux_rate=1 exterior_pressure=2.5 exterior_pressure_power=-2.5 "
+          "backward_euler_previous_velocity_revision=1346415707148826007 "
+          "backward_euler_endpoint_velocity_revision=1346415707148826007 "
+          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=0.25 "
+          "backward_euler_kinetic_change_on_endpoint_domain=0 backward_euler_step_integrated_inertia_work=0 "
+          "backward_euler_time_discretization_loss=0 backward_euler_kinetic_identity_residual=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=0 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=0.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0 bulk_viscous_dissipation_rate=4.6607504654171113e-32 "
+          "external_pressure_power=2.5 liquid_volume_flux=1 liquid_gas_area_rate=0 liquid_volume_rate=1 "
+          "kinetic_energy_before_on_endpoint_domain=0.25 time_discretization_loss=0",
+      svmp::FE::test::kConsoleLineAtDefaultPrecision,
+  };
+  const std::vector<std::string> expected_staged{
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=staged step=1 attempt_index=0 time=0.05 dt=0.05 algebraic_state_revision=9137140031915180080 "
+          "convection_work=-2.999999999999999 pressure_continuity_work=0 nonconservative_body_force_work=0 "
+          "weak_boundary_work=0 vms_pspg_work=0 cut_stabilization_work=0 ghost_penalty_work=0 "
+          "accepted_state_contribution=staged_not_published",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  const std::vector<std::string> expected_discarded{
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=discarded step=1 attempt_index=0 accepted_state_convection_work=0 "
+          "accepted_state_pressure_continuity_work=0 accepted_state_nonconservative_body_force_work=0 "
+          "accepted_state_weak_boundary_work=0 accepted_state_vms_pspg_work=0 "
+          "accepted_state_cut_stabilization_work=0 accepted_state_ghost_penalty_work=0",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  const std::vector<std::string> expected_rejected{
+      "[INFO] LevelSetEnergyParticipant: complete energy record "
+          "diagnostic=free_surface_complete_energy_record status=rejected transaction_id=1 step=1 attempt=1 "
+          "time_before=0 time_after=0.05 dt=0.05 temporal_scheme=backward_euler "
+          "time_loop_rejection_reason=NonlinearSolveFailed ledger_rejection_reason=nonlinear_solve_failure "
+          "algebraic_state_revision_before=2893168374572038224 "
+          "snapshot_set_revision_before=11989716653797592680 "
+          "mesh_topology_set_revision_before=13726351510862537522 "
+          "cut_topology_set_revision_before=17640211728268170462 extension_map_revision_before_available=false "
+          "extension_map_revision_before=0 physical_endpoint_metadata_available=false "
+          "topology_event_endpoint_metadata_available=false topology_change_mapped_to_preaccept=false "
+          "balance_staged=false trial_balance_values_available=false accepted_stored_energy_change=0 "
+          "accepted_physical_stored_energy_change=0 accepted_maintenance_stored_energy_change=0 "
+          "accepted_integrated_physical_dissipation=0 accepted_external_work=0 accepted_numerical_work=0 "
+          "accepted_balance_residual=0 accepted_history_contiguous=true complete_energy_attempt_connected=true",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  const std::vector<std::string> expected_restaged{
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=staged step=1 attempt_index=1 time=0.05 dt=0.05 algebraic_state_revision=9137140031915180080 "
+          "convection_work=-2.999999999999999 pressure_continuity_work=0 nonconservative_body_force_work=0 "
+          "weak_boundary_work=0 vms_pspg_work=0 cut_stabilization_work=0 ghost_penalty_work=0 "
+          "accepted_state_contribution=staged_not_published",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  const std::vector<std::string> expected_account{
+      "[INFO] LevelSetMaintenanceWorkLedger: accepted-step energy account "
+          "diagnostic=level_set_maintenance_accepted_step_energy step=1 attempt=2 time=0.05 dt=0.05 "
+          "transaction_count=1 row_count=1 physical_transport_excluded_from_numerical_maintenance=true "
+          "transport_row_count=1 transport_modeled_energy_available=true "
+          "accepted_transport_modeled_energy_change=0 limiting_row_count=0 "
+          "limiting_modeled_energy_available=false accepted_limiting_modeled_energy_change=0 "
+          "reinitialization_row_count=0 reinitialization_modeled_energy_available=false "
+          "accepted_reinitialization_modeled_energy_change=0 geometry_reconciliation_row_count=0 "
+          "geometry_reconciliation_modeled_energy_available=false "
+          "accepted_geometry_reconciliation_modeled_energy_change=0 global_correction_row_count=0 "
+          "global_correction_modeled_energy_available=false accepted_global_correction_modeled_energy_change=0 "
+          "numerical_maintenance_total_row_count=0 numerical_maintenance_total_modeled_energy_available=false "
+          "accepted_numerical_maintenance_total_modeled_energy_change=0 maintenance_start_available=true "
+          "maintenance_start_algebraic_state_revision=9137140031915180080 "
+          "maintenance_start_snapshot_set_revision=11989716653797592680 "
+          "maintenance_start_mesh_topology_set_revision=13726351510862537522 "
+          "maintenance_start_cut_topology_set_revision=17640211728268170462 "
+          "maintenance_start_extension_map_revision=0 maintenance_start_modeled_energy_available=true "
+          "maintenance_start_gravitational_potential_power_available=true "
+          "maintenance_start_surface_wall_potential_power_available=true "
+          "maintenance_start_bulk_viscous_dissipation_available=true "
+          "maintenance_start_external_pressure_power_available=true maintenance_start_kinetic_energy=1.25 "
+          "maintenance_start_gravitational_energy=0.25 maintenance_start_gravitational_potential_power=-0.5 "
+          "maintenance_start_liquid_gas_surface_energy=0.65 maintenance_start_solid_liquid_wall_energy=0 "
+          "maintenance_start_surface_wall_potential_power=0 "
+          "maintenance_start_volume_constraint_potential_power=0 "
+          "maintenance_start_bulk_viscous_dissipation_rate=2.3547703453374605e-31 "
+          "maintenance_start_external_pressure_power=-5 maintenance_start_modeled_stored_energy=2.15 "
+          "post_transport_available=true post_transport_algebraic_state_revision=9137140031915180080 "
+          "post_transport_snapshot_set_revision=11989716653797592680 "
+          "post_transport_mesh_topology_set_revision=13726351510862537522 "
+          "post_transport_cut_topology_set_revision=17640211728268170462 "
+          "post_transport_extension_map_revision=0 post_transport_modeled_energy_available=true "
+          "post_transport_gravitational_potential_power_available=true "
+          "post_transport_surface_wall_potential_power_available=true "
+          "post_transport_bulk_viscous_dissipation_available=true "
+          "post_transport_external_pressure_power_available=true post_transport_kinetic_energy=1.25 "
+          "post_transport_gravitational_energy=0.25 post_transport_gravitational_potential_power=-0.5 "
+          "post_transport_liquid_gas_surface_energy=0.65 post_transport_solid_liquid_wall_energy=0 "
+          "post_transport_surface_wall_potential_power=0 post_transport_volume_constraint_potential_power=0 "
+          "post_transport_bulk_viscous_dissipation_rate=2.3547703453374605e-31 "
+          "post_transport_external_pressure_power=-5 post_transport_modeled_stored_energy=2.15 "
+          "maintenance_end_available=true maintenance_end_algebraic_state_revision=9137140031915180080 "
+          "maintenance_end_snapshot_set_revision=11989716653797592680 "
+          "maintenance_end_mesh_topology_set_revision=13726351510862537522 "
+          "maintenance_end_cut_topology_set_revision=17640211728268170462 "
+          "maintenance_end_extension_map_revision=0 maintenance_end_modeled_energy_available=true "
+          "maintenance_end_gravitational_potential_power_available=true "
+          "maintenance_end_surface_wall_potential_power_available=true "
+          "maintenance_end_bulk_viscous_dissipation_available=true "
+          "maintenance_end_external_pressure_power_available=true maintenance_end_kinetic_energy=1.25 "
+          "maintenance_end_gravitational_energy=0.25 maintenance_end_gravitational_potential_power=-0.5 "
+          "maintenance_end_liquid_gas_surface_energy=0.65 maintenance_end_solid_liquid_wall_energy=0 "
+          "maintenance_end_surface_wall_potential_power=0 maintenance_end_volume_constraint_potential_power=0 "
+          "maintenance_end_bulk_viscous_dissipation_rate=2.3547703453374605e-31 "
+          "maintenance_end_external_pressure_power=-5 maintenance_end_modeled_stored_energy=2.15 "
+          "physical_transport_endpoint_residual_available=true physical_transport_endpoint_residual=0 "
+          "numerical_maintenance_endpoint_residual_available=false numerical_maintenance_endpoint_residual=0 "
+          "complete_time_discrete_energy_identity=false",
+      "[INFO] LevelSetEnergyBalance: maintenance physical endpoint channels "
+          "diagnostic=level_set_maintenance_physical_endpoint_channels step=1 attempt=2 time=0.05 dt=0.05 "
+          "preceding_accepted_step=0 preceding_accepted_time=0 preceding_state_revision=2893168374572038224 "
+          "preceding_snapshot_set_revision=11989716653797592680 "
+          "preceding_mesh_topology_set_revision=13726351510862537522 "
+          "preceding_cut_topology_set_revision=17640211728268170462 "
+          "preceding_extension_map_revision_available=false preceding_extension_map_revision=0 "
+          "preceding_functional_count=1 preceding_surface_wall_energy=0.65 "
+          "post_transport_algebraic_state_revision=9137140031915180080 "
+          "post_transport_snapshot_set_revision=11989716653797592680 "
+          "post_transport_mesh_topology_set_revision=13726351510862537522 "
+          "post_transport_cut_topology_set_revision=17640211728268170462 "
+          "post_transport_extension_map_revision=0 active_volume_owner_available=true "
+          "active_volume_owner_interface_marker=707 preceding_gravitational_energy_available=true "
+          "preceding_gravitational_energy=0.25 surface_wall_energy_change_available=true "
+          "surface_wall_energy_change=0 surface_transport_coupling_work_available=true "
+          "surface_transport_coupling_work=0 gravitational_energy_change_available=true "
+          "gravitational_energy_change=0 gravitational_transport_coupling_work_available=true "
+          "gravitational_transport_coupling_work=0.025 bulk_viscous_dissipation_rate_available=true "
+          "bulk_viscous_dissipation_rate=2.3547703453374605e-31 external_pressure_work_available=true "
+          "external_pressure_work=-0.25 convection_work_available=true convection_work=-2.999999999999999 "
+          "pressure_continuity_work_available=true pressure_continuity_work=0 "
+          "nonconservative_body_force_work_available=true nonconservative_body_force_work=0 "
+          "weak_boundary_work_available=true weak_boundary_work=0 vms_pspg_work_available=true vms_pspg_work=0 "
+          "cut_stabilization_work_available=true cut_stabilization_work=0 ghost_penalty_work_available=true "
+          "ghost_penalty_work=0 complete_energy_record_connected=false",
+      svmp::FE::test::kConsoleLineAtDefaultPrecision,
+  };
+  const std::vector<std::string> expected_published{
+      "[INFO] LevelSetEnergyParticipant: maintenance-to-accepted endpoint connection "
+          "diagnostic=level_set_maintenance_accepted_endpoint_connection step=1 attempt=2 "
+          "maintenance_endpoint_available=true "
+          "maintenance_endpoint_algebraic_state_revision=9137140031915180080 "
+          "accepted_endpoint_algebraic_state_revision=9137140031915180080 "
+          "accepted_endpoint_matches_maintenance_end=true "
+          "accepted_endpoint_match_scope=algebraic_state_revision_only "
+          "subsequent_state_change_requires_separate_work=false complete_energy_record_connected=false",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=1 accepted_time=0.05 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=9137140031915180080 state_revision=9137140031915180080 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=discrete_energy_volume_stationarity "
+          "capillary_balance_qualification=prerequisite_only geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.EnergyGolden' "
+          "endpoint_liquid_volume_power=2 endpoint_liquid_gas_area_power=0 endpoint_wetted_wall_area_power=0 "
+          "endpoint_liquid_gas_surface_energy_power=0 endpoint_young_wall_energy_power=0 "
+          "endpoint_volume_constraint_power=0 endpoint_total_functional_power=0 active_volume_qpoints=6 "
+          "active_volume_liquid_measure=0.25 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
+          "active_volume_dissipation_qpoints=6 active_volume_dissipation_liquid_measure=0.25 "
+          "bulk_viscous_dissipation_rate=2.3547703453374605e-31 exterior_pressure_surface_qpoints=2 "
+          "exterior_pressure_surface_area=1 exterior_pressure_outward_liquid_flux_rate=2 exterior_pressure=2.5 "
+          "exterior_pressure_power=-5 backward_euler_previous_velocity_revision=1346415707148826007 "
+          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
+          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
+          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
+          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=1 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5 bulk_viscous_dissipation_rate=2.3547703453374605e-31 "
+          "external_pressure_power=5 liquid_volume_flux=2 liquid_gas_area_rate=2.220446049250313e-16 "
+          "liquid_volume_rate=2 kinetic_energy_before_on_endpoint_domain=0.25 time_discretization_loss=0.5",
+      "[INFO] LevelSetEnergyParticipant: maintenance-to-current functional endpoint "
+          "diagnostic=level_set_maintenance_current_functional_endpoint step=1 attempt=2 "
+          "maintenance_algebraic_state_revision=9137140031915180080 "
+          "current_algebraic_state_revision=9137140031915180080 algebraic_revision_matches=true "
+          "maintenance_snapshot_set_revision=11989716653797592680 "
+          "current_snapshot_set_revision=11989716653797592680 snapshot_revision_matches=true "
+          "maintenance_mesh_topology_set_revision=13726351510862537522 "
+          "current_mesh_topology_set_revision=13726351510862537522 mesh_topology_revision_matches=true "
+          "maintenance_cut_topology_set_revision=17640211728268170462 "
+          "current_cut_topology_set_revision=17640211728268170462 cut_topology_revision_matches=true "
+          "cut_topology_source=accepted_functional_state maintenance_extension_map_revision_available=false "
+          "current_extension_map_revision_available=false maintenance_extension_map_revision=0 "
+          "current_extension_map_revision=0 extension_revision_matches=true "
+          "kinetic_energy_change_available=true kinetic_energy_change=0 "
+          "gravitational_energy_change_available=true gravitational_energy_change=0 "
+          "liquid_gas_surface_energy_change=0 solid_liquid_wall_energy_change=0 "
+          "modeled_stored_energy_change_available=true modeled_stored_energy_change=0 "
+          "unclassified_post_maintenance_work_required=false stored_energy_endpoint_match_available=true "
+          "stored_energy_endpoint_match=true complete_energy_record_connected=false",
+      "[INFO] LevelSetEnergyParticipant: complete energy record "
+          "diagnostic=free_surface_complete_energy_record status=accepted transaction_id=2 step=1 attempt=2 "
+          "time_before=0 time_after=0.05 dt=0.05 temporal_scheme=backward_euler physical_evaluation_time=0.05 "
+          "physical_evaluation_stage_fraction=1 algebraic_state_revision_before=2893168374572038224 "
+          "physical_endpoint_algebraic_state_revision=9137140031915180080 "
+          "algebraic_state_revision_after=9137140031915180080 snapshot_set_revision_before=11989716653797592680 "
+          "physical_endpoint_snapshot_set_revision=11989716653797592680 "
+          "snapshot_set_revision_after=11989716653797592680 "
+          "mesh_topology_set_revision_before=13726351510862537522 "
+          "physical_endpoint_mesh_topology_set_revision=13726351510862537522 "
+          "mesh_topology_set_revision_after=13726351510862537522 "
+          "cut_topology_set_revision_before=17640211728268170462 "
+          "physical_endpoint_cut_topology_set_revision=17640211728268170462 "
+          "cut_topology_set_revision_after=17640211728268170462 extension_map_revision_present=false "
+          "geometry_pruning_occurred=false kinetic_energy_before=0.25 kinetic_energy_physical_endpoint=1.25 "
+          "kinetic_energy_after=1.25 gravitational_energy_before=0.25 "
+          "gravitational_energy_physical_endpoint=0.25 gravitational_energy_after=0.25 "
+          "liquid_gas_surface_energy_before=0.65 liquid_gas_surface_energy_physical_endpoint=0.65 "
+          "liquid_gas_surface_energy_after=0.65 solid_liquid_wall_energy_before=0 "
+          "solid_liquid_wall_energy_physical_endpoint=0 solid_liquid_wall_energy_after=0 "
+          "gas_or_compressibility_energy_before=0 gas_or_compressibility_energy_physical_endpoint=0 "
+          "gas_or_compressibility_energy_after=0 gas_energy_applicability=not_applicable "
+          "bulk_viscous_dissipation_rate=2.3547703453374605e-31 navier_slip_dissipation_rate=0 "
+          "line_friction_dissipation_rate=0 external_pressure_work=-0.25 external_body_force_work=0 "
+          "external_imposed_traction_work=0 external_open_boundary_flux_work=0 "
+          "numerical_time_discretization_work=-0.5 numerical_kinetic_domain_transport_work=0 "
+          "numerical_gravitational_transport_coupling_work=0.025 numerical_convection_work=-2.999999999999999 "
+          "numerical_pressure_continuity_work=0 numerical_surface_transport_coupling_work=0 "
+          "numerical_weak_boundary_work=0 numerical_vms_pspg_work=0 numerical_cut_stabilization_work=0 "
+          "numerical_ghost_penalty_work=0 numerical_aggregation_work=0 numerical_extension_work=0 "
+          "numerical_pruning_work=0 numerical_limiting_work=0 numerical_redistancing_work=0 "
+          "numerical_local_reconciliation_work=0 numerical_global_correction_work=0 stored_energy_change=1 "
+          "physical_stored_energy_change=1 maintenance_stored_energy_change=0 "
+          "integrated_physical_dissipation=1.1773851726687303e-32 external_work=-0.25 "
+          "numerical_work=-3.474999999999999 accepted_balance_residual=4.725 aggregation_present=false "
+          "aggregation_neutral=true aggregation_rooted_row_count=0 aggregation_installed_pin_count=0 "
+          "aggregation_maximum_constraint_residual=0 accepted_history_contiguous=true "
+          "complete_energy_record_connected=true",
+      "[INFO] LevelSetEnergyParticipant: complete energy channel sources "
+          "diagnostic=free_surface_complete_energy_channel_sources status=accepted transaction_id=2 step=1 "
+          "attempt=2 stored_kinetic_applicability=produced "
+          "stored_kinetic_owner=\"FreeSurfaceGeometrySnapshot.active_volume_energy\" "
+          "stored_gravitational_applicability=produced "
+          "stored_gravitational_owner=\"FreeSurfaceGeometrySnapshot.active_volume_energy\" "
+          "stored_liquid_gas_surface_applicability=produced "
+          "stored_liquid_gas_surface_owner=\"FreeSurfaceGeometrySnapshot.discrete_functional\" "
+          "stored_solid_liquid_wall_applicability=produced "
+          "stored_solid_liquid_wall_owner=\"FreeSurfaceGeometrySnapshot.discrete_functional\" "
+          "stored_gas_or_compressibility_applicability=not_applicable "
+          "stored_gas_or_compressibility_owner=\"OnePhaseLiquidPrescribedExteriorPressure.gas_energy\" "
+          "dissipation_bulk_viscous_applicability=produced "
+          "dissipation_bulk_viscous_owner=\"FreeSurfaceGeometrySnapshot.active_volume_dissipation\" "
+          "dissipation_navier_slip_applicability=not_applicable "
+          "dissipation_navier_slip_owner=\"FreeSurfaceGeometrySnapshot.contact_stage_navier_slip\" "
+          "dissipation_line_friction_applicability=not_applicable "
+          "dissipation_line_friction_owner=\"FreeSurfaceGeometrySnapshot.contact_stage_line_friction\" "
+          "external_pressure_applicability=produced "
+          "external_pressure_owner=\"FreeSurfaceGeometrySnapshot.external_pressure_power\" "
+          "external_body_force_applicability=not_applicable "
+          "external_body_force_owner=\"EnergyGolden.nonconservative_body_force\" "
+          "external_imposed_traction_applicability=not_applicable "
+          "external_imposed_traction_owner=\"EnergyGolden.Boundary.imposed_traction\" "
+          "external_open_boundary_flux_applicability=not_applicable "
+          "external_open_boundary_flux_owner=\"EnergyGolden.Boundary.open_boundary_flux\" "
+          "numerical_time_discretization_applicability=produced "
+          "numerical_time_discretization_owner=\"FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work\" "
+          "numerical_kinetic_domain_transport_applicability=produced "
+          "numerical_kinetic_domain_transport_owner=\"FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work\" "
+          "numerical_gravitational_transport_coupling_applicability=produced "
+          "numerical_gravitational_transport_coupling_owner=\"FreeSurfaceGeometrySnapshot.active_volume_energy\" "
+          "numerical_convection_applicability=produced numerical_convection_owner=\"EnergyGolden.convection\" "
+          "numerical_pressure_continuity_applicability=not_applicable "
+          "numerical_pressure_continuity_owner=\"EnergyGolden.pressure_continuity\" "
+          "numerical_surface_transport_coupling_applicability=produced "
+          "numerical_surface_transport_coupling_owner=\"FreeSurfaceGeometrySnapshot.endpoint_functional_power\" "
+          "numerical_weak_boundary_applicability=not_applicable "
+          "numerical_weak_boundary_owner=\"EnergyGolden.weak_boundary\" "
+          "numerical_vms_pspg_applicability=not_applicable numerical_vms_pspg_owner=\"EnergyGolden.vms_pspg\" "
+          "numerical_cut_stabilization_applicability=not_applicable "
+          "numerical_cut_stabilization_owner=\"EnergyGolden.cut_stabilization\" "
+          "numerical_ghost_penalty_applicability=not_applicable "
+          "numerical_ghost_penalty_owner=\"EnergyGolden.ghost_penalty\" "
+          "numerical_aggregation_applicability=not_applicable "
+          "numerical_aggregation_owner=\"SmallCutAggregationConstraint.accepted_projection\" "
+          "numerical_extension_applicability=not_applicable "
+          "numerical_extension_owner=\"LevelSetVelocityExtensionMap.direct_energy_work\" "
+          "numerical_pruning_applicability=not_applicable "
+          "numerical_pruning_owner=\"FreeSurfaceGeometrySnapshot.pruning\" "
+          "numerical_limiting_applicability=not_applicable "
+          "numerical_limiting_owner=\"LevelSetMaintenanceWorkLedger.limiting\" "
+          "numerical_redistancing_applicability=not_applicable "
+          "numerical_redistancing_owner=\"LevelSetMaintenanceWorkLedger.redistancing\" "
+          "numerical_local_reconciliation_applicability=not_applicable "
+          "numerical_local_reconciliation_owner=\"LevelSetMaintenanceWorkLedger.local_reconciliation\" "
+          "numerical_global_correction_applicability=not_applicable "
+          "numerical_global_correction_owner=\"LevelSetMaintenanceWorkLedger.global_correction\" "
+          "complete_energy_record_connected=true",
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=accepted step=1 attempt_index=1 time=0.05 dt=0.05 "
+          "algebraic_state_revision=9137140031915180080 maintenance_chain_start_available=true "
+          "maintenance_chain_start_matches=true physical_channel_connection_complete=true "
+          "accepted_state_convection_work=-2.999999999999999 accepted_state_pressure_continuity_work=0 "
+          "accepted_state_nonconservative_body_force_work=0 accepted_state_weak_boundary_work=0 "
+          "accepted_state_vms_pspg_work=0 accepted_state_cut_stabilization_work=0 "
+          "accepted_state_ghost_penalty_work=0 complete_energy_record_connected=true",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(baseline, expected_baseline);
+  EXPECT_EQ(staged, expected_staged);
+  EXPECT_EQ(discarded, expected_discarded);
+  EXPECT_EQ(rejected, expected_rejected);
+  EXPECT_EQ(restaged, expected_restaged);
+  EXPECT_EQ(account, expected_account);
+  EXPECT_EQ(published, expected_published);
+#endif
+}
+
+// Byte goldens of the energy participant's records without a complete
+// record (F0.5): a participant of a generalized-alpha run does not evaluate
+// residual work (map entry R2.133, status not_evaluated); a step published
+// without a preceding accepted group prints the complete energy record as
+// not published (R2.132), after the functional records the recorder prints;
+// a rejected attempt after it is not published either.  Each call starts
+// from the console stream's default precision; only the publication sets 17
+// digits.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantRecordsWithoutACompleteRecordKeepTheirBytes)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using energy_golden::linesFromDefaultPrecision;
+  energy_golden::CompleteEnergyGoldenRun run;
+  auto& h = run.history();
+  const auto not_evaluated = linesFromDefaultPrecision([&] {
+    const fs::EnergyParticipant generalized_alpha(
+        run.context(ts::SchemeKind::GeneralizedAlpha, "generalized_alpha"));
+    EXPECT_FALSE(generalized_alpha.evaluate_free_surface_residual_work);
+  });
+  fs::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  fs::ContactStageParticipant contact(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"),
+      energy.has_dynamic_contact_stage, energy.free_surface_declarations,
+      run.sim.fe_system->dofHandler().getNumDofs());
+  energy.beginAttempt(h);
+  scatterFeOrderedSolution(h.u(), run.accepted);
+  h.acceptStep(h.dt());
+  energy.bindAcceptedEndpoint(h, contact);
+  const auto published =
+      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h, {}); });
+  EXPECT_FALSE(energy.free_surface_energy_history_contiguous);
+  energy.beginAttempt(h);
+  const auto rejected = linesFromDefaultPrecision([&] {
+    energy.recordRejectedAttempt(h, ts::StepRejectReason::CutTopologyChanged);
+  });
+
+  const std::vector<std::string> expected_not_evaluated{
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=not_evaluated scheme=generalized_alpha temporal_order=1 "
+          "reason=backward_euler_temporal_order_one_required",
+      svmp::FE::test::kConsoleLineAtDefaultPrecision,
+  };
+  const std::vector<std::string> expected_published{
+      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+          "reason=no_previously_accepted_endpoint action=record_unbound_and_continue",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=1 accepted_time=0.05 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=9137140031915180080 state_revision=9137140031915180080 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=discrete_energy_volume_stationarity "
+          "capillary_balance_qualification=prerequisite_only geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.EnergyGolden' "
+          "endpoint_liquid_volume_power=2 endpoint_liquid_gas_area_power=0 endpoint_wetted_wall_area_power=0 "
+          "endpoint_liquid_gas_surface_energy_power=0 endpoint_young_wall_energy_power=0 "
+          "endpoint_volume_constraint_power=0 endpoint_total_functional_power=0 active_volume_qpoints=6 "
+          "active_volume_liquid_measure=0.25 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
+          "active_volume_dissipation_qpoints=6 active_volume_dissipation_liquid_measure=0.25 "
+          "bulk_viscous_dissipation_rate=2.3547703453374605e-31 exterior_pressure_surface_qpoints=2 "
+          "exterior_pressure_surface_area=1 exterior_pressure_outward_liquid_flux_rate=2 exterior_pressure=2.5 "
+          "exterior_pressure_power=-5 backward_euler_previous_velocity_revision=1346415707148826007 "
+          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
+          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
+          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
+          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=1 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5 bulk_viscous_dissipation_rate=2.3547703453374605e-31 "
+          "external_pressure_power=5 liquid_volume_flux=2 liquid_gas_area_rate=2.220446049250313e-16 "
+          "liquid_volume_rate=2 kinetic_energy_before_on_endpoint_domain=0.25 time_discretization_loss=0.5",
+      "[INFO] LevelSetEnergyParticipant: complete energy record "
+          "diagnostic=free_surface_complete_energy_record status=not_published step=1 attempt=1 "
+          "preceding_history_complete=false accepted_history_contiguous=false missing_requirement_count=1 "
+          "missing_requirements=two_complete_accepted_functional_endpoints aggregation_present=false "
+          "aggregation_neutral=true aggregation_rootless=false aggregation_rooted_row_count=0 "
+          "aggregation_installed_pin_count=0 aggregation_maximum_constraint_residual=0 "
+          "complete_energy_record_connected=false",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  const std::vector<std::string> expected_rejected{
+      "[INFO] LevelSetEnergyParticipant: complete energy record "
+          "diagnostic=free_surface_complete_energy_record status=not_published step=2 attempt=1 "
+          "time_loop_rejection_reason=CutTopologyChanged accepted_history_contiguous=false "
+          "missing_requirements=preceding_complete_energy_history complete_energy_attempt_connected=false",
+      svmp::FE::test::kConsoleLineAtDefaultPrecision,
+  };
+  EXPECT_EQ(not_evaluated, expected_not_evaluated);
+  EXPECT_EQ(published, expected_published);
+  EXPECT_EQ(rejected, expected_rejected);
+#endif
+}
+
+// Byte goldens of the residual-work stage without a declared functional
+// (F0.5, map entry R2.133): the participant stages the residual work of the
+// accepted attempt and publishes it with the step, and prints no functional
+// or complete energy record.  The accepted residual-work stage is the only
+// record of the publication, so the console line after it shows the
+// precision that record sets.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantResidualWorkWithoutFunctionalsKeepsItsBytes)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using energy_golden::linesFromDefaultPrecision;
+  energy_golden::ResidualWorkGoldenRun run;
+  auto& h = run.history();
+  fs::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  ASSERT_FALSE(energy.has_free_surface_functional);
+  ASSERT_TRUE(energy.evaluate_free_surface_residual_work);
+  energy.requireNoResidualWorkStageAtStepStart();
+  energy.beginAttempt(h);
+  scatterFeOrderedSolution(h.u(), run.accepted);
+  const auto staged = linesFromDefaultPrecision([&] {
+    energy.onCandidateStage(energy_golden::backwardEulerObservation(
+        *run.sim.fe_system, h, 1, 0));
+  });
+  energy.requireStagedResidualWorkForAcceptance(h, 1u);
+  h.acceptStep(h.dt());
+  energy.requireAcceptedResidualWorkStage(h);
+  const auto published =
+      linesFromDefaultPrecision([&] { energy.publishAcceptedEnergy(h, {}); });
+  EXPECT_FALSE(energy.pending_free_surface_residual_work_stage.has_value());
+
+  const std::vector<std::string> expected_staged{
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=staged step=1 attempt_index=0 time=0.05 dt=0.05 algebraic_state_revision=5397659268742917868 "
+          "convection_work=-2.999999999999999 pressure_continuity_work=0 nonconservative_body_force_work=0 "
+          "weak_boundary_work=0 vms_pspg_work=0 cut_stabilization_work=0 ghost_penalty_work=0 "
+          "accepted_state_contribution=staged_not_published",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  const std::vector<std::string> expected_published{
+      "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+          "status=accepted step=1 attempt_index=0 time=0.05 dt=0.05 "
+          "algebraic_state_revision=5397659268742917868 maintenance_chain_start_available=false "
+          "maintenance_chain_start_matches=false physical_channel_connection_complete=false "
+          "accepted_state_convection_work=-2.999999999999999 accepted_state_pressure_continuity_work=0 "
+          "accepted_state_nonconservative_body_force_work=0 accepted_state_weak_boundary_work=0 "
+          "accepted_state_vms_pspg_work=0 accepted_state_cut_stabilization_work=0 "
+          "accepted_state_ghost_penalty_work=0 complete_energy_record_connected=false",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(staged, expected_staged);
+  EXPECT_EQ(published, expected_published);
+#endif
+}
+
+// Summation order of the physical endpoint channels (F0.5, map entry
+// R2.139).  The preceding accepted group has three interfaces whose surface
+// and Young-wall energies cancel (CancellingGroupRun): the participant sums
+// each interface's surface + wall first, so the preceding surface and wall
+// energy is 1 + 1 + 1.5 = 3.5, where sums per channel give 2.  The channels
+// then take the change of the post-transport surface and wall energies from
+// that sum.  The preceding set revisions are digests over the three
+// interfaces.  The maintenance account (R2.135) prints before the channels;
+// neither changes the console precision.
+TEST(ApplicationDriverLevelSetWorkflows,
+     MaintenanceEndpointChannelsSumEachInterfaceSurfaceAndWallFirst)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  energy_golden::CancellingGroupRun run;
+  std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> group;
+  for (const int marker : {701, 703, 705}) {
+    group.push_back(run.state(marker));
+  }
+  fs::functionalRecords(*run.sim.fe_system)
+      .recordAcceptedFunctionals(7u, 0.35, 0.05, 61u, 61u, group);
+  fs::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  ASSERT_TRUE(energy.has_free_surface_functional);
+  ASSERT_FALSE(energy.evaluate_free_surface_residual_work);
+  auto& h = run.history();
+  h.setStepIndex(8);
+  h.setDt(0.05);
+  h.setTime(0.4);
+
+  application::core::LevelSetMaintenanceWorkLedger maintenance;
+  maintenance.beginTransaction(makeMaintenanceWorkTransaction(401u));
+  maintenance.stageRow(
+      application::core::LevelSetMaintenanceWorkSubstage::Transport, 71u,
+      72u, {makeModeledMaintenanceFunctionalValue(4.0, 911u, 1.0, 2.0, -0.5)},
+      {makeModeledMaintenanceFunctionalValue(4.0, 912u, 1.1, 1.8, -0.5)});
+  maintenance.commitTransaction();
+  const auto lines = energy_golden::linesFromDefaultPrecision([&] {
+    energy.recordAcceptedStepMaintenanceAccount(h, maintenance, 0u, 0u, 2u);
+  });
+  ASSERT_TRUE(energy.pending_accepted_step_physical_endpoint_channels
+                  .has_value());
+  // The post-transport surface and wall energies are 3 and -0.25.  With the
+  // preceding sum per interface, 3.5, the change is -0.75; the per-channel
+  // sum of the same terms, 2, would give 0.75.
+  EXPECT_EQ(energy.pending_accepted_step_physical_endpoint_channels
+                ->surface_wall_energy_change,
+            std::optional<double>{-0.75});
+  const std::vector<std::string> expected_lines{
+      "[INFO] LevelSetMaintenanceWorkLedger: accepted-step energy account "
+          "diagnostic=level_set_maintenance_accepted_step_energy step=8 attempt=2 time=0.4 dt=0.05 "
+          "transaction_count=1 row_count=1 physical_transport_excluded_from_numerical_maintenance=true "
+          "transport_row_count=1 transport_modeled_energy_available=true "
+          "accepted_transport_modeled_energy_change=-0.09999999999999964 limiting_row_count=0 "
+          "limiting_modeled_energy_available=false accepted_limiting_modeled_energy_change=0 "
+          "reinitialization_row_count=0 reinitialization_modeled_energy_available=false "
+          "accepted_reinitialization_modeled_energy_change=0 geometry_reconciliation_row_count=0 "
+          "geometry_reconciliation_modeled_energy_available=false "
+          "accepted_geometry_reconciliation_modeled_energy_change=0 global_correction_row_count=0 "
+          "global_correction_modeled_energy_available=false accepted_global_correction_modeled_energy_change=0 "
+          "numerical_maintenance_total_row_count=0 numerical_maintenance_total_modeled_energy_available=false "
+          "accepted_numerical_maintenance_total_modeled_energy_change=0 maintenance_start_available=true "
+          "maintenance_start_algebraic_state_revision=71 "
+          "maintenance_start_snapshot_set_revision=9331807152557086065 "
+          "maintenance_start_mesh_topology_set_revision=1698995065020016636 "
+          "maintenance_start_cut_topology_set_revision=11216477510859210616 "
+          "maintenance_start_extension_map_revision=313 maintenance_start_modeled_energy_available=true "
+          "maintenance_start_gravitational_potential_power_available=true "
+          "maintenance_start_surface_wall_potential_power_available=false "
+          "maintenance_start_bulk_viscous_dissipation_available=false "
+          "maintenance_start_external_pressure_power_available=false maintenance_start_kinetic_energy=1 "
+          "maintenance_start_gravitational_energy=2 maintenance_start_gravitational_potential_power=-0.5 "
+          "maintenance_start_liquid_gas_surface_energy=3 maintenance_start_solid_liquid_wall_energy=-0.25 "
+          "maintenance_start_surface_wall_potential_power=0 "
+          "maintenance_start_volume_constraint_potential_power=0 "
+          "maintenance_start_bulk_viscous_dissipation_rate=0 maintenance_start_external_pressure_power=0 "
+          "maintenance_start_modeled_stored_energy=5.75 post_transport_available=true "
+          "post_transport_algebraic_state_revision=72 post_transport_snapshot_set_revision=13202971005992020410 "
+          "post_transport_mesh_topology_set_revision=1698995065020016636 "
+          "post_transport_cut_topology_set_revision=11216477510859210616 "
+          "post_transport_extension_map_revision=313 post_transport_modeled_energy_available=true "
+          "post_transport_gravitational_potential_power_available=true "
+          "post_transport_surface_wall_potential_power_available=false "
+          "post_transport_bulk_viscous_dissipation_available=false "
+          "post_transport_external_pressure_power_available=false post_transport_kinetic_energy=1.1 "
+          "post_transport_gravitational_energy=1.8 post_transport_gravitational_potential_power=-0.5 "
+          "post_transport_liquid_gas_surface_energy=3 post_transport_solid_liquid_wall_energy=-0.25 "
+          "post_transport_surface_wall_potential_power=0 post_transport_volume_constraint_potential_power=0 "
+          "post_transport_bulk_viscous_dissipation_rate=0 post_transport_external_pressure_power=0 "
+          "post_transport_modeled_stored_energy=5.65 maintenance_end_available=true "
+          "maintenance_end_algebraic_state_revision=72 "
+          "maintenance_end_snapshot_set_revision=13202971005992020410 "
+          "maintenance_end_mesh_topology_set_revision=1698995065020016636 "
+          "maintenance_end_cut_topology_set_revision=11216477510859210616 "
+          "maintenance_end_extension_map_revision=313 maintenance_end_modeled_energy_available=true "
+          "maintenance_end_gravitational_potential_power_available=true "
+          "maintenance_end_surface_wall_potential_power_available=false "
+          "maintenance_end_bulk_viscous_dissipation_available=false "
+          "maintenance_end_external_pressure_power_available=false maintenance_end_kinetic_energy=1.1 "
+          "maintenance_end_gravitational_energy=1.8 maintenance_end_gravitational_potential_power=-0.5 "
+          "maintenance_end_liquid_gas_surface_energy=3 maintenance_end_solid_liquid_wall_energy=-0.25 "
+          "maintenance_end_surface_wall_potential_power=0 maintenance_end_volume_constraint_potential_power=0 "
+          "maintenance_end_bulk_viscous_dissipation_rate=0 maintenance_end_external_pressure_power=0 "
+          "maintenance_end_modeled_stored_energy=5.65 physical_transport_endpoint_residual_available=true "
+          "physical_transport_endpoint_residual=0 numerical_maintenance_endpoint_residual_available=false "
+          "numerical_maintenance_endpoint_residual=0 complete_time_discrete_energy_identity=false",
+      "[INFO] LevelSetEnergyBalance: maintenance physical endpoint channels "
+          "diagnostic=level_set_maintenance_physical_endpoint_channels step=8 attempt=2 time=0.4 dt=0.05 "
+          "preceding_accepted_step=7 preceding_accepted_time=0.35 preceding_state_revision=61 "
+          "preceding_snapshot_set_revision=11761507760817227350 "
+          "preceding_mesh_topology_set_revision=6889057851802030900 "
+          "preceding_cut_topology_set_revision=2322528850215319983 "
+          "preceding_extension_map_revision_available=false preceding_extension_map_revision=0 "
+          "preceding_functional_count=3 preceding_surface_wall_energy=3.5 "
+          "post_transport_algebraic_state_revision=72 post_transport_snapshot_set_revision=13202971005992020410 "
+          "post_transport_mesh_topology_set_revision=1698995065020016636 "
+          "post_transport_cut_topology_set_revision=11216477510859210616 "
+          "post_transport_extension_map_revision=313 active_volume_owner_available=true "
+          "active_volume_owner_interface_marker=701 preceding_gravitational_energy_available=true "
+          "preceding_gravitational_energy=-0.125 surface_wall_energy_change_available=true "
+          "surface_wall_energy_change=-0.75 surface_transport_coupling_work_available=false "
+          "surface_transport_coupling_work=0 gravitational_energy_change_available=true "
+          "gravitational_energy_change=1.925 gravitational_transport_coupling_work_available=true "
+          "gravitational_transport_coupling_work=1.95 bulk_viscous_dissipation_rate_available=false "
+          "bulk_viscous_dissipation_rate=0 external_pressure_work_available=false external_pressure_work=0 "
+          "convection_work_available=false convection_work=0 pressure_continuity_work_available=false "
+          "pressure_continuity_work=0 nonconservative_body_force_work_available=false "
+          "nonconservative_body_force_work=0 weak_boundary_work_available=false weak_boundary_work=0 "
+          "vms_pspg_work_available=false vms_pspg_work=0 cut_stabilization_work_available=false "
+          "cut_stabilization_work=0 ghost_penalty_work_available=false ghost_penalty_work=0 "
+          "complete_energy_record_connected=false",
+      svmp::FE::test::kConsoleLineAtDefaultPrecision,
+  };
+  EXPECT_EQ(lines, expected_lines);
+#endif
 }
 
 TEST(ApplicationDriverLevelSetWorkflows,
