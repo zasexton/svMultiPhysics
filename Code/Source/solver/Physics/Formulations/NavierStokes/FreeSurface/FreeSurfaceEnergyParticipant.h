@@ -14,7 +14,7 @@
  *        run including
  *        the
  *        functional and residual-work declarations of the run, the
- *        backward-Euler residual-work stage of each candidate, the initial
+ *        endpoint residual-work stage of each candidate, the initial
  *        functional baseline, the accepted-step maintenance energy account
  *        and physical-endpoint channels, the accepted functional record and
  *        the complete energy ledger with its accepted and rejected records.
@@ -54,18 +54,21 @@ public:
     std::vector<svmp::FE::systems::ResidualWorkPairing>
         pairings{};
     FreeSurfaceResidualWorkChannels channels{};
+    /// The time level of the observed stage.
+    svmp::FE::systems::OperatorStageMeasurementMetadata time_level{};
   };
   /// Reads the free-surface functional, residual-work and exterior-boundary
   /// energy declarations and checks them on the active FE communicator
-  /// (collective); allocates the residual-work vector when backward-Euler
-  /// residual work is evaluated.
+  /// (collective); allocates the residual-work vector when residual work
+  /// is evaluated: when the run's integrator certifies endpoint work, at
+  /// temporal order one.
   explicit EnergyParticipant(const svmp::FE::timestepping::StepContext& context);
 
-  /// CandidateStage when backward-Euler residual work is evaluated.
+  /// CandidateStage when residual work is evaluated.
   [[nodiscard]] svmp::FE::timestepping::StepHook hooks() const noexcept override;
 
-  /// Assembles and stages the residual work of a converged backward-Euler
-  /// operator stage (collective).
+  /// Assembles and stages the residual work of a converged operator stage
+  /// whose time level certifies endpoint work (collective).
   void onCandidateStage(
       const svmp::FE::timestepping::CandidateStageObservation& observation)
       override;

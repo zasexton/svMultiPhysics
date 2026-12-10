@@ -13198,6 +13198,22 @@ makeClosedCompleteEnergyBoundary()
       };
 }
 
+/// The backward-Euler time level of the step from @p before to @p after, as
+/// the residual-work stage keeps it.
+svmp::FE::systems::OperatorStageMeasurementMetadata
+makeCompleteEnergyStageLevel(
+    const application::core::FreeSurfaceAcceptedEnergyGroup& before,
+    const application::core::FreeSurfaceAcceptedEnergyGroup& after)
+{
+  return svmp::FE::timestepping::test::issuedEndpointLevel(
+      svmp::FE::timestepping::SchemeKind::BackwardEuler,
+      {.step = after.accepted_step,
+       .attempt = 0u,
+       .start = before.accepted_time,
+       .end = after.accepted_time,
+       .dt = after.dt});
+}
+
 TEST(ApplicationDriverLevelSetWorkflows,
      CompleteEnergyCandidateMapsEveryAcceptedChannelAndCommits)
 {
@@ -13215,6 +13231,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           before,
           after,
           after.state_revision,
+          makeCompleteEnergyStageLevel(before, after),
           residual_work,
           residual_declarations,
           boundary,
@@ -13299,13 +13316,18 @@ TEST(ApplicationDriverLevelSetWorkflows,
   using StepReason = svmp::FE::timestepping::StepRejectReason;
   const auto before = makeCompleteEnergyEndpoint(false);
   const auto after = makeCompleteEnergyEndpoint(true);
+  // Attempt 1 of the ledger is attempt 0 of the time loop.
   auto rejected_metadata = application::core::
       buildUnstagedFreeSurfaceEnergyAttemptMetadata(
           71u,
-          5u,
           1u,
-          before.accepted_time,
-          after.dt,
+          svmp::FE::timestepping::test::issuedEndpointLevel(
+              svmp::FE::timestepping::SchemeKind::BackwardEuler,
+              {.step = 5u,
+               .attempt = 0u,
+               .start = before.accepted_time,
+               .end = before.accepted_time + after.dt,
+               .dt = after.dt}),
           before);
 
   EXPECT_EQ(rejected_metadata.step, 5u);
@@ -13376,6 +13398,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           before,
           after,
           after.state_revision,
+          makeCompleteEnergyStageLevel(before, after),
           makeCompleteEnergyResidualWork(),
           makeCompleteEnergyResidualDeclarations(),
           makeClosedCompleteEnergyBoundary(),
@@ -13396,6 +13419,90 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(accepted.metadata.step, 5u);
   EXPECT_EQ(accepted.metadata.attempt, 2u);
   EXPECT_TRUE(std::isfinite(accepted.accepted_balance_residual));
+}
+
+// The complete-energy ledger rows take the issued time level.  The staged
+// row of an accepted step carries the capability row and the stage fraction
+// of the residual-work stage's level, and keeps the times of the accepted
+// groups; with the level of an integrator that does not certify endpoint
+// work (DG0) the candidate is built and the ledger refuses to stage it.  The
+// unstaged row of a rejected attempt carries the step, the interval and the
+// capability row of the attempt's level, its end bit for bit (here not
+// start + dt in floating point).
+TEST(ApplicationDriverLevelSetWorkflows,
+     CompleteEnergyRowsTakeTheIssuedTimeLevel)
+{
+  namespace ts = svmp::FE::timestepping;
+  using ts::test::bits;
+  const auto before = makeCompleteEnergyEndpoint(false);
+  const auto after = makeCompleteEnergyEndpoint(true);
+  const auto build = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& level) {
+    return application::core::buildFixedTopologyOnePhaseEnergyCandidate(
+        71u, 1u, true, before, after, after.state_revision, level,
+        makeCompleteEnergyResidualWork(),
+        makeCompleteEnergyResidualDeclarations(),
+        makeClosedCompleteEnergyBoundary(), true, false, true, false);
+  };
+  const auto level = makeCompleteEnergyStageLevel(before, after);
+  const auto staged = build(level);
+  ASSERT_TRUE(staged.candidate.has_value());
+  const auto& row = staged.candidate->metadata;
+  EXPECT_EQ(row.stage_capabilities, level.capabilities);
+  EXPECT_EQ(bits(row.physical_evaluation_stage_fraction),
+            bits(level.stage_fraction));
+  EXPECT_EQ(bits(row.time_before), bits(before.accepted_time));
+  EXPECT_EQ(bits(row.time_after), bits(after.accepted_time));
+  EXPECT_EQ(bits(row.dt), bits(after.dt));
+  EXPECT_EQ(bits(row.physical_evaluation_time), bits(after.accepted_time));
+  {
+    svmp::FE::systems::EnergyBalanceLedger ledger(
+        application::core::freeSurfaceEnergyBalanceCatalogue());
+    ledger.beginAttempt(row);
+    EXPECT_NO_THROW(ledger.stageBalance(staged.candidate->values,
+                                        staged.candidate->sources,
+                                        staged.candidate->inputs));
+  }
+
+  const auto observed_only = ts::test::issuedEndpointLevel(
+      ts::SchemeKind::DG0,
+      {.step = after.accepted_step, .attempt = 0u,
+       .start = before.accepted_time, .end = after.accepted_time,
+       .dt = after.dt});
+  const auto refused = build(observed_only);
+  ASSERT_TRUE(refused.candidate.has_value());
+  EXPECT_EQ(refused.candidate->metadata.stage_capabilities,
+            observed_only.capabilities);
+  {
+    svmp::FE::systems::EnergyBalanceLedger ledger(
+        application::core::freeSurfaceEnergyBalanceCatalogue());
+    ledger.beginAttempt(refused.candidate->metadata);
+    EXPECT_THROW(ledger.stageBalance(refused.candidate->values,
+                                     refused.candidate->sources,
+                                     refused.candidate->inputs),
+                 std::invalid_argument);
+  }
+
+  auto start = before;
+  start.accepted_time = 0.05;
+  const double dt = 0.125;
+  const double end = std::nextafter(start.accepted_time + dt, 1.0);
+  ASSERT_NE(end, start.accepted_time + dt);
+  ASSERT_EQ(end - start.accepted_time, dt);
+  const auto attempt_level = ts::test::issuedEndpointLevel(
+      ts::SchemeKind::BackwardEuler,
+      {.step = 5u, .attempt = 1u, .start = start.accepted_time, .end = end,
+       .dt = dt});
+  const auto unstaged =
+      application::core::buildUnstagedFreeSurfaceEnergyAttemptMetadata(
+          72u, 2u, attempt_level, start);
+  EXPECT_EQ(unstaged.step, 5u);
+  EXPECT_EQ(unstaged.attempt, 2u);
+  EXPECT_EQ(bits(unstaged.time_before), bits(start.accepted_time));
+  EXPECT_EQ(bits(unstaged.time_after), bits(end));
+  EXPECT_EQ(bits(unstaged.dt), bits(dt));
+  EXPECT_EQ(unstaged.stage_capabilities, attempt_level.capabilities);
+  EXPECT_TRUE(std::isnan(unstaged.physical_evaluation_time));
+  EXPECT_TRUE(std::isnan(unstaged.physical_evaluation_stage_fraction));
 }
 
 TEST(ApplicationDriverLevelSetWorkflows,
@@ -13426,6 +13533,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           before,
           after,
           after.state_revision,
+          makeCompleteEnergyStageLevel(before, after),
           residual_work,
           residual_declarations,
           boundary,
@@ -14492,7 +14600,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
 // The energy participant stages residual work only on a ready level that
 // certifies endpoint work.  The backward-Euler level of the attempt is
-// staged with its time and step.  Every observation below is refused with
+// staged with its time and step, and the stage keeps the level.  Every observation below is refused with
 // the readiness text before any assembly: the levels of other integrators
 // (DG0, generalized-alpha, BDF2), a backward-Euler row carrying integrator
 // parameters (at alpha_f = 1, so its stage time is the endpoint), temporal
@@ -14633,15 +14741,17 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(staged.attempt_index, 0);
   EXPECT_EQ(staged.time, attempt.end);
   EXPECT_EQ(staged.dt, attempt.dt);
+  EXPECT_EQ(staged.time_level, ready.time_level);
   EXPECT_EQ(stage(ready), not_ready) << "second stage of the attempt";
   energy.discardCandidate();
 #endif
 }
 
 // The energy participant records an attempt rejected before its balance is
-// staged with the attempt's step and interval: step 1, attempt 1 of the
-// ledger, from the accepted time to the history's attempt end.  A run whose
-// integrator does not certify endpoint work (DG0) records none.
+// staged with the attempt's step and interval and the run's capability row:
+// step 1, attempt 1 of the ledger, from the accepted time to the history's
+// attempt end.  A run whose integrator does not certify endpoint work (DG0)
+// records none.
 TEST(ApplicationDriverLevelSetWorkflows,
      EnergyParticipantRecordsARejectedAttemptOverTheAttemptInterval)
 {
@@ -14672,6 +14782,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
     EXPECT_EQ(bits(row.time_before), bits(h.time()));
     EXPECT_EQ(bits(row.time_after), bits(h.attemptEndTime()));
     EXPECT_EQ(bits(row.dt), bits(h.dt()));
+    EXPECT_EQ(row.stage_capabilities,
+              ts::operatorStageCapabilities(
+                  ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)));
   }
 #endif
 }

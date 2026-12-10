@@ -171,8 +171,11 @@ bool topologyChanged(const EnergyBalanceAttemptMetadata& metadata) noexcept
                metadata.cut_topology_set_revision_after;
 }
 
-void requireStageableBackwardEulerEndpoint(const std::string& subject,
-                                           const EnergyBalanceAttemptMetadata& metadata)
+// A balance is staged only for an attempt whose capability row certifies
+// endpoint work, evaluated at the accepted endpoint: time_after and stage
+// fraction one.
+void requireStageableEndpointBalance(const std::string& subject,
+                                     const EnergyBalanceAttemptMetadata& metadata)
 {
     if (!endpointMetadataComplete(metadata)) {
         throw std::invalid_argument(
@@ -183,7 +186,7 @@ void requireStageableBackwardEulerEndpoint(const std::string& subject,
         throw std::invalid_argument("A " + subject +
                                     " balance cannot be staged across a mesh or cut topology change.");
     }
-    if (metadata.temporal_scheme != EnergyBalanceTemporalScheme::BackwardEuler ||
+    if (!metadata.stage_capabilities.endpoint_work_eligible ||
         !finite(metadata.physical_evaluation_time) ||
         !finite(metadata.physical_evaluation_stage_fraction) ||
         metadata.physical_evaluation_time != metadata.time_after ||
@@ -639,7 +642,7 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
     if (trial_balance_.has_value()) {
         throw std::logic_error("A " + subject + " attempt accepts exactly one complete balance.");
     }
-    requireStageableBackwardEulerEndpoint(subject, *active_attempt_);
+    requireStageableEndpointBalance(subject, *active_attempt_);
 
     const auto stored_count = catalogue_.count(EnergyChannelKind::Stored);
     bool sizes_match = values.stored_before.size() == stored_count &&

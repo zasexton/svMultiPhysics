@@ -33,12 +33,12 @@ using svmp::FE::systems::EnergyBalanceAttemptMetadata;
 using svmp::FE::systems::EnergyBalanceCatalogue;
 using svmp::FE::systems::EnergyBalanceInput;
 using svmp::FE::systems::EnergyBalanceRejectionReason;
-using svmp::FE::systems::EnergyBalanceTemporalScheme;
 using svmp::FE::systems::EnergyChannelApplicability;
 using svmp::FE::systems::EnergyChannelDeclaration;
 using svmp::FE::systems::EnergyChannelIdentity;
 using svmp::FE::systems::EnergyChannelKind;
 using svmp::FE::systems::EnergyChannelSource;
+using svmp::FE::systems::OperatorStageMeasurementMetadata;
 
 const EnergyBalanceCatalogue& freeSurfaceEnergyBalanceCatalogue()
 {
@@ -515,6 +515,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     const FreeSurfaceAcceptedEnergyGroup& before,
     const FreeSurfaceAcceptedEnergyGroup& after,
     std::uint64_t residual_work_state_revision,
+    const OperatorStageMeasurementMetadata& residual_work_level,
     const FreeSurfaceResidualWorkChannels& residual_work,
     std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkDeclaration>
         residual_declarations,
@@ -720,10 +721,10 @@ buildFixedTopologyOnePhaseEnergyCandidate(
       .time_before = before.accepted_time,
       .time_after = after.accepted_time,
       .dt = after.dt,
-      .temporal_scheme =
-          EnergyBalanceTemporalScheme::BackwardEuler,
+      .stage_capabilities = residual_work_level.capabilities,
       .physical_evaluation_time = after.accepted_time,
-      .physical_evaluation_stage_fraction = 1.0,
+      .physical_evaluation_stage_fraction =
+          residual_work_level.stage_fraction,
       .algebraic_state_revision_before =
           before.state_revision,
       .physical_endpoint_algebraic_state_revision =
@@ -952,22 +953,14 @@ buildFixedTopologyOnePhaseEnergyCandidate(
 
 EnergyBalanceAttemptMetadata
 buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-    std::uint64_t transaction_id,
-    std::uint64_t prospective_step,
-    std::uint64_t attempt,
-    double time_before,
-    double dt,
+    std::uint64_t transaction_id, std::uint64_t attempt,
+    const OperatorStageMeasurementMetadata& level,
     const FreeSurfaceAcceptedEnergyGroup& before)
 {
-  return buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-      transaction_id, prospective_step, attempt, time_before, dt, before, time_before + dt);
-}
-
-EnergyBalanceAttemptMetadata
-buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-    std::uint64_t transaction_id, std::uint64_t prospective_step, std::uint64_t attempt,
-    double time_before, double dt, const FreeSurfaceAcceptedEnergyGroup& before, double time_after)
-{
+  const std::uint64_t prospective_step = level.prospective_accepted_step;
+  const double time_before = level.step_start_time;
+  const double dt = level.dt;
+  const double time_after = level.step_end_time;
   const double time_scale = std::max(
       {1.0, std::abs(time_before), std::abs(before.accepted_time)});
   const double time_tolerance =
@@ -1002,8 +995,7 @@ buildUnstagedFreeSurfaceEnergyAttemptMetadata(
       .time_before = time_before,
       .time_after = time_after,
       .dt = dt,
-      .temporal_scheme =
-          EnergyBalanceTemporalScheme::BackwardEuler,
+      .stage_capabilities = level.capabilities,
       .algebraic_state_revision_before = before.state_revision,
       .snapshot_set_revision_before = before.snapshot_set_revision,
       .mesh_topology_set_revision_before =

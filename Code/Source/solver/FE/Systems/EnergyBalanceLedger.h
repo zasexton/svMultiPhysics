@@ -28,6 +28,8 @@
  * theorem.
  */
 
+#include "Systems/OperatorStageMetadata.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -212,18 +214,6 @@ enum class EnergyBalanceRejectionReason : std::uint8_t {
 [[nodiscard]] const char* energyBalanceRejectionReasonName(
     EnergyBalanceRejectionReason reason) noexcept;
 
-/**
- * Time-integration identity carried by an attempt.
- *
- * GeneralizedAlpha is an explicit provenance value, not a supported ledger
- * scheme: the ledger stages only BackwardEuler endpoint balances.
- */
-enum class EnergyBalanceTemporalScheme : std::uint8_t {
-    Unspecified,
-    BackwardEuler,
-    GeneralizedAlpha
-};
-
 struct EnergyBalanceAttemptMetadata {
     std::uint64_t transaction_id{0};
     std::uint64_t step{0};
@@ -231,7 +221,10 @@ struct EnergyBalanceAttemptMetadata {
     double time_before{std::numeric_limits<double>::quiet_NaN()};
     double time_after{std::numeric_limits<double>::quiet_NaN()};
     double dt{std::numeric_limits<double>::quiet_NaN()};
-    EnergyBalanceTemporalScheme temporal_scheme{EnergyBalanceTemporalScheme::Unspecified};
+    // What the integrator that issued the attempt's time level certifies
+    // (all false when unknown); a balance is staged only on a row that
+    // certifies endpoint work.
+    OperatorStageCapabilities stage_capabilities{};
     // May remain unavailable only for an unstaged rejected attempt.
     double physical_evaluation_time{std::numeric_limits<double>::quiet_NaN()};
     // One is the accepted endpoint; other stages are not supported here.
@@ -327,8 +320,8 @@ struct EnergyBalanceAttempt {
 };
 
 /**
- * @brief Transactional ledger of a fixed-topology backward-Euler energy
- *        balance over the channels of a catalogue.
+ * @brief Transactional ledger of a fixed-topology endpoint energy balance
+ *        over the channels of a catalogue.
  *
  * Every channel must be supplied explicitly (or evaluated from its declared
  * identity), including exact zeros, with exactly one nonempty owner name and
@@ -336,9 +329,10 @@ struct EnergyBalanceAttempt {
  * exact-zero values.  Every attempt distinguishes the preceding
  * post-maintenance accepted endpoint, the physical pre-maintenance endpoint
  * and the resulting post-maintenance accepted endpoint.  Physical rates and
- * works are evaluated at the middle state; a staged record must identify it
- * as the backward-Euler accepted endpoint at time_after and stage fraction
- * one (generalized-alpha and non-endpoint data fail closed).  Consecutive
+ * works are evaluated at the middle state; a staged record must carry a
+ * capability row that certifies endpoint work and identify the middle state
+ * as the accepted endpoint at time_after and stage fraction one (any other
+ * row and non-endpoint data fail closed).  Consecutive
  * accepted records form one exact provenance chain from the final state of
  * one attempt to the initial state of the next: time, algebraic state,
  * snapshot, topology, extension map and stored values must all agree.

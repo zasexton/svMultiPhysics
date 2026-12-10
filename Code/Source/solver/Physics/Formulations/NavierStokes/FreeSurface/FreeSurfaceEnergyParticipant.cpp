@@ -15,6 +15,7 @@
 #include "FE/Systems/SystemState.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
 #include "FE/TimeStepping/StepController.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 
 #include <algorithm>
@@ -225,8 +226,7 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
   }
   evaluate_free_surface_residual_work =
       maximum_residual_work_declaration_count != 0u &&
-      opts.scheme ==
-          svmp::FE::timestepping::SchemeKind::BackwardEuler &&
+      transient_scheme.stage_capabilities.endpoint_work_eligible &&
       sim.fe_system->temporalOrder() == 1;
   complete_free_surface_energy_connector_available =
       has_free_surface_functional &&
@@ -272,20 +272,19 @@ void EnergyParticipant::onCandidateStage(
     catch (...) { failure = std::current_exception(); }
     requireCollectivePhasePreparation(failure, active_comm, "create material stage residual vector");
   }
+  // The level certifies endpoint work and is the endpoint of a nonempty
+  // step; the observation holds the state and its stage stamp.
+  const auto& level = observation.time_level;
   const bool local_stage_ready =
-      observation.scheme ==
-          svmp::FE::timestepping::SchemeKind::BackwardEuler &&
-      observation.temporal_order == 1 &&
-      observation.step_index > 0 &&
-      observation.attempt_index >= 0 &&
-      std::isfinite(observation.state_time) &&
-      std::isfinite(observation.dt) &&
-      observation.dt > 0.0 &&
-      observation.state_time == observation.step_end_time &&
-      !observation.generalized_alpha.has_value() &&
-      observation.state_vector != nullptr &&
-      observation.state_vector->size() == expected_size &&
-      observation.mesh_revision.has_value() &&
+      level.capabilities.endpoint_work_eligible &&
+      level.temporal_order == 1 &&
+      std::isfinite(level.state_time) &&
+      std::isfinite(level.dt) &&
+      level.dt > 0.0 &&
+      level.state_time == level.step_end_time &&
+      level.integrator_parameters.empty() &&
+      svmp::FE::timestepping::candidateStageStateReady(
+          observation, expected_size) &&
       dynamicContactStageMeshRevisionMatches(
           *observation.mesh_revision,
           sim.fe_system->meshAccess()) &&
@@ -306,9 +305,9 @@ void EnergyParticipant::onCandidateStage(
 
   auto& history = *sim.time_history;
   svmp::FE::systems::SystemStateView stage_state;
-  stage_state.time = observation.state_time;
-  stage_state.dt = observation.dt;
-  stage_state.effective_dt = observation.dt;
+  stage_state.time = level.state_time;
+  stage_state.dt = level.dt;
+  stage_state.effective_dt = level.dt;
   stage_state.dt_prev = history.dtPrev();
   stage_state.u = observation.state_vector->localSpan();
   stage_state.u_prev = history.uPrevSpan();
@@ -442,18 +441,19 @@ void EnergyParticipant::onCandidateStage(
         "[svMultiPhysics::Application] Free-surface residual work was not evaluated on the live converged candidate state.");
   }
   auto channels = evaluateFreeSurfaceResidualWorkChannels(
-          pairings, observation.dt);
+          pairings, level.dt);
   pending_free_surface_residual_work_stage.emplace(
       FreeSurfaceResidualWorkStage{
           .step = static_cast<std::uint64_t>(
               observation.step_index),
           .attempt_index = observation.attempt_index,
-          .time = observation.state_time,
-          .dt = observation.dt,
+          .time = level.state_time,
+          .dt = level.dt,
           .algebraic_state_revision =
               candidate_state_revision,
           .pairings = std::move(pairings),
           .channels = std::move(channels),
+          .time_level = level,
       });
   const auto& staged =
       *pending_free_surface_residual_work_stage;
@@ -520,8 +520,7 @@ void EnergyParticipant::recordInitialBaseline(
         static_cast<svmp::FE::Real>(h.time()),
         std::span<const svmp::FE::Real>(
             initial_solution.data(), initial_solution.size()),
-        transient_scheme.scheme ==
-            svmp::FE::timestepping::SchemeKind::BackwardEuler,
+        transient_scheme.stage_capabilities.endpoint_work_eligible,
         current_velocity_extension_revision());
     initial_free_surface_functional_baseline_recorded = true;
   }
@@ -920,8 +919,7 @@ void EnergyParticipant::publishAcceptedEnergy(
             h.u(), active_comm);
     std::vector<svmp::FE::Real>
         backward_euler_previous_solution;
-    if (transient_scheme.scheme ==
-        svmp::FE::timestepping::SchemeKind::BackwardEuler) {
+    if (transient_scheme.stage_capabilities.endpoint_work_eligible) {
       if (h.historyDepth() < 2) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Backward-Euler free-surface kinetic work requires two accepted-history slots.");
@@ -1314,12 +1312,16 @@ void EnergyParticipant::publishAcceptedEnergy(
 
       FreeSurfaceResidualWorkChannels residual_work;
       std::uint64_t residual_work_state_revision = 0u;
+      svmp::FE::systems::OperatorStageMeasurementMetadata
+          residual_work_level;
       if (pending_free_surface_residual_work_stage.has_value()) {
         residual_work =
             pending_free_surface_residual_work_stage->channels;
         residual_work_state_revision =
             pending_free_surface_residual_work_stage
                 ->algebraic_state_revision;
+        residual_work_level =
+            pending_free_surface_residual_work_stage->time_level;
       }
       const bool numerical_maintenance_absent =
           !pending_accepted_step_maintenance_energy_account
@@ -1335,6 +1337,7 @@ void EnergyParticipant::publishAcceptedEnergy(
               before_energy,
               after_energy,
               residual_work_state_revision,
+              residual_work_level,
               residual_work,
               free_surface_residual_work_declarations,
               free_surface_boundary_energy_declaration,
@@ -1565,15 +1568,21 @@ void EnergyParticipant::recordRejectedAttempt(
     }
     const auto ledger_reason =
         freeSurfaceEnergyRejectionReasonForStepReject(reason);
+    // The time level of the rejected attempt; the time loop numbers the
+    // attempts of a step from zero, the ledger from one.
+    const auto attempt_level =
+        svmp::FE::timestepping::endpointTimeLevel(
+            transient_scheme.stage_capabilities,
+            transient_scheme.stage_record_name,
+            sim.fe_system->temporalOrder(),
+            h,
+            static_cast<int>(free_surface_energy_attempt - 1u));
     auto metadata =
         buildUnstagedFreeSurfaceEnergyAttemptMetadata(
             free_surface_energy_transaction_sequence + 1u,
-            accepted_step + 1u,
             free_surface_energy_attempt,
-            h.time(),
-            h.dt(),
-            before,
-            h.attemptEndTime());
+            attempt_level,
+            before);
     const auto transaction_id = metadata.transaction_id;
     free_surface_energy_ledger.beginAttempt(
         std::move(metadata));

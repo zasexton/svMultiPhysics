@@ -33,6 +33,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/OperatorStageMetadata.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
 #include "FE/TimeStepping/StepController.h"
 
@@ -194,6 +195,12 @@ struct FreeSurfaceAggregationEnergyClassification {
 FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
     std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalHistoryRecord> records);
 
+/**
+ * The complete record of the accepted step from @p before to @p after, or
+ * its missing requirements.  The ledger row takes its capability row and
+ * stage fraction from @p residual_work_level, the time level of the
+ * residual-work stage, and its times from the accepted groups.
+ */
 FreeSurfaceCompleteEnergyBuildResult
 buildFixedTopologyOnePhaseEnergyCandidate(
     std::uint64_t transaction_id,
@@ -202,6 +209,8 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     const FreeSurfaceAcceptedEnergyGroup& before,
     const FreeSurfaceAcceptedEnergyGroup& after,
     std::uint64_t residual_work_state_revision,
+    const svmp::FE::systems::OperatorStageMeasurementMetadata&
+        residual_work_level,
     const FreeSurfaceResidualWorkChannels& residual_work,
     std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkDeclaration>
         residual_declarations,
@@ -212,19 +221,17 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     bool aggregation_neutral,
     bool aggregation_rootless);
 
+/**
+ * The ledger row of attempt @p attempt (the ledger's numbering, from one)
+ * rejected before a balance is staged: its step, interval and capability
+ * row are those of @p level, the time level of the attempt, which starts at
+ * the accepted endpoint @p before.
+ */
 svmp::FE::systems::EnergyBalanceAttemptMetadata
 buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-    std::uint64_t transaction_id,
-    std::uint64_t prospective_step,
-    std::uint64_t attempt,
-    double time_before,
-    double dt,
+    std::uint64_t transaction_id, std::uint64_t attempt,
+    const svmp::FE::systems::OperatorStageMeasurementMetadata& level,
     const FreeSurfaceAcceptedEnergyGroup& before);
-
-svmp::FE::systems::EnergyBalanceAttemptMetadata
-buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-    std::uint64_t transaction_id, std::uint64_t prospective_step, std::uint64_t attempt,
-    double time_before, double dt, const FreeSurfaceAcceptedEnergyGroup& before, double time_after);
 
 svmp::FE::systems::EnergyBalanceRejectionReason
 freeSurfaceEnergyRejectionReasonForStepReject(

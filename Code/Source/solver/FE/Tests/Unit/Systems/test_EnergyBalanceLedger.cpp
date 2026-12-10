@@ -6,6 +6,7 @@
  */
 
 #include "Systems/EnergyBalanceLedger.h"
+#include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #include <gtest/gtest.h>
 
@@ -22,13 +23,13 @@
 namespace {
 
 namespace systems = svmp::FE::systems;
+namespace ts = svmp::FE::timestepping;
 using systems::EnergyBalanceAttemptMetadata;
 using systems::EnergyBalanceCatalogue;
 using systems::EnergyBalanceInput;
 using systems::EnergyBalanceLedger;
 using systems::EnergyBalanceRejectionReason;
 using systems::EnergyBalanceSources;
-using systems::EnergyBalanceTemporalScheme;
 using systems::EnergyBalanceValues;
 using systems::EnergyChannelApplicability;
 using systems::EnergyChannelDeclaration;
@@ -80,7 +81,7 @@ EnergyBalanceAttemptMetadata metadata(std::uint64_t transaction_id,
         .time_before = time_before,
         .time_after = time_before + 0.25,
         .dt = 0.25,
-        .temporal_scheme = EnergyBalanceTemporalScheme::BackwardEuler,
+        .stage_capabilities = ts::operatorStageCapabilities(ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)),
         .physical_evaluation_time = time_before + 0.25,
         .physical_evaluation_stage_fraction = 1.0,
         .algebraic_state_revision_before = revision + 1u,
@@ -165,9 +166,11 @@ TEST(EnergyBalanceLedger, EvaluatesDeclaredIdentitiesAndSumsEachKindInDeclaratio
 }
 
 // A balance is staged only at the endpoint evaluation of the attempt: the
-// endpoint row with evaluation time time_after and stage fraction one is
-// staged; every other row, a stage fraction other than one, an evaluation
-// time other than time_after, and NaN in either are refused with one text.
+// row of an integrator that certifies endpoint work (backward Euler), with
+// evaluation time time_after and stage fraction one, is staged; the row of
+// every other integrator and the row without capabilities, a stage fraction
+// other than one, an evaluation time other than time_after, and NaN in
+// either are refused with one text.
 TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
 {
     const auto stage = [](const EnergyBalanceAttemptMetadata& attempt) {
@@ -186,10 +189,19 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
     EXPECT_EQ(stage(metadata(1u)), "staged");
 
     std::vector<std::pair<std::string, EnergyBalanceAttemptMetadata>> rows;
-    for (const auto scheme : {EnergyBalanceTemporalScheme::Unspecified, EnergyBalanceTemporalScheme::GeneralizedAlpha}) {
+    {
         auto row = metadata(1u);
-        row.temporal_scheme = scheme;
-        rows.emplace_back("row " + std::to_string(static_cast<int>(scheme)), row);
+        row.stage_capabilities = {};
+        rows.emplace_back("no capabilities", row);
+    }
+    for (const auto scheme :
+         {ts::SchemeKind::BDF2, ts::SchemeKind::ThetaMethod, ts::SchemeKind::TRBDF2, ts::SchemeKind::GeneralizedAlpha,
+          ts::SchemeKind::Newmark, ts::SchemeKind::VSVO_BDF, ts::SchemeKind::DG0, ts::SchemeKind::DG1,
+          ts::SchemeKind::DG, ts::SchemeKind::CG1, ts::SchemeKind::CG2, ts::SchemeKind::CG}) {
+        auto row = metadata(1u);
+        const auto options = ts::test::schemeOptions(scheme);
+        row.stage_capabilities = ts::operatorStageCapabilities(options);
+        rows.emplace_back(std::string(ts::operatorStageRecordName(options)), row);
     }
     for (const double fraction : {0.5, std::nextafter(1.0, 0.0), kNaN}) {
         auto row = metadata(1u);

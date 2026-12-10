@@ -12,6 +12,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
 #include "FE/Core/FEConfig.h"
 #include "FE/Core/Types.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 #include "FE/Basis/BasisFunction.h"
@@ -999,15 +1000,20 @@ energyReasonName(svmp::FE::systems::EnergyBalanceRejectionReason reason) {
   throw std::runtime_error("unknown energy rejection reason");
 }
 
+// The label of a ledger row's capabilities: the rows of a backward-Euler
+// and a generalized-alpha run, and the row without capabilities.
 inline const char *
-energySchemeName(svmp::FE::systems::EnergyBalanceTemporalScheme scheme) {
-  using T = svmp::FE::systems::EnergyBalanceTemporalScheme;
-  switch (scheme) {
-  case T::Unspecified:
+energySchemeName(const svmp::FE::systems::OperatorStageCapabilities &row) {
+  namespace ts = svmp::FE::timestepping;
+  if (row == svmp::FE::systems::OperatorStageCapabilities{}) {
     return "unspecified";
-  case T::BackwardEuler:
+  }
+  if (row == ts::operatorStageCapabilities(
+                 ts::test::schemeOptions(ts::SchemeKind::BackwardEuler))) {
     return "backward_euler";
-  case T::GeneralizedAlpha:
+  }
+  if (row == ts::operatorStageCapabilities(ts::test::schemeOptions(
+                 ts::SchemeKind::GeneralizedAlpha))) {
     return "generalized_alpha_unsupported";
   }
   throw std::runtime_error("unknown energy temporal scheme");
@@ -1115,7 +1121,7 @@ energyAttemptJson(const svmp::FE::systems::EnergyBalanceAttempt &attempt) {
             jsonObservedReal(metadata.time_after, "unstaged metadata")},
            {"dt", jsonObservedReal(metadata.dt, "unstaged metadata")},
            {"temporal_scheme",
-            jsonString(energySchemeName(metadata.temporal_scheme))},
+            jsonString(energySchemeName(metadata.stage_capabilities))},
            {"physical_evaluation_time",
             jsonObservedReal(metadata.physical_evaluation_time,
                              "unstaged rejection")},
