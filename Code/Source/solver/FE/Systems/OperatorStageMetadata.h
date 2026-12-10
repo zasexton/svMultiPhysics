@@ -11,8 +11,8 @@
 /**
  * @file OperatorStageMetadata.h
  * @brief Metadata of an accepted-step measurement taken at a converged
- *        operator stage: scheme, stage times, generalized-alpha parameters
- *        and the mesh geometry stamp the stage was evaluated on.  It is the
+ *        operator stage: the integrator's record name, the stage times and
+ *        the mesh geometry stamp the stage was evaluated on.  It is the
  *        time level the integrator issues for each attempt: stage and rate
  *        fractions, rate-stencil time, the operator's rate stencil, the
  *        integrator's capability answers and its named parameters.
@@ -104,13 +104,13 @@ struct OperatorStageCapabilities {
 /**
  * @brief Time-integrator-neutral provenance for a prospective accepted stage.
  *
- * `state_time` is the operator time. For first-order generalized-alpha,
- * `rate_time` records the alpha_m coordinate of the interpolated algorithmic rate.
+ * `state_time` is the operator time and `rate_time` the time at which the
+ * operator sampled its rate (step_start_time + rate_fraction dt).
  * `derivative_fields` states which entries of the supplied exact-rate vector
  * are meaningful time derivatives.
  */
 struct OperatorStageMeasurementMetadata {
-    /** V1 identity: BackwardEuler, DG0, or GeneralizedAlphaFirstOrder. */
+    /** The issuing integrator's record name, the V1 record identity. */
     std::string scheme_name{};
     int temporal_order{0};
     std::uint64_t prospective_accepted_step{0};

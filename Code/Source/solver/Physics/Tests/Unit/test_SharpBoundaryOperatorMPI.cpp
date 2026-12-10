@@ -30,6 +30,8 @@
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/MeshNormalConstraintStageMeasurements.h"
 #include "FE/Systems/TimeIntegrator.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "Interfaces/GeneratedInterfaceBoundaryIntersectionDomain.h"
 #include "Interfaces/LevelSetInterfaceBuilder.h"
@@ -3703,21 +3705,20 @@ public:
         std::uint64_t state_revision,
         std::uint64_t rate_revision) const
     {
-        return FE::systems::OperatorStageMeasurementMetadata{
-            .scheme_name = "BackwardEuler",
-            .temporal_order = 1,
-            .prospective_accepted_step = 7u,
-            .prospective_attempt = 0u,
-            .step_start_time = FE::Real{0.30},
-            .step_end_time = FE::Real{0.35},
-            .state_time = FE::Real{0.35},
-            .rate_time = FE::Real{0.35},
-            .dt = FE::Real{0.05},
-            .expected_stage_geometry = stageGeometry(),
-            .state_revision = state_revision,
-            .rate_revision = rate_revision,
-            .derivative_fields = {displacement_},
-        };
+        // The backward-Euler level of step 7 from t = 0.30 to 0.35, with the
+        // stage stamp, revisions and derivative fields a participant certifies.
+        namespace ts = FE::timestepping;
+        const auto backward_euler =
+            ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+        auto level = ts::endpointTimeLevel(
+            ts::operatorStageCapabilities(backward_euler),
+            ts::operatorStageRecordName(backward_euler), 1, 7u, 0u,
+            FE::Real{0.30}, FE::Real{0.35}, FE::Real{0.05});
+        level.expected_stage_geometry = stageGeometry();
+        level.state_revision = state_revision;
+        level.rate_revision = rate_revision;
+        level.derivative_fields = {displacement_};
+        return level;
     }
 
     [[nodiscard]] FE::systems::OperatorStageGeometryMetadata

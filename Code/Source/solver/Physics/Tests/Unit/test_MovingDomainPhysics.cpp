@@ -46,10 +46,13 @@
 #include "FE/Systems/FieldBinding.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/SystemManifest.h"
+#include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/Systems/MeshNormalConstraintStageMeasurements.h"
 #include "FE/Systems/TimeIntegrator.h"
 #include "FE/Tests/Unit/Forms/FormsTestHelpers.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "FE/TimeStepping/MeshNormalStageParticipant.h"
+#include "FE/TimeStepping/StepIntegration.h"
 
 #include <algorithm>
 #include <array>
@@ -13845,7 +13848,8 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
                               FE::timestepping::SchemeKind::GeneralizedAlpha}) {
         FE::timestepping::MeshNormalStageContext context;
         context.system = &system;
-        context.scheme = scheme;
+        context.stage_capabilities = FE::timestepping::operatorStageCapabilities(
+            FE::timestepping::test::schemeOptions(scheme));
         const FE::timestepping::MeshNormalStageParticipant participant(context);
         EXPECT_TRUE(participant.evaluate_fitted_ale_operator_stage);
         EXPECT_EQ(participant.hooks(), FE::timestepping::StepHook::CandidateStage);
@@ -13854,7 +13858,8 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
                               FE::timestepping::SchemeKind::ThetaMethod}) {
         FE::timestepping::MeshNormalStageContext context;
         context.system = &system;
-        context.scheme = scheme;
+        context.stage_capabilities = FE::timestepping::operatorStageCapabilities(
+            FE::timestepping::test::schemeOptions(scheme));
         context.scheme_name = "unobserved";
         try {
             const FE::timestepping::MeshNormalStageParticipant participant(context);
@@ -13869,33 +13874,24 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
         }
     }
 
-    const FE::systems::OperatorStageGeometryMetadata stage_geometry{
-        .geometry_revision = mesh->geometryRevision(),
-        .topology_revision = mesh->topologyRevision(),
-        .ownership_revision = mesh->ownershipRevision(),
-        .numbering_revision = mesh->numberingRevision(),
-        .field_layout_revision = mesh->fieldLayoutRevision(),
-        .label_revision = mesh->labelRevision(),
-        .active_configuration_epoch =
-            mesh->activeConfigurationEpoch(),
-        .coordinate_configuration_key =
-            mesh->coordinateConfigurationKey(),
-    };
-    const FE::systems::OperatorStageMeasurementMetadata stage_metadata{
-        .scheme_name = "BackwardEuler",
-        .temporal_order = 1,
-        .prospective_accepted_step = 7u,
-        .prospective_attempt = 0u,
-        .step_start_time = FE::Real{0.30},
-        .step_end_time = FE::Real{0.35},
-        .state_time = FE::Real{0.35},
-        .rate_time = FE::Real{0.35},
-        .dt = FE::Real{0.05},
-        .expected_stage_geometry = stage_geometry,
-        .state_revision = 17u,
-        .rate_revision = 18u,
-        .derivative_fields = {displacement},
-    };
+    const auto stage_geometry =
+        FE::systems::record_support::captureOperatorStageGeometry(*mesh);
+    // The backward-Euler level of step 7 from t = 0.30 to 0.35, with the
+    // stage stamp, revisions and derivative fields a participant certifies.
+    const auto stage_metadata = [&] {
+        namespace ts = FE::timestepping;
+        const auto backward_euler =
+            ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+        auto level = ts::endpointTimeLevel(
+            ts::operatorStageCapabilities(backward_euler),
+            ts::operatorStageRecordName(backward_euler), 1, 7u, 0u,
+            FE::Real{0.30}, FE::Real{0.35}, FE::Real{0.05});
+        level.expected_stage_geometry = stage_geometry;
+        level.state_revision = 17u;
+        level.rate_revision = 18u;
+        level.derivative_fields = {displacement};
+        return level;
+    }();
     ASSERT_NO_THROW(
         meshNormalConstraintStageMeasurements(system).stageFittedALENormalOperatorStageMeasurements(
             state, stage_metadata));

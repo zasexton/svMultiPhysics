@@ -428,7 +428,8 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoH
     TwoVectorFields f;
     MeshNormalStageContext context;
     context.system = &f.system;
-    context.scheme = SchemeKind::BackwardEuler;
+    context.stage_capabilities = svmp::FE::timestepping::operatorStageCapabilities(
+        svmp::FE::timestepping::test::schemeOptions(SchemeKind::BackwardEuler));
     context.scheme_name = "BackwardEuler";
     int fingerprints = 0;
     context.state_fingerprint = [&](const svmp::FE::backends::GenericVector&) {
@@ -444,7 +445,8 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoH
     EXPECT_EQ(fingerprints, 0);
 
     // Without measurements an unsupported scheme is not an error.
-    context.scheme = SchemeKind::BDF2;
+    context.stage_capabilities = svmp::FE::timestepping::operatorStageCapabilities(
+        svmp::FE::timestepping::test::schemeOptions(SchemeKind::BDF2));
     context.scheme_name = "BDF2";
     MeshNormalStageParticipant bdf2(context);
     EXPECT_EQ(bdf2.hooks(), StepHook::None);
@@ -676,6 +678,29 @@ TEST(MeshNormalConstraintStageMeasurements, StageAcceptsEveryObservedLevelAndKee
                     .empty());
 }
 
+// The store checks the neutral identities of the level it receives, so a
+// level whose stage fraction lies outside (0, 1] is refused with the first
+// text even when its times agree with its parameters (a level the integrator
+// never issues: its stage fraction is one or the alpha_f entry, in [1/2, 1]).
+TEST(MeshNormalConstraintStageMeasurements, StageRefusesAStageFractionOutsideTheStep)
+{
+    TwoVectorFields f;
+    for (const double stage_fraction : {0.0, -0.5, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
+        SCOPED_TRACE(stage_fraction);
+        auto level = issuedParameterLevel(0.5);
+        level.stage_fraction = stage_fraction;
+        level.state_revision = 0x5151u;
+        level.rate_revision = 0x5252u;
+        const auto message = invalidArgumentMessage([&] {
+            meshNormalConstraintStageMeasurements(f.system).stageFittedALENormalOperatorStageMeasurements(
+                svmp::FE::systems::SystemStateView{}, level);
+        });
+        EXPECT_NE(message.find("v1 requires BackwardEuler, DG0, or GeneralizedAlphaFirstOrder at temporal order one"),
+                  std::string::npos)
+            << message;
+    }
+}
+
 namespace {
 
 // A candidate-stage observation as the time loop issues it under @p scheme
@@ -739,7 +764,7 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
     const auto stage = [&](SchemeKind run, const ts::CandidateStageObservation& observation) -> std::string {
         MeshNormalStageContext context;
         context.system = &f.system;
-        context.scheme = run;
+        context.stage_capabilities = ts::operatorStageCapabilities(ts::test::schemeOptions(run));
         context.state_fingerprint = [&](const svmp::FE::backends::GenericVector& vector) {
             return &vector == state.get() ? std::uint64_t{0x5151u} : std::uint64_t{0x5252u};
         };

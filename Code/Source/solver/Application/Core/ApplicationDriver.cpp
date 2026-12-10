@@ -89,6 +89,7 @@
 #include "FE/TimeStepping/NewtonSolver.h"
 #include "FE/TimeStepping/OverlappingFieldInitialization.h"
 #include "FE/TimeStepping/StepContext.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/StepParticipants.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "FE/TimeStepping/TimeLoop.h"
@@ -8007,7 +8008,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       std::make_shared<svmp::FE::timestepping::MeshNormalStageParticipant>(
           svmp::FE::timestepping::MeshNormalStageContext{
               .system = sim.fe_system.get(),
-              .scheme = opts.scheme,
+              .stage_capabilities =
+                  svmp::FE::timestepping::operatorStageCapabilities(opts),
               .scheme_name = transient_scheme.canonical_name,
               .comm = feCollectiveCommunicator(velocity_extension_artifact_comm),
               .state_fingerprint =

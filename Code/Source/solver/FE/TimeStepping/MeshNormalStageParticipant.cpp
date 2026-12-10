@@ -64,9 +64,7 @@ MeshNormalStageParticipant::MeshNormalStageParticipant(
   }
   const bool local_fitted_ale_operator_stage_scheme_supported =
       context_.system->temporalOrder() == 1 &&
-      (context_.scheme == SchemeKind::BackwardEuler ||
-       context_.scheme == SchemeKind::DG0 ||
-       context_.scheme == SchemeKind::GeneralizedAlpha);
+      context_.stage_capabilities.observation_available;
   const auto [minimum_fitted_ale_scheme_supported,
               maximum_fitted_ale_scheme_supported] =
       systems::collectiveMinMaxUint64(
@@ -102,28 +100,18 @@ StepHook MeshNormalStageParticipant::hooks() const noexcept
 void MeshNormalStageParticipant::onCandidateStage(
     const CandidateStageObservation& observation)
 {
-  const bool scheme_matches =
-      observation.scheme == context_.scheme &&
-      (observation.scheme == SchemeKind::BackwardEuler ||
-       observation.scheme == SchemeKind::DG0 ||
-       observation.scheme == SchemeKind::GeneralizedAlpha);
-  const bool generalized_alpha_shape_matches =
-      observation.scheme == SchemeKind::GeneralizedAlpha
-          ? observation.generalized_alpha.has_value()
-          : !observation.generalized_alpha.has_value();
+  // The level the integrator issued for this attempt: of the run's own
+  // integrator, observed, at temporal order one and in the parameter shape
+  // its answers certify.
+  const auto& level = observation.time_level;
   const bool local_stage_ready =
-      scheme_matches && generalized_alpha_shape_matches &&
-      observation.temporal_order == 1 &&
-      observation.step_index > 0 &&
-      observation.attempt_index >= 0 &&
-      observation.state_vector != nullptr &&
-      observation.rate_vector != nullptr &&
-      observation.state_vector != observation.rate_vector &&
-      observation.state_vector->size() ==
-          fitted_ale_operator_stage_state_size &&
-      observation.rate_vector->size() ==
-          fitted_ale_operator_stage_state_size &&
-      observation.mesh_revision.has_value();
+      candidateStageObservationReady(observation,
+                                     fitted_ale_operator_stage_state_size) &&
+      level.capabilities == context_.stage_capabilities &&
+      level.capabilities.observation_available &&
+      level.capabilities.exact_capture_required ==
+          !level.integrator_parameters.empty() &&
+      level.temporal_order == 1;
   if (systems::collectiveAnyTrue(!local_stage_ready, context_.comm)) {
     if (!local_stage_ready) {
       throw std::runtime_error(
@@ -148,10 +136,10 @@ void MeshNormalStageParticipant::onCandidateStage(
   std::exception_ptr local_stage_construction_failure;
   try {
     stage_state.emplace();
-    stage_state->time = observation.state_time;
-    stage_state->dt = observation.dt;
-    stage_state->effective_dt = observation.dt;
-    stage_state->dt_prev = observation.dt;
+    stage_state->time = level.state_time;
+    stage_state->dt = level.dt;
+    stage_state->effective_dt = level.dt;
+    stage_state->dt_prev = level.dt;
     stage_state->u_vector = observation.state_vector;
     stage_state->u_prev_vector = observation.rate_vector;
     stage_state->u_prev2 = {};
@@ -159,49 +147,10 @@ void MeshNormalStageParticipant::onCandidateStage(
     stage_state->u_history = {};
     stage_state->dt_history = {};
 
-    const auto& revision = *observation.mesh_revision;
-    systems::OperatorStageMeasurementMetadata metadata{
-        .scheme_name =
-            observation.scheme == SchemeKind::BackwardEuler
-                ? "BackwardEuler"
-                : observation.scheme == SchemeKind::DG0
-                      ? "DG0"
-                      : "GeneralizedAlphaFirstOrder",
-        .temporal_order = observation.temporal_order,
-        .prospective_accepted_step =
-            static_cast<std::uint64_t>(observation.step_index),
-        .prospective_attempt =
-            static_cast<std::uint64_t>(observation.attempt_index),
-        .step_start_time = observation.step_start_time,
-        .step_end_time = observation.step_end_time,
-        .state_time = observation.state_time,
-        .rate_time = observation.rate_time,
-        .dt = observation.dt,
-        .expected_stage_geometry =
-            systems::OperatorStageGeometryMetadata{
-                .geometry_revision = revision.geometry_revision,
-                .topology_revision = revision.topology_revision,
-                .ownership_revision = revision.ownership_revision,
-                .numbering_revision = revision.numbering_revision,
-                .field_layout_revision = revision.field_layout_revision,
-                .label_revision = revision.label_revision,
-                .active_configuration_epoch =
-                    revision.active_configuration_epoch,
-                .coordinate_configuration_key =
-                    revision.coordinate_configuration_key,
-            },
-        .state_revision = stage_state_revision,
-        .rate_revision = stage_rate_revision,
-        .derivative_fields = observation.time_derivative_fields,
-    };
-    if (observation.generalized_alpha.has_value()) {
-      metadata.generalized_alpha =
-          systems::OperatorStageGeneralizedAlphaMetadata{
-              .alpha_f = observation.generalized_alpha->alpha_f,
-              .alpha_m = observation.generalized_alpha->alpha_m,
-              .gamma = observation.generalized_alpha->gamma,
-          };
-    }
+    // The issued level with the revisions this participant certifies.
+    auto metadata = level;
+    metadata.state_revision = stage_state_revision;
+    metadata.rate_revision = stage_rate_revision;
     stage_metadata.emplace(std::move(metadata));
   } catch (...) {
     local_stage_construction_failure = std::current_exception();

@@ -16263,7 +16263,7 @@ void FESystem::finalizeMonolithicAuxiliaryStageState(
     }
 
     if (map.transforms_stage) {
-        const Real inv_alpha_f = map.stage_scale;
+        const Real stage_scale = map.stage_scale;
         const Real c_prev = map.previous_scale;
 
         for (auto& entry : deployed_aux_entries_) {
@@ -16293,7 +16293,7 @@ void FESystem::finalizeMonolithicAuxiliaryStageState(
                     if (!differential) {
                         continue;
                     }
-                    stage_state[i] = inv_alpha_f * stage_state[i] + c_prev * committed[i];
+                    stage_state[i] = stage_scale * stage_state[i] + c_prev * committed[i];
                     changed = true;
                 }
                 if (changed) {

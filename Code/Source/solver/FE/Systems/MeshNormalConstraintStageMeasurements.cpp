@@ -546,20 +546,18 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: a "
             "candidate measurement group is already active or pending");
-        const bool is_endpoint_scheme =
-            metadata.scheme_name == "BackwardEuler" ||
-            metadata.scheme_name == "DG0";
-        const bool is_generalized_alpha =
-            metadata.scheme_name == "GeneralizedAlphaFirstOrder";
+        // The level's neutral identities (operatorStageTimeIdentities).  A
+        // failure's text follows the parameter shape the issuing integrator
+        // certifies (exact capture or not), not a scheme name.
+        const auto identities = operatorStageTimeIdentities(metadata, 64.0);
+        const bool exact_capture =
+            metadata.capabilities.exact_capture_required;
         FE_THROW_IF(
-            (!is_endpoint_scheme && !is_generalized_alpha) ||
+            !metadata.capabilities.observation_available ||
                 metadata.temporal_order != 1 ||
                 metadata.prospective_accepted_step == 0u ||
-                !std::isfinite(metadata.step_start_time) ||
-                !std::isfinite(metadata.step_end_time) ||
-                !std::isfinite(metadata.state_time) ||
-                !std::isfinite(metadata.rate_time) ||
-                !std::isfinite(metadata.dt) || metadata.dt <= Real{0.0} ||
+                !identities.finite_times || !identities.positive_step ||
+                !identities.stage_fraction ||
                 metadata.step_end_time < metadata.step_start_time ||
                 metadata.state_revision == 0u ||
                 metadata.rate_revision == 0u,
@@ -570,52 +568,32 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             "prospective step, finite times, positive dt, and nonzero "
             "state/rate revisions");
         FE_THROW_IF(
-            metadata.generalized_alpha.has_value() &&
-                (!std::isfinite(
-                     metadata.generalized_alpha->alpha_f) ||
-                 !std::isfinite(
-                     metadata.generalized_alpha->alpha_m) ||
-                 !std::isfinite(metadata.generalized_alpha->effectiveGamma()) ||
-                 metadata.generalized_alpha->effectiveGamma() <= Real{0.0}),
+            !identities.rate_stencil_time,
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "generalized-alpha coordinates must be finite and gamma must be positive");
         FE_THROW_IF(
-            !finiteValuesAgree(
-                metadata.step_end_time,
-                metadata.step_start_time + metadata.dt, 64.0),
+            !identities.end_time,
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "step end time is inconsistent with start time plus dt");
-        if (is_endpoint_scheme) {
+        if (!exact_capture) {
             FE_THROW_IF(
-                metadata.generalized_alpha.has_value() ||
-                    !finiteValuesAgree(
-                        metadata.state_time,
-                        metadata.step_end_time, 64.0) ||
-                    !finiteValuesAgree(
-                        metadata.rate_time,
-                        metadata.step_end_time, 64.0),
+                !identities.shape || !identities.state_time ||
+                    !identities.rate_time,
                 InvalidArgumentException,
                 "FESystem::stageFittedALENormalOperatorStageMeasurements: "
                 "BackwardEuler and DG0 require endpoint state/rate times and "
                 "no generalized-alpha coordinates");
         } else {
             FE_THROW_IF(
-                !metadata.generalized_alpha.has_value(),
+                !identities.shape,
                 InvalidArgumentException,
                 "FESystem::stageFittedALENormalOperatorStageMeasurements: "
                 "GeneralizedAlphaFirstOrder requires alpha_f/alpha_m "
                 "coordinates");
-            const auto& alpha = *metadata.generalized_alpha;
             FE_THROW_IF(
-                !finiteValuesAgree(
-                    metadata.state_time,
-                    metadata.step_start_time + alpha.alpha_f * metadata.dt, 64.0) ||
-                    !finiteValuesAgree(
-                        metadata.rate_time,
-                        metadata.step_start_time +
-                            alpha.alpha_m * metadata.dt, 64.0),
+                !identities.state_time || !identities.rate_time,
                 InvalidArgumentException,
                 "FESystem::stageFittedALENormalOperatorStageMeasurements: "
                 "generalized-alpha state/rate times do not match their "

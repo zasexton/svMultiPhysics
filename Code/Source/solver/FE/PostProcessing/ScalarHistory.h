@@ -33,8 +33,8 @@
  * recomputed from the accepted state, a global field is read from it, an
  * auxiliary input gives its cache (for an input refreshed at every nonlinear
  * iteration, its value at the stage state of the last residual evaluation:
- * u_{n+1} under backward Euler, u_n + alpha_f (u_{n+1} - u_n) under
- * first-order generalized alpha).  The states and outputs of an auxiliary
+ * u_n + theta (u_{n+1} - u_n) at the integrator's stage fraction theta,
+ * u_{n+1} when theta is one).  The states and outputs of an auxiliary
  * instance are those the coupled fields applied: for a single-entity
  * monolithic block the accepted-stage record of the step
  * (FESystem::auxiliaryAcceptedStageRecord: the stage state and the outputs

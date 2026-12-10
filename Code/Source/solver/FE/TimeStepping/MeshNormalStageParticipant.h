@@ -14,13 +14,15 @@
  *        measurements (Systems/MeshNormalConstraintStageMeasurements.h).
  *
  * Before the transient loop it checks, collectively, that the ranks agree on
- * the number of measurements and on scheme support, and that a supported
- * temporal-order-one scheme runs when measurements are declared.  At the
- * converged operator stage of a candidate it stages the measurements, a
+ * the number of measurements and on the integrator's support, and that the
+ * integrator observes its attempts at temporal order one when measurements
+ * are declared.  At the converged operator stage of a candidate it stages the
+ * measurements with the time level the integrator issued for the attempt, a
  * discarded candidate drops them, and an accepted step publishes them.
  */
 
 #include "Core/Types.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
@@ -55,8 +57,9 @@ void requireMeshNormalStageSchemeCoverage(
 struct MeshNormalStageContext {
     /// The FE system whose measurements the participant stages.
     systems::FESystem* system{nullptr};
-    /// The scheme of the time loop.
-    SchemeKind scheme{SchemeKind::BackwardEuler};
+    /// What the run's integrator certifies about every attempt
+    /// (operatorStageCapabilities of the time-loop options, StepIntegration.h).
+    systems::OperatorStageCapabilities stage_capabilities{};
     /// The name of the selected scheme, for the coverage error.
     std::string_view scheme_name{};
     /// The active FE communicator of the run.

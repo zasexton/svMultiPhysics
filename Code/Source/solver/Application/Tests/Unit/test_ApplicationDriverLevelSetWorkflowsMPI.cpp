@@ -27,6 +27,7 @@
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
 #include "FE/Tests/Support/RecordingStepParticipant.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "Mesh/Mesh.h"
 #include "Mesh/Topology/DistributedTopology.h"
 #include "FE/Spaces/H1Space.h"
@@ -6149,7 +6150,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto fitted_ale = std::make_shared<ts::MeshNormalStageParticipant>(
       ts::MeshNormalStageContext{
           .system = sim.fe_system.get(),
-          .scheme = ts::SchemeKind::BackwardEuler,
+          .stage_capabilities = ts::operatorStageCapabilities(
+              ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)),
           .scheme_name = "backward_euler",
           .comm = feCollectiveCommunicator(active_comm),
           .state_fingerprint =
