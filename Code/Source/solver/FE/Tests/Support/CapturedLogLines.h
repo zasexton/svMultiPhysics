@@ -25,12 +25,15 @@
  *       test::capturedLogLines(testing::internal::GetCapturedStdout());
  *
  * capturedLogLinesAfterPrecisionChange runs the code after a change of the
- * console precision and appends the console line that follows it.
+ * console precision and appends the console line that follows it, so a
+ * golden also shows the precision the code leaves on the console stream.
+ * withoutDiagnostics drops the records of host measurements.
  *
  * The goldens assume the CTest environment: FE_LOG_LEVEL at INFO or lower and
  * FE_LOG_CONSOLE not disabled, so that the INFO records reach standard
  * output, and SVMP_OOP_SOLVER_TRACE unset, which otherwise makes every rank
- * print what only rank 0 prints (rank_log::oopShouldLog).
+ * print what only rank 0 prints (rank_log::oopShouldLog); a golden of a rank
+ * scope skips where it is set (rank_log::oopTraceEnabled).
  */
 
 #include "FE/Core/RankLog.h"
@@ -38,6 +41,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <initializer_list>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -91,29 +95,76 @@ inline std::vector<std::string> capturedLogLines(std::string_view output)
     return lines;
 }
 
+/**
+ * @brief @p lines without the record lines whose diagnostic is one of
+ *        @p diagnostics.
+ *
+ * For records of host measurements, which a byte golden cannot hold: for
+ * example the process memory that an assembly reports in builds with
+ * assembly timing (diagnostic=process_memory).  A record line names its
+ * diagnostic as " diagnostic=<word>", followed by a space or the end of the
+ * line; other lines are kept, in order.
+ */
+inline std::vector<std::string> withoutDiagnostics(std::vector<std::string> lines,
+                                                   std::initializer_list<std::string_view> diagnostics)
+{
+    std::erase_if(lines, [&](const std::string& line) {
+        for (const auto diagnostic : diagnostics) {
+            const std::string key = " diagnostic=" + std::string(diagnostic);
+            const auto at = line.find(key);
+            if (at != std::string::npos && (at + key.size() == line.size() || line[at + key.size()] == ' ')) {
+                return true;
+            }
+        }
+        return false;
+    });
+    return lines;
+}
+
 /// The console line capturedLogLinesAfterPrecisionChange appends on the
 /// printing rank: 0.1 at 17 significant digits.
 inline constexpr const char* kConsoleLineAfterPrecisionChange = "0.10000000000000001";
 
+/// The stream's default precision (std::ios_base: 6 significant digits).
+inline constexpr int kDefaultConsolePrecision = 6;
+
+/// The console line capturedLogLinesAfterPrecisionChange appends on the
+/// printing rank when the stream is at its default precision: 0.1 at 6
+/// significant digits.
+inline constexpr const char* kConsoleLineAtDefaultPrecision = "0.1";
+
 /**
- * @brief The lines @p emit prints after the console stream is set to 17
- *        digits, then one console line: 0.1 as that stream prints it.
+ * @brief The lines @p emit prints after the console stream is set to
+ *        @p precision digits (17 unless given), then one console line: 0.1
+ *        as that stream prints it after @p emit.
  *
  * A console line printed after a record keeps the precision set before the
  * record: a record never changes the console stream's state.  Code that sets
  * the precision for the console lines that follow it relies on this, so a
  * golden of the record also pins the next console line
- * (kConsoleLineAfterPrecisionChange on the printing rank).  The stream's
- * precision is restored afterwards.
+ * (kConsoleLineAfterPrecisionChange on the printing rank).  Started at
+ * kDefaultConsolePrecision, the appended line instead shows whether @p emit
+ * set the precision: kConsoleLineAfterPrecisionChange if it set 17 digits,
+ * kConsoleLineAtDefaultPrecision if it left the stream alone.  The stream's
+ * precision is restored afterwards.  If @p emit throws, the capture ends,
+ * the captured output is written back to standard output (it shows where
+ * the code stopped) and the exception propagates.
  */
 template <class Emit>
-std::vector<std::string> capturedLogLinesAfterPrecisionChange(Emit&& emit)
+std::vector<std::string> capturedLogLinesAfterPrecisionChange(Emit&& emit, int precision = 17)
 {
     auto& console = rank_log::oopCout();
     const auto saved = std::cout.precision();
-    console << std::setprecision(17);
+    console << std::setprecision(precision);
     ::testing::internal::CaptureStdout();
-    std::forward<Emit>(emit)();
+    try {
+        std::forward<Emit>(emit)();
+    } catch (...) {
+        const auto output = ::testing::internal::GetCapturedStdout();
+        std::cout.precision(saved);
+        std::cout << output << std::flush;
+        throw;
+    }
     console << 0.1 << '\n';
     auto lines = capturedLogLines(::testing::internal::GetCapturedStdout());
     std::cout.precision(saved);

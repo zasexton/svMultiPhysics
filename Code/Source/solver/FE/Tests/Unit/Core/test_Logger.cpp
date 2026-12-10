@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <limits>
 #include <string>
 #include <vector>
@@ -274,6 +275,57 @@ TEST(LogRecord, CapturedLinesKeepTheLevelAndTheLineOnly)
     EXPECT_EQ(capturedLogLines("[12:00:00.000] [R13] [WARN] a: b\n[R2] [INFO] c\n[1:00] d\n[R] e\n\nf"),
               (std::vector<std::string>{"[WARN] a: b", "[INFO] c", "[1:00] d", "[R] e", "", "f"}));
     EXPECT_TRUE(capturedLogLines("").empty());
+}
+
+// A golden can drop the records of host measurements by their diagnostic:
+// the records of a named diagnostic go, every other line stays in order.
+TEST(LogRecord, CapturedLinesDropTheRecordsOfNamedDiagnostics)
+{
+    EXPECT_EQ(withoutDiagnostics({"[INFO] a: b diagnostic=probe_memory kb=1", "[INFO] a: b diagnostic=probe_memory",
+                                  "[INFO] a: b diagnostic=probe_memory_rate kb=1", "0.1"},
+                                 {"probe_memory"}),
+              (std::vector<std::string>{"[INFO] a: b diagnostic=probe_memory_rate kb=1", "0.1"}));
+    EXPECT_EQ(withoutDiagnostics({"[INFO] a: b diagnostic=probe_kept"}, {"probe_memory", "probe_rate"}),
+              (std::vector<std::string>{"[INFO] a: b diagnostic=probe_kept"}));
+}
+
+// Started at the stream's default precision, the console line after the
+// captured code shows the precision that code leaves on the console stream:
+// 17 digits where it sets them, 6 where it leaves the stream alone.  The
+// stream's precision is restored afterwards.
+TEST(LogRecord, CapturedLinesShowThePrecisionTheCodeLeaves)
+{
+    if (!rank_log::oopShouldLog()) {
+        GTEST_SKIP() << "This rank does not print the console line.";
+    }
+    const auto saved = std::cout.precision();
+    const auto record = [] { logRecord(LogRecord("svmp-log-record-capture-probe").real("x", 0.1)); };
+    EXPECT_EQ(capturedLogLinesAfterPrecisionChange(record, kDefaultConsolePrecision),
+              (std::vector<std::string>{"[INFO] svmp-log-record-capture-probe: x=0.1",
+                                        kConsoleLineAtDefaultPrecision}));
+    EXPECT_EQ(capturedLogLinesAfterPrecisionChange(
+                  [&] {
+                      rank_log::oopCout() << std::setprecision(17);
+                      record();
+                  },
+                  kDefaultConsolePrecision),
+              (std::vector<std::string>{"[INFO] svmp-log-record-capture-probe: x=0.1",
+                                        kConsoleLineAfterPrecisionChange}));
+    EXPECT_EQ(std::cout.precision(), saved);
+
+    // Code that throws ends the capture and keeps the stream's precision:
+    // the exception propagates, and the next capture works.
+    EXPECT_THROW((void)capturedLogLinesAfterPrecisionChange(
+                     [&] {
+                         record();
+                         throw std::runtime_error("svmp-log-record-capture-probe");
+                     },
+                     kDefaultConsolePrecision),
+                 std::runtime_error);
+    EXPECT_EQ(std::cout.precision(), saved);
+    EXPECT_EQ(capturedLogLinesAfterPrecisionChange(record),
+              (std::vector<std::string>{"[INFO] svmp-log-record-capture-probe: x=0.1",
+                                        kConsoleLineAfterPrecisionChange}));
 }
 
 } // namespace test
