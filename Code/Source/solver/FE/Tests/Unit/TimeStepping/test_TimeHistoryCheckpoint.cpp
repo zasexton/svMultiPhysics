@@ -46,6 +46,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -618,6 +619,50 @@ TEST(TimeHistoryCheckpoint, RefusesUnrecordedNewtonInitializers)
     }
     std::cout << "P1-H-6 Newton initializer at write: " << message << std::endl;
     EXPECT_NE(message.find("enabled initializers"), std::string::npos) << message;
+}
+
+// The integrator signature a checkpoint records, byte for byte, for every
+// scheme: its keys, their order, the hexadecimal real text, the integer and
+// strategy words, and the integrator name of the one-step schemes.  Every
+// option the signature can print holds a value other than its default.
+TEST(TimeHistoryCheckpoint, IntegratorSignatureTextKeepsItsBytes)
+{
+    auto m = buildModel(fst::triMesh(2), false);
+    ASSERT_EQ(m.sys->temporalOrder(), 1);
+    systems::TransientSystem transient(*m.sys, std::make_shared<systems::BackwardDifferenceIntegrator>());
+    ts::TimeLoopOptions opts;
+    opts.theta = 0.75;
+    opts.trbdf2_gamma = 0.25;
+    opts.generalized_alpha_rho_inf = 0.5;
+    opts.newmark_beta = 0.375;
+    opts.newmark_gamma = 0.625;
+    opts.dg_degree = 2;
+    opts.cg_degree = 3;
+    opts.collocation_solve = ts::CollocationSolveStrategy::StageGaussSeidel;
+    opts.collocation_max_outer_iterations = 5;
+    opts.collocation_outer_tolerance = 0.1;
+    const std::string tail = ";temporal_order=1;controller=fixed";
+    const std::string collocation =
+        ";dg_degree=2;cg_degree=3;collocation=1;outer_iterations=5;outer_tolerance=0x1.999999999999ap-4";
+    const std::vector<std::pair<ts::SchemeKind, std::string>> expected{
+        {ts::SchemeKind::BackwardEuler, "scheme=BackwardEuler;integrator=BackwardDifference" + tail},
+        {ts::SchemeKind::BDF2, "scheme=BDF2" + tail},
+        {ts::SchemeKind::ThetaMethod, "scheme=ThetaMethod;theta=0x1.8p-1" + tail},
+        {ts::SchemeKind::TRBDF2, "scheme=TRBDF2;gamma=0x1p-2" + tail},
+        {ts::SchemeKind::GeneralizedAlpha, "scheme=GeneralizedAlpha;rho_inf=0x1p-1" + tail},
+        {ts::SchemeKind::Newmark, "scheme=Newmark;beta=0x1.8p-2;gamma=0x1.4p-1" + tail},
+        {ts::SchemeKind::VSVO_BDF, "scheme=VSVO_BDF" + tail},
+        {ts::SchemeKind::DG0, "scheme=DG0;integrator=BackwardDifference" + tail},
+        {ts::SchemeKind::DG1, "scheme=DG1" + collocation + tail},
+        {ts::SchemeKind::DG, "scheme=DG" + collocation + tail},
+        {ts::SchemeKind::CG1, "scheme=CG1" + collocation + tail},
+        {ts::SchemeKind::CG2, "scheme=CG2" + collocation + tail},
+        {ts::SchemeKind::CG, "scheme=CG" + collocation + tail},
+    };
+    for (const auto& [scheme, text] : expected) {
+        opts.scheme = scheme;
+        EXPECT_EQ(ts::integratorSignature(transient, opts), text);
+    }
 }
 
 } // namespace
