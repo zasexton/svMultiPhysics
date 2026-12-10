@@ -79,63 +79,9 @@ using ts_test::createTestFactory;
 using ts_test::directSolve;
 using ts_test::getVectorByDof;
 using ts_test::relativeL2Error;
+using ts_test::RevisionTrackingSingleTetraMeshAccess;
 using ts_test::setVectorByDof;
 using ts_test::singleTetraTopology;
-
-class RevisionTrackingSingleTetraMeshAccess final
-    : public svmp::FE::forms::test::SingleTetraMeshAccess {
-public:
-    explicit RevisionTrackingSingleTetraMeshAccess(
-        std::array<std::uint64_t, 8> revisions)
-        : revisions_(revisions)
-    {
-    }
-
-    [[nodiscard]] bool revisionTrackingAvailable() const override
-    {
-        return true;
-    }
-    [[nodiscard]] std::uint64_t geometryRevision() const override
-    {
-        return revisions_[0];
-    }
-    [[nodiscard]] std::uint64_t topologyRevision() const override
-    {
-        return revisions_[1];
-    }
-    [[nodiscard]] std::uint64_t ownershipRevision() const override
-    {
-        return revisions_[2];
-    }
-    [[nodiscard]] std::uint64_t numberingRevision() const override
-    {
-        return revisions_[3];
-    }
-    [[nodiscard]] std::uint64_t fieldLayoutRevision() const override
-    {
-        return revisions_[4];
-    }
-    [[nodiscard]] std::uint64_t labelRevision() const override
-    {
-        return revisions_[5];
-    }
-    [[nodiscard]] std::uint64_t activeConfigurationEpoch() const override
-    {
-        return revisions_[6];
-    }
-    [[nodiscard]] std::uint64_t coordinateConfigurationKey() const override
-    {
-        return revisions_[7];
-    }
-
-    void setGeometryRevision(std::uint64_t revision) noexcept
-    {
-        revisions_[0] = revision;
-    }
-
-private:
-    std::array<std::uint64_t, 8> revisions_{};
-};
 
 [[nodiscard]] svmp::FE::dofs::MeshTopologyInfo twoTetraSharedFaceTopology()
 {
@@ -2146,6 +2092,9 @@ TEST(TimeLoopCallbacks,
                               revisions[6]);
                     EXPECT_EQ(captured.coordinate_configuration_key,
                               revisions[7]);
+                    // The issued level carries the same stamp.
+                    EXPECT_EQ(observation.time_level.expected_stage_geometry,
+                              observation.mesh_revision);
                     EXPECT_EQ(mesh->geometryRevision(),
                               mutated_geometry_revision);
                 };

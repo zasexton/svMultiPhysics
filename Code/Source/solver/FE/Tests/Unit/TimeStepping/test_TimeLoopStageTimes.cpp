@@ -625,30 +625,23 @@ namespace issued_level {
 namespace ts = svmp::FE::timestepping;
 namespace systems = svmp::FE::systems;
 
-/// The single tetrahedron with mesh revision tracking and eight distinct
-/// revision words.
-class RevisionTrackedTetraMeshAccess final : public svmp::FE::forms::test::SingleTetraMeshAccess {
-public:
-    [[nodiscard]] bool revisionTrackingAvailable() const override { return true; }
-    [[nodiscard]] std::uint64_t geometryRevision() const override { return 0x11u; }
-    [[nodiscard]] std::uint64_t topologyRevision() const override { return 0x22u; }
-    [[nodiscard]] std::uint64_t ownershipRevision() const override { return 0x33u; }
-    [[nodiscard]] std::uint64_t numberingRevision() const override { return 0x44u; }
-    [[nodiscard]] std::uint64_t fieldLayoutRevision() const override { return 0x55u; }
-    [[nodiscard]] std::uint64_t labelRevision() const override { return 0x66u; }
-    [[nodiscard]] std::uint64_t activeConfigurationEpoch() const override { return 0x77u; }
-    [[nodiscard]] std::uint64_t coordinateConfigurationKey() const override { return 0x88u; }
-};
+using ts_test::bits;
+using ts_test::realWords;
+using ts_test::RevisionTrackingSingleTetraMeshAccess;
+using ts_test::schemeOptions;
 
+/// Eight distinct revision words for the single tetrahedron that tracks
+/// revisions, and the stage geometry stamp they make.
+constexpr std::array<std::uint64_t, 8> kRevisionWords{{0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u}};
 constexpr systems::OperatorStageGeometryMetadata kTrackedStamp{
-    .geometry_revision = 0x11u,
-    .topology_revision = 0x22u,
-    .ownership_revision = 0x33u,
-    .numbering_revision = 0x44u,
-    .field_layout_revision = 0x55u,
-    .label_revision = 0x66u,
-    .active_configuration_epoch = 0x77u,
-    .coordinate_configuration_key = 0x88u,
+    .geometry_revision = kRevisionWords[0],
+    .topology_revision = kRevisionWords[1],
+    .ownership_revision = kRevisionWords[2],
+    .numbering_revision = kRevisionWords[3],
+    .field_layout_revision = kRevisionWords[4],
+    .label_revision = kRevisionWords[5],
+    .active_configuration_epoch = kRevisionWords[6],
+    .coordinate_configuration_key = kRevisionWords[7],
 };
 
 struct IssuedStage {
@@ -688,14 +681,6 @@ std::vector<IssuedStage> issuedStages(ts::SchemeKind scheme, double t0, double t
     return stages;
 }
 
-ts::TimeLoopOptions schemeOptions(ts::SchemeKind scheme, double rho_inf = 0.5)
-{
-    ts::TimeLoopOptions options;
-    options.scheme = scheme;
-    options.generalized_alpha_rho_inf = rho_inf;
-    return options;
-}
-
 /// The part of a level that a level body sets: the level without the three
 /// members only an observation adds.
 systems::OperatorStageMeasurementMetadata bodyPart(systems::OperatorStageMeasurementMetadata level)
@@ -704,35 +689,6 @@ systems::OperatorStageMeasurementMetadata bodyPart(systems::OperatorStageMeasure
     level.expected_stage_geometry.reset();
     level.derivative_fields.clear();
     return level;
-}
-
-std::uint64_t bits(double value) { return std::bit_cast<std::uint64_t>(value); }
-
-/// The level equals @p expected in every member, and its reals have the same bits.
-void expectLevel(const systems::OperatorStageMeasurementMetadata& level,
-                 const systems::OperatorStageMeasurementMetadata& expected)
-{
-    EXPECT_TRUE(level == expected);
-    EXPECT_EQ(level.scheme_name, expected.scheme_name);
-    EXPECT_TRUE(level.capabilities == expected.capabilities);
-    EXPECT_EQ(level.temporal_order, expected.temporal_order);
-    EXPECT_EQ(level.prospective_accepted_step, expected.prospective_accepted_step);
-    EXPECT_EQ(level.prospective_attempt, expected.prospective_attempt);
-    for (const auto& [actual, reference] : {std::pair{level.step_start_time, expected.step_start_time},
-                                            std::pair{level.step_end_time, expected.step_end_time},
-                                            std::pair{level.state_time, expected.state_time},
-                                            std::pair{level.rate_time, expected.rate_time},
-                                            std::pair{level.dt, expected.dt},
-                                            std::pair{level.stage_fraction, expected.stage_fraction},
-                                            std::pair{level.rate_fraction, expected.rate_fraction},
-                                            std::pair{level.rate_stencil_time, expected.rate_stencil_time}}) {
-        EXPECT_EQ(bits(actual), bits(reference));
-    }
-    ASSERT_EQ(level.integrator_parameters.size(), expected.integrator_parameters.size());
-    for (std::size_t i = 0; i < level.integrator_parameters.size(); ++i) {
-        EXPECT_EQ(level.integrator_parameters[i].first, expected.integrator_parameters[i].first);
-        EXPECT_EQ(bits(level.integrator_parameters[i].second), bits(expected.integrator_parameters[i].second));
-    }
 }
 
 /// The loose members of the observation hold the level's values, and the
@@ -795,7 +751,7 @@ TEST(TimeLoopStageTimes, IssuesTheEndpointLevelBodyForBackwardEulerAndDG0)
     for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
         const bool backward_euler = scheme == ts::SchemeKind::BackwardEuler;
         SCOPED_TRACE(backward_euler ? "backward Euler" : "DG0");
-        const auto options = schemeOptions(scheme);
+        const auto options = schemeOptions(scheme, 0.5);
         const auto capabilities = ts::operatorStageCapabilities(options);
         const auto record_name = ts::operatorStageRecordName(options);
         // The table rows of the two schemes that share this site (OD-F1-1 (b)): DG0 is observed only.
@@ -814,12 +770,14 @@ TEST(TimeLoopStageTimes, IssuesTheEndpointLevelBodyForBackwardEulerAndDG0)
                 const auto& level = observation.time_level;
                 expectLooseMembersAreTheLevel(observation);
                 // The endpoint body on the operands the site holds: the order, step, attempt, t, solve_time, dt.
-                expectLevel(bodyPart(level),
-                            ts::endpointTimeLevel(capabilities, record_name, 1,
-                                                  static_cast<std::uint64_t>(observation.step_index),
-                                                  static_cast<std::uint64_t>(observation.attempt_index),
-                                                  observation.step_start_time, observation.step_end_time,
-                                                  observation.dt));
+                const auto body = bodyPart(level);
+                const auto expected = ts::endpointTimeLevel(capabilities, record_name, 1,
+                                                            static_cast<std::uint64_t>(observation.step_index),
+                                                            static_cast<std::uint64_t>(observation.attempt_index),
+                                                            observation.step_start_time, observation.step_end_time,
+                                                            observation.dt);
+                EXPECT_EQ(body, expected);
+                EXPECT_EQ(realWords(body), realWords(expected));
                 // The endpoint shape, which DG0 has without certifying an endpoint stage.
                 EXPECT_TRUE(level.integrator_parameters.empty());
                 EXPECT_FALSE(level.generalized_alpha.has_value());
@@ -887,12 +845,14 @@ TEST(TimeLoopStageTimes, IssuesTheParameterLevelBodyForGeneralizedAlpha)
             const double start = observation.step_start_time;
             const double end = observation.step_end_time;
             const double dt = observation.dt;
-            expectLevel(bodyPart(level),
-                        ts::generalizedAlphaTimeLevel(
-                            capabilities, record_name, params, 1, static_cast<std::uint64_t>(observation.step_index),
-                            static_cast<std::uint64_t>(observation.attempt_index), start, end, dt,
-                            ts::utils::stageCoordinateTime(params.alpha_f, start, dt, end),
-                            ts::utils::stageCoordinateTime(params.alpha_m, start, dt, end)));
+            const auto body = bodyPart(level);
+            const auto expected = ts::generalizedAlphaTimeLevel(
+                capabilities, record_name, params, 1, static_cast<std::uint64_t>(observation.step_index),
+                static_cast<std::uint64_t>(observation.attempt_index), start, end, dt,
+                ts::utils::stageCoordinateTime(params.alpha_f, start, dt, end),
+                ts::utils::stageCoordinateTime(params.alpha_m, start, dt, end));
+            EXPECT_EQ(body, expected);
+            EXPECT_EQ(realWords(body), realWords(expected));
             // The row and the name are the table's GA outputs; exact capture also at alpha_f = 1.
             EXPECT_TRUE(level.capabilities == capabilities);
             EXPECT_EQ(level.scheme_name, record_name);
@@ -931,9 +891,9 @@ TEST(TimeLoopStageTimes, IssuedLevelCarriesTheLiveStageGeometryStamp)
     using namespace issued_level;
     for (const auto scheme :
          {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0, ts::SchemeKind::GeneralizedAlpha}) {
-        SCOPED_TRACE(std::string(ts::operatorStageRecordName(schemeOptions(scheme))));
+        SCOPED_TRACE(std::string(ts::operatorStageRecordName(schemeOptions(scheme, 0.5))));
         const auto stages = issuedStages(scheme, 1.0, 1.25, 0.1, 0.5,
-                                         std::make_shared<RevisionTrackedTetraMeshAccess>());
+                                         std::make_shared<RevisionTrackingSingleTetraMeshAccess>(kRevisionWords));
         ASSERT_EQ(stages.size(), 3u);
         for (const auto& issued : stages) {
             const auto& level = issued.observation.time_level;

@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -236,36 +235,10 @@ using svmp::FE::Real;
 using Level = systems::OperatorStageMeasurementMetadata;
 using Capabilities = systems::OperatorStageCapabilities;
 
-std::uint64_t bits(double value)
-{
-    return std::bit_cast<std::uint64_t>(value);
-}
-
-double fromBits(std::uint64_t word)
-{
-    return std::bit_cast<double>(word);
-}
-
-ts::TimeLoopOptions schemeOptions(ts::SchemeKind scheme, double rho_inf = 1.0)
-{
-    ts::TimeLoopOptions options;
-    options.scheme = scheme;
-    options.generalized_alpha_rho_inf = rho_inf;
-    return options;
-}
-
-// The bit words of every real of a level, in member order, then its
-// parameter values: equal words mean bitwise-equal times.
-std::vector<std::uint64_t> realWords(const Level& level)
-{
-    std::vector<std::uint64_t> words{bits(level.step_start_time), bits(level.step_end_time), bits(level.state_time),
-                                     bits(level.rate_time),       bits(level.dt),            bits(level.stage_fraction),
-                                     bits(level.rate_fraction),   bits(level.rate_stencil_time)};
-    for (const auto& [name, value] : level.integrator_parameters) {
-        words.push_back(bits(value));
-    }
-    return words;
-}
+using ts_test::bits;
+using ts_test::fromBits;
+using ts_test::realWords;
+using ts_test::schemeOptions;
 
 // Clock words of the F0.3 golden TimeLoopStageTimes.CandidateStageClockKeepsItsBits:
 // a run from t = 1 to 1.25 with dt = 0.1 (steps 0.1, 0.1 and the remainder),

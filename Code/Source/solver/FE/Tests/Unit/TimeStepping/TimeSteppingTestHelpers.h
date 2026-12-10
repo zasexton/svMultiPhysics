@@ -11,9 +11,15 @@
 
 #include "Core/Types.h"
 #include "Dofs/DofHandler.h"
+#include "Systems/OperatorStageMetadata.h"
+#include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "TimeStepping/GeneratedState.h"
+#include "TimeStepping/TimeLoop.h"
 
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -145,6 +151,93 @@ inline void setVectorByDof(svmp::FE::backends::GenericVector& vec, const std::ve
     opts.max_iter = 1;
     return opts;
 }
+
+/// The bit word of a double: equal words mean bitwise-equal values, signed zeros included.
+[[nodiscard]] inline std::uint64_t bits(double value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+[[nodiscard]] inline double fromBits(std::uint64_t word)
+{
+    return std::bit_cast<double>(word);
+}
+
+[[nodiscard]] inline TimeLoopOptions schemeOptions(SchemeKind scheme, double rho_inf = 1.0)
+{
+    TimeLoopOptions options;
+    options.scheme = scheme;
+    options.generalized_alpha_rho_inf = rho_inf;
+    return options;
+}
+
+// The bit words of every real of a level, in member order, then its
+// parameter values: equal words mean bitwise-equal times.
+[[nodiscard]] inline std::vector<std::uint64_t> realWords(const systems::OperatorStageMeasurementMetadata& level)
+{
+    std::vector<std::uint64_t> words{bits(level.step_start_time), bits(level.step_end_time), bits(level.state_time),
+                                     bits(level.rate_time),       bits(level.dt),            bits(level.stage_fraction),
+                                     bits(level.rate_fraction),   bits(level.rate_stencil_time)};
+    for (const auto& [name, value] : level.integrator_parameters) {
+        words.push_back(bits(value));
+    }
+    return words;
+}
+
+class RevisionTrackingSingleTetraMeshAccess final
+    : public svmp::FE::forms::test::SingleTetraMeshAccess {
+public:
+    explicit RevisionTrackingSingleTetraMeshAccess(
+        std::array<std::uint64_t, 8> revisions)
+        : revisions_(revisions)
+    {
+    }
+
+    [[nodiscard]] bool revisionTrackingAvailable() const override
+    {
+        return true;
+    }
+    [[nodiscard]] std::uint64_t geometryRevision() const override
+    {
+        return revisions_[0];
+    }
+    [[nodiscard]] std::uint64_t topologyRevision() const override
+    {
+        return revisions_[1];
+    }
+    [[nodiscard]] std::uint64_t ownershipRevision() const override
+    {
+        return revisions_[2];
+    }
+    [[nodiscard]] std::uint64_t numberingRevision() const override
+    {
+        return revisions_[3];
+    }
+    [[nodiscard]] std::uint64_t fieldLayoutRevision() const override
+    {
+        return revisions_[4];
+    }
+    [[nodiscard]] std::uint64_t labelRevision() const override
+    {
+        return revisions_[5];
+    }
+    [[nodiscard]] std::uint64_t activeConfigurationEpoch() const override
+    {
+        return revisions_[6];
+    }
+    [[nodiscard]] std::uint64_t coordinateConfigurationKey() const override
+    {
+        return revisions_[7];
+    }
+
+    void setGeometryRevision(std::uint64_t revision) noexcept
+    {
+        revisions_[0] = revision;
+    }
+
+private:
+    std::array<std::uint64_t, 8> revisions_{};
+};
 
 } // namespace svmp::FE::timestepping::test
 
