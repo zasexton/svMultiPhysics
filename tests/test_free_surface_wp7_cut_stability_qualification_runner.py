@@ -109,7 +109,7 @@ def test_physics_ctest_registers_frozen_mpi_filters_and_timeouts():
         "FreeSurfaceSharpBoundaryOperatorsMPI.OperatorWorkIsPartitionIndependent",
         "FreeSurfaceSharpBoundaryOperatorsMPI.StructuredChannelWorkIsInvariantUnderActualRepartition",
     ]
-    entries = [("Physics_FreeSurfaceSharpBoundary_MPI_2", 2, 1800, sharp_tests)]
+    entries = [("Physics_FreeSurfaceSharpBoundary_MPI_2", 2, 1800, sharp_tests, False)]
     for ranks in (2, 4):
         group = groups[f"wp7_partition_mpi_{ranks}"]
         expected = list(group["tests"])
@@ -117,11 +117,12 @@ def test_physics_ctest_registers_frozen_mpi_filters_and_timeouts():
             expected.extend([
                 "FreeSurfaceCutStabilityMPI.PhysicalWetBlocksAndDisconnectedIslandsAreInvariantAcrossDryMPIData",
                 "FreeSurfaceCutStabilityMPI.TwoFluidPhaseIdentityIsInvariantAcrossSideAndPartitionChanges",
+                "FreeSurfaceCutStabilityMPI.TwoFluidAcceptedStageHistoryRejectsRankDivergence",
             ])
         entries.append((f"Physics_FreeSurfaceCutStability_MPI_{ranks}", ranks,
-                        group["execution"]["wall_time_seconds"], expected))
+                        group["execution"]["wall_time_seconds"], expected, True))
 
-    for name, ranks, timeout, expected in entries:
+    for name, ranks, timeout, expected, shard_per_case in entries:
         blocks = re.findall(rf"^\s*svmp_add_gtest\({name}\s+([^)]*)\)", cmake, re.MULTILINE)
         assert len(blocks) == 1, name
         args = shlex.split(blocks[0])
@@ -130,6 +131,8 @@ def test_physics_ctest_registers_frozen_mpi_filters_and_timeouts():
         assert int(args[args.index("TIMEOUT") + 1]) == timeout
         filters = args[args.index("FILTER") + 1].split(":")
         assert sorted(filters) == sorted(expected), name
+        if shard_per_case:
+            assert int(args[args.index("SHARDS") + 1]) == len(expected), name
 
 
 def test_wp7_real_properties_are_serialized_without_integer_truncation():

@@ -435,12 +435,14 @@ if(PHYSICS_BUILD_TESTS)
             TIMEOUT 1800
             LABELS MPI physics free-surface sharp-boundary
         )
+        # The cut-stability entries use one shard per case: SHARDS equals the
+        # number of cases in FILTER.
         svmp_add_gtest(Physics_FreeSurfaceCutStability_MPI_2
             TARGET test_physics
             MPI_RANKS 2
-            FILTER "FreeSurfaceCutStabilityMPI.TwoFluidPhaseIdentityIsInvariantAcrossSideAndPartitionChanges:FreeSurfaceCutStabilityMPI.PhysicalWetBlocksAndDisconnectedIslandsAreInvariantAcrossDryMPIData:FreeSurfaceCutStabilityMPI.DistributedMovingCutRemainsStableAcrossBlockAndMetisPartitions:FreeSurfaceCutStabilityMPI.LimitedMetisHaloFailsClosedOnIncompleteAggregationSupport:FreeSurfaceCutStabilityMPI.TwoRankFractionOrientationRegimeMatrixMatchesSerial"
+            FILTER "FreeSurfaceCutStabilityMPI.TwoFluidPhaseIdentityIsInvariantAcrossSideAndPartitionChanges:FreeSurfaceCutStabilityMPI.TwoFluidAcceptedStageHistoryRejectsRankDivergence:FreeSurfaceCutStabilityMPI.PhysicalWetBlocksAndDisconnectedIslandsAreInvariantAcrossDryMPIData:FreeSurfaceCutStabilityMPI.DistributedMovingCutRemainsStableAcrossBlockAndMetisPartitions:FreeSurfaceCutStabilityMPI.LimitedMetisHaloFailsClosedOnIncompleteAggregationSupport:FreeSurfaceCutStabilityMPI.TwoRankFractionOrientationRegimeMatrixMatchesSerial"
             COST 270
-            SHARDS 5
+            SHARDS 6
             TIMEOUT 43200
             LABELS MPI physics free-surface
         )
