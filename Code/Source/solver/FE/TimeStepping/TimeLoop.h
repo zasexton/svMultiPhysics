@@ -10,6 +10,7 @@
 
 #include "Backends/Interfaces/BackendFactory.h"
 #include "Backends/Interfaces/LinearSolver.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/TransientSystem.h"
 #include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/TimeHistory.h"
@@ -65,20 +66,12 @@ struct GeneralizedAlphaStageMetadata {
     double gamma{1.0};
 };
 
-/** Rank-local mesh identity captured with a converged operator stage. */
-struct CandidateStageMeshRevision {
-    std::uint64_t geometry_revision{0};
-    std::uint64_t topology_revision{0};
-    std::uint64_t ownership_revision{0};
-    std::uint64_t numbering_revision{0};
-    std::uint64_t field_layout_revision{0};
-    std::uint64_t label_revision{0};
-    std::uint64_t active_configuration_epoch{0};
-    std::uint64_t coordinate_configuration_key{0};
-
-    friend bool operator==(const CandidateStageMeshRevision&,
-                           const CandidateStageMeshRevision&) = default;
-};
+/**
+ * Rank-local mesh identity captured with a converged operator stage: the
+ * operator-stage geometry stamp, filled by
+ * systems::record_support::captureOperatorStageGeometry.
+ */
+using CandidateStageMeshRevision = systems::OperatorStageGeometryMetadata;
 
 /**
  * @brief Immutable snapshot of a converged time-integration operator stage.
@@ -116,6 +109,17 @@ struct CandidateStageObservation {
     std::optional<CandidateStageMeshRevision> mesh_revision{};
     const backends::GenericVector* state_vector{nullptr};
     const backends::GenericVector* rate_vector{nullptr};
+    /**
+     * The time level the integrator issued for this attempt: the level body
+     * of the issuing site (endpointTimeLevel or generalizedAlphaTimeLevel,
+     * StepIntegration.h) with the run's capability row and record name,
+     * plus what only the observation has: the operator's first-derivative
+     * stencil (`rate_stencil`), the stage geometry stamp
+     * (`expected_stage_geometry`, equal to `mesh_revision`) and the
+     * derivative fields (equal to `time_derivative_fields`).  The loose
+     * members above hold the same values.
+     */
+    systems::OperatorStageMeasurementMetadata time_level{};
 };
 
 struct TimeLoopOptions {

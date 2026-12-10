@@ -2205,6 +2205,8 @@ TEST(TimeLoopCallbacks,
                     ASSERT_EQ(observation.time_derivative_fields.size(), 1u);
                     EXPECT_EQ(observation.time_derivative_fields.front(),
                               observed_field);
+                    EXPECT_EQ(observation.time_level.derivative_fields,
+                              observation.time_derivative_fields);
                 };
             callbacks.on_step_candidate_ready =
                 [&](svmp::FE::timestepping::TimeHistory& history,

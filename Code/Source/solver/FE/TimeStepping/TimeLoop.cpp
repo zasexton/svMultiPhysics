@@ -15,6 +15,7 @@
 #include "Sparsity/SparsityPattern.h"
 #include "Systems/ExactAccumulator.h"
 #include "Systems/FieldBinding.h"
+#include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
 #include "TimeStepping/GeneralizedAlpha.h"
@@ -23,6 +24,7 @@
 #include "TimeStepping/MultiStageScheme.h"
 #include "TimeStepping/NewmarkBeta.h"
 #include "TimeStepping/OverlappingFieldInitialization.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 #include "TimeStepping/VSVO_BDF_Controller.h"
 #include "Core/Logger.h"
@@ -1409,6 +1411,9 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             "generalized-alpha only when the system temporal order is "
             "exactly one");
     }
+    // The one capability row and record name of every time level of this run (options_ is fixed in a run).
+    const auto stage_capabilities = operatorStageCapabilities(options_);
+    const auto stage_record_name = operatorStageRecordName(options_);
 
     if (transient.system().hasBorderedGlobalFields()) {
         // The bordered global DOFs keep their history in the system, and this
@@ -2054,8 +2059,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         const bool timed_constraints =
             candidateStageBooleanMinMax(sys, sys.constraintDependencyDeclaration().value.time).second;
         const auto stageTime = [&](int i) {
-            const double c = method.c[static_cast<std::size_t>(i)];
-            return c == 1.0 ? t_end_step : t_step + c * dt_step;
+            return utils::stageCoordinateTime(method.c[static_cast<std::size_t>(i)], t_step, dt_step, t_end_step);
         };
         const auto updateConstraintTime = [&](double time) {
             if (timed_constraints) sys.updateConstraints(time, dt_step);
@@ -2888,8 +2892,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
             auto prepareCandidateStageObservation = [
                 &](const systems::TimeIntegrator& stage_integrator,
-                    double state_time,
-                    double rate_time,
+                    const auto& make_level,
                     std::optional<GeneralizedAlphaStageMetadata>
                         generalized_alpha) {
                 if (!callbacks.on_candidate_stage) {
@@ -2900,9 +2903,14 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 FE_CHECK_NOT_NULL(candidate_stage_rate.get(),
                                   "TimeLoop candidate-stage rate scratch");
 
+                // The issuing site's level body, called only for a listener: a run without one builds no level.
+                const int level_order = transient.system().temporalOrder();
+                auto level = make_level(level_order, static_cast<std::uint64_t>(history.stepIndex() + 1),
+                                        static_cast<std::uint64_t>(attempt));
+
                 auto stage_view =
-                    makeAcceptedTimeStepStateView(history, state_time);
-                const double stage_dt = state_time - t;
+                    makeAcceptedTimeStepStateView(history, level.state_time);
+                const double stage_dt = level.state_time - t;
                 stage_view.effective_dt =
                     (std::isfinite(stage_dt) && stage_dt > 0.0)
                         ? stage_dt
@@ -2955,25 +2963,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     const auto& mesh =
                         transient.system().meshAccess();
                     if (mesh.revisionTrackingAvailable()) {
-                        stage_mesh_revision =
-                            CandidateStageMeshRevision{
-                                .geometry_revision =
-                                    mesh.geometryRevision(),
-                                .topology_revision =
-                                    mesh.topologyRevision(),
-                                .ownership_revision =
-                                    mesh.ownershipRevision(),
-                                .numbering_revision =
-                                    mesh.numberingRevision(),
-                                .field_layout_revision =
-                                    mesh.fieldLayoutRevision(),
-                                .label_revision =
-                                    mesh.labelRevision(),
-                                .active_configuration_epoch =
-                                    mesh.activeConfigurationEpoch(),
-                                .coordinate_configuration_key =
-                                    mesh.coordinateConfigurationKey(),
-                            };
+                        stage_mesh_revision = systems::record_support::
+                            captureOperatorStageGeometry(mesh);
                     }
                 } catch (const std::exception& error) {
                     throw systems::InvalidStateException(
@@ -2986,24 +2977,27 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         "failed with an unknown exception");
                 }
 
+                auto derivative_fields = transient.system().timeDerivativeFields(options_.newton.residual_op);
+                level.rate_stencil = stencil;  // what only the observation has: stencil, stamp, fields
+                level.expected_stage_geometry = stage_mesh_revision;
+                level.derivative_fields = derivative_fields;
                 prepared_candidate_stage = CandidateStageObservation{
                     .scheme = options_.scheme,
-                    .temporal_order = transient.system().temporalOrder(),
+                    .temporal_order = level_order,
                     .step_index = history.stepIndex() + 1,
                     .attempt_index = attempt,
                     .step_start_time = t,
                     .step_end_time = solve_time,
-                    .state_time = state_time,
-                    .rate_time = rate_time,
+                    .state_time = level.state_time,
+                    .rate_time = level.rate_time,
                     .dt = dt,
                     .generalized_alpha = std::move(generalized_alpha),
-                    .time_derivative_fields =
-                        transient.system().timeDerivativeFields(
-                            options_.newton.residual_op),
+                    .time_derivative_fields = std::move(derivative_fields),
                     .mesh_revision =
                         std::move(stage_mesh_revision),
                     .state_vector = candidate_stage_state.get(),
                     .rate_vector = candidate_stage_rate.get(),
+                    .time_level = std::move(level),
                 };
             };
 
@@ -3015,8 +3009,10 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     if (nr.converged) {
                         prepareCandidateStageObservation(
                             transient.integrator(),
-                            solve_time,
-                            solve_time,
+                            [&](int level_order, std::uint64_t level_step, std::uint64_t level_attempt) {
+                                return endpointTimeLevel(stage_capabilities, stage_record_name, level_order,
+                                                         level_step, level_attempt, t, solve_time, dt);
+                            },
                             std::nullopt);
                     }
                 } else if (options_.scheme == SchemeKind::BDF2) {
@@ -3121,10 +3117,10 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 	                    if (temporal_order <= 1) {
                         // A continued algorithmic rate carries the clock of its last accepted step.
                         // A new rate estimate starts at the current accepted state.
-                        const bool continuing_rate = history.stepIndex() > 0 && history.hasUDotState();
-                        const double previous_step = continuing_rate ? dt_prev_step : dt;
-                        const auto step_params = utils::generalizedAlphaFirstOrderForStep(
-                            options_.generalized_alpha_rho_inf, previous_step, dt);
+                        const auto step_params = utils::generalizedAlphaFirstOrderForAttempt(
+                            options_.generalized_alpha_rho_inf,
+                            /*continuing_rate=*/history.stepIndex() > 0 && history.hasUDotState(), dt_prev_step,
+                            dt);
                         if (!generalized_alpha_fo || *ga1_params != step_params) {
                             ga1_params = step_params;
                             generalized_alpha_fo = std::make_shared<const GeneralizedAlphaFirstOrderIntegrator>(
@@ -3508,7 +3504,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         BorderedRateInSecondSlot bordered_rate_slot(sys);
 
                         systems::TransientSystem transient_stage(transient.system(), generalized_alpha_fo);
-                        const double stage_time = ga1_params->alpha_f == 1.0 ? solve_time : t + ga1_params->alpha_f * dt;
+                        const double stage_time = utils::stageCoordinateTime(ga1_params->alpha_f, t, dt, solve_time);
                         // The stage-to-endpoint map of this step, applied to the fields
                         // here and by the system to the state it owns.
                         const auto stage_endpoint = generalizedAlphaStageEndpointMap(
@@ -3537,8 +3533,12 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         if (nr.converged) {
                             prepareCandidateStageObservation(
                                 *generalized_alpha_fo,
-                                stage_time,
-                                ga1_params->alpha_m == 1.0 ? solve_time : t + ga1_params->alpha_m * dt,
+                                [&](int level_order, std::uint64_t level_step, std::uint64_t level_attempt) {
+                                    return generalizedAlphaTimeLevel(
+                                        stage_capabilities, stage_record_name, *ga1_params, level_order,
+                                        level_step, level_attempt, t, solve_time, dt, stage_time,
+                                        utils::stageCoordinateTime(ga1_params->alpha_m, t, dt, solve_time));
+                                },
                                 GeneralizedAlphaStageMetadata{
                                     .alpha_f = ga1_params->alpha_f,
                                     .alpha_m = ga1_params->alpha_m,
@@ -3652,7 +3652,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                                                        history.uPrev2().localSpan());
 
                         systems::TransientSystem transient_stage(transient.system(), generalized_alpha_so);
-                        const double stage_time = ga2_params->alpha_f == 1.0 ? solve_time : t + ga2_params->alpha_f * dt;
+                        const double stage_time = utils::stageCoordinateTime(ga2_params->alpha_f, t, dt, solve_time);
                         {
                             const StageConstraintInterpolationScope stage_constraints(
                                 transient.system(), stage_time, t, solve_time, ga2_params->alpha_f);

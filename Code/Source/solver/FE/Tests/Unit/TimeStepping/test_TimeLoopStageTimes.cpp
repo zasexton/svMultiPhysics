@@ -20,6 +20,8 @@
 #include "Systems/FESystem.h"
 #include "Systems/FieldBinding.h"
 #include "Systems/FormsInstaller.h"
+#include "Systems/MeshBoundaryRecordSupport.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
@@ -30,8 +32,10 @@
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/VSVO_BDF_Controller.h"
 #include "TimeStepping/NewmarkBeta.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
+#include "TimeStepping/TimeSteppingUtils.h"
 
 #include <algorithm>
 #include <array>
@@ -192,11 +196,13 @@ RunResult runOneStep(svmp::FE::timestepping::SchemeKind scheme,
                      std::optional<double> previous_step = std::nullopt,
                      const svmp::FE::timestepping::TimeLoopCallbacks& callbacks = {},
                      std::function<void(svmp::FE::systems::FESystem&)> add_constraints = {},
-                     std::vector<Real> u0 = {1.0, -0.5, 0.25, 2.0})
+                     std::vector<Real> u0 = {1.0, -0.5, 0.25, 2.0},
+                     std::shared_ptr<svmp::FE::forms::test::SingleTetraMeshAccess> mesh_access = {})
 {
     RunResult out;
 
-    auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+    auto mesh = mesh_access ? std::move(mesh_access)
+                            : std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
     auto space = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, 1);
 
     svmp::FE::systems::FESystem sys(mesh);
@@ -602,6 +608,342 @@ TEST(TimeLoopStageTimes, CandidateStageClockKeepsItsBits)
         SCOPED_TRACE(scheme == SchemeKind::BDF2 ? "BDF2" : "VSVO-BDF");
         EXPECT_THROW((void)observe(scheme, 1.0, 1.25, 0.1, std::nullopt),
                      svmp::FE::NotImplementedException);
+    }
+}
+
+// The time loop issues one time level with each candidate-stage observation.
+// The level is the level body of the issuing site on the site's operands
+// (endpointTimeLevel for Backward Euler and DG0, generalizedAlphaTimeLevel
+// for first-order generalized-alpha), with the run's capability row and
+// record name from the one table, plus the three members only an observation
+// has: the operator's first-derivative stencil, the stage geometry stamp and
+// the derivative fields.  The loose observation members hold the same values.
+namespace {
+
+namespace issued_level {
+
+namespace ts = svmp::FE::timestepping;
+namespace systems = svmp::FE::systems;
+
+/// The single tetrahedron with mesh revision tracking and eight distinct
+/// revision words.
+class RevisionTrackedTetraMeshAccess final : public svmp::FE::forms::test::SingleTetraMeshAccess {
+public:
+    [[nodiscard]] bool revisionTrackingAvailable() const override { return true; }
+    [[nodiscard]] std::uint64_t geometryRevision() const override { return 0x11u; }
+    [[nodiscard]] std::uint64_t topologyRevision() const override { return 0x22u; }
+    [[nodiscard]] std::uint64_t ownershipRevision() const override { return 0x33u; }
+    [[nodiscard]] std::uint64_t numberingRevision() const override { return 0x44u; }
+    [[nodiscard]] std::uint64_t fieldLayoutRevision() const override { return 0x55u; }
+    [[nodiscard]] std::uint64_t labelRevision() const override { return 0x66u; }
+    [[nodiscard]] std::uint64_t activeConfigurationEpoch() const override { return 0x77u; }
+    [[nodiscard]] std::uint64_t coordinateConfigurationKey() const override { return 0x88u; }
+};
+
+constexpr systems::OperatorStageGeometryMetadata kTrackedStamp{
+    .geometry_revision = 0x11u,
+    .topology_revision = 0x22u,
+    .ownership_revision = 0x33u,
+    .numbering_revision = 0x44u,
+    .field_layout_revision = 0x55u,
+    .label_revision = 0x66u,
+    .active_configuration_epoch = 0x77u,
+    .coordinate_configuration_key = 0x88u,
+};
+
+struct IssuedStage {
+    ts::CandidateStageObservation observation{};  ///< vector pointers cleared after the callback
+    /// captureOperatorStageGeometry(system.meshAccess()) taken inside the callback, when the mesh tracks revisions.
+    std::optional<systems::OperatorStageGeometryMetadata> live_stamp{};
+};
+
+/// Every candidate stage of a run of the one-field model from t0 to t_end with step dt.
+std::vector<IssuedStage> issuedStages(ts::SchemeKind scheme, double t0, double t_end, double dt, double rho_inf,
+                                      std::shared_ptr<svmp::FE::forms::test::SingleTetraMeshAccess> mesh = {})
+{
+    std::vector<IssuedStage> stages;
+    const systems::FESystem* system = nullptr;
+    ts::TimeLoopCallbacks callbacks;
+    callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
+        IssuedStage issued{stage, std::nullopt};
+        issued.observation.state_vector = nullptr;
+        issued.observation.rate_vector = nullptr;
+        if (system == nullptr) {
+            ADD_FAILURE() << "the system was not recorded before the run";
+        } else if (system->meshAccess().revisionTrackingAvailable()) {
+            issued.live_stamp = systems::record_support::captureOperatorStageGeometry(system->meshAccess());
+        }
+        stages.push_back(std::move(issued));
+    };
+    (void)runOneStep(
+        scheme, dt, /*lambda=*/1.0,
+        [&](ts::TimeLoopOptions& opts) {
+            opts.t0 = t0;
+            opts.t_end = t_end;
+            opts.generalized_alpha_rho_inf = rho_inf;
+        },
+        std::nullopt, callbacks,
+        // Runs before setup; it only records the system the callback reads the mesh access from.
+        [&](systems::FESystem& sys) { system = &sys; }, {1.0, -0.5, 0.25, 2.0}, std::move(mesh));
+    return stages;
+}
+
+ts::TimeLoopOptions schemeOptions(ts::SchemeKind scheme, double rho_inf = 0.5)
+{
+    ts::TimeLoopOptions options;
+    options.scheme = scheme;
+    options.generalized_alpha_rho_inf = rho_inf;
+    return options;
+}
+
+/// The part of a level that a level body sets: the level without the three
+/// members only an observation adds.
+systems::OperatorStageMeasurementMetadata bodyPart(systems::OperatorStageMeasurementMetadata level)
+{
+    level.rate_stencil.reset();
+    level.expected_stage_geometry.reset();
+    level.derivative_fields.clear();
+    return level;
+}
+
+std::uint64_t bits(double value) { return std::bit_cast<std::uint64_t>(value); }
+
+/// The level equals @p expected in every member, and its reals have the same bits.
+void expectLevel(const systems::OperatorStageMeasurementMetadata& level,
+                 const systems::OperatorStageMeasurementMetadata& expected)
+{
+    EXPECT_TRUE(level == expected);
+    EXPECT_EQ(level.scheme_name, expected.scheme_name);
+    EXPECT_TRUE(level.capabilities == expected.capabilities);
+    EXPECT_EQ(level.temporal_order, expected.temporal_order);
+    EXPECT_EQ(level.prospective_accepted_step, expected.prospective_accepted_step);
+    EXPECT_EQ(level.prospective_attempt, expected.prospective_attempt);
+    for (const auto& [actual, reference] : {std::pair{level.step_start_time, expected.step_start_time},
+                                            std::pair{level.step_end_time, expected.step_end_time},
+                                            std::pair{level.state_time, expected.state_time},
+                                            std::pair{level.rate_time, expected.rate_time},
+                                            std::pair{level.dt, expected.dt},
+                                            std::pair{level.stage_fraction, expected.stage_fraction},
+                                            std::pair{level.rate_fraction, expected.rate_fraction},
+                                            std::pair{level.rate_stencil_time, expected.rate_stencil_time}}) {
+        EXPECT_EQ(bits(actual), bits(reference));
+    }
+    ASSERT_EQ(level.integrator_parameters.size(), expected.integrator_parameters.size());
+    for (std::size_t i = 0; i < level.integrator_parameters.size(); ++i) {
+        EXPECT_EQ(level.integrator_parameters[i].first, expected.integrator_parameters[i].first);
+        EXPECT_EQ(bits(level.integrator_parameters[i].second), bits(expected.integrator_parameters[i].second));
+    }
+}
+
+/// The loose members of the observation hold the level's values, and the
+/// level's observation-only members are the loose stamp and derivative fields.
+void expectLooseMembersAreTheLevel(const ts::CandidateStageObservation& observation)
+{
+    const auto& level = observation.time_level;
+    EXPECT_EQ(level.temporal_order, observation.temporal_order);
+    EXPECT_EQ(level.prospective_accepted_step, static_cast<std::uint64_t>(observation.step_index));
+    EXPECT_EQ(level.prospective_attempt, static_cast<std::uint64_t>(observation.attempt_index));
+    EXPECT_EQ(bits(level.step_start_time), bits(observation.step_start_time));
+    EXPECT_EQ(bits(level.step_end_time), bits(observation.step_end_time));
+    EXPECT_EQ(bits(level.state_time), bits(observation.state_time));
+    EXPECT_EQ(bits(level.rate_time), bits(observation.rate_time));
+    EXPECT_EQ(bits(level.dt), bits(observation.dt));
+    EXPECT_EQ(level.expected_stage_geometry, observation.mesh_revision);
+    // Empty for this model (its recording kernel hides the form from the search);
+    // TimeLoopCallbacks.CandidateStageDerivativeFieldsFollowResidualOperatorTag checks a model with one.
+    EXPECT_EQ(level.derivative_fields, observation.time_derivative_fields);
+    EXPECT_EQ(level.integrator_parameters.empty(), !observation.generalized_alpha.has_value());
+    EXPECT_EQ(level.generalized_alpha.has_value(), observation.generalized_alpha.has_value());
+    if (level.generalized_alpha.has_value() && observation.generalized_alpha.has_value()) {
+        EXPECT_EQ(bits(level.generalized_alpha->alpha_f), bits(observation.generalized_alpha->alpha_f));
+        EXPECT_EQ(bits(level.generalized_alpha->alpha_m), bits(observation.generalized_alpha->alpha_m));
+        ASSERT_TRUE(level.generalized_alpha->gamma.has_value());
+        EXPECT_EQ(bits(*level.generalized_alpha->gamma), bits(observation.generalized_alpha->gamma));
+    }
+}
+
+/// The first-derivative stencil @p integrator builds for a step of length @p dt.
+svmp::FE::assembly::TimeDerivativeStencil integratorStencil(const systems::TimeIntegrator& integrator, double dt)
+{
+    const std::vector<Real> zeros(4u, Real{0.0});
+    const std::array<std::span<const Real>, 2> history{std::span<const Real>(zeros), std::span<const Real>(zeros)};
+    systems::SystemStateView view;
+    view.dt = dt;
+    view.effective_dt = dt;
+    view.u_history = history;
+    const auto context = integrator.buildContext(/*max_time_derivative_order=*/1, view);
+    EXPECT_TRUE(context.dt1.has_value());
+    return context.dt1.value_or(svmp::FE::assembly::TimeDerivativeStencil{});
+}
+
+} // namespace issued_level
+
+} // namespace
+
+TEST(TimeLoopStageTimes, IssuesTheEndpointLevelBodyForBackwardEulerAndDG0)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    using namespace issued_level;
+    struct Interval {
+        double t0;
+        double t_end;
+        double dt;
+        std::size_t stages;
+    };
+    for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
+        const bool backward_euler = scheme == ts::SchemeKind::BackwardEuler;
+        SCOPED_TRACE(backward_euler ? "backward Euler" : "DG0");
+        const auto options = schemeOptions(scheme);
+        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto record_name = ts::operatorStageRecordName(options);
+        // The table rows of the two schemes that share this site (OD-F1-1 (b)): DG0 is observed only.
+        EXPECT_EQ(record_name, backward_euler ? "BackwardEuler" : "DG0");
+        EXPECT_TRUE(capabilities.observation_available);
+        EXPECT_EQ(capabilities.endpoint_stage, backward_euler);
+        EXPECT_FALSE(capabilities.exact_capture_required);
+        EXPECT_EQ(capabilities.endpoint_work_eligible, backward_euler);
+
+        for (const auto& interval : {Interval{1.0, 1.25, 0.1, 3u}, Interval{0.2, 0.9, 1.0, 1u}}) {
+            SCOPED_TRACE("from t = " + std::to_string(interval.t0));
+            const auto stages = issuedStages(scheme, interval.t0, interval.t_end, interval.dt, 0.5);
+            ASSERT_EQ(stages.size(), interval.stages);
+            for (const auto& issued : stages) {
+                const auto& observation = issued.observation;
+                const auto& level = observation.time_level;
+                expectLooseMembersAreTheLevel(observation);
+                // The endpoint body on the operands the site holds: the order, step, attempt, t, solve_time, dt.
+                expectLevel(bodyPart(level),
+                            ts::endpointTimeLevel(capabilities, record_name, 1,
+                                                  static_cast<std::uint64_t>(observation.step_index),
+                                                  static_cast<std::uint64_t>(observation.attempt_index),
+                                                  observation.step_start_time, observation.step_end_time,
+                                                  observation.dt));
+                // The endpoint shape, which DG0 has without certifying an endpoint stage.
+                EXPECT_TRUE(level.integrator_parameters.empty());
+                EXPECT_FALSE(level.generalized_alpha.has_value());
+                EXPECT_EQ(level.stage_fraction, 1.0);
+                EXPECT_EQ(level.rate_fraction, 1.0);
+                EXPECT_EQ(bits(level.state_time), bits(level.step_end_time));
+                EXPECT_EQ(bits(level.rate_stencil_time), bits(level.state_time - level.step_start_time));
+                const auto identities = systems::operatorStageTimeIdentities(level, 64.0);
+                EXPECT_TRUE(identities.finite_times && identities.positive_step && identities.stage_fraction &&
+                            identities.shape && identities.end_time && identities.state_time &&
+                            identities.rate_time && identities.rate_stencil_time);
+                // What only the observation has: the integrator's dt1 and, on a mesh that does
+                // not track revisions, no stamp.
+                ASSERT_TRUE(level.rate_stencil.has_value());
+                EXPECT_TRUE(*level.rate_stencil ==
+                            integratorStencil(systems::BackwardDifferenceIntegrator{}, observation.dt));
+                EXPECT_FALSE(level.expected_stage_geometry.has_value());
+                EXPECT_FALSE(issued.live_stamp.has_value());
+            }
+            if (interval.t0 == 1.0) {
+                // The F0.3 clock: 1.1 - 1 is not the step 0.1.
+                EXPECT_EQ(bits(stages.front().observation.time_level.rate_stencil_time), 0x3fb99999999999a0u);
+            }
+        }
+    }
+}
+
+TEST(TimeLoopStageTimes, IssuesTheParameterLevelBodyForGeneralizedAlpha)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    using namespace issued_level;
+    for (const double rho_inf : {0.5, 0.0}) {
+        SCOPED_TRACE("rho_inf = " + std::to_string(rho_inf));
+        const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, rho_inf);
+        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto record_name = ts::operatorStageRecordName(options);
+        EXPECT_EQ(record_name, "GeneralizedAlphaFirstOrder");
+        EXPECT_TRUE(capabilities.observation_available);
+        EXPECT_FALSE(capabilities.endpoint_stage);
+        EXPECT_TRUE(capabilities.exact_capture_required);
+        EXPECT_FALSE(capabilities.endpoint_work_eligible);
+
+        // Three steps from t = 1: two of 0.1 and a shorter remainder, whose parameters are nonuniform.
+        const auto stages = issuedStages(ts::SchemeKind::GeneralizedAlpha, 1.0, 1.25, 0.1, rho_inf);
+        ASSERT_EQ(stages.size(), 3u);
+        double previous_step = 0.0;
+        for (std::size_t i = 0; i < stages.size(); ++i) {
+            SCOPED_TRACE("step " + std::to_string(i + 1u));
+            const auto& observation = stages[i].observation;
+            const auto& level = observation.time_level;
+            expectLooseMembersAreTheLevel(observation);
+            ASSERT_TRUE(observation.generalized_alpha.has_value());
+            // The operands the site holds: the step's parameters (the loose triple) and its stage times.
+            const ts::utils::GeneralizedAlphaFirstOrderParams params{
+                .alpha_m = observation.generalized_alpha->alpha_m,
+                .alpha_f = observation.generalized_alpha->alpha_f,
+                .gamma = observation.generalized_alpha->gamma,
+            };
+            // They are the carried-rate rule's: the rate continues from the second step on.
+            EXPECT_TRUE(params == ts::utils::generalizedAlphaFirstOrderForAttempt(rho_inf, /*continuing_rate=*/i > 0u,
+                                                                                previous_step, observation.dt));
+            previous_step = observation.dt;
+            const double start = observation.step_start_time;
+            const double end = observation.step_end_time;
+            const double dt = observation.dt;
+            expectLevel(bodyPart(level),
+                        ts::generalizedAlphaTimeLevel(
+                            capabilities, record_name, params, 1, static_cast<std::uint64_t>(observation.step_index),
+                            static_cast<std::uint64_t>(observation.attempt_index), start, end, dt,
+                            ts::utils::stageCoordinateTime(params.alpha_f, start, dt, end),
+                            ts::utils::stageCoordinateTime(params.alpha_m, start, dt, end)));
+            // The row and the name are the table's GA outputs; exact capture also at alpha_f = 1.
+            EXPECT_TRUE(level.capabilities == capabilities);
+            EXPECT_EQ(level.scheme_name, record_name);
+            ASSERT_EQ(level.integrator_parameters.size(), 4u);
+            EXPECT_EQ(bits(level.stage_fraction), bits(params.alpha_f));
+            EXPECT_EQ(bits(level.rate_fraction), bits(params.alpha_m));
+            if (rho_inf == 0.0) {
+                EXPECT_EQ(level.stage_fraction, 1.0);
+                EXPECT_EQ(bits(level.state_time), bits(end));
+            }
+            const auto identities = systems::operatorStageTimeIdentities(level, 64.0);
+            EXPECT_TRUE(identities.finite_times && identities.positive_step && identities.stage_fraction &&
+                        identities.shape && identities.end_time && identities.state_time &&
+                        identities.rate_time && identities.rate_stencil_time);
+            // The operator's own dt1: the stage integrator with the step's parameters, the injected rate in slot 2.
+            ASSERT_TRUE(level.rate_stencil.has_value());
+            const ts::GeneralizedAlphaFirstOrderIntegrator stage_integrator(
+                ts::GeneralizedAlphaFirstOrderIntegratorOptions{
+                    .alpha_m = params.alpha_m,
+                    .alpha_f = params.alpha_f,
+                    .gamma = params.gamma,
+                    .history_rate_order = 0,
+                });
+            EXPECT_TRUE(*level.rate_stencil == integratorStencil(stage_integrator, dt));
+            EXPECT_FALSE(level.expected_stage_geometry.has_value());
+            EXPECT_FALSE(stages[i].live_stamp.has_value());
+        }
+    }
+}
+
+TEST(TimeLoopStageTimes, IssuedLevelCarriesTheLiveStageGeometryStamp)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    using namespace issued_level;
+    for (const auto scheme :
+         {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0, ts::SchemeKind::GeneralizedAlpha}) {
+        SCOPED_TRACE(std::string(ts::operatorStageRecordName(schemeOptions(scheme))));
+        const auto stages = issuedStages(scheme, 1.0, 1.25, 0.1, 0.5,
+                                         std::make_shared<RevisionTrackedTetraMeshAccess>());
+        ASSERT_EQ(stages.size(), 3u);
+        for (const auto& issued : stages) {
+            const auto& level = issued.observation.time_level;
+            // The capture function's stamp of the live mesh, word for word, and the loose stamp.
+            ASSERT_TRUE(issued.live_stamp.has_value());
+            ASSERT_TRUE(level.expected_stage_geometry.has_value());
+            EXPECT_EQ(*level.expected_stage_geometry, *issued.live_stamp);
+            EXPECT_EQ(*level.expected_stage_geometry, kTrackedStamp);
+            EXPECT_EQ(level.expected_stage_geometry, issued.observation.mesh_revision);
+        }
     }
 }
 
