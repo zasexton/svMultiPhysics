@@ -14834,6 +14834,386 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// The contact-stage candidate of a stage with integrator parameters is built
+// from the captured operator stage of the same level, and the stage of a level
+// without parameters from none.  A missing or unexpected capture is refused
+// with one text; a capture whose parameters, stage time or stage fraction
+// differ from the stage's, or whose stamp names another geometry, with a
+// second; both before any geometry is refreshed.  A consistent capture passes
+// both checks and reaches the capture's wall provenance, which this interface
+// declares no wall for.
+TEST(ApplicationDriverLevelSetWorkflows,
+     ContactStageCandidateRequiresTheCaptureOfItsOwnLevel)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+  energy_golden::CompleteEnergyGoldenRun run;
+  ActiveCutContextRefreshCache refresh_cache;
+  const auto requests = activeCutVolumeRequests(*run.params);
+  const auto stamp =
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(
+          run.sim.fe_system->meshAccess());
+  const ts::test::IssuedAttempt attempt{
+      .step = 2u, .attempt = 0u, .start = 0.05, .end = 0.1, .dt = 0.05};
+  const auto level = ts::test::issuedParameterLevel(0.5, attempt);
+  const auto endpoint =
+      ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
+  const auto flat = [](const Level& stage)
+      -> std::optional<fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance> {
+    const auto& parameters = stage.integrator_parameters;
+    if (parameters.empty()) {
+      return std::nullopt;
+    }
+    return fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
+        parameters.at(0).second, parameters.at(1).second,
+        parameters.at(2).second, parameters.at(3).second};
+  };
+  const auto capture_of = [&](const Level& stage) {
+    return DynamicContactFirstOrderGeneralizedAlphaObservation{
+        .step_index = static_cast<int>(stage.prospective_accepted_step),
+        .attempt_index = static_cast<int>(stage.prospective_attempt),
+        .step_start_time = stage.step_start_time,
+        .step_end_time = stage.step_end_time,
+        .state_time = stage.state_time,
+        .rate_time = stage.rate_time,
+        .mesh_revision = stamp,
+        .contact_wall_boundary_fingerprint = 1u,
+        .provenance = *flat(stage),
+    };
+  };
+  const auto build =
+      [&](const Level& stage,
+          const DynamicContactFirstOrderGeneralizedAlphaObservation* capture) {
+        try {
+          (void)buildAcceptedFreeSurfaceContactStageCandidate(
+              run.sim, *run.params, run.lifecycle, refresh_cache, requests,
+              stage.state_time, stage.stage_fraction, 0.05, 3u, 5u,
+              run.previous_solution, run.solution, nullptr, flat(stage),
+              capture);
+        } catch (const std::invalid_argument& error) {
+          return std::string("invalid_argument: ") + error.what();
+        } catch (const std::runtime_error& error) {
+          return std::string("runtime_error: ") + error.what();
+        }
+        return std::string("built");
+      };
+  const std::string presence =
+      "runtime_error: [svMultiPhysics::Application] First-order "
+      "generalized-alpha contact-stage construction requires its exact "
+      "operator-stage field snapshot.";
+  const std::string stale =
+      "runtime_error: [svMultiPhysics::Application] Exact generalized-alpha "
+      "operator-stage base-mesh or contact-wall snapshot is stale for "
+      "contact-stage construction.";
+
+  const auto consistent = capture_of(level);
+  EXPECT_EQ(build(level, nullptr), presence) << "no capture";
+  EXPECT_EQ(build(endpoint, &consistent), presence) << "unexpected capture";
+  {
+    auto moved = level;
+    moved.integrator_parameters.at(2).second += 0.125;
+    const auto capture = capture_of(moved);
+    EXPECT_EQ(build(level, &capture), stale) << "other parameters";
+  }
+  {
+    auto moved = level;
+    moved.state_time += 1.0e-3;
+    const auto capture = capture_of(moved);
+    EXPECT_EQ(build(level, &capture), stale) << "other stage time";
+  }
+  {
+    auto moved = level;
+    moved.stage_fraction += 1.0e-6;
+    EXPECT_EQ(build(moved, &consistent), stale) << "other stage fraction";
+  }
+  {
+    auto capture = consistent;
+    capture.mesh_revision.geometry_revision += 1u;
+    EXPECT_EQ(build(level, &capture), stale) << "stamp of another geometry";
+  }
+  EXPECT_EQ(build(level, &consistent),
+            "invalid_argument: Dynamic-contact wall provenance requires at "
+            "least one wall marker.");
+#endif
+}
+
+// The contact-stage participant hooks the candidate stage only when a dynamic
+// contact law is declared and the run's integrator requires exact capture of
+// its stages (generalized-alpha) on a system of temporal order one.  Every
+// other integrator, or a run without a dynamic contact law, takes no hook.
+// Exact capture on a system of another temporal order is refused at
+// construction with its text.
+TEST(ApplicationDriverLevelSetWorkflows,
+     ContactStageParticipantHooksTheCandidateStageOnlyForExactCapture)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  energy_golden::CompleteEnergyGoldenRun run;
+  ASSERT_EQ(run.sim.fe_system->temporalOrder(), 1);
+  const auto n = run.sim.fe_system->dofHandler().getNumDofs();
+  for (const auto scheme : ts::test::kSchemeKinds) {
+    const auto name =
+        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    SCOPED_TRACE(std::string(name));
+    const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
+    const fs::ContactStageParticipant armed(run.context(scheme, name), true,
+                                            {}, n);
+    EXPECT_EQ(armed.hooks(), exact ? ts::StepHook::CandidateStage
+                                   : ts::StepHook::None);
+    EXPECT_EQ(armed.capture_dynamic_contact_generalized_alpha, exact);
+    const fs::ContactStageParticipant without_contact(
+        run.context(scheme, name), false, {}, n);
+    EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
+  }
+
+  struct StationaryRun : RecorderGoldenFixture, energy_golden::ParticipantRun {
+    StationaryRun() { start(sim); }
+  };
+  StationaryRun stationary;
+  ASSERT_EQ(stationary.sim.fe_system->temporalOrder(), 0);
+  const auto stationary_n =
+      stationary.sim.fe_system->dofHandler().getNumDofs();
+  const std::string refused =
+      "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
+      "provenance currently requires a temporal-order-one FE system.";
+  try {
+    const fs::ContactStageParticipant contact(
+        stationary.context(ts::SchemeKind::GeneralizedAlpha,
+                           "GeneralizedAlphaFirstOrder"),
+        true, {}, stationary_n);
+    ADD_FAILURE() << "exact capture on a stationary system was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_EQ(error.what(), refused);
+  }
+  for (const auto scheme : ts::test::kSchemeKinds) {
+    const auto name =
+        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    SCOPED_TRACE(std::string(name));
+    const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
+    if (!exact) {
+      const fs::ContactStageParticipant contact(
+          stationary.context(scheme, name), true, {}, stationary_n);
+      EXPECT_EQ(contact.hooks(), ts::StepHook::None);
+    }
+    const fs::ContactStageParticipant without_contact(
+        stationary.context(scheme, name), false, {}, stationary_n);
+    EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
+  }
+#endif
+}
+
+// The contact-stage participant of a generalized-alpha run captures the
+// issued stage of its active attempt once, with the attempt's step, attempt,
+// times and parameters, its stage stamp, the wall fingerprint and the
+// level-set and velocity slices; a second capture of the attempt is refused,
+// and the capture must be consumed before the next attempt begins.  It
+// refuses the stage of another attempt, a stage whose stamp names another
+// geometry, an endpoint level, vectors of another size and a stage before
+// any attempt began, and keeps nothing.  Resolution gives the captured stage
+// for its attempt and refuses it for another; it refuses a missing capture.
+// A backward-Euler run resolves the attempt's endpoint and refuses a captured
+// stage; a DG0 run has neither.
+TEST(ApplicationDriverLevelSetWorkflows,
+     ContactStageParticipantCapturesAndResolvesTheIssuedStageOfTheAttempt)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+  using ts::test::bits;
+  energy_golden::CompleteEnergyGoldenRun run;
+  auto& h = run.history();
+  const auto n = run.sim.fe_system->dofHandler().getNumDofs();
+  const auto records_declarations =
+      fs::functionalRecords(*run.sim.fe_system).functionalDeclarations();
+  std::vector<fs::FreeSurfaceDiscreteFunctionalDeclaration> declarations(
+      records_declarations.begin(), records_declarations.end());
+  ASSERT_EQ(declarations.size(), 1u);
+  declarations.front().parameters.dynamic_contact_coefficients.push_back(
+      {.boundary_marker = 1});
+  const auto stamp =
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(
+          run.sim.fe_system->meshAccess());
+  const auto attempt = energy_golden::historyAttempt(h, 1, 0);
+  const auto observe = [&](ts::SchemeKind scheme, Level level) {
+    return ts::test::issuedObservation(scheme, std::move(level), {}, &h.u(),
+                                       &h.uDot(), stamp);
+  };
+  const auto ready = observe(ts::SchemeKind::GeneralizedAlpha,
+                             ts::test::issuedParameterLevel(0.5, attempt));
+  const auto& level = ready.time_level;
+  const auto participant = [&](ts::SchemeKind scheme) {
+    return std::make_unique<fs::ContactStageParticipant>(
+        run.context(scheme,
+                    ts::operatorStageRecordName(ts::test::schemeOptions(scheme))),
+        true, declarations, n);
+  };
+  const auto capture = [](fs::ContactStageParticipant& contact,
+                          const ts::CandidateStageObservation& observation) {
+    try {
+      contact.onCandidateStage(observation);
+    } catch (const std::invalid_argument& error) {
+      return std::string("invalid_argument: ") + error.what();
+    } catch (const std::logic_error& error) {
+      return std::string("logic_error: ") + error.what();
+    }
+    return std::string("captured");
+  };
+  const auto resolve = [&](fs::ContactStageParticipant& contact,
+                           int attempt_index) {
+    try {
+      const auto stage = contact.resolveTemporalCoordinatesCollectively(
+          h, attempt_index, "contact_stage_participant_test");
+      if (!stage.first_order_generalized_alpha.has_value()) {
+        EXPECT_EQ(bits(stage.stage_time), bits(h.attemptEndTime()));
+        EXPECT_EQ(bits(stage.stage_alpha_f), bits(1.0));
+        return std::string("endpoint");
+      }
+      EXPECT_EQ(bits(stage.stage_time), bits(level.state_time));
+      EXPECT_EQ(bits(stage.stage_alpha_f), bits(level.stage_fraction));
+      EXPECT_EQ(bits(stage.first_order_generalized_alpha->alpha_m),
+                bits(level.integrator_parameters.at(0).second));
+      EXPECT_EQ(bits(stage.first_order_generalized_alpha->alpha_f),
+                bits(level.integrator_parameters.at(1).second));
+      EXPECT_EQ(bits(stage.first_order_generalized_alpha->gamma),
+                bits(level.integrator_parameters.at(2).second));
+      EXPECT_EQ(bits(stage.first_order_generalized_alpha->dt),
+                bits(level.integrator_parameters.at(3).second));
+      return std::string("captured");
+    } catch (const std::logic_error& error) {
+      return std::string(error.what());
+    }
+  };
+  const std::string incomplete =
+      "Dynamic-contact generalized-alpha provenance requires one complete "
+      "temporal-order-one candidate-stage observation.";
+  const std::string other_attempt =
+      "Dynamic-contact generalized-alpha provenance does not belong to the "
+      "active solve/retry attempt.";
+  const std::string stale =
+      "Dynamic-contact generalized-alpha stage provenance is stale for the "
+      "current candidate step.";
+  const std::string missing =
+      "Dynamic-contact generalized-alpha stage construction is missing its "
+      "authentic candidate-stage provenance.";
+
+  auto contact = participant(ts::SchemeKind::GeneralizedAlpha);
+  contact->beginAttempt(h);
+  EXPECT_EQ(contact->dynamic_contact_solve_attempt_index, 0);
+  EXPECT_EQ(resolve(*contact, 0), missing) << "nothing captured yet";
+  ASSERT_EQ(capture(*contact, ready), "captured");
+  ASSERT_TRUE(
+      contact->pending_dynamic_contact_generalized_alpha_observation.has_value());
+  const auto& captured =
+      *contact->pending_dynamic_contact_generalized_alpha_observation;
+  EXPECT_EQ(captured.step_index, 1);
+  EXPECT_EQ(captured.attempt_index, 0);
+  EXPECT_EQ(bits(captured.step_start_time), bits(level.step_start_time));
+  EXPECT_EQ(bits(captured.step_end_time), bits(level.step_end_time));
+  EXPECT_EQ(bits(captured.state_time), bits(level.state_time));
+  EXPECT_EQ(bits(captured.rate_time), bits(level.rate_time));
+  EXPECT_EQ(bits(captured.provenance.alpha_m),
+            bits(level.integrator_parameters.at(0).second));
+  EXPECT_EQ(bits(captured.provenance.alpha_f),
+            bits(level.integrator_parameters.at(1).second));
+  EXPECT_EQ(bits(captured.provenance.gamma),
+            bits(level.integrator_parameters.at(2).second));
+  EXPECT_EQ(bits(captured.provenance.dt),
+            bits(level.integrator_parameters.at(3).second));
+  EXPECT_EQ(captured.mesh_revision, stamp);
+  EXPECT_NE(captured.contact_wall_boundary_fingerprint, 0u);
+  EXPECT_EQ(captured.operator_stage_state.full_state_size, n);
+  EXPECT_EQ(captured.operator_stage_state.fields.size(), 2u);
+  EXPECT_EQ(capture(*contact, ready),
+            "logic_error: Dynamic-contact generalized-alpha candidate-stage "
+            "provenance is not one-shot.");
+  EXPECT_EQ(resolve(*contact, 0), "captured");
+  EXPECT_EQ(resolve(*contact, 1), stale) << "another attempt";
+  try {
+    contact->beginAttempt(h);
+    ADD_FAILURE() << "a capture survived into the next attempt";
+  } catch (const std::logic_error& error) {
+    EXPECT_EQ(std::string(error.what()),
+              "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
+              "provenance survived into a new solve/retry attempt.");
+  }
+
+  const auto other_size = run.sim.backend->createVector(n + 1);
+  std::vector<std::pair<std::string, ts::CandidateStageObservation>> refused;
+  refused.emplace_back(
+      "another attempt",
+      observe(ts::SchemeKind::GeneralizedAlpha,
+              ts::test::issuedParameterLevel(
+                  0.5, energy_golden::historyAttempt(h, 1, 1))));
+  {
+    auto observation = ready;
+    observation.mesh_revision->geometry_revision += 1u;
+    observation.time_level.expected_stage_geometry = observation.mesh_revision;
+    refused.emplace_back("stamp of another geometry", observation);
+  }
+  refused.emplace_back(
+      "backward-Euler level",
+      observe(ts::SchemeKind::BackwardEuler,
+              ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+                                            attempt)));
+  {
+    auto observation = ready;
+    observation.state_vector = other_size.get();
+    observation.rate_vector = &h.uPrev();
+    refused.emplace_back("state vector of another size", observation);
+  }
+  const std::vector<std::string> texts{
+      "invalid_argument: " + other_attempt,
+      "invalid_argument: Dynamic-contact generalized-alpha provenance has a "
+      "stale candidate-stage mesh revision.",
+      "invalid_argument: " + incomplete,
+      "invalid_argument: ",
+  };
+  ASSERT_EQ(refused.size(), texts.size());
+  for (std::size_t row = 0u; row < refused.size(); ++row) {
+    const auto& [name, observation] = refused[row];
+    auto fresh = participant(ts::SchemeKind::GeneralizedAlpha);
+    fresh->beginAttempt(h);
+    const auto outcome = capture(*fresh, observation);
+    if (texts[row] == "invalid_argument: ") {
+      EXPECT_EQ(outcome.rfind(texts[row], 0), 0u) << name << ": " << outcome;
+    } else {
+      EXPECT_EQ(outcome, texts[row]) << name;
+    }
+    EXPECT_FALSE(
+        fresh->pending_dynamic_contact_generalized_alpha_observation.has_value())
+        << name;
+  }
+  {
+    auto fresh = participant(ts::SchemeKind::GeneralizedAlpha);
+    EXPECT_EQ(capture(*fresh, ready), "invalid_argument: " + other_attempt)
+        << "no attempt began";
+    EXPECT_FALSE(
+        fresh->pending_dynamic_contact_generalized_alpha_observation.has_value());
+  }
+
+  auto backward_euler = participant(ts::SchemeKind::BackwardEuler);
+  EXPECT_EQ(backward_euler->hooks(), ts::StepHook::None);
+  EXPECT_EQ(resolve(*backward_euler, 0), "endpoint");
+  backward_euler->pending_dynamic_contact_generalized_alpha_observation =
+      captured;
+  EXPECT_EQ(resolve(*backward_euler, 0),
+            "Endpoint contact-stage construction received generalized-alpha "
+            "provenance.");
+  auto dg0 = participant(ts::SchemeKind::DG0);
+  EXPECT_EQ(resolve(*dg0, 0), missing);
+#endif
+}
+
 // Summation order of the physical endpoint channels (F0.5, map entry
 // R2.139).  The preceding accepted group has three interfaces whose surface
 // and Young-wall energies cancel (CancellingGroupRun): the participant sums

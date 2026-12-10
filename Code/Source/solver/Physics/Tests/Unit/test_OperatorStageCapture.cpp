@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -626,4 +627,306 @@ TEST(OperatorStageCapture, OverlayWritesTheCapturedSlicesBitForBit)
     }
     EXPECT_EQ(realBits(stage[level_set_offset + 1u]), 0x8000000000000000u);
     EXPECT_EQ(realBits(stage[transported_offset + 2u]), 0x8000000000000000u);
+}
+
+namespace {
+
+using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+
+// The texts of the capture and of the contact-stage resolver.
+const std::string kIncompleteCapture =
+    "Dynamic-contact generalized-alpha provenance requires one complete "
+    "temporal-order-one candidate-stage observation.";
+const std::string kInconsistentCapture =
+    "Dynamic-contact generalized-alpha provenance has inconsistent scheme "
+    "parameters or stage times.";
+const std::string kUnexpectedCapture =
+    "Endpoint contact-stage construction received generalized-alpha "
+    "provenance.";
+const std::string kMissingCapture =
+    "Dynamic-contact generalized-alpha stage construction is missing its "
+    "authentic candidate-stage provenance.";
+const std::string kStaleCapture =
+    "Dynamic-contact generalized-alpha stage provenance is stale for the "
+    "current candidate step.";
+
+/// The parameters of @p level as the record's flat members, in list order.
+std::optional<Provenance> flatParameters(const Level& level)
+{
+    const auto& parameters = level.integrator_parameters;
+    if (parameters.empty()) {
+        return std::nullopt;
+    }
+    return Provenance{parameters.at(0).second, parameters.at(1).second,
+                      parameters.at(2).second, parameters.at(3).second};
+}
+
+/// A level whose parameter @p index is moved by @p delta, in the list and in
+/// the generalized_alpha member that mirrors it.
+Level withMovedParameter(Level level, std::size_t index, Real delta)
+{
+    level.integrator_parameters.at(index).second += delta;
+    auto& mirror = *level.generalized_alpha;
+    if (index == 0u) {
+        mirror.alpha_m += delta;
+    } else if (index == 1u) {
+        mirror.alpha_f += delta;
+    } else if (index == 2u) {
+        mirror.gamma = *mirror.gamma + delta;
+    }
+    return level;
+}
+
+} // namespace
+
+// The capture of an operator stage accepts exactly a complete, temporal-order-one
+// stage of an integrator that requires exact capture, at alpha_f = 1 too.  Every
+// other observation is refused with one text (an endpoint level, temporal order
+// 2, step 0, attempt -1, no state or rate vector, no stage stamp, a time that is
+// not finite, a step of zero length, an exact-capture level without parameters),
+// and a stage whose end, stage or rate time or parameters disagree with another
+// is refused with a second text; both are std::invalid_argument.
+TEST(OperatorStageCapture, CaptureRefusesAnIncompleteOrInconsistentStageWithItsText)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const ts::test::IssuedAttempt attempt{
+        .step = 3u, .attempt = 1u, .start = 0.2, .end = 0.2 + 0.1, .dt = 0.1};
+    const auto observe = [&](ts::SchemeKind scheme, Level level) {
+        return ts::test::issuedObservation(
+            scheme, std::move(level), {}, state.get(), rate.get(),
+            ts::CandidateStageMeshRevision{.geometry_revision = 11u});
+    };
+    const auto generalized_alpha = [&](auto edit) {
+        auto level = ts::test::issuedParameterLevel(0.5, attempt);
+        edit(level);
+        return observe(ts::SchemeKind::GeneralizedAlpha, std::move(level));
+    };
+    const auto capture = [](const ts::CandidateStageObservation& observation) {
+        try {
+            (void)free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(observation);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("captured");
+    };
+    const auto ready = generalized_alpha([](Level&) {});
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+
+    std::vector<std::pair<std::string, ts::CandidateStageObservation>> incomplete;
+    incomplete.emplace_back("backward-Euler level",
+                            observe(ts::SchemeKind::BackwardEuler,
+                                    ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt)));
+    incomplete.emplace_back("DG0 level", observe(ts::SchemeKind::DG0,
+                                                 ts::test::issuedEndpointLevel(ts::SchemeKind::DG0, attempt)));
+    incomplete.emplace_back("temporal order 2", generalized_alpha([](Level& level) { level.temporal_order = 2; }));
+    incomplete.emplace_back("step 0",
+                            generalized_alpha([](Level& level) { level.prospective_accepted_step = 0u; }));
+    {
+        auto observation = ready;
+        observation.attempt_index = -1;
+        incomplete.emplace_back("attempt -1", observation);
+    }
+    {
+        auto observation = ready;
+        observation.state_vector = nullptr;
+        incomplete.emplace_back("no state vector", observation);
+    }
+    {
+        auto observation = ready;
+        observation.rate_vector = nullptr;
+        incomplete.emplace_back("no rate vector", observation);
+    }
+    {
+        auto observation = ready;
+        observation.mesh_revision.reset();
+        observation.time_level.expected_stage_geometry.reset();
+        incomplete.emplace_back("no stage stamp", observation);
+    }
+    incomplete.emplace_back("start time not finite",
+                            generalized_alpha([&](Level& level) { level.step_start_time = nan; }));
+    incomplete.emplace_back("stage time not finite",
+                            generalized_alpha([&](Level& level) { level.state_time = nan; }));
+    incomplete.emplace_back("step of zero length", generalized_alpha([](Level& level) { level.dt = 0.0; }));
+    incomplete.emplace_back("exact-capture level without parameters", generalized_alpha([](Level& level) {
+                                level.integrator_parameters.clear();
+                                level.generalized_alpha.reset();
+                            }));
+    for (const auto& [name, observation] : incomplete) {
+        EXPECT_EQ(capture(observation), kIncompleteCapture) << name;
+    }
+
+    std::vector<std::pair<std::string, ts::CandidateStageObservation>> inconsistent;
+    inconsistent.emplace_back("end time not start + dt",
+                              generalized_alpha([](Level& level) { level.step_end_time += 1.0e-3; }));
+    inconsistent.emplace_back("stage time moved", generalized_alpha([](Level& level) { level.state_time += 1.0e-3; }));
+    inconsistent.emplace_back("rate time moved", generalized_alpha([](Level& level) { level.rate_time += 1.0e-3; }));
+    inconsistent.emplace_back("gamma outside the family", generalized_alpha([](Level& level) {
+                                  level = withMovedParameter(std::move(level), 2u, 0.125);
+                              }));
+    inconsistent.emplace_back("alpha_m outside the family", generalized_alpha([](Level& level) {
+                                  level = withMovedParameter(std::move(level), 0u, 1.0e-6);
+                              }));
+    for (const auto& [name, observation] : inconsistent) {
+        EXPECT_EQ(capture(observation), kInconsistentCapture) << name;
+    }
+
+    EXPECT_EQ(capture(ready), "captured");
+    EXPECT_EQ(capture(observe(ts::SchemeKind::GeneralizedAlpha, ts::test::issuedParameterLevel(0.0, attempt))),
+              "captured")
+        << "alpha_f = 1";
+}
+
+// The contact stage of each integrator, with and without a captured stage: the
+// attempt's endpoint for an integrator whose stage is the endpoint (backward
+// Euler, BDF2, VSVO-BDF), refused when a captured stage is given; the captured
+// stage for generalized-alpha, refused when none is given; refused for every
+// other integrator.  A captured stage of another step, attempt, start, step
+// length or end is stale.  Every refusal is std::logic_error with its text.
+TEST(OperatorStageCapture, ResolverTakesTheEndpointOrTheCapturedStageOfEachIntegrator)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const ts::test::IssuedAttempt attempt{
+        .step = 3u, .attempt = 1u, .start = fromBits(kT12), .end = fromBits(kT125), .dt = fromBits(kRemainder)};
+    const auto history = attemptClock(kT12, kRemainder, kT125, 2);
+    const auto level = ts::test::issuedParameterLevel(0.5, attempt);
+    const std::optional<free_surface::DynamicContactFirstOrderGeneralizedAlphaObservation> captured =
+        free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(ts::test::issuedObservation(
+            ts::SchemeKind::GeneralizedAlpha, level, {}, state.get(), rate.get()));
+    const std::optional<free_surface::DynamicContactFirstOrderGeneralizedAlphaObservation> none;
+    const auto resolve = [&](ts::SchemeKind scheme, const ts::TimeHistory& clock, int attempt_index,
+                             const std::optional<free_surface::DynamicContactFirstOrderGeneralizedAlphaObservation>&
+                                 stage_capture) {
+        try {
+            const auto stage = free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
+                scheme, clock, attempt_index, stage_capture);
+            if (!stage.first_order_generalized_alpha.has_value()) {
+                EXPECT_EQ(realBits(stage.stage_time), realBits(clock.attemptEndTime()));
+                EXPECT_EQ(realBits(stage.stage_alpha_f), kOne);
+                return std::string("endpoint");
+            }
+            EXPECT_EQ(realBits(stage.stage_time), realBits(level.state_time));
+            EXPECT_EQ(realBits(stage.stage_alpha_f), realBits(level.stage_fraction));
+            EXPECT_EQ(stage.first_order_generalized_alpha, flatParameters(level));
+            return std::string("captured");
+        } catch (const std::logic_error& error) {
+            return std::string(error.what());
+        }
+    };
+    for (const auto scheme : ts::test::kSchemeKinds) {
+        SCOPED_TRACE(std::string(ts::operatorStageRecordName(ts::test::schemeOptions(scheme))));
+        const bool endpoint = scheme == ts::SchemeKind::BackwardEuler || scheme == ts::SchemeKind::BDF2 ||
+                              scheme == ts::SchemeKind::VSVO_BDF;
+        const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
+        EXPECT_EQ(resolve(scheme, history, 1, none), endpoint ? "endpoint" : kMissingCapture);
+        EXPECT_EQ(resolve(scheme, history, 1, captured),
+                  endpoint ? kUnexpectedCapture : exact ? std::string("captured") : kMissingCapture);
+    }
+
+    struct Clock {
+        const char* name;
+        Real start;
+        Real dt;
+        Real end;
+        int step_index;
+    };
+    const Real start = fromBits(kT12);
+    const Real dt = fromBits(kRemainder);
+    const Real end = fromBits(kT125);
+    const std::vector<Clock> stale{
+        {"another step", start, dt, end, 3},
+        {"another start", start + 1.0e-3, dt, end, 2},
+        {"another step length", start, dt * 1.01, end, 2},
+        {"another end", start, dt, end + 1.0e-3, 2},
+    };
+    for (const auto& row : stale) {
+        ts::TimeHistory moved;
+        moved.setTime(row.start);
+        moved.setAttemptInterval(row.dt, row.end);
+        moved.setStepIndex(row.step_index);
+        EXPECT_EQ(resolve(ts::SchemeKind::GeneralizedAlpha, moved, 1, captured), kStaleCapture) << row.name;
+    }
+    EXPECT_EQ(resolve(ts::SchemeKind::GeneralizedAlpha, history, 2, captured), kStaleCapture) << "another attempt";
+    EXPECT_EQ(resolve(ts::SchemeKind::GeneralizedAlpha, history, 0, captured), kStaleCapture) << "an earlier attempt";
+}
+
+// The provenance an accepted contact stage is evaluated with: a stage fraction
+// in (0, 1], a finite stage time, a finite, nonnegative step length, nonzero
+// state revisions and, with integrator parameters, parameters inside the
+// integrator's family that agree with the stage fraction and the step length.
+// Otherwise the evaluation refuses with one text before it reads any geometry;
+// an admissible provenance reaches the geometry, which this system has none of.
+TEST(OperatorStageCapture, StageEvaluationRefusesAnIncompleteProvenance)
+{
+    namespace systems = svmp::FE::systems;
+    auto scalar = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
+    auto vector = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar, 3);
+    systems::FESystem system(std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>());
+    const auto level_set = system.addField(systems::FieldSpec{.name = "phi", .space = scalar, .components = 1});
+    const auto transported = system.addField(systems::FieldSpec{.name = "u", .space = vector, .components = 3});
+    system.setup();
+    auto declaration = contactDeclaration({1});
+    declaration.level_set_field = level_set;
+    declaration.velocity_field = transported;
+    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> declarations{declaration};
+    const std::vector<Real> solution(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
+
+    const std::string incomplete =
+        "[svMultiPhysics::Application] Accepted contact-stage provenance is incomplete.";
+    const std::string evaluated =
+        "[svMultiPhysics::Application] Accepted contact-stage recording requires an authoritative geometry "
+        "snapshot on every rank.";
+    const auto evaluate = [&](const Level& level, Real step_length, std::uint64_t previous = 3u,
+                              std::uint64_t endpoint = 5u) {
+        try {
+            (void)free_surface::evaluateAcceptedFreeSurfaceContactStages(
+                system, declarations, level.state_time, level.stage_fraction, step_length, previous, endpoint,
+                solution, flatParameters(level));
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string("no geometry read");
+    };
+    const ts::test::IssuedAttempt attempt{.step = 2u, .attempt = 0u, .start = 0.05, .end = 0.1, .dt = 0.05};
+    const auto generalized_alpha = ts::test::issuedParameterLevel(0.5, attempt);
+    const auto endpoint = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    const auto edited = [](Level level, auto edit) {
+        edit(level);
+        return level;
+    };
+
+    EXPECT_EQ(evaluate(generalized_alpha, 0.05), evaluated);
+    EXPECT_EQ(evaluate(ts::test::issuedParameterLevel(0.0, attempt), 0.05), evaluated) << "alpha_f = 1";
+    EXPECT_EQ(evaluate(endpoint, 0.05), evaluated);
+    EXPECT_EQ(evaluate(ts::endpointTimeLevel(Real{0.1}), 0.0), evaluated) << "a state no attempt produced";
+    EXPECT_EQ(evaluate(ts::endpointTimeLevel(Real{0.1}), 0.05), evaluated) << "a steady state";
+
+    const std::vector<std::pair<std::string, std::pair<Level, Real>>> refused{
+        {"stage fraction 0", {edited(endpoint, [](Level& level) { level.stage_fraction = 0.0; }), 0.05}},
+        {"stage fraction above 1",
+         {edited(endpoint, [](Level& level) { level.stage_fraction = std::nextafter(1.0, 2.0); }), 0.05}},
+        {"stage fraction not finite", {edited(endpoint, [&](Level& level) { level.stage_fraction = nan; }), 0.05}},
+        {"stage time not finite", {edited(endpoint, [&](Level& level) { level.state_time = nan; }), 0.05}},
+        {"negative step length", {endpoint, -0.05}},
+        {"step length not finite", {endpoint, nan}},
+        {"parameters outside the family", {withMovedParameter(generalized_alpha, 2u, 0.125), 0.05}},
+        {"stage fraction not the alpha_f parameter",
+         {edited(generalized_alpha, [](Level& level) { level.stage_fraction += 1.0e-6; }), 0.05}},
+        {"step length not the dt parameter", {generalized_alpha, 0.05 * 1.01}},
+    };
+    for (const auto& [name, row] : refused) {
+        EXPECT_EQ(evaluate(row.first, row.second), incomplete) << name;
+    }
+    EXPECT_EQ(evaluate(endpoint, 0.05, 0u, 5u), incomplete) << "no previous state revision";
+    EXPECT_EQ(evaluate(endpoint, 0.05, 3u, 0u), incomplete) << "no endpoint state revision";
 }

@@ -167,6 +167,12 @@ inline void setVectorByDof(svmp::FE::backends::GenericVector& vec, const std::ve
     return std::bit_cast<double>(word);
 }
 
+/// Every integrator the time loop offers, in SchemeKind order.
+inline constexpr std::array<SchemeKind, 13> kSchemeKinds{
+    SchemeKind::BackwardEuler, SchemeKind::BDF2, SchemeKind::ThetaMethod, SchemeKind::TRBDF2,
+    SchemeKind::GeneralizedAlpha, SchemeKind::Newmark, SchemeKind::VSVO_BDF, SchemeKind::DG0,
+    SchemeKind::DG1, SchemeKind::DG, SchemeKind::CG1, SchemeKind::CG2, SchemeKind::CG};
+
 [[nodiscard]] inline TimeLoopOptions schemeOptions(SchemeKind scheme, double rho_inf = 1.0)
 {
     TimeLoopOptions options;
