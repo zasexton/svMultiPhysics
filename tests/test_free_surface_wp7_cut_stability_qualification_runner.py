@@ -118,6 +118,7 @@ def test_physics_ctest_registers_frozen_mpi_filters_and_timeouts():
                 "FreeSurfaceCutStabilityMPI.PhysicalWetBlocksAndDisconnectedIslandsAreInvariantAcrossDryMPIData",
                 "FreeSurfaceCutStabilityMPI.TwoFluidPhaseIdentityIsInvariantAcrossSideAndPartitionChanges",
                 "FreeSurfaceCutStabilityMPI.TwoFluidAcceptedStageHistoryRejectsRankDivergence",
+                "FreeSurfaceCutStabilityMPI.TwoFluidAcceptedStageOneRankFailureRollsBackEveryRankAndTheRootPrints",
             ])
         entries.append((f"Physics_FreeSurfaceCutStability_MPI_{ranks}", ranks,
                         group["execution"]["wall_time_seconds"], expected, True))

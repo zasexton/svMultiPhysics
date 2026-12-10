@@ -440,9 +440,9 @@ if(PHYSICS_BUILD_TESTS)
         svmp_add_gtest(Physics_FreeSurfaceCutStability_MPI_2
             TARGET test_physics
             MPI_RANKS 2
-            FILTER "FreeSurfaceCutStabilityMPI.TwoFluidPhaseIdentityIsInvariantAcrossSideAndPartitionChanges:FreeSurfaceCutStabilityMPI.TwoFluidAcceptedStageHistoryRejectsRankDivergence:FreeSurfaceCutStabilityMPI.PhysicalWetBlocksAndDisconnectedIslandsAreInvariantAcrossDryMPIData:FreeSurfaceCutStabilityMPI.DistributedMovingCutRemainsStableAcrossBlockAndMetisPartitions:FreeSurfaceCutStabilityMPI.LimitedMetisHaloFailsClosedOnIncompleteAggregationSupport:FreeSurfaceCutStabilityMPI.TwoRankFractionOrientationRegimeMatrixMatchesSerial"
+            FILTER "FreeSurfaceCutStabilityMPI.TwoFluidPhaseIdentityIsInvariantAcrossSideAndPartitionChanges:FreeSurfaceCutStabilityMPI.TwoFluidAcceptedStageHistoryRejectsRankDivergence:FreeSurfaceCutStabilityMPI.TwoFluidAcceptedStageOneRankFailureRollsBackEveryRankAndTheRootPrints:FreeSurfaceCutStabilityMPI.PhysicalWetBlocksAndDisconnectedIslandsAreInvariantAcrossDryMPIData:FreeSurfaceCutStabilityMPI.DistributedMovingCutRemainsStableAcrossBlockAndMetisPartitions:FreeSurfaceCutStabilityMPI.LimitedMetisHaloFailsClosedOnIncompleteAggregationSupport:FreeSurfaceCutStabilityMPI.TwoRankFractionOrientationRegimeMatrixMatchesSerial"
             COST 270
-            SHARDS 6
+            SHARDS 7
             TIMEOUT 43200
             LABELS MPI physics free-surface
         )
