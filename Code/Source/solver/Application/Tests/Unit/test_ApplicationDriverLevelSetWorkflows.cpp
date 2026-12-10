@@ -9771,6 +9771,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
 //   operator-stage values, -0 included.  The passive field keeps the
 //   interpolated bits; the reordered form previous + alpha_f * (endpoint -
 //   previous) differs from them in entries 3, 5, 6, 7 and 8.
+// - A first-order generalized-alpha stage at alpha_f = 1 (rho_inf = 0) has
+//   the endpoint stage's fraction, but the captured slices still win: whether
+//   a stage overlays captured values does not follow from its fraction.
 TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
 {
 #if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
@@ -10054,6 +10057,82 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
   EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[velocity_offset]),
             bits(svmp::FE::Real{0.35}));
   EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[velocity_offset + 1u]),
+            0x8000000000000000u);
+
+  // First-order generalized-alpha stage at alpha_f = 1 (rho_inf = 0) of the
+  // same step, with the step end as its state time, as the time loop issues
+  // it.  The stage fraction is 1, as for the endpoint stage above, but the
+  // captured level-set and velocity slices still replace the interpolation,
+  // -0 included; the passive field keeps (1 - 1) * previous + 1 * endpoint.
+  const svmp::Physics::formulations::navier_stokes::free_surface::
+      FreeSurfaceFirstOrderGeneralizedAlphaProvenance unit_provenance{
+          .alpha_m = svmp::FE::Real{1.5},
+          .alpha_f = svmp::FE::Real{1.0},
+          .gamma = svmp::FE::Real{1.0},
+          .dt = svmp::FE::Real{0.05},
+      };
+  auto unit_observation = observation;
+  unit_observation.state_time = svmp::FE::Real{0.10};
+  unit_observation.rate_time =
+      svmp::FE::Real{0.05} + unit_provenance.alpha_m * svmp::FE::Real{0.05};
+  unit_observation.provenance = unit_provenance;
+  const auto unit_stage = buildAcceptedFreeSurfaceContactStageCandidate(
+      sim,
+      *params,
+      lifecycle,
+      refresh_cache,
+      active_cut_requests,
+      unit_observation.state_time,
+      unit_provenance.alpha_f,
+      svmp::FE::Real{0.05},
+      previous_state_revision,
+      endpoint_state_revision,
+      previous_solution,
+      edited_endpoint,
+      nullptr,
+      unit_provenance,
+      &unit_observation);
+  ASSERT_EQ(unit_stage.stages.size(), 1u);
+  ASSERT_EQ(unit_stage.stage_solution.size(), size);
+  EXPECT_EQ(bits(unit_stage.stages.front().stage_time), 0x3fb999999999999au);
+  EXPECT_EQ(bits(unit_stage.stages.front().stage_alpha_f), 0x3ff0000000000000u);
+  ASSERT_TRUE(
+      unit_stage.stages.front().first_order_generalized_alpha.has_value());
+  EXPECT_EQ(*unit_stage.stages.front().first_order_generalized_alpha,
+            unit_provenance);
+  // Every captured entry is the operator-stage bits.  They differ from the
+  // stage-fraction-1 interpolation in every level-set entry (crossing 0.40
+  // against 0.60) and in the first two velocity entries.
+  std::size_t captured_entries_unlike_interpolation = 0u;
+  for (std::size_t i = 0u; i < size; ++i) {
+    SCOPED_TRACE(i);
+    const bool captured =
+        i < passive_offset || i >= passive_offset + passive_count;
+    const auto interpolated =
+        bits((svmp::FE::Real{1.0} - svmp::FE::Real{1.0}) *
+                 previous_solution[i] +
+             svmp::FE::Real{1.0} * edited_endpoint[i]);
+    if (captured) {
+      EXPECT_EQ(bits(unit_stage.stage_solution[i]),
+                bits(operator_stage_solution[i]));
+      captured_entries_unlike_interpolation +=
+          bits(operator_stage_solution[i]) != interpolated ? 1u : 0u;
+    } else {
+      EXPECT_EQ(bits(unit_stage.stage_solution[i]), interpolated);
+    }
+  }
+  EXPECT_EQ(captured_entries_unlike_interpolation,
+            size - velocity_count - passive_count + 2u);
+  for (std::size_t i = 0u; i < passive_count; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(bits(unit_stage.stage_solution[passive_offset + i]),
+              endpoint_passive_bits[i]);
+  }
+  // The captured 0.35 over the endpoint's -0, and the captured -0 where the
+  // interpolation gives +0 (the endpoint stage above: endpoint -0 over 0.2).
+  EXPECT_EQ(bits(unit_stage.stage_solution[velocity_offset]),
+            bits(svmp::FE::Real{0.35}));
+  EXPECT_EQ(bits(unit_stage.stage_solution[velocity_offset + 1u]),
             0x8000000000000000u);
 #endif
 }
