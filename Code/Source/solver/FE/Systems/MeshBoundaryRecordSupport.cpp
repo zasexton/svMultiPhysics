@@ -12,9 +12,6 @@
 #include "Forms/FormExpr.h"
 #include "Systems/SystemsExceptions.h"
 
-#include <algorithm>
-#include <cmath>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -322,17 +319,6 @@ meshBoundaryCollectiveContext(const FESystem& system) noexcept
         .coordinate_configuration_key =
             mesh.coordinateConfigurationKey(),
     };
-}
-
-[[nodiscard]] bool operatorStageTimesMatch(Real lhs, Real rhs) noexcept
-{
-    if (!std::isfinite(lhs) || !std::isfinite(rhs)) {
-        return false;
-    }
-    const Real scale =
-        std::max({Real{1.0}, std::abs(lhs), std::abs(rhs)});
-    return std::abs(lhs - rhs) <=
-           Real{64.0} * std::numeric_limits<Real>::epsilon() * scale;
 }
 
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(

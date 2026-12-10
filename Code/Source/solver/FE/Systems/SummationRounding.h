@@ -10,7 +10,8 @@
 
 /**
  * @file SummationRounding.h
- * @brief Rounding bound for comparing two floating-point sums of the same terms.
+ * @brief Rounding bound for comparing two floating-point sums of the same terms,
+ *        and a relative comparison of two finite reals (finiteValuesAgree).
  *
  * An integral can be summed in two
  * ways, for example the active volume summed per retained rule and summed over
@@ -140,6 +141,29 @@ inline constexpr Real kSummationUnitRoundoff =
         b_terms,
         nonnegativeSummationAbsoluteBound(
             a, a_terms, b, b_terms));
+}
+
+/**
+ * True when two reals are both finite and differ by at most @p factor
+ * machine epsilons of the larger magnitude, taken as at least one:
+ *
+ *     |lhs - rhs| <= factor * epsilon * max(1, |lhs|, |rhs|).
+ *
+ * A non-finite operand never agrees, and the comparison is symmetric.  Each
+ * caller states the factor of the identity it checks; there is no default.
+ */
+[[nodiscard]] inline bool finiteValuesAgree(
+    Real lhs,
+    Real rhs,
+    Real factor) noexcept
+{
+    if (!std::isfinite(lhs) || !std::isfinite(rhs)) {
+        return false;
+    }
+    const Real scale =
+        std::max({Real{1.0}, std::abs(lhs), std::abs(rhs)});
+    return std::abs(lhs - rhs) <=
+           factor * std::numeric_limits<Real>::epsilon() * scale;
 }
 
 } // namespace systems

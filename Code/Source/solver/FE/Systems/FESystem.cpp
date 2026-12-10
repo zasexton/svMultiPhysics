@@ -1477,7 +1477,6 @@ using record_support::appendMeshBoundaryString;
 using record_support::appendOperatorStageMeasurementMetadata;
 using record_support::meshBoundaryCollectiveContext;
 using record_support::captureOperatorStageGeometry;
-using record_support::operatorStageTimesMatch;
 using record_support::coordinateMeshBoundaryLocalFailure;
 using record_support::requireMeshBoundaryTokenConsensus;
 using record_support::countOperatorBoundBoundaryDescriptors;

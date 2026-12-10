@@ -18,6 +18,8 @@
 #include <cmath>
 #include <memory>
 #include <sstream>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,26 +31,6 @@ namespace {
 
 using systems::fieldStateDoubleFromText;
 using systems::fieldStateDoubleText;
-
-std::string schemeName(SchemeKind scheme)
-{
-    switch (scheme) {
-        case SchemeKind::BackwardEuler: return "BackwardEuler";
-        case SchemeKind::BDF2: return "BDF2";
-        case SchemeKind::ThetaMethod: return "ThetaMethod";
-        case SchemeKind::TRBDF2: return "TRBDF2";
-        case SchemeKind::GeneralizedAlpha: return "GeneralizedAlpha";
-        case SchemeKind::Newmark: return "Newmark";
-        case SchemeKind::VSVO_BDF: return "VSVO_BDF";
-        case SchemeKind::DG0: return "DG0";
-        case SchemeKind::DG1: return "DG1";
-        case SchemeKind::DG: return "DG";
-        case SchemeKind::CG1: return "CG1";
-        case SchemeKind::CG2: return "CG2";
-        case SchemeKind::CG: return "CG";
-    }
-    return "unknown";
-}
 
 std::string levelName(int k)
 {
@@ -136,45 +118,87 @@ void copyAcrossLayouts(backends::GenericVector& destination, backends::GenericVe
     destination.updateGhosts();
 }
 
-} // namespace
-
-std::string integratorSignature(const systems::TransientSystem& transient, const TimeLoopOptions& options)
+/**
+ * The one per-scheme switch of an integrator's restart identity, shared by the signature text and the word
+ * comparison.  In signature order it calls option(key, member) for every option of options.scheme, with a
+ * pointer to its TimeLoopOptions member, and integrator_name() where the identity names the integrator that the
+ * transient system supplies.
+ */
+template <class IntegratorName, class Option>
+void visitIntegratorIdentity(const TimeLoopOptions& options, IntegratorName&& integrator_name, Option&& option)
 {
-    std::ostringstream os;
-    const auto scheme = options.scheme;
-    os << "scheme=" << schemeName(scheme);
-    switch (scheme) {
+    switch (options.scheme) {
         case SchemeKind::BackwardEuler:
         case SchemeKind::DG0:
-            os << ";integrator=" << transient.integrator().name();
+            integrator_name();
             break;
         case SchemeKind::ThetaMethod:
-            os << ";theta=" << fieldStateDoubleText(options.theta);
+            option(std::string_view{"theta"}, &TimeLoopOptions::theta);
             break;
         case SchemeKind::TRBDF2:
-            os << ";gamma=" << fieldStateDoubleText(options.trbdf2_gamma);
+            option(std::string_view{"gamma"}, &TimeLoopOptions::trbdf2_gamma);
             break;
         case SchemeKind::GeneralizedAlpha:
-            os << ";rho_inf=" << fieldStateDoubleText(options.generalized_alpha_rho_inf);
+            option(std::string_view{"rho_inf"}, &TimeLoopOptions::generalized_alpha_rho_inf);
             break;
         case SchemeKind::Newmark:
-            os << ";beta=" << fieldStateDoubleText(options.newmark_beta)
-               << ";gamma=" << fieldStateDoubleText(options.newmark_gamma);
+            option(std::string_view{"beta"}, &TimeLoopOptions::newmark_beta);
+            option(std::string_view{"gamma"}, &TimeLoopOptions::newmark_gamma);
             break;
         case SchemeKind::DG1:
         case SchemeKind::DG:
         case SchemeKind::CG1:
         case SchemeKind::CG2:
         case SchemeKind::CG:
-            os << ";dg_degree=" << options.dg_degree << ";cg_degree=" << options.cg_degree
-               << ";collocation=" << static_cast<int>(options.collocation_solve)
-               << ";outer_iterations=" << options.collocation_max_outer_iterations
-               << ";outer_tolerance=" << fieldStateDoubleText(options.collocation_outer_tolerance);
+            option(std::string_view{"dg_degree"}, &TimeLoopOptions::dg_degree);
+            option(std::string_view{"cg_degree"}, &TimeLoopOptions::cg_degree);
+            option(std::string_view{"collocation"}, &TimeLoopOptions::collocation_solve);
+            option(std::string_view{"outer_iterations"}, &TimeLoopOptions::collocation_max_outer_iterations);
+            option(std::string_view{"outer_tolerance"}, &TimeLoopOptions::collocation_outer_tolerance);
             break;
         case SchemeKind::BDF2:
         case SchemeKind::VSVO_BDF:
             break;
     }
+}
+
+} // namespace
+
+std::string_view schemeName(SchemeKind scheme) noexcept
+{
+    switch (scheme) {
+        case SchemeKind::BackwardEuler: return "BackwardEuler";
+        case SchemeKind::BDF2: return "BDF2";
+        case SchemeKind::ThetaMethod: return "ThetaMethod";
+        case SchemeKind::TRBDF2: return "TRBDF2";
+        case SchemeKind::GeneralizedAlpha: return "GeneralizedAlpha";
+        case SchemeKind::Newmark: return "Newmark";
+        case SchemeKind::VSVO_BDF: return "VSVO_BDF";
+        case SchemeKind::DG0: return "DG0";
+        case SchemeKind::DG1: return "DG1";
+        case SchemeKind::DG: return "DG";
+        case SchemeKind::CG1: return "CG1";
+        case SchemeKind::CG2: return "CG2";
+        case SchemeKind::CG: return "CG";
+    }
+    return "unknown";
+}
+
+std::string integratorSignature(const systems::TransientSystem& transient, const TimeLoopOptions& options)
+{
+    std::ostringstream os;
+    os << "scheme=" << schemeName(options.scheme);
+    visitIntegratorIdentity(
+        options,
+        [&] { os << ";integrator=" << transient.integrator().name(); },
+        [&](std::string_view key, auto member) {
+            os << ';' << key << '=';
+            if constexpr (std::is_same_v<decltype(member), double TimeLoopOptions::*>) {
+                os << fieldStateDoubleText(options.*member);
+            } else {
+                os << static_cast<int>(options.*member);
+            }
+        });
     os << ";temporal_order=" << transient.system().temporalOrder();
     os << ";controller=" << (options.step_controller ? options.step_controller->checkpointSignature() : "fixed");
     auto text = os.str();
@@ -184,6 +208,31 @@ std::string integratorSignature(const systems::TransientSystem& transient, const
         }
     }
     return text;
+}
+
+bool integratorWordsMatch(const TimeLoopOptions& options,
+                          std::uint64_t recorded_scheme,
+                          double recorded_spectral_radius) noexcept
+{
+    if (recorded_scheme != static_cast<std::uint64_t>(options.scheme)) {
+        return false;
+    }
+    // The record keeps no integrator name, so the name mark compares nothing, as before; an option other than
+    // the spectral radius cannot be identified by the two recorded words.
+    bool match = true;
+    visitIntegratorIdentity(
+        options,
+        [] {},
+        [&](std::string_view, auto member) {
+            if constexpr (std::is_same_v<decltype(member), double TimeLoopOptions::*>) {
+                if (member == &TimeLoopOptions::generalized_alpha_rho_inf) {
+                    match = match && options.*member == recorded_spectral_radius;
+                    return;
+                }
+            }
+            match = false;
+        });
+    return match;
 }
 
 void writeTimeHistoryCheckpoint(const systems::TransientSystem& transient,

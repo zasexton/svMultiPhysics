@@ -31,6 +31,8 @@
 #include "FE/Forms/FormExpr.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
 #include "FE/Systems/SystemCollectives.h"
+#include "FE/Systems/SummationRounding.h"
+#include "FE/TimeStepping/StepIntegration.h"
 
 #include <cstdint>
 #include <optional>
@@ -51,13 +53,21 @@ namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
 /// True for the exact first-order generalized-alpha parameter family of the
 /// time loop on constant or nonuniform steps, with finite,
-/// admissible values.
-[[nodiscard]] bool firstOrderGeneralizedAlphaContactProvenanceValid(
+/// admissible values: the time loop's family test on the record's four
+/// values, in member order.
+[[nodiscard]] inline bool firstOrderGeneralizedAlphaContactProvenanceValid(
     const FreeSurfaceFirstOrderGeneralizedAlphaProvenance&
-        provenance) noexcept;
+        provenance) noexcept
+{
+  const auto& [m, f, gamma, dt] = provenance;
+  return FE::timestepping::generalizedAlphaFirstOrderFamilyContains(m, f, gamma, dt);
+}
 
 /// Equality of two stage reals within 512 ulp of their scale.
-[[nodiscard]] bool contactStageRealValuesMatch(FE::Real left, FE::Real right) noexcept;
+[[nodiscard]] inline bool contactStageRealValuesMatch(FE::Real left, FE::Real right) noexcept
+{
+  return FE::systems::finiteValuesAgree(left, right, FE::Real{512.0});
+}
 
 /// The composite revision of an accepted contact stage: the previous and
 /// endpoint state revisions, the snapshot revision, the stage time and

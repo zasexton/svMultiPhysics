@@ -278,3 +278,51 @@ TEST(FreeSurfaceFunctionalRounding, SignedTermsUseTheirAbsoluteSum)
         forward, n, grouped + Real{1.0e-10} * absolute_sum, n, absolute_sum));
 }
 
+
+// finiteValuesAgree: two finite reals agree when they differ by at most
+// factor machine epsilons of max(1, |lhs|, |rhs|).  The factors are the
+// three that callers state (64, 256 and 512); every row also holds with the
+// operands swapped.
+TEST(SummationRounding, FiniteValuesAgreeOnlyWithinTheStatedFactor)
+{
+    using svmp::FE::systems::finiteValuesAgree;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    struct Row {
+        const char* name;
+        Real lhs;
+        Real rhs;
+        bool at_64;
+        bool at_256;
+        bool at_512;
+    };
+    const std::vector<Row> rows{
+        {"equal", 1.0, 1.0, true, true, true},
+        {"+0 and -0", Real{0.0}, -Real{0.0}, true, true, true},
+        {"60 eps at scale 1", 1.0, 1.0 + 60.0 * eps, true, true, true},
+        {"65 eps at scale 1", 1.0, 1.0 + 65.0 * eps, false, true, true},
+        {"257 eps at scale 1", 1.0, 1.0 + 257.0 * eps, false, false, true},
+        {"513 eps at scale 1", 1.0, 1.0 + 513.0 * eps, false, false, false},
+        // The scale is the larger magnitude: 65 eps of 1024 is out at 64.
+        {"65 eps at scale 1024", 1024.0, 1024.0 + 65.0 * eps * 1024.0, false, true, true},
+        {"60 eps at scale 1024", -1024.0, -1024.0 - 60.0 * eps * 1024.0, true, true, true},
+        // Below one the scale is one, so small values agree absolutely.
+        {"tiny values", 1.0e-20, 2.0e-20, true, true, true},
+        {"opposite signs below one", 1.0e-16, -1.0e-16, true, true, true},
+        {"+inf and +inf", inf, inf, false, false, false},
+        {"-inf and -inf", -inf, -inf, false, false, false},
+        {"+inf and a finite value", inf, 5.0, false, false, false},
+        {"NaN and NaN", nan, nan, false, false, false},
+        {"NaN and a finite value", nan, 1.0, false, false, false},
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(finiteValuesAgree(row.lhs, row.rhs, 64.0), row.at_64);
+        EXPECT_EQ(finiteValuesAgree(row.lhs, row.rhs, 256.0), row.at_256);
+        EXPECT_EQ(finiteValuesAgree(row.lhs, row.rhs, 512.0), row.at_512);
+        EXPECT_EQ(finiteValuesAgree(row.rhs, row.lhs, 64.0), row.at_64);
+        EXPECT_EQ(finiteValuesAgree(row.rhs, row.lhs, 256.0), row.at_256);
+        EXPECT_EQ(finiteValuesAgree(row.rhs, row.lhs, 512.0), row.at_512);
+    }
+}

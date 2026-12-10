@@ -128,15 +128,25 @@ computeMeshAccelerationFromCoordinates(const MovingMeshTimeHistory& history,
 computeMeshAccelerationFromDisplacements(const MovingMeshTimeHistory& history,
                                          const assembly::TimeDerivativeStencil& stencil);
 
-void blendMeshVelocity(std::span<const Real> previous_velocity,
-                       std::span<const Real> current_velocity,
-                       Real current_weight,
-                       std::span<Real> out);
+/**
+ * @brief out[i] = (1 - w) previous[i] + w current[i] for every component, with
+ *        1 - w rounded once (w = @p current_weight).
+ *
+ * The affine combination of two states of one layout, for example the state
+ * at a stage fraction w of a step from its start and end states.  It is the
+ * expression itself, not an interpolant: at w = 1 an end entry of -0 over a
+ * start entry with a clear sign bit gives +0, and a non-finite start entry
+ * gives NaN.
+ */
+void blendStates(std::span<const Real> previous,
+                 std::span<const Real> current,
+                 Real current_weight,
+                 std::span<Real> out);
 
 [[nodiscard]] std::vector<Real>
-blendMeshVelocity(std::span<const Real> previous_velocity,
-                  std::span<const Real> current_velocity,
-                  Real current_weight);
+blendStates(std::span<const Real> previous,
+            std::span<const Real> current,
+            Real current_weight);
 
 struct GCLDiagnostic {
     Real discrete_measure_rate{0.0};

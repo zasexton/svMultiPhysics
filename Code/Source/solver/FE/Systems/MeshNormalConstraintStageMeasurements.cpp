@@ -16,6 +16,7 @@
 #include "Forms/Vocabulary.h"
 #include "Systems/BoundaryReductionService.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
+#include "Systems/SummationRounding.h"
 
 #include <algorithm>
 #include <array>
@@ -580,21 +581,21 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "generalized-alpha coordinates must be finite and gamma must be positive");
         FE_THROW_IF(
-            !operatorStageTimesMatch(
+            !finiteValuesAgree(
                 metadata.step_end_time,
-                metadata.step_start_time + metadata.dt),
+                metadata.step_start_time + metadata.dt, 64.0),
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "step end time is inconsistent with start time plus dt");
         if (is_endpoint_scheme) {
             FE_THROW_IF(
                 metadata.generalized_alpha.has_value() ||
-                    !operatorStageTimesMatch(
+                    !finiteValuesAgree(
                         metadata.state_time,
-                        metadata.step_end_time) ||
-                    !operatorStageTimesMatch(
+                        metadata.step_end_time, 64.0) ||
+                    !finiteValuesAgree(
                         metadata.rate_time,
-                        metadata.step_end_time),
+                        metadata.step_end_time, 64.0),
                 InvalidArgumentException,
                 "FESystem::stageFittedALENormalOperatorStageMeasurements: "
                 "BackwardEuler and DG0 require endpoint state/rate times and "
@@ -608,13 +609,13 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                 "coordinates");
             const auto& alpha = *metadata.generalized_alpha;
             FE_THROW_IF(
-                !operatorStageTimesMatch(
+                !finiteValuesAgree(
                     metadata.state_time,
-                    metadata.step_start_time + alpha.alpha_f * metadata.dt) ||
-                    !operatorStageTimesMatch(
+                    metadata.step_start_time + alpha.alpha_f * metadata.dt, 64.0) ||
+                    !finiteValuesAgree(
                         metadata.rate_time,
                         metadata.step_start_time +
-                            alpha.alpha_m * metadata.dt),
+                            alpha.alpha_m * metadata.dt, 64.0),
                 InvalidArgumentException,
                 "FESystem::stageFittedALENormalOperatorStageMeasurements: "
                 "generalized-alpha state/rate times do not match their "

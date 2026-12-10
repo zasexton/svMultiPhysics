@@ -14,6 +14,7 @@
 #include "FE/Core/Logger.h"
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/Systems/OperatorStageMetadata.h"
+#include "FE/Systems/SummationRounding.h"
 
 #include <algorithm>
 #include <array>
@@ -1178,19 +1179,19 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
             "operator-stage metadata, pending state, or declaration coverage "
             "is invalid");
         FE_THROW_IF(
-            !operatorStageTimesMatch(
+            !finiteValuesAgree(
                 metadata.step_end_time,
-                metadata.step_start_time + metadata.dt),
+                metadata.step_start_time + metadata.dt, 64.0),
             InvalidArgumentException,
             "FESystem::stageTwoFluidAcceptedStageDiagnostics: step end does "
             "not match start plus dt");
         if (endpoint_scheme) {
             FE_THROW_IF(
                 metadata.generalized_alpha.has_value() ||
-                    !operatorStageTimesMatch(
-                        metadata.state_time, metadata.step_end_time) ||
-                    !operatorStageTimesMatch(
-                        metadata.rate_time, metadata.step_end_time),
+                    !finiteValuesAgree(
+                        metadata.state_time, metadata.step_end_time, 64.0) ||
+                    !finiteValuesAgree(
+                        metadata.rate_time, metadata.step_end_time, 64.0),
                 InvalidArgumentException,
                 "FESystem::stageTwoFluidAcceptedStageDiagnostics: endpoint "
                 "schemes require endpoint state/rate times");
@@ -1201,14 +1202,14 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                     !std::isfinite(metadata.generalized_alpha->alpha_m) ||
                     !std::isfinite(metadata.generalized_alpha->effectiveGamma()) ||
                     metadata.generalized_alpha->effectiveGamma() <= Real{0.0} ||
-                    !operatorStageTimesMatch(
+                    !finiteValuesAgree(
                         metadata.state_time,
                         metadata.step_start_time +
-                            metadata.generalized_alpha->alpha_f * metadata.dt) ||
-                    !operatorStageTimesMatch(
+                            metadata.generalized_alpha->alpha_f * metadata.dt, 64.0) ||
+                    !finiteValuesAgree(
                         metadata.rate_time,
                         metadata.step_start_time +
-                            metadata.generalized_alpha->alpha_m * metadata.dt),
+                            metadata.generalized_alpha->alpha_m * metadata.dt, 64.0),
                 InvalidArgumentException,
                 "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
                 "generalized-alpha times do not match their coordinates");

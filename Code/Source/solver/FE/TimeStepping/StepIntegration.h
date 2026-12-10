@@ -51,6 +51,19 @@ struct StepIntegration {
                                                      double step,
                                                      double previous_step);
 
+/**
+ * @brief Whether (alpha_m, alpha_f, gamma) are parameters this time loop issues for a first-order
+ *        generalized-alpha step of length @p dt, on constant or nonuniform steps
+ *
+ * All four values must be finite, dt positive and alpha_f in [1/2, 1].  At alpha_f = 1/2 the family holds one
+ * point, alpha_m = gamma = 1/2.  Otherwise alpha_m and gamma must lie on the straight lines that
+ * utils::generalizedAlphaFirstOrderForStep traces as the ratio of the previous to the current step runs from 0
+ * to infinity (both limits included), at one common ratio; each comparison is systems::finiteValuesAgree with
+ * factor 512.
+ */
+[[nodiscard]] bool generalizedAlphaFirstOrderFamilyContains(Real alpha_m, Real alpha_f, Real gamma,
+                                                            Real dt) noexcept;
+
 } // namespace timestepping
 } // namespace FE
 } // namespace svmp

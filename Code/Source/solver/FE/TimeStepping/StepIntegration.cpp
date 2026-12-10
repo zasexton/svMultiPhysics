@@ -8,10 +8,12 @@
 #include "TimeStepping/StepIntegration.h"
 
 #include "Core/FEException.h"
+#include "Systems/SummationRounding.h"
 #include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 
 #include <cmath>
+#include <limits>
 
 namespace svmp {
 namespace FE {
@@ -50,6 +52,31 @@ StepIntegration stepIntegrationForStep(const TimeLoopOptions& options,
             break;
     }
     FE_NOT_IMPLEMENTED("stepIntegrationForStep: no step integration is recorded for this scheme");
+}
+
+bool generalizedAlphaFirstOrderFamilyContains(Real alpha_m, Real alpha_f, Real gamma, Real dt) noexcept
+{
+    const Real m = alpha_m;
+    const Real f = alpha_f;
+    if (!std::isfinite(m) || !std::isfinite(f) || !std::isfinite(gamma) ||
+        !std::isfinite(dt) || dt <= 0.0 || f < 0.5 || f > 1.0) {
+        return false;
+    }
+    if (f == 0.5) {
+        return systems::finiteValuesAgree(m, 0.5, Real{512.0}) && systems::finiteValuesAgree(gamma, 0.5, Real{512.0});
+    }
+
+    // For lag = f - 1/2 and r = previous_dt/dt, s = 1/(1-lag+lag*r).
+    // Both recorded coordinates must correspond to the same positive step ratio.
+    const Real m_slope = 2.0 * f - 1.5;
+    const Real gamma_slope = f - 1.0;
+    const Real s = std::abs(m_slope) > std::abs(gamma_slope)
+                       ? (m - 1.0) / m_slope
+                       : (gamma - 1.0) / gamma_slope;
+    const Real tolerance = 512.0 * std::numeric_limits<Real>::epsilon();
+    return s >= -tolerance && s <= 1.0 / (1.5 - f) + tolerance &&
+           systems::finiteValuesAgree(m, 1.0 + m_slope * s, Real{512.0}) &&
+           systems::finiteValuesAgree(gamma, 1.0 + gamma_slope * s, Real{512.0});
 }
 
 } // namespace timestepping

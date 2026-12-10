@@ -29,8 +29,10 @@
 
 #include "TimeStepping/TimeLoop.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace svmp {
 namespace FE {
@@ -45,6 +47,9 @@ struct TimeHistoryResume {
     int step_index{0};   ///< accepted steps of the restored history
 };
 
+/// The name a checkpoint records for @p scheme ("BackwardEuler", "BDF2", ..., "CG"); "unknown" otherwise.
+[[nodiscard]] std::string_view schemeName(SchemeKind scheme) noexcept;
+
 /**
  * @brief Canonical description of the time integration a checkpoint depends on.
  *
@@ -54,6 +59,19 @@ struct TimeHistoryResume {
  */
 [[nodiscard]] std::string integratorSignature(const systems::TransientSystem& transient,
                                               const TimeLoopOptions& options);
+
+/**
+ * @brief Whether a record that keeps only a scheme word and a spectral radius was written with @p options.
+ *
+ * Compares through the per-scheme switch of integratorSignature: the scheme words must be equal, and every
+ * option of the scheme's restart identity must be the spectral radius and equal (==) to the recorded one, so
+ * -0 equals +0 and NaN never matches.  Schemes whose identity holds other options (theta, TRBDF2, Newmark,
+ * the collocation schemes) are refused, because two words cannot identify them; the integrator name of the
+ * one-step schemes is not recorded and not compared.
+ */
+[[nodiscard]] bool integratorWordsMatch(const TimeLoopOptions& options,
+                                        std::uint64_t recorded_scheme,
+                                        double recorded_spectral_radius) noexcept;
 
 /**
  * @brief Write the accepted state of @p history to @p directory (collective).

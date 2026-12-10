@@ -119,8 +119,6 @@ meshBoundaryCollectiveContext(const FESystem& system) noexcept;
 [[nodiscard]] OperatorStageGeometryMetadata captureOperatorStageGeometry(
     const assembly::IMeshAccess& mesh);
 
-[[nodiscard]] bool operatorStageTimesMatch(Real lhs, Real rhs) noexcept;
-
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(
     const MeshBoundaryCollectiveContext& context,
     bool local_failed,

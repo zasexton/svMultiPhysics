@@ -38,10 +38,12 @@
 #include "TimeStepping/VSVO_BDF_Controller.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -662,6 +664,64 @@ TEST(TimeHistoryCheckpoint, IntegratorSignatureTextKeepsItsBytes)
     for (const auto& [scheme, text] : expected) {
         opts.scheme = scheme;
         EXPECT_EQ(ts::integratorSignature(transient, opts), text);
+    }
+}
+
+// integratorWordsMatch compares a record that keeps only the scheme word and
+// the spectral radius through the signature's per-scheme switch.  Backward
+// Euler, BDF2, VSVO-BDF, DG0 and generalized-alpha decide as the comparison
+// they replace (scheme words equal and, for generalized-alpha, the spectral
+// radius equal under ==); the schemes whose identity holds another option are
+// refused.
+TEST(TimeHistoryCheckpoint, IntegratorWordsMatchThroughTheSignatureSwitch)
+{
+    const auto word = [](ts::SchemeKind scheme) { return static_cast<std::uint64_t>(scheme); };
+    // The comparison the words replace: scheme words equal and, for
+    // generalized-alpha, the recorded spectral radius equal to the run's.
+    const auto replaced = [&](const ts::TimeLoopOptions& opts, std::uint64_t scheme, double radius) {
+        return !(scheme != word(opts.scheme) ||
+                 (opts.scheme == ts::SchemeKind::GeneralizedAlpha && radius != opts.generalized_alpha_rho_inf));
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    struct Row {
+        const char* name;
+        ts::SchemeKind scheme;
+        double rho_inf;
+        std::uint64_t recorded_scheme;
+        double recorded_radius;
+        bool match;
+    };
+    const std::vector<Row> rows{
+        {"backward Euler, any radius", ts::SchemeKind::BackwardEuler, 1.0, word(ts::SchemeKind::BackwardEuler), 0.25, true},
+        {"backward Euler, other scheme", ts::SchemeKind::BackwardEuler, 1.0, word(ts::SchemeKind::GeneralizedAlpha), 1.0, false},
+        {"BDF2", ts::SchemeKind::BDF2, 0.5, word(ts::SchemeKind::BDF2), 0.0, true},
+        {"VSVO-BDF", ts::SchemeKind::VSVO_BDF, 0.5, word(ts::SchemeKind::VSVO_BDF), nan, true},
+        {"DG0", ts::SchemeKind::DG0, 0.5, word(ts::SchemeKind::DG0), 0.75, true},
+        {"generalized-alpha, equal radius", ts::SchemeKind::GeneralizedAlpha, 0.5, word(ts::SchemeKind::GeneralizedAlpha), 0.5, true},
+        {"generalized-alpha, other radius", ts::SchemeKind::GeneralizedAlpha, 0.5, word(ts::SchemeKind::GeneralizedAlpha), 0.25, false},
+        {"generalized-alpha, +0 and -0", ts::SchemeKind::GeneralizedAlpha, 0.0, word(ts::SchemeKind::GeneralizedAlpha), -0.0, true},
+        {"generalized-alpha, NaN radius", ts::SchemeKind::GeneralizedAlpha, 0.5, word(ts::SchemeKind::GeneralizedAlpha), nan, false},
+        {"generalized-alpha, other scheme", ts::SchemeKind::GeneralizedAlpha, 0.5, word(ts::SchemeKind::BackwardEuler), 0.5, false},
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        ts::TimeLoopOptions opts;
+        opts.scheme = row.scheme;
+        opts.generalized_alpha_rho_inf = row.rho_inf;
+        EXPECT_EQ(ts::integratorWordsMatch(opts, row.recorded_scheme, row.recorded_radius), row.match);
+        EXPECT_EQ(replaced(opts, row.recorded_scheme, row.recorded_radius), row.match);
+    }
+    // Refused although the scheme words are equal: two words cannot identify
+    // theta, TRBDF2, Newmark or a collocation scheme.  The replaced comparison
+    // accepted them; no run can reach it with these schemes.
+    for (const auto scheme : {ts::SchemeKind::ThetaMethod, ts::SchemeKind::TRBDF2, ts::SchemeKind::Newmark,
+                              ts::SchemeKind::DG1, ts::SchemeKind::DG, ts::SchemeKind::CG1, ts::SchemeKind::CG2,
+                              ts::SchemeKind::CG}) {
+        SCOPED_TRACE(std::string(ts::schemeName(scheme)));
+        ts::TimeLoopOptions opts;
+        opts.scheme = scheme;
+        EXPECT_FALSE(ts::integratorWordsMatch(opts, word(scheme), opts.generalized_alpha_rho_inf));
+        EXPECT_TRUE(replaced(opts, word(scheme), opts.generalized_alpha_rho_inf));
     }
 }
 

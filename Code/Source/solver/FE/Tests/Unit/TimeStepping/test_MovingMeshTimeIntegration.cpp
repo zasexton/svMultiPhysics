@@ -232,7 +232,7 @@ TEST(MovingMeshTimeIntegration, PredictedVelocityBlendIsPhysicsNeutral)
 {
     const std::vector<Real> previous = {1.0, 2.0, 3.0};
     const std::vector<Real> current = {3.0, 6.0, 9.0};
-    const auto predicted = moving_mesh::blendMeshVelocity(previous, current, 0.25);
+    const auto predicted = moving_mesh::blendStates(previous, current, 0.25);
 
     ASSERT_EQ(predicted.size(), 3u);
     EXPECT_NEAR(predicted[0], 1.5, 1e-14);

@@ -133,46 +133,6 @@ void applyDeclaredStageWallSlipDissipation(
 
 } // namespace
 
-bool firstOrderGeneralizedAlphaContactProvenanceValid(
-    const FreeSurfaceFirstOrderGeneralizedAlphaProvenance& provenance) noexcept
-{
-  const Real m = provenance.alpha_m;
-  const Real f = provenance.alpha_f;
-  const Real gamma = provenance.gamma;
-  if (!std::isfinite(m) || !std::isfinite(f) || !std::isfinite(gamma) ||
-      !std::isfinite(provenance.dt) || provenance.dt <= 0.0 || f < 0.5 || f > 1.0) {
-    return false;
-  }
-  if (f == 0.5) {
-    return contactStageRealValuesMatch(m, 0.5) && contactStageRealValuesMatch(gamma, 0.5);
-  }
-
-  // For lag = f - 1/2 and r = previous_dt/dt, s = 1/(1-lag+lag*r).
-  // Both recorded coordinates must correspond to the same positive step ratio.
-  const Real m_slope = 2.0 * f - 1.5;
-  const Real gamma_slope = f - 1.0;
-  const Real s = std::abs(m_slope) > std::abs(gamma_slope)
-                     ? (m - 1.0) / m_slope
-                     : (gamma - 1.0) / gamma_slope;
-  const Real tolerance = 512.0 * std::numeric_limits<Real>::epsilon();
-  return s >= -tolerance && s <= 1.0 / (1.5 - f) + tolerance &&
-         contactStageRealValuesMatch(m, 1.0 + m_slope * s) &&
-         contactStageRealValuesMatch(gamma, 1.0 + gamma_slope * s);
-}
-
-bool contactStageRealValuesMatch(
-    svmp::FE::Real left, svmp::FE::Real right) noexcept
-{
-  if (!std::isfinite(left) || !std::isfinite(right)) {
-    return false;
-  }
-  const auto scale = std::max(
-      {svmp::FE::Real{1.0}, std::abs(left), std::abs(right)});
-  return std::abs(left - right) <=
-         svmp::FE::Real{512.0} *
-             std::numeric_limits<svmp::FE::Real>::epsilon() * scale;
-}
-
 std::uint64_t acceptedContactStageRevision(
     std::uint64_t previous_state_revision,
     std::uint64_t endpoint_state_revision,

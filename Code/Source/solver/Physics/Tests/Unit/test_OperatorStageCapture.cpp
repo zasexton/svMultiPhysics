@@ -13,6 +13,7 @@
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/SummationRounding.h"
 #include "FE/Tests/Support/QuadCutSnapshotFixture.h"
 #include "FE/Tests/Unit/Forms/FormsTestHelpers.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
@@ -27,6 +28,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ts = svmp::FE::timestepping;
@@ -104,6 +106,37 @@ TEST(OperatorStageCapture, GeneralizedAlphaProvenanceIsTheRhoInfinityFamily)
     EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch(1.0, 1.0 + 1.0e-12));
     EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch(
         1.0, std::numeric_limits<Real>::quiet_NaN()));
+}
+
+// The contact-stage comparator is the shared FE comparator at factor 512, on
+// finite, signed-zero and non-finite operands in both orders.
+TEST(OperatorStageCapture, ContactStageComparatorIsTheSharedComparatorAtFactor512)
+{
+    using svmp::FE::systems::finiteValuesAgree;
+    using svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    const std::vector<std::pair<Real, Real>> rows{
+        {1.0, 1.0},
+        {Real{0.0}, -Real{0.0}},
+        {1.0, 1.0 + 511.0 * eps},
+        {1.0, 1.0 + 513.0 * eps},
+        {1024.0, 1024.0 + 513.0 * eps * 1024.0},
+        {1.0e-20, -1.0e-20},
+        {inf, inf},
+        {-inf, -inf},
+        {inf, 5.0},
+        {nan, nan},
+        {nan, 1.0},
+    };
+    for (const auto& [lhs, rhs] : rows) {
+        SCOPED_TRACE(::testing::Message() << lhs << " and " << rhs);
+        EXPECT_EQ(contactStageRealValuesMatch(lhs, rhs), finiteValuesAgree(lhs, rhs, Real{512.0}));
+        EXPECT_EQ(contactStageRealValuesMatch(rhs, lhs), finiteValuesAgree(rhs, lhs, Real{512.0}));
+    }
+    EXPECT_TRUE(contactStageRealValuesMatch(1.0, 1.0 + 511.0 * eps));
+    EXPECT_FALSE(contactStageRealValuesMatch(1.0, 1.0 + 513.0 * eps));
 }
 
 TEST(OperatorStageCapture, NonuniformGeneralizedAlphaStagesRequireOneConsistentStepRatio)

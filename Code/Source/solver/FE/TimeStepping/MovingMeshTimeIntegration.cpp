@@ -327,31 +327,31 @@ computeMeshAccelerationFromDisplacements(const MovingMeshTimeHistory& history,
     return computeTimeDerivative(history.currentMeshDisplacements(), asSpan(spans), stencil);
 }
 
-void blendMeshVelocity(std::span<const Real> previous_velocity,
-                       std::span<const Real> current_velocity,
-                       Real current_weight,
-                       std::span<Real> out)
+void blendStates(std::span<const Real> previous,
+                 std::span<const Real> current,
+                 Real current_weight,
+                 std::span<Real> out)
 {
-    FE_THROW_IF(previous_velocity.size() != current_velocity.size() ||
-                    out.size() != current_velocity.size(),
+    FE_THROW_IF(previous.size() != current.size() ||
+                    out.size() != current.size(),
                 InvalidArgumentException,
-                "blendMeshVelocity: size mismatch");
+                "blendStates: size mismatch");
     FE_THROW_IF(!std::isfinite(static_cast<double>(current_weight)),
                 InvalidArgumentException,
-                "blendMeshVelocity: current_weight must be finite");
+                "blendStates: current_weight must be finite");
     const Real previous_weight = Real(1) - current_weight;
     for (std::size_t i = 0; i < out.size(); ++i) {
-        out[i] = previous_weight * previous_velocity[i] + current_weight * current_velocity[i];
+        out[i] = previous_weight * previous[i] + current_weight * current[i];
     }
 }
 
 std::vector<Real>
-blendMeshVelocity(std::span<const Real> previous_velocity,
-                  std::span<const Real> current_velocity,
-                  Real current_weight)
+blendStates(std::span<const Real> previous,
+            std::span<const Real> current,
+            Real current_weight)
 {
-    std::vector<Real> out(current_velocity.size(), Real(0));
-    blendMeshVelocity(previous_velocity, current_velocity, current_weight, out);
+    std::vector<Real> out(current.size(), Real(0));
+    blendStates(previous, current, current_weight, out);
     return out;
 }
 
