@@ -17,6 +17,7 @@
 #include "TimeStepping/StepIntegration.h"
 
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
+#include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #include <algorithm>
 #include <array>
@@ -133,16 +134,8 @@ TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGa
 namespace {
 
 using svmp::FE::Real;
-
-Real fromBits(std::uint64_t bits)
-{
-    return std::bit_cast<Real>(bits);
-}
-
-std::uint64_t realBits(Real value)
-{
-    return std::bit_cast<std::uint64_t>(value);
-}
+using svmp::FE::timestepping::test::bits;
+using svmp::FE::timestepping::test::fromBits;
 
 // First-order generalized-alpha coordinates as the time loop issues them:
 // rho_inf = 0.5 on equal steps, rho_inf = 0.5 on a step of
@@ -198,6 +191,51 @@ svmp::FE::systems::OperatorStageMeasurementMetadata generalizedAlphaStage(
     return stage;
 }
 
+// The level the integrator issues under the options of @p scheme for the
+// attempt from t = 1 to 1.1 (step 1, attempt 0) at temporal order one, built
+// by the endpoint body with the scheme's capability row and record name.
+svmp::FE::systems::OperatorStageMeasurementMetadata issuedEndpointLevel(SchemeKind scheme)
+{
+    namespace ts = svmp::FE::timestepping;
+    const auto options = ts::test::schemeOptions(scheme);
+    return ts::endpointTimeLevel(ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), 1, 1u,
+                                 0u, fromBits(kOne), fromBits(kOnePointOne), fromBits(kStepTenth));
+}
+
+// The level the integrator issues with the parameters @p p for the same
+// attempt, built by the parameter body with the parameter scheme's capability
+// row and record name; the stage and rate times are those of the time loop.
+svmp::FE::systems::OperatorStageMeasurementMetadata
+issuedParameterLevel(const svmp::FE::timestepping::utils::GeneralizedAlphaFirstOrderParams& p)
+{
+    namespace ts = svmp::FE::timestepping;
+    const auto options = ts::test::schemeOptions(SchemeKind::GeneralizedAlpha);
+    const double start = fromBits(kOne);
+    const double dt = fromBits(kStepTenth);
+    const double end = fromBits(kOnePointOne);
+    return ts::generalizedAlphaTimeLevel(ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options),
+                                         p, 1, 1u, 0u, start, end, dt,
+                                         ts::utils::stageCoordinateTime(p.alpha_f, start, dt, end),
+                                         ts::utils::stageCoordinateTime(p.alpha_m, start, dt, end));
+}
+
+// The same, with the parameters of the spectral radius @p rho_inf on equal steps.
+svmp::FE::systems::OperatorStageMeasurementMetadata issuedParameterLevel(double rho_inf)
+{
+    return issuedParameterLevel(svmp::FE::timestepping::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf));
+}
+
+// @p value moved by @p ulps machine epsilons of its scale, with the moved
+// distance checked against the stores' factor of 64.
+double movedByEpsilons(double value, double ulps)
+{
+    const double eps = std::numeric_limits<double>::epsilon();
+    const double out = value + ulps * eps * std::max(1.0, std::abs(value));
+    const double distance = std::abs(out - value) / (eps * std::max({1.0, std::abs(out), std::abs(value)}));
+    EXPECT_EQ(distance > 64.0, ulps > 64.0) << value << " moved by " << ulps;
+    return out;
+}
+
 } // namespace
 
 // The time 1/|a_0| of the rate stencil at a recorded stage, bit for bit: the
@@ -250,14 +288,14 @@ TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
     };
     for (const auto& row : rows) {
         SCOPED_TRACE(row.name);
-        EXPECT_EQ(realBits(operatorStageRateStencilTime(row.stage)), row.rate_stencil_time);
+        EXPECT_EQ(bits(operatorStageRateStencilTime(row.stage)), row.rate_stencil_time);
     }
-    EXPECT_NE(realBits(operatorStageRateStencilTime(rows[0].stage)), kStepTenth);
-    EXPECT_NE(realBits(operatorStageRateStencilTime(rows[8].stage)), kStepTenth);
+    EXPECT_NE(bits(operatorStageRateStencilTime(rows[0].stage)), kStepTenth);
+    EXPECT_NE(bits(operatorStageRateStencilTime(rows[8].stage)), kStepTenth);
 
     // The fallback gamma itself, on equal and on unequal steps.
-    EXPECT_EQ(realBits(rows[5].stage.generalized_alpha->effectiveGamma()), kGammaHalf);
-    EXPECT_EQ(realBits(rows[7].stage.generalized_alpha->effectiveGamma()), 0x3fe6186186186187u);
+    EXPECT_EQ(bits(rows[5].stage.generalized_alpha->effectiveGamma()), kGammaHalf);
+    EXPECT_EQ(bits(rows[7].stage.generalized_alpha->effectiveGamma()), 0x3fe6186186186187u);
 }
 
 // The outcome of the mesh-boundary consensus of an operator-stage record:
@@ -419,7 +457,6 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoH
 // it enters, because no comparison accepts a non-finite operand.
 TEST(OperatorStageMetadata, TimeIdentitiesReportEachIdentity)
 {
-    namespace ts = svmp::FE::timestepping;
     namespace systems = svmp::FE::systems;
     using Level = systems::OperatorStageMeasurementMetadata;
     // finite_times, positive_step, stage_fraction, shape, end_time,
@@ -430,46 +467,17 @@ TEST(OperatorStageMetadata, TimeIdentitiesReportEachIdentity)
         return Answers{i.finite_times, i.positive_step, i.stage_fraction, i.shape,
                        i.end_time,     i.state_time,    i.rate_time,      i.rate_stencil_time};
     };
-    const auto options = [](SchemeKind scheme, double rho_inf) {
-        ts::TimeLoopOptions out;
-        out.scheme = scheme;
-        out.generalized_alpha_rho_inf = rho_inf;
-        return out;
-    };
-    const auto endpoint_level = [&](SchemeKind scheme) {
-        const auto o = options(scheme, 1.0);
-        return ts::endpointTimeLevel(ts::operatorStageCapabilities(o), ts::operatorStageRecordName(o), 1, 1u, 0u,
-                                     fromBits(kOne), fromBits(kOnePointOne), fromBits(kStepTenth));
-    };
-    const auto parameter_level = [&](double rho_inf) {
-        const auto o = options(SchemeKind::GeneralizedAlpha, rho_inf);
-        const auto p = ts::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
-        const double start = fromBits(kOne);
-        const double dt = fromBits(kStepTenth);
-        const double end = fromBits(kOnePointOne);
-        return ts::generalizedAlphaTimeLevel(ts::operatorStageCapabilities(o), ts::operatorStageRecordName(o), p, 1,
-                                             1u, 0u, start, end, dt, ts::utils::stageCoordinateTime(p.alpha_f, start, dt, end),
-                                             ts::utils::stageCoordinateTime(p.alpha_m, start, dt, end));
-    };
     constexpr Answers all{true, true, true, true, true, true, true, true};
-    const auto backward_euler = endpoint_level(SchemeKind::BackwardEuler);
-    const auto dg0 = endpoint_level(SchemeKind::DG0);
-    const auto rho_half = parameter_level(0.5);
-    const auto alpha_f_one = parameter_level(0.0);
+    const auto backward_euler = issuedEndpointLevel(SchemeKind::BackwardEuler);
+    const auto dg0 = issuedEndpointLevel(SchemeKind::DG0);
+    const auto rho_half = issuedParameterLevel(0.5);
+    const auto alpha_f_one = issuedParameterLevel(0.0);
     ASSERT_EQ(alpha_f_one.stage_fraction, 1.0);
     for (const auto* level : {&backward_euler, &dg0, &rho_half, &alpha_f_one}) {
         SCOPED_TRACE(level->scheme_name + " stage fraction " + std::to_string(level->stage_fraction));
         EXPECT_EQ(answers(*level), all);
     }
 
-    const double eps = std::numeric_limits<double>::epsilon();
-    // value moved by ulps machine epsilons of its scale, with the moved distance checked
-    const auto moved = [&](double value, double ulps) {
-        const double out = value + ulps * eps * std::max(1.0, std::abs(value));
-        const double distance = std::abs(out - value) / (eps * std::max({1.0, std::abs(out), std::abs(value)}));
-        EXPECT_EQ(distance > 64.0, ulps > 64.0) << value << " moved by " << ulps;
-        return out;
-    };
     struct Row {
         const char* name;
         Level level;
@@ -516,22 +524,22 @@ TEST(OperatorStageMetadata, TimeIdentitiesReportEachIdentity)
     }
     {
         auto level = rho_half;
-        level.step_end_time = moved(level.step_end_time, 65.0);
+        level.step_end_time = movedByEpsilons(level.step_end_time, 65.0);
         rows.push_back({"end 65 epsilons off", level, {true, true, true, true, false, true, true, true}});
     }
     {
         auto level = rho_half;
-        level.state_time = moved(level.state_time, 65.0);
+        level.state_time = movedByEpsilons(level.state_time, 65.0);
         rows.push_back({"state time 65 epsilons off", level, {true, true, true, true, true, false, true, true}});
     }
     {
         auto level = rho_half;
-        level.rate_time = moved(level.rate_time, 65.0);
+        level.rate_time = movedByEpsilons(level.rate_time, 65.0);
         rows.push_back({"rate time 65 epsilons off", level, {true, true, true, true, true, true, false, true}});
     }
     {
         auto level = backward_euler;
-        level.state_time = moved(level.state_time, 65.0);
+        level.state_time = movedByEpsilons(level.state_time, 65.0);
         rows.push_back({"endpoint state time 65 epsilons off", level, {true, true, true, true, true, false, true, true}});
     }
     {
@@ -541,13 +549,261 @@ TEST(OperatorStageMetadata, TimeIdentitiesReportEachIdentity)
     }
     {
         auto level = rho_half;
-        level.step_end_time = moved(level.step_end_time, 60.0);
-        level.state_time = moved(level.state_time, 60.0);
-        level.rate_time = moved(level.rate_time, 60.0);
+        level.step_end_time = movedByEpsilons(level.step_end_time, 60.0);
+        level.state_time = movedByEpsilons(level.state_time, 60.0);
+        level.rate_time = movedByEpsilons(level.rate_time, 60.0);
         rows.push_back({"every time 60 epsilons off", level, all});
     }
     for (const auto& row : rows) {
         SCOPED_TRACE(row.name);
         EXPECT_EQ(answers(row.level), row.expected);
+    }
+}
+
+// The store's decisions on the levels the integrator issues: the
+// backward-Euler, DG0 and generalized-alpha levels (also at alpha_f = 1) are
+// accepted, DG0 although its level certifies neither an endpoint stage nor
+// endpoint work, and an inconsistent level is rejected with the text of the
+// branch it falls in.  A rejection text follows the parameter shape the
+// integrator certifies, so a level whose parameters do not match its answers
+// keeps the text of its integrator's branch.
+TEST(MeshNormalConstraintStageMeasurements, StageAcceptsEveryObservedLevelAndKeepsItsRejectionTexts)
+{
+    using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+    TwoVectorFields f;
+    // The level as a participant certifies it: nonzero state and rate
+    // revisions and the derivative fields.
+    const auto certified = [&](Level level) {
+        level.state_revision = 0x5151u;
+        level.rate_revision = 0x5252u;
+        level.derivative_fields = {f.velocity, f.displacement};
+        return level;
+    };
+    const auto stage = [&](const Level& level) {
+        return invalidArgumentMessage([&] {
+            meshNormalConstraintStageMeasurements(f.system).stageFittedALENormalOperatorStageMeasurements(
+                svmp::FE::systems::SystemStateView{}, level);
+        });
+    };
+    const auto backward_euler = certified(issuedEndpointLevel(SchemeKind::BackwardEuler));
+    const auto dg0 = certified(issuedEndpointLevel(SchemeKind::DG0));
+    const auto rho_half = certified(issuedParameterLevel(0.5));
+    const auto alpha_f_one = certified(issuedParameterLevel(0.0));
+    // The DG0 level is endpoint-shaped: no parameters, state = rate = end.
+    ASSERT_EQ(dg0.scheme_name, "DG0");
+    ASSERT_TRUE(dg0.integrator_parameters.empty());
+    ASSERT_FALSE(dg0.capabilities.endpoint_stage);
+    ASSERT_EQ(bits(dg0.state_time), bits(dg0.step_end_time));
+    ASSERT_EQ(bits(dg0.rate_time), bits(dg0.step_end_time));
+    ASSERT_EQ(alpha_f_one.stage_fraction, 1.0);
+    for (const auto* level : {&backward_euler, &dg0, &rho_half, &alpha_f_one}) {
+        SCOPED_TRACE(level->scheme_name + " stage fraction " + std::to_string(level->stage_fraction));
+        EXPECT_EQ(stage(*level), "");
+        // Every time within 64 epsilons of its identity is still accepted.
+        auto near = *level;
+        near.step_end_time = movedByEpsilons(near.step_end_time, 60.0);
+        near.state_time = movedByEpsilons(near.state_time, 60.0);
+        near.rate_time = movedByEpsilons(near.rate_time, 60.0);
+        EXPECT_EQ(stage(near), "");
+    }
+
+    const std::string unsupported =
+        "v1 requires BackwardEuler, DG0, or GeneralizedAlphaFirstOrder at temporal order one";
+    const std::string parameters_invalid =
+        "generalized-alpha coordinates must be finite and gamma must be positive";
+    const std::string end_time = "step end time is inconsistent with start time plus dt";
+    const std::string endpoint_branch =
+        "BackwardEuler and DG0 require endpoint state/rate times and no generalized-alpha coordinates";
+    const std::string parameters_missing = "GeneralizedAlphaFirstOrder requires alpha_f/alpha_m coordinates";
+    const std::string parameter_branch =
+        "generalized-alpha state/rate times do not match their alpha-derived operator coordinates";
+    struct Row {
+        std::string name;
+        Level level;
+        const std::string* text;
+    };
+    std::vector<Row> rows;
+    const auto with = [&](const char* name, const Level& base, const std::string& text, auto&& edit) {
+        auto level = base;
+        edit(level);
+        rows.push_back({name, std::move(level), &text});
+    };
+    const auto none = [](Level&) {};
+    const auto with_gamma = [&](double gamma) {
+        auto p = svmp::FE::timestepping::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+        p.gamma = gamma;
+        return certified(issuedParameterLevel(p));
+    };
+    const double later = 1.0e-6;
+    with("a scheme without observed levels", certified(issuedEndpointLevel(SchemeKind::BDF2)), unsupported, none);
+    with("temporal order two", dg0, unsupported, [](Level& l) { l.temporal_order = 2; });
+    with("prospective step 0", rho_half, unsupported, [](Level& l) { l.prospective_accepted_step = 0u; });
+    with("a zero state revision", backward_euler, unsupported, [](Level& l) { l.state_revision = 0u; });
+    with("a zero rate revision", rho_half, unsupported, [](Level& l) { l.rate_revision = 0u; });
+    with("a non-finite rate time", rho_half, unsupported,
+         [](Level& l) { l.rate_time = std::numeric_limits<double>::infinity(); });
+    with("a negative gamma", with_gamma(-0.75), parameters_invalid, none);
+    with("a NaN gamma", with_gamma(std::numeric_limits<double>::quiet_NaN()), parameters_invalid, none);
+    with("an end time off the step", rho_half, end_time, [&](Level& l) { l.step_end_time += later; });
+    with("an end time 65 epsilons off the step", rho_half, end_time,
+         [](Level& l) { l.step_end_time = movedByEpsilons(l.step_end_time, 65.0); });
+    with("DG0 with integrator parameters", dg0, endpoint_branch, [&](Level& l) {
+        l.generalized_alpha = rho_half.generalized_alpha;
+        l.integrator_parameters = rho_half.integrator_parameters;
+    });
+    with("a DG0 state time off the end", dg0, endpoint_branch, [&](Level& l) { l.state_time += later; });
+    with("a backward-Euler rate time off the end", backward_euler, endpoint_branch,
+         [&](Level& l) { l.rate_time += later; });
+    with("generalized-alpha without parameters", rho_half, parameters_missing, [](Level& l) {
+        l.generalized_alpha.reset();
+        l.integrator_parameters.clear();
+    });
+    with("a generalized-alpha state time off the stage", rho_half, parameter_branch,
+         [&](Level& l) { l.state_time += later; });
+    with("a generalized-alpha state time 65 epsilons off the stage", rho_half, parameter_branch,
+         [](Level& l) { l.state_time = movedByEpsilons(l.state_time, 65.0); });
+    with("a DG0 rate time 65 epsilons off the end", dg0, endpoint_branch,
+         [](Level& l) { l.rate_time = movedByEpsilons(l.rate_time, 65.0); });
+    with("a rate time off the stage at alpha_f = 1", alpha_f_one, parameter_branch,
+         [&](Level& l) { l.rate_time += later; });
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        const auto message = stage(row.level);
+        EXPECT_NE(message.find(*row.text), std::string::npos) << message;
+    }
+    EXPECT_TRUE(meshNormalConstraintStageMeasurements(std::as_const(f.system))
+                    .pendingFittedALENormalOperatorStageMeasurements()
+                    .empty());
+}
+
+namespace {
+
+// A candidate-stage observation as the time loop issues it under @p scheme
+// with @p level: the loose members and the level hold the same values, with a
+// complete stage stamp, the derivative fields @p fields and the state and
+// rate vectors.
+svmp::FE::timestepping::CandidateStageObservation issuedObservation(
+    SchemeKind scheme,
+    svmp::FE::systems::OperatorStageMeasurementMetadata level,
+    const std::vector<FieldId>& fields,
+    const svmp::FE::backends::GenericVector* state,
+    const svmp::FE::backends::GenericVector* rate)
+{
+    svmp::FE::timestepping::CandidateStageObservation observation;
+    observation.scheme = scheme;
+    observation.temporal_order = level.temporal_order;
+    observation.step_index = static_cast<int>(level.prospective_accepted_step);
+    observation.attempt_index = static_cast<int>(level.prospective_attempt);
+    observation.step_start_time = level.step_start_time;
+    observation.step_end_time = level.step_end_time;
+    observation.state_time = level.state_time;
+    observation.rate_time = level.rate_time;
+    observation.dt = level.dt;
+    if (level.generalized_alpha.has_value()) {
+        observation.generalized_alpha = svmp::FE::timestepping::GeneralizedAlphaStageMetadata{
+            .alpha_f = level.generalized_alpha->alpha_f,
+            .alpha_m = level.generalized_alpha->alpha_m,
+            .gamma = *level.generalized_alpha->gamma,
+        };
+    }
+    observation.time_derivative_fields = fields;
+    observation.mesh_revision = svmp::FE::timestepping::CandidateStageMeshRevision{};
+    observation.state_vector = state;
+    observation.rate_vector = rate;
+    level.expected_stage_geometry = observation.mesh_revision;
+    level.derivative_fields = fields;
+    observation.time_level = std::move(level);
+    return observation;
+}
+
+} // namespace
+
+// The participant stages an observation only when it carries a level of the
+// run's own integrator that is observed, at temporal order one and in the
+// parameter shape the integrator certifies, with distinct state and rate
+// vectors of the system's size; otherwise every rank rejects it with the
+// participant's readiness text before the store is reached.
+TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRunsIntegrator)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "the stage vectors need the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    namespace ts = svmp::FE::timestepping;
+    TwoVectorFields f;
+    const auto factory = ts::test::createTestFactory();
+    ASSERT_NE(factory, nullptr);
+    const auto size = f.system.dofHandler().getNumDofs();
+    const auto state = factory->createVector(size);
+    const auto rate = factory->createVector(size);
+    const std::vector<FieldId> fields{f.velocity, f.displacement};
+    const auto stage = [&](SchemeKind run, const ts::CandidateStageObservation& observation) -> std::string {
+        MeshNormalStageContext context;
+        context.system = &f.system;
+        context.scheme = run;
+        context.state_fingerprint = [&](const svmp::FE::backends::GenericVector& vector) {
+            return &vector == state.get() ? std::uint64_t{0x5151u} : std::uint64_t{0x5252u};
+        };
+        MeshNormalStageParticipant participant(context);
+        try {
+            participant.onCandidateStage(observation);
+        } catch (const std::exception& error) {
+            return error.what();
+        }
+        return {};
+    };
+    const auto observed = [&](SchemeKind scheme, const svmp::FE::systems::OperatorStageMeasurementMetadata& level) {
+        return issuedObservation(scheme, level, fields, state.get(), rate.get());
+    };
+    const auto backward_euler = observed(SchemeKind::BackwardEuler, issuedEndpointLevel(SchemeKind::BackwardEuler));
+    const auto dg0 = observed(SchemeKind::DG0, issuedEndpointLevel(SchemeKind::DG0));
+    const auto rho_half = observed(SchemeKind::GeneralizedAlpha, issuedParameterLevel(0.5));
+    const auto alpha_f_one = observed(SchemeKind::GeneralizedAlpha, issuedParameterLevel(0.0));
+    EXPECT_EQ(stage(SchemeKind::BackwardEuler, backward_euler), "");
+    EXPECT_EQ(stage(SchemeKind::DG0, dg0), "");
+    EXPECT_EQ(stage(SchemeKind::GeneralizedAlpha, rho_half), "");
+    EXPECT_EQ(stage(SchemeKind::GeneralizedAlpha, alpha_f_one), "");
+
+    const std::string not_ready =
+        "[svMultiPhysics::Application] Fitted-ALE operator-stage measurement requires matching "
+        "temporal-order-one stage state/rate vectors, scheme coordinates, and a complete rank-local mesh "
+        "revision stamp.";
+    struct Row {
+        const char* name;
+        SchemeKind run;
+        ts::CandidateStageObservation observation;
+    };
+    std::vector<Row> rows{
+        {"a DG0 level in a backward-Euler run", SchemeKind::BackwardEuler, dg0},
+        {"a backward-Euler level in a DG0 run", SchemeKind::DG0, backward_euler},
+        {"a backward-Euler level in a generalized-alpha run", SchemeKind::GeneralizedAlpha, backward_euler},
+        {"a generalized-alpha level in a backward-Euler run", SchemeKind::BackwardEuler, rho_half},
+        {"a level without observations in its own run", SchemeKind::BDF2,
+         observed(SchemeKind::BDF2, issuedEndpointLevel(SchemeKind::BDF2))},
+    };
+    const auto with = [&](const char* name, SchemeKind run, const ts::CandidateStageObservation& base,
+                          auto&& edit) {
+        auto observation = base;
+        edit(observation);
+        rows.push_back({name, run, std::move(observation)});
+    };
+    with("generalized-alpha without parameters", SchemeKind::GeneralizedAlpha, rho_half, [](auto& o) {
+        o.generalized_alpha.reset();
+        o.time_level.generalized_alpha.reset();
+        o.time_level.integrator_parameters.clear();
+    });
+    with("backward Euler with parameters", SchemeKind::BackwardEuler, backward_euler, [&](auto& o) {
+        o.generalized_alpha = rho_half.generalized_alpha;
+        o.time_level.generalized_alpha = rho_half.time_level.generalized_alpha;
+        o.time_level.integrator_parameters = rho_half.time_level.integrator_parameters;
+    });
+    with("temporal order two", SchemeKind::DG0, dg0, [](auto& o) {
+        o.temporal_order = 2;
+        o.time_level.temporal_order = 2;
+    });
+    with("the rate vector is the state vector", SchemeKind::BackwardEuler, backward_euler,
+         [](auto& o) { o.rate_vector = o.state_vector; });
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(stage(row.run, row.observation), not_ready);
     }
 }

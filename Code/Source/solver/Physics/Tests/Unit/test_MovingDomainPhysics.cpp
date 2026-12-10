@@ -49,6 +49,7 @@
 #include "FE/Systems/MeshNormalConstraintStageMeasurements.h"
 #include "FE/Systems/TimeIntegrator.h"
 #include "FE/Tests/Unit/Forms/FormsTestHelpers.h"
+#include "FE/TimeStepping/MeshNormalStageParticipant.h"
 
 #include <algorithm>
 #include <array>
@@ -13834,6 +13835,39 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
 
     EXPECT_GT(residualNorm(system, state, "mesh_motion"), 0.0);
     EXPECT_GT(residualNorm(system, state, "equations"), 0.0);
+
+    // The run's mesh-normal step participant on these measurements: a run
+    // whose integrator observes its attempts at temporal order one stages them
+    // at each candidate, and any other run fails before the time loop starts.
+    ASSERT_EQ(system.temporalOrder(), 1);
+    for (const auto scheme : {FE::timestepping::SchemeKind::BackwardEuler,
+                              FE::timestepping::SchemeKind::DG0,
+                              FE::timestepping::SchemeKind::GeneralizedAlpha}) {
+        FE::timestepping::MeshNormalStageContext context;
+        context.system = &system;
+        context.scheme = scheme;
+        const FE::timestepping::MeshNormalStageParticipant participant(context);
+        EXPECT_TRUE(participant.evaluate_fitted_ale_operator_stage);
+        EXPECT_EQ(participant.hooks(), FE::timestepping::StepHook::CandidateStage);
+    }
+    for (const auto scheme : {FE::timestepping::SchemeKind::BDF2,
+                              FE::timestepping::SchemeKind::ThetaMethod}) {
+        FE::timestepping::MeshNormalStageContext context;
+        context.system = &system;
+        context.scheme = scheme;
+        context.scheme_name = "unobserved";
+        try {
+            const FE::timestepping::MeshNormalStageParticipant participant(context);
+            static_cast<void>(participant);
+            ADD_FAILURE() << "a run without observed attempts was accepted";
+        } catch (const std::runtime_error& error) {
+            EXPECT_NE(std::string(error.what()).find(
+                          "require a supported temporal-order-one scheme before the "
+                          "transient TimeLoop starts; scheme='unobserved'"),
+                      std::string::npos)
+                << error.what();
+        }
+    }
 
     const FE::systems::OperatorStageGeometryMetadata stage_geometry{
         .geometry_revision = mesh->geometryRevision(),
