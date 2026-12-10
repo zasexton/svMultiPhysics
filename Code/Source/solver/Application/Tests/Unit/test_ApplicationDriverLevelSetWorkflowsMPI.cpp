@@ -978,6 +978,30 @@ parseMpiWorkflowParametersXml(const char* xml)
   return params;
 }
 
+/// The setup of an FE system partitioned over MPI_COMM_WORLD in these tests:
+/// owner-contiguous numbering with lowest-rank ownership, deterministic
+/// assembly with reverse-scattered ghosts, and the backend's row ownership.
+[[nodiscard]] svmp::FE::systems::SetupOptions
+partitionedWorkflowSetupOptions(int rank, int size)
+{
+  svmp::FE::systems::SetupOptions setup_options;
+  setup_options.assembler_name = "StandardAssembler";
+  setup_options.assembly_options.ghost_policy =
+      svmp::FE::assembly::GhostPolicy::ReverseScatter;
+  setup_options.assembly_options.deterministic = true;
+  setup_options.assembly_options.overlap_communication = false;
+  setup_options.dof_options.global_numbering =
+      svmp::FE::dofs::GlobalNumberingMode::OwnerContiguous;
+  setup_options.dof_options.ownership =
+      svmp::FE::dofs::OwnershipStrategy::LowestRank;
+  setup_options.dof_options.my_rank = rank;
+  setup_options.dof_options.world_size = size;
+  setup_options.dof_options.mpi_comm = MPI_COMM_WORLD;
+  setup_options.use_backend_row_ownership_for_assembly = true;
+  setup_options.retain_serial_sparsity = false;
+  return setup_options;
+}
+
 } // namespace
 
 TEST(ApplicationDriverLevelSetWorkflowsMPI,
@@ -1816,22 +1840,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   installMpiWorkflowExactConstantPressureCertificate(
       *system, velocity, pressure);
 
-  svmp::FE::systems::SetupOptions setup_options;
-  setup_options.assembler_name = "StandardAssembler";
-  setup_options.assembly_options.ghost_policy =
-      svmp::FE::assembly::GhostPolicy::ReverseScatter;
-  setup_options.assembly_options.deterministic = true;
-  setup_options.assembly_options.overlap_communication = false;
-  setup_options.dof_options.global_numbering =
-      svmp::FE::dofs::GlobalNumberingMode::OwnerContiguous;
-  setup_options.dof_options.ownership =
-      svmp::FE::dofs::OwnershipStrategy::LowestRank;
-  setup_options.dof_options.my_rank = rank;
-  setup_options.dof_options.world_size = size;
-  setup_options.dof_options.mpi_comm = MPI_COMM_WORLD;
-  setup_options.use_backend_row_ownership_for_assembly = true;
-  setup_options.retain_serial_sparsity = false;
-  ASSERT_NO_THROW(system->setup(setup_options));
+  ASSERT_NO_THROW(
+      system->setup(partitionedWorkflowSetupOptions(rank, size)));
   ASSERT_TRUE(system->dofPermutation());
 
   const auto solution_size = static_cast<std::size_t>(
@@ -2491,22 +2501,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         channel_ns::IncompressibleNavierStokesVMSModule module(
             velocity_space, scalar_space, std::move(options));
         module.registerOn(*system);
-        svmp::FE::systems::SetupOptions setup_options;
-        setup_options.assembler_name = "StandardAssembler";
-        setup_options.assembly_options.ghost_policy =
-            svmp::FE::assembly::GhostPolicy::ReverseScatter;
-        setup_options.assembly_options.deterministic = true;
-        setup_options.assembly_options.overlap_communication = false;
-        setup_options.dof_options.global_numbering =
-            svmp::FE::dofs::GlobalNumberingMode::OwnerContiguous;
-        setup_options.dof_options.ownership =
-            svmp::FE::dofs::OwnershipStrategy::LowestRank;
-        setup_options.dof_options.my_rank = rank;
-        setup_options.dof_options.world_size = size;
-        setup_options.dof_options.mpi_comm = MPI_COMM_WORLD;
-        setup_options.use_backend_row_ownership_for_assembly = true;
-        setup_options.retain_serial_sparsity = false;
-        ASSERT_NO_THROW(system->setup(setup_options));
+        ASSERT_NO_THROW(
+            system->setup(partitionedWorkflowSetupOptions(rank, size)));
         ASSERT_TRUE(system->dofPermutation());
 
         const auto velocity =
@@ -3714,25 +3710,15 @@ void runHydrostaticFixedGaugeMpiCase(
   ASSERT_NE(velocity, svmp::FE::INVALID_FIELD_ID);
   ASSERT_NE(pressure, svmp::FE::INVALID_FIELD_ID);
 
-  svmp::FE::systems::SetupOptions setup_options;
-  setup_options.assembler_name = "StandardAssembler";
-  setup_options.assembly_options.ghost_policy =
-      svmp::FE::assembly::GhostPolicy::ReverseScatter;
-  setup_options.assembly_options.deterministic = true;
-  setup_options.assembly_options.overlap_communication = false;
-  setup_options.dof_options.global_numbering =
-      dense_global_dof_numbering
-          ? svmp::FE::dofs::GlobalNumberingMode::DenseGlobalIds
-          : svmp::FE::dofs::GlobalNumberingMode::OwnerContiguous;
-  setup_options.dof_options.ownership =
-      highest_rank_dof_ownership
-          ? svmp::FE::dofs::OwnershipStrategy::HighestRank
-          : svmp::FE::dofs::OwnershipStrategy::LowestRank;
-  setup_options.dof_options.my_rank = rank;
-  setup_options.dof_options.world_size = size;
-  setup_options.dof_options.mpi_comm = MPI_COMM_WORLD;
-  setup_options.use_backend_row_ownership_for_assembly = true;
-  setup_options.retain_serial_sparsity = false;
+  auto setup_options = partitionedWorkflowSetupOptions(rank, size);
+  if (dense_global_dof_numbering) {
+    setup_options.dof_options.global_numbering =
+        svmp::FE::dofs::GlobalNumberingMode::DenseGlobalIds;
+  }
+  if (highest_rank_dof_ownership) {
+    setup_options.dof_options.ownership =
+        svmp::FE::dofs::OwnershipStrategy::HighestRank;
+  }
   ASSERT_NO_THROW(system->setup(setup_options));
   ASSERT_TRUE(system->dofPermutation());
 
@@ -4875,22 +4861,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
             /*vector_scale=*/0.0));
   }
 
-  svmp::FE::systems::SetupOptions setup_options;
-  setup_options.assembler_name = "StandardAssembler";
-  setup_options.assembly_options.ghost_policy =
-      svmp::FE::assembly::GhostPolicy::ReverseScatter;
-  setup_options.assembly_options.deterministic = true;
-  setup_options.assembly_options.overlap_communication = false;
-  setup_options.dof_options.global_numbering =
-      svmp::FE::dofs::GlobalNumberingMode::OwnerContiguous;
-  setup_options.dof_options.ownership =
-      svmp::FE::dofs::OwnershipStrategy::LowestRank;
-  setup_options.dof_options.my_rank = rank;
-  setup_options.dof_options.world_size = size;
-  setup_options.dof_options.mpi_comm = MPI_COMM_WORLD;
-  setup_options.use_backend_row_ownership_for_assembly = true;
-  setup_options.retain_serial_sparsity = false;
-  ASSERT_NO_THROW(system->setup(setup_options));
+  ASSERT_NO_THROW(
+      system->setup(partitionedWorkflowSetupOptions(rank, size)));
 
   const auto local_markers =
       svmp::FE::interfaces::boundaryMarkers(system->meshAccess());
