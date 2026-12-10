@@ -17,12 +17,17 @@
 
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -120,6 +125,227 @@ TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGa
     new_record.generalized_alpha->gamma = 0.8;
     EXPECT_NE(old_record, new_record);
     EXPECT_NE(tokens(old_record), tokens(new_record));
+}
+
+namespace {
+
+using svmp::FE::Real;
+
+Real fromBits(std::uint64_t bits)
+{
+    return std::bit_cast<Real>(bits);
+}
+
+std::uint64_t realBits(Real value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+// First-order generalized-alpha coordinates as the time loop issues them:
+// rho_inf = 0.5 on equal steps, rho_inf = 0.5 on a step of
+// 0.04999999999999982 after one of 0.1
+// (TimeSteppingUtils::generalizedAlphaFirstOrderForStep), and rho_inf = 0
+// (alpha_f = 1) on the same shorter step.
+constexpr std::uint64_t kAlphaFHalf = 0x3fe5555555555555u;
+constexpr std::uint64_t kAlphaMHalf = 0x3feaaaaaaaaaaaabu;
+constexpr std::uint64_t kGammaHalf = 0x3fe5555555555557u;
+constexpr std::uint64_t kAlphaMHalfShorter = 0x3feb6db6db6db6ddu;
+constexpr std::uint64_t kGammaHalfShorter = 0x3fe6db6db6db6db9u;
+constexpr std::uint64_t kAlphaMZeroShorter = 0x3ff5555555555552u;
+
+// The clock of a run from t = 1 to 1.25 with dt = 0.1: steps of 0.1, 0.1 and
+// the remainder 0.04999999999999982.
+constexpr std::uint64_t kOne = 0x3ff0000000000000u;
+constexpr std::uint64_t kOnePointOne = 0x3ff199999999999au;
+constexpr std::uint64_t kStepTenth = 0x3fb999999999999au;
+constexpr std::uint64_t kThirdStepStart = 0x3ff3333333333334u;
+constexpr std::uint64_t kThirdStep = 0x3fa9999999999980u;
+constexpr std::uint64_t kEnd = 0x3ff4000000000000u;
+
+svmp::FE::systems::OperatorStageMeasurementMetadata endpointStage(
+    std::uint64_t start, std::uint64_t end, std::uint64_t dt)
+{
+    svmp::FE::systems::OperatorStageMeasurementMetadata stage;
+    stage.scheme_name = "BackwardEuler";
+    stage.temporal_order = 1;
+    stage.step_start_time = fromBits(start);
+    stage.step_end_time = fromBits(end);
+    stage.state_time = fromBits(end);
+    stage.rate_time = fromBits(end);
+    stage.dt = fromBits(dt);
+    return stage;
+}
+
+svmp::FE::systems::OperatorStageMeasurementMetadata generalizedAlphaStage(
+    std::uint64_t alpha_f,
+    std::uint64_t alpha_m,
+    std::optional<std::uint64_t> gamma,
+    std::uint64_t dt)
+{
+    svmp::FE::systems::OperatorStageMeasurementMetadata stage;
+    stage.scheme_name = "GeneralizedAlphaFirstOrder";
+    stage.temporal_order = 1;
+    stage.dt = fromBits(dt);
+    stage.generalized_alpha = svmp::FE::systems::OperatorStageGeneralizedAlphaMetadata{
+        .alpha_f = fromBits(alpha_f),
+        .alpha_m = fromBits(alpha_m),
+        .gamma = gamma.has_value() ? std::optional<Real>(fromBits(*gamma))
+                                   : std::nullopt,
+    };
+    return stage;
+}
+
+} // namespace
+
+// The time 1/|a_0| of the rate stencil at a recorded stage, bit for bit: the
+// endpoint form state_time - step_start_time (not dt), and the
+// generalized-alpha form effectiveGamma() * alpha_f * dt / alpha_m with its
+// fallback gamma = 0.5 + alpha_m - alpha_f when no gamma was recorded.
+TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
+{
+    using svmp::FE::systems::operatorStageRateStencilTime;
+    struct Row {
+        const char* name;
+        svmp::FE::systems::OperatorStageMeasurementMetadata stage;
+        std::uint64_t rate_stencil_time;
+    };
+    const std::vector<Row> rows{
+        // 1.1 - 1 = 0.10000000000000009, one rounding away from dt = 0.1.
+        {"endpoint at t = 1, dt = 0.1",
+         endpointStage(kOne, kOnePointOne, kStepTenth), 0x3fb99999999999a0u},
+        {"endpoint, second step of 0.1",
+         endpointStage(kOnePointOne, kThirdStepStart, kStepTenth), 0x3fb99999999999a0u},
+        {"endpoint, shorter third step",
+         endpointStage(kThirdStepStart, kEnd, kThirdStep), kThirdStep},
+        // A step that ends at the requested end 0.9, while 0.2 + 0.7
+        // rounds to 0.8999999999999999.
+        {"endpoint from 0.2 to the requested end 0.9",
+         endpointStage(0x3fc999999999999au, 0x3feccccccccccccdu, 0x3fe6666666666666u),
+         0x3fe6666666666666u},
+        {"generalized-alpha rho_inf = 0.5",
+         generalizedAlphaStage(kAlphaFHalf, kAlphaMHalf, kGammaHalf, kStepTenth),
+         0x3fab4e81b4e81b50u},
+        {"generalized-alpha rho_inf = 0.5, fallback gamma",
+         generalizedAlphaStage(kAlphaFHalf, kAlphaMHalf, std::nullopt, kStepTenth),
+         0x3fab4e81b4e81b50u},
+        {"generalized-alpha rho_inf = 0.5, shorter step",
+         generalizedAlphaStage(kAlphaFHalf, kAlphaMHalfShorter, kGammaHalfShorter, kThirdStep),
+         0x3f9c71c71c71c701u},
+        // The fallback is the equal-step gamma, not the recorded
+        // nonuniform one.
+        {"generalized-alpha rho_inf = 0.5, shorter step, fallback gamma",
+         generalizedAlphaStage(kAlphaFHalf, kAlphaMHalfShorter, std::nullopt, kThirdStep),
+         0x3f9b7f0d4629b7d4u},
+        // alpha_f = 1 is still a generalized-alpha stage: gamma dt / alpha_m,
+        // not dt.
+        {"generalized-alpha alpha_f = 1",
+         generalizedAlphaStage(kOne, 0x3ff8000000000000u, kOne, kStepTenth),
+         0x3fb1111111111111u},
+        {"generalized-alpha alpha_f = 1, shorter step",
+         generalizedAlphaStage(kOne, kAlphaMZeroShorter, kOne, kThirdStep),
+         0x3fa3333333333323u},
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(realBits(operatorStageRateStencilTime(row.stage)), row.rate_stencil_time);
+    }
+    EXPECT_NE(realBits(operatorStageRateStencilTime(rows[0].stage)), kStepTenth);
+    EXPECT_NE(realBits(operatorStageRateStencilTime(rows[8].stage)), kStepTenth);
+
+    // The fallback gamma itself, on equal and on unequal steps.
+    EXPECT_EQ(realBits(rows[5].stage.generalized_alpha->effectiveGamma()), kGammaHalf);
+    EXPECT_EQ(realBits(rows[7].stage.generalized_alpha->effectiveGamma()), 0x3fe6186186186187u);
+}
+
+// The outcome of the mesh-boundary consensus of an operator-stage record:
+// requireMeshBoundaryTokenConsensus agrees exactly when every rank encodes
+// the same token words, so equal tokens mean agreement and any differing
+// word means disagreement.  This pins which record members decide the
+// outcome, not the order of their words.
+TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
+{
+    namespace systems = svmp::FE::systems;
+    using Stage = systems::OperatorStageMeasurementMetadata;
+    const auto agree = [](const Stage& lhs, const Stage& rhs) {
+        systems::record_support::MeshBoundaryConsensusTokens left;
+        systems::record_support::MeshBoundaryConsensusTokens right;
+        systems::record_support::appendOperatorStageMeasurementMetadata(left, lhs);
+        systems::record_support::appendOperatorStageMeasurementMetadata(right, rhs);
+        return left == right;
+    };
+    const auto next = [](Real& value) {
+        value = std::nextafter(value, std::numeric_limits<Real>::infinity());
+    };
+
+    auto generalized_alpha =
+        generalizedAlphaStage(kAlphaFHalf, kAlphaMHalf, kGammaHalf, kStepTenth);
+    generalized_alpha.prospective_accepted_step = 3u;
+    generalized_alpha.prospective_attempt = 1u;
+    generalized_alpha.step_start_time = fromBits(kOne);
+    generalized_alpha.step_end_time = fromBits(kOnePointOne);
+    generalized_alpha.state_time = fromBits(0x3ff1111111111111u);
+    generalized_alpha.rate_time = fromBits(0x3ff1555555555555u);
+    generalized_alpha.state_revision = 0x5151u;
+    generalized_alpha.rate_revision = 0x5252u;
+    generalized_alpha.derivative_fields = {1, 2};
+    auto endpoint = endpointStage(kOne, kOnePointOne, kStepTenth);
+    endpoint.prospective_accepted_step = 3u;
+    endpoint.state_revision = 0x5151u;
+    endpoint.rate_revision = 0x5252u;
+    endpoint.derivative_fields = {1, 2};
+
+    struct Row {
+        const char* name;
+        std::function<void(Stage&)> change;
+        bool agrees;
+        bool generalized_alpha_only;
+    };
+    const std::vector<Row> rows{
+        {"identical record", [](Stage&) {}, true, false},
+        {"rank-local geometry stamp",
+         [](Stage& s) {
+             s.expected_stage_geometry =
+                 systems::OperatorStageGeometryMetadata{.geometry_revision = 11u};
+         },
+         true, false},
+        {"gamma missing, equal to its fallback",
+         [](Stage& s) { s.generalized_alpha->gamma.reset(); }, true, true},
+        {"alpha_f", [&](Stage& s) { next(s.generalized_alpha->alpha_f); }, false, true},
+        {"alpha_m", [&](Stage& s) { next(s.generalized_alpha->alpha_m); }, false, true},
+        {"gamma", [&](Stage& s) { next(*s.generalized_alpha->gamma); }, false, true},
+        {"no generalized-alpha coordinates",
+         [](Stage& s) { s.generalized_alpha.reset(); }, false, true},
+        {"dt", [&](Stage& s) { next(s.dt); }, false, false},
+        {"step start time", [&](Stage& s) { next(s.step_start_time); }, false, false},
+        {"step end time", [&](Stage& s) { next(s.step_end_time); }, false, false},
+        {"state time", [&](Stage& s) { next(s.state_time); }, false, false},
+        {"rate time", [&](Stage& s) { next(s.rate_time); }, false, false},
+        {"state revision", [](Stage& s) { s.state_revision ^= 1u; }, false, false},
+        {"rate revision", [](Stage& s) { s.rate_revision ^= 1u; }, false, false},
+        {"accepted step", [](Stage& s) { ++s.prospective_accepted_step; }, false, false},
+        {"attempt", [](Stage& s) { ++s.prospective_attempt; }, false, false},
+    };
+    for (const auto* base : {&generalized_alpha, &endpoint}) {
+        for (const auto& row : rows) {
+            if (row.generalized_alpha_only && !base->generalized_alpha.has_value()) {
+                continue;
+            }
+            SCOPED_TRACE(base->scheme_name + ": " + row.name);
+            auto changed = *base;
+            row.change(changed);
+            EXPECT_EQ(agree(*base, changed), row.agrees);
+            EXPECT_EQ(agree(changed, *base), row.agrees);
+        }
+    }
+
+    // A recorded gamma that differs from the fallback disagrees with a
+    // record that carries none.
+    auto recorded = generalized_alpha;
+    recorded.generalized_alpha->gamma = fromBits(kAlphaFHalf);
+    auto fallback = generalized_alpha;
+    fallback.generalized_alpha->gamma.reset();
+    EXPECT_FALSE(agree(recorded, fallback));
+    EXPECT_FALSE(agree(fallback, recorded));
 }
 
 TEST(MeshNormalConstraintStageMeasurements, RegistrationRequiresANormalRateRelation)

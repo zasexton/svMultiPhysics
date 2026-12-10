@@ -5,6 +5,7 @@
  * See Copyright-SimVascular.txt for additional details.
  */
 
+#include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
 
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -481,4 +483,88 @@ TEST(SystemCollectivesMPI, ExactSumSeesANonFiniteTermOnAnyRank)
         local.add(-std::numeric_limits<double>::infinity());
     }
     EXPECT_TRUE(std::isnan(systems::collectiveExactSum(local, world())));
+}
+
+// The mesh-boundary consensus of an operator-stage record on the
+// communicator: identical records agree, a rank-local geometry stamp or a
+// missing gamma equal to its fallback still agrees, and a record that
+// differs on one rank in one decisive member fails on every rank.
+TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
+{
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    using Stage = systems::OperatorStageMeasurementMetadata;
+    Stage base;
+    base.scheme_name = "GeneralizedAlphaFirstOrder";
+    base.temporal_order = 1;
+    base.prospective_accepted_step = 3u;
+    base.prospective_attempt = 1u;
+    base.step_start_time = 1.0;
+    base.step_end_time = std::bit_cast<double>(0x3ff199999999999aull);
+    base.state_time = std::bit_cast<double>(0x3ff1111111111111ull);
+    base.rate_time = std::bit_cast<double>(0x3ff1555555555555ull);
+    base.dt = std::bit_cast<double>(0x3fb999999999999aull);
+    base.generalized_alpha = systems::OperatorStageGeneralizedAlphaMetadata{
+        .alpha_f = std::bit_cast<double>(0x3fe5555555555555ull),
+        .alpha_m = std::bit_cast<double>(0x3feaaaaaaaaaaaabull),
+        .gamma = std::bit_cast<double>(0x3fe5555555555557ull),
+    };
+    base.state_revision = 0x5151u;
+    base.rate_revision = 0x5252u;
+    base.derivative_fields = {1, 2};
+
+    const auto context = systems::record_support::MeshBoundaryCollectiveContext{
+        .size = worldSize(), .communicator = MPI_COMM_WORLD};
+    const auto agreed = [&](const Stage& local) {
+        systems::record_support::MeshBoundaryConsensusTokens tokens;
+        systems::record_support::appendOperatorStageMeasurementMetadata(tokens, local);
+        auto minimum = tokens;
+        auto maximum = tokens;
+        try {
+            systems::record_support::requireMeshBoundaryTokenConsensus(
+                context, tokens, minimum, maximum, "operator_stage_record_consensus_test");
+        } catch (const svmp::FE::InvalidArgumentException&) {
+            return false;
+        }
+        return true;
+    };
+    const auto next = [](double& value) {
+        value = std::nextafter(value, std::numeric_limits<double>::infinity());
+    };
+    struct Row {
+        const char* name;
+        std::function<void(Stage&)> change;
+        bool agrees;
+    };
+    const std::vector<Row> rows{
+        {"identical record", [](Stage&) {}, true},
+        {"rank-local geometry stamp",
+         [](Stage& s) {
+             s.expected_stage_geometry =
+                 systems::OperatorStageGeometryMetadata{.geometry_revision = 11u};
+         },
+         true},
+        {"gamma missing, equal to its fallback",
+         [](Stage& s) { s.generalized_alpha->gamma.reset(); }, true},
+        {"alpha_f", [&](Stage& s) { next(s.generalized_alpha->alpha_f); }, false},
+        {"alpha_m", [&](Stage& s) { next(s.generalized_alpha->alpha_m); }, false},
+        {"gamma", [&](Stage& s) { next(*s.generalized_alpha->gamma); }, false},
+        {"no generalized-alpha coordinates", [](Stage& s) { s.generalized_alpha.reset(); }, false},
+        {"dt", [&](Stage& s) { next(s.dt); }, false},
+        {"step start time", [&](Stage& s) { next(s.step_start_time); }, false},
+        {"step end time", [&](Stage& s) { next(s.step_end_time); }, false},
+        {"state time", [&](Stage& s) { next(s.state_time); }, false},
+        {"rate time", [&](Stage& s) { next(s.rate_time); }, false},
+        {"state revision", [](Stage& s) { s.state_revision ^= 1u; }, false},
+        {"rate revision", [](Stage& s) { s.rate_revision ^= 1u; }, false},
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        auto local = base;
+        if (worldRank() == worldSize() - 1) {
+            row.change(local);
+        }
+        EXPECT_EQ(agreed(local), row.agrees);
+    }
 }
