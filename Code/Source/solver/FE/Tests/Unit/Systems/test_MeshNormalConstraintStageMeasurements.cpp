@@ -145,6 +145,10 @@ namespace {
 using svmp::FE::Real;
 using svmp::FE::timestepping::test::bits;
 using svmp::FE::timestepping::test::fromBits;
+using svmp::FE::timestepping::test::issuedEndpointLevel;
+using svmp::FE::timestepping::test::issuedObservation;
+using svmp::FE::timestepping::test::issuedParameterLevel;
+using svmp::FE::timestepping::test::movedByEpsilons;
 
 // First-order generalized-alpha coordinates as the time loop issues them:
 // rho_inf = 0.5 on equal steps, rho_inf = 0.5 on a step of
@@ -198,51 +202,6 @@ svmp::FE::systems::OperatorStageMeasurementMetadata generalizedAlphaStage(
                                    : std::nullopt,
     };
     return stage;
-}
-
-// The level the integrator issues under the options of @p scheme for the
-// attempt from t = 1 to 1.1 (step 1, attempt 0) at temporal order one, built
-// by the endpoint body with the scheme's capability row and record name.
-svmp::FE::systems::OperatorStageMeasurementMetadata issuedEndpointLevel(SchemeKind scheme)
-{
-    namespace ts = svmp::FE::timestepping;
-    const auto options = ts::test::schemeOptions(scheme);
-    return ts::endpointTimeLevel(ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), 1, 1u,
-                                 0u, fromBits(kOne), fromBits(kOnePointOne), fromBits(kStepTenth));
-}
-
-// The level the integrator issues with the parameters @p p for the same
-// attempt, built by the parameter body with the parameter scheme's capability
-// row and record name; the stage and rate times are those of the time loop.
-svmp::FE::systems::OperatorStageMeasurementMetadata
-issuedParameterLevel(const svmp::FE::timestepping::utils::GeneralizedAlphaFirstOrderParams& p)
-{
-    namespace ts = svmp::FE::timestepping;
-    const auto options = ts::test::schemeOptions(SchemeKind::GeneralizedAlpha);
-    const double start = fromBits(kOne);
-    const double dt = fromBits(kStepTenth);
-    const double end = fromBits(kOnePointOne);
-    return ts::generalizedAlphaTimeLevel(ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options),
-                                         p, 1, 1u, 0u, start, end, dt,
-                                         ts::utils::stageCoordinateTime(p.alpha_f, start, dt, end),
-                                         ts::utils::stageCoordinateTime(p.alpha_m, start, dt, end));
-}
-
-// The same, with the parameters of the spectral radius @p rho_inf on equal steps.
-svmp::FE::systems::OperatorStageMeasurementMetadata issuedParameterLevel(double rho_inf)
-{
-    return issuedParameterLevel(svmp::FE::timestepping::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf));
-}
-
-// @p value moved by @p ulps machine epsilons of its scale, with the moved
-// distance checked against the stores' factor of 64.
-double movedByEpsilons(double value, double ulps)
-{
-    const double eps = std::numeric_limits<double>::epsilon();
-    const double out = value + ulps * eps * std::max(1.0, std::abs(value));
-    const double distance = std::abs(out - value) / (eps * std::max({1.0, std::abs(out), std::abs(value)}));
-    EXPECT_EQ(distance > 64.0, ulps > 64.0) << value << " moved by " << ulps;
-    return out;
 }
 
 } // namespace
@@ -749,47 +708,6 @@ TEST(MeshNormalConstraintStageMeasurements, StageRefusesAStageFractionOutsideThe
     }
 }
 
-namespace {
-
-// A candidate-stage observation as the time loop issues it under @p scheme
-// with @p level: the loose members and the level hold the same values, with a
-// complete stage stamp, the derivative fields @p fields and the state and
-// rate vectors.
-svmp::FE::timestepping::CandidateStageObservation issuedObservation(
-    SchemeKind scheme,
-    svmp::FE::systems::OperatorStageMeasurementMetadata level,
-    const std::vector<FieldId>& fields,
-    const svmp::FE::backends::GenericVector* state,
-    const svmp::FE::backends::GenericVector* rate)
-{
-    svmp::FE::timestepping::CandidateStageObservation observation;
-    observation.scheme = scheme;
-    observation.temporal_order = level.temporal_order;
-    observation.step_index = static_cast<int>(level.prospective_accepted_step);
-    observation.attempt_index = static_cast<int>(level.prospective_attempt);
-    observation.step_start_time = level.step_start_time;
-    observation.step_end_time = level.step_end_time;
-    observation.state_time = level.state_time;
-    observation.rate_time = level.rate_time;
-    observation.dt = level.dt;
-    if (level.generalized_alpha.has_value()) {
-        observation.generalized_alpha = svmp::FE::timestepping::GeneralizedAlphaStageMetadata{
-            .alpha_f = level.generalized_alpha->alpha_f,
-            .alpha_m = level.generalized_alpha->alpha_m,
-            .gamma = *level.generalized_alpha->gamma,
-        };
-    }
-    observation.time_derivative_fields = fields;
-    observation.mesh_revision = svmp::FE::timestepping::CandidateStageMeshRevision{};
-    observation.state_vector = state;
-    observation.rate_vector = rate;
-    level.expected_stage_geometry = observation.mesh_revision;
-    level.derivative_fields = fields;
-    observation.time_level = std::move(level);
-    return observation;
-}
-
-} // namespace
 
 // The participant stages an observation only when it carries a level of the
 // run's own integrator that is observed, at temporal order one and in the

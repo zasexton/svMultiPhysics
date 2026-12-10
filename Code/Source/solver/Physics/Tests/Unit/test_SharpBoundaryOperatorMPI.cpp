@@ -31,7 +31,6 @@
 #include "FE/Systems/MeshNormalConstraintStageMeasurements.h"
 #include "FE/Systems/TimeIntegrator.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
-#include "FE/TimeStepping/StepIntegration.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "Interfaces/GeneratedInterfaceBoundaryIntersectionDomain.h"
 #include "Interfaces/LevelSetInterfaceBuilder.h"
@@ -3708,12 +3707,10 @@ public:
         // The backward-Euler level of step 7 from t = 0.30 to 0.35, with the
         // stage stamp, revisions and derivative fields a participant certifies.
         namespace ts = FE::timestepping;
-        const auto backward_euler =
-            ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
-        auto level = ts::endpointTimeLevel(
-            ts::operatorStageCapabilities(backward_euler),
-            ts::operatorStageRecordName(backward_euler), 1, 7u, 0u,
-            FE::Real{0.30}, FE::Real{0.35}, FE::Real{0.05});
+        auto level = ts::test::issuedEndpointLevel(
+            ts::SchemeKind::BackwardEuler,
+            {.step = 7u, .attempt = 0u, .start = 0.30, .end = 0.35,
+             .dt = 0.05});
         level.expected_stage_geometry = stageGeometry();
         level.state_revision = state_revision;
         level.rate_revision = rate_revision;

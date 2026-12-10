@@ -50,7 +50,12 @@
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
+#include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageParticipant.h"
+#include "FE/Systems/MeshBoundaryRecordSupport.h"
+#include "FE/Systems/TransientSystem.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
+#include "FE/TimeStepping/StepContext.h"
 
 namespace {
 // Every small-cut aggregation prolongation report requested in this test
@@ -2195,6 +2200,23 @@ makeAcceptedTwoFluidDiagnosticState(
   };
 }
 
+namespace ts = svmp::FE::timestepping;
+
+/// The attempt of the stage metadata below: attempt 1 of step 1 from t = 0 to
+/// 0.1 with dt = 0.1.
+constexpr ts::test::IssuedAttempt kTwoFluidAttempt{
+    .step = 1u, .attempt = 1u, .start = 0.0, .end = 0.1, .dt = 0.1};
+
+/// @p level as the step participant certifies it on the test mesh: the live
+/// stage stamp and the state and rate revisions 41 and 42.
+FE::systems::OperatorStageMeasurementMetadata certifiedTwoFluidStage(
+    FE::systems::OperatorStageMeasurementMetadata level) {
+  level.expected_stage_geometry = FE::systems::OperatorStageGeometryMetadata{};
+  level.state_revision = 41u;
+  level.rate_revision = 42u;
+  return level;
+}
+
 FE::systems::OperatorStageMeasurementMetadata
 makeTwoFluidStageMetadata(std::uint64_t attempt = 1u) {
   return FE::systems::OperatorStageMeasurementMetadata{
@@ -3651,6 +3673,419 @@ TEST(IncompressibleTwoFluidModule,
     EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(),
               1u);
   }
+}
+
+
+// ---------------------------------------------------------------------------
+// The store's and the step participant's decisions on the time levels the
+// integrator issues.  Every level is built by the time-stepping level bodies
+// with the capability row and record name of its integrator's options
+// (TimeSteppingTestHelpers.h), as the time loop issues it.
+// ---------------------------------------------------------------------------
+
+// The store's decisions on the levels the integrator issues: the
+// backward-Euler, DG0 and generalized-alpha levels (also at alpha_f = 1) are
+// accepted, and an inconsistent level is rejected with the text of the branch
+// it falls in.  A rejection text follows the parameter shape the integrator
+// certifies, so a level whose parameters do not match its answers keeps the
+// text of its integrator's branch.
+TEST(IncompressibleTwoFluidModule,
+     AcceptedStageAcceptsEveryObservedLevelAndKeepsItsRejectionTexts) {
+  using Level = FE::systems::OperatorStageMeasurementMetadata;
+  using ts::test::issuedEndpointLevel;
+  using ts::test::issuedParameterLevel;
+  using ts::test::movedByEpsilons;
+  ns::IncompressibleTwoFluidOptions options;
+  // Without the transient penalty the interface state does not depend on the
+  // stage's rate-stencil time.
+  options.include_transient_interface_penalty = false;
+  InterfaceRecordRun run(std::move(options));
+  const std::array states{run.state()};
+  const auto stage = [&](const Level& level) -> std::string {
+    try {
+      run.records().stageTwoFluidAcceptedStageDiagnostics(level, states);
+    } catch (const FE::InvalidArgumentException& error) {
+      return error.what();
+    }
+    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+    return {};
+  };
+  const auto backward_euler = certifiedTwoFluidStage(
+      issuedEndpointLevel(ts::SchemeKind::BackwardEuler, kTwoFluidAttempt));
+  const auto dg0 = certifiedTwoFluidStage(
+      issuedEndpointLevel(ts::SchemeKind::DG0, kTwoFluidAttempt));
+  const auto rho_half =
+      certifiedTwoFluidStage(issuedParameterLevel(0.5, kTwoFluidAttempt));
+  const auto alpha_f_one =
+      certifiedTwoFluidStage(issuedParameterLevel(0.0, kTwoFluidAttempt));
+  // The DG0 level is endpoint-shaped: no parameters, state = rate = end.
+  ASSERT_EQ(dg0.scheme_name, "DG0");
+  ASSERT_TRUE(dg0.integrator_parameters.empty());
+  ASSERT_FALSE(dg0.capabilities.endpoint_stage);
+  ASSERT_EQ(alpha_f_one.stage_fraction, 1.0);
+  for (const auto* level : {&backward_euler, &dg0, &rho_half, &alpha_f_one}) {
+    SCOPED_TRACE(level->scheme_name + " stage fraction " +
+                 std::to_string(level->stage_fraction));
+    EXPECT_EQ(stage(*level), "");
+    // Every time within 64 epsilons of its identity is still accepted.
+    auto near = *level;
+    near.step_end_time = movedByEpsilons(near.step_end_time, 60.0);
+    near.state_time = movedByEpsilons(near.state_time, 60.0);
+    near.rate_time = movedByEpsilons(near.rate_time, 60.0);
+    EXPECT_EQ(stage(near), "");
+  }
+
+  const std::string invalid =
+      "setup, operator-stage metadata, pending state, or declaration "
+      "coverage is invalid";
+  const std::string end_time = "step end does not match start plus dt";
+  const std::string endpoint_branch =
+      "endpoint schemes require endpoint state/rate times";
+  const std::string parameter_branch =
+      "generalized-alpha times do not match their coordinates";
+  struct Row {
+    std::string name;
+    Level level;
+    const std::string* text;
+  };
+  std::vector<Row> rows;
+  const auto with = [&](const char* name, const Level& base,
+                        const std::string& text, auto&& edit) {
+    auto level = base;
+    edit(level);
+    rows.push_back({name, std::move(level), &text});
+  };
+  const auto none = [](Level&) {};
+  const auto with_gamma = [&](double gamma) {
+    auto p = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+    p.gamma = gamma;
+    return certifiedTwoFluidStage(issuedParameterLevel(p, kTwoFluidAttempt));
+  };
+  const double later = 1.0e-6;
+  with("a scheme without observed levels",
+       certifiedTwoFluidStage(
+           issuedEndpointLevel(ts::SchemeKind::BDF2, kTwoFluidAttempt)),
+       invalid, none);
+  with("temporal order two", dg0, invalid,
+       [](Level& l) { l.temporal_order = 2; });
+  with("prospective step 0", rho_half, invalid,
+       [](Level& l) { l.prospective_accepted_step = 0u; });
+  with("a zero state revision", backward_euler, invalid,
+       [](Level& l) { l.state_revision = 0u; });
+  with("a zero rate revision", rho_half, invalid,
+       [](Level& l) { l.rate_revision = 0u; });
+  with("a non-finite rate time", rho_half, invalid, [](Level& l) {
+    l.rate_time = std::numeric_limits<double>::infinity();
+  });
+  with("a step of length zero", backward_euler, invalid,
+       [](Level& l) { l.dt = 0.0; });
+  with("an end time off the step", rho_half, end_time,
+       [&](Level& l) { l.step_end_time += later; });
+  with("an end time 65 epsilons off the step", rho_half, end_time,
+       [](Level& l) { l.step_end_time = movedByEpsilons(l.step_end_time, 65.0); });
+  with("DG0 with integrator parameters", dg0, endpoint_branch, [&](Level& l) {
+    l.generalized_alpha = rho_half.generalized_alpha;
+    l.integrator_parameters = rho_half.integrator_parameters;
+  });
+  with("a DG0 state time off the end", dg0, endpoint_branch,
+       [&](Level& l) { l.state_time += later; });
+  with("a backward-Euler rate time off the end", backward_euler,
+       endpoint_branch, [&](Level& l) { l.rate_time += later; });
+  with("a DG0 rate time 65 epsilons off the end", dg0, endpoint_branch,
+       [](Level& l) { l.rate_time = movedByEpsilons(l.rate_time, 65.0); });
+  with("generalized-alpha without parameters", rho_half, parameter_branch,
+       [](Level& l) {
+         l.generalized_alpha.reset();
+         l.integrator_parameters.clear();
+       });
+  with("a negative gamma", with_gamma(-0.75), parameter_branch, none);
+  with("a NaN gamma", with_gamma(std::numeric_limits<double>::quiet_NaN()),
+       parameter_branch, none);
+  with("a generalized-alpha state time off the stage", rho_half,
+       parameter_branch, [&](Level& l) { l.state_time += later; });
+  with("a generalized-alpha state time 65 epsilons off the stage", rho_half,
+       parameter_branch,
+       [](Level& l) { l.state_time = movedByEpsilons(l.state_time, 65.0); });
+  with("a rate time off the stage at alpha_f = 1", alpha_f_one,
+       parameter_branch, [&](Level& l) { l.rate_time += later; });
+  for (const auto& row : rows) {
+    SCOPED_TRACE(row.name);
+    const auto message = stage(row.level);
+    EXPECT_NE(message.find(*row.text), std::string::npos) << message;
+  }
+  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+}
+
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+/// A two-fluid system on the one-triangle mesh with the cut context of its
+/// generated interface (marker 71), held as a host holds its run components
+/// (FE system, solution history, backend factory), and the state and rate
+/// vectors of its stages: what a step participant is built on.
+struct TwoFluidParticipantRun {
+  std::shared_ptr<RevisionTrackedTriangleMeshAccess> mesh{
+      std::make_shared<RevisionTrackedTriangleMeshAccess>()};
+  std::shared_ptr<FE::spaces::H1Space> scalar_space{
+      std::make_shared<FE::spaces::H1Space>(FE::ElementType::Triangle3, 1)};
+  std::shared_ptr<FE::spaces::ProductSpace> velocity_space{
+      std::make_shared<FE::spaces::ProductSpace>(scalar_space, 2)};
+  std::unique_ptr<FE::systems::FESystem> fe_system{
+      std::make_unique<FE::systems::FESystem>(mesh)};
+  std::unique_ptr<ts::TimeHistory> time_history{};
+  std::unique_ptr<FE::backends::BackendFactory> backend{
+      ts::test::createTestFactory()};
+  std::optional<ns::IncompressibleNavierStokesVMSModule> module{};
+  std::unique_ptr<FE::systems::TransientSystem> transient{};
+  std::unique_ptr<FE::backends::GenericVector> state{};
+  std::unique_ptr<FE::backends::GenericVector> rate{};
+  std::vector<FE::FieldId> derivative_fields{};
+
+  TwoFluidParticipantRun() {
+    (void)fe_system->addField(FE::systems::FieldSpec{
+        .name = "level_set",
+        .space = scalar_space,
+        .components = 1,
+        .source_kind = FE::systems::FieldSourceKind::PrescribedData,
+    });
+    ns::IncompressibleTwoFluidOptions options;
+    options.interface_marker = 71;
+    // The domain of the snapshot below (makeTwoFluidDiagnosticSnapshot).
+    options.generated_interface_domain_id = "two-fluid-diagnostic-test";
+    options.surface_tension = FE::Real{0.0};
+    options.enable_convection = false;
+    module.emplace(velocity_space, scalar_space, velocity_space, scalar_space,
+                   std::move(options));
+    module->registerOn(*fe_system);
+    auto context = std::make_shared<FE::assembly::CutIntegrationContext>();
+    context->addLevelSetGeometrySnapshot(
+        makeTwoFluidDiagnosticSnapshot(*mesh, 71));
+    FE::assembly::CutFacetSetHandle facet_set;
+    facet_set.marker = 71;
+    facet_set.name = "generated-cut-adjacent-facets";
+    context->addFacetSetHandle(std::move(facet_set));
+    fe_system->setCutIntegrationContext(context);
+    fe_system->setup({});
+    transient = std::make_unique<FE::systems::TransientSystem>(
+        *fe_system,
+        std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
+    if (backend != nullptr) {
+      const auto dofs = fe_system->dofHandler().getNumDofs();
+      state = backend->createVector(dofs);
+      rate = backend->createVector(dofs);
+    }
+    for (const auto* name : {"u_negative", "u_positive"}) {
+      derivative_fields.push_back(fe_system->findFieldByName(name));
+    }
+    std::sort(derivative_fields.begin(), derivative_fields.end());
+  }
+
+  /// The step context of a run of @p scheme: state revision 41, rate
+  /// revision 42.
+  [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme) {
+    return ts::StepContext{
+        .sim = *this,
+        .transient = *transient,
+        .opts = {scheme},
+        .transient_scheme = {scheme, "test_scheme"},
+        .active_comm = svmp::MeshComm{},
+        .collectiveMeshBoundaryStateFingerprint =
+            [this](const FE::backends::GenericVector& vector,
+                   const svmp::MeshComm&) {
+              return &vector == state.get() ? std::uint64_t{41u}
+                                            : std::uint64_t{42u};
+            },
+        .current_velocity_extension_revision =
+            [] { return std::optional<std::uint64_t>{}; },
+    };
+  }
+
+  /// The observation the time loop issues under @p scheme with @p level, on
+  /// this run's vectors and derivative fields.
+  [[nodiscard]] ts::CandidateStageObservation observed(
+      ts::SchemeKind scheme,
+      const FE::systems::OperatorStageMeasurementMetadata& level) const {
+    return ts::test::issuedObservation(scheme, level, derivative_fields,
+                                       state.get(), rate.get());
+  }
+
+  [[nodiscard]] tf::TwoFluidStageRecords records() {
+    return tf::twoFluidStageRecords(*fe_system);
+  }
+};
+#endif
+
+// The participant observes the run when its integrator issues an observation
+// at every attempt (backward Euler, DG0, generalized-alpha) and refuses, on a
+// system that declares two-fluid diagnostics, an integrator that does not.
+TEST(IncompressibleTwoFluidModule,
+     StageParticipantRequiresAnObservedIntegrator) {
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "the step context needs the mesh library";
+#else
+  TwoFluidParticipantRun run;
+  ASSERT_NE(run.backend, nullptr);
+  ASSERT_EQ(run.fe_system->temporalOrder(), 1);
+  for (const auto scheme :
+       {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0,
+        ts::SchemeKind::GeneralizedAlpha}) {
+    SCOPED_TRACE(static_cast<int>(scheme));
+    tf::TwoFluidStageParticipant participant(run.context(scheme));
+    EXPECT_EQ(participant.hooks(), ts::StepHook::CandidateStage);
+  }
+  for (const auto scheme :
+       {ts::SchemeKind::BDF2, ts::SchemeKind::ThetaMethod,
+        ts::SchemeKind::VSVO_BDF}) {
+    SCOPED_TRACE(static_cast<int>(scheme));
+    std::string message = "no exception";
+    try {
+      tf::TwoFluidStageParticipant participant(run.context(scheme));
+    } catch (const std::exception& error) {
+      message = error.what();
+    }
+    EXPECT_EQ(message,
+              "[svMultiPhysics::Application] Two-fluid accepted-stage "
+              "diagnostics require temporal-order-one Backward Euler, DG0, or "
+              "first-order generalized-alpha.");
+  }
+#endif
+}
+
+// The participant stages an observation only when it carries a level of the
+// run's own integrator that is observed, at temporal order one and in the
+// parameter shape the integrator certifies, with distinct state and rate
+// vectors of the system's size and a stage stamp; otherwise it rejects it
+// with its readiness text before the store is reached.  The staged record
+// holds the issued level: its consensus words are the level's, so a
+// generalized-alpha record carries the integrator's issued parameters, and
+// the interface state is evaluated with the level's rate-stencil time.
+TEST(IncompressibleTwoFluidModule,
+     StageParticipantStagesTheIssuedLevelOfTheRunsIntegrator) {
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "the step context needs the mesh library";
+#else
+  using ts::test::issuedEndpointLevel;
+  using ts::test::issuedParameterLevel;
+  TwoFluidParticipantRun run;
+  ASSERT_NE(run.backend, nullptr);
+  const auto words =
+      [](const FE::systems::OperatorStageMeasurementMetadata& level) {
+        FE::systems::record_support::MeshBoundaryConsensusTokens tokens;
+        FE::systems::record_support::appendOperatorStageMeasurementMetadata(
+            tokens, level);
+        return tokens;
+      };
+  const auto stage = [&](ts::SchemeKind scheme,
+                         const ts::CandidateStageObservation& observation)
+      -> std::string {
+    tf::TwoFluidStageParticipant participant(run.context(scheme));
+    try {
+      participant.onCandidateStage(observation);
+    } catch (const std::exception& error) {
+      return error.what();
+    }
+    return {};
+  };
+
+  struct Accepted {
+    const char* name;
+    ts::SchemeKind scheme;
+    FE::systems::OperatorStageMeasurementMetadata level;
+  };
+  const std::vector<Accepted> accepted{
+      {"backward Euler", ts::SchemeKind::BackwardEuler,
+       issuedEndpointLevel(ts::SchemeKind::BackwardEuler, kTwoFluidAttempt)},
+      {"DG0", ts::SchemeKind::DG0,
+       issuedEndpointLevel(ts::SchemeKind::DG0, kTwoFluidAttempt)},
+      {"generalized-alpha", ts::SchemeKind::GeneralizedAlpha,
+       issuedParameterLevel(0.5, kTwoFluidAttempt)},
+      {"generalized-alpha at alpha_f = 1", ts::SchemeKind::GeneralizedAlpha,
+       issuedParameterLevel(0.0, kTwoFluidAttempt)},
+  };
+  for (const auto& row : accepted) {
+    SCOPED_TRACE(row.name);
+    const auto observation = run.observed(row.scheme, row.level);
+    ASSERT_EQ(stage(row.scheme, observation), "");
+    const auto pending = run.records().pendingTwoFluidAcceptedStageDiagnostics();
+    ASSERT_EQ(pending.size(), 1u);
+    // The issued level with the revisions the participant certifies.
+    auto expected = observation.time_level;
+    expected.state_revision = 41u;
+    expected.rate_revision = 42u;
+    const auto& staged = pending.front().stage;
+    EXPECT_EQ(words(staged), words(expected));
+    EXPECT_EQ(staged.integrator_parameters, row.level.integrator_parameters);
+    EXPECT_EQ(staged.expected_stage_geometry,
+              observation.time_level.expected_stage_geometry);
+    const auto& effective_dt =
+        pending.front().state.diagnostics.transient_penalty_effective_dt;
+    ASSERT_TRUE(effective_dt.has_value());
+    EXPECT_EQ(ts::test::bits(*effective_dt),
+              ts::test::bits(row.level.rate_stencil_time));
+    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+  }
+  // The generalized-alpha record carries the four issued parameters.
+  ASSERT_EQ(accepted[2].level.integrator_parameters.size(), 4u);
+
+  const std::string not_ready =
+      "[svMultiPhysics::Application] Two-fluid accepted-stage diagnostics "
+      "require matching temporal-order-one state/rate vectors, scheme "
+      "coordinates, and a complete mesh revision.";
+  const auto backward_euler =
+      run.observed(ts::SchemeKind::BackwardEuler, accepted[0].level);
+  const auto dg0 = run.observed(ts::SchemeKind::DG0, accepted[1].level);
+  const auto rho_half =
+      run.observed(ts::SchemeKind::GeneralizedAlpha, accepted[2].level);
+  struct Refused {
+    const char* name;
+    ts::SchemeKind run;
+    ts::CandidateStageObservation observation;
+  };
+  std::vector<Refused> refused{
+      {"a DG0 level in a backward-Euler run", ts::SchemeKind::BackwardEuler,
+       dg0},
+      {"a backward-Euler level in a DG0 run", ts::SchemeKind::DG0,
+       backward_euler},
+      {"a backward-Euler level in a generalized-alpha run",
+       ts::SchemeKind::GeneralizedAlpha, backward_euler},
+      {"a generalized-alpha level in a backward-Euler run",
+       ts::SchemeKind::BackwardEuler, rho_half},
+  };
+  const auto with = [&](const char* name, ts::SchemeKind scheme,
+                        const ts::CandidateStageObservation& base,
+                        auto&& edit) {
+    auto observation = base;
+    edit(observation);
+    refused.push_back({name, scheme, std::move(observation)});
+  };
+  with("generalized-alpha without parameters",
+       ts::SchemeKind::GeneralizedAlpha, rho_half, [](auto& o) {
+         o.generalized_alpha.reset();
+         o.time_level.generalized_alpha.reset();
+         o.time_level.integrator_parameters.clear();
+       });
+  with("backward Euler with parameters", ts::SchemeKind::BackwardEuler,
+       backward_euler, [&](auto& o) {
+         o.generalized_alpha = rho_half.generalized_alpha;
+         o.time_level.generalized_alpha = rho_half.time_level.generalized_alpha;
+         o.time_level.integrator_parameters =
+             rho_half.time_level.integrator_parameters;
+       });
+  with("temporal order two", ts::SchemeKind::DG0, dg0, [](auto& o) {
+    o.temporal_order = 2;
+    o.time_level.temporal_order = 2;
+  });
+  with("the rate vector is the state vector", ts::SchemeKind::BackwardEuler,
+       backward_euler, [](auto& o) { o.rate_vector = o.state_vector; });
+  with("no stage stamp", ts::SchemeKind::GeneralizedAlpha, rho_half,
+       [](auto& o) {
+         o.mesh_revision.reset();
+         o.time_level.expected_stage_geometry.reset();
+       });
+  for (const auto& row : refused) {
+    SCOPED_TRACE(row.name);
+    EXPECT_EQ(stage(row.run, row.observation), not_ready);
+    EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+  }
+#endif
 }
 
 } // namespace

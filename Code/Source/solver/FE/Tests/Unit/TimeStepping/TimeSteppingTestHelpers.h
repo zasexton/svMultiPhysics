@@ -14,12 +14,16 @@
 #include "Systems/OperatorStageMetadata.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "TimeStepping/GeneratedState.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeLoop.h"
+#include "TimeStepping/TimeSteppingUtils.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -182,6 +186,96 @@ inline void setVectorByDof(svmp::FE::backends::GenericVector& vec, const std::ve
         words.push_back(bits(value));
     }
     return words;
+}
+
+/// The attempt an issued test level belongs to: its step, its attempt and the
+/// interval [start, end] of length dt.  The default is attempt 0 of step 1
+/// from t = 1 to 1.1 with dt = 0.1.
+struct IssuedAttempt {
+    std::uint64_t step{1u};
+    std::uint64_t attempt{0u};
+    double start{1.0};
+    double end{1.1};
+    double dt{0.1};
+};
+
+/// The level the integrator issues under the options of @p scheme for the
+/// attempt @p a at temporal order one: the endpoint body with the capability
+/// row and record name of those options.
+[[nodiscard]] inline systems::OperatorStageMeasurementMetadata issuedEndpointLevel(SchemeKind scheme,
+                                                                                   const IssuedAttempt& a = {})
+{
+    const auto options = schemeOptions(scheme);
+    return endpointTimeLevel(operatorStageCapabilities(options), operatorStageRecordName(options), 1, a.step,
+                             a.attempt, a.start, a.end, a.dt);
+}
+
+/// The level the integrator issues with the parameters @p p for the attempt
+/// @p a at temporal order one: the parameter body with the capability row and
+/// record name of the parameter scheme's options; the stage and rate times are
+/// those of the time loop (utils::stageCoordinateTime).
+[[nodiscard]] inline systems::OperatorStageMeasurementMetadata
+issuedParameterLevel(const utils::GeneralizedAlphaFirstOrderParams& p, const IssuedAttempt& a = {})
+{
+    const auto options = schemeOptions(SchemeKind::GeneralizedAlpha);
+    return generalizedAlphaTimeLevel(operatorStageCapabilities(options), operatorStageRecordName(options), p, 1,
+                                     a.step, a.attempt, a.start, a.end, a.dt,
+                                     utils::stageCoordinateTime(p.alpha_f, a.start, a.dt, a.end),
+                                     utils::stageCoordinateTime(p.alpha_m, a.start, a.dt, a.end));
+}
+
+/// The same, with the parameters of the spectral radius @p rho_inf on equal steps.
+[[nodiscard]] inline systems::OperatorStageMeasurementMetadata issuedParameterLevel(double rho_inf,
+                                                                                    const IssuedAttempt& a = {})
+{
+    return issuedParameterLevel(utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf), a);
+}
+
+/// @p value moved by @p ulps machine epsilons of its scale, with the moved
+/// distance checked against the stores' factor of 64.
+[[nodiscard]] inline double movedByEpsilons(double value, double ulps)
+{
+    const double eps = std::numeric_limits<double>::epsilon();
+    const double out = value + ulps * eps * std::max(1.0, std::abs(value));
+    const double distance = std::abs(out - value) / (eps * std::max({1.0, std::abs(out), std::abs(value)}));
+    EXPECT_EQ(distance > 64.0, ulps > 64.0) << value << " moved by " << ulps;
+    return out;
+}
+
+/// A candidate-stage observation as the time loop issues it under @p scheme
+/// with @p level: the loose members and the level hold the same values, with
+/// the stage stamp @p stamp, the derivative fields @p fields and the state and
+/// rate vectors.
+[[nodiscard]] inline CandidateStageObservation
+issuedObservation(SchemeKind scheme, systems::OperatorStageMeasurementMetadata level, const std::vector<FieldId>& fields,
+                  const backends::GenericVector* state, const backends::GenericVector* rate,
+                  const CandidateStageMeshRevision& stamp = {})
+{
+    CandidateStageObservation observation;
+    observation.scheme = scheme;
+    observation.temporal_order = level.temporal_order;
+    observation.step_index = static_cast<int>(level.prospective_accepted_step);
+    observation.attempt_index = static_cast<int>(level.prospective_attempt);
+    observation.step_start_time = level.step_start_time;
+    observation.step_end_time = level.step_end_time;
+    observation.state_time = level.state_time;
+    observation.rate_time = level.rate_time;
+    observation.dt = level.dt;
+    if (level.generalized_alpha.has_value()) {
+        observation.generalized_alpha = GeneralizedAlphaStageMetadata{
+            .alpha_f = level.generalized_alpha->alpha_f,
+            .alpha_m = level.generalized_alpha->alpha_m,
+            .gamma = *level.generalized_alpha->gamma,
+        };
+    }
+    observation.time_derivative_fields = fields;
+    observation.mesh_revision = stamp;
+    observation.state_vector = state;
+    observation.rate_vector = rate;
+    level.expected_stage_geometry = observation.mesh_revision;
+    level.derivative_fields = fields;
+    observation.time_level = std::move(level);
+    return observation;
 }
 
 class RevisionTrackingSingleTetraMeshAccess final

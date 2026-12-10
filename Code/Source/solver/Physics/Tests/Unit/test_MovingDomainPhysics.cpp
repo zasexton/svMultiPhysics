@@ -13880,12 +13880,10 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
     // stage stamp, revisions and derivative fields a participant certifies.
     const auto stage_metadata = [&] {
         namespace ts = FE::timestepping;
-        const auto backward_euler =
-            ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
-        auto level = ts::endpointTimeLevel(
-            ts::operatorStageCapabilities(backward_euler),
-            ts::operatorStageRecordName(backward_euler), 1, 7u, 0u,
-            FE::Real{0.30}, FE::Real{0.35}, FE::Real{0.05});
+        auto level = ts::test::issuedEndpointLevel(
+            ts::SchemeKind::BackwardEuler,
+            {.step = 7u, .attempt = 0u, .start = 0.30, .end = 0.35,
+             .dt = 0.05});
         level.expected_stage_geometry = stage_geometry;
         level.state_revision = 17u;
         level.rate_revision = 18u;
