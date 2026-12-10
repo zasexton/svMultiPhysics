@@ -443,6 +443,17 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
     EXPECT_EQ(acceptedContactStageRevision(
                   3u, 5u, 7u, half_stage_time, half.alpha_f, solution, zero_step),
               0x91d1bfba855c1606u);
+    // One -0 at a time.  The words are mixed by xor and then a multiply by an
+    // odd constant, so a sign flip changes only the top bit of the revision
+    // and two flips cancel: the two rows above with a -0 time or step and the
+    // -0 of `solution` would match without the normalization.  Each row below
+    // has exactly one -0 (`solution` alone has one, in its last entry).
+    const std::vector<Real> positive_zeros{0.0, 1.5, -2.0, 0.0};
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, -0.0, 1.0, positive_zeros),
+              0x59e11fc5fb37c0f4u);
+    EXPECT_EQ(acceptedContactStageRevision(
+                  3u, 5u, 7u, half_stage_time, half.alpha_f, positive_zeros, zero_step),
+              0x91d1bfba855c1606u);
 
     // Before and after binding to the accepted endpoint revision 11.
     std::vector<free_surface::FreeSurfaceAcceptedContactStageState> stages(2u);
