@@ -323,6 +323,25 @@ std::shared_ptr<svmp::FE::post::ScalarHistoryWriter> makeScalarHistoryWriter(
   return writer;
 }
 
+// Registers the free-surface step participants of a transient run before
+// the base callbacks, in the order they observe each converged operator
+// stage: the accepted contact stages, the fitted-ALE operator-stage
+// measurements, the two-fluid accepted-stage diagnostics and the energy
+// account.  The candidate-discarded and step-rejected hooks unwind in the
+// reverse order (FE/TimeStepping/StepParticipants.h).
+void addFreeSurfaceStepParticipants(
+    svmp::FE::timestepping::StepParticipantList& list,
+    std::shared_ptr<svmp::FE::timestepping::IStepParticipant> contact_stage,
+    std::shared_ptr<svmp::FE::timestepping::IStepParticipant> fitted_ale_stage,
+    std::shared_ptr<svmp::FE::timestepping::IStepParticipant> two_fluid_stage,
+    std::shared_ptr<svmp::FE::timestepping::IStepParticipant> energy)
+{
+  list.add(std::move(contact_stage));
+  list.add(std::move(fitted_ale_stage));
+  list.add(std::move(two_fluid_stage));
+  list.add(std::move(energy));
+}
+
 svmp::MeshComm activeFESystemCommunicator(
     const svmp::FE::systems::FESystem& system)
 {
@@ -10367,10 +10386,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   // stage, in this order, before the conservative-phase snapshot of the
   // base callback.
   svmp::FE::timestepping::StepParticipantList free_surface_step_participants;
-  free_surface_step_participants.add(contact_stage_participant);
-  free_surface_step_participants.add(fitted_ale_stage_participant);
-  free_surface_step_participants.add(two_fluid_stage_participant);
-  free_surface_step_participants.add(energy_participant);
+  addFreeSurfaceStepParticipants(free_surface_step_participants,
+                                 contact_stage_participant,
+                                 fitted_ale_stage_participant,
+                                 two_fluid_stage_participant,
+                                 energy_participant);
   callbacks = free_surface_step_participants.callbacks(std::move(callbacks));
   // The cut geometry's step participants: the entry part before each of its
   // callbacks, the exit part before the discard and after the commit.
