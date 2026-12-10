@@ -82,30 +82,56 @@ def generate(benchmarks, bench, args, edits, out, steps):
     deck.write_text(text)
 
 
-def read_vtu(path, fields=FIELDS):
-    """Point arrays of an appended-raw VTU written by svmultiphysics."""
+VTK_TYPES = {"Float64": ("d", 8), "Float32": ("f", 4), "Int64": ("q", 8), "Int32": ("i", 4),
+             "UInt64": ("Q", 8), "UInt32": ("I", 4), "Int8": ("b", 1), "UInt8": ("B", 1)}
+
+
+def vtk_arrays(path):
+    """Every data array of a VTK XML file written by svmultiphysics (appended raw or ascii data), in file
+    order: a list of (section, name, type, components, format, payload), where section is the enclosing
+    element (FieldData, PointData, CellData, Points, Cells, ...) and payload the array's raw little-endian
+    bytes (format "appended") or its whitespace-separated text, encoded (format "ascii")."""
     data = path.read_bytes()
     marker = data.find(b"<AppendedData")
-    start = data.index(b"_", marker) + 1
-    prefix = data[:marker].decode()
-    if "</UnstructuredGrid>" not in prefix:
-        prefix += "</UnstructuredGrid>"
-    header = ET.fromstring(prefix + "</VTKFile>")
-    grid = header.find("UnstructuredGrid")
-    header_type = header.get("header_type", "UInt32")
-    hfmt, hsize = ("<Q", 8) if header_type == "UInt64" else ("<I", 4)
-    types = {"Float64": ("d", 8), "Float32": ("f", 4), "Int64": ("q", 8), "Int32": ("i", 4),
-             "UInt64": ("Q", 8), "UInt32": ("I", 4), "Int8": ("b", 1), "UInt8": ("B", 1)}
+    start = data.index(b"_", marker) + 1 if marker >= 0 else None
+    prefix = (data[:marker] if marker >= 0 else data).decode()
+    root_type = re.search(r'<VTKFile[^>]*\stype="(\w+)"', prefix).group(1)
+    if marker >= 0:
+        if f"</{root_type}>" not in prefix:
+            prefix += f"</{root_type}>"
+        prefix += "</VTKFile>"
+    header = ET.fromstring(prefix)
+    if header.get("compressor"):
+        raise ValueError(f"{path}: compressed VTK data is not read")
+    hfmt, hsize = ("<Q", 8) if header.get("header_type", "UInt32") == "UInt64" else ("<I", 4)
+    out = []
+    for parent in header.iter():
+        for array in parent.findall("DataArray"):
+            fmt = array.get("format", "ascii")
+            if fmt == "appended":
+                offset = start + int(array.get("offset"))
+                nbytes = struct.unpack_from(hfmt, data, offset)[0]
+                payload = data[offset + hsize:offset + hsize + nbytes]
+            elif fmt == "ascii":
+                payload = " ".join((array.text or "").split()).encode()
+            else:
+                raise ValueError(f"{path}: DataArray format {fmt} is not read")
+            out.append((parent.tag, array.get("Name"), array.get("type"),
+                        int(array.get("NumberOfComponents", "1")), fmt, payload))
+    return out
+
+
+def read_vtu(path, fields=FIELDS):
+    """Point arrays of an appended-raw VTU written by svmultiphysics (those of its first piece)."""
     out = {}
-    for array in grid.find("Piece").find("PointData").findall("DataArray"):
-        name = array.get("Name")
-        if name not in fields and name != "GlobalNodeID":
+    for section, name, kind, ncomp, fmt, payload in vtk_arrays(path):
+        if section != "PointData" or (name not in fields and name != "GlobalNodeID") or name in out:
             continue
-        code, size = types[array.get("type")]
-        offset = start + int(array.get("offset"))
-        nbytes = struct.unpack_from(hfmt, data, offset)[0]
-        values = struct.unpack_from(f"<{nbytes // size}{code}", data, offset + hsize)
-        ncomp = int(array.get("NumberOfComponents", "1"))
+        code, size = VTK_TYPES[kind]
+        if fmt == "ascii":
+            values = tuple((float if code in "df" else int)(v) for v in payload.split())
+        else:
+            values = struct.unpack(f"<{len(payload) // size}{code}", payload)
         out[name] = [values[i * ncomp:(i + 1) * ncomp] for i in range(len(values) // ncomp)]
     return out
 
