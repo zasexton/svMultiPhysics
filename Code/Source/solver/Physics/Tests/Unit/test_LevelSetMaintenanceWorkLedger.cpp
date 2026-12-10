@@ -875,6 +875,9 @@ TEST(LevelSetMaintenanceWorkLedger, AcceptedStepAccountRecordKeepsItsBytes)
 // 2 ranks in Physics_Tests_MPI_2.
 TEST(LevelSetMaintenanceWorkLedgerMPI, OnlyTheRootPrintsTheWorkRecords)
 {
+  if (svmp::FE::rank_log::oopTraceEnabled()) {
+    GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
+  }
   GoldenLedger golden;
   const auto account =
       ledger::aggregateLevelSetMaintenanceAcceptedStepEnergy(

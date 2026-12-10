@@ -5723,6 +5723,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   if (size != 2) {
     GTEST_SKIP() << "This record-scope fixture requires two ranks.";
   }
+  if (svmp::FE::rank_log::oopTraceEnabled()) {
+    GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
+  }
 
   constexpr int interface_marker = 731;
   auto mesh = makePartitionedQuadStrip();

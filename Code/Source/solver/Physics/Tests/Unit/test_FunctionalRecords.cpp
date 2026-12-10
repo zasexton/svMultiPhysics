@@ -1056,6 +1056,9 @@ TEST(FunctionalRecords, HistoryRecordAcceptsAnOverflowedIdentityOperand)
 // Registered at 2 ranks in Physics_Tests_MPI_2.
 TEST(FunctionalRecordsMPI, EveryRankPrintsTheDeclarationAndHistoryRecords)
 {
+    if (svmp::FE::rank_log::oopTraceEnabled()) {
+        GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
+    }
     GoldenFunctionalSystem golden;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
         functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
