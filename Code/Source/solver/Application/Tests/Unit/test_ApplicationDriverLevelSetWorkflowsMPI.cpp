@@ -26,6 +26,7 @@
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
+#include "FE/Tests/Support/RecordingStepParticipant.h"
 #include "Mesh/Mesh.h"
 #include "Mesh/Topology/DistributedTopology.h"
 #include "FE/Spaces/H1Space.h"
@@ -6099,6 +6100,160 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       lines != expected,
       feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
       << "a rank printed lines other than its golden";
+}
+
+// The step participants of a two-fluid run, as the driver composes them
+// (addFreeSurfaceStepParticipants, before the base callbacks).  Hook
+// presence: of the four production participants built on the run's system
+// as the driver builds them, only the two-fluid stage takes part, in the
+// candidate stage.  Registration order: participants that take part in a
+// hook run in the order accepted contact stages, fitted-ALE stage, two-fluid
+// stage, energy account, then the base; the candidate-discarded and
+// step-rejected hooks unwind in reverse, after the base.  Recording
+// participants stand in for the production ones, with their hook sets.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     TwoFluidRunComposesItsStepParticipantsInRegistrationOrder)
+{
+#if !FE_HAS_FSILS
+  GTEST_SKIP() << "The two-fluid deck uses FSILS";
+#else
+  namespace deck = application_test::two_fluid_constant_state;
+  namespace ts = svmp::FE::timestepping;
+  using Calls = std::vector<std::string>;
+  // The run's components, as the driver has them when it builds the
+  // participants of its transient loop.
+  const deck::DeckDirectory directory;
+  Parameters parameters;
+  parameters.read_xml(directory.xml().string());
+  auto sim = application::core::SimulationBuilder(parameters).build();
+  ASSERT_TRUE(sim.fe_system);
+  svmp::FE::systems::TransientSystem transient(
+      *sim.fe_system,
+      std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+  const auto active_comm = activeFESystemCommunicator(*sim.fe_system);
+  const ts::StepContext context{
+      .sim = sim,
+      .transient = transient,
+      .opts = {.scheme = ts::SchemeKind::BackwardEuler},
+      .transient_scheme = {.scheme = ts::SchemeKind::BackwardEuler,
+                           .canonical_name = "backward_euler"},
+      .active_comm = active_comm,
+      .collectiveMeshBoundaryStateFingerprint =
+          [](const svmp::FE::backends::GenericVector& state,
+             const svmp::MeshComm& comm) {
+            return collectiveMeshBoundaryStateFingerprint(state, comm);
+          },
+      .current_velocity_extension_revision =
+          [] { return std::optional<std::uint64_t>{}; },
+  };
+  const auto fitted_ale = std::make_shared<ts::MeshNormalStageParticipant>(
+      ts::MeshNormalStageContext{
+          .system = sim.fe_system.get(),
+          .scheme = ts::SchemeKind::BackwardEuler,
+          .scheme_name = "backward_euler",
+          .comm = feCollectiveCommunicator(active_comm),
+          .state_fingerprint =
+              [comm = active_comm](
+                  const svmp::FE::backends::GenericVector& state) {
+                return collectiveMeshBoundaryStateFingerprint(state, comm);
+              },
+      });
+  const auto two_fluid = std::make_shared<
+      svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidStageParticipant>(
+      context);
+  const auto energy = std::make_shared<
+      svmp::Physics::formulations::navier_stokes::free_surface::EnergyParticipant>(
+      context);
+  const auto contact = std::make_shared<
+      svmp::Physics::formulations::navier_stokes::free_surface::ContactStageParticipant>(
+      context, energy->has_dynamic_contact_stage,
+      energy->free_surface_declarations,
+      fitted_ale->fitted_ale_operator_stage_state_size);
+  EXPECT_EQ(contact->hooks(), ts::StepHook::None);
+  EXPECT_EQ(fitted_ale->hooks(), ts::StepHook::None);
+  EXPECT_EQ(two_fluid->hooks(), ts::StepHook::CandidateStage);
+  EXPECT_EQ(energy->hooks(), ts::StepHook::None);
+  EXPECT_TRUE(two_fluid->evaluate_two_fluid_stage);
+  EXPECT_TRUE(two_fluid->reconcile_two_fluid_momentum);
+
+  // The calls of each composed hook, for participants with the given hook
+  // sets and a base that takes part in every hook.
+  const auto trace = [&](std::array<ts::StepHook, 4> hooks) {
+    Calls calls;
+    ts::StepParticipantList base;
+    base.add(std::make_shared<svmp::FE::test::RecordingStepParticipant>(
+        "base", svmp::FE::test::kAllStepHooks, calls));
+    ts::StepParticipantList list;
+    addFreeSurfaceStepParticipants(
+        list,
+        std::make_shared<svmp::FE::test::RecordingStepParticipant>("contact", hooks[0], calls),
+        std::make_shared<svmp::FE::test::RecordingStepParticipant>("fitted_ale", hooks[1], calls),
+        std::make_shared<svmp::FE::test::RecordingStepParticipant>("two_fluid", hooks[2], calls),
+        std::make_shared<svmp::FE::test::RecordingStepParticipant>("energy", hooks[3], calls));
+    const auto composed = list.callbacks(base.callbacks());
+    ts::TimeHistory history;
+    const ts::NewtonReport report{};
+    std::vector<Calls> traced;
+    const auto record = [&](auto&& hook) {
+      calls.clear();
+      hook();
+      traced.push_back(calls);
+    };
+    record([&] { composed.on_step_start(history); });
+    record([&] { (void)composed.on_before_physics_solve(history, 0.1, 0.1); });
+    record([&] { composed.on_nonlinear_done(history, report); });
+    record([&] { composed.on_candidate_stage(ts::CandidateStageObservation{}); });
+    record([&] { (void)composed.on_before_step_accept(history, report); });
+    record([&] { (void)composed.on_step_candidate_ready(history, report); });
+    record([&] { composed.on_step_candidate_discarded(history); });
+    record([&] { composed.on_step_rejected(history, ts::StepRejectReason::ErrorTooLarge, report); });
+    record([&] { composed.on_step_commit_ready(history); });
+    record([&] { composed.on_step_accepted(history); });
+    record([&] { composed.on_dt_updated(0.1, 0.05, 1, 1); });
+    return traced;
+  };
+
+  // The production hook sets: the two-fluid stage before the base in the
+  // candidate stage; every other hook is the base's alone.
+  EXPECT_EQ(trace({contact->hooks(), fitted_ale->hooks(), two_fluid->hooks(), energy->hooks()}),
+            (std::vector<Calls>{
+                {"base.start"},
+                {"base.before_solve"},
+                {"base.nonlinear_done"},
+                {"two_fluid.stage", "base.stage"},
+                {"base.before_accept"},
+                {"base.ready"},
+                {"base.discarded"},
+                {"base.rejected"},
+                {"base.commit_ready"},
+                {"base.accepted"},
+                {"base.dt"},
+            }));
+  // Every hook declared: the registration order, and its reverse for the
+  // discard and rejection hooks.
+  const auto all = svmp::FE::test::kAllStepHooks;
+  EXPECT_EQ(trace({all, all, all, all}),
+            (std::vector<Calls>{
+                {"contact.start", "fitted_ale.start", "two_fluid.start", "energy.start", "base.start"},
+                {"contact.before_solve", "fitted_ale.before_solve", "two_fluid.before_solve",
+                 "energy.before_solve", "base.before_solve"},
+                {"contact.nonlinear_done", "fitted_ale.nonlinear_done", "two_fluid.nonlinear_done",
+                 "energy.nonlinear_done", "base.nonlinear_done"},
+                {"contact.stage", "fitted_ale.stage", "two_fluid.stage", "energy.stage", "base.stage"},
+                {"contact.before_accept", "fitted_ale.before_accept", "two_fluid.before_accept",
+                 "energy.before_accept", "base.before_accept"},
+                {"contact.ready", "fitted_ale.ready", "two_fluid.ready", "energy.ready", "base.ready"},
+                {"base.discarded", "energy.discarded", "two_fluid.discarded", "fitted_ale.discarded",
+                 "contact.discarded"},
+                {"base.rejected", "energy.rejected", "two_fluid.rejected", "fitted_ale.rejected",
+                 "contact.rejected"},
+                {"contact.commit_ready", "fitted_ale.commit_ready", "two_fluid.commit_ready",
+                 "energy.commit_ready", "base.commit_ready"},
+                {"contact.accepted", "fitted_ale.accepted", "two_fluid.accepted", "energy.accepted",
+                 "base.accepted"},
+                {"contact.dt", "fitted_ale.dt", "two_fluid.dt", "energy.dt", "base.dt"},
+            }));
+#endif
 }
 
 // The records of a two-fluid run at two ranks, as the driver prints them:
