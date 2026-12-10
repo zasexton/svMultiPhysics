@@ -50,6 +50,7 @@
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
+#include "FE/Tests/Support/CapturedLogLines.h"
 
 namespace {
 // Every small-cut aggregation prolongation report requested in this test
@@ -3166,6 +3167,490 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(fixture.system).workChannelDeclarations().empty());
   EXPECT_TRUE(
       svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(fixture.system).functionalDeclarations().empty());
+}
+
+// ---------------------------------------------------------------------------
+// The accepted two-fluid interface record (map entry R1.9), as the record
+// store prints it when it publishes the pending group of an accepted step,
+// and the replay identity of the published words.  Whole-line byte goldens
+// of the production store: stage, bind the solve numerics (and the momentum
+// reconciliation when declared), commit.
+// ---------------------------------------------------------------------------
+
+namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+
+/// A registered and set-up two-fluid system, staged, bound and committed as
+/// the two-fluid step participant does.
+struct InterfaceRecordRun {
+  TwoFluidRegistrationFixture fixture;
+  ns::IncompressibleNavierStokesVMSModule module;
+
+  explicit InterfaceRecordRun(ns::IncompressibleTwoFluidOptions options)
+      : module(fixture.makeModule(std::move(options))) {
+    module.registerOn(fixture.system);
+    fixture.system.setup({});
+  }
+
+  [[nodiscard]] tf::TwoFluidStageRecords records() {
+    return tf::twoFluidStageRecords(fixture.system);
+  }
+  [[nodiscard]] tf::TwoFluidAcceptedStageDiagnosticDeclaration
+  declaration() {
+    return records().twoFluidAcceptedStageDiagnosticDeclarations().front();
+  }
+  [[nodiscard]] tf::AcceptedTwoFluidStageDiagnosticState state() {
+    return makeAcceptedTwoFluidDiagnosticState(declaration());
+  }
+
+  /// Stages @p state at @p metadata, then binds @p solve with the
+  /// aggregation evidence of @p state, and @p reconciliation when given.
+  void stage(const FE::systems::OperatorStageMeasurementMetadata& metadata,
+             const tf::AcceptedTwoFluidStageDiagnosticState& state,
+             const std::optional<
+                 tf::IncompressibleTwoFluidMomentumReconciliation>&
+                 reconciliation = std::nullopt,
+             const tf::TwoFluidAcceptedStageSolveTelemetry& solve =
+                 makeTwoFluidAcceptedStageSolveTelemetry()) {
+    const std::array states{state};
+    records().stageTwoFluidAcceptedStageDiagnostics(metadata, states);
+    if (reconciliation.has_value()) {
+      const std::array reconciliations{*reconciliation};
+      records().bindPendingTwoFluidMomentumReconciliations(reconciliations);
+    }
+    records().bindPendingTwoFluidAcceptedStageNumerics(
+        solve, makeTwoFluidAcceptedStageAggregationReports(declaration(),
+                                                           state));
+  }
+
+  /// The lines the commit of step 1 at t = 0.1, dt = 0.1 prints, then the
+  /// console line after it, from the default console precision.
+  [[nodiscard]] std::vector<std::string> commitLines() {
+    return FE::test::capturedLogLinesAfterPrecisionChange(
+        [&] {
+          records().commitPendingTwoFluidAcceptedStageDiagnostics(
+              1u, FE::Real{0.1}, FE::Real{0.1});
+        },
+        FE::test::kDefaultConsolePrecision);
+  }
+};
+
+/// The operator stage of a first-order generalized-alpha attempt of step 1
+/// from t = 0 with dt = 0.1 at rho_inf = 1/2 (alpha_f = 2/3, alpha_m = 5/6,
+/// gamma = 1/2 + alpha_m - alpha_f): the state at alpha_f dt, the rate at
+/// alpha_m dt.
+FE::systems::OperatorStageMeasurementMetadata
+makeGeneralizedAlphaTwoFluidStageMetadata(std::uint64_t attempt) {
+  constexpr FE::Real dt = FE::Real{0.1};
+  constexpr FE::Real alpha_f = FE::Real{2.0} / FE::Real{3.0};
+  constexpr FE::Real alpha_m = FE::Real{5.0} / FE::Real{6.0};
+  auto metadata = makeTwoFluidStageMetadata(attempt);
+  metadata.scheme_name = "GeneralizedAlphaFirstOrder";
+  metadata.state_time = alpha_f * dt;
+  metadata.rate_time = alpha_m * dt;
+  metadata.generalized_alpha =
+      FE::systems::OperatorStageGeneralizedAlphaMetadata{
+          .alpha_f = alpha_f,
+          .alpha_m = alpha_m,
+          .gamma = FE::Real{0.5} + alpha_m - alpha_f};
+  return metadata;
+}
+
+/// The reconciliation of @p raw against a corrected snapshot (revision 92)
+/// with the same moments: raw algebraic revision 41 (the stage's state
+/// revision), corrected 43, tolerance 1e-10.
+tf::IncompressibleTwoFluidMomentumReconciliation
+makeUnchangedTwoFluidMomentumReconciliation(
+    const tf::AcceptedTwoFluidStageDiagnosticState& raw,
+    std::uint64_t corrected_algebraic_revision = 43u) {
+  auto corrected = raw;
+  corrected.geometry_revision.source_value_revision = 8u;
+  corrected.geometry_revision.snapshot_revision_key = 92u;
+  corrected.diagnostics.snapshot_revision_key = 92u;
+  return tf::buildIncompressibleTwoFluidMomentumReconciliation(
+      raw.interface_marker, raw.geometry_revision, raw.diagnostics,
+      /*raw_algebraic_revision=*/41u, corrected.geometry_revision,
+      corrected.diagnostics, corrected_algebraic_revision,
+      FE::Real{1.0e-10});
+}
+
+// Each conditional group of the record both ways: the prescribed jumps
+// (case A yes; B, C no), the momentum reconciliation (B yes), the transient
+// penalty's effective time step (A, C yes; B not_applicable), and the three
+// scheme names a stage carries (BackwardEuler, DG0, generalized-alpha with
+// its stage time).  The solve numerics are always applicable: the module
+// always declares them.  The record leaves the console precision alone.
+TEST(IncompressibleTwoFluidModule, AcceptedInterfaceRecordKeepsItsBytes) {
+  {
+    ns::IncompressibleTwoFluidOptions options;
+    options.prescribed_pressure_jump = FE::Real{3.0};
+    options.prescribed_viscous_traction_jump =
+        std::array<FE::Real, 3>{{0.0, 2.0, 0.0}};
+    InterfaceRecordRun run(std::move(options));
+    ASSERT_NO_THROW(run.stage(makeTwoFluidStageMetadata(), run.state()));
+    const auto lines = run.commitLines();
+    EXPECT_EQ(lines, (std::vector<std::string>{
+        "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
+        "diagnostic=two_fluid_interface_history semantics=operator_stage scheme='BackwardEuler' "
+        "accepted_step=1 attempt=1 state_time=0.1 interface_marker=1529715 snapshot_revision=91 "
+        "transient_penalty_effective_dt=0.1 interface_quadrature_points=2 interface_measure=0.5 "
+        "interface_normal_integral_0=0.5 interface_normal_integral_1=0 interface_normal_integral_2=0 "
+        "velocity_jump_sq=0 velocity_jump_normal_sq=0 velocity_jump_tangential_sq=0 "
+        "negative_normal_flux=0.25 positive_normal_flux=0.25 normal_flux_jump=0 negative_mass_flux=250 "
+        "positive_mass_flux=0.25 mean_pressure_jump=3 pressure_jump_sq=4.5 pressure_jump_integral=1.5 "
+        "traction_jump_sq=6.5 traction_jump_normal_integral=-1.5 negative_traction_integral_0=-1.5 "
+        "negative_traction_integral_1=1 negative_traction_integral_2=0 positive_traction_integral_0=0 "
+        "positive_traction_integral_1=0 positive_traction_integral_2=0 traction_jump_integral_0=-1.5 "
+        "traction_jump_integral_1=1 traction_jump_integral_2=0 viscous_traction_jump_sq=2 "
+        "negative_viscous_traction_integral_0=0 negative_viscous_traction_integral_1=1 "
+        "negative_viscous_traction_integral_2=0 positive_viscous_traction_integral_0=0 "
+        "positive_viscous_traction_integral_1=0 positive_viscous_traction_integral_2=0 "
+        "viscous_traction_jump_integral_0=0 viscous_traction_jump_integral_1=1 "
+        "viscous_traction_jump_integral_2=0 surface_energy_work=0 nitsche_consistency_work=0 "
+        "nitsche_adjoint_work=0 nitsche_penalty_work=0 negative_phase_quadrature_points=3 "
+        "negative_density=1000 negative_volume=0.25 negative_mass=250 negative_momentum_0=0 "
+        "negative_momentum_1=0 negative_momentum_2=0 negative_mean_velocity_0=0 "
+        "negative_mean_velocity_1=0 negative_mean_velocity_2=0 negative_maximum_quadrature_speed=0 "
+        "negative_kinetic_energy=0 negative_pressure_integral=0 negative_mean_pressure=0 "
+        "negative_pressure_squared_integral=0 negative_pressure_gradient_integral_0=0 "
+        "negative_pressure_gradient_integral_1=0 negative_pressure_gradient_integral_2=0 "
+        "negative_body_force_density_integral_0=0 negative_body_force_density_integral_1=0 "
+        "negative_body_force_density_integral_2=0 negative_hydrostatic_residual_integral_0=0 "
+        "negative_hydrostatic_residual_integral_1=0 negative_hydrostatic_residual_integral_2=0 "
+        "negative_hydrostatic_residual_sq=0 positive_phase_quadrature_points=3 positive_density=1 "
+        "positive_volume=0.25 positive_mass=0.25 positive_momentum_0=0 positive_momentum_1=0 "
+        "positive_momentum_2=0 positive_mean_velocity_0=0 positive_mean_velocity_1=0 "
+        "positive_mean_velocity_2=0 positive_maximum_quadrature_speed=0 positive_kinetic_energy=0 "
+        "positive_pressure_integral=0 positive_mean_pressure=0 positive_pressure_squared_integral=0 "
+        "positive_pressure_gradient_integral_0=0 positive_pressure_gradient_integral_1=0 "
+        "positive_pressure_gradient_integral_2=0 positive_body_force_density_integral_0=0 "
+        "positive_body_force_density_integral_1=0 positive_body_force_density_integral_2=0 "
+        "positive_hydrostatic_residual_integral_0=0 positive_hydrostatic_residual_integral_1=0 "
+        "positive_hydrostatic_residual_integral_2=0 positive_hydrostatic_residual_sq=0 "
+        "prescribed_pressure_jump_applicable=true prescribed_pressure_jump_target=3 "
+        "prescribed_pressure_jump_error_sq=0 prescribed_viscous_traction_jump_applicable=true "
+        "prescribed_viscous_traction_jump_target_0=0 prescribed_viscous_traction_jump_target_1=2 "
+        "prescribed_viscous_traction_jump_target_2=0 prescribed_viscous_traction_jump_error_sq=0 "
+        "prescribed_stress_jump_residual_applicable=true prescribed_stress_jump_residual_sq=0 "
+        "momentum_reconciliation_applicable=false accepted_stage_numerics_applicable=true "
+        "nonlinear_converged=true nonlinear_iterations=3 nonlinear_initial_residual_norm=2 "
+        "nonlinear_final_residual_norm=1e-09 nonlinear_reason='converged' linear_converged=true "
+        "linear_iterations=17 linear_relative_residual=2e-10 linear_reason='relative residual target "
+        "reached' blockschur_outer_iterations=6 negative_velocity_aggregate_dofs=3 "
+        "negative_pressure_aggregate_dofs=4 positive_velocity_aggregate_dofs=6 "
+        "positive_pressure_aggregate_dofs=8 pressure_stabilization_work=unavailable "
+        "phase_iteration_scope=shared_coupled_solve",
+        FE::test::kConsoleLineAtDefaultPrecision,
+    }));
+  }
+  {
+    ns::IncompressibleTwoFluidOptions options;
+    options.include_transient_interface_penalty = false;
+    options.require_conservative_phase_momentum_reconciliation = true;
+    InterfaceRecordRun run(std::move(options));
+    const auto state = run.state();
+    auto metadata = makeTwoFluidStageMetadata();
+    metadata.scheme_name = "DG0";
+    ASSERT_NO_THROW(run.stage(
+        metadata, state, makeUnchangedTwoFluidMomentumReconciliation(state)));
+    const auto lines = run.commitLines();
+    EXPECT_EQ(lines, (std::vector<std::string>{
+        "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
+        "diagnostic=two_fluid_interface_history semantics=operator_stage scheme='DG0' accepted_step=1 "
+        "attempt=1 state_time=0.1 interface_marker=1529715 snapshot_revision=91 "
+        "transient_penalty_effective_dt=not_applicable interface_quadrature_points=2 "
+        "interface_measure=0.5 interface_normal_integral_0=0.5 interface_normal_integral_1=0 "
+        "interface_normal_integral_2=0 velocity_jump_sq=0 velocity_jump_normal_sq=0 "
+        "velocity_jump_tangential_sq=0 negative_normal_flux=0.25 positive_normal_flux=0.25 "
+        "normal_flux_jump=0 negative_mass_flux=250 positive_mass_flux=0.25 mean_pressure_jump=3 "
+        "pressure_jump_sq=4.5 pressure_jump_integral=1.5 traction_jump_sq=4.5 "
+        "traction_jump_normal_integral=-1.5 negative_traction_integral_0=-1.5 "
+        "negative_traction_integral_1=0 negative_traction_integral_2=0 positive_traction_integral_0=0 "
+        "positive_traction_integral_1=0 positive_traction_integral_2=0 traction_jump_integral_0=-1.5 "
+        "traction_jump_integral_1=0 traction_jump_integral_2=0 viscous_traction_jump_sq=0 "
+        "negative_viscous_traction_integral_0=0 negative_viscous_traction_integral_1=0 "
+        "negative_viscous_traction_integral_2=0 positive_viscous_traction_integral_0=0 "
+        "positive_viscous_traction_integral_1=0 positive_viscous_traction_integral_2=0 "
+        "viscous_traction_jump_integral_0=0 viscous_traction_jump_integral_1=0 "
+        "viscous_traction_jump_integral_2=0 surface_energy_work=0 nitsche_consistency_work=0 "
+        "nitsche_adjoint_work=0 nitsche_penalty_work=0 negative_phase_quadrature_points=3 "
+        "negative_density=1000 negative_volume=0.25 negative_mass=250 negative_momentum_0=0 "
+        "negative_momentum_1=0 negative_momentum_2=0 negative_mean_velocity_0=0 "
+        "negative_mean_velocity_1=0 negative_mean_velocity_2=0 negative_maximum_quadrature_speed=0 "
+        "negative_kinetic_energy=0 negative_pressure_integral=0 negative_mean_pressure=0 "
+        "negative_pressure_squared_integral=0 negative_pressure_gradient_integral_0=0 "
+        "negative_pressure_gradient_integral_1=0 negative_pressure_gradient_integral_2=0 "
+        "negative_body_force_density_integral_0=0 negative_body_force_density_integral_1=0 "
+        "negative_body_force_density_integral_2=0 negative_hydrostatic_residual_integral_0=0 "
+        "negative_hydrostatic_residual_integral_1=0 negative_hydrostatic_residual_integral_2=0 "
+        "negative_hydrostatic_residual_sq=0 positive_phase_quadrature_points=3 positive_density=1 "
+        "positive_volume=0.25 positive_mass=0.25 positive_momentum_0=0 positive_momentum_1=0 "
+        "positive_momentum_2=0 positive_mean_velocity_0=0 positive_mean_velocity_1=0 "
+        "positive_mean_velocity_2=0 positive_maximum_quadrature_speed=0 positive_kinetic_energy=0 "
+        "positive_pressure_integral=0 positive_mean_pressure=0 positive_pressure_squared_integral=0 "
+        "positive_pressure_gradient_integral_0=0 positive_pressure_gradient_integral_1=0 "
+        "positive_pressure_gradient_integral_2=0 positive_body_force_density_integral_0=0 "
+        "positive_body_force_density_integral_1=0 positive_body_force_density_integral_2=0 "
+        "positive_hydrostatic_residual_integral_0=0 positive_hydrostatic_residual_integral_1=0 "
+        "positive_hydrostatic_residual_integral_2=0 positive_hydrostatic_residual_sq=0 "
+        "prescribed_pressure_jump_applicable=false prescribed_viscous_traction_jump_applicable=false "
+        "prescribed_stress_jump_residual_applicable=false momentum_reconciliation_applicable=true "
+        "corrected_snapshot_revision=92 raw_algebraic_revision=41 corrected_algebraic_revision=43 "
+        "momentum_relative_tolerance=1e-10 velocity_update_applied=false negative_momentum_delta_norm=0 "
+        "negative_allowed_momentum_delta=0 positive_momentum_delta_norm=0 "
+        "positive_allowed_momentum_delta=0 momentum_reconciliation_satisfied=true "
+        "accepted_stage_numerics_applicable=true nonlinear_converged=true nonlinear_iterations=3 "
+        "nonlinear_initial_residual_norm=2 nonlinear_final_residual_norm=1e-09 "
+        "nonlinear_reason='converged' linear_converged=true linear_iterations=17 "
+        "linear_relative_residual=2e-10 linear_reason='relative residual target reached' "
+        "blockschur_outer_iterations=6 negative_velocity_aggregate_dofs=3 "
+        "negative_pressure_aggregate_dofs=4 positive_velocity_aggregate_dofs=6 "
+        "positive_pressure_aggregate_dofs=8 pressure_stabilization_work=unavailable "
+        "phase_iteration_scope=shared_coupled_solve",
+        FE::test::kConsoleLineAtDefaultPrecision,
+    }));
+  }
+  {
+    InterfaceRecordRun run({});
+    const auto metadata = makeGeneralizedAlphaTwoFluidStageMetadata(2u);
+    auto state = run.state();
+    // The stencil time of this stage's rate (staging checks it against
+    // FE::systems::operatorStageRateStencilTime of the metadata).
+    state.diagnostics.transient_penalty_effective_dt =
+        FE::Real{0.053333333333333344};
+    ASSERT_NO_THROW(run.stage(metadata, state));
+    const auto lines = run.commitLines();
+    EXPECT_EQ(lines, (std::vector<std::string>{
+        "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
+        "diagnostic=two_fluid_interface_history semantics=operator_stage "
+        "scheme='GeneralizedAlphaFirstOrder' accepted_step=1 attempt=2 state_time=0.06666666666666667 "
+        "interface_marker=1529715 snapshot_revision=91 "
+        "transient_penalty_effective_dt=0.053333333333333344 interface_quadrature_points=2 "
+        "interface_measure=0.5 interface_normal_integral_0=0.5 interface_normal_integral_1=0 "
+        "interface_normal_integral_2=0 velocity_jump_sq=0 velocity_jump_normal_sq=0 "
+        "velocity_jump_tangential_sq=0 negative_normal_flux=0.25 positive_normal_flux=0.25 "
+        "normal_flux_jump=0 negative_mass_flux=250 positive_mass_flux=0.25 mean_pressure_jump=3 "
+        "pressure_jump_sq=4.5 pressure_jump_integral=1.5 traction_jump_sq=4.5 "
+        "traction_jump_normal_integral=-1.5 negative_traction_integral_0=-1.5 "
+        "negative_traction_integral_1=0 negative_traction_integral_2=0 positive_traction_integral_0=0 "
+        "positive_traction_integral_1=0 positive_traction_integral_2=0 traction_jump_integral_0=-1.5 "
+        "traction_jump_integral_1=0 traction_jump_integral_2=0 viscous_traction_jump_sq=0 "
+        "negative_viscous_traction_integral_0=0 negative_viscous_traction_integral_1=0 "
+        "negative_viscous_traction_integral_2=0 positive_viscous_traction_integral_0=0 "
+        "positive_viscous_traction_integral_1=0 positive_viscous_traction_integral_2=0 "
+        "viscous_traction_jump_integral_0=0 viscous_traction_jump_integral_1=0 "
+        "viscous_traction_jump_integral_2=0 surface_energy_work=0 nitsche_consistency_work=0 "
+        "nitsche_adjoint_work=0 nitsche_penalty_work=0 negative_phase_quadrature_points=3 "
+        "negative_density=1000 negative_volume=0.25 negative_mass=250 negative_momentum_0=0 "
+        "negative_momentum_1=0 negative_momentum_2=0 negative_mean_velocity_0=0 "
+        "negative_mean_velocity_1=0 negative_mean_velocity_2=0 negative_maximum_quadrature_speed=0 "
+        "negative_kinetic_energy=0 negative_pressure_integral=0 negative_mean_pressure=0 "
+        "negative_pressure_squared_integral=0 negative_pressure_gradient_integral_0=0 "
+        "negative_pressure_gradient_integral_1=0 negative_pressure_gradient_integral_2=0 "
+        "negative_body_force_density_integral_0=0 negative_body_force_density_integral_1=0 "
+        "negative_body_force_density_integral_2=0 negative_hydrostatic_residual_integral_0=0 "
+        "negative_hydrostatic_residual_integral_1=0 negative_hydrostatic_residual_integral_2=0 "
+        "negative_hydrostatic_residual_sq=0 positive_phase_quadrature_points=3 positive_density=1 "
+        "positive_volume=0.25 positive_mass=0.25 positive_momentum_0=0 positive_momentum_1=0 "
+        "positive_momentum_2=0 positive_mean_velocity_0=0 positive_mean_velocity_1=0 "
+        "positive_mean_velocity_2=0 positive_maximum_quadrature_speed=0 positive_kinetic_energy=0 "
+        "positive_pressure_integral=0 positive_mean_pressure=0 positive_pressure_squared_integral=0 "
+        "positive_pressure_gradient_integral_0=0 positive_pressure_gradient_integral_1=0 "
+        "positive_pressure_gradient_integral_2=0 positive_body_force_density_integral_0=0 "
+        "positive_body_force_density_integral_1=0 positive_body_force_density_integral_2=0 "
+        "positive_hydrostatic_residual_integral_0=0 positive_hydrostatic_residual_integral_1=0 "
+        "positive_hydrostatic_residual_integral_2=0 positive_hydrostatic_residual_sq=0 "
+        "prescribed_pressure_jump_applicable=false prescribed_viscous_traction_jump_applicable=false "
+        "prescribed_stress_jump_residual_applicable=false momentum_reconciliation_applicable=false "
+        "accepted_stage_numerics_applicable=true nonlinear_converged=true nonlinear_iterations=3 "
+        "nonlinear_initial_residual_norm=2 nonlinear_final_residual_norm=1e-09 "
+        "nonlinear_reason='converged' linear_converged=true linear_iterations=17 "
+        "linear_relative_residual=2e-10 linear_reason='relative residual target reached' "
+        "blockschur_outer_iterations=6 negative_velocity_aggregate_dofs=3 "
+        "negative_pressure_aggregate_dofs=4 positive_velocity_aggregate_dofs=6 "
+        "positive_pressure_aggregate_dofs=8 pressure_stabilization_work=unavailable "
+        "phase_iteration_scope=shared_coupled_solve",
+        FE::test::kConsoleLineAtDefaultPrecision,
+    }));
+  }
+}
+
+// The store prints only on a publication: not when it stages, binds or
+// discards an attempt, not on an identical replay of the accepted step, and
+// not when a replay with different words is refused (history unchanged).
+TEST(IncompressibleTwoFluidModule, UnpublishedInterfaceRecordsPrintNothing) {
+  InterfaceRecordRun run({});
+  const auto state = run.state();
+  // Nothing but the console line after the action, at the default precision.
+  const auto silent = [](auto&& action) {
+    return FE::test::capturedLogLinesAfterPrecisionChange(
+               action, FE::test::kDefaultConsolePrecision) ==
+           std::vector<std::string>{FE::test::kConsoleLineAtDefaultPrecision};
+  };
+
+  EXPECT_TRUE(silent([&] {
+    run.stage(makeTwoFluidStageMetadata(), state);
+    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+  }));
+  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+  EXPECT_TRUE(run.records().twoFluidAcceptedStageDiagnosticHistory().empty());
+
+  ASSERT_NO_THROW(run.stage(makeTwoFluidStageMetadata(), state));
+  const auto published = run.commitLines();
+  ASSERT_EQ(published.size(), 2u);
+  EXPECT_EQ(published.front().rfind(
+                "[INFO] TwoFluidStageRecords: accepted two-fluid interface "
+                "diagnostics diagnostic=two_fluid_interface_history "
+                "semantics=operator_stage scheme='BackwardEuler' "
+                "accepted_step=1 attempt=1 state_time=0.1 ",
+                0),
+            0u);
+  EXPECT_EQ(published.back(), FE::test::kConsoleLineAtDefaultPrecision);
+  ASSERT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+
+  EXPECT_TRUE(silent([&] {
+    run.stage(makeTwoFluidStageMetadata(), state);
+    run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+        1u, FE::Real{0.1}, FE::Real{0.1});
+  }));
+  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+  EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+
+  auto changed = state;
+  changed.diagnostics.surface_energy_work = FE::Real{1.0};
+  ASSERT_NO_THROW(run.stage(makeTwoFluidStageMetadata(), changed));
+  EXPECT_TRUE(silent([&] {
+    EXPECT_THROW(run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+                     1u, FE::Real{0.1}, FE::Real{0.1}),
+                 FE::InvalidArgumentException);
+  }));
+  run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+  EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+}
+
+// The words a published record is identified by (the two-fluid consensus
+// tokens).  A replay of an accepted step publishes nothing when its words
+// equal the accepted record's, and is refused when any word differs.  This
+// pins which words take part, group by group, and not their order or
+// encoding: the stage's attempt, its state revision and its rate revision,
+// the geometry revision, a raw moment, the solve numerics, the aggregation
+// evidence, the momentum reconciliation; the rank-local lineage of the
+// aggregation evidence is not a word.  The stage's state revision is checked
+// on a run without the momentum reconciliation: a bound reconciliation
+// carries that revision as its raw algebraic revision, a word of its own, so
+// with one the row could not show that the stage's word refuses the replay.
+TEST(IncompressibleTwoFluidModule,
+     AcceptedStageReplayAgreesOnlyOnIdenticalRecordWords) {
+  struct Row {
+    const char* name;
+    bool agrees;
+    std::function<void(FE::systems::OperatorStageMeasurementMetadata&,
+                       tf::AcceptedTwoFluidStageDiagnosticState&,
+                       tf::TwoFluidAcceptedStageSolveTelemetry&,
+                       std::uint64_t&)>
+        edit;
+    std::function<void(std::array<
+                       FE::constraints::SmallCutAggregationRefreshReport,
+                       4>&)>
+        edit_reports{};
+    bool reconciled{true};
+  };
+  const std::vector<Row> rows{
+      {"identical", true, [](auto&, auto&, auto&, auto&) {}},
+      {"attempt", false,
+       [](auto& metadata, auto&, auto&, auto&) {
+         metadata.prospective_attempt = 2u;
+       }},
+      {"identical_unreconciled", true, [](auto&, auto&, auto&, auto&) {},
+       {}, /*reconciled=*/false},
+      {"state_revision", false,
+       [](auto& metadata, auto&, auto&, auto&) {
+         metadata.state_revision = 44u;
+       },
+       {}, /*reconciled=*/false},
+      {"rate_revision", false,
+       [](auto& metadata, auto&, auto&, auto&) {
+         metadata.rate_revision = 52u;
+       }},
+      {"geometry_source_value_revision", false,
+       [](auto&, auto& state, auto&, auto&) {
+         state.geometry_revision.source_value_revision = 9u;
+       }},
+      {"raw_moment", false,
+       [](auto&, auto& state, auto&, auto&) {
+         state.diagnostics.surface_energy_work = FE::Real{1.0};
+       }},
+      {"nonlinear_iterations", false,
+       [](auto&, auto&, auto& solve, auto&) {
+         solve.nonlinear.iterations = 4;
+       }},
+      {"corrected_algebraic_revision", false,
+       [](auto&, auto&, auto&, auto& corrected) { corrected = 44u; }},
+      {"aggregate_dofs", false, [](auto&, auto&, auto&, auto&) {},
+       [](auto& reports) {
+         ++reports.front().canonical_owned_aggregate_dofs;
+       }},
+      {"local_lineage", true, [](auto&, auto&, auto&, auto&) {},
+       [](auto& reports) {
+         reports.front().local_lineage.successful_publication_ordinal = 7u;
+         reports.front().local_lineage.mesh_geometry_revision = 1007u;
+       }},
+  };
+
+  for (const auto& row : rows) {
+    SCOPED_TRACE(row.name);
+    ns::IncompressibleTwoFluidOptions options;
+    options.require_conservative_phase_momentum_reconciliation = row.reconciled;
+    InterfaceRecordRun run(std::move(options));
+    const auto accepted_state = run.state();
+    std::optional<tf::IncompressibleTwoFluidMomentumReconciliation>
+        accepted_reconciliation;
+    if (row.reconciled) {
+      accepted_reconciliation =
+          makeUnchangedTwoFluidMomentumReconciliation(accepted_state);
+    }
+    ASSERT_NO_THROW(run.stage(makeTwoFluidStageMetadata(), accepted_state,
+                              accepted_reconciliation));
+    ASSERT_NO_THROW(run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+        1u, FE::Real{0.1}, FE::Real{0.1}));
+
+    auto metadata = makeTwoFluidStageMetadata();
+    auto state = accepted_state;
+    auto solve = makeTwoFluidAcceptedStageSolveTelemetry();
+    std::uint64_t corrected = 43u;
+    row.edit(metadata, state, solve, corrected);
+    auto reports = makeTwoFluidAcceptedStageAggregationReports(
+        run.declaration(), state);
+    if (row.edit_reports) {
+      row.edit_reports(reports);
+    }
+    const std::array states{state};
+    ASSERT_NO_THROW(run.records().stageTwoFluidAcceptedStageDiagnostics(
+        metadata, states));
+    if (row.reconciled) {
+      const std::array reconciliations{
+          makeUnchangedTwoFluidMomentumReconciliation(state, corrected)};
+      ASSERT_NO_THROW(run.records().bindPendingTwoFluidMomentumReconciliations(
+          reconciliations));
+    }
+    ASSERT_NO_THROW(run.records().bindPendingTwoFluidAcceptedStageNumerics(
+        solve, reports));
+    bool refused = false;
+    try {
+      run.records().commitPendingTwoFluidAcceptedStageDiagnostics(
+          1u, FE::Real{0.1}, FE::Real{0.1});
+    } catch (const FE::InvalidArgumentException& error) {
+      refused = true;
+      EXPECT_NE(std::string(error.what())
+                    .find("an accepted step cannot be replayed with "
+                          "different diagnostics or provenance"),
+                std::string::npos)
+          << error.what();
+    }
+    EXPECT_EQ(refused, !row.agrees);
+    run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
+    EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(),
+              1u);
+  }
 }
 
 } // namespace
