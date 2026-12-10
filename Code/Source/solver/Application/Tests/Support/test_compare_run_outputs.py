@@ -37,6 +37,9 @@ STDERR_R0 = """\
   cell terms  0.0100 s  ( 45.0%)  rank min/mean/max   0.0090 /   0.0100 /   0.0110 s
   relative residual 1.5e-10 after 3 iterations
 ***
+*** TOP-LEVEL TIMING SUMMARY (rank 0) ***
+  Solve (Newton+linear):102.616521 s  ( 99.9%)
+*******************************************
 [01:02:03.470] [R0] [WARN] LevelSetGeometryService: cut-context refresh miss diagnostic=cut_context_refresh_miss step=1
 """
 
@@ -136,6 +139,8 @@ class CompareRunOutputsTest(unittest.TestCase):
         self.edit("decks/a/rank_output/1/rank.0/stderr", "residual 0.0123 s", "residual 7.25 s")
         self.edit("decks/a/rank_output/1/rank.0/stderr", "0.0100 s  ( 45.0%)  rank min/mean/max   0.0090 /   0.0100 "
                   "/   0.0110 s", "0.0105 s  (100.0%)  rank min/mean/max  10.0080 /  10.0105 /  10.0120 s")
+        # A duration that filled its field abuts its label; a shorter one is padded.
+        self.edit("decks/a/rank_output/1/rank.0/stderr", "linear):102.616521 s", "linear): 99.567423 s")
         self.edit("decks/a/result.json", "12.5", "99.0")
         self.edit("decks/a/harness/command.txt", "/base/", "/new/")
         # A kernel compiled in one run and loaded from the JIT object cache in the other.

@@ -69,6 +69,9 @@ DECIMAL = r"[-+]?\d+\.\d+(?:[eE][-+]?\d+)?"
 # A decimal number of seconds, or a list of them ("<min> / <mean> / <max> s"), is a measured duration
 # wherever it is printed (the solver statistics that follow a METRICS block, for example).
 DURATION = re.compile(rf"{DECIMAL}(?:\s*/\s*{DECIMAL})* s\b")
+# A measured duration with the whitespace before it: a right-aligned duration that fills its field abuts its
+# label ("label:102.6 s" where a shorter one is padded, "label: 99.6 s"), so that whitespace is padding too.
+PADDED_DURATION = re.compile(rf"\s*{DURATION.pattern}")
 # The share of a measured duration, inside a measurement block.
 SHARE = re.compile(rf"{DECIMAL}%")
 XML_PATH = re.compile(r"(XML path: ).*")
@@ -100,9 +103,10 @@ def normalized(lines, masks=()):
         elif in_block and BLOCK_CLOSE.match(text):
             in_block = False
         elif in_block:
-            text = " ".join(SHARE.sub("<measured>%", DURATION.sub("<measured> s", text)).split()).replace("( ", "(")
+            text = " ".join(SHARE.sub("<measured>%", PADDED_DURATION.sub(" <measured> s", text)).split())
+            text = text.replace("( ", "(")
         elif DURATION.search(text):
-            text = " ".join(DURATION.sub("<measured> s", text).split()).replace("( ", "(")
+            text = " ".join(PADDED_DURATION.sub(" <measured> s", text).split()).replace("( ", "(")
         text = MEASURED.sub(lambda m: m.group(1) + "=<measured>", text)
         text = XML_PATH.sub(r"\1<run directory>", text)
         for mask in masks:
