@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -161,6 +162,48 @@ TEST(EnergyBalanceLedger, EvaluatesDeclaredIdentitiesAndSumsEachKindInDeclaratio
     EXPECT_TRUE(sameBits(record.total_numerical_work, numerical));
     EXPECT_TRUE(sameBits(record.accepted_balance_residual,
                          (energy_after - energy_before) + dt * 0.5 - external - numerical));
+}
+
+// A balance is staged only at the endpoint evaluation of the attempt: the
+// endpoint row with evaluation time time_after and stage fraction one is
+// staged; every other row, a stage fraction other than one, an evaluation
+// time other than time_after, and NaN in either are refused with one text.
+TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
+{
+    const auto stage = [](const EnergyBalanceAttemptMetadata& attempt) {
+        EnergyBalanceLedger ledger(catalogue());
+        ledger.beginAttempt(attempt);
+        try {
+            ledger.stageBalance(values({1.0, 2.0}, {1.0, 2.0}), produced(ledger.catalogue()), inputs());
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("staged");
+    };
+    const std::string refused =
+        "A staged test energy balance requires explicit backward-Euler physical evaluation at the accepted "
+        "endpoint.";
+    EXPECT_EQ(stage(metadata(1u)), "staged");
+
+    std::vector<std::pair<std::string, EnergyBalanceAttemptMetadata>> rows;
+    for (const auto scheme : {EnergyBalanceTemporalScheme::Unspecified, EnergyBalanceTemporalScheme::GeneralizedAlpha}) {
+        auto row = metadata(1u);
+        row.temporal_scheme = scheme;
+        rows.emplace_back("row " + std::to_string(static_cast<int>(scheme)), row);
+    }
+    for (const double fraction : {0.5, std::nextafter(1.0, 0.0), kNaN}) {
+        auto row = metadata(1u);
+        row.physical_evaluation_stage_fraction = fraction;
+        rows.emplace_back("stage fraction " + std::to_string(fraction), row);
+    }
+    for (const double time : {std::nextafter(1.0, 0.0), std::nextafter(1.0, 2.0), kNaN}) {
+        auto row = metadata(1u);
+        row.physical_evaluation_time = time;
+        rows.emplace_back("evaluation time " + std::to_string(time), row);
+    }
+    for (const auto& [name, row] : rows) {
+        EXPECT_EQ(stage(row), refused) << name;
+    }
 }
 
 TEST(EnergyBalanceLedger, SumsAndIdentityHelpersFoldLeftToRight)

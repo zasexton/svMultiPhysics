@@ -75,6 +75,7 @@
 #include "../Support/DeclaredFreeSurfaceFunctionals.h"
 #include "FE/Systems/FunctionalFormEvaluator.h"
 #include "FE/Systems/FunctionalForms.h"
+#include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/SystemState.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
@@ -13579,39 +13580,37 @@ struct RunComponents {
   application::core::SimulationComponents sim;
 };
 
+/// The attempt [time(), time() + dt()] of @p history as step @p step_index,
+/// attempt @p attempt_index.
+ts::test::IssuedAttempt historyAttempt(const ts::TimeHistory& history,
+                                       int step_index,
+                                       int attempt_index)
+{
+  return {.step = static_cast<std::uint64_t>(step_index),
+          .attempt = static_cast<std::uint64_t>(attempt_index),
+          .start = history.time(),
+          .end = history.time() + history.dt(),
+          .dt = history.dt()};
+}
+
 /// The candidate-stage observation of a converged backward-Euler attempt
 /// on the live solution of @p history, as the time loop issues it (also
-/// the conservative-phase fixture's candidate stage).
+/// the conservative-phase fixture's candidate stage): the backward-Euler
+/// level of historyAttempt with the stage stamp of the system's mesh.
 ts::CandidateStageObservation backwardEulerObservation(
     const svmp::FE::systems::FESystem& system,
     const ts::TimeHistory& history,
     int step_index,
     int attempt_index)
 {
-  const auto& mesh = system.meshAccess();
-  ts::CandidateStageObservation observation;
-  observation.scheme = ts::SchemeKind::BackwardEuler;
-  observation.temporal_order = 1;
-  observation.step_index = step_index;
-  observation.attempt_index = attempt_index;
-  observation.step_start_time = history.time();
-  observation.step_end_time = history.time() + history.dt();
-  observation.state_time = observation.step_end_time;
-  observation.rate_time = observation.step_end_time;
-  observation.dt = history.dt();
-  observation.mesh_revision = ts::CandidateStageMeshRevision{
-      .geometry_revision = mesh.geometryRevision(),
-      .topology_revision = mesh.topologyRevision(),
-      .ownership_revision = mesh.ownershipRevision(),
-      .numbering_revision = mesh.numberingRevision(),
-      .field_layout_revision = mesh.fieldLayoutRevision(),
-      .label_revision = mesh.labelRevision(),
-      .active_configuration_epoch = mesh.activeConfigurationEpoch(),
-      .coordinate_configuration_key = mesh.coordinateConfigurationKey(),
-  };
-  observation.state_vector = &history.u();
-  observation.rate_vector = &history.uDot();
-  return observation;
+  return ts::test::issuedObservation(
+      ts::SchemeKind::BackwardEuler,
+      ts::test::issuedEndpointLevel(
+          ts::SchemeKind::BackwardEuler,
+          historyAttempt(history, step_index, attempt_index)),
+      {}, &history.u(), &history.uDot(),
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(
+          system.meshAccess()));
 }
 
 /// The lines @p emit prints after the console stream is set to its default
@@ -14458,6 +14457,267 @@ TEST(ApplicationDriverLevelSetWorkflows,
   };
   EXPECT_EQ(staged, expected_staged);
   EXPECT_EQ(published, expected_published);
+#endif
+}
+
+// The energy participant evaluates residual work only in a run whose
+// integrator certifies endpoint work, at temporal order one: of the runs
+// below, backward Euler alone hooks the candidate stage.  DG0 and
+// generalized-alpha, whose attempts the time loop observes, and BDF2,
+// VSVO-BDF and the theta method, whose attempts it does not, evaluate none.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantEvaluatesResidualWorkOnlyForAnEndpointWorkIntegrator)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  energy_golden::ResidualWorkGoldenRun run;
+  for (const auto scheme :
+       {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0,
+        ts::SchemeKind::GeneralizedAlpha, ts::SchemeKind::BDF2,
+        ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod}) {
+    const auto name =
+        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    const fs::EnergyParticipant energy(run.context(scheme, name));
+    const bool evaluated = scheme == ts::SchemeKind::BackwardEuler;
+    EXPECT_EQ(energy.evaluate_free_surface_residual_work, evaluated) << name;
+    EXPECT_TRUE(energy.hooks() == (evaluated ? ts::StepHook::CandidateStage
+                                             : ts::StepHook::None))
+        << name;
+  }
+#endif
+}
+
+// The energy participant stages residual work only on a ready level that
+// certifies endpoint work.  The backward-Euler level of the attempt is
+// staged with its time and step.  Every observation below is refused with
+// the readiness text before any assembly: the levels of other integrators
+// (DG0, generalized-alpha, BDF2), a backward-Euler row carrying integrator
+// parameters (at alpha_f = 1, so its stage time is the endpoint), temporal
+// order two, a stage time one epsilon past the endpoint or not finite, a
+// step of zero length or not finite; and the state part: step 0, attempt
+// -1, no state vector, a state vector of another size, no stage stamp, a
+// stamp of another geometry revision, and a second stage of the attempt.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantStagesResidualWorkOnlyOnAReadyEndpointWorkLevel)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+  energy_golden::ResidualWorkGoldenRun run;
+  auto& h = run.history();
+  fs::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  ASSERT_TRUE(energy.evaluate_free_surface_residual_work);
+  scatterFeOrderedSolution(h.u(), run.accepted);
+  const auto stamp =
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(
+          run.sim.fe_system->meshAccess());
+  const auto attempt = energy_golden::historyAttempt(h, 1, 0);
+  const auto endpoint = [&](ts::SchemeKind scheme) {
+    return ts::test::issuedEndpointLevel(scheme, attempt);
+  };
+  const auto observe = [&](ts::SchemeKind scheme, Level level) {
+    return ts::test::issuedObservation(scheme, std::move(level), {}, &h.u(),
+                                       &h.uDot(), stamp);
+  };
+  const auto stage = [&](const ts::CandidateStageObservation& observation) {
+    try {
+      energy.onCandidateStage(observation);
+    } catch (const std::exception& error) {
+      return std::string(error.what());
+    }
+    return std::string("staged");
+  };
+  const std::string not_ready =
+      "[svMultiPhysics::Application] Free-surface residual work requires one "
+      "fresh backward-Euler operator-stage state with matching live mesh "
+      "revisions.";
+  const auto backward_euler = [&](auto edit) {
+    auto level = endpoint(ts::SchemeKind::BackwardEuler);
+    edit(level);
+    return observe(ts::SchemeKind::BackwardEuler, std::move(level));
+  };
+  const auto ready = observe(ts::SchemeKind::BackwardEuler,
+                             endpoint(ts::SchemeKind::BackwardEuler));
+
+  std::vector<std::pair<std::string, ts::CandidateStageObservation>> refused;
+  refused.emplace_back("DG0 level", observe(ts::SchemeKind::DG0,
+                                            endpoint(ts::SchemeKind::DG0)));
+  refused.emplace_back(
+      "generalized-alpha level",
+      observe(ts::SchemeKind::GeneralizedAlpha,
+              ts::test::issuedParameterLevel(0.5, attempt)));
+  refused.emplace_back(
+      "generalized-alpha level at alpha_f = 1",
+      observe(ts::SchemeKind::GeneralizedAlpha,
+              ts::test::issuedParameterLevel(0.0, attempt)));
+  refused.emplace_back("BDF2 level", observe(ts::SchemeKind::BDF2,
+                                             endpoint(ts::SchemeKind::BDF2)));
+  {
+    auto level = ts::test::issuedParameterLevel(0.0, attempt);
+    const auto row = endpoint(ts::SchemeKind::BackwardEuler);
+    level.capabilities = row.capabilities;
+    level.scheme_name = row.scheme_name;
+    ASSERT_EQ(level.state_time, level.step_end_time);
+    refused.emplace_back("backward-Euler row with parameters",
+                         observe(ts::SchemeKind::BackwardEuler, level));
+  }
+  refused.emplace_back("temporal order 2", backward_euler([](Level& level) {
+                         level.temporal_order = 2;
+                       }));
+  refused.emplace_back("stage time past the endpoint",
+                       backward_euler([](Level& level) {
+                         level.state_time =
+                             ts::test::movedByEpsilons(level.state_time, 1.0);
+                       }));
+  refused.emplace_back("stage time not finite", backward_euler([](Level& level) {
+                         level.state_time =
+                             std::numeric_limits<double>::quiet_NaN();
+                       }));
+  refused.emplace_back("step of zero length",
+                       observe(ts::SchemeKind::BackwardEuler,
+                               ts::test::issuedEndpointLevel(
+                                   ts::SchemeKind::BackwardEuler,
+                                   {.step = 1u, .attempt = 0u,
+                                    .start = attempt.end, .end = attempt.end,
+                                    .dt = 0.0})));
+  refused.emplace_back("step not finite", backward_euler([](Level& level) {
+                         level.dt = std::numeric_limits<double>::quiet_NaN();
+                       }));
+  refused.emplace_back("step 0", backward_euler([](Level& level) {
+                         level.prospective_accepted_step = 0u;
+                       }));
+  {
+    auto observation = ready;
+    observation.attempt_index = -1;
+    refused.emplace_back("attempt -1", observation);
+  }
+  {
+    auto observation = ready;
+    observation.state_vector = nullptr;
+    refused.emplace_back("no state vector", observation);
+  }
+  const auto other_size = run.sim.backend->createVector(
+      run.sim.fe_system->dofHandler().getNumDofs() + 1);
+  {
+    auto observation = ready;
+    observation.state_vector = other_size.get();
+    refused.emplace_back("state vector of another size", observation);
+  }
+  {
+    auto observation = ready;
+    observation.mesh_revision.reset();
+    refused.emplace_back("no stage stamp", observation);
+  }
+  {
+    auto observation = ready;
+    observation.mesh_revision->geometry_revision += 1u;
+    refused.emplace_back("stamp of another geometry", observation);
+  }
+  for (const auto& [name, observation] : refused) {
+    EXPECT_EQ(stage(observation), not_ready) << name;
+    EXPECT_FALSE(energy.pending_free_surface_residual_work_stage.has_value())
+        << name;
+  }
+
+  ASSERT_EQ(stage(ready), "staged");
+  ASSERT_TRUE(energy.pending_free_surface_residual_work_stage.has_value());
+  const auto& staged = *energy.pending_free_surface_residual_work_stage;
+  EXPECT_EQ(staged.step, 1u);
+  EXPECT_EQ(staged.attempt_index, 0);
+  EXPECT_EQ(staged.time, attempt.end);
+  EXPECT_EQ(staged.dt, attempt.dt);
+  EXPECT_EQ(stage(ready), not_ready) << "second stage of the attempt";
+  energy.discardCandidate();
+#endif
+}
+
+// The energy participant records an attempt rejected before its balance is
+// staged with the attempt's step and interval: step 1, attempt 1 of the
+// ledger, from the accepted time to the history's attempt end.  A run whose
+// integrator does not certify endpoint work (DG0) records none.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantRecordsARejectedAttemptOverTheAttemptInterval)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using ts::test::bits;
+  for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
+    const auto name =
+        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    energy_golden::CompleteEnergyGoldenRun run;
+    auto& h = run.history();
+    fs::EnergyParticipant energy(run.context(scheme, name));
+    energy.recordInitialBaseline(h);
+    energy.beginAttempt(h);
+    energy.recordRejectedAttempt(h, ts::StepRejectReason::NonlinearSolveFailed);
+    const auto& rejected = energy.free_surface_energy_ledger.rejectedAttempts();
+    if (scheme != ts::SchemeKind::BackwardEuler) {
+      EXPECT_TRUE(rejected.empty()) << name;
+      continue;
+    }
+    ASSERT_EQ(rejected.size(), 1u);
+    const auto& row = rejected.front().metadata;
+    EXPECT_EQ(row.step, 1u);
+    EXPECT_EQ(row.attempt, 1u);
+    EXPECT_EQ(bits(row.time_before), bits(h.time()));
+    EXPECT_EQ(bits(row.time_after), bits(h.attemptEndTime()));
+    EXPECT_EQ(bits(row.dt), bits(h.dt()));
+  }
+#endif
+}
+
+// The energy participant records the step's kinetic work only in a run
+// whose integrator certifies endpoint work: with backward Euler the initial
+// baseline and the published accepted functional record carry the
+// backward-Euler kinetic work, with DG0 and generalized-alpha neither does.
+TEST(ApplicationDriverLevelSetWorkflows,
+     EnergyParticipantRecordsKineticWorkOnlyForAnEndpointWorkIntegrator)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using energy_golden::linesFromDefaultPrecision;
+  const auto kinetic_lines = [](const std::vector<std::string>& lines) {
+    return std::count_if(lines.begin(), lines.end(), [](const auto& line) {
+      return line.find(" backward_euler_kinetic_after=") != std::string::npos;
+    });
+  };
+  for (const auto scheme :
+       {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0,
+        ts::SchemeKind::GeneralizedAlpha}) {
+    const auto name =
+        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    energy_golden::CompleteEnergyGoldenRun run;
+    auto& h = run.history();
+    fs::EnergyParticipant energy(run.context(scheme, name));
+    fs::ContactStageParticipant contact(
+        run.context(scheme, name), energy.has_dynamic_contact_stage,
+        energy.free_surface_declarations,
+        run.sim.fe_system->dofHandler().getNumDofs());
+    const auto baseline =
+        linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
+    energy.beginAttempt(h);
+    scatterFeOrderedSolution(h.u(), run.solution);
+    h.acceptStep(h.dt());
+    energy.bindAcceptedEndpoint(h, contact);
+    const auto published = linesFromDefaultPrecision(
+        [&] { energy.publishAcceptedEnergy(h, {}); });
+    const long expected = scheme == ts::SchemeKind::BackwardEuler ? 1 : 0;
+    EXPECT_EQ(kinetic_lines(baseline), expected) << name;
+    EXPECT_EQ(kinetic_lines(published), expected) << name;
+  }
 #endif
 }
 
