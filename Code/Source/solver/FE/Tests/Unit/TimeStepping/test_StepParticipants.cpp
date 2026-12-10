@@ -13,6 +13,7 @@
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
+#include "Tests/Support/RecordingStepParticipant.h"
 
 #include <memory>
 #include <optional>
@@ -25,59 +26,11 @@ namespace {
 
 namespace ts = svmp::FE::timestepping;
 
-/// Records every hook call as "<name>.<hook>" and refuses on request.
-class RecordingParticipant final : public ts::IStepParticipant {
-public:
-    RecordingParticipant(std::string name, ts::StepHook hooks, std::vector<std::string>& calls)
-        : name_(std::move(name)), hooks_(hooks), calls_(calls)
-    {
-    }
+/// Records every hook call as "<name>.<hook>" and refuses on request
+/// (shared test support).
+using RecordingParticipant = svmp::FE::test::RecordingStepParticipant;
 
-    [[nodiscard]] ts::StepHook hooks() const noexcept override { return hooks_; }
-
-    void onStepStart(const ts::TimeHistory&) override { record("start"); }
-    bool onBeforePhysicsSolve(ts::TimeHistory&, double, double) override
-    {
-        record("before_solve");
-        return !refuse;
-    }
-    bool onBeforeStepAccept(ts::TimeHistory&, const ts::NewtonReport&) override
-    {
-        record("before_accept");
-        return !refuse;
-    }
-    void onCandidateStage(const ts::CandidateStageObservation&) override { record("stage"); }
-    std::optional<ts::StepRejectReason> onStepCandidateReady(ts::TimeHistory&,
-                                                             const ts::NewtonReport&) override
-    {
-        record("ready");
-        return reason;
-    }
-    void onStepCandidateDiscarded(ts::TimeHistory&) override { record("discarded"); }
-    void onStepAccepted(ts::TimeHistory&) override { record("accepted"); }
-    void onStepRejected(const ts::TimeHistory&, ts::StepRejectReason,
-                        const ts::NewtonReport&) override
-    {
-        record("rejected");
-    }
-    void onDtUpdated(double, double, int, int) override { record("dt"); }
-
-    bool refuse{false};
-    std::optional<ts::StepRejectReason> reason{};
-
-private:
-    void record(const char* hook) { calls_.push_back(name_ + "." + hook); }
-
-    std::string name_;
-    ts::StepHook hooks_;
-    std::vector<std::string>& calls_;
-};
-
-constexpr ts::StepHook kAllHooks =
-    ts::StepHook::StepStart | ts::StepHook::BeforePhysicsSolve | ts::StepHook::NonlinearDone |
-    ts::StepHook::BeforeStepAccept | ts::StepHook::CandidateStage | ts::StepHook::CandidateReady |
-    ts::StepHook::CandidateDiscarded | ts::StepHook::CommitReady | ts::StepHook::Accepted |
-    ts::StepHook::Rejected | ts::StepHook::DtUpdated;
+constexpr ts::StepHook kAllHooks = svmp::FE::test::kAllStepHooks;
 
 using Calls = std::vector<std::string>;
 
