@@ -13573,7 +13573,8 @@ struct RunComponents {
 };
 
 /// The candidate-stage observation of a converged backward-Euler attempt
-/// on the live solution of @p history, as the time loop issues it.
+/// on the live solution of @p history, as the time loop issues it (also
+/// the conservative-phase fixture's candidate stage).
 ts::CandidateStageObservation backwardEulerObservation(
     const svmp::FE::systems::FESystem& system,
     const ts::TimeHistory& history,
@@ -15911,39 +15912,13 @@ protected:
     prepared.fixed_graph_bindings =
         captureConservativePhaseFixedGraphBindings(
             *sim_.fe_system, requests_, comm);
-    const auto& mesh = sim_.fe_system->meshAccess();
-    svmp::FE::timestepping::CandidateStageObservation observation;
-    observation.scheme =
-        svmp::FE::timestepping::SchemeKind::BackwardEuler;
-    observation.temporal_order = 1;
-    observation.step_index = history().stepIndex() + 1;
-    observation.attempt_index = 0;
-    observation.step_start_time = history().time();
-    observation.step_end_time = history().time() + history().dt();
-    observation.state_time = observation.step_end_time;
-    observation.rate_time = observation.step_end_time;
-    observation.dt = history().dt();
-    observation.mesh_revision =
-        svmp::FE::timestepping::CandidateStageMeshRevision{
-            .geometry_revision = mesh.geometryRevision(),
-            .topology_revision = mesh.topologyRevision(),
-            .ownership_revision = mesh.ownershipRevision(),
-            .numbering_revision = mesh.numberingRevision(),
-            .field_layout_revision = mesh.fieldLayoutRevision(),
-            .label_revision = mesh.labelRevision(),
-            .active_configuration_epoch =
-                mesh.activeConfigurationEpoch(),
-            .coordinate_configuration_key =
-                mesh.coordinateConfigurationKey(),
-        };
-    observation.state_vector = &history().u();
-    observation.rate_vector = &history().uDot();
     prepared.snapshot = buildConservativePhaseCandidateStageSnapshot(
         sim_,
         history(),
         requests_,
         prepared.fixed_graph_bindings,
-        observation,
+        energy_golden::backwardEulerObservation(
+            *sim_.fe_system, history(), history().stepIndex() + 1, 0),
         comm);
     return prepared;
   }
