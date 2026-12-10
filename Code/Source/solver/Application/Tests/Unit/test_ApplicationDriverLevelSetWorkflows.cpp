@@ -9760,6 +9760,304 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// The stage solution of an accepted contact stage, bit for bit.
+// - An endpoint stage (stage fraction 1) is (1 - 1) * previous + 1 * endpoint.
+//   It follows the endpoint it is handed (here an edited endpoint), and a -0
+//   there becomes +0 where the previous value is +0 or positive: it is not a
+//   copy of the endpoint.
+// - A first-order generalized-alpha stage at alpha_f (rho_inf = 0.5) is
+//   (1 - alpha_f) * previous + alpha_f * endpoint for every field, with the
+//   level-set and velocity slices then overwritten by the captured
+//   operator-stage values, -0 included.  The passive field keeps the
+//   interpolated bits; the reordered form previous + alpha_f * (endpoint -
+//   previous) differs from them in entries 3, 5, 6, 7 and 8.
+TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  constexpr int wall_marker = 17;
+  constexpr int interface_marker = 711;
+  auto mesh = makeWorkflowBiquadraticQuadMesh();
+  for (const auto face : mesh->local_mesh().boundary_faces()) {
+    mesh->local_mesh().set_boundary_label(face, wall_marker);
+  }
+  ASSERT_NE(svmp::MeshFields::field_data_as<svmp::real_t>(
+                mesh->local_mesh(),
+                svmp::MeshFields::attach_field(mesh->local_mesh(),
+                                               svmp::EntityKind::Vertex,
+                                               "phi",
+                                               svmp::FieldScalarType::Float64,
+                                               1)),
+            nullptr);
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4, /*order=*/2);
+  auto velocity_space =
+      std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "velocity", .space = velocity_space, .components = 2});
+  const auto passive = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "passive", .space = scalar_space, .components = 1});
+
+  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters
+      functional_parameters;
+  functional_parameters.active_side =
+      svmp::FE::geometry::CutIntegrationSide::Negative;
+  functional_parameters.surface_tension = svmp::FE::Real{0.8};
+  functional_parameters.young_wall_coefficients.push_back(
+      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceYoungWallCoefficient{
+          .boundary_marker = wall_marker,
+          .equilibrium_contact_angle_radians =
+              svmp::FE::Real{1.04719755119659774615421446109316763},
+      });
+  functional_parameters.dynamic_contact_coefficients.push_back(
+      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDynamicContactCoefficient{
+          .boundary_marker = wall_marker,
+          .equilibrium_contact_angle_radians =
+              svmp::FE::Real{1.04719755119659774615421446109316763},
+          .mobility = svmp::FE::Real{0.5},
+          .slip_length = svmp::FE::Real{0.2},
+          .dynamic_viscosity = svmp::FE::Real{0.4},
+      });
+  application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
+      *system,
+      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
+          .interface_marker = interface_marker,
+          .level_set_field = phi,
+          .velocity_field = velocity,
+          .geometry_domain_id = "contact_stage_bits",
+          .parameters = functional_parameters,
+          .owner_component =
+              "ApplicationDriverLevelSetWorkflows.ContactStageBits",
+      },
+      velocity_space.get(),
+      /*dimension=*/2);
+  svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
+  key.source = svmp::FE::interfaces::LevelSetInterfaceSource::fromField(phi);
+  key.domain_id = "contact_stage_bits";
+  key.isovalue = 0.0;
+  key.interface_marker = interface_marker;
+  key.boundary_marker = wall_marker;
+  system->registerGeneratedEmbeddedInterfaceMarker(
+      svmp::FE::interfaces::stableGeneratedInterfaceBoundaryIntersectionMarker(
+          key));
+  ASSERT_NO_THROW(system->setup({}));
+
+  const auto size = static_cast<std::size_t>(
+      system->dofHandler().getNumDofs());
+  const auto phi_coefficients = [&](svmp::FE::Real crossing) {
+    std::vector<svmp::FE::Real> values(mesh->n_vertices(), 0.0);
+    for (std::size_t vertex = 0u; vertex < mesh->n_vertices(); ++vertex) {
+      values[vertex] = svmp::FE::Real{2.0} *
+                       (workflowVertexPoint(*mesh, vertex)[0] - crossing);
+    }
+    return projectWorkflowVertexValues(
+        *system, phi, values, 1u, "ApplicationDriver contact-stage bits phi");
+  };
+  const auto make_state = [&](svmp::FE::Real crossing,
+                              const std::vector<svmp::FE::Real>& velocity_values,
+                              const std::vector<svmp::FE::Real>& passive_values) {
+    std::vector<svmp::FE::Real> state(size, 0.0);
+    writeWorkflowFieldSlice(*system, phi, phi_coefficients(crossing), state);
+    writeWorkflowFieldSlice(*system, velocity, velocity_values, state);
+    writeWorkflowFieldSlice(*system, passive, passive_values, state);
+    return state;
+  };
+  const auto velocity_count = static_cast<std::size_t>(
+      system->fieldDofHandler(velocity).getNumDofs());
+  const auto passive_count = static_cast<std::size_t>(
+      system->fieldDofHandler(passive).getNumDofs());
+  ASSERT_EQ(passive_count, 9u);
+  const std::vector<svmp::FE::Real> previous_passive{
+      0.75, -0.75, -0.75, -0.0, 0.0, 1.5, 2.25, -3.5, 10.0};
+  const std::vector<svmp::FE::Real> endpoint_passive{
+      -0.0, -0.0, 0.0, -0.0, -0.0, 0.3, 0.1, 7.0, -1.0 / 3.0};
+  const std::vector<svmp::FE::Real> uniform_velocity(
+      velocity_count, svmp::FE::Real{0.2});
+  auto endpoint_velocity = uniform_velocity;
+  endpoint_velocity[0] = -0.0;
+  endpoint_velocity[1] = -0.0;
+  const auto previous_solution =
+      make_state(0.30, uniform_velocity, previous_passive);
+  const auto edited_endpoint =
+      make_state(0.60, endpoint_velocity, endpoint_passive);
+  // The operator-stage state a first-order generalized-alpha attempt
+  // converged to: other level-set and velocity values, -0 included.
+  auto captured_velocity = uniform_velocity;
+  captured_velocity[0] = 0.35;
+  captured_velocity[1] = -0.0;
+  const auto operator_stage_solution = make_state(
+      0.40, captured_velocity, std::vector<svmp::FE::Real>(passive_count, 9.0));
+  const auto passive_offset = static_cast<std::size_t>(
+      system->fieldDofOffset(passive));
+  const auto velocity_offset = static_cast<std::size_t>(
+      system->fieldDofOffset(velocity));
+
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  auto params = parseWorkflowParametersXml(R"xml(
+<svMultiPhysicsFile>
+  <Add_equation type="fluid">
+    <Add_BC name="free_surface">
+      <Type>Free_surface</Type>
+      <Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name>
+      <Generated_interface_domain_id>contact_stage_bits</Generated_interface_domain_id>
+      <Interface_marker>711</Interface_marker>
+      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
+      <Active_domain>LevelSetNegative</Active_domain>
+    </Add_BC>
+  </Add_equation>
+</svMultiPhysicsFile>
+)xml");
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  ASSERT_NO_THROW((void)refreshActiveCutIntegrationContextFromSolution(
+      sim,
+      *params,
+      edited_endpoint,
+      lifecycle,
+      "application-driver-contact-stage-bits-endpoint"));
+  ActiveCutContextRefreshCache refresh_cache;
+  const auto active_cut_requests = activeCutVolumeRequests(*params);
+  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto previous_state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(previous_solution, comm);
+  const auto endpoint_state_revision =
+      collectiveLevelSetMaintenanceAlgebraicRevision(edited_endpoint, comm);
+  const auto bits = [](svmp::FE::Real value) {
+    return std::bit_cast<std::uint64_t>(value);
+  };
+
+  // Endpoint stage.
+  const auto endpoint_stage = buildAcceptedFreeSurfaceContactStageCandidate(
+      sim,
+      *params,
+      lifecycle,
+      refresh_cache,
+      active_cut_requests,
+      svmp::FE::Real{0.10},
+      svmp::FE::Real{1.0},
+      svmp::FE::Real{0.05},
+      previous_state_revision,
+      endpoint_state_revision,
+      previous_solution,
+      edited_endpoint,
+      nullptr);
+  ASSERT_EQ(endpoint_stage.stages.size(), 1u);
+  ASSERT_EQ(endpoint_stage.stage_solution.size(), size);
+  for (std::size_t i = 0u; i < size; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(bits(endpoint_stage.stage_solution[i]),
+              bits((svmp::FE::Real{1.0} - svmp::FE::Real{1.0}) *
+                       previous_solution[i] +
+                   svmp::FE::Real{1.0} * edited_endpoint[i]));
+  }
+  const std::vector<std::uint64_t> endpoint_passive_bits{
+      0x0000000000000000u, 0x8000000000000000u, 0x0000000000000000u,
+      0x8000000000000000u, 0x0000000000000000u, 0x3fd3333333333333u,
+      0x3fb999999999999au, 0x401c000000000000u, 0xbfd5555555555555u};
+  for (std::size_t i = 0u; i < passive_count; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(bits(endpoint_stage.stage_solution[passive_offset + i]),
+              endpoint_passive_bits[i]);
+  }
+  EXPECT_EQ(bits(endpoint_stage.stage_solution[velocity_offset]), 0u);
+  EXPECT_EQ(bits(endpoint_stage.stage_solution[velocity_offset + 1u]), 0u);
+
+  // First-order generalized-alpha stage of the step from 0.05 to 0.10.
+  const svmp::Physics::formulations::navier_stokes::free_surface::
+      FreeSurfaceFirstOrderGeneralizedAlphaProvenance provenance{
+          .alpha_m = std::bit_cast<svmp::FE::Real>(0x3feaaaaaaaaaaaabu),
+          .alpha_f = std::bit_cast<svmp::FE::Real>(0x3fe5555555555555u),
+          .gamma = std::bit_cast<svmp::FE::Real>(0x3fe5555555555557u),
+          .dt = svmp::FE::Real{0.05},
+      };
+  auto factory = svmp::FE::backends::BackendFactory::create(
+      svmp::FE::backends::BackendKind::FSILS);
+  ASSERT_NE(factory, nullptr);
+  auto operator_stage_history = svmp::FE::timestepping::TimeHistory::allocate(
+      *factory,
+      sim.fe_system->dofHandler().getNumDofs(),
+      /*history_depth=*/2,
+      /*allocate_second_order_state=*/false);
+  scatterFeOrderedSolution(operator_stage_history.u(), operator_stage_solution);
+  const auto declarations =
+      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(
+          *sim.fe_system)
+          .functionalDeclarations();
+  const auto& live_mesh = sim.fe_system->meshAccess();
+  DynamicContactFirstOrderGeneralizedAlphaObservation observation{
+      .step_index = 2,
+      .attempt_index = 0,
+      .step_start_time = svmp::FE::Real{0.05},
+      .step_end_time = svmp::FE::Real{0.10},
+      .state_time = svmp::FE::Real{0.05} + provenance.alpha_f * svmp::FE::Real{0.05},
+      .rate_time = svmp::FE::Real{0.05} + provenance.alpha_m * svmp::FE::Real{0.05},
+      .mesh_revision = {
+          .geometry_revision = live_mesh.geometryRevision(),
+          .topology_revision = live_mesh.topologyRevision(),
+          .ownership_revision = live_mesh.ownershipRevision(),
+          .numbering_revision = live_mesh.numberingRevision(),
+          .field_layout_revision = live_mesh.fieldLayoutRevision(),
+          .label_revision = live_mesh.labelRevision(),
+          .active_configuration_epoch = live_mesh.activeConfigurationEpoch(),
+          .coordinate_configuration_key = live_mesh.coordinateConfigurationKey(),
+      },
+      .contact_wall_boundary_fingerprint =
+          dynamicContactWallBoundaryFingerprint(live_mesh, declarations),
+      .provenance = provenance,
+  };
+  observation.operator_stage_state = captureDynamicContactOperatorStageState(
+      *sim.fe_system, declarations, operator_stage_history.u(), comm);
+  const auto generalized_alpha_stage = buildAcceptedFreeSurfaceContactStageCandidate(
+      sim,
+      *params,
+      lifecycle,
+      refresh_cache,
+      active_cut_requests,
+      observation.state_time,
+      provenance.alpha_f,
+      svmp::FE::Real{0.05},
+      previous_state_revision,
+      endpoint_state_revision,
+      previous_solution,
+      edited_endpoint,
+      nullptr,
+      provenance,
+      &observation);
+  ASSERT_EQ(generalized_alpha_stage.stages.size(), 1u);
+  ASSERT_EQ(generalized_alpha_stage.stage_solution.size(), size);
+  const auto theta = provenance.alpha_f;
+  for (std::size_t i = 0u; i < size; ++i) {
+    SCOPED_TRACE(i);
+    const bool captured =
+        i < passive_offset || i >= passive_offset + passive_count;
+    EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[i]),
+              captured ? bits(operator_stage_solution[i])
+                       : bits((svmp::FE::Real{1.0} - theta) *
+                                  previous_solution[i] +
+                              theta * edited_endpoint[i]));
+  }
+  const std::vector<std::uint64_t> stage_passive_bits{
+      0x3fd0000000000000u, 0xbfd0000000000000u, 0xbfd0000000000000u,
+      0x8000000000000000u, 0x0000000000000000u, 0x3fe6666666666666u,
+      0x3fea222222222223u, 0x400bfffffffffffeu, 0x4008e38e38e38e3au};
+  for (std::size_t i = 0u; i < passive_count; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[passive_offset + i]),
+              stage_passive_bits[i]);
+  }
+  EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[velocity_offset]),
+            bits(svmp::FE::Real{0.35}));
+  EXPECT_EQ(bits(generalized_alpha_stage.stage_solution[velocity_offset + 1u]),
+            0x8000000000000000u);
+#endif
+}
+
 // Decision D4: an accepted wall-contact constraint is the identity of the
 // accepted contact cell, with no angle or physical frame.  It fails closed
 // on incomplete or stale provenance. A cell may meet two marked walls.
