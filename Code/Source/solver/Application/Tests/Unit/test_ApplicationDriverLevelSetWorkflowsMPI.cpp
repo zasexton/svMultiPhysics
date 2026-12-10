@@ -70,6 +70,7 @@
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 #include "../Support/DeclaredFreeSurfaceFunctionals.h"
+#include "../Support/TwoFluidConstantStateDeck.h"
 
 // The known set of the level-set velocity extension is an FE service
 // (FE/LevelSet/Extension/LevelSetVelocityExtensionSeed.h).
@@ -6098,6 +6099,106 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       lines != expected,
       feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
       << "a rank printed lines other than its golden";
+}
+
+// The records of a two-fluid run at two ranks, as the driver prints them:
+// rank 0 prints the momentum reconciliation (map entry R1.180, a root-only
+// record) and the accepted interface record (R1.9, which the record store
+// prints on rank 0 of the system's communicator), with the console line
+// after them at the 17 digits the candidate gate's records leave; rank 1
+// prints neither.  The serial run is
+// OpenVesselExamples.TwoFluidRunPrintsItsReconciliationAndInterfaceRecords.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     TwoFluidRunPrintsItsRecordsOnTheRootOnly)
+{
+#if !FE_HAS_FSILS
+  GTEST_SKIP() << "The two-fluid deck uses FSILS";
+#else
+  int rank = 0;
+  int size = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    GTEST_SKIP() << "This record-scope run requires two ranks.";
+  }
+  if (svmp::FE::rank_log::oopTraceEnabled()) {
+    GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
+  }
+  namespace deck = application_test::two_fluid_constant_state;
+  const auto records = deck::recordLines(deck::runDeck());
+  std::vector<std::string> expected;
+  if (rank == 0) {
+    expected = {
+        "[INFO] TwoFluidAcceptedStage: momentum reconciliation "
+        "diagnostic=two_fluid_momentum_reconciliation marker=71 raw_snapshot=634360546206968320 "
+        "corrected_snapshot=634360546206968320 raw_algebraic_revision=9103690219105555619 "
+        "corrected_algebraic_revision=9103690219105555619 tolerance=1e-10 negative_delta_norm=0 "
+        "negative_momentum_scale=0 negative_allowed_delta=0 positive_delta_norm=0 "
+        "positive_momentum_scale=0 positive_allowed_delta=0 velocity_update_applied=false "
+        "status=satisfied",
+        "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
+        "diagnostic=two_fluid_interface_history semantics=operator_stage scheme='BackwardEuler' "
+        "accepted_step=1 attempt=0 state_time=0.01 interface_marker=71 "
+        "snapshot_revision=634360546206968320 transient_penalty_effective_dt=0.01 "
+        "interface_quadrature_points=16 interface_measure=0.9999999999999998 "
+        "interface_normal_integral_0=0.9999999999999998 interface_normal_integral_1=0 "
+        "interface_normal_integral_2=0 velocity_jump_sq=0 velocity_jump_normal_sq=0 "
+        "velocity_jump_tangential_sq=0 negative_normal_flux=0 positive_normal_flux=0 normal_flux_jump=0 "
+        "negative_mass_flux=0 positive_mass_flux=0 mean_pressure_jump=0 pressure_jump_sq=0 "
+        "pressure_jump_integral=0 traction_jump_sq=0 traction_jump_normal_integral=0 "
+        "negative_traction_integral_0=0 negative_traction_integral_1=0 negative_traction_integral_2=0 "
+        "positive_traction_integral_0=0 positive_traction_integral_1=0 positive_traction_integral_2=0 "
+        "traction_jump_integral_0=0 traction_jump_integral_1=0 traction_jump_integral_2=0 "
+        "viscous_traction_jump_sq=0 negative_viscous_traction_integral_0=0 "
+        "negative_viscous_traction_integral_1=0 negative_viscous_traction_integral_2=0 "
+        "positive_viscous_traction_integral_0=0 positive_viscous_traction_integral_1=0 "
+        "positive_viscous_traction_integral_2=0 viscous_traction_jump_integral_0=0 "
+        "viscous_traction_jump_integral_1=0 viscous_traction_jump_integral_2=0 surface_energy_work=0 "
+        "nitsche_consistency_work=0 nitsche_adjoint_work=0 nitsche_penalty_work=0 "
+        "negative_phase_quadrature_points=84 negative_density=10000 negative_volume=0.6100000000000001 "
+        "negative_mass=6100.000000000001 negative_momentum_0=0 negative_momentum_1=0 "
+        "negative_momentum_2=0 negative_mean_velocity_0=0 negative_mean_velocity_1=0 "
+        "negative_mean_velocity_2=0 negative_maximum_quadrature_speed=0 negative_kinetic_energy=0 "
+        "negative_pressure_integral=0 negative_mean_pressure=0 negative_pressure_squared_integral=0 "
+        "negative_pressure_gradient_integral_0=0 negative_pressure_gradient_integral_1=0 "
+        "negative_pressure_gradient_integral_2=0 negative_body_force_density_integral_0=0 "
+        "negative_body_force_density_integral_1=0 negative_body_force_density_integral_2=0 "
+        "negative_hydrostatic_residual_integral_0=0 negative_hydrostatic_residual_integral_1=0 "
+        "negative_hydrostatic_residual_integral_2=0 negative_hydrostatic_residual_sq=0 "
+        "positive_phase_quadrature_points=60 positive_density=1 positive_volume=0.3900000000000001 "
+        "positive_mass=0.3900000000000001 positive_momentum_0=0 positive_momentum_1=0 "
+        "positive_momentum_2=0 positive_mean_velocity_0=0 positive_mean_velocity_1=0 "
+        "positive_mean_velocity_2=0 positive_maximum_quadrature_speed=0 positive_kinetic_energy=0 "
+        "positive_pressure_integral=0 positive_mean_pressure=0 positive_pressure_squared_integral=0 "
+        "positive_pressure_gradient_integral_0=0 positive_pressure_gradient_integral_1=0 "
+        "positive_pressure_gradient_integral_2=0 positive_body_force_density_integral_0=0 "
+        "positive_body_force_density_integral_1=0 positive_body_force_density_integral_2=0 "
+        "positive_hydrostatic_residual_integral_0=0 positive_hydrostatic_residual_integral_1=0 "
+        "positive_hydrostatic_residual_integral_2=0 positive_hydrostatic_residual_sq=0 "
+        "prescribed_pressure_jump_applicable=false prescribed_viscous_traction_jump_applicable=false "
+        "prescribed_stress_jump_residual_applicable=false momentum_reconciliation_applicable=true "
+        "corrected_snapshot_revision=634360546206968320 raw_algebraic_revision=9103690219105555619 "
+        "corrected_algebraic_revision=9103690219105555619 momentum_relative_tolerance=1e-10 "
+        "velocity_update_applied=false negative_momentum_delta_norm=0 negative_allowed_momentum_delta=0 "
+        "positive_momentum_delta_norm=0 positive_allowed_momentum_delta=0 "
+        "momentum_reconciliation_satisfied=true accepted_stage_numerics_applicable=true "
+        "nonlinear_converged=true nonlinear_iterations=0 nonlinear_initial_residual_norm=0 "
+        "nonlinear_final_residual_norm=0 nonlinear_reason='converged' linear_converged=true "
+        "linear_iterations=0 linear_relative_residual=0 "
+        "linear_reason='not_required_exact_entry_convergence' blockschur_outer_iterations=0 "
+        "negative_velocity_aggregate_dofs=10 negative_pressure_aggregate_dofs=5 "
+        "positive_velocity_aggregate_dofs=10 positive_pressure_aggregate_dofs=5 "
+        "pressure_stabilization_work=unavailable phase_iteration_scope=shared_coupled_solve",
+        "[svMultiPhysics::Application] TimeLoop: step_accepted step=1 time=1.00000000000000002e-02 "
+        "dt=1.00000000000000002e-02",
+    };
+  }
+  EXPECT_EQ(records, expected) << "rank " << rank;
+  EXPECT_FALSE(svmp::FE::systems::collectiveAnyTrue(
+      records != expected,
+      feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
+      << "a rank printed records other than its golden";
+#endif
 }
 
 TEST(ApplicationDriverLevelSetWorkflowsMPI,
