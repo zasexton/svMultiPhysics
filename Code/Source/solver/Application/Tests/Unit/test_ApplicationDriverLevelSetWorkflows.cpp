@@ -15,6 +15,7 @@
 #include "../../Core/ApplicationDriver.cpp"
 
 #include "../Support/FreeSurfaceLifecycleReferenceCapture.h"
+#include "FE/Tests/Support/CapturedLogLines.h"
 
 #include "FE/Assembly/AssemblyContext.h"
 #include "FE/Assembly/GlobalSystemView.h"
@@ -10134,6 +10135,525 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
             bits(svmp::FE::Real{0.35}));
   EXPECT_EQ(bits(unit_stage.stage_solution[velocity_offset + 1u]),
             0x8000000000000000u);
+#endif
+}
+
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+namespace {
+
+/// The accepted-functional recorder on one interface of the biquadratic
+/// quadrilateral (the fixture of
+/// AcceptedFunctionalUsesAuthoritativeSnapshotAndRecordsGlobalState with
+/// the active-volume energy as its only optional channel): the accepted
+/// state has velocity (2, -1), the previous state (1, 0), and the cut
+/// context is refreshed at the accepted state.
+struct RecorderGoldenFixture {
+  std::shared_ptr<svmp::Mesh> mesh{makeWorkflowBiquadraticQuadMesh()};
+  application::core::SimulationComponents sim;
+  std::unique_ptr<Parameters> params;
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  std::vector<svmp::FE::Real> solution;
+  std::vector<svmp::FE::Real> previous_solution;
+  std::uint64_t state_revision{0};
+
+  RecorderGoldenFixture()
+  {
+    constexpr int interface_marker = 707;
+    (void)svmp::MeshFields::attach_field(
+        mesh->local_mesh(), svmp::EntityKind::Vertex, "phi",
+        svmp::FieldScalarType::Float64, 1);
+    auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+        svmp::FE::ElementType::Quad4, /*order=*/2);
+    auto velocity_space =
+        std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+    auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+    const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+        .name = "phi", .space = scalar_space, .components = 1});
+    const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+        .name = "Velocity", .space = velocity_space, .components = 2});
+    svmp::Physics::formulations::navier_stokes::free_surface::
+        FreeSurfaceDiscreteFunctionalParameters parameters;
+    parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
+    parameters.surface_tension = svmp::FE::Real{0.65};
+    application_test::declared_free_surface_functionals::
+        declareFreeSurfaceFunctionalWithForms(
+            *system,
+            svmp::Physics::formulations::navier_stokes::free_surface::
+                FreeSurfaceDiscreteFunctionalDeclaration{
+                    .interface_marker = interface_marker,
+                    .level_set_field = phi,
+                    .velocity_field = velocity,
+                    .geometry_domain_id = "functional_interface",
+                    .parameters = parameters,
+                    .active_volume_energy_parameters =
+                        svmp::Physics::formulations::navier_stokes::
+                            free_surface::FreeSurfaceActiveVolumeEnergyParameters{
+                                .active_side = svmp::FE::geometry::
+                                    CutIntegrationSide::Negative,
+                                .density = svmp::FE::Real{2.0},
+                                .gravitational_acceleration =
+                                    {{0.0, -1.0, 0.0}},
+                            },
+                    .owner_component =
+                        "ApplicationDriverLevelSetWorkflows.RecorderGolden",
+                },
+            velocity_space.get(),
+            /*dimension=*/2);
+    system->setup({});
+    std::vector<svmp::FE::Real> phi_values(mesh->n_vertices(), 0.0);
+    std::vector<svmp::FE::Real> velocity_values(mesh->n_vertices() * 2u, 0.0);
+    std::vector<svmp::FE::Real> previous_velocity_values(
+        mesh->n_vertices() * 2u, 0.0);
+    for (std::size_t vertex = 0; vertex < mesh->n_vertices(); ++vertex) {
+      phi_values[vertex] = workflowPhi(*mesh, vertex);
+      velocity_values[2u * vertex] = 2.0;
+      velocity_values[2u * vertex + 1u] = -1.0;
+      previous_velocity_values[2u * vertex] = 1.0;
+    }
+    solution.assign(
+        static_cast<std::size_t>(system->dofHandler().getNumDofs()), 0.0);
+    writeWorkflowFieldSlice(
+        *system, phi,
+        projectWorkflowVertexValues(*system, phi, phi_values, 1u,
+                                    "recorder golden phi"),
+        solution);
+    previous_solution = solution;
+    writeWorkflowFieldSlice(
+        *system, velocity,
+        projectWorkflowVertexValues(*system, velocity, velocity_values, 2u,
+                                    "recorder golden velocity"),
+        solution);
+    writeWorkflowFieldSlice(
+        *system, velocity,
+        projectWorkflowVertexValues(*system, velocity,
+                                    previous_velocity_values, 2u,
+                                    "recorder golden previous velocity"),
+        previous_solution);
+    sim.primary_mesh = mesh;
+    sim.fe_system = std::move(system);
+    params = parseWorkflowParametersXml(R"xml(
+<svMultiPhysicsFile>
+  <Add_equation type="fluid">
+    <Add_BC name="free_surface">
+      <Type>Free_surface</Type>
+      <Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name>
+      <Generated_interface_domain_id>functional_interface</Generated_interface_domain_id>
+      <Interface_marker>707</Interface_marker>
+      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
+      <Active_domain>LevelSetNegative</Active_domain>
+    </Add_BC>
+  </Add_equation>
+</svMultiPhysicsFile>
+)xml");
+    (void)refreshActiveCutIntegrationContextFromSolution(
+        sim, *params,
+        std::span<const svmp::FE::Real>(solution.data(), solution.size()),
+        lifecycle, "recorder-golden");
+    state_revision = collectiveLevelSetMaintenanceAlgebraicRevision(
+        solution, activeFESystemCommunicator(*sim.fe_system));
+  }
+};
+
+} // namespace
+#endif
+
+// Byte goldens of map entries R2.113 (backward-Euler kinetic work binding,
+// printed by the root) and R2.12 (declared functional absolute masses), with
+// the R2.6 history lines they interleave with, whole lines as the recorder
+// prints them (F0.4).  The recorder prints the binding record first, then the
+// history (R2.6), then the absolute masses (R2.12).
+// - A zero-duration baseline whose velocity endpoints differ: the binding
+//   record prints, then the history refuses the step (a discarded attempt):
+//   no R2.6 or R2.12 line follows.
+// - Step 1 has no previously accepted endpoint, step 2 a previous velocity
+//   that is not the recorded endpoint: both print the binding record.
+// - Step 3 binds: no binding record.  Its replay prints the absolute masses
+//   again, but no history line and no binding record.
+// - Step 4 has no kinetic work (no backward-Euler keys); step 5's previous
+//   endpoint therefore has none, and the binding record says so.
+// The interface has no wall, so R2.12 has no child line.  The console line
+// after the records keeps the precision set before them.
+TEST(ApplicationDriverLevelSetWorkflows,
+     AcceptedFunctionalRecorderRecordsKeepTheirBytes)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  RecorderGoldenFixture fixture;
+  const std::span<const svmp::FE::Real> accepted(fixture.solution.data(),
+                                                 fixture.solution.size());
+  const std::span<const svmp::FE::Real> previous(
+      fixture.previous_solution.data(), fixture.previous_solution.size());
+  const auto record = [&](std::uint64_t step, svmp::FE::Real time,
+                          svmp::FE::Real dt,
+                          std::span<const svmp::FE::Real> kinetic_previous) {
+    (void)recordAcceptedFunctionals(
+        fixture.sim, step, time, dt, fixture.state_revision,
+        fixture.state_revision, {}, accepted, kinetic_previous);
+  };
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+    EXPECT_ANY_THROW(record(0u, 0.0, 0.0, previous));
+    ASSERT_NO_THROW(record(1u, 0.05, 0.05, previous));
+    ASSERT_NO_THROW(record(2u, 0.1, 0.05, previous));
+    ASSERT_NO_THROW(record(3u, 0.15, 0.05, accepted));
+    ASSERT_NO_THROW(record(3u, 0.15, 0.05, accepted));
+    ASSERT_NO_THROW(record(4u, 0.2, 0.05, {}));
+    ASSERT_NO_THROW(record(5u, 0.25, 0.05, accepted));
+  });
+  EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::
+                functionalRecords(*fixture.sim.fe_system)
+                    .acceptedFunctionalHistory()
+                    .size(),
+            5u);
+  const std::vector<std::string> expected{
+      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=0 "
+          "reason=zero_duration_baseline_with_distinct_velocity_endpoints action=record_unbound_and_continue",
+      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+          "reason=no_previously_accepted_endpoint action=record_unbound_and_continue",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=1 accepted_time=0.05 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=9137140031915180080 state_revision=9137140031915180080 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=unselected "
+          "capillary_balance_qualification=unselected geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
+          "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
+          "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
+          "backward_euler_previous_velocity_revision=1346415707148826007 "
+          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
+          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
+          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
+          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=1 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=0.25 "
+          "time_discretization_loss=0.5",
+      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=2 "
+          "reason=previous_velocity_differs_from_recorded_endpoint action=record_unbound_and_continue",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=2 accepted_time=0.1 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=9137140031915180080 state_revision=9137140031915180080 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=unselected "
+          "capillary_balance_qualification=unselected geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
+          "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
+          "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
+          "backward_euler_previous_velocity_revision=1346415707148826007 "
+          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
+          "backward_euler_kinetic_before_on_endpoint_domain=0.25 backward_euler_kinetic_after=1.25 "
+          "backward_euler_kinetic_change_on_endpoint_domain=1 backward_euler_step_integrated_inertia_work=1.5 "
+          "backward_euler_time_discretization_loss=0.5 backward_euler_kinetic_identity_residual=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=2 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=0.25 "
+          "time_discretization_loss=0.5",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=3 accepted_time=0.15 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=9137140031915180080 state_revision=9137140031915180080 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=unselected "
+          "capillary_balance_qualification=unselected geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
+          "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
+          "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
+          "backward_euler_previous_velocity_revision=5546723351392402615 "
+          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
+          "backward_euler_kinetic_before_on_endpoint_domain=1.25 backward_euler_kinetic_after=1.25 "
+          "backward_euler_kinetic_change_on_endpoint_domain=0 backward_euler_step_integrated_inertia_work=0 "
+          "backward_euler_time_discretization_loss=0 backward_euler_kinetic_identity_residual=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=3 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=1.25 "
+          "time_discretization_loss=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=3 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=1.25 "
+          "time_discretization_loss=0",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=4 accepted_time=0.2 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=9137140031915180080 state_revision=9137140031915180080 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=unselected "
+          "capillary_balance_qualification=unselected geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
+          "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
+          "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=4 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5",
+      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=5 "
+          "reason=previous_endpoint_without_kinetic_work action=record_unbound_and_continue",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=5 accepted_time=0.25 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=9137140031915180080 state_revision=9137140031915180080 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=707 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=unselected "
+          "capillary_balance_qualification=unselected geometry_source_id='field:0' "
+          "geometry_domain_id='functional_interface' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=15071409561667923068 cut_topology_revision=4585104538675855035 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.65 volume_multiplier=0 "
+          "liquid_volume=0.25 liquid_gas_area=1 wetted_wall_area=0 contact_measure=0 "
+          "liquid_gas_surface_energy=0.65 young_wall_energy=0 volume_constraint_potential=0 "
+          "total_potential=0.65 wall_count=0 owner='ApplicationDriverLevelSetWorkflows.RecorderGolden' "
+          "active_volume_qpoints=6 active_volume_liquid_measure=0.25 kinetic_energy=1.25 "
+          "gravitational_energy=0.25 gravitational_potential_power=-0.5 active_volume_total_energy=1.5 "
+          "backward_euler_previous_velocity_revision=5546723351392402615 "
+          "backward_euler_endpoint_velocity_revision=5546723351392402615 "
+          "backward_euler_kinetic_before_on_endpoint_domain=1.25 backward_euler_kinetic_after=1.25 "
+          "backward_euler_kinetic_change_on_endpoint_domain=0 backward_euler_step_integrated_inertia_work=0 "
+          "backward_euler_time_discretization_loss=0 backward_euler_kinetic_identity_residual=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=5 interface_marker=707 liquid_volume=0.25 "
+          "liquid_gas_area=1 liquid_gas_surface_energy=0.65 kinetic_energy=1.25 gravitational_energy=0.25 "
+          "gravitational_potential_power=0.5 kinetic_energy_before_on_endpoint_domain=1.25 "
+          "time_discretization_loss=0",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(lines, expected);
+#endif
+}
+
+// Byte golden of map entry R2.12 with walls (F0.4): an interface with one
+// Young wall that is also a Ren-E contact wall, recorded with its endpoint
+// contact stage.  The interface quantities print on the record line, the
+// wall's on one child line (functional_absolute_mass_wall) that also carries
+// the wall functional the contact stage evaluated.  The R2.6 history line
+// before it has its wall and contact-stage child lines.
+TEST(ApplicationDriverLevelSetWorkflows,
+     AbsoluteMassRecordPrintsOneChildLinePerWall)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  constexpr int wall_marker = 17;
+  constexpr int interface_marker = 705;
+  auto mesh = makeWorkflowBiquadraticQuadMesh();
+  for (const auto face : mesh->local_mesh().boundary_faces()) {
+    mesh->local_mesh().set_boundary_label(face, wall_marker);
+  }
+  (void)svmp::MeshFields::attach_field(
+      mesh->local_mesh(), svmp::EntityKind::Vertex, "phi",
+      svmp::FieldScalarType::Float64, 1);
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4, /*order=*/2);
+  auto velocity_space =
+      std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "velocity", .space = velocity_space, .components = 2});
+  svmp::Physics::formulations::navier_stokes::free_surface::
+      FreeSurfaceDiscreteFunctionalParameters parameters;
+  parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
+  parameters.surface_tension = svmp::FE::Real{0.8};
+  constexpr svmp::FE::Real angle = 1.04719755119659774615421446109316763;
+  parameters.young_wall_coefficients.push_back(
+      {.boundary_marker = wall_marker,
+       .equilibrium_contact_angle_radians = angle});
+  parameters.dynamic_contact_coefficients.push_back(
+      {.boundary_marker = wall_marker,
+       .equilibrium_contact_angle_radians = angle,
+       .mobility = 0.5,
+       .slip_length = 0.2,
+       .dynamic_viscosity = 0.4});
+  application_test::declared_free_surface_functionals::
+      declareFreeSurfaceFunctionalWithForms(
+          *system,
+          svmp::Physics::formulations::navier_stokes::free_surface::
+              FreeSurfaceDiscreteFunctionalDeclaration{
+                  .interface_marker = interface_marker,
+                  .level_set_field = phi,
+                  .velocity_field = velocity,
+                  .geometry_domain_id = "golden_contact",
+                  .parameters = parameters,
+                  .owner_component =
+                      "ApplicationDriverLevelSetWorkflows.MassGolden",
+              },
+          velocity_space.get(),
+          /*dimension=*/2);
+  using svmp::FE::forms::FormExpr;
+  const auto stage_velocity =
+      FormExpr::discreteField(velocity, *velocity_space, "u");
+  const auto wall_normal = FormExpr::boundaryNormal();
+  const auto slip =
+      stage_velocity - inner(stage_velocity, wall_normal) * wall_normal;
+  svmp::FE::systems::declareWallFunctionalForm(
+      *system,
+      {.prefix = "free_surface." + std::to_string(interface_marker) + ".",
+       .quantity = "wall_slip_dissipation",
+       .kind = svmp::FE::systems::FunctionalKind::DissipationRate,
+       .measure = svmp::FE::systems::WallMeasure::ActiveBoundarySubset,
+       .integrand = 2.0 * inner(slip, slip),
+       .owner = "mass-golden"});
+  svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
+  key.source = svmp::FE::interfaces::LevelSetInterfaceSource::fromField(phi);
+  key.domain_id = "golden_contact";
+  key.isovalue = 0.0;
+  key.interface_marker = interface_marker;
+  key.boundary_marker = wall_marker;
+  system->registerGeneratedEmbeddedInterfaceMarker(
+      svmp::FE::interfaces::stableGeneratedInterfaceBoundaryIntersectionMarker(
+          key));
+  ASSERT_NO_THROW(system->setup({}));
+
+  std::vector<svmp::FE::Real> phi_values(mesh->n_vertices(), 0.0);
+  for (std::size_t vertex = 0; vertex < mesh->n_vertices(); ++vertex) {
+    phi_values[vertex] =
+        2.0 * (workflowVertexPoint(*mesh, vertex)[0] - 0.6);
+  }
+  std::vector<svmp::FE::Real> solution(
+      static_cast<std::size_t>(system->dofHandler().getNumDofs()), 0.0);
+  writeWorkflowFieldSlice(
+      *system, phi,
+      projectWorkflowVertexValues(*system, phi, phi_values, 1u,
+                                  "mass golden phi"),
+      solution);
+  writeWorkflowFieldSlice(
+      *system, velocity,
+      std::vector<svmp::FE::Real>(
+          static_cast<std::size_t>(
+              system->fieldDofHandler(velocity).getNumDofs()),
+          0.2),
+      solution);
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  auto params = parseWorkflowParametersXml(R"xml(
+<svMultiPhysicsFile>
+  <Add_equation type="fluid">
+    <Add_BC name="free_surface">
+      <Type>Free_surface</Type>
+      <Implementation>UnfittedLevelSet</Implementation>
+      <Level_set_field_name>phi</Level_set_field_name>
+      <Generated_interface_domain_id>golden_contact</Generated_interface_domain_id>
+      <Interface_marker>705</Interface_marker>
+      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
+      <Active_domain>LevelSetNegative</Active_domain>
+    </Add_BC>
+  </Add_equation>
+</svMultiPhysicsFile>
+)xml");
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  ASSERT_NO_THROW((void)refreshActiveCutIntegrationContextFromSolution(
+      sim, *params,
+      std::span<const svmp::FE::Real>(solution.data(), solution.size()),
+      lifecycle, "mass-golden"));
+  const auto revision = collectiveLevelSetMaintenanceAlgebraicRevision(
+      solution, activeFESystemCommunicator(*sim.fe_system));
+  const auto stages = evaluateAcceptedFreeSurfaceContactStages(
+      *sim.fe_system,
+      svmp::Physics::formulations::navier_stokes::free_surface::
+          functionalRecords(*sim.fe_system)
+              .functionalDeclarations(),
+      0.10, 1.0, 0.05, revision, revision, solution);
+  ASSERT_EQ(stages.size(), 1u);
+  ASSERT_FALSE(stages.front().declared_functional_masses.empty());
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+    ASSERT_NO_THROW((void)recordAcceptedFunctionals(
+        sim, 2u, 0.10, 0.05, revision, revision, stages,
+        std::span<const svmp::FE::Real>(solution.data(), solution.size())));
+  });
+  const std::vector<std::string> expected{
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_discrete_functional_history accepted_step=2 accepted_time=0.1 dt=0.05 "
+          "pre_maintenance_endpoint_state_revision=10040642133661320134 state_revision=10040642133661320134 "
+          "extension_map_revision_available=false extension_map_revision=0 interface_marker=705 "
+          "level_set_field=0 velocity_field=1 capillary_balance_method=unselected "
+          "capillary_balance_qualification=unselected geometry_source_id='field:0' "
+          "geometry_domain_id='golden_contact' geometry_isovalue=0 source_layout_revision=2 "
+          "source_value_revision=1 mesh_geometry_revision=2 mesh_topology_revision=4 ownership_revision=0 "
+          "numbering_revision=4 quadrature_policy_key=2272921290413692836 "
+          "snapshot_revision=17309284726146578467 cut_topology_revision=15627286547855957825 "
+          "geometry_pruning_occurred=false liquid_side=Negative surface_tension=0.8 volume_multiplier=0 "
+          "liquid_volume=0.6 liquid_gas_area=0.9999999999999998 wetted_wall_area=2.2 contact_measure=2 "
+          "liquid_gas_surface_energy=0.7999999999999998 young_wall_energy=-0.8799999999999998 "
+          "volume_constraint_potential=0 total_potential=-0.07999999999999996 wall_count=1 "
+          "owner='ApplicationDriverLevelSetWorkflows.MassGolden' contact_stage_time=0.1 "
+          "contact_stage_alpha_f=1 contact_stage_previous_state_revision=10040642133661320134 "
+          "contact_stage_endpoint_state_revision=10040642133661320134 "
+          "contact_stage_state_revision=4767077275581834926 "
+          "contact_stage_snapshot_revision=17309284726146578467 contact_stage_source_value_revision=1 "
+          "contact_stage_measure=2 contact_stage_wetted_wall_measure=2.2 "
+          "contact_stage_line_friction_dissipation=0.16000000000000003 "
+          "contact_stage_wall_slip_dissipation=0.17600000000000005 "
+          "contact_stage_total_dissipation=0.3360000000000001 contact_stage_generalized_alpha=none",
+      "[INFO] FunctionalRecords: accepted free-surface functionals diagnostic=free_surface_wall_history "
+          "accepted_step=2 interface_marker=705 wall_marker=17 "
+          "wall_equilibrium_contact_angle_radians=1.0471975511965979 wall_wetted_area=2.2 "
+          "wall_contact_measure=2 wall_young_energy=-0.8799999999999998",
+      "[INFO] FunctionalRecords: accepted free-surface functionals "
+          "diagnostic=free_surface_contact_stage_wall_history accepted_step=2 interface_marker=705 "
+          "contact_wall_marker=17 contact_law=DynamicRenE contact_equilibrium_angle_radians=1.0471975511965979 "
+          "contact_mobility=0.5 contact_slip_length=0.2 contact_dynamic_viscosity=0.4 contact_qpoints=2 "
+          "contact_advancing_qpoints=2 contact_receding_qpoints=0 contact_stationary_qpoints=0 "
+          "contact_measure=2 contact_motion=Advancing contact_line_friction_dissipation=0.16000000000000003 "
+          "contact_speed_squared_integral=0.08000000000000002 contact_wetted_wall_qpoints=6 "
+          "contact_wetted_wall_measure=2.2 contact_wall_slip_speed_integral=0.44 "
+          "contact_wall_slip_speed_squared_integral=0.08800000000000001 "
+          "contact_wall_slip_dissipation=0.17600000000000005 contact_geometric_kinematics_available=false "
+          "contact_mean_dynamic_angle_radians=1.5707963267948966 contact_mean_dynamic_cosine=0 "
+          "contact_mean_speed=0.2 contact_mean_constitutive_residual=1.1102230246251565e-16 "
+          "contact_mean_absolute_constitutive_residual=1.1102230246251565e-16 "
+          "contact_mean_wall_slip_speed=0.19999999999999998 contact_mean_position_0=0.6 "
+          "contact_mean_wall_normal_0=0 contact_mean_footprint_direction_0=1 "
+          "contact_mean_contact_line_tangent_0=0 contact_mean_wall_tangential_velocity_0=0.10909090909090909 "
+          "contact_mean_position_1=0.5 contact_mean_wall_normal_1=0 contact_mean_footprint_direction_1=0 "
+          "contact_mean_contact_line_tangent_1=0 contact_mean_wall_tangential_velocity_1=0.09090909090909091 "
+          "contact_mean_position_2=0 contact_mean_wall_normal_2=0 contact_mean_footprint_direction_2=0 "
+          "contact_mean_contact_line_tangent_2=0 contact_mean_wall_tangential_velocity_2=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass accepted_step=2 interface_marker=705 liquid_volume=0.6 "
+          "liquid_gas_area=0.9999999999999998 liquid_gas_surface_energy=0.7999999999999998 kinetic_energy=0 "
+          "gravitational_energy=0 gravitational_potential_power=0",
+      "[INFO] AcceptedFunctionalRecorder: declared functional absolute masses "
+          "diagnostic=functional_absolute_mass_wall accepted_step=2 interface_marker=705 wall_marker=17 "
+          "wetted_area=2.2 young_energy=0.8799999999999998 contact_measure=2 "
+          "wall_slip_dissipation=0.17600000000000005",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(lines, expected);
 #endif
 }
 
