@@ -217,17 +217,25 @@ struct IssuedAttempt {
 }
 
 /// The level the integrator issues with the parameters @p p for the attempt
-/// @p a at temporal order one: the parameter body with the capability row and
-/// record name of the parameter scheme's options; the stage and rate times are
-/// those of the time loop (utils::stageCoordinateTime).
+/// @p a at temporal order one, with the state time @p state_time and the rate
+/// time @p rate_time: the parameter body with the capability row and record
+/// name of the parameter scheme's options.
 [[nodiscard]] inline systems::OperatorStageMeasurementMetadata
-issuedParameterLevel(const utils::GeneralizedAlphaFirstOrderParams& p, const IssuedAttempt& a = {})
+issuedParameterLevel(const utils::GeneralizedAlphaFirstOrderParams& p, const IssuedAttempt& a, double state_time,
+                     double rate_time)
 {
     const auto options = schemeOptions(SchemeKind::GeneralizedAlpha);
     return generalizedAlphaTimeLevel(operatorStageCapabilities(options), operatorStageRecordName(options), p, 1,
-                                     a.step, a.attempt, a.start, a.end, a.dt,
-                                     utils::stageCoordinateTime(p.alpha_f, a.start, a.dt, a.end),
-                                     utils::stageCoordinateTime(p.alpha_m, a.start, a.dt, a.end));
+                                     a.step, a.attempt, a.start, a.end, a.dt, state_time, rate_time);
+}
+
+/// The same, with the stage and rate times of the time loop
+/// (utils::stageCoordinateTime).
+[[nodiscard]] inline systems::OperatorStageMeasurementMetadata
+issuedParameterLevel(const utils::GeneralizedAlphaFirstOrderParams& p, const IssuedAttempt& a = {})
+{
+    return issuedParameterLevel(p, a, utils::stageCoordinateTime(p.alpha_f, a.start, a.dt, a.end),
+                                utils::stageCoordinateTime(p.alpha_m, a.start, a.dt, a.end));
 }
 
 /// The same, with the parameters of the spectral radius @p rho_inf on equal steps.

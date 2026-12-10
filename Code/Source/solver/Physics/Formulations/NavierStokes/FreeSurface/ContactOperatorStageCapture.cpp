@@ -10,8 +10,9 @@
 #include "FE/Assembly/GlobalSystemView.h"
 #include "FE/Assembly/Assembler.h"
 #include "FE/Backends/Interfaces/GenericVector.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/TimeStepping/StepIntegration.h"
+#include "FE/TimeStepping/StepParticipants.h"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -59,7 +61,7 @@ bool dynamicContactStageMeshRevisionMatches(
     const svmp::FE::timestepping::CandidateStageMeshRevision& captured,
     const svmp::FE::assembly::IMeshAccess& live_mesh)
 {
-  // Generalized-alpha retains the exact operator-stage phi/velocity slices,
+  // An exactly captured stage retains the operator-stage phi/velocity slices,
   // then the Application deliberately publishes endpoint cut geometry before
   // reconstructing that stage. Generated-domain publication may attach mesh
   // fields and rewrite generated labels, so those two global mesh epochs are
@@ -144,7 +146,7 @@ std::uint64_t dynamicContactWallBoundaryFingerprint(
 }
 
 bool dynamicContactStageProvenanceMatches(
-    const DynamicContactFirstOrderGeneralizedAlphaObservation& captured,
+    const DynamicContactOperatorStageCapture& captured,
     const svmp::FE::assembly::IMeshAccess& live_mesh,
     std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
         declarations)
@@ -157,68 +159,45 @@ bool dynamicContactStageProvenanceMatches(
                  live_mesh, declarations);
 }
 
-DynamicContactFirstOrderGeneralizedAlphaObservation
-makeDynamicContactFirstOrderGeneralizedAlphaObservation(
-    const svmp::FE::timestepping::CandidateStageObservation& observation)
+DynamicContactOperatorStageCapture makeDynamicContactOperatorStageCapture(
+    const svmp::FE::timestepping::CandidateStageObservation& observation,
+    svmp::FE::GlobalIndex expected_state_size)
 {
-  if (observation.scheme !=
-          svmp::FE::timestepping::SchemeKind::GeneralizedAlpha ||
-      observation.temporal_order != 1 || observation.step_index <= 0 ||
-      observation.attempt_index < 0 ||
-      observation.state_vector == nullptr ||
-      observation.rate_vector == nullptr ||
-      !observation.generalized_alpha.has_value() ||
-      !observation.mesh_revision.has_value() ||
-      !std::isfinite(observation.step_start_time) ||
-      !std::isfinite(observation.step_end_time) ||
-      !std::isfinite(observation.state_time) ||
-      !std::isfinite(observation.rate_time) ||
-      !std::isfinite(observation.dt) || !(observation.dt > 0.0)) {
+  // The issued level: of an integrator that requires exact capture, at
+  // temporal order one, ready (step, attempt, two distinct vectors of the
+  // state size, stage stamp), in the parameter shape its answers certify,
+  // with finite times and a positive step; then its times and integrator
+  // parameters agree with each other.
+  const auto& level = observation.time_level;
+  const auto identities =
+      svmp::FE::systems::operatorStageTimeIdentities(level, svmp::FE::Real{512.0});
+  if (!level.capabilities.exact_capture_required ||
+      level.temporal_order != 1 ||
+      !svmp::FE::timestepping::candidateStageObservationReady(
+          observation, expected_state_size) ||
+      !identities.shape || !identities.finite_times ||
+      !identities.positive_step) {
     throw std::invalid_argument(
         "Dynamic-contact generalized-alpha provenance requires one complete "
         "temporal-order-one candidate-stage observation.");
   }
-
-  const auto& generalized_alpha = *observation.generalized_alpha;
-  DynamicContactFirstOrderGeneralizedAlphaObservation captured{
-      .step_index = observation.step_index,
-      .attempt_index = observation.attempt_index,
-      .step_start_time =
-          static_cast<svmp::FE::Real>(observation.step_start_time),
-      .step_end_time =
-          static_cast<svmp::FE::Real>(observation.step_end_time),
-      .state_time = static_cast<svmp::FE::Real>(observation.state_time),
-      .rate_time = static_cast<svmp::FE::Real>(observation.rate_time),
-      .mesh_revision = *observation.mesh_revision,
-      .provenance = {
-          .alpha_m = static_cast<svmp::FE::Real>(generalized_alpha.alpha_m),
-          .alpha_f = static_cast<svmp::FE::Real>(generalized_alpha.alpha_f),
-          .gamma = static_cast<svmp::FE::Real>(generalized_alpha.gamma),
-          .dt = static_cast<svmp::FE::Real>(observation.dt),
-      },
-  };
-  const auto& provenance = captured.provenance;
-  if (!firstOrderGeneralizedAlphaContactProvenanceValid(provenance) ||
-      !contactStageRealValuesMatch(
-          captured.step_end_time,
-          captured.step_start_time + provenance.dt) ||
-      !contactStageRealValuesMatch(
-          captured.state_time,
-          captured.step_start_time + provenance.alpha_f * provenance.dt) ||
-      !contactStageRealValuesMatch(
-          captured.rate_time,
-          captured.step_start_time + provenance.alpha_m * provenance.dt)) {
+  if (!svmp::FE::timestepping::timeLevelParametersAgree(level, level.dt).all() ||
+      !identities.end_time || !identities.state_time ||
+      !identities.rate_time) {
     throw std::invalid_argument(
         "Dynamic-contact generalized-alpha provenance has inconsistent "
         "scheme parameters or stage times.");
   }
-  return captured;
+  return DynamicContactOperatorStageCapture{
+      .time_level = level,
+      .mesh_revision = *observation.mesh_revision,
+  };
 }
 
 namespace {
 
-std::uint64_t dynamicContactFirstOrderGeneralizedAlphaObservationRevision(
-    const DynamicContactFirstOrderGeneralizedAlphaObservation& observation)
+std::uint64_t dynamicContactOperatorStageCaptureRevision(
+    const DynamicContactOperatorStageCapture& observation)
 {
   constexpr std::uint64_t offset = 1469598103934665603ull;
   constexpr std::uint64_t prime = 1099511628211ull;
@@ -233,16 +212,16 @@ std::uint64_t dynamicContactFirstOrderGeneralizedAlphaObservationRevision(
     std::memcpy(&bits, &value, sizeof(value));
     mix(bits);
   };
-  mix(static_cast<std::uint64_t>(observation.step_index));
-  mix(static_cast<std::uint64_t>(observation.attempt_index));
-  mix_real(observation.step_start_time);
-  mix_real(observation.step_end_time);
-  mix_real(observation.state_time);
-  mix_real(observation.rate_time);
-  mix_real(observation.provenance.alpha_m);
-  mix_real(observation.provenance.alpha_f);
-  mix_real(observation.provenance.gamma);
-  mix_real(observation.provenance.dt);
+  const auto& level = observation.time_level;
+  mix(level.prospective_accepted_step);
+  mix(level.prospective_attempt);
+  mix_real(level.step_start_time);
+  mix_real(level.step_end_time);
+  mix_real(level.state_time);
+  mix_real(level.rate_time);
+  for (const auto& [name, value] : level.integrator_parameters) {
+    mix_real(value);
+  }
   mix(static_cast<std::uint64_t>(
       observation.operator_stage_state.full_state_size));
   mix(static_cast<std::uint64_t>(
@@ -634,7 +613,7 @@ void overlayDynamicContactOperatorStageState(
 }
 
 void requireDynamicContactOperatorStageObservationConsensus(
-    const DynamicContactFirstOrderGeneralizedAlphaObservation& observation,
+    const DynamicContactOperatorStageCapture& observation,
     const svmp::FE::systems::CollectiveCommunicator& comm)
 {
   static_assert(sizeof(svmp::FE::Real) == sizeof(std::uint64_t));
@@ -646,16 +625,18 @@ void requireDynamicContactOperatorStageObservationConsensus(
   const auto real_word = [](svmp::FE::Real value) {
     return std::bit_cast<std::uint64_t>(value);
   };
-  compare_word(static_cast<std::uint64_t>(observation.step_index));
-  compare_word(static_cast<std::uint64_t>(observation.attempt_index));
-  compare_word(real_word(observation.step_start_time));
-  compare_word(real_word(observation.step_end_time));
-  compare_word(real_word(observation.state_time));
-  compare_word(real_word(observation.rate_time));
-  compare_word(real_word(observation.provenance.alpha_m));
-  compare_word(real_word(observation.provenance.alpha_f));
-  compare_word(real_word(observation.provenance.gamma));
-  compare_word(real_word(observation.provenance.dt));
+  const auto& level = observation.time_level;
+  compare_word(level.prospective_accepted_step);
+  compare_word(level.prospective_attempt);
+  compare_word(real_word(level.step_start_time));
+  compare_word(real_word(level.step_end_time));
+  compare_word(real_word(level.state_time));
+  compare_word(real_word(level.rate_time));
+  // Every rank holds the same number of parameters: the capture validated
+  // them in a coordinated phase before this consensus.
+  for (const auto& [name, value] : level.integrator_parameters) {
+    compare_word(real_word(value));
+  }
   compare_word(static_cast<std::uint64_t>(
       observation.operator_stage_state.full_state_size));
 
@@ -746,7 +727,7 @@ void requireDynamicContactOperatorStageObservationConsensus(
   }
 
   const auto local_revision =
-      dynamicContactFirstOrderGeneralizedAlphaObservationRevision(observation);
+      dynamicContactOperatorStageCaptureRevision(observation);
   const auto [minimum_revision, maximum_revision] =
       collectiveMinMaxUint64(local_revision, comm);
   if (minimum_revision != maximum_revision) {
@@ -756,56 +737,39 @@ void requireDynamicContactOperatorStageObservationConsensus(
   }
 }
 
-FreeSurfaceContactStageTemporalCoordinates
-resolveFreeSurfaceContactStageTemporalCoordinates(
-    svmp::FE::timestepping::SchemeKind scheme,
+svmp::FE::systems::OperatorStageMeasurementMetadata
+resolveFreeSurfaceContactStageTimeLevel(
+    const svmp::FE::systems::OperatorStageCapabilities& capabilities,
+    std::string_view record_name,
+    int temporal_order,
     const svmp::FE::timestepping::TimeHistory& history,
     int expected_attempt_index,
-    const std::optional<DynamicContactFirstOrderGeneralizedAlphaObservation>&
-        generalized_alpha_observation)
+    const std::optional<DynamicContactOperatorStageCapture>& captured)
 {
-  const bool endpoint_stage_scheme =
-      scheme == svmp::FE::timestepping::SchemeKind::BackwardEuler ||
-      scheme == svmp::FE::timestepping::SchemeKind::BDF2 ||
-      scheme == svmp::FE::timestepping::SchemeKind::VSVO_BDF;
-  if (endpoint_stage_scheme) {
-    if (generalized_alpha_observation.has_value()) {
+  auto resolved = svmp::FE::timestepping::resolveAttemptTimeLevel(
+      capabilities,
+      record_name,
+      temporal_order,
+      history,
+      expected_attempt_index,
+      captured.has_value() ? &captured->time_level : nullptr);
+  switch (resolved.status) {
+    case svmp::FE::timestepping::AttemptTimeLevelStatus::Resolved:
+      return std::move(resolved.level);
+    case svmp::FE::timestepping::AttemptTimeLevelStatus::UnexpectedCapture:
       throw std::logic_error(
           "Endpoint contact-stage construction received generalized-alpha "
           "provenance.");
-    }
-    return FreeSurfaceContactStageTemporalCoordinates{
-        .stage_time = static_cast<svmp::FE::Real>(
-            history.attemptEndTime()),
-        .stage_alpha_f = svmp::FE::Real{1.0},
-    };
+    case svmp::FE::timestepping::AttemptTimeLevelStatus::Stale:
+      throw std::logic_error(
+          "Dynamic-contact generalized-alpha stage provenance is stale for the "
+          "current candidate step.");
+    case svmp::FE::timestepping::AttemptTimeLevelStatus::MissingCapture:
+      break;
   }
-  if (scheme != svmp::FE::timestepping::SchemeKind::GeneralizedAlpha ||
-      !generalized_alpha_observation.has_value()) {
-    throw std::logic_error(
-        "Dynamic-contact generalized-alpha stage construction is missing its "
-        "authentic candidate-stage provenance.");
-  }
-  const auto& observation = *generalized_alpha_observation;
-  const auto expected_step = history.stepIndex() + 1;
-  const auto expected_start = static_cast<svmp::FE::Real>(history.time());
-  const auto expected_dt = static_cast<svmp::FE::Real>(history.dt());
-  if (observation.step_index != expected_step ||
-      observation.attempt_index != expected_attempt_index ||
-      !contactStageRealValuesMatch(
-          observation.step_start_time, expected_start) ||
-      !contactStageRealValuesMatch(observation.provenance.dt, expected_dt) ||
-      !contactStageRealValuesMatch(
-          observation.step_end_time, history.attemptEndTime())) {
-    throw std::logic_error(
-        "Dynamic-contact generalized-alpha stage provenance is stale for the "
-        "current candidate step.");
-  }
-  return FreeSurfaceContactStageTemporalCoordinates{
-      .stage_time = observation.state_time,
-      .stage_alpha_f = observation.provenance.alpha_f,
-      .first_order_generalized_alpha = observation.provenance,
-  };
+  throw std::logic_error(
+      "Dynamic-contact generalized-alpha stage construction is missing its "
+      "authentic candidate-stage provenance.");
 }
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

@@ -528,12 +528,33 @@ def _isolate_production_definition(
     return found[0]
 
 
-CONTACT_STAGE_TEMPORAL_RESOLVER = re.compile(
-    r"\b(?:\w+::)*FreeSurfaceContactStageTemporalCoordinates\s+"
-    r"(?:\w+::)*resolveFreeSurfaceContactStageTemporalCoordinates\s*\("
+# The contact stage of an attempt is the time level the integrator issued for
+# it: the contact resolver maps FE's attempt resolution to its texts, and the
+# contact-stage step participant applies it with the run's own capabilities.
+CONTACT_STAGE_TIME_LEVEL_RESOLVER = re.compile(
+    r"\b(?:\w+::)*OperatorStageMeasurementMetadata\s+"
+    r"(?:\w+::)*resolveFreeSurfaceContactStageTimeLevel\s*\("
 )
-COLLECTIVE_CONTACT_STAGE_TEMPORAL_RESOLVER = re.compile(
-    r"\b(?:\w+::)*resolveTemporalCoordinatesCollectively\s*\("
+COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER = re.compile(
+    r"\b(?:\w+::)*resolveTimeLevelCollectively\s*\("
+)
+# FE/TimeStepping: the time level of an attempt, the membership of a captured
+# level in an attempt, and what each integrator certifies about its stages.
+ATTEMPT_TIME_LEVEL_RESOLVER = re.compile(
+    r"\b(?:\w+::)*AttemptTimeLevel\s+(?:\w+::)*resolveAttemptTimeLevel\s*\("
+)
+ATTEMPT_TIME_LEVEL_MEMBERSHIP = re.compile(
+    r"\bbool\s+(?:\w+::)*timeLevelBelongsToAttempt\s*\("
+)
+STAGE_CAPABILITY_TABLE = re.compile(
+    r"\b(?:\w+::)*OperatorStageCapabilities\s+"
+    r"(?:\w+::)*operatorStageCapabilities\s*\("
+)
+# A requested first-rate initialization applies under generalized-alpha only,
+# wherever FE/TimeStepping states it.
+FIRST_RATE_INITIALIZATION_GUARD = re.compile(
+    r"\bscheme\s*==\s*SchemeKind::GeneralizedAlpha\s*&&\s*"
+    r"(?:options_\.)?initialize_first_order_rate_from_pde\b"
 )
 STEP_PARTICIPANT_CLASS = re.compile(
     r"\b(?:class|struct)\s+(\w+)(?:\s+final)?\s*:\s*(?:public\s+)?"
@@ -541,14 +562,28 @@ STEP_PARTICIPANT_CLASS = re.compile(
 )
 
 
-def contact_stage_temporal_resolver_source() -> Path:
-    """The production source that defines the contact-stage temporal
+def contact_stage_time_level_resolver_source() -> Path:
+    """The production source that defines the contact-stage time-level
     resolver."""
     return _isolate_production_definition(
-        CONTACT_STAGE_TEMPORAL_RESOLVER,
-        "resolveFreeSurfaceContactStageTemporalCoordinates",
-        "contact stage temporal resolver",
+        CONTACT_STAGE_TIME_LEVEL_RESOLVER,
+        "resolveFreeSurfaceContactStageTimeLevel",
+        "contact stage time-level resolver",
     )[0]
+
+
+def first_rate_initialization_guards() -> list[tuple[Path, int]]:
+    """The FE/TimeStepping sources that guard a requested first-rate
+    initialization by the generalized-alpha integrator, with their counts."""
+    guards = []
+    for path, text in _production_sources(
+        "initialize_first_order_rate_from_pde"
+    ):
+        parts = path.relative_to(PRODUCTION_SOURCE_ROOT).parts
+        count = len(FIRST_RATE_INITIALIZATION_GUARD.findall(text))
+        if parts[:2] == ("FE", "TimeStepping") and count:
+            guards.append((path, count))
+    return guards
 
 
 def _step_participant_definitions() -> list[str]:
@@ -622,6 +657,9 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
             "scheme resolver"
         )
     resolver = application_source[resolver_start:resolver_end]
+    # Configuration only: the two admitted names, no spectral radius for
+    # backward Euler.  What a scheme certifies about its stages is FE's
+    # capability table, pinned below.
     _require_tokens_in_order(
         resolver,
         (
@@ -629,11 +667,10 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
             "if (scheme == "
             "svmp::FE::timestepping::SchemeKind::BackwardEuler)",
             "selection.generalized_alpha_rho_inf = std::nullopt;",
-            "selection.stage_alpha_f = svmp::FE::Real{1.0};",
             "return selection;",
             "const double rho_inf =",
             "spectral_radius_of_infinite_time_step.value();",
-            "generalizedAlphaFirstOrderFromRhoInf(",
+            "selection.generalized_alpha_rho_inf = rho_inf;",
         ),
         "fail-closed scheme semantics",
     )
@@ -711,36 +748,125 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
             "opts.scheme = transient_scheme.scheme;",
             "if (transient_scheme.generalized_alpha_rho_inf.has_value())",
             "opts.initialize_first_order_rate_from_pde =",
-            "opts.scheme == "
-            "svmp::FE::timestepping::SchemeKind::GeneralizedAlpha &&",
             "sim.time_history->repack(*sim.backend);",
         ),
         "pre-solve scheme selection and rate initialization",
     )
+    # The integrator applies a requested first-rate initialization only
+    # under generalized-alpha: one guard, in FE/TimeStepping.
+    rate_guards = first_rate_initialization_guards()
+    if [count for _, count in rate_guards] != [1]:
+        raise ValueError(
+            "WP-8 production source contract requires one generalized-alpha "
+            "guard of the first-rate initialization in FE/TimeStepping"
+        )
 
+    # Unsupported schemes: contact stages exist for an integrator whose stage
+    # is the endpoint or whose stage is captured exactly; theta, TRBDF2,
+    # Newmark and the DG and CG collocation schemes certify neither, and DG0
+    # is observed only.  The run refuses them with this diagnostic.
+    _, capability_table = _isolate_production_definition(
+        STAGE_CAPABILITY_TABLE,
+        "operatorStageCapabilities",
+        "integrator capability table",
+    )
+    _require_tokens_in_order(
+        capability_table,
+        (
+            "case SchemeKind::BackwardEuler:",
+            "return {.observation_available = true, .endpoint_stage = true, "
+            ".endpoint_work_eligible = true};",
+            "case SchemeKind::DG0:",
+            "return {.observation_available = true};",
+            "case SchemeKind::GeneralizedAlpha:",
+            "return {.observation_available = true, "
+            ".exact_capture_required = true};",
+            "case SchemeKind::BDF2:",
+            "case SchemeKind::VSVO_BDF:",
+            "return {.endpoint_stage = true};",
+            "case SchemeKind::ThetaMethod:",
+            "case SchemeKind::TRBDF2:",
+            "case SchemeKind::Newmark:",
+            "case SchemeKind::DG1:",
+            "case SchemeKind::DG:",
+            "case SchemeKind::CG1:",
+            "case SchemeKind::CG2:",
+            "case SchemeKind::CG:",
+            "break;",
+            "return {};",
+        ),
+        "contact stages of supported schemes only",
+    )
+    if transient.count(
+        "\"[svMultiPhysics::Application] Dynamic contact-stage provenance "
+        "currently supports backward Euler, BDF2, VSVO BDF, and "
+        "generalized-alpha time integration only.\""
+    ) != 1:
+        raise ValueError(
+            "WP-8 production source contract requires the unsupported "
+            "contact-stage scheme diagnostic"
+        )
+
+    # Authentic capture: an endpoint integrator's contact stage is the
+    # attempt's endpoint level; an exact-capture integrator's is the level it
+    # issued and the participant captured, never a nominal one.
+    _, attempt_resolver = _isolate_production_definition(
+        ATTEMPT_TIME_LEVEL_RESOLVER,
+        "resolveAttemptTimeLevel",
+        "attempt time-level resolver",
+    )
+    _require_tokens_in_order(
+        attempt_resolver,
+        (
+            "if (capabilities.endpoint_stage)",
+            "if (captured != nullptr)",
+            "AttemptTimeLevelStatus::UnexpectedCapture",
+            "endpointTimeLevel(capabilities, record_name, temporal_order, "
+            "history, attempt)",
+            "if (!capabilities.exact_capture_required || captured == nullptr)",
+            "AttemptTimeLevelStatus::MissingCapture",
+            "if (!timeLevelBelongsToAttempt(*captured, history, attempt))",
+            "AttemptTimeLevelStatus::Stale",
+            ".level = *captured",
+        ),
+        "endpoint and authentic captured contact stages",
+    )
+    # Stale attempts: a captured level belongs to the attempt only with the
+    # attempt's step, attempt index, start, step length and end.
+    _, attempt_membership = _isolate_production_definition(
+        ATTEMPT_TIME_LEVEL_MEMBERSHIP,
+        "timeLevelBelongsToAttempt",
+        "attempt time-level membership",
+    )
+    _require_tokens_in_order(
+        attempt_membership,
+        (
+            "level.prospective_accepted_step == "
+            "static_cast<std::uint64_t>(history.stepIndex() + 1)",
+            "level.prospective_attempt == static_cast<std::uint64_t>(attempt)",
+            "level.step_start_time, static_cast<Real>(history.time())",
+            "level.dt, static_cast<Real>(history.dt())",
+            "level.step_end_time, static_cast<Real>(history.attemptEndTime())",
+        ),
+        "stale captured contact stages",
+    )
     _, contact_resolver = _isolate_production_definition(
-        CONTACT_STAGE_TEMPORAL_RESOLVER,
-        "resolveFreeSurfaceContactStageTemporalCoordinates",
-        "contact stage temporal resolver",
+        CONTACT_STAGE_TIME_LEVEL_RESOLVER,
+        "resolveFreeSurfaceContactStageTimeLevel",
+        "contact stage time-level resolver",
     )
     _require_tokens_in_order(
         contact_resolver,
         (
-            "const bool endpoint_stage_scheme =",
-            "svmp::FE::timestepping::SchemeKind::BackwardEuler",
-            "svmp::FE::timestepping::SchemeKind::BDF2",
-            "svmp::FE::timestepping::SchemeKind::VSVO_BDF",
-            "if (endpoint_stage_scheme)",
-            "history.time() + history.dt()",
-            ".stage_alpha_f = svmp::FE::Real{1.0}",
-            "scheme != svmp::FE::timestepping::SchemeKind::GeneralizedAlpha",
-            "observation.state_time",
-            "observation.provenance.alpha_f",
+            "resolveAttemptTimeLevel(",
+            "&captured->time_level",
+            "AttemptTimeLevelStatus::Resolved:",
+            "return std::move(resolved.level);",
         ),
-        "endpoint and authentic generalized-alpha contact stages",
+        "contact stages as the integrator's attempt time levels",
     )
     resolved_contact_stage = (
-        "resolve_contact_stage_temporal_coordinates_collectively("
+        "resolve_contact_stage_time_level_collectively("
     )
     if transient.count(resolved_contact_stage) != 2:
         raise ValueError(
@@ -758,26 +884,27 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
         "resolved prospective and final contact stages",
     )
     # Both contact-stage sites resolve through the collective resolver of
-    # the contact-stage step participant, which applies the resolver above to
-    # the run's actual transient scheme.
+    # the contact-stage step participant, which applies the resolver above
+    # with the capabilities of the run's actual integrator.
     _, collective_resolver = _isolate_production_definition(
-        COLLECTIVE_CONTACT_STAGE_TEMPORAL_RESOLVER,
-        "resolveTemporalCoordinatesCollectively",
-        "collective contact stage temporal resolver",
+        COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER,
+        "resolveTimeLevelCollectively",
+        "collective contact stage time-level resolver",
     )
     _require_tokens_in_order(
         collective_resolver,
         (
-            "resolveFreeSurfaceContactStageTemporalCoordinates(",
-            "transient_scheme.scheme,",
+            "resolveFreeSurfaceContactStageTimeLevel(",
+            "transient_scheme.stage_capabilities,",
+            "transient_scheme.stage_record_name,",
         ),
         "collective resolution of the actual scheme's contact stage",
     )
     _require_tokens_in_order(
         transient,
         (
-            "const auto resolve_contact_stage_temporal_coordinates_collectively =",
-            "resolveTemporalCoordinatesCollectively(",
+            "const auto resolve_contact_stage_time_level_collectively =",
+            "resolveTimeLevelCollectively(",
         ),
         "contact-stage sites bound to the collective resolver",
     )

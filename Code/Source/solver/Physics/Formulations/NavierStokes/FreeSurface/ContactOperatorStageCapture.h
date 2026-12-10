@@ -10,13 +10,12 @@
 /**
  * @file ContactOperatorStageCapture.h
  * @ingroup fe_timestepping
- * @brief Capture of a converged operator stage: the first-order
- *        generalized-alpha candidate-stage observation of a solve attempt
- *        (step and attempt, stage and rate times, scheme parameters, base
- *        mesh revision), the exact field slices of the stage state that a
- *        later reconstruction overlays, their cross-rank consensus, and the
- *        temporal coordinates of the stage for endpoint and generalized-alpha
- *        schemes.
+ * @brief Capture of a converged operator stage: the time level the
+ *        integrator issued for a solve attempt whose stage it requires to be
+ *        captured exactly, with the base mesh revision, the exact field
+ *        slices of the stage state that a later reconstruction overlays and
+ *        their cross-rank consensus, and the time level of the contact stage
+ *        of an attempt (the attempt's endpoint, or the captured stage).
  *
  * The fields are those of the declared interfaces with a dynamic contact law
  * (level set and velocity), and the boundary fingerprint covers their walls.
@@ -24,6 +23,7 @@
 
 #include "FE/Core/Types.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
+#include "FE/Systems/OperatorStageMetadata.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "FE/TimeStepping/TimeLoop.h"
@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace svmp::FE {
@@ -62,17 +63,13 @@ struct DynamicContactOperatorStageState {
   std::vector<DynamicContactOperatorStageFieldSlice> fields{};
 };
 
-/// One first-order generalized-alpha candidate-stage observation.
-struct DynamicContactFirstOrderGeneralizedAlphaObservation {
-  int step_index{0};
-  int attempt_index{0};
-  FE::Real step_start_time{0.0};
-  FE::Real step_end_time{0.0};
-  FE::Real state_time{0.0};
-  FE::Real rate_time{0.0};
+/// One captured operator stage: the time level the integrator issued for the
+/// attempt, the stage's base mesh revision, the wall fingerprint and the
+/// retained field slices.
+struct DynamicContactOperatorStageCapture {
+  FE::systems::OperatorStageMeasurementMetadata time_level{};
   FE::timestepping::CandidateStageMeshRevision mesh_revision{};
   std::uint64_t contact_wall_boundary_fingerprint{0u};
-  FreeSurfaceFirstOrderGeneralizedAlphaProvenance provenance{};
   DynamicContactOperatorStageState operator_stage_state{};
 };
 
@@ -91,16 +88,19 @@ struct DynamicContactFirstOrderGeneralizedAlphaObservation {
 
 /// The captured mesh revision and wall fingerprint match @p live_mesh.
 [[nodiscard]] bool dynamicContactStageProvenanceMatches(
-    const DynamicContactFirstOrderGeneralizedAlphaObservation& captured,
+    const DynamicContactOperatorStageCapture& captured,
     const FE::assembly::IMeshAccess& live_mesh,
     std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
         declarations);
 
-/// The observation of a complete temporal-order-one generalized-alpha
-/// candidate stage (throws std::invalid_argument otherwise).
-[[nodiscard]] DynamicContactFirstOrderGeneralizedAlphaObservation
-makeDynamicContactFirstOrderGeneralizedAlphaObservation(
-    const FE::timestepping::CandidateStageObservation& observation);
+/// The capture of a complete, temporal-order-one candidate stage whose
+/// issued time level requires exact capture, with state and rate vectors of
+/// @p expected_state_size entries, and whose times and integrator parameters
+/// agree (throws std::invalid_argument otherwise).
+[[nodiscard]] DynamicContactOperatorStageCapture
+makeDynamicContactOperatorStageCapture(
+    const FE::timestepping::CandidateStageObservation& observation,
+    FE::GlobalIndex expected_state_size);
 
 /// The exact owned values of the level-set and velocity fields of the
 /// dynamic-contact declarations in @p state, agreed on every rank.
@@ -124,25 +124,21 @@ void overlayDynamicContactOperatorStageState(
 /// Requires the metadata and values of @p observation to be bitwise
 /// identical on every rank of @p comm.
 void requireDynamicContactOperatorStageObservationConsensus(
-    const DynamicContactFirstOrderGeneralizedAlphaObservation& observation,
+    const DynamicContactOperatorStageCapture& observation,
     const FE::systems::CollectiveCommunicator& comm);
 
-/// Stage time, alpha_f and generalized-alpha provenance of a contact stage.
-struct FreeSurfaceContactStageTemporalCoordinates {
-  FE::Real stage_time{0.0};
-  FE::Real stage_alpha_f{1.0};
-  std::optional<FreeSurfaceFirstOrderGeneralizedAlphaProvenance>
-      first_order_generalized_alpha{};
-};
-
-/// The endpoint stage of an endpoint scheme, or the authentic
-/// generalized-alpha stage of @p generalized_alpha_observation.
-[[nodiscard]] FreeSurfaceContactStageTemporalCoordinates
-resolveFreeSurfaceContactStageTemporalCoordinates(
-    FE::timestepping::SchemeKind scheme,
+/// The time level of the contact stage of the current attempt of @p history
+/// (FE::timestepping::resolveAttemptTimeLevel): the attempt's endpoint level
+/// when @p capabilities certify an endpoint stage, the level of @p captured
+/// when they require exact capture; each refusal is std::logic_error with
+/// its text.
+[[nodiscard]] FE::systems::OperatorStageMeasurementMetadata
+resolveFreeSurfaceContactStageTimeLevel(
+    const FE::systems::OperatorStageCapabilities& capabilities,
+    std::string_view record_name,
+    int temporal_order,
     const FE::timestepping::TimeHistory& history,
     int expected_attempt_index,
-    const std::optional<DynamicContactFirstOrderGeneralizedAlphaObservation>&
-        generalized_alpha_observation);
+    const std::optional<DynamicContactOperatorStageCapture>& captured);
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

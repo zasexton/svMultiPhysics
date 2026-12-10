@@ -5294,13 +5294,14 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system)
           .functionalDeclarations();
   EXPECT_THROW((void)evaluateAcceptedFreeSurfaceContactStages(
-      *sim.fe_system, declarations, 0.10, 1., rank == 0 ? 0.05 : 0.025,
-      previous_state_revision, endpoint_state_revision, solution), std::runtime_error);
+      *sim.fe_system, declarations,
+      svmp::FE::timestepping::endpointTimeLevel(0.10),
+      rank == 0 ? 0.05 : 0.025, previous_state_revision,
+      endpoint_state_revision, solution), std::runtime_error);
   auto contact_stages = evaluateAcceptedFreeSurfaceContactStages(
       *sim.fe_system,
       declarations,
-      svmp::FE::Real{0.10},
-      svmp::FE::Real{1.0},
+      svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.10}),
       svmp::FE::Real{0.05},
       previous_state_revision,
       endpoint_state_revision,
@@ -7321,20 +7322,18 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                 MPI_COMM_WORLD);
   EXPECT_EQ(communicator_content_rejection, 1);
 
-  DynamicContactFirstOrderGeneralizedAlphaObservation
+  // The level a generalized-alpha integrator issues at alpha_f = 1/2 for
+  // attempt 0 of step 2 from 0.05 to 0.10.
+  DynamicContactOperatorStageCapture
       rank_inconsistent_operator_stage{
-          .step_index = 2,
-          .attempt_index = 0,
-          .step_start_time = svmp::FE::Real{0.05},
-          .step_end_time = svmp::FE::Real{0.10},
-          .state_time = svmp::FE::Real{0.075},
-          .rate_time = svmp::FE::Real{0.075},
-          .provenance = {
-              .alpha_m = svmp::FE::Real{0.5},
-              .alpha_f = svmp::FE::Real{0.5},
-              .gamma = svmp::FE::Real{0.5},
-              .dt = svmp::FE::Real{0.05},
-          },
+          .time_level = svmp::FE::timestepping::test::issuedParameterLevel(
+              {.alpha_m = 0.5, .alpha_f = 0.5, .gamma = 0.5},
+              {.step = 2u,
+               .attempt = 0u,
+               .start = svmp::FE::Real{0.05},
+               .end = svmp::FE::Real{0.10},
+               .dt = svmp::FE::Real{0.05}},
+              svmp::FE::Real{0.075}, svmp::FE::Real{0.075}),
           .operator_stage_state = {
               .full_state_size = 4,
               .fields = {{

@@ -2721,16 +2721,14 @@ using svmp::Physics::formulations::navier_stokes::free_surface::firstOrderGenera
 using svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch;
 using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageFieldSlice;
 using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageState;
-using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactFirstOrderGeneralizedAlphaObservation;
+using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageCapture;
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageMeshRevisionMatches;
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactWallBoundaryFingerprint;
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageProvenanceMatches;
-using svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation;
+using svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactOperatorStageCapture;
 using svmp::Physics::formulations::navier_stokes::free_surface::captureDynamicContactOperatorStageState;
 using svmp::Physics::formulations::navier_stokes::free_surface::overlayDynamicContactOperatorStageState;
 using svmp::Physics::formulations::navier_stokes::free_surface::requireDynamicContactOperatorStageObservationConsensus;
-using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactStageTemporalCoordinates;
-using svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTemporalCoordinates;
 using svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAcceptedFreeSurfaceContactStages;
 using svmp::FE::level_set::makeAcceptedSnapshotWallConstraint;
@@ -4344,17 +4342,14 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle& lifecycle,
     ActiveCutContextRefreshCache& refresh_cache,
     const std::vector<ActiveCutVolumeRequest>& active_cut_requests,
-    svmp::FE::Real stage_time,
-    svmp::FE::Real stage_alpha_f,
+    const svmp::FE::systems::OperatorStageMeasurementMetadata& stage_level,
     svmp::FE::Real step_length,
     std::uint64_t previous_state_revision,
     std::uint64_t endpoint_state_revision,
     std::span<const svmp::FE::Real> previous_solution,
     std::span<const svmp::FE::Real> endpoint_solution,
     LevelSetMaintenanceGeometryTransaction* active_transaction,
-    const std::optional<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance>&
-        first_order_generalized_alpha = std::nullopt,
-    const DynamicContactFirstOrderGeneralizedAlphaObservation*
+    const DynamicContactOperatorStageCapture*
         exact_operator_stage_observation = nullptr)
 {
   const auto comm = activeFESystemCommunicator(*sim.fe_system);
@@ -4383,12 +4378,10 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     }
     contact_stage.stage_solution.assign(
         endpoint_solution.size(), svmp::FE::Real{0.0});
-    for (std::size_t i = 0; i < contact_stage.stage_solution.size(); ++i) {
-      contact_stage.stage_solution[i] =
-          (svmp::FE::Real{1.0} - stage_alpha_f) * previous_solution[i] +
-          stage_alpha_f * endpoint_solution[i];
-    }
-    if (first_order_generalized_alpha.has_value() !=
+    svmp::FE::timestepping::operatorStageStateAtStage(
+        stage_level, previous_solution, endpoint_solution,
+        contact_stage.stage_solution);
+    if (!stage_level.integrator_parameters.empty() !=
         (exact_operator_stage_observation != nullptr)) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] First-order generalized-alpha "
@@ -4397,11 +4390,15 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     }
     if (exact_operator_stage_observation != nullptr) {
       const auto& observation = *exact_operator_stage_observation;
-      if (observation.provenance != *first_order_generalized_alpha ||
-          !contactStageRealValuesMatch(
-              observation.state_time, stage_time) ||
-          !contactStageRealValuesMatch(
-              observation.provenance.alpha_f, stage_alpha_f) ||
+      const auto& captured_level = observation.time_level;
+      if (captured_level.integrator_parameters !=
+              stage_level.integrator_parameters ||
+          !svmp::FE::systems::finiteValuesAgree(
+              captured_level.state_time, stage_level.state_time,
+              svmp::FE::Real{512.0}) ||
+          !svmp::FE::systems::finiteValuesAgree(
+              captured_level.stage_fraction, stage_level.stage_fraction,
+              svmp::FE::Real{512.0}) ||
           !dynamicContactStageProvenanceMatches(
               observation,
               sim.fe_system->meshAccess(),
@@ -4467,13 +4464,11 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     contact_stage.stages = evaluateAcceptedFreeSurfaceContactStages(
         *sim.fe_system,
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
-        stage_time,
-        stage_alpha_f,
+        stage_level,
         step_length,
         previous_state_revision,
         endpoint_state_revision,
-        contact_stage.stage_solution,
-        first_order_generalized_alpha);
+        contact_stage.stage_solution);
     contact_stage.constraints =
         captureAcceptedContactStageWallConstraints(
             *sim.fe_system,
@@ -7308,12 +7303,14 @@ void ApplicationDriver::runSteadyState(SimulationComponents& sim, const Paramete
     const auto steady_state_revision =
         collectiveLevelSetMaintenanceAlgebraicRevision(
             steady_solution, steady_comm);
+    // A steady solve is no attempt's stage: its level is the endpoint level
+    // of the solve time.
     const auto steady_contact_stages =
         evaluateAcceptedFreeSurfaceContactStages(
             *sim.fe_system,
             svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
-            static_cast<svmp::FE::Real>(solve_time),
-            svmp::FE::Real{1.0},
+            svmp::FE::timestepping::endpointTimeLevel(
+                static_cast<svmp::FE::Real>(solve_time)),
             sim.time_history->dt(),
             steady_state_revision,
             steady_state_revision,
@@ -8063,10 +8060,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           free_surface_declarations,
           fitted_ale_operator_stage_state_size);
   auto& contact_stage = *contact_stage_participant;
-  const bool& capture_dynamic_contact_generalized_alpha =
-      contact_stage.capture_dynamic_contact_generalized_alpha;
-  auto& pending_dynamic_contact_generalized_alpha_observation =
-      contact_stage.pending_dynamic_contact_generalized_alpha_observation;
+  const bool& capture_dynamic_contact_operator_stage =
+      contact_stage.capture_dynamic_contact_operator_stage;
+  auto& pending_dynamic_contact_operator_stage_capture =
+      contact_stage.pending_dynamic_contact_operator_stage_capture;
   const int& dynamic_contact_solve_attempt_index =
       contact_stage.dynamic_contact_solve_attempt_index;
   auto& pending_contact_stages = contact_stage.pending_contact_stages;
@@ -8076,11 +8073,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       contact_stage.pending_contact_stage_solution;
   auto& pending_contact_stage_endpoint_algebraic_revision =
       contact_stage.pending_contact_stage_endpoint_algebraic_revision;
-  const auto resolve_contact_stage_temporal_coordinates_collectively =
+  const auto resolve_contact_stage_time_level_collectively =
       [&](const svmp::FE::timestepping::TimeHistory& history,
           int expected_attempt_index,
           std::string_view phase) {
-        return contact_stage.resolveTemporalCoordinatesCollectively(
+        return contact_stage.resolveTimeLevelCollectively(
             history, expected_attempt_index, phase);
       };
   const bool track_transient_cut_topology =
@@ -8482,8 +8479,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                 if (!has_dynamic_contact_stage) {
                   return ConservativePhaseContactStageCandidate{};
                 }
-                const auto temporal_coordinates =
-                    resolve_contact_stage_temporal_coordinates_collectively(
+                const auto stage_level =
+                    resolve_contact_stage_time_level_collectively(
                         h,
                         dynamic_contact_solve_attempt_index,
                         "prospective_contact_stage_temporal_provenance");
@@ -8517,9 +8514,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                         endpoint_solution,
                         velocity_extension_artifact_comm);
                 const auto* exact_operator_stage_observation =
-                    temporal_coordinates.first_order_generalized_alpha
-                            .has_value()
-                        ? &pending_dynamic_contact_generalized_alpha_observation
+                    !stage_level.integrator_parameters.empty()
+                        ? &pending_dynamic_contact_operator_stage_capture
                                .value()
                         : nullptr;
                 return buildAcceptedFreeSurfaceContactStageCandidate(
@@ -8528,15 +8524,13 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     *cut_lifecycle,
                     *cut_refresh_cache,
                     transient_active_cut_requests,
-                    temporal_coordinates.stage_time,
-                    temporal_coordinates.stage_alpha_f,
+                    stage_level,
                     h.dt(),
                     previous_state_revision,
                     endpoint_state_revision,
                     previous_solution,
                     endpoint_solution,
                     active_transaction,
-                    temporal_coordinates.first_order_generalized_alpha,
                     exact_operator_stage_observation);
               };
           ConservativePhaseContactStageBuilder contact_stage_builder;
@@ -8573,7 +8567,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           }
           if (!pending_phase_candidate.accept_step) {
             clear_pending_contact_provenance();
-            pending_dynamic_contact_generalized_alpha_observation.reset();
+            pending_dynamic_contact_operator_stage_capture.reset();
             rollback_and_reject_pending_phase(
                 h, "candidate_contract_rejection");
             return false;
@@ -8618,7 +8612,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             }
             if (!reconciliation.satisfied) {
               clear_pending_contact_provenance();
-              pending_dynamic_contact_generalized_alpha_observation.reset();
+              pending_dynamic_contact_operator_stage_capture.reset();
               rollback_and_reject_pending_phase(
                   h, "momentum_reconciliation_rejection");
               return false;
@@ -8631,7 +8625,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         } catch (...) {
           const auto failure = std::current_exception();
           clear_pending_contact_provenance();
-          pending_dynamic_contact_generalized_alpha_observation.reset();
+          pending_dynamic_contact_operator_stage_capture.reset();
           try {
             rollback_and_reject_pending_phase(
                 h, "candidate_exception");
@@ -8648,7 +8642,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       [&](svmp::FE::timestepping::TimeHistory& h) {
         energy.discardCandidate();
         pending_conservative_phase_stage.reset();
-        pending_dynamic_contact_generalized_alpha_observation.reset();
+        pending_dynamic_contact_operator_stage_capture.reset();
         two_fluid_stage.resetAggregationEvidence();
         fitted_ale_stage.discardCandidate();
         two_fluid_stage.discardCandidate();
@@ -8713,14 +8707,14 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                 collectiveLevelSetMaintenanceAlgebraicRevision(
                     endpoint_solution,
                     velocity_extension_artifact_comm);
-            const auto temporal_coordinates =
-                resolve_contact_stage_temporal_coordinates_collectively(
+            const auto stage_level =
+                resolve_contact_stage_time_level_collectively(
                     h,
                     dynamic_contact_solve_attempt_index,
                     "final_candidate_contact_stage_temporal_provenance");
             const auto* exact_operator_stage_observation =
-                temporal_coordinates.first_order_generalized_alpha.has_value()
-                    ? &pending_dynamic_contact_generalized_alpha_observation
+                !stage_level.integrator_parameters.empty()
+                    ? &pending_dynamic_contact_operator_stage_capture
                            .value()
                     : nullptr;
             auto contact_stage =
@@ -8730,8 +8724,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     *cut_lifecycle,
                     *cut_refresh_cache,
                     transient_active_cut_requests,
-                    temporal_coordinates.stage_time,
-                    temporal_coordinates.stage_alpha_f,
+                    stage_level,
                     h.dt(),
                     previous_state_revision,
                     endpoint_state_revision,
@@ -8739,7 +8732,6 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                     endpoint_solution,
                     driverGeometryTransaction(
                         pending_phase_candidate.geometry_transaction.get()),
-                    temporal_coordinates.first_order_generalized_alpha,
                     exact_operator_stage_observation);
             std::exception_ptr local_stage_storage_failure;
             try {
@@ -8759,7 +8751,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                 local_stage_storage_failure,
                 velocity_extension_artifact_comm,
                 "final_candidate_cut_context_refresh");
-            pending_dynamic_contact_generalized_alpha_observation.reset();
+            pending_dynamic_contact_operator_stage_capture.reset();
           }
 
           // The reinstall window of the endpoint/contact-stage geometry ends
@@ -8820,7 +8812,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               CutTopologyChanged;
         } catch (...) {
           clear_pending_contact_provenance();
-          pending_dynamic_contact_generalized_alpha_observation.reset();
+          pending_dynamic_contact_operator_stage_capture.reset();
           two_fluid_stage.resetAggregationEvidence();
           throw;
         }
@@ -8829,10 +8821,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       [&](svmp::FE::timestepping::TimeHistory& h) {
         energy.requireStagedResidualWorkAtCommitReady(
             h, step_acceptance_attempt);
-        if (capture_dynamic_contact_generalized_alpha) {
+        if (capture_dynamic_contact_operator_stage) {
           const auto [minimum_pending_stage, maximum_pending_stage] =
               globalMinMaxUint64(
-                  pending_dynamic_contact_generalized_alpha_observation
+                  pending_dynamic_contact_operator_stage_capture
                           .has_value()
                       ? 1u
                       : 0u,

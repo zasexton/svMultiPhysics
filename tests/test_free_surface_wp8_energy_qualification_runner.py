@@ -303,16 +303,14 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
             "selection.generalized_alpha_rho_inf = std::nullopt;",
             "selection.generalized_alpha_rho_inf = 0.5;",
         ),
-        "rate": (
-            (
-                "opts.scheme == "
-                "svmp::FE::timestepping::SchemeKind::GeneralizedAlpha &&"
-            ),
-            "true &&",
-        ),
         "resolver-binding": (
-            "contact_stage.resolveTemporalCoordinatesCollectively(",
-            "contact_stage.resolveTemporalCoordinates(",
+            "contact_stage.resolveTimeLevelCollectively(",
+            "contact_stage.resolveTimeLevel(",
+        ),
+        "unsupported-scheme-diagnostic": (
+            "currently supports backward Euler, BDF2, VSVO BDF, and "
+            "generalized-alpha time integration only.",
+            "currently supports every time integration.",
         ),
     }
     for label, (before, after) in mutations.items():
@@ -324,37 +322,111 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
         with pytest.raises(ValueError, match="WP-8 production"):
             runner.validate_wp8_production_source_contract()
 
-    # The contact-stage temporal resolver and its collective wrapper are
-    # found by symbol wherever they are defined; mutate them where they are.
+    # The integrator's guard of a requested first-rate initialization is
+    # found wherever FE/TimeStepping states it; mutate it where it is.
     runner = load_runner()
-    resolver_path = runner.contact_stage_temporal_resolver_source()
+    guards = runner.first_rate_initialization_guards()
+    assert [count for _, count in guards] == [1]
+    guard_path = guards[0][0]
+    guard_source = guard_path.read_text(encoding="utf-8")
+    guard = runner.FIRST_RATE_INITIALIZATION_GUARD.search(guard_source)
+    for label, replacement in {
+        "unguarded": "initialize_first_order_rate_from_pde",
+        "twice": guard.group(0) + " && " + guard.group(0),
+    }.items():
+        mutated = (
+            guard_source[: guard.start()]
+            + replacement
+            + guard_source[guard.end():]
+        )
+        path = tmp_path / f"rate-guard-{label}.cpp"
+        path.write_text(mutated, encoding="utf-8")
+        runner.SOURCE_OVERRIDES.clear()
+        runner.SOURCE_OVERRIDES[guard_path] = path
+        with pytest.raises(ValueError, match="first-rate initialization"):
+            runner.validate_wp8_production_source_contract()
+    runner.SOURCE_OVERRIDES.clear()
+
+    # The FE time-level functions the contact stages rely on (the capability
+    # table, the attempt resolution and its membership test) and the contact
+    # resolver are found by symbol wherever they are defined; mutate them
+    # where they are: an unsupported scheme that certifies a stage, a
+    # nominal stage in place of the captured one, a membership that ignores
+    # the attempt's own end.
+    runner = load_runner()
+    fe_mutations = {
+        "capability-table": (
+            runner.STAGE_CAPABILITY_TABLE,
+            "operatorStageCapabilities",
+            "        case SchemeKind::TRBDF2:\n",
+            "",
+        ),
+        "capability-exact-capture": (
+            runner.STAGE_CAPABILITY_TABLE,
+            "operatorStageCapabilities",
+            "return {.observation_available = true, "
+            ".exact_capture_required = true};",
+            "return {.observation_available = true, .endpoint_stage = true};",
+        ),
+        "nominal-captured-stage": (
+            runner.ATTEMPT_TIME_LEVEL_RESOLVER,
+            "resolveAttemptTimeLevel",
+            ".level = *captured",
+            ".level = endpointTimeLevel(capabilities, record_name, "
+            "temporal_order, history, attempt)",
+        ),
+        "membership-end": (
+            runner.ATTEMPT_TIME_LEVEL_MEMBERSHIP,
+            "timeLevelBelongsToAttempt",
+            "level.step_end_time, static_cast<Real>(history.attemptEndTime())",
+            "level.step_end_time, "
+            "static_cast<Real>(history.time() + history.dt())",
+        ),
+    }
+    for label, (declarator, token, before, after) in fe_mutations.items():
+        fe_path, _ = runner._isolate_production_definition(
+            declarator, token, label
+        )
+        fe_source = fe_path.read_text(encoding="utf-8")
+        mutated = fe_source.replace(before, after, 1)
+        assert mutated != fe_source
+        path = tmp_path / f"fe-{label}.cpp"
+        path.write_text(mutated, encoding="utf-8")
+        runner.SOURCE_OVERRIDES.clear()
+        runner.SOURCE_OVERRIDES[fe_path] = path
+        with pytest.raises(ValueError, match="WP-8 production"):
+            runner.validate_wp8_production_source_contract()
+    runner.SOURCE_OVERRIDES.clear()
+
+    runner = load_runner()
+    resolver_path = runner.contact_stage_time_level_resolver_source()
     resolver_source = resolver_path.read_text(encoding="utf-8")
     resolver_signature = (
-        "FreeSurfaceContactStageTemporalCoordinates\n"
-        "resolveFreeSurfaceContactStageTemporalCoordinates("
+        "OperatorStageMeasurementMetadata\n"
+        "resolveFreeSurfaceContactStageTimeLevel("
     )
     assert resolver_source.count(resolver_signature) == 1
     resolver_mutations = {
-        "stage": (
-            "        .stage_alpha_f = svmp::FE::Real{1.0},",
-            "        .stage_alpha_f = svmp::FE::Real{0.5},",
+        "nominal-capture": (
+            "&captured->time_level",
+            "nullptr",
             "WP-8 production",
         ),
-        "authentic-stage": (
-            "      .stage_time = observation.state_time,",
-            "      .stage_time = static_cast<svmp::FE::Real>(history.time()),",
+        "nominal-stage": (
+            "return std::move(resolved.level);",
+            "return {};",
             "WP-8 production",
         ),
         "duplicate": (
             resolver_signature,
             resolver_signature + "\n    int) { return {}; }\n\n"
             + resolver_signature,
-            "cannot isolate the contact stage temporal resolver",
+            "cannot isolate the contact stage time-level resolver",
         ),
         "missing": (
             resolver_signature,
             resolver_signature.replace("(", "Elsewhere(", 1),
-            "cannot isolate the contact stage temporal resolver",
+            "cannot isolate the contact stage time-level resolver",
         ),
     }
     for label, (before, after, message) in resolver_mutations.items():
@@ -369,36 +441,37 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
     runner.SOURCE_OVERRIDES.clear()
 
     # The nominal scheme stage and generalized-alpha parameter construction
-    # stay out of the code the transient loop composes as step participants.
+    # stay out of the code the transient loop composes as step participants,
+    # and the participant resolves with the run's own capabilities.
     runner = load_runner()
     (collective_path, collective_definition) = (
         runner._isolate_production_definition(
-            runner.COLLECTIVE_CONTACT_STAGE_TEMPORAL_RESOLVER,
-            "resolveTemporalCoordinatesCollectively",
-            "collective contact stage temporal resolver",
+            runner.COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER,
+            "resolveTimeLevelCollectively",
+            "collective contact stage time-level resolver",
         )
     )
     collective_source = collective_path.read_text(encoding="utf-8")
+    anchor = "        transient_scheme.stage_capabilities,\n"
     participant_mutations = {
         "nominal-stage": (
-            "        transient_scheme.scheme,\n",
-            "        transient_scheme.scheme,\n"
-            "        // transient_scheme.stage_alpha_f\n",
+            anchor,
+            anchor + "        // transient_scheme.stage_alpha_f\n",
             "nominal scheme stage",
         ),
-        "nominal-scheme": (
-            "        transient_scheme.scheme,\n",
-            "        svmp::FE::timestepping::SchemeKind::GeneralizedAlpha,\n",
+        "nominal-capabilities": (
+            anchor,
+            "        svmp::FE::timestepping::operatorStageCapabilities("
+            "svmp::FE::timestepping::TimeLoopOptions{}),\n",
             "collective resolution",
         ),
         "parameter-construction": (
-            "        transient_scheme.scheme,\n",
-            "        transient_scheme.scheme,\n"
-            "        // generalizedAlphaFirstOrderFromRhoInf(0.5)\n",
+            anchor,
+            anchor + "        // generalizedAlphaFirstOrderFromRhoInf(0.5)\n",
             "generalized-alpha parameter construction",
         ),
     }
-    assert collective_definition.count("        transient_scheme.scheme,\n") == 1
+    assert collective_definition.count(anchor) == 1
     for label, (before, after, message) in participant_mutations.items():
         mutated = collective_source.replace(before, after, 1)
         assert mutated != collective_source

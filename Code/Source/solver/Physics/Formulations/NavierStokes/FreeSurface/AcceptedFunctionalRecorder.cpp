@@ -2524,12 +2524,14 @@ void recordInitialAcceptedFunctionalBaseline(
       collectiveLevelSetMaintenanceAlgebraicRevision(
           initial_solution,
           activeMeshCommunicator(*sim.fe_system));
+  // The initial state is no attempt's stage: its level is the endpoint
+  // level of the initial time, with no step.
   const auto initial_contact_stages =
       evaluateAcceptedFreeSurfaceContactStages(
           *sim.fe_system,
           functionalRecords(*sim.fe_system).functionalDeclarations(),
-          initial_time,
-          svmp::FE::Real{1.0},
+          svmp::FE::timestepping::endpointTimeLevel(initial_time),
+          svmp::FE::Real{0.0},
           initial_state_revision,
           initial_state_revision,
           initial_solution);

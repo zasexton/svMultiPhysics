@@ -61,15 +61,13 @@ ContactStageParticipant::ContactStageParticipant(
       fitted_ale_operator_stage_state_size(
           fitted_ale_operator_stage_state_size)
 {
-  capture_dynamic_contact_generalized_alpha =
-      has_dynamic_contact_stage &&
-      opts.scheme ==
-          svmp::FE::timestepping::SchemeKind::GeneralizedAlpha &&
+  const bool exact_capture_required =
+      transient_scheme.stage_capabilities.exact_capture_required;
+  capture_dynamic_contact_operator_stage =
+      has_dynamic_contact_stage && exact_capture_required &&
       sim.fe_system->temporalOrder() == 1;
-  if (has_dynamic_contact_stage &&
-      opts.scheme ==
-          svmp::FE::timestepping::SchemeKind::GeneralizedAlpha &&
-      !capture_dynamic_contact_generalized_alpha) {
+  if (has_dynamic_contact_stage && exact_capture_required &&
+      !capture_dynamic_contact_operator_stage) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
         "provenance currently requires a temporal-order-one FE system.");
@@ -79,7 +77,7 @@ ContactStageParticipant::ContactStageParticipant(
 svmp::FE::timestepping::StepHook ContactStageParticipant::hooks()
     const noexcept
 {
-  return capture_dynamic_contact_generalized_alpha
+  return capture_dynamic_contact_operator_stage
              ? svmp::FE::timestepping::StepHook::CandidateStage
              : svmp::FE::timestepping::StepHook::None;
 }
@@ -87,20 +85,17 @@ svmp::FE::timestepping::StepHook ContactStageParticipant::hooks()
 void ContactStageParticipant::onCandidateStage(
     const svmp::FE::timestepping::CandidateStageObservation& observation)
 {
-  std::optional<
-      DynamicContactFirstOrderGeneralizedAlphaObservation>
-      captured;
+  std::optional<DynamicContactOperatorStageCapture> captured;
   std::exception_ptr local_capture_failure;
   try {
-    if (pending_dynamic_contact_generalized_alpha_observation
-            .has_value()) {
+    if (pending_dynamic_contact_operator_stage_capture.has_value()) {
       throw std::logic_error(
           "Dynamic-contact generalized-alpha candidate-stage "
           "provenance is not one-shot.");
     }
-    captured =
-        makeDynamicContactFirstOrderGeneralizedAlphaObservation(
-            observation);
+    // The capture also requires state and rate vectors of the FE state size.
+    captured = makeDynamicContactOperatorStageCapture(
+        observation, fitted_ale_operator_stage_state_size);
     if (!dynamicContactStageMeshRevisionMatches(
             captured->mesh_revision,
             sim.fe_system->meshAccess())) {
@@ -113,19 +108,12 @@ void ContactStageParticipant::onCandidateStage(
             sim.fe_system->meshAccess(),
             free_surface_declarations);
     if (dynamic_contact_solve_attempt_index < 0 ||
-        captured->attempt_index !=
-            dynamic_contact_solve_attempt_index) {
+        captured->time_level.prospective_attempt !=
+            static_cast<std::uint64_t>(
+                dynamic_contact_solve_attempt_index)) {
       throw std::invalid_argument(
           "Dynamic-contact generalized-alpha provenance does not "
           "belong to the active solve/retry attempt.");
-    }
-    if (observation.state_vector->size() !=
-            fitted_ale_operator_stage_state_size ||
-        observation.rate_vector->size() !=
-            fitted_ale_operator_stage_state_size) {
-      throw std::invalid_argument(
-          "Dynamic-contact generalized-alpha provenance has an "
-          "incompatible state/rate layout.");
     }
     // Contact geometry/functionals consume only operator-stage state
     // values. Retaining the exact phi and velocity slices makes
@@ -154,7 +142,7 @@ void ContactStageParticipant::onCandidateStage(
       *captured, active_comm);
   std::exception_ptr local_storage_failure;
   try {
-    pending_dynamic_contact_generalized_alpha_observation.emplace(
+    pending_dynamic_contact_operator_stage_capture.emplace(
         std::move(*captured));
   } catch (...) {
     local_storage_failure = std::current_exception();
@@ -168,7 +156,7 @@ void ContactStageParticipant::onCandidateStage(
 void ContactStageParticipant::beginAttempt(
     const svmp::FE::timestepping::TimeHistory& h)
 {
-  if (capture_dynamic_contact_generalized_alpha) {
+  if (capture_dynamic_contact_operator_stage) {
     if (!dynamic_contact_solve_attempt_step.has_value() ||
         *dynamic_contact_solve_attempt_step != h.stepIndex()) {
       dynamic_contact_solve_attempt_step = h.stepIndex();
@@ -178,7 +166,7 @@ void ContactStageParticipant::beginAttempt(
     }
     const auto [minimum_pending_stage, maximum_pending_stage] =
         collectiveMinMaxUint64(
-            pending_dynamic_contact_generalized_alpha_observation.has_value()
+            pending_dynamic_contact_operator_stage_capture.has_value()
                 ? 1u
                 : 0u,
             active_comm);
@@ -191,18 +179,18 @@ void ContactStageParticipant::beginAttempt(
   }
 }
 
-FreeSurfaceContactStageTemporalCoordinates
-ContactStageParticipant::resolveTemporalCoordinatesCollectively(
+svmp::FE::systems::OperatorStageMeasurementMetadata
+ContactStageParticipant::resolveTimeLevelCollectively(
     const svmp::FE::timestepping::TimeHistory& history,
     int expected_attempt_index,
     std::string_view phase)
 {
-  std::optional<FreeSurfaceContactStageTemporalCoordinates> resolved;
+  std::optional<svmp::FE::systems::OperatorStageMeasurementMetadata> resolved;
   std::exception_ptr local_failure;
   try {
-    if (pending_dynamic_contact_generalized_alpha_observation.has_value() &&
+    if (pending_dynamic_contact_operator_stage_capture.has_value() &&
         !dynamicContactStageProvenanceMatches(
-            *pending_dynamic_contact_generalized_alpha_observation,
+            *pending_dynamic_contact_operator_stage_capture,
             sim.fe_system->meshAccess(),
             free_surface_declarations)) {
       throw std::logic_error(
@@ -210,11 +198,13 @@ ContactStageParticipant::resolveTemporalCoordinatesCollectively(
           "base-mesh or contact-wall provenance is stale for the "
           "live FE mesh.");
     }
-    resolved = resolveFreeSurfaceContactStageTemporalCoordinates(
-        transient_scheme.scheme,
+    resolved = resolveFreeSurfaceContactStageTimeLevel(
+        transient_scheme.stage_capabilities,
+        transient_scheme.stage_record_name,
+        sim.fe_system->temporalOrder(),
         history,
         expected_attempt_index,
-        pending_dynamic_contact_generalized_alpha_observation);
+        pending_dynamic_contact_operator_stage_capture);
   } catch (...) {
     local_failure = std::current_exception();
   }
@@ -225,14 +215,14 @@ ContactStageParticipant::resolveTemporalCoordinatesCollectively(
         "[svMultiPhysics::Application] Contact-stage temporal "
         "coordinates remained unavailable after collective validation.");
   }
-  const auto [minimum_generalized_alpha_present,
-              maximum_generalized_alpha_present] =
+  // Every rank holds the same level: the same parameter count first, so the
+  // per-parameter agreements below run equally often on every rank.
+  const auto& parameters = resolved->integrator_parameters;
+  const auto [minimum_parameter_count, maximum_parameter_count] =
       collectiveMinMaxUint64(
-          resolved->first_order_generalized_alpha.has_value() ? 1u : 0u,
-          active_comm);
+          static_cast<std::uint64_t>(parameters.size()), active_comm);
   bool parameters_agree =
-      minimum_generalized_alpha_present ==
-      maximum_generalized_alpha_present;
+      minimum_parameter_count == maximum_parameter_count;
   const auto require_real_agreement = [&](svmp::FE::Real value) {
     parameters_agree =
         collectiveMinDouble(
@@ -243,16 +233,12 @@ ContactStageParticipant::resolveTemporalCoordinatesCollectively(
                 active_comm) &&
         parameters_agree;
   };
-  require_real_agreement(resolved->stage_time);
-  require_real_agreement(resolved->stage_alpha_f);
-  if (parameters_agree &&
-      maximum_generalized_alpha_present != 0u) {
-    const auto& provenance =
-        *resolved->first_order_generalized_alpha;
-    require_real_agreement(provenance.alpha_m);
-    require_real_agreement(provenance.alpha_f);
-    require_real_agreement(provenance.gamma);
-    require_real_agreement(provenance.dt);
+  require_real_agreement(resolved->state_time);
+  require_real_agreement(resolved->stage_fraction);
+  if (parameters_agree && maximum_parameter_count != 0u) {
+    for (const auto& [name, value] : parameters) {
+      require_real_agreement(value);
+    }
   }
   if (!parameters_agree) {
     throw std::runtime_error(

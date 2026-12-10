@@ -2823,57 +2823,54 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::timestepping::utils::
           generalizedAlphaFirstOrderFromRhoInf(rho_inf);
   ASSERT_GT(parameters.alpha_m, 1.0);
-  const svmp::FE::timestepping::CandidateStageObservation observation{
-      .scheme = svmp::FE::timestepping::SchemeKind::GeneralizedAlpha,
-      .temporal_order = 1,
-      .step_index = 4,
-      .attempt_index = 2,
-      .step_start_time = 0.3,
-      .step_end_time = 0.4,
-      .state_time = 0.3 + parameters.alpha_f * 0.1,
-      .rate_time = 0.3 + parameters.alpha_m * 0.1,
-      .dt = 0.1,
-      .generalized_alpha =
-          svmp::FE::timestepping::GeneralizedAlphaStageMetadata{
-              .alpha_f = parameters.alpha_f,
-              .alpha_m = parameters.alpha_m,
-              .gamma = parameters.gamma,
-          },
-      .mesh_revision =
-          svmp::FE::timestepping::CandidateStageMeshRevision{},
-      .state_vector = &history.u(),
-      .rate_vector = &history.uDot(),
+  namespace ts = svmp::FE::timestepping;
+  // The level the generalized-alpha integrator issues for attempt 2 of step 4
+  // with parameters p, as a candidate-stage observation.
+  const auto observe = [&](const ts::utils::GeneralizedAlphaFirstOrderParams& p) {
+    return ts::test::issuedObservation(
+        ts::SchemeKind::GeneralizedAlpha,
+        ts::test::issuedParameterLevel(
+            p, {.step = 4u, .attempt = 2u, .start = 0.3, .end = 0.4, .dt = 0.1},
+            0.3 + parameters.alpha_f * 0.1, 0.3 + parameters.alpha_m * 0.1),
+        {}, &history.u(), &history.uDot());
   };
+  const auto resolve =
+      [&](ts::SchemeKind scheme, int expected_attempt_index,
+          const std::optional<DynamicContactOperatorStageCapture>& captured) {
+        const auto options = ts::test::schemeOptions(scheme);
+        return svmp::Physics::formulations::navier_stokes::free_surface::
+            resolveFreeSurfaceContactStageTimeLevel(
+                ts::operatorStageCapabilities(options),
+                ts::operatorStageRecordName(options), 1, history,
+                expected_attempt_index, captured);
+      };
+  const auto observation = observe(parameters);
   const auto captured =
-      makeDynamicContactFirstOrderGeneralizedAlphaObservation(observation);
-  EXPECT_EQ(captured.attempt_index, 2);
-  EXPECT_DOUBLE_EQ(captured.provenance.alpha_m, parameters.alpha_m);
-  EXPECT_DOUBLE_EQ(captured.provenance.alpha_f, parameters.alpha_f);
-  EXPECT_DOUBLE_EQ(captured.provenance.gamma, parameters.gamma);
-  EXPECT_DOUBLE_EQ(captured.provenance.dt, 0.1);
+      makeDynamicContactOperatorStageCapture(observation, 4);
+  const auto& captured_parameters = captured.time_level.integrator_parameters;
+  ASSERT_EQ(captured_parameters.size(), 4u);
+  EXPECT_EQ(captured.time_level.prospective_attempt, 2u);
+  EXPECT_DOUBLE_EQ(captured_parameters[0].second, parameters.alpha_m);
+  EXPECT_DOUBLE_EQ(captured_parameters[1].second, parameters.alpha_f);
+  EXPECT_DOUBLE_EQ(captured_parameters[2].second, parameters.gamma);
+  EXPECT_DOUBLE_EQ(captured_parameters[3].second, 0.1);
 
-  const auto resolved = resolveFreeSurfaceContactStageTemporalCoordinates(
-      svmp::FE::timestepping::SchemeKind::GeneralizedAlpha,
-      history,
-      /*expected_attempt_index=*/2,
-      captured);
-  EXPECT_DOUBLE_EQ(resolved.stage_time, observation.state_time);
-  EXPECT_DOUBLE_EQ(resolved.stage_alpha_f, parameters.alpha_f);
-  ASSERT_TRUE(resolved.first_order_generalized_alpha.has_value());
-  EXPECT_EQ(*resolved.first_order_generalized_alpha, captured.provenance);
+  const auto resolved = resolve(ts::SchemeKind::GeneralizedAlpha,
+                                /*expected_attempt_index=*/2, captured);
+  EXPECT_DOUBLE_EQ(resolved.state_time, observation.time_level.state_time);
+  EXPECT_DOUBLE_EQ(resolved.stage_fraction, parameters.alpha_f);
+  ASSERT_FALSE(resolved.integrator_parameters.empty());
+  EXPECT_EQ(resolved.integrator_parameters, captured_parameters);
   EXPECT_THROW(
-      (void)resolveFreeSurfaceContactStageTemporalCoordinates(
-          svmp::FE::timestepping::SchemeKind::GeneralizedAlpha,
-          history,
-          /*expected_attempt_index=*/3,
-          captured),
+      (void)resolve(ts::SchemeKind::GeneralizedAlpha,
+                    /*expected_attempt_index=*/3, captured),
       std::logic_error);
 
-  auto invalid_observation = observation;
-  invalid_observation.generalized_alpha->gamma += 0.125;
+  auto invalid_parameters = parameters;
+  invalid_parameters.gamma += 0.125;
   EXPECT_THROW(
-      (void)makeDynamicContactFirstOrderGeneralizedAlphaObservation(
-          invalid_observation),
+      (void)makeDynamicContactOperatorStageCapture(
+          observe(invalid_parameters), 4),
       std::invalid_argument);
   const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance
       unsupported_custom_parameters{
@@ -2901,14 +2898,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
            svmp::FE::timestepping::SchemeKind::BackwardEuler,
            svmp::FE::timestepping::SchemeKind::BDF2,
            svmp::FE::timestepping::SchemeKind::VSVO_BDF}) {
-    const auto endpoint = resolveFreeSurfaceContactStageTemporalCoordinates(
-        endpoint_scheme,
-        history,
-        /*expected_attempt_index=*/2,
-        std::nullopt);
-    EXPECT_DOUBLE_EQ(endpoint.stage_time, 0.4);
-    EXPECT_DOUBLE_EQ(endpoint.stage_alpha_f, 1.0);
-    EXPECT_FALSE(endpoint.first_order_generalized_alpha.has_value());
+    const auto endpoint = resolve(endpoint_scheme,
+                                  /*expected_attempt_index=*/2,
+                                  std::nullopt);
+    EXPECT_DOUBLE_EQ(endpoint.state_time, 0.4);
+    EXPECT_DOUBLE_EQ(endpoint.stage_fraction, 1.0);
+    EXPECT_TRUE(endpoint.integrator_parameters.empty());
   }
 }
 
@@ -2952,7 +2947,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const std::vector<
       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration>
       declarations{declaration};
-  DynamicContactFirstOrderGeneralizedAlphaObservation observation{
+  DynamicContactOperatorStageCapture observation{
       .mesh_revision = captured,
       .contact_wall_boundary_fingerprint =
           dynamicContactWallBoundaryFingerprint(
@@ -9270,14 +9265,22 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::Real{-0.0};
   const auto contact_stage_declarations =
       svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations();
-  DynamicContactFirstOrderGeneralizedAlphaObservation
+  // The level a generalized-alpha integrator issues with the parameters
+  // above for attempt 0 of step 2 from 0.05 to 0.10.
+  const auto generalized_alpha_level =
+      svmp::FE::timestepping::test::issuedParameterLevel(
+          {.alpha_m = generalized_alpha_provenance.alpha_m,
+           .alpha_f = generalized_alpha_provenance.alpha_f,
+           .gamma = generalized_alpha_provenance.gamma},
+          {.step = 2u,
+           .attempt = 0u,
+           .start = svmp::FE::Real{0.05},
+           .end = svmp::FE::Real{0.10},
+           .dt = generalized_alpha_provenance.dt},
+          svmp::FE::Real{0.075}, svmp::FE::Real{0.075});
+  DynamicContactOperatorStageCapture
       exact_operator_stage_observation{
-          .step_index = 2,
-          .attempt_index = 0,
-          .step_start_time = svmp::FE::Real{0.05},
-          .step_end_time = svmp::FE::Real{0.10},
-          .state_time = svmp::FE::Real{0.075},
-          .rate_time = svmp::FE::Real{0.075},
+          .time_level = generalized_alpha_level,
           .mesh_revision = {
               .geometry_revision = contact_stage_mesh.geometryRevision(),
               .topology_revision = contact_stage_mesh.topologyRevision(),
@@ -9294,7 +9297,6 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .contact_wall_boundary_fingerprint =
               dynamicContactWallBoundaryFingerprint(
                   contact_stage_mesh, contact_stage_declarations),
-          .provenance = generalized_alpha_provenance,
       };
   auto exact_operator_stage_history =
       svmp::FE::timestepping::TimeHistory::allocate(
@@ -9337,15 +9339,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
           lifecycle,
           contact_stage_refresh_cache,
           active_cut_requests,
-          svmp::FE::Real{0.075},
-          svmp::FE::Real{0.5},
+          generalized_alpha_level,
           svmp::FE::Real{0.05},
           previous_state_revision,
           endpoint_state_revision,
           candidate_ready_previous_solution,
           finalized_endpoint_solution,
           nullptr,
-          generalized_alpha_provenance,
           &exact_operator_stage_observation);
   auto& contact_stages = contact_stage_candidate.stages;
   const auto& contact_stage_constraints =
@@ -9489,8 +9489,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       evaluateAcceptedFreeSurfaceContactStages(
           *sim.fe_system,
           svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
-          svmp::FE::Real{0.10},
-          svmp::FE::Real{1.0},
+          svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.10}),
           svmp::FE::Real{0.05},
           previous_state_revision,
           pre_maintenance_endpoint_state_revision,
@@ -9499,7 +9498,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(endpoint_contact_stages.front().state.walls.size(), 1u);
   for (const auto step : {0.025, 0.075}) {
     const auto stages = evaluateAcceptedFreeSurfaceContactStages(
-        *sim.fe_system, contact_stage_declarations, 0.20, 1., step,
+        *sim.fe_system, contact_stage_declarations,
+        svmp::FE::timestepping::endpointTimeLevel(0.20), step,
         previous_state_revision, pre_maintenance_endpoint_state_revision, endpoint_solution);
     ASSERT_EQ(stages.size(), 1u);
     ASSERT_EQ(stages.front().state.walls.size(), 1u);
@@ -9543,8 +9543,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           lifecycle,
           contact_stage_refresh_cache,
           active_cut_requests,
-          svmp::FE::Real{0.10},
-          svmp::FE::Real{1.0},
+          svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.10}),
           svmp::FE::Real{0.05},
           previous_state_revision,
           pre_maintenance_endpoint_state_revision,
@@ -9652,8 +9651,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       evaluateAcceptedFreeSurfaceContactStages(
           *sim.fe_system,
           svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
-          svmp::FE::Real{0.15},
-          svmp::FE::Real{1.0},
+          svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.15}),
           svmp::FE::Real{0.05},
           accepted_state_revision,
           next_state_revision,
@@ -9950,8 +9948,7 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       lifecycle,
       refresh_cache,
       active_cut_requests,
-      svmp::FE::Real{0.10},
-      svmp::FE::Real{1.0},
+      svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.10}),
       svmp::FE::Real{0.05},
       previous_state_revision,
       endpoint_state_revision,
@@ -10001,13 +9998,23 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
           *sim.fe_system)
           .functionalDeclarations();
   const auto& live_mesh = sim.fe_system->meshAccess();
-  DynamicContactFirstOrderGeneralizedAlphaObservation observation{
-      .step_index = 2,
-      .attempt_index = 0,
-      .step_start_time = svmp::FE::Real{0.05},
-      .step_end_time = svmp::FE::Real{0.10},
-      .state_time = svmp::FE::Real{0.05} + provenance.alpha_f * svmp::FE::Real{0.05},
-      .rate_time = svmp::FE::Real{0.05} + provenance.alpha_m * svmp::FE::Real{0.05},
+  // The generalized-alpha levels below are issued for attempt 0 of step 2
+  // from 0.05 to 0.10, with the state and rate times given.
+  const svmp::FE::timestepping::test::IssuedAttempt stage_attempt{
+      .step = 2u,
+      .attempt = 0u,
+      .start = svmp::FE::Real{0.05},
+      .end = svmp::FE::Real{0.10},
+      .dt = provenance.dt,
+  };
+  DynamicContactOperatorStageCapture observation{
+      .time_level = svmp::FE::timestepping::test::issuedParameterLevel(
+          {.alpha_m = provenance.alpha_m,
+           .alpha_f = provenance.alpha_f,
+           .gamma = provenance.gamma},
+          stage_attempt,
+          svmp::FE::Real{0.05} + provenance.alpha_f * svmp::FE::Real{0.05},
+          svmp::FE::Real{0.05} + provenance.alpha_m * svmp::FE::Real{0.05}),
       .mesh_revision = {
           .geometry_revision = live_mesh.geometryRevision(),
           .topology_revision = live_mesh.topologyRevision(),
@@ -10020,7 +10027,6 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       },
       .contact_wall_boundary_fingerprint =
           dynamicContactWallBoundaryFingerprint(live_mesh, declarations),
-      .provenance = provenance,
   };
   observation.operator_stage_state = captureDynamicContactOperatorStageState(
       *sim.fe_system, declarations, operator_stage_history.u(), comm);
@@ -10030,15 +10036,13 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       lifecycle,
       refresh_cache,
       active_cut_requests,
-      observation.state_time,
-      provenance.alpha_f,
+      observation.time_level,
       svmp::FE::Real{0.05},
       previous_state_revision,
       endpoint_state_revision,
       previous_solution,
       edited_endpoint,
       nullptr,
-      provenance,
       &observation);
   ASSERT_EQ(generalized_alpha_stage.stages.size(), 1u);
   ASSERT_EQ(generalized_alpha_stage.stage_solution.size(), size);
@@ -10080,25 +10084,25 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
           .dt = svmp::FE::Real{0.05},
       };
   auto unit_observation = observation;
-  unit_observation.state_time = svmp::FE::Real{0.10};
-  unit_observation.rate_time =
-      svmp::FE::Real{0.05} + unit_provenance.alpha_m * svmp::FE::Real{0.05};
-  unit_observation.provenance = unit_provenance;
+  unit_observation.time_level = svmp::FE::timestepping::test::issuedParameterLevel(
+      {.alpha_m = unit_provenance.alpha_m,
+       .alpha_f = unit_provenance.alpha_f,
+       .gamma = unit_provenance.gamma},
+      stage_attempt, svmp::FE::Real{0.10},
+      svmp::FE::Real{0.05} + unit_provenance.alpha_m * svmp::FE::Real{0.05});
   const auto unit_stage = buildAcceptedFreeSurfaceContactStageCandidate(
       sim,
       *params,
       lifecycle,
       refresh_cache,
       active_cut_requests,
-      unit_observation.state_time,
-      unit_provenance.alpha_f,
+      unit_observation.time_level,
       svmp::FE::Real{0.05},
       previous_state_revision,
       endpoint_state_revision,
       previous_solution,
       edited_endpoint,
       nullptr,
-      unit_provenance,
       &unit_observation);
   ASSERT_EQ(unit_stage.stages.size(), 1u);
   ASSERT_EQ(unit_stage.stage_solution.size(), size);
@@ -10607,7 +10611,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::Physics::formulations::navier_stokes::free_surface::
           functionalRecords(*sim.fe_system)
               .functionalDeclarations(),
-      0.10, 1.0, 0.05, revision, revision, solution);
+      svmp::FE::timestepping::endpointTimeLevel(0.10), 0.05, revision,
+      revision, solution);
   ASSERT_EQ(stages.size(), 1u);
   ASSERT_FALSE(stages.front().declared_functional_masses.empty());
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
@@ -14862,38 +14867,20 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto level = ts::test::issuedParameterLevel(0.5, attempt);
   const auto endpoint =
       ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
-  const auto flat = [](const Level& stage)
-      -> std::optional<fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance> {
-    const auto& parameters = stage.integrator_parameters;
-    if (parameters.empty()) {
-      return std::nullopt;
-    }
-    return fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-        parameters.at(0).second, parameters.at(1).second,
-        parameters.at(2).second, parameters.at(3).second};
-  };
   const auto capture_of = [&](const Level& stage) {
-    return DynamicContactFirstOrderGeneralizedAlphaObservation{
-        .step_index = static_cast<int>(stage.prospective_accepted_step),
-        .attempt_index = static_cast<int>(stage.prospective_attempt),
-        .step_start_time = stage.step_start_time,
-        .step_end_time = stage.step_end_time,
-        .state_time = stage.state_time,
-        .rate_time = stage.rate_time,
+    return DynamicContactOperatorStageCapture{
+        .time_level = stage,
         .mesh_revision = stamp,
         .contact_wall_boundary_fingerprint = 1u,
-        .provenance = *flat(stage),
     };
   };
   const auto build =
-      [&](const Level& stage,
-          const DynamicContactFirstOrderGeneralizedAlphaObservation* capture) {
+      [&](const Level& stage, const DynamicContactOperatorStageCapture* capture) {
         try {
           (void)buildAcceptedFreeSurfaceContactStageCandidate(
               run.sim, *run.params, run.lifecycle, refresh_cache, requests,
-              stage.state_time, stage.stage_fraction, 0.05, 3u, 5u,
-              run.previous_solution, run.solution, nullptr, flat(stage),
-              capture);
+              stage, 0.05, 3u, 5u, run.previous_solution, run.solution,
+              nullptr, capture);
         } catch (const std::invalid_argument& error) {
           return std::string("invalid_argument: ") + error.what();
         } catch (const std::runtime_error& error) {
@@ -14967,7 +14954,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
                                             {}, n);
     EXPECT_EQ(armed.hooks(), exact ? ts::StepHook::CandidateStage
                                    : ts::StepHook::None);
-    EXPECT_EQ(armed.capture_dynamic_contact_generalized_alpha, exact);
+    EXPECT_EQ(armed.capture_dynamic_contact_operator_stage, exact);
     const fs::ContactStageParticipant without_contact(
         run.context(scheme, name), false, {}, n);
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
@@ -15071,23 +15058,21 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto resolve = [&](fs::ContactStageParticipant& contact,
                            int attempt_index) {
     try {
-      const auto stage = contact.resolveTemporalCoordinatesCollectively(
+      const auto stage = contact.resolveTimeLevelCollectively(
           h, attempt_index, "contact_stage_participant_test");
-      if (!stage.first_order_generalized_alpha.has_value()) {
-        EXPECT_EQ(bits(stage.stage_time), bits(h.attemptEndTime()));
-        EXPECT_EQ(bits(stage.stage_alpha_f), bits(1.0));
+      if (stage.integrator_parameters.empty()) {
+        EXPECT_EQ(bits(stage.state_time), bits(h.attemptEndTime()));
+        EXPECT_EQ(bits(stage.stage_fraction), bits(1.0));
+        // The attempt's endpoint level with the run's row and record name.
+        const auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+        EXPECT_EQ(stage, ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
+                                               ts::operatorStageRecordName(options),
+                                               1, h, attempt_index));
         return std::string("endpoint");
       }
-      EXPECT_EQ(bits(stage.stage_time), bits(level.state_time));
-      EXPECT_EQ(bits(stage.stage_alpha_f), bits(level.stage_fraction));
-      EXPECT_EQ(bits(stage.first_order_generalized_alpha->alpha_m),
-                bits(level.integrator_parameters.at(0).second));
-      EXPECT_EQ(bits(stage.first_order_generalized_alpha->alpha_f),
-                bits(level.integrator_parameters.at(1).second));
-      EXPECT_EQ(bits(stage.first_order_generalized_alpha->gamma),
-                bits(level.integrator_parameters.at(2).second));
-      EXPECT_EQ(bits(stage.first_order_generalized_alpha->dt),
-                bits(level.integrator_parameters.at(3).second));
+      EXPECT_EQ(bits(stage.state_time), bits(level.state_time));
+      EXPECT_EQ(bits(stage.stage_fraction), bits(level.stage_fraction));
+      EXPECT_EQ(stage, level);
       return std::string("captured");
     } catch (const std::logic_error& error) {
       return std::string(error.what());
@@ -15112,23 +15097,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(resolve(*contact, 0), missing) << "nothing captured yet";
   ASSERT_EQ(capture(*contact, ready), "captured");
   ASSERT_TRUE(
-      contact->pending_dynamic_contact_generalized_alpha_observation.has_value());
+      contact->pending_dynamic_contact_operator_stage_capture.has_value());
   const auto& captured =
-      *contact->pending_dynamic_contact_generalized_alpha_observation;
-  EXPECT_EQ(captured.step_index, 1);
-  EXPECT_EQ(captured.attempt_index, 0);
-  EXPECT_EQ(bits(captured.step_start_time), bits(level.step_start_time));
-  EXPECT_EQ(bits(captured.step_end_time), bits(level.step_end_time));
-  EXPECT_EQ(bits(captured.state_time), bits(level.state_time));
-  EXPECT_EQ(bits(captured.rate_time), bits(level.rate_time));
-  EXPECT_EQ(bits(captured.provenance.alpha_m),
-            bits(level.integrator_parameters.at(0).second));
-  EXPECT_EQ(bits(captured.provenance.alpha_f),
-            bits(level.integrator_parameters.at(1).second));
-  EXPECT_EQ(bits(captured.provenance.gamma),
-            bits(level.integrator_parameters.at(2).second));
-  EXPECT_EQ(bits(captured.provenance.dt),
-            bits(level.integrator_parameters.at(3).second));
+      *contact->pending_dynamic_contact_operator_stage_capture;
+  EXPECT_EQ(captured.time_level.prospective_accepted_step, 1u);
+  EXPECT_EQ(captured.time_level.prospective_attempt, 0u);
+  EXPECT_EQ(ts::test::realWords(captured.time_level),
+            ts::test::realWords(level));
+  EXPECT_EQ(captured.time_level, level);
   EXPECT_EQ(captured.mesh_revision, stamp);
   EXPECT_NE(captured.contact_wall_boundary_fingerprint, 0u);
   EXPECT_EQ(captured.operator_stage_state.full_state_size, n);
@@ -15190,7 +15166,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       EXPECT_EQ(outcome, texts[row]) << name;
     }
     EXPECT_FALSE(
-        fresh->pending_dynamic_contact_generalized_alpha_observation.has_value())
+        fresh->pending_dynamic_contact_operator_stage_capture.has_value())
         << name;
   }
   {
@@ -15198,14 +15174,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
     EXPECT_EQ(capture(*fresh, ready), "invalid_argument: " + other_attempt)
         << "no attempt began";
     EXPECT_FALSE(
-        fresh->pending_dynamic_contact_generalized_alpha_observation.has_value());
+        fresh->pending_dynamic_contact_operator_stage_capture.has_value());
   }
 
   auto backward_euler = participant(ts::SchemeKind::BackwardEuler);
   EXPECT_EQ(backward_euler->hooks(), ts::StepHook::None);
   EXPECT_EQ(resolve(*backward_euler, 0), "endpoint");
-  backward_euler->pending_dynamic_contact_generalized_alpha_observation =
-      captured;
+  backward_euler->pending_dynamic_contact_operator_stage_capture = captured;
   EXPECT_EQ(resolve(*backward_euler, 0),
             "Endpoint contact-stage construction received generalized-alpha "
             "provenance.");

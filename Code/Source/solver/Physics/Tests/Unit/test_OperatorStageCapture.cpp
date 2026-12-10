@@ -58,30 +58,32 @@ ts::CandidateStageObservation generalizedAlphaStage(
     const svmp::FE::backends::GenericVector* rate)
 {
     const auto provenance = rhoInfinityHalf(0.1);
-    ts::CandidateStageObservation observation;
-    observation.scheme = ts::SchemeKind::GeneralizedAlpha;
-    observation.temporal_order = 1;
-    observation.step_index = 3;
-    observation.attempt_index = 1;
-    observation.step_start_time = 0.2;
-    observation.dt = 0.1;
-    observation.step_end_time = 0.2 + 0.1;
-    observation.state_time = 0.2 + provenance.alpha_f * 0.1;
-    observation.rate_time = 0.2 + provenance.alpha_m * 0.1;
-    observation.generalized_alpha = ts::GeneralizedAlphaStageMetadata{
-        .alpha_f = provenance.alpha_f,
-        .alpha_m = provenance.alpha_m,
-        .gamma = provenance.gamma,
-    };
-    observation.mesh_revision = ts::CandidateStageMeshRevision{
-        .geometry_revision = 11u,
-        .topology_revision = 12u,
-        .ownership_revision = 13u,
-        .numbering_revision = 14u,
-    };
-    observation.state_vector = state;
-    observation.rate_vector = rate;
-    return observation;
+    return ts::test::issuedObservation(
+        ts::SchemeKind::GeneralizedAlpha,
+        ts::test::issuedParameterLevel(
+            {.alpha_m = provenance.alpha_m, .alpha_f = provenance.alpha_f, .gamma = provenance.gamma},
+            {.step = 3u, .attempt = 1u, .start = 0.2, .end = 0.2 + 0.1, .dt = 0.1}, 0.2 + provenance.alpha_f * 0.1,
+            0.2 + provenance.alpha_m * 0.1),
+        {}, state, rate,
+        ts::CandidateStageMeshRevision{
+            .geometry_revision = 11u,
+            .topology_revision = 12u,
+            .ownership_revision = 13u,
+            .numbering_revision = 14u,
+        });
+}
+
+/// The contact stage the resolver gives for the run's integrator @p scheme
+/// (its capability row and record name) at temporal order one.
+svmp::FE::systems::OperatorStageMeasurementMetadata resolveContactStage(
+    ts::SchemeKind scheme, const ts::TimeHistory& history, int expected_attempt_index,
+    const std::optional<svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageCapture>&
+        captured)
+{
+    const auto options = ts::test::schemeOptions(scheme);
+    return svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTimeLevel(
+        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), 1, history,
+        expected_attempt_index, captured);
 }
 
 } // namespace
@@ -190,30 +192,34 @@ TEST(OperatorStageCapture, ObservesACompleteFirstOrderGeneralizedAlphaStage)
     const auto observation = generalizedAlphaStage(state.get(), rate.get());
 
     const auto captured =
-        svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(observation);
-    EXPECT_EQ(captured.step_index, 3);
-    EXPECT_EQ(captured.attempt_index, 1);
+        svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactOperatorStageCapture(observation, 4);
+    EXPECT_EQ(captured.time_level.prospective_accepted_step, 3u);
+    EXPECT_EQ(captured.time_level.prospective_attempt, 1u);
     EXPECT_EQ(captured.mesh_revision, *observation.mesh_revision);
-    EXPECT_DOUBLE_EQ(captured.provenance.dt, 0.1);
-    EXPECT_DOUBLE_EQ(captured.state_time, observation.state_time);
+    EXPECT_DOUBLE_EQ(captured.time_level.integrator_parameters.at(3).second, 0.1);
+    EXPECT_DOUBLE_EQ(captured.time_level.state_time, observation.time_level.state_time);
     EXPECT_EQ(captured.contact_wall_boundary_fingerprint, 0u);
     EXPECT_TRUE(captured.operator_stage_state.fields.empty());
 
     auto stale_time = observation;
     stale_time.state_time += 1.0e-3;
+    stale_time.time_level.state_time += 1.0e-3;
     EXPECT_THROW(
-        (void)svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(stale_time),
+        (void)svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactOperatorStageCapture(stale_time, 4),
         std::invalid_argument);
-    auto endpoint_scheme = observation;
-    endpoint_scheme.scheme = ts::SchemeKind::BackwardEuler;
+    const auto endpoint_scheme = ts::test::issuedObservation(
+        ts::SchemeKind::BackwardEuler,
+        ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+                                      {.step = 3u, .attempt = 1u, .start = 0.2, .end = 0.2 + 0.1, .dt = 0.1}),
+        {}, state.get(), rate.get(), *observation.mesh_revision);
     EXPECT_THROW(
-        (void)svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(
-            endpoint_scheme),
+        (void)svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactOperatorStageCapture(
+            endpoint_scheme, 4),
         std::invalid_argument);
     auto no_state = observation;
     no_state.state_vector = nullptr;
     EXPECT_THROW(
-        (void)svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(no_state),
+        (void)svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactOperatorStageCapture(no_state, 4),
         std::invalid_argument);
 }
 
@@ -224,11 +230,10 @@ TEST(OperatorStageCapture, ResolvesEndpointAndAuthenticGeneralizedAlphaStages)
     history.setDt(0.1);
     history.setStepIndex(2);
 
-    const auto endpoint = svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-        ts::SchemeKind::BDF2, history, 0, std::nullopt);
-    EXPECT_DOUBLE_EQ(endpoint.stage_time, 0.2 + 0.1);
-    EXPECT_DOUBLE_EQ(endpoint.stage_alpha_f, 1.0);
-    EXPECT_FALSE(endpoint.first_order_generalized_alpha.has_value());
+    const auto endpoint = resolveContactStage(ts::SchemeKind::BDF2, history, 0, std::nullopt);
+    EXPECT_DOUBLE_EQ(endpoint.state_time, 0.2 + 0.1);
+    EXPECT_DOUBLE_EQ(endpoint.stage_fraction, 1.0);
+    EXPECT_TRUE(endpoint.integrator_parameters.empty());
 
     const auto factory = ts::test::createTestFactory();
     if (!factory) {
@@ -237,29 +242,25 @@ TEST(OperatorStageCapture, ResolvesEndpointAndAuthenticGeneralizedAlphaStages)
     const auto state = factory->createVector(4);
     const auto rate = factory->createVector(4);
     const auto observation =
-        svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(
-            generalizedAlphaStage(state.get(), rate.get()));
-    const auto stage = svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-        ts::SchemeKind::GeneralizedAlpha, history, 1, observation);
-    EXPECT_DOUBLE_EQ(stage.stage_time, observation.state_time);
-    EXPECT_DOUBLE_EQ(stage.stage_alpha_f, observation.provenance.alpha_f);
-    ASSERT_TRUE(stage.first_order_generalized_alpha.has_value());
-    EXPECT_DOUBLE_EQ(stage.first_order_generalized_alpha->alpha_m,
-                     observation.provenance.alpha_m);
+        svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactOperatorStageCapture(
+            generalizedAlphaStage(state.get(), rate.get()), 4);
+    const auto stage = resolveContactStage(ts::SchemeKind::GeneralizedAlpha, history, 1, observation);
+    EXPECT_DOUBLE_EQ(stage.state_time, observation.time_level.state_time);
+    EXPECT_DOUBLE_EQ(stage.stage_fraction, observation.time_level.integrator_parameters.at(1).second);
+    ASSERT_FALSE(stage.integrator_parameters.empty());
+    EXPECT_DOUBLE_EQ(stage.integrator_parameters.at(0).second,
+                     observation.time_level.integrator_parameters.at(0).second);
 
     // Another attempt, a missing observation, or an endpoint scheme with
     // generalized-alpha provenance are rejected.
     EXPECT_THROW(
-        (void)svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-            ts::SchemeKind::GeneralizedAlpha, history, 2, observation),
+        (void)resolveContactStage(ts::SchemeKind::GeneralizedAlpha, history, 2, observation),
         std::logic_error);
     EXPECT_THROW(
-        (void)svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-            ts::SchemeKind::GeneralizedAlpha, history, 1, std::nullopt),
+        (void)resolveContactStage(ts::SchemeKind::GeneralizedAlpha, history, 1, std::nullopt),
         std::logic_error);
     EXPECT_THROW(
-        (void)svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-            ts::SchemeKind::BackwardEuler, history, 1, observation),
+        (void)resolveContactStage(ts::SchemeKind::BackwardEuler, history, 1, observation),
         std::logic_error);
 }
 
@@ -344,11 +345,10 @@ TEST(OperatorStageCapture, EndpointContactStageTimeIsTheAttemptEndBitForBit)
     for (const auto& row : rows) {
         SCOPED_TRACE(row.name);
         const auto history = attemptClock(row.start, row.dt, row.end, row.step_index);
-        const auto stage = free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-            row.scheme, history, /*expected_attempt_index=*/0, std::nullopt);
-        EXPECT_EQ(realBits(stage.stage_time), row.end);
-        EXPECT_EQ(realBits(stage.stage_alpha_f), kOne);
-        EXPECT_FALSE(stage.first_order_generalized_alpha.has_value());
+        const auto stage = resolveContactStage(row.scheme, history, /*expected_attempt_index=*/0, std::nullopt);
+        EXPECT_EQ(realBits(stage.state_time), row.end);
+        EXPECT_EQ(realBits(stage.stage_fraction), kOne);
+        EXPECT_TRUE(stage.integrator_parameters.empty());
     }
     EXPECT_NE(realBits(fromBits(kT02) + fromBits(kT07)), kT09);
 }
@@ -388,38 +388,31 @@ TEST(OperatorStageCapture, GeneralizedAlphaContactStageKeepsTheObservedBits)
     };
     for (const auto& row : rows) {
         SCOPED_TRACE(row.name);
-        ts::CandidateStageObservation observation;
-        observation.scheme = ts::SchemeKind::GeneralizedAlpha;
-        observation.temporal_order = 1;
-        observation.step_index = row.step_index + 1;
-        observation.attempt_index = 0;
-        observation.step_start_time = fromBits(row.start);
-        observation.step_end_time = fromBits(row.end);
-        observation.state_time = fromBits(row.state_time);
-        observation.rate_time = fromBits(row.rate_time);
-        observation.dt = fromBits(row.dt);
-        observation.generalized_alpha = ts::GeneralizedAlphaStageMetadata{
-            .alpha_f = fromBits(row.alpha_f),
-            .alpha_m = fromBits(row.alpha_m),
-            .gamma = fromBits(row.gamma),
-        };
-        observation.mesh_revision = ts::CandidateStageMeshRevision{};
-        observation.state_vector = state.get();
-        observation.rate_vector = rate.get();
+        const auto observation = ts::test::issuedObservation(
+            ts::SchemeKind::GeneralizedAlpha,
+            ts::test::issuedParameterLevel({.alpha_m = fromBits(row.alpha_m),
+                                            .alpha_f = fromBits(row.alpha_f),
+                                            .gamma = fromBits(row.gamma)},
+                                           {.step = static_cast<std::uint64_t>(row.step_index + 1),
+                                            .attempt = 0u,
+                                            .start = fromBits(row.start),
+                                            .end = fromBits(row.end),
+                                            .dt = fromBits(row.dt)},
+                                           fromBits(row.state_time), fromBits(row.rate_time)),
+            {}, state.get(), rate.get());
 
-        const auto captured =
-            free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(observation);
+        const auto captured = free_surface::makeDynamicContactOperatorStageCapture(observation, 4);
         const auto history = attemptClock(row.start, row.dt, row.end, row.step_index);
-        const auto stage = free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-            ts::SchemeKind::GeneralizedAlpha, history, /*expected_attempt_index=*/0, captured);
-        EXPECT_EQ(realBits(stage.stage_time), row.state_time);
-        EXPECT_EQ(realBits(stage.stage_alpha_f), row.alpha_f);
-        ASSERT_TRUE(stage.first_order_generalized_alpha.has_value());
-        const auto& coordinates = *stage.first_order_generalized_alpha;
-        EXPECT_EQ(realBits(coordinates.alpha_m), row.alpha_m);
-        EXPECT_EQ(realBits(coordinates.alpha_f), row.alpha_f);
-        EXPECT_EQ(realBits(coordinates.gamma), row.gamma);
-        EXPECT_EQ(realBits(coordinates.dt), row.dt);
+        const auto stage =
+            resolveContactStage(ts::SchemeKind::GeneralizedAlpha, history, /*expected_attempt_index=*/0, captured);
+        EXPECT_EQ(realBits(stage.state_time), row.state_time);
+        EXPECT_EQ(realBits(stage.stage_fraction), row.alpha_f);
+        ASSERT_EQ(stage.integrator_parameters.size(), 4u);
+        const auto& coordinates = stage.integrator_parameters;
+        EXPECT_EQ(realBits(coordinates[0].second), row.alpha_m);
+        EXPECT_EQ(realBits(coordinates[1].second), row.alpha_f);
+        EXPECT_EQ(realBits(coordinates[2].second), row.gamma);
+        EXPECT_EQ(realBits(coordinates[3].second), row.dt);
     }
 }
 
@@ -650,17 +643,6 @@ const std::string kStaleCapture =
     "Dynamic-contact generalized-alpha stage provenance is stale for the "
     "current candidate step.";
 
-/// The parameters of @p level as the record's flat members, in list order.
-std::optional<Provenance> flatParameters(const Level& level)
-{
-    const auto& parameters = level.integrator_parameters;
-    if (parameters.empty()) {
-        return std::nullopt;
-    }
-    return Provenance{parameters.at(0).second, parameters.at(1).second,
-                      parameters.at(2).second, parameters.at(3).second};
-}
-
 /// A level whose parameter @p index is moved by @p delta, in the list and in
 /// the generalized_alpha member that mirrors it.
 Level withMovedParameter(Level level, std::size_t index, Real delta)
@@ -708,7 +690,7 @@ TEST(OperatorStageCapture, CaptureRefusesAnIncompleteOrInconsistentStageWithItsT
     };
     const auto capture = [](const ts::CandidateStageObservation& observation) {
         try {
-            (void)free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(observation);
+            (void)free_surface::makeDynamicContactOperatorStageCapture(observation, 4);
         } catch (const std::invalid_argument& error) {
             return std::string(error.what());
         }
@@ -756,6 +738,19 @@ TEST(OperatorStageCapture, CaptureRefusesAnIncompleteOrInconsistentStageWithItsT
                                 level.integrator_parameters.clear();
                                 level.generalized_alpha.reset();
                             }));
+    // The capture's readiness also refuses vectors of another size (with the
+    // completeness text) and one vector for both state and rate.
+    const auto other_size = factory->createVector(5);
+    {
+        auto observation = ready;
+        observation.state_vector = other_size.get();
+        incomplete.emplace_back("state vector of another size", observation);
+    }
+    {
+        auto observation = ready;
+        observation.rate_vector = observation.state_vector;
+        incomplete.emplace_back("one vector for state and rate", observation);
+    }
     for (const auto& [name, observation] : incomplete) {
         EXPECT_EQ(capture(observation), kIncompleteCapture) << name;
     }
@@ -779,6 +774,9 @@ TEST(OperatorStageCapture, CaptureRefusesAnIncompleteOrInconsistentStageWithItsT
     EXPECT_EQ(capture(observe(ts::SchemeKind::GeneralizedAlpha, ts::test::issuedParameterLevel(0.0, attempt))),
               "captured")
         << "alpha_f = 1";
+    const auto captured = free_surface::makeDynamicContactOperatorStageCapture(ready, 4);
+    EXPECT_EQ(captured.time_level, ready.time_level);
+    EXPECT_EQ(captured.mesh_revision, *ready.mesh_revision);
 }
 
 // The contact stage of each integrator, with and without a captured stage: the
@@ -799,24 +797,27 @@ TEST(OperatorStageCapture, ResolverTakesTheEndpointOrTheCapturedStageOfEachInteg
         .step = 3u, .attempt = 1u, .start = fromBits(kT12), .end = fromBits(kT125), .dt = fromBits(kRemainder)};
     const auto history = attemptClock(kT12, kRemainder, kT125, 2);
     const auto level = ts::test::issuedParameterLevel(0.5, attempt);
-    const std::optional<free_surface::DynamicContactFirstOrderGeneralizedAlphaObservation> captured =
-        free_surface::makeDynamicContactFirstOrderGeneralizedAlphaObservation(ts::test::issuedObservation(
-            ts::SchemeKind::GeneralizedAlpha, level, {}, state.get(), rate.get()));
-    const std::optional<free_surface::DynamicContactFirstOrderGeneralizedAlphaObservation> none;
+    const std::optional<free_surface::DynamicContactOperatorStageCapture> captured =
+        free_surface::makeDynamicContactOperatorStageCapture(
+            ts::test::issuedObservation(ts::SchemeKind::GeneralizedAlpha, level, {}, state.get(), rate.get()), 4);
+    const std::optional<free_surface::DynamicContactOperatorStageCapture> none;
     const auto resolve = [&](ts::SchemeKind scheme, const ts::TimeHistory& clock, int attempt_index,
-                             const std::optional<free_surface::DynamicContactFirstOrderGeneralizedAlphaObservation>&
-                                 stage_capture) {
+                             const std::optional<free_surface::DynamicContactOperatorStageCapture>& stage_capture) {
         try {
-            const auto stage = free_surface::resolveFreeSurfaceContactStageTemporalCoordinates(
-                scheme, clock, attempt_index, stage_capture);
-            if (!stage.first_order_generalized_alpha.has_value()) {
-                EXPECT_EQ(realBits(stage.stage_time), realBits(clock.attemptEndTime()));
-                EXPECT_EQ(realBits(stage.stage_alpha_f), kOne);
+            const auto stage = resolveContactStage(scheme, clock, attempt_index, stage_capture);
+            if (stage.integrator_parameters.empty()) {
+                EXPECT_EQ(realBits(stage.state_time), realBits(clock.attemptEndTime()));
+                EXPECT_EQ(realBits(stage.stage_fraction), kOne);
+                // The attempt's endpoint level, with the integrator's row and name.
+                const auto options = ts::test::schemeOptions(scheme);
+                EXPECT_EQ(stage, ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
+                                                       ts::operatorStageRecordName(options), 1, clock,
+                                                       attempt_index));
                 return std::string("endpoint");
             }
-            EXPECT_EQ(realBits(stage.stage_time), realBits(level.state_time));
-            EXPECT_EQ(realBits(stage.stage_alpha_f), realBits(level.stage_fraction));
-            EXPECT_EQ(stage.first_order_generalized_alpha, flatParameters(level));
+            EXPECT_EQ(realBits(stage.state_time), realBits(level.state_time));
+            EXPECT_EQ(realBits(stage.stage_fraction), realBits(level.stage_fraction));
+            EXPECT_EQ(stage, stage_capture->time_level);
             return std::string("captured");
         } catch (const std::logic_error& error) {
             return std::string(error.what());
@@ -888,9 +889,8 @@ TEST(OperatorStageCapture, StageEvaluationRefusesAnIncompleteProvenance)
     const auto evaluate = [&](const Level& level, Real step_length, std::uint64_t previous = 3u,
                               std::uint64_t endpoint = 5u) {
         try {
-            (void)free_surface::evaluateAcceptedFreeSurfaceContactStages(
-                system, declarations, level.state_time, level.stage_fraction, step_length, previous, endpoint,
-                solution, flatParameters(level));
+            (void)free_surface::evaluateAcceptedFreeSurfaceContactStages(system, declarations, level, step_length,
+                                                                         previous, endpoint, solution);
         } catch (const std::runtime_error& error) {
             return std::string(error.what());
         }
@@ -929,4 +929,8 @@ TEST(OperatorStageCapture, StageEvaluationRefusesAnIncompleteProvenance)
     }
     EXPECT_EQ(evaluate(endpoint, 0.05, 0u, 5u), incomplete) << "no previous state revision";
     EXPECT_EQ(evaluate(endpoint, 0.05, 3u, 0u), incomplete) << "no endpoint state revision";
+    // The level's times are all finite on every level an evaluation receives;
+    // a start time that is not is refused with the same text.
+    EXPECT_EQ(evaluate(edited(endpoint, [&](Level& level) { level.step_start_time = nan; }), 0.05), incomplete)
+        << "start time not finite";
 }

@@ -131,6 +131,28 @@ void applyDeclaredStageWallSlipDissipation(
       state.line_friction_dissipation + state.wall_slip_dissipation;
 }
 
+/**
+ * The parameters of @p level in the flat record of an accepted contact
+ * stage, which holds the four values the integrator issues in its list order
+ * (temporary: the record takes the level itself next).  Filled by position;
+ * no entry is read by name.
+ */
+std::optional<FreeSurfaceFirstOrderGeneralizedAlphaProvenance> flatStageParameters(
+    const svmp::FE::systems::OperatorStageMeasurementMetadata& level)
+{
+  const auto& parameters = level.integrator_parameters;
+  if (parameters.empty()) {
+    return std::nullopt;
+  }
+  if (parameters.size() != 4u) {
+    throw std::invalid_argument(
+        "Accepted contact-stage parameters do not fill the stage record.");
+  }
+  return FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
+      parameters[0].second, parameters[1].second, parameters[2].second,
+      parameters[3].second};
+}
+
 } // namespace
 
 std::uint64_t acceptedContactStageRevision(
@@ -181,30 +203,11 @@ std::uint64_t acceptedContactStageRevision(
 std::vector<FreeSurfaceAcceptedContactStageState>
 evaluateAcceptedFreeSurfaceContactStages(
     const svmp::FE::systems::FESystem& system,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
-        declarations,
-    svmp::FE::Real stage_time,
-    svmp::FE::Real stage_alpha_f,
-    std::uint64_t previous_state_revision,
-    std::uint64_t endpoint_state_revision,
-    std::span<const svmp::FE::Real> stage_solution,
-    const std::optional<FreeSurfaceFirstOrderGeneralizedAlphaProvenance>&
-        first_order_generalized_alpha)
-{
-  const auto dt = first_order_generalized_alpha ? first_order_generalized_alpha->dt : 0.;
-  return evaluateAcceptedFreeSurfaceContactStages(
-      system, declarations, stage_time, stage_alpha_f, dt, previous_state_revision,
-      endpoint_state_revision, stage_solution, first_order_generalized_alpha);
-}
-
-std::vector<FreeSurfaceAcceptedContactStageState>
-evaluateAcceptedFreeSurfaceContactStages(
-    const svmp::FE::systems::FESystem& system,
     std::span<const FreeSurfaceDiscreteFunctionalDeclaration> declarations,
-    svmp::FE::Real stage_time, svmp::FE::Real stage_alpha_f, svmp::FE::Real step_length,
+    const svmp::FE::systems::OperatorStageMeasurementMetadata& stage_level,
+    svmp::FE::Real step_length,
     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
-    std::span<const svmp::FE::Real> stage_solution,
-    const std::optional<FreeSurfaceFirstOrderGeneralizedAlphaProvenance>& first_order_generalized_alpha)
+    std::span<const svmp::FE::Real> stage_solution)
 {
   const auto comm = activeSystemCommunicator(system);
   const auto dynamic_count = static_cast<std::size_t>(std::count_if(
@@ -235,19 +238,18 @@ evaluateAcceptedFreeSurfaceContactStages(
   if (dynamic_count == 0) {
     return {};
   }
+  // The stage of the level: finite times and a stage fraction in (0, 1];
+  // with integrator parameters, parameters of the issuing integrator's family
+  // that agree with the stage fraction and with the step length.
+  const auto identities = svmp::FE::systems::operatorStageTimeIdentities(
+      stage_level, svmp::FE::Real{512.0});
+  const svmp::FE::Real stage_time = stage_level.state_time;
   const bool local_provenance_incomplete =
-      !std::isfinite(stage_time) || !std::isfinite(stage_alpha_f) ||
+      !(identities.finite_times && identities.stage_fraction) ||
       !std::isfinite(step_length) || step_length < 0. ||
-      !(stage_alpha_f > svmp::FE::Real{0.0}) ||
-      stage_alpha_f > svmp::FE::Real{1.0} ||
       previous_state_revision == 0u || endpoint_state_revision == 0u ||
-      (first_order_generalized_alpha.has_value() &&
-       (!firstOrderGeneralizedAlphaContactProvenanceValid(
-            *first_order_generalized_alpha) ||
-        !contactStageRealValuesMatch(
-            stage_alpha_f,
-            first_order_generalized_alpha->alpha_f) ||
-        !contactStageRealValuesMatch(step_length, first_order_generalized_alpha->dt)));
+      !svmp::FE::timestepping::timeLevelParametersAgree(stage_level, step_length)
+           .all();
   if (collectiveAnyTrue(local_provenance_incomplete, comm)) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Accepted contact-stage provenance is incomplete.");
@@ -449,12 +451,14 @@ evaluateAcceptedFreeSurfaceContactStages(
     std::exception_ptr local_completion_failure;
     try {
       finalizeFreeSurfaceDynamicContactState(state);
+      // Until the stage holds its level, its flat members are copies of the
+      // level's stage time, stage fraction and parameters.
+      const auto flat_parameters = flatStageParameters(stage_level);
       stages.push_back(
           FreeSurfaceAcceptedContactStageState{
               .stage_time = stage_time,
-              .stage_alpha_f = stage_alpha_f,
-              .first_order_generalized_alpha =
-                  first_order_generalized_alpha,
+              .stage_alpha_f = stage_level.stage_fraction,
+              .first_order_generalized_alpha = flat_parameters,
               .previous_state_revision = previous_state_revision,
               .endpoint_state_revision = endpoint_state_revision,
               .stage_state_revision = acceptedContactStageRevision(
@@ -462,9 +466,9 @@ evaluateAcceptedFreeSurfaceContactStages(
                   endpoint_state_revision,
                   snapshot_revision,
                   stage_time,
-                  stage_alpha_f,
+                  stage_level.stage_fraction,
                   stage_solution,
-                  first_order_generalized_alpha),
+                  flat_parameters),
               .geometry_revision = snapshot.revision(),
               .state = std::move(state),
           });
