@@ -486,49 +486,6 @@ TEST(TimeLevel, ParameterBodyIssuesTheListInRecordOrder)
     EXPECT_NE(copy, level);
 }
 
-// The stored rate-stencil time equals operatorStageRateStencilTime of the same
-// level bit for bit, on the F0.3 rows: endpoint levels (state - start), and
-// parameter levels at rho_inf = 0.5 (equal and shorter steps) and at
-// alpha_f = 1.  The gamma fallback of that function (gamma = 1/2 + alpha_m -
-// alpha_f when no gamma is recorded) agrees with the issued gamma on equal
-// steps, where the issued gamma is that value.
-TEST(TimeLevel, RateStencilTimeEqualsTheRecordedStageFunction)
-{
-    const auto endpoint = ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler));
-    for (const auto& [start, end, dt] : {std::array<std::uint64_t, 3>{kOne, kT11, kTenth},
-                                         std::array<std::uint64_t, 3>{kT12, kT125, kRemainder},
-                                         std::array<std::uint64_t, 3>{kT02, kT09, kT07}}) {
-        const auto level = ts::endpointTimeLevel(endpoint, "BackwardEuler", 1, 1u, 0u, fromBits(start), fromBits(end),
-                                                 fromBits(dt));
-        EXPECT_EQ(bits(level.rate_stencil_time), bits(systems::operatorStageRateStencilTime(level)));
-    }
-    const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha);
-    const auto capabilities = ts::operatorStageCapabilities(options);
-    struct Row {
-        const char* name;
-        double rho_inf;
-        double previous_step;
-        std::uint64_t dt;
-        std::uint64_t rate_stencil_time;  // the F0.3 golden's bits
-    };
-    for (const auto& row : {Row{"rho_inf = 0.5", 0.5, 0.1, kTenth, 0x3fab4e81b4e81b50u},
-                            Row{"rho_inf = 0.5, shorter step", 0.5, 0.1, kRemainder, 0x3f9c71c71c71c701u},
-                            Row{"alpha_f = 1", 0.0, 0.1, kTenth, 0x3fb1111111111111u},
-                            Row{"alpha_f = 1, shorter step", 0.0, 0.1, kRemainder, 0x3fa3333333333323u}}) {
-        SCOPED_TRACE(row.name);
-        const auto params = ts::utils::generalizedAlphaFirstOrderForStep(row.rho_inf, row.previous_step, fromBits(row.dt));
-        const auto level = ts::generalizedAlphaTimeLevel(capabilities, "GeneralizedAlphaFirstOrder", params, 1, 1u, 0u,
-                                                         1.0, 1.0 + fromBits(row.dt), fromBits(row.dt), 1.0, 1.0);
-        EXPECT_EQ(bits(level.rate_stencil_time), bits(systems::operatorStageRateStencilTime(level)));
-        EXPECT_EQ(bits(level.rate_stencil_time), row.rate_stencil_time);
-        if (row.dt == kTenth) {
-            auto fallback = level;
-            fallback.generalized_alpha->gamma.reset();
-            EXPECT_EQ(bits(level.rate_stencil_time), bits(systems::operatorStageRateStencilTime(fallback)));
-        }
-    }
-}
-
 // The level of the next attempt follows the time loop's clock bit for bit: the
 // parameters of the carried-rate rule (the rate continues only after the first
 // step and when the history holds one), their stage and rate times, and the

@@ -6007,8 +6007,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       .sim = sim,
       .transient = transient,
       .opts = {ts::SchemeKind::GeneralizedAlpha},
-      .transient_scheme = {ts::SchemeKind::GeneralizedAlpha,
-                           "generalized_alpha"},
+      .transient_scheme =
+          {.scheme = ts::SchemeKind::GeneralizedAlpha,
+           .canonical_name = "generalized_alpha",
+           .stage_capabilities = ts::operatorStageCapabilities(
+               ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha)),
+           .stage_record_name = ts::operatorStageRecordName(
+               ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha))},
       .active_comm = activeFESystemCommunicator(*sim.fe_system),
       .current_velocity_extension_revision =
           [] { return std::optional<std::uint64_t>{}; },
@@ -6136,8 +6141,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       .sim = sim,
       .transient = transient,
       .opts = {.scheme = ts::SchemeKind::BackwardEuler},
-      .transient_scheme = {.scheme = ts::SchemeKind::BackwardEuler,
-                           .canonical_name = "backward_euler"},
+      .transient_scheme =
+          {.scheme = ts::SchemeKind::BackwardEuler,
+           .canonical_name = "backward_euler",
+           .stage_capabilities = ts::operatorStageCapabilities(
+               ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)),
+           .stage_record_name = ts::operatorStageRecordName(
+               ts::test::schemeOptions(ts::SchemeKind::BackwardEuler))},
       .active_comm = active_comm,
       .collectiveMeshBoundaryStateFingerprint =
           [](const svmp::FE::backends::GenericVector& state,

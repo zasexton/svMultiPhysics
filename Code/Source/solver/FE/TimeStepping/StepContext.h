@@ -23,6 +23,7 @@
 #include "Backends/Interfaces/BackendFactory.h"
 #include "Backends/Interfaces/GenericVector.h"
 #include "Systems/FESystem.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/TransientSystem.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
@@ -84,6 +85,12 @@ struct StepContext {
     struct TransientScheme {
         SchemeKind scheme{SchemeKind::BackwardEuler};
         std::string_view canonical_name{};
+        /// What the run's integrator certifies about every attempt
+        /// (operatorStageCapabilities of the run's options).
+        systems::OperatorStageCapabilities stage_capabilities{};
+        /// The record name of the levels it issues
+        /// (operatorStageRecordName of the run's options).
+        std::string_view stage_record_name{};
     };
 
     /// The run's FE system, solution history and backend factory.

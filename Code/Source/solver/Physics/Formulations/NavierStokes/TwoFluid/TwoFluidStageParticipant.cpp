@@ -46,11 +46,7 @@ TwoFluidStageParticipant::TwoFluidStageParticipant(
   }
   const bool local_two_fluid_stage_scheme_supported =
       sim.fe_system->temporalOrder() == 1 &&
-      (opts.scheme ==
-           svmp::FE::timestepping::SchemeKind::BackwardEuler ||
-       opts.scheme == svmp::FE::timestepping::SchemeKind::DG0 ||
-       opts.scheme ==
-           svmp::FE::timestepping::SchemeKind::GeneralizedAlpha);
+      transient_scheme.stage_capabilities.observation_available;
   const auto [minimum_two_fluid_stage_scheme_supported,
               maximum_two_fluid_stage_scheme_supported] =
       collectiveMinMaxUint64(
@@ -89,31 +85,18 @@ svmp::FE::timestepping::StepHook TwoFluidStageParticipant::hooks() const noexcep
 void TwoFluidStageParticipant::onCandidateStage(
     const svmp::FE::timestepping::CandidateStageObservation& observation)
 {
-  const bool scheme_matches =
-      observation.scheme == opts.scheme &&
-      (observation.scheme ==
-               svmp::FE::timestepping::SchemeKind::BackwardEuler ||
-       observation.scheme ==
-               svmp::FE::timestepping::SchemeKind::DG0 ||
-       observation.scheme ==
-               svmp::FE::timestepping::SchemeKind::GeneralizedAlpha);
-  const bool generalized_alpha_shape_matches =
-      observation.scheme ==
-              svmp::FE::timestepping::SchemeKind::GeneralizedAlpha
-          ? observation.generalized_alpha.has_value()
-          : !observation.generalized_alpha.has_value();
+  // The level the integrator issued for this attempt: of the run's own
+  // integrator, observed, at temporal order one and in the parameter shape
+  // its answers certify.
+  const auto& level = observation.time_level;
   const bool local_stage_ready =
-      scheme_matches && generalized_alpha_shape_matches &&
-      observation.temporal_order == 1 &&
-      observation.step_index > 0 && observation.attempt_index >= 0 &&
-      observation.state_vector != nullptr &&
-      observation.rate_vector != nullptr &&
-      observation.state_vector != observation.rate_vector &&
-      observation.state_vector->size() ==
-          two_fluid_stage_state_size &&
-      observation.rate_vector->size() ==
-          two_fluid_stage_state_size &&
-      observation.mesh_revision.has_value();
+      svmp::FE::timestepping::candidateStageObservationReady(
+          observation, two_fluid_stage_state_size) &&
+      level.capabilities == transient_scheme.stage_capabilities &&
+      level.capabilities.observation_available &&
+      level.capabilities.exact_capture_required ==
+          !level.integrator_parameters.empty() &&
+      level.temporal_order == 1;
   if (collectiveAnyTrue(
           !local_stage_ready,
           active_comm)) {
@@ -144,58 +127,10 @@ void TwoFluidStageParticipant::onCandidateStage(
     stage_solution = captureFeOrderedVectorCollectively(
         stage_view,
         active_comm);
-    const auto& revision = *observation.mesh_revision;
-    svmp::FE::systems::OperatorStageMeasurementMetadata metadata{
-        .scheme_name =
-            observation.scheme ==
-                    svmp::FE::timestepping::SchemeKind::BackwardEuler
-                ? "BackwardEuler"
-                : observation.scheme ==
-                          svmp::FE::timestepping::SchemeKind::DG0
-                      ? "DG0"
-                      : "GeneralizedAlphaFirstOrder",
-        .temporal_order = observation.temporal_order,
-        .prospective_accepted_step =
-            static_cast<std::uint64_t>(observation.step_index),
-        .prospective_attempt =
-            static_cast<std::uint64_t>(observation.attempt_index),
-        .step_start_time = observation.step_start_time,
-        .step_end_time = observation.step_end_time,
-        .state_time = observation.state_time,
-        .rate_time = observation.rate_time,
-        .dt = observation.dt,
-        .expected_stage_geometry =
-            svmp::FE::systems::OperatorStageGeometryMetadata{
-                .geometry_revision = revision.geometry_revision,
-                .topology_revision = revision.topology_revision,
-                .ownership_revision = revision.ownership_revision,
-                .numbering_revision = revision.numbering_revision,
-                .field_layout_revision =
-                    revision.field_layout_revision,
-                .label_revision = revision.label_revision,
-                .active_configuration_epoch =
-                    revision.active_configuration_epoch,
-                .coordinate_configuration_key =
-                    revision.coordinate_configuration_key,
-            },
-        .state_revision = stage_state_revision,
-        .rate_revision = stage_rate_revision,
-        .derivative_fields = observation.time_derivative_fields,
-    };
-    if (observation.generalized_alpha.has_value()) {
-      metadata.generalized_alpha =
-          svmp::FE::systems::
-              OperatorStageGeneralizedAlphaMetadata{
-                  .alpha_f =
-                      observation.generalized_alpha->alpha_f,
-                  .alpha_m =
-                      observation.generalized_alpha->alpha_m,
-                  .gamma = observation.generalized_alpha->gamma,
-              };
-    }
-    // The record's consensus words encode the issued parameter list.
-    metadata.integrator_parameters =
-        observation.time_level.integrator_parameters;
+    // The issued level with the revisions this participant certifies.
+    auto metadata = level;
+    metadata.state_revision = stage_state_revision;
+    metadata.rate_revision = stage_rate_revision;
     stage_metadata.emplace(std::move(metadata));
   } catch (...) {
     local_preparation_failure = std::current_exception();
@@ -205,12 +140,12 @@ void TwoFluidStageParticipant::onCandidateStage(
       active_comm,
       "two_fluid_operator_stage_preparation");
   // The transient interface penalty of the operator uses the effective time
-  // step of the stage rate, gamma alpha_f dt / alpha_m for generalized-alpha.
+  // step of the stage rate: the level's rate-stencil time.
   auto states = evaluateCurrentTwoFluidStageDiagnostics(
       sim,
       two_fluid_stage_declarations,
       stage_solution,
-      svmp::FE::systems::operatorStageRateStencilTime(*stage_metadata),
+      stage_metadata->rate_stencil_time,
       active_comm);
   twoFluidStageRecords(*sim.fe_system).stageTwoFluidAcceptedStageDiagnostics(
       std::move(*stage_metadata), states);

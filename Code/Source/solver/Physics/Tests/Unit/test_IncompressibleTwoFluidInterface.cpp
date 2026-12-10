@@ -2217,23 +2217,32 @@ FE::systems::OperatorStageMeasurementMetadata certifiedTwoFluidStage(
   return level;
 }
 
+/// The certified level the integrator issues under the options of @p scheme
+/// for attempt @p attempt of step 1 from t = 0 to 0.1 with dt = 0.1.
+FE::systems::OperatorStageMeasurementMetadata makeTwoFluidStageMetadata(
+    std::uint64_t attempt = 1u,
+    ts::SchemeKind scheme = ts::SchemeKind::BackwardEuler) {
+  auto stage_attempt = kTwoFluidAttempt;
+  stage_attempt.attempt = attempt;
+  return certifiedTwoFluidStage(
+      ts::test::issuedEndpointLevel(scheme, stage_attempt));
+}
+
+/// The certified parameter level of attempt @p attempt of the same step with
+/// the parameters @p p, its state at @p state_time and its rate at
+/// @p rate_time.
 FE::systems::OperatorStageMeasurementMetadata
-makeTwoFluidStageMetadata(std::uint64_t attempt = 1u) {
-  return FE::systems::OperatorStageMeasurementMetadata{
-      .scheme_name = "BackwardEuler",
-      .temporal_order = 1,
-      .prospective_accepted_step = 1u,
-      .prospective_attempt = attempt,
-      .step_start_time = FE::Real{0.0},
-      .step_end_time = FE::Real{0.1},
-      .state_time = FE::Real{0.1},
-      .rate_time = FE::Real{0.1},
-      .dt = FE::Real{0.1},
-      .expected_stage_geometry =
-          FE::systems::OperatorStageGeometryMetadata{},
-      .state_revision = 41u,
-      .rate_revision = 42u,
-  };
+makeTwoFluidParameterStageMetadata(
+    const ts::utils::GeneralizedAlphaFirstOrderParams& p,
+    FE::Real state_time,
+    FE::Real rate_time,
+    std::uint64_t attempt = 1u) {
+  const auto options = ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha);
+  return certifiedTwoFluidStage(ts::generalizedAlphaTimeLevel(
+      ts::operatorStageCapabilities(options),
+      ts::operatorStageRecordName(options), p, 1, kTwoFluidAttempt.step,
+      attempt, kTwoFluidAttempt.start, kTwoFluidAttempt.end,
+      kTwoFluidAttempt.dt, state_time, rate_time));
 }
 
 void bindAcceptedTwoFluidStageNumerics(
@@ -2275,18 +2284,12 @@ TEST(IncompressibleTwoFluidModule,
   constexpr FE::Real alpha_f = FE::Real{2.0} / FE::Real{3.0};
   constexpr FE::Real alpha_m = FE::Real{5.0} / FE::Real{6.0};
   constexpr FE::Real gamma = FE::Real{0.5} + alpha_m - alpha_f;
-  auto metadata = makeTwoFluidStageMetadata();
-  metadata.scheme_name = "GeneralizedAlphaFirstOrder";
-  metadata.state_time = alpha_f * dt;
-  metadata.rate_time = alpha_m * dt;
-  metadata.generalized_alpha =
-      FE::systems::OperatorStageGeneralizedAlphaMetadata{
-          .alpha_f = alpha_f, .alpha_m = alpha_m};
-  EXPECT_NEAR(FE::systems::operatorStageRateStencilTime(metadata),
-              gamma * alpha_f * dt / alpha_m, 1.0e-15);
-  EXPECT_NEAR(FE::systems::operatorStageRateStencilTime(
-                  makeTwoFluidStageMetadata()),
-              dt, 1.0e-15);
+  auto metadata = makeTwoFluidParameterStageMetadata(
+      {.alpha_m = alpha_m, .alpha_f = alpha_f, .gamma = gamma}, alpha_f * dt,
+      alpha_m * dt);
+  EXPECT_NEAR(metadata.rate_stencil_time, gamma * alpha_f * dt / alpha_m,
+              1.0e-15);
+  EXPECT_NEAR(makeTwoFluidStageMetadata().rate_stencil_time, dt, 1.0e-15);
 
   const auto stage_with = [&](FE::Real effective_dt) {
     TwoFluidRegistrationFixture fixture;
@@ -2314,10 +2317,8 @@ TEST(IncompressibleTwoFluidModule,
 
   // At alpha_f=3/4, alpha_m=1 for every step ratio. The actual gamma
   // distinguishes the rate stencil on a half step from its uniform-grid value.
-  metadata.state_time = 0.75 * dt;
-  metadata.rate_time = dt;
-  metadata.generalized_alpha = FE::systems::OperatorStageGeneralizedAlphaMetadata{
-      .alpha_f = 0.75, .alpha_m = 1.0, .gamma = 0.8};
+  metadata = makeTwoFluidParameterStageMetadata(
+      {.alpha_m = 1.0, .alpha_f = 0.75, .gamma = 0.8}, 0.75 * dt, dt);
   EXPECT_TRUE(stage_with(0.6 * dt));
   EXPECT_FALSE(stage_with(0.5625 * dt));
 }
@@ -3265,16 +3266,11 @@ makeGeneralizedAlphaTwoFluidStageMetadata(std::uint64_t attempt) {
   constexpr FE::Real dt = FE::Real{0.1};
   constexpr FE::Real alpha_f = FE::Real{2.0} / FE::Real{3.0};
   constexpr FE::Real alpha_m = FE::Real{5.0} / FE::Real{6.0};
-  auto metadata = makeTwoFluidStageMetadata(attempt);
-  metadata.scheme_name = "GeneralizedAlphaFirstOrder";
-  metadata.state_time = alpha_f * dt;
-  metadata.rate_time = alpha_m * dt;
-  metadata.generalized_alpha =
-      FE::systems::OperatorStageGeneralizedAlphaMetadata{
-          .alpha_f = alpha_f,
-          .alpha_m = alpha_m,
-          .gamma = FE::Real{0.5} + alpha_m - alpha_f};
-  return metadata;
+  return makeTwoFluidParameterStageMetadata(
+      {.alpha_m = alpha_m,
+       .alpha_f = alpha_f,
+       .gamma = FE::Real{0.5} + alpha_m - alpha_f},
+      alpha_f * dt, alpha_m * dt, attempt);
 }
 
 /// The reconciliation of @p raw against a corrected snapshot (revision 92)
@@ -3370,8 +3366,7 @@ TEST(IncompressibleTwoFluidModule, AcceptedInterfaceRecordKeepsItsBytes) {
     options.require_conservative_phase_momentum_reconciliation = true;
     InterfaceRecordRun run(std::move(options));
     const auto state = run.state();
-    auto metadata = makeTwoFluidStageMetadata();
-    metadata.scheme_name = "DG0";
+    const auto metadata = makeTwoFluidStageMetadata(1u, ts::SchemeKind::DG0);
     ASSERT_NO_THROW(run.stage(
         metadata, state, makeUnchangedTwoFluidMomentumReconciliation(state)));
     const auto lines = run.commitLines();
@@ -3435,8 +3430,8 @@ TEST(IncompressibleTwoFluidModule, AcceptedInterfaceRecordKeepsItsBytes) {
     InterfaceRecordRun run({});
     const auto metadata = makeGeneralizedAlphaTwoFluidStageMetadata(2u);
     auto state = run.state();
-    // The stencil time of this stage's rate (staging checks it against
-    // FE::systems::operatorStageRateStencilTime of the metadata).
+    // The stencil time of this stage's rate (staging checks it against the
+    // level's rate_stencil_time).
     state.diagnostics.transient_penalty_effective_dt =
         FE::Real{0.053333333333333344};
     ASSERT_NO_THROW(run.stage(metadata, state));
@@ -3816,6 +3811,36 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
 }
 
+// The store checks the neutral identities of the level it receives, so a
+// level whose stage fraction lies outside (0, 1] is refused with the first
+// text even when its times agree with its parameters (a level the integrator
+// never issues: its stage fraction is one or the alpha_f entry, in [1/2, 1]).
+TEST(IncompressibleTwoFluidModule,
+     AcceptedStageRefusesAStageFractionOutsideTheStep) {
+  ns::IncompressibleTwoFluidOptions options;
+  options.include_transient_interface_penalty = false;
+  InterfaceRecordRun run(std::move(options));
+  const std::array states{run.state()};
+  for (const double stage_fraction :
+       {0.0, -0.5, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
+    SCOPED_TRACE(stage_fraction);
+    auto level = certifiedTwoFluidStage(
+        ts::test::issuedParameterLevel(0.5, kTwoFluidAttempt));
+    level.stage_fraction = stage_fraction;
+    std::string message;
+    try {
+      run.records().stageTwoFluidAcceptedStageDiagnostics(level, states);
+    } catch (const FE::InvalidArgumentException& error) {
+      message = error.what();
+    }
+    EXPECT_NE(message.find("setup, operator-stage metadata, pending state, "
+                           "or declaration coverage is invalid"),
+              std::string::npos)
+        << message;
+  }
+  EXPECT_TRUE(run.records().pendingTwoFluidAcceptedStageDiagnostics().empty());
+}
+
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 /// A two-fluid system on the one-triangle mesh with the cut context of its
 /// generated interface (marker 71), held as a host holds its run components
@@ -3885,7 +3910,13 @@ struct TwoFluidParticipantRun {
         .sim = *this,
         .transient = *transient,
         .opts = {scheme},
-        .transient_scheme = {scheme, "test_scheme"},
+        .transient_scheme =
+            {.scheme = scheme,
+             .canonical_name = "test_scheme",
+             .stage_capabilities = ts::operatorStageCapabilities(
+                 ts::test::schemeOptions(scheme)),
+             .stage_record_name = ts::operatorStageRecordName(
+                 ts::test::schemeOptions(scheme))},
         .active_comm = svmp::MeshComm{},
         .collectiveMeshBoundaryStateFingerprint =
             [this](const FE::backends::GenericVector& vector,
@@ -4011,6 +4042,7 @@ TEST(IncompressibleTwoFluidModule,
     expected.state_revision = 41u;
     expected.rate_revision = 42u;
     const auto& staged = pending.front().stage;
+    EXPECT_EQ(staged, expected);
     EXPECT_EQ(words(staged), words(expected));
     EXPECT_EQ(staged.integrator_parameters, row.level.integrator_parameters);
     EXPECT_EQ(staged.expected_stage_geometry,

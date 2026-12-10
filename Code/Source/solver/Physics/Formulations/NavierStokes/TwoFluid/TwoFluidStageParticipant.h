@@ -12,9 +12,10 @@
 /**
  * @file
  * @brief Step participant of the two-fluid accepted-stage diagnostics: it
- *        checks the declarations and the scheme before the transient loop,
- *        stages the phase diagnostics and the aggregation evidence at the
- *        converged operator stage, binds the solve numerics at the final
+ *        checks the declarations and the integrator's answers before the
+ *        transient loop, stages the phase diagnostics and the aggregation
+ *        evidence at the time level the integrator issued for the converged
+ *        operator stage, binds the solve numerics at the final
  *        candidate gate, discards them with a discarded candidate and
  *        publishes them after acceptance.
  */
@@ -39,16 +40,16 @@ class TwoFluidStageParticipant final
     : public svmp::FE::timestepping::IStepParticipant,
       private svmp::FE::timestepping::StepContext {
 public:
-  /// Checks the two-fluid declarations and scheme support on the active FE
-  /// communicator (collective); throws when they differ across ranks or the
-  /// scheme is unsupported.
+  /// Checks the two-fluid declarations and whether the run's integrator
+  /// issues an observation at every attempt, on the active FE communicator
+  /// (collective); throws when they differ across ranks or it does not.
   explicit TwoFluidStageParticipant(const svmp::FE::timestepping::StepContext& context);
 
   /// CandidateStage when two-fluid accepted-stage diagnostics are declared.
   [[nodiscard]] svmp::FE::timestepping::StepHook hooks() const noexcept override;
 
   /// Stages the phase diagnostics and the aggregation evidence of a
-  /// converged operator stage.
+  /// converged operator stage at the time level the integrator issued.
   void onCandidateStage(
       const svmp::FE::timestepping::CandidateStageObservation& observation)
       override;

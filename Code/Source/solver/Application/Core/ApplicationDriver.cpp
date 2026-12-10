@@ -7987,8 +7987,13 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       .sim = svmp::FE::timestepping::RunComponents(sim),
       .transient = transient,
       .opts = {.scheme = opts.scheme},
-      .transient_scheme = {.scheme = transient_scheme.scheme,
-                           .canonical_name = transient_scheme.canonical_name},
+      .transient_scheme =
+          {.scheme = transient_scheme.scheme,
+           .canonical_name = transient_scheme.canonical_name,
+           .stage_capabilities =
+               svmp::FE::timestepping::operatorStageCapabilities(opts),
+           .stage_record_name =
+               svmp::FE::timestepping::operatorStageRecordName(opts)},
       .active_comm = velocity_extension_artifact_comm,
       .collectiveMeshBoundaryStateFingerprint =
           [](const svmp::FE::backends::GenericVector& state,

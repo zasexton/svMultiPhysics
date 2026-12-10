@@ -185,34 +185,41 @@ svmp::FE::systems::OperatorStageMeasurementMetadata endpointStage(
     return stage;
 }
 
+// The level the endpoint body issues under backward-Euler options for the
+// step [start, end] of length dt.
+svmp::FE::systems::OperatorStageMeasurementMetadata endpointLevel(
+    std::uint64_t start, std::uint64_t end, std::uint64_t dt)
+{
+    return issuedEndpointLevel(SchemeKind::BackwardEuler,
+                               {.start = fromBits(start), .end = fromBits(end), .dt = fromBits(dt)});
+}
+
+// The level the parameter body issues with alpha_f, alpha_m and gamma of
+// these bits for a step of dt; without gamma it passes the fallback
+// gamma = 0.5 + alpha_m - alpha_f, the value effectiveGamma() gives a record
+// without one.
 svmp::FE::systems::OperatorStageMeasurementMetadata generalizedAlphaStage(
     std::uint64_t alpha_f,
     std::uint64_t alpha_m,
     std::optional<std::uint64_t> gamma,
     std::uint64_t dt)
 {
-    svmp::FE::systems::OperatorStageMeasurementMetadata stage;
-    stage.scheme_name = "GeneralizedAlphaFirstOrder";
-    stage.temporal_order = 1;
-    stage.dt = fromBits(dt);
-    stage.generalized_alpha = svmp::FE::systems::OperatorStageGeneralizedAlphaMetadata{
-        .alpha_f = fromBits(alpha_f),
-        .alpha_m = fromBits(alpha_m),
-        .gamma = gamma.has_value() ? std::optional<Real>(fromBits(*gamma))
-                                   : std::nullopt,
-    };
-    return stage;
+    const Real af = fromBits(alpha_f);
+    const Real am = fromBits(alpha_m);
+    return issuedParameterLevel(
+        {.alpha_m = am, .alpha_f = af, .gamma = gamma.has_value() ? fromBits(*gamma) : Real{0.5} + am - af},
+        {.start = 0.0, .end = fromBits(dt), .dt = fromBits(dt)});
 }
 
 } // namespace
 
-// The time 1/|a_0| of the rate stencil at a recorded stage, bit for bit: the
-// endpoint form state_time - step_start_time (not dt), and the
-// generalized-alpha form effectiveGamma() * alpha_f * dt / alpha_m with its
-// fallback gamma = 0.5 + alpha_m - alpha_f when no gamma was recorded.
+// The time 1/|a_0| of the rate stencil that a level carries, bit for bit, as
+// the level bodies compute it: the endpoint form state_time - step_start_time
+// (not dt), and the generalized-alpha form gamma * alpha_f * dt / alpha_m,
+// also with the fallback gamma = 0.5 + alpha_m - alpha_f of a record without
+// gamma.
 TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
 {
-    using svmp::FE::systems::operatorStageRateStencilTime;
     struct Row {
         const char* name;
         svmp::FE::systems::OperatorStageMeasurementMetadata stage;
@@ -221,15 +228,15 @@ TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
     const std::vector<Row> rows{
         // 1.1 - 1 = 0.10000000000000009, one rounding away from dt = 0.1.
         {"endpoint at t = 1, dt = 0.1",
-         endpointStage(kOne, kOnePointOne, kStepTenth), 0x3fb99999999999a0u},
+         endpointLevel(kOne, kOnePointOne, kStepTenth), 0x3fb99999999999a0u},
         {"endpoint, second step of 0.1",
-         endpointStage(kOnePointOne, kThirdStepStart, kStepTenth), 0x3fb99999999999a0u},
+         endpointLevel(kOnePointOne, kThirdStepStart, kStepTenth), 0x3fb99999999999a0u},
         {"endpoint, shorter third step",
-         endpointStage(kThirdStepStart, kEnd, kThirdStep), kThirdStep},
+         endpointLevel(kThirdStepStart, kEnd, kThirdStep), kThirdStep},
         // A step that ends at the requested end 0.9, while 0.2 + 0.7
         // rounds to 0.8999999999999999.
         {"endpoint from 0.2 to the requested end 0.9",
-         endpointStage(0x3fc999999999999au, 0x3feccccccccccccdu, 0x3fe6666666666666u),
+         endpointLevel(0x3fc999999999999au, 0x3feccccccccccccdu, 0x3fe6666666666666u),
          0x3fe6666666666666u},
         {"generalized-alpha rho_inf = 0.5",
          generalizedAlphaStage(kAlphaFHalf, kAlphaMHalf, kGammaHalf, kStepTenth),
@@ -256,14 +263,22 @@ TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
     };
     for (const auto& row : rows) {
         SCOPED_TRACE(row.name);
-        EXPECT_EQ(bits(operatorStageRateStencilTime(row.stage)), row.rate_stencil_time);
+        EXPECT_EQ(bits(row.stage.rate_stencil_time), row.rate_stencil_time);
     }
-    EXPECT_NE(bits(operatorStageRateStencilTime(rows[0].stage)), kStepTenth);
-    EXPECT_NE(bits(operatorStageRateStencilTime(rows[8].stage)), kStepTenth);
+    EXPECT_NE(bits(rows[0].stage.rate_stencil_time), kStepTenth);
+    EXPECT_NE(bits(rows[8].stage.rate_stencil_time), kStepTenth);
 
-    // The fallback gamma itself, on equal and on unequal steps.
-    EXPECT_EQ(bits(rows[5].stage.generalized_alpha->effectiveGamma()), kGammaHalf);
-    EXPECT_EQ(bits(rows[7].stage.generalized_alpha->effectiveGamma()), 0x3fe6186186186187u);
+    // The fallback gamma itself, on equal and on unequal steps, of a record
+    // without gamma.
+    using svmp::FE::systems::OperatorStageGeneralizedAlphaMetadata;
+    EXPECT_EQ(bits(OperatorStageGeneralizedAlphaMetadata{.alpha_f = fromBits(kAlphaFHalf),
+                                                         .alpha_m = fromBits(kAlphaMHalf)}
+                       .effectiveGamma()),
+              kGammaHalf);
+    EXPECT_EQ(bits(OperatorStageGeneralizedAlphaMetadata{.alpha_f = fromBits(kAlphaFHalf),
+                                                         .alpha_m = fromBits(kAlphaMHalfShorter)}
+                       .effectiveGamma()),
+              0x3fe6186186186187u);
 }
 
 // The outcome of the mesh-boundary consensus of an operator-stage record:

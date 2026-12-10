@@ -16,6 +16,7 @@
 
 #include "../Support/FreeSurfaceLifecycleReferenceCapture.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #include "FE/Assembly/AssemblyContext.h"
 #include "FE/Assembly/GlobalSystemView.h"
@@ -13518,7 +13519,13 @@ public:
         .sim = *sim_,
         .transient = *transient_,
         .opts = {scheme},
-        .transient_scheme = {scheme, scheme_name},
+        .transient_scheme =
+            {.scheme = scheme,
+             .canonical_name = scheme_name,
+             .stage_capabilities = ts::operatorStageCapabilities(
+                 ts::test::schemeOptions(scheme)),
+             .stage_record_name = ts::operatorStageRecordName(
+                 ts::test::schemeOptions(scheme))},
         .active_comm = activeFESystemCommunicator(*sim_->fe_system),
         .current_velocity_extension_revision =
             [] { return std::optional<std::uint64_t>{}; },

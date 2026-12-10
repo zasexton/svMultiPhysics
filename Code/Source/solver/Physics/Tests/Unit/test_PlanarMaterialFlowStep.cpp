@@ -17,6 +17,7 @@
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Mesh.h"
 
@@ -590,7 +591,9 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             energy_comm = MeshComm(comm.native());
 #endif
             energy.emplace(ts::StepContext{.sim=sim, .transient=transient, .opts={options.scheme},
-                .transient_scheme={options.scheme, "backward_euler"}, .active_comm=energy_comm,
+                .transient_scheme={.scheme=options.scheme, .canonical_name="backward_euler",
+                    .stage_capabilities=ts::operatorStageCapabilities(options),
+                    .stage_record_name=ts::operatorStageRecordName(options)}, .active_comm=energy_comm,
                 .current_velocity_extension_revision=[] { return std::optional<std::uint64_t>{}; }});
             ASSERT_TRUE(energy->complete_free_surface_energy_connector_available);
             energy->recordInitialBaseline(h);

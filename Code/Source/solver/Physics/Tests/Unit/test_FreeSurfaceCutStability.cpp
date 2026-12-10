@@ -91,6 +91,7 @@
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageParticipant.h"
 #include "FE/Backends/Interfaces/BackendFactory.h"
 #include "FE/Systems/TransientSystem.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "FE/TimeStepping/StepContext.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
@@ -12865,27 +12866,22 @@ struct DistributedTwoFluidStage {
         };
     }
 
-    /// The backward-Euler stage of @p step from @p start to @p end at the
-    /// live mesh stamp: state revision 41 + step, rate revision 51 + step.
+    /// The backward-Euler level of attempt 1 of @p step from @p start to
+    /// @p end at the live mesh stamp: state revision 41 + step, rate revision
+    /// 51 + step.
     [[nodiscard]] FE::systems::OperatorStageMeasurementMetadata metadata(
         std::uint64_t step,
         FE::Real start,
         FE::Real end) const
     {
-        return FE::systems::OperatorStageMeasurementMetadata{
-            .scheme_name = "BackwardEuler",
-            .temporal_order = 1,
-            .prospective_accepted_step = step,
-            .prospective_attempt = 1u,
-            .step_start_time = start,
-            .step_end_time = end,
-            .state_time = end,
-            .rate_time = end,
-            .dt = end - start,
-            .expected_stage_geometry = stage_geometry,
-            .state_revision = 41u + step,
-            .rate_revision = 51u + step,
-        };
+        auto level = FE::timestepping::test::issuedEndpointLevel(
+            FE::timestepping::SchemeKind::BackwardEuler,
+            {.step = step, .attempt = 1u, .start = start, .end = end,
+             .dt = end - start});
+        level.expected_stage_geometry = stage_geometry;
+        level.state_revision = 41u + step;
+        level.rate_revision = 51u + step;
+        return level;
     }
 
     /// The reconciliation of the state against a corrected snapshot
@@ -13122,11 +13118,16 @@ TEST(FreeSurfaceCutStabilityMPI,
         *run.backend, dofs, /*history_depth=*/2, /*allocate_second_order_state=*/true));
     FE::systems::TransientSystem transient(
         *run.fe_system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
+    const auto backward_euler = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
     const ts::StepContext context{
         .sim = run,
         .transient = transient,
         .opts = {ts::SchemeKind::BackwardEuler},
-        .transient_scheme = {ts::SchemeKind::BackwardEuler, "BackwardEuler"},
+        .transient_scheme =
+            {.scheme = ts::SchemeKind::BackwardEuler,
+             .canonical_name = "BackwardEuler",
+             .stage_capabilities = ts::operatorStageCapabilities(backward_euler),
+             .stage_record_name = ts::operatorStageRecordName(backward_euler)},
         .active_comm = MeshComm(comm),
         .collectiveMeshBoundaryStateFingerprint =
             [](const FE::backends::GenericVector&, const MeshComm&) { return std::uint64_t{1}; },
@@ -13149,8 +13150,12 @@ TEST(FreeSurfaceCutStabilityMPI,
     observation.dt = 0.1;
     observation.state_vector = &run.time_history->u();
     observation.rate_vector = &run.time_history->uDot();
+    observation.time_level = ts::test::issuedEndpointLevel(
+        ts::SchemeKind::BackwardEuler,
+        {.step = 1u, .attempt = 0u, .start = 0.0, .end = 0.1, .dt = 0.1});
     if (rank == 0) {
         observation.mesh_revision = ts::CandidateStageMeshRevision{};
+        observation.time_level.expected_stage_geometry = observation.mesh_revision;
     }
     const auto readiness = error_of([&] { participant.onCandidateStage(observation); });
     EXPECT_FALSE(any_rank(
