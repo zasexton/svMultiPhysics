@@ -5930,6 +5930,173 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       << "a rank printed lines other than its golden";
 }
 
+// The energy participant prints its records on the communicator root only
+// (map scope "root", F0.5).  At two ranks rank 0 prints the residual-work
+// stage of a generalized-alpha run (map entry R2.133, not evaluated), the
+// discarded residual-work stage of an attempt (R2.133, discarded) and the
+// physical endpoint channels of an accepted-step account (R2.139), then the
+// console line at the 17 digits the discarded stage sets; rank 1 prints
+// nothing.  The expected lines follow from the rank, not from the logger's
+// printing predicate, so the test skips where SVMP_OOP_SOLVER_TRACE makes
+// every rank print.  A mismatch on any rank fails the test on every rank.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     EnergyParticipantPrintsItsRecordsOnTheRootOnly)
+{
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  int rank = 0;
+  int size = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    GTEST_SKIP() << "This record-scope fixture requires two ranks.";
+  }
+  if (svmp::FE::rank_log::oopTraceEnabled()) {
+    GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
+  }
+  const bool root = rank == 0;
+  ASSERT_EQ(svmp::FE::rank_log::oopShouldLog(), root);
+
+  // One declared interface and seven inapplicable residual-work channels
+  // on the partitioned strip; nothing is evaluated.
+  auto mesh = makePartitionedQuadStrip();
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4, /*order=*/1);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  {
+    auto records = fs::functionalRecords(*system);
+    fs::FreeSurfaceDiscreteFunctionalParameters parameters;
+    parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
+    parameters.surface_tension = svmp::FE::Real{0.65};
+    records.declareFunctional(fs::FreeSurfaceDiscreteFunctionalDeclaration{
+        .interface_marker = 733,
+        .level_set_field = phi,
+        .geometry_domain_id = "mpi_energy_scope",
+        .parameters = parameters,
+        .owner_component = "ApplicationDriverLevelSetWorkflowsMPI.EnergyScope",
+    });
+    using Channel = fs::FreeSurfaceResidualWorkChannel;
+    for (const auto channel :
+         {Channel::Convection, Channel::PressureContinuity,
+          Channel::NonconservativeBodyForce, Channel::WeakBoundary,
+          Channel::VmsPspg, Channel::CutStabilization, Channel::GhostPenalty}) {
+      records.declareWorkChannel(fs::FreeSurfaceResidualWorkDeclaration{
+          .channel = channel,
+          .owner_component = std::string("EnergyScope.") +
+                             fs::freeSurfaceResidualWorkChannelName(channel),
+      });
+    }
+  }
+  ASSERT_NO_THROW(
+      system->setup(partitionedWorkflowSetupOptions(rank, size)));
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  svmp::FE::systems::TransientSystem transient(
+      *sim.fe_system,
+      std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+  const ts::StepContext context{
+      .sim = sim,
+      .transient = transient,
+      .opts = {ts::SchemeKind::GeneralizedAlpha},
+      .transient_scheme = {ts::SchemeKind::GeneralizedAlpha,
+                           "generalized_alpha"},
+      .active_comm = activeFESystemCommunicator(*sim.fe_system),
+      .current_velocity_extension_revision =
+          [] { return std::optional<std::uint64_t>{}; },
+  };
+
+  // An accepted-step account with a post-transport endpoint of one
+  // interface, and its physical endpoint channels.
+  application::core::LevelSetAuthoritativeFunctionalValue value{
+      .interface_marker = 733,
+      .snapshot_revision = 41u,
+      .mesh_topology_revision = 42u,
+      .cut_topology_revision = 43u,
+      .active_measure = 0.5,
+      .liquid_gas_area = 2.0,
+      .surface_energy = 1.3,
+      .total_potential = 1.3,
+  };
+  application::core::LevelSetMaintenanceWorkLedger maintenance;
+  maintenance.beginTransaction(
+      application::core::LevelSetMaintenanceWorkTransaction{
+          .transaction_id = 1u,
+          .step = 3u,
+          .attempt = 1u,
+          .time = 0.15,
+          .dt = 0.05,
+          .declared_stage = application::core::LevelSetMaintenanceDeclaredStage::
+              ProspectiveAcceptedEndpoint,
+      });
+  maintenance.stageRow(
+      application::core::LevelSetMaintenanceWorkSubstage::Transport, 51u, 52u,
+      {value}, {value});
+  maintenance.commitTransaction();
+  const auto account = fs::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      maintenance.acceptedAttempts(), maintenance.acceptedRows());
+  ASSERT_TRUE(account.has_value());
+  const auto channels = fs::evaluateLevelSetMaintenancePhysicalEndpointChannels(
+      *account, std::nullopt, 1.25);
+
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange(
+      [&] {
+        fs::EnergyParticipant energy(context);
+        EXPECT_FALSE(energy.evaluate_free_surface_residual_work);
+        energy.pending_free_surface_residual_work_stage.emplace(
+            fs::EnergyParticipant::FreeSurfaceResidualWorkStage{
+                .step = 3u, .attempt_index = 1});
+        energy.discardCandidate();
+        fs::logLevelSetMaintenancePhysicalEndpointChannels(
+            *account, channels, 2u, 0.1, 61u, 62u, 63u, 64u, std::nullopt,
+            1u, 1.25, std::nullopt, std::nullopt);
+      },
+      svmp::FE::test::kDefaultConsolePrecision);
+  std::vector<std::string> expected;
+  if (root) {
+    expected = {
+        "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+            "status=not_evaluated scheme=generalized_alpha temporal_order=0 "
+            "reason=backward_euler_temporal_order_one_required",
+        "[INFO] LevelSetEnergyParticipant: residual work stage diagnostic=free_surface_residual_work_stage "
+            "status=discarded step=3 attempt_index=1 accepted_state_convection_work=0 "
+            "accepted_state_pressure_continuity_work=0 accepted_state_nonconservative_body_force_work=0 "
+            "accepted_state_weak_boundary_work=0 accepted_state_vms_pspg_work=0 "
+            "accepted_state_cut_stabilization_work=0 accepted_state_ghost_penalty_work=0",
+        "[INFO] LevelSetEnergyBalance: maintenance physical endpoint channels "
+            "diagnostic=level_set_maintenance_physical_endpoint_channels step=3 attempt=1 time=0.15 dt=0.05 "
+            "preceding_accepted_step=2 preceding_accepted_time=0.1 preceding_state_revision=61 "
+            "preceding_snapshot_set_revision=62 preceding_mesh_topology_set_revision=63 "
+            "preceding_cut_topology_set_revision=64 preceding_extension_map_revision_available=false "
+            "preceding_extension_map_revision=0 preceding_functional_count=1 preceding_surface_wall_energy=1.25 "
+            "post_transport_algebraic_state_revision=52 post_transport_snapshot_set_revision=4352230386802321249 "
+            "post_transport_mesh_topology_set_revision=6584545793769910658 "
+            "post_transport_cut_topology_set_revision=8816861200737500067 post_transport_extension_map_revision=0 "
+            "active_volume_owner_available=false active_volume_owner_interface_marker=-1 "
+            "preceding_gravitational_energy_available=false preceding_gravitational_energy=0 "
+            "surface_wall_energy_change_available=true surface_wall_energy_change=0.050000000000000044 "
+            "surface_transport_coupling_work_available=false surface_transport_coupling_work=0 "
+            "gravitational_energy_change_available=false gravitational_energy_change=0 "
+            "gravitational_transport_coupling_work_available=false gravitational_transport_coupling_work=0 "
+            "bulk_viscous_dissipation_rate_available=false bulk_viscous_dissipation_rate=0 "
+            "external_pressure_work_available=false external_pressure_work=0 convection_work_available=false "
+            "convection_work=0 pressure_continuity_work_available=false pressure_continuity_work=0 "
+            "nonconservative_body_force_work_available=false nonconservative_body_force_work=0 "
+            "weak_boundary_work_available=false weak_boundary_work=0 vms_pspg_work_available=false "
+            "vms_pspg_work=0 cut_stabilization_work_available=false cut_stabilization_work=0 "
+            "ghost_penalty_work_available=false ghost_penalty_work=0 complete_energy_record_connected=false",
+        svmp::FE::test::kConsoleLineAfterPrecisionChange,
+    };
+  }
+  EXPECT_EQ(lines, expected) << "rank " << rank;
+  EXPECT_FALSE(svmp::FE::systems::collectiveAnyTrue(
+      lines != expected,
+      feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
+      << "a rank printed lines other than its golden";
+}
+
 TEST(ApplicationDriverLevelSetWorkflowsMPI,
      ConservativePhaseArtifactPublishesOnceAfterCollectivePreflight)
 {
