@@ -20,6 +20,8 @@
 
 #include "Core/Logger.h"
 #include "Core/LogRecord.h"
+#include "Core/RankLog.h"
+#include "Tests/Support/CapturedLogLines.h"
 
 #include <atomic>
 #include <cstdint>
@@ -235,6 +237,43 @@ TEST(LogRecord, PutsTheDiagnosticFirstAndPrintsChildLines)
     EXPECT_NE(parent, std::string::npos) << err;
     EXPECT_NE(child, std::string::npos) << err;
     EXPECT_LT(parent, child);
+}
+
+// The lines a byte golden compares (Tests/Support/CapturedLogLines.h): the
+// logger's time stamp and rank prefix go, the level and the record line stay,
+// and a console line written between two records keeps its place and bytes.
+TEST(LogRecord, CapturedLinesKeepTheLevelAndTheLineOnly)
+{
+    LogRecord record("svmp-log-record-capture-probe", "captured");
+    record.integer("step", 4).diagnostic("probe");
+    record.child("probe_point", {"step"}).real("x", 0.1);
+    testing::internal::CaptureStdout();
+    logRecord(record);
+    rank_log::oopCout() << "console line\n";
+    logRecord(LogRecord("svmp-log-record-capture-probe").text("k", "v"));
+    const auto lines = capturedLogLines(testing::internal::GetCapturedStdout());
+    if (!rank_log::oopShouldLog()) {
+        GTEST_SKIP() << "This rank does not print the console line.";
+    }
+    const std::vector<std::string> expected{
+        "[INFO] svmp-log-record-capture-probe: captured diagnostic=probe step=4",
+        "[INFO] svmp-log-record-capture-probe: captured diagnostic=probe_point step=4 x=0.1",
+        "console line",
+        "[INFO] svmp-log-record-capture-probe: k=v",
+    };
+    EXPECT_EQ(lines, expected);
+
+    // A record does not change the console stream: after a change of its
+    // precision, the next console line prints with that precision.
+    const auto after_precision_change = capturedLogLinesAfterPrecisionChange(
+        [] { logRecord(LogRecord("svmp-log-record-capture-probe").real("x", 0.1)); });
+    EXPECT_EQ(after_precision_change,
+              (std::vector<std::string>{"[INFO] svmp-log-record-capture-probe: x=0.1", "0.10000000000000001"}));
+
+    // Each prefix is removed only where it has the logger's shape.
+    EXPECT_EQ(capturedLogLines("[12:00:00.000] [R13] [WARN] a: b\n[R2] [INFO] c\n[1:00] d\n[R] e\n\nf"),
+              (std::vector<std::string>{"[WARN] a: b", "[INFO] c", "[1:00] d", "[R] e", "", "f"}));
+    EXPECT_TRUE(capturedLogLines("").empty());
 }
 
 } // namespace test
