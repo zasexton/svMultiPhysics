@@ -52,6 +52,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iterator>
 #include <limits>
@@ -10150,8 +10151,17 @@ namespace {
 /// AcceptedFunctionalUsesAuthoritativeSnapshotAndRecordsGlobalState with
 /// the active-volume energy as its only optional channel): the accepted
 /// state has velocity (2, -1), the previous state (1, 0), and the cut
-/// context is refreshed at the accepted state.
+/// context is refreshed at the accepted state.  A derived golden may edit
+/// the interface's declaration and declare more before setup.
 struct RecorderGoldenFixture {
+  using Declaration = svmp::Physics::formulations::navier_stokes::
+      free_surface::FreeSurfaceDiscreteFunctionalDeclaration;
+  /// Declarations made before setup, given the system, the velocity field
+  /// and its space.
+  using BeforeSetup = std::function<void(
+      svmp::FE::systems::FESystem&, svmp::FE::FieldId,
+      const svmp::FE::spaces::FunctionSpace&)>;
+
   std::shared_ptr<svmp::Mesh> mesh{makeWorkflowBiquadraticQuadMesh()};
   application::core::SimulationComponents sim;
   std::unique_ptr<Parameters> params;
@@ -10160,7 +10170,9 @@ struct RecorderGoldenFixture {
   std::vector<svmp::FE::Real> previous_solution;
   std::uint64_t state_revision{0};
 
-  RecorderGoldenFixture()
+  explicit RecorderGoldenFixture(
+      const std::function<void(Declaration&)>& edit_declaration = {},
+      const BeforeSetup& before_setup = {})
   {
     constexpr int interface_marker = 707;
     (void)svmp::MeshFields::attach_field(
@@ -10179,30 +10191,32 @@ struct RecorderGoldenFixture {
         FreeSurfaceDiscreteFunctionalParameters parameters;
     parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
     parameters.surface_tension = svmp::FE::Real{0.65};
-    application_test::declared_free_surface_functionals::
-        declareFreeSurfaceFunctionalWithForms(
-            *system,
+    Declaration declaration{
+        .interface_marker = interface_marker,
+        .level_set_field = phi,
+        .velocity_field = velocity,
+        .geometry_domain_id = "functional_interface",
+        .parameters = parameters,
+        .active_volume_energy_parameters =
             svmp::Physics::formulations::navier_stokes::free_surface::
-                FreeSurfaceDiscreteFunctionalDeclaration{
-                    .interface_marker = interface_marker,
-                    .level_set_field = phi,
-                    .velocity_field = velocity,
-                    .geometry_domain_id = "functional_interface",
-                    .parameters = parameters,
-                    .active_volume_energy_parameters =
-                        svmp::Physics::formulations::navier_stokes::
-                            free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-                                .active_side = svmp::FE::geometry::
-                                    CutIntegrationSide::Negative,
-                                .density = svmp::FE::Real{2.0},
-                                .gravitational_acceleration =
-                                    {{0.0, -1.0, 0.0}},
-                            },
-                    .owner_component =
-                        "ApplicationDriverLevelSetWorkflows.RecorderGolden",
+                FreeSurfaceActiveVolumeEnergyParameters{
+                    .active_side =
+                        svmp::FE::geometry::CutIntegrationSide::Negative,
+                    .density = svmp::FE::Real{2.0},
+                    .gravitational_acceleration = {{0.0, -1.0, 0.0}},
                 },
-            velocity_space.get(),
-            /*dimension=*/2);
+        .owner_component = "ApplicationDriverLevelSetWorkflows.RecorderGolden",
+    };
+    if (edit_declaration) {
+      edit_declaration(declaration);
+    }
+    application_test::declared_free_surface_functionals::
+        declareFreeSurfaceFunctionalWithForms(*system, std::move(declaration),
+                                              velocity_space.get(),
+                                              /*dimension=*/2);
+    if (before_setup) {
+      before_setup(*system, velocity, *velocity_space);
+    }
     system->setup({});
     std::vector<svmp::FE::Real> phi_values(mesh->n_vertices(), 0.0);
     std::vector<svmp::FE::Real> velocity_values(mesh->n_vertices() * 2u, 0.0);
@@ -13458,10 +13472,12 @@ using svmp::FE::geometry::CutIntegrationSide;
 constexpr const char* kWorkOperator = "energy_golden_work";
 
 /// Declares the residual-work channels and the exterior-boundary energy of
-/// the energy goldens (before setup).  The convection channel is produced by
-/// the mass form of dt(velocity), which also makes the system of temporal
-/// order one; the other six channels are inapplicable.  The exterior
-/// boundary does no work.
+/// the energy goldens (before setup): the file's complete-energy
+/// declarations (makeCompleteEnergyResidualDeclarations,
+/// makeClosedCompleteEnergyBoundary), of which only the convection channel
+/// is produced, by the mass form of dt(velocity), which also makes the
+/// system of temporal order one; the other six channels are inapplicable.
+/// The exterior boundary does no work.
 void declareWorkAndBoundaryEnergy(
     svmp::FE::systems::FESystem& system,
     svmp::FE::FieldId velocity,
@@ -13477,46 +13493,46 @@ void declareWorkAndBoundaryEnergy(
           .dx(),
       options);
   auto records = fs::functionalRecords(system);
-  using Channel = fs::FreeSurfaceResidualWorkChannel;
-  for (const auto channel :
-       {Channel::Convection, Channel::PressureContinuity,
-        Channel::NonconservativeBodyForce, Channel::WeakBoundary,
-        Channel::VmsPspg, Channel::CutStabilization, Channel::GhostPenalty}) {
-    const bool produced = channel == Channel::Convection;
-    records.declareWorkChannel(fs::FreeSurfaceResidualWorkDeclaration{
-        .channel = channel,
-        .applicability =
-            produced ? fs::FreeSurfaceResidualWorkApplicability::Produced
-                     : fs::FreeSurfaceResidualWorkApplicability::NotApplicable,
-        .operator_tag = produced ? kWorkOperator : "",
-        .owner_component = std::string("EnergyGolden.") +
-                           fs::freeSurfaceResidualWorkChannelName(channel),
-    });
+  for (auto declaration : makeCompleteEnergyResidualDeclarations()) {
+    if (declaration.channel == fs::FreeSurfaceResidualWorkChannel::Convection) {
+      declaration.operator_tag = kWorkOperator;
+    } else {
+      declaration.applicability =
+          fs::FreeSurfaceResidualWorkApplicability::NotApplicable;
+      declaration.operator_tag.clear();
+    }
+    records.declareWorkChannel(declaration);
   }
-  records.declareExternalBoundaryEnergy(
-      fs::FreeSurfaceExternalBoundaryEnergyDeclaration{
-          .imposed_traction =
-              fs::FreeSurfaceExternalBoundaryEnergyApplicability::NotApplicable,
-          .open_boundary_flux =
-              fs::FreeSurfaceExternalBoundaryEnergyApplicability::NotApplicable,
-          .homogeneous_velocity_data = true,
-          .pressure_dirichlet_absent = true,
-          .owner_component = "EnergyGolden.Boundary",
-      });
+  records.declareExternalBoundaryEnergy(*makeClosedCompleteEnergyBoundary());
 }
 
-/// What a time loop shares with its step participants: the FE system, a
-/// two-slot solution history and the backend, and a backward-Euler
-/// transient system.
-struct ParticipantRun {
-  application::core::SimulationComponents sim;
-  std::unique_ptr<svmp::FE::systems::TransientSystem> transient;
-
-  void start(std::shared_ptr<svmp::Mesh> mesh,
-             std::unique_ptr<svmp::FE::systems::FESystem> system)
+/// What a time loop adds to a set-up FE system for its step participants:
+/// the backend, a two-slot solution history and a backward-Euler transient
+/// system.
+class ParticipantRun {
+public:
+  [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme,
+                                        std::string_view scheme_name)
   {
-    sim.primary_mesh = std::move(mesh);
-    sim.fe_system = std::move(system);
+    return ts::StepContext{
+        .sim = *sim_,
+        .transient = *transient_,
+        .opts = {scheme},
+        .transient_scheme = {scheme, scheme_name},
+        .active_comm = activeFESystemCommunicator(*sim_->fe_system),
+        .current_velocity_extension_revision =
+            [] { return std::optional<std::uint64_t>{}; },
+    };
+  }
+
+  [[nodiscard]] ts::TimeHistory& history() { return *sim_->time_history; }
+
+protected:
+  /// Adds the backend, the history and the transient system to @p sim,
+  /// whose mesh and set-up FE system are in place.
+  void start(application::core::SimulationComponents& sim)
+  {
+    sim_ = &sim;
     sim.backend = svmp::FE::backends::BackendFactory::create(
         svmp::FE::backends::BackendKind::Eigen);
     sim.time_history = std::make_unique<ts::TimeHistory>(
@@ -13524,26 +13540,36 @@ struct ParticipantRun {
                                   sim.fe_system->dofHandler().getNumDofs(),
                                   /*history_depth=*/2,
                                   /*allocate_second_order_state=*/true));
-    transient = std::make_unique<svmp::FE::systems::TransientSystem>(
+    transient_ = std::make_unique<svmp::FE::systems::TransientSystem>(
         *sim.fe_system,
         std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
   }
 
-  [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme,
-                                        std::string_view scheme_name)
+  /// The solution history before step 1: @p previous in every slot, a zero
+  /// rate, step 0 at time 0, dt 0.05.
+  void primeHistory(const std::vector<Real>& previous)
   {
-    return ts::StepContext{
-        .sim = sim,
-        .transient = *transient,
-        .opts = {scheme},
-        .transient_scheme = {scheme, scheme_name},
-        .active_comm = activeFESystemCommunicator(*sim.fe_system),
-        .current_velocity_extension_revision =
-            [] { return std::optional<std::uint64_t>{}; },
-    };
+    auto& h = history();
+    scatterFeOrderedSolution(h.u(), previous);
+    scatterFeOrderedSolution(h.uPrev(), previous);
+    scatterFeOrderedSolution(h.uPrev2(), previous);
+    h.uDot().zero();
+    h.setStepIndex(0);
+    h.setDt(0.05);
+    h.setPrevDt(0.05);
+    h.primeDtHistory(0.05);
+    h.setTime(0.0);
   }
 
-  [[nodiscard]] ts::TimeHistory& history() { return *sim.time_history; }
+private:
+  application::core::SimulationComponents* sim_{nullptr};
+  std::unique_ptr<svmp::FE::systems::TransientSystem> transient_;
+};
+
+/// The components of a run that builds its own system: a base listed before
+/// ParticipantRun, so the system outlives the transient system.
+struct RunComponents {
+  application::core::SimulationComponents sim;
 };
 
 /// The candidate-stage observation of a converged backward-Euler attempt
@@ -13593,137 +13619,40 @@ std::vector<std::string> linesFromDefaultPrecision(Emit&& emit)
       {"process_memory"});
 }
 
-/// The recorder golden's interface 707 (RecorderGoldenFixture) with every
-/// channel a complete energy record reads: the active-volume energy and
-/// dissipation, the exterior-pressure power and the endpoint functional
-/// power, with the residual-work and boundary declarations above.  The
-/// previous state has velocity (1, 0), the accepted state (2, -1); the level
-/// set is the same in both, and the cut context is refreshed at the
-/// accepted state.
-struct CompleteEnergyGoldenRun : ParticipantRun {
-  std::unique_ptr<Parameters> params;
-  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
-  std::vector<Real> previous;
-  std::vector<Real> accepted;
-  std::uint64_t accepted_revision{0};
+/// The channels a complete energy record reads beyond the recorder golden's
+/// active-volume energy: the active-volume dissipation, the exterior-pressure
+/// power and the endpoint functional power.
+void declareCompleteEnergyChannels(
+    RecorderGoldenFixture::Declaration& declaration)
+{
+  declaration.active_volume_dissipation_parameters =
+      fs::FreeSurfaceActiveVolumeDissipationParameters{
+          .active_side = CutIntegrationSide::Negative,
+          .dynamic_viscosity = Real{0.5}};
+  declaration.external_pressure_power_parameters =
+      fs::FreeSurfaceExternalPressurePowerParameters{
+          .active_side = CutIntegrationSide::Negative,
+          .external_pressure = Real{2.5}};
+  declaration.endpoint_functional_power_enabled = true;
+  declaration.capillary_balance_method =
+      fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity;
+  declaration.capillary_balance_qualification =
+      fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly;
+  declaration.owner_component =
+      "ApplicationDriverLevelSetWorkflows.EnergyGolden";
+}
 
+/// The recorder golden (RecorderGoldenFixture) with every channel a complete
+/// energy record reads and the residual-work and boundary declarations
+/// above, in a run whose history holds the previous state (velocity (1, 0))
+/// before step 1; the accepted state is its solution (velocity (2, -1)).
+struct CompleteEnergyGoldenRun : RecorderGoldenFixture, ParticipantRun {
   CompleteEnergyGoldenRun()
+      : RecorderGoldenFixture(declareCompleteEnergyChannels,
+                              declareWorkAndBoundaryEnergy)
   {
-    constexpr int interface_marker = 707;
-    auto mesh = makeWorkflowBiquadraticQuadMesh();
-    (void)svmp::MeshFields::attach_field(
-        mesh->local_mesh(), svmp::EntityKind::Vertex, "phi",
-        svmp::FieldScalarType::Float64, 1);
-    auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
-        svmp::FE::ElementType::Quad4, /*order=*/2);
-    auto velocity_space =
-        std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
-    auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
-    const auto phi = system->addField(svmp::FE::systems::FieldSpec{
-        .name = "phi", .space = scalar_space, .components = 1});
-    const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
-        .name = "Velocity", .space = velocity_space, .components = 2});
-    fs::FreeSurfaceDiscreteFunctionalParameters parameters;
-    parameters.active_side = CutIntegrationSide::Negative;
-    parameters.surface_tension = Real{0.65};
-    application_test::declared_free_surface_functionals::
-        declareFreeSurfaceFunctionalWithForms(
-            *system,
-            fs::FreeSurfaceDiscreteFunctionalDeclaration{
-                .interface_marker = interface_marker,
-                .level_set_field = phi,
-                .velocity_field = velocity,
-                .geometry_domain_id = "functional_interface",
-                .parameters = parameters,
-                .active_volume_energy_parameters =
-                    fs::FreeSurfaceActiveVolumeEnergyParameters{
-                        .active_side = CutIntegrationSide::Negative,
-                        .density = Real{2.0},
-                        .gravitational_acceleration = {{0.0, -1.0, 0.0}},
-                    },
-                .active_volume_dissipation_parameters =
-                    fs::FreeSurfaceActiveVolumeDissipationParameters{
-                        .active_side = CutIntegrationSide::Negative,
-                        .dynamic_viscosity = Real{0.5}},
-                .external_pressure_power_parameters =
-                    fs::FreeSurfaceExternalPressurePowerParameters{
-                        .active_side = CutIntegrationSide::Negative,
-                        .external_pressure = Real{2.5}},
-                .endpoint_functional_power_enabled = true,
-                .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::
-                    DiscreteEnergyVolumeStationarity,
-                .capillary_balance_qualification =
-                    fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
-                .owner_component =
-                    "ApplicationDriverLevelSetWorkflows.EnergyGolden",
-            },
-            velocity_space.get(),
-            /*dimension=*/2);
-    declareWorkAndBoundaryEnergy(*system, velocity, *velocity_space);
-    system->setup({});
-    std::vector<Real> phi_values(mesh->n_vertices(), 0.0);
-    std::vector<Real> velocity_values(mesh->n_vertices() * 2u, 0.0);
-    std::vector<Real> previous_velocity_values(mesh->n_vertices() * 2u, 0.0);
-    for (std::size_t vertex = 0; vertex < mesh->n_vertices(); ++vertex) {
-      phi_values[vertex] = workflowPhi(*mesh, vertex);
-      velocity_values[2u * vertex] = 2.0;
-      velocity_values[2u * vertex + 1u] = -1.0;
-      previous_velocity_values[2u * vertex] = 1.0;
-    }
-    accepted.assign(
-        static_cast<std::size_t>(system->dofHandler().getNumDofs()), 0.0);
-    writeWorkflowFieldSlice(
-        *system, phi,
-        projectWorkflowVertexValues(*system, phi, phi_values, 1u,
-                                    "energy golden phi"),
-        accepted);
-    previous = accepted;
-    writeWorkflowFieldSlice(
-        *system, velocity,
-        projectWorkflowVertexValues(*system, velocity, velocity_values, 2u,
-                                    "energy golden velocity"),
-        accepted);
-    writeWorkflowFieldSlice(
-        *system, velocity,
-        projectWorkflowVertexValues(*system, velocity,
-                                    previous_velocity_values, 2u,
-                                    "energy golden previous velocity"),
-        previous);
-    start(mesh, std::move(system));
-    params = parseWorkflowParametersXml(R"xml(
-<svMultiPhysicsFile>
-  <Add_equation type="fluid">
-    <Add_BC name="free_surface">
-      <Type>Free_surface</Type>
-      <Implementation>UnfittedLevelSet</Implementation>
-      <Level_set_field_name>phi</Level_set_field_name>
-      <Generated_interface_domain_id>functional_interface</Generated_interface_domain_id>
-      <Interface_marker>707</Interface_marker>
-      <Allow_corner_linearized_cut_geometry>true</Allow_corner_linearized_cut_geometry>
-      <Active_domain>LevelSetNegative</Active_domain>
-    </Add_BC>
-  </Add_equation>
-</svMultiPhysicsFile>
-)xml");
-    (void)refreshActiveCutIntegrationContextFromSolution(
-        sim, *params,
-        std::span<const Real>(accepted.data(), accepted.size()), lifecycle,
-        "energy-golden");
-    accepted_revision = collectiveLevelSetMaintenanceAlgebraicRevision(
-        accepted, activeFESystemCommunicator(*sim.fe_system));
-
-    // The solution history before step 1: the previous state in every slot,
-    // step 0 at time 0, dt 0.05.
-    auto& h = history();
-    scatterFeOrderedSolution(h.u(), previous);
-    scatterFeOrderedSolution(h.uPrev(), previous);
-    scatterFeOrderedSolution(h.uPrev2(), previous);
-    h.uDot().zero();
-    h.setStepIndex(0);
-    h.setDt(0.05);
-    h.setPrevDt(0.05);
-    h.primeDtHistory(0.05);
-    h.setTime(0.0);
+    start(sim);
+    primeHistory(previous_solution);
   }
 
   /// One accepted maintenance transaction of step 1 (attempt 2): a transport
@@ -13732,7 +13661,7 @@ struct CompleteEnergyGoldenRun : ParticipantRun {
   [[nodiscard]] application::core::LevelSetMaintenanceWorkLedger
   acceptedStepMaintenance()
   {
-    const std::span<const Real> state(accepted.data(), accepted.size());
+    const std::span<const Real> state(solution.data(), solution.size());
     const auto states =
         fs::evaluateDeclaredAcceptedFunctionals(sim, state, 0.05, 0.05);
     const auto values =
@@ -13750,7 +13679,7 @@ struct CompleteEnergyGoldenRun : ParticipantRun {
         });
     maintenance.stageRow(
         application::core::LevelSetMaintenanceWorkSubstage::Transport,
-        accepted_revision, accepted_revision, values, values);
+        state_revision, state_revision, values, values);
     maintenance.commitTransaction();
     return maintenance;
   }
@@ -13760,7 +13689,7 @@ struct CompleteEnergyGoldenRun : ParticipantRun {
 /// participant stages and publishes residual work, and has no functional or
 /// complete energy record to print.  The velocity is (1, 0) before the step
 /// and (2, -1) after it.
-struct ResidualWorkGoldenRun : ParticipantRun {
+struct ResidualWorkGoldenRun : RunComponents, ParticipantRun {
   std::vector<Real> previous;
   std::vector<Real> accepted;
 
@@ -13797,17 +13726,10 @@ struct ResidualWorkGoldenRun : ParticipantRun {
                                     previous_velocity_values, 2u,
                                     "residual work golden previous velocity"),
         previous);
-    start(mesh, std::move(system));
-    auto& h = history();
-    scatterFeOrderedSolution(h.u(), previous);
-    scatterFeOrderedSolution(h.uPrev(), previous);
-    scatterFeOrderedSolution(h.uPrev2(), previous);
-    h.uDot().zero();
-    h.setStepIndex(0);
-    h.setDt(0.05);
-    h.setPrevDt(0.05);
-    h.primeDtHistory(0.05);
-    h.setTime(0.0);
+    sim.primary_mesh = mesh;
+    sim.fe_system = std::move(system);
+    start(sim);
+    primeHistory(previous);
   }
 };
 
@@ -13826,7 +13748,7 @@ constexpr Real kNearlyWettingAngle = 1.0e-9;
 /// energy -(2^53 - 1); interface 705 has surface energy 1.5 and no wall.
 /// Per interface, surface + wall is 1, 1 and 1.5 (sum 3.5); per channel, the
 /// surface energies sum to 2^54 and the wall energies to -(2^54 - 2) (sum 2).
-struct CancellingGroupRun : ParticipantRun {
+struct CancellingGroupRun : RunComponents, ParticipantRun {
   svmp::FE::FieldId phi{svmp::FE::INVALID_FIELD_ID};
   svmp::FE::FieldId velocity{svmp::FE::INVALID_FIELD_ID};
 
@@ -13847,7 +13769,9 @@ struct CancellingGroupRun : ParticipantRun {
       records.declareFunctional(declaration(marker));
     }
     system->setup({});
-    start(mesh, std::move(system));
+    sim.primary_mesh = mesh;
+    sim.fe_system = std::move(system);
+    start(sim);
   }
 
   [[nodiscard]] fs::FreeSurfaceDiscreteFunctionalDeclaration declaration(
@@ -13992,7 +13916,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // staged and accepted.
   energy.requireNoResidualWorkStageAtStepStart();
   energy.beginAttempt(h);
-  scatterFeOrderedSolution(h.u(), run.accepted);
+  scatterFeOrderedSolution(h.u(), run.solution);
   const auto staged = linesFromDefaultPrecision(
       [&] { energy.onCandidateStage(observation(0)); });
   const auto discarded =
@@ -14305,29 +14229,29 @@ TEST(ApplicationDriverLevelSetWorkflows,
           "external_pressure_applicability=produced "
           "external_pressure_owner=\"FreeSurfaceGeometrySnapshot.external_pressure_power\" "
           "external_body_force_applicability=not_applicable "
-          "external_body_force_owner=\"EnergyGolden.nonconservative_body_force\" "
+          "external_body_force_owner=\"energy.body_force\" "
           "external_imposed_traction_applicability=not_applicable "
-          "external_imposed_traction_owner=\"EnergyGolden.Boundary.imposed_traction\" "
+          "external_imposed_traction_owner=\"energy.closed_boundary.imposed_traction\" "
           "external_open_boundary_flux_applicability=not_applicable "
-          "external_open_boundary_flux_owner=\"EnergyGolden.Boundary.open_boundary_flux\" "
+          "external_open_boundary_flux_owner=\"energy.closed_boundary.open_boundary_flux\" "
           "numerical_time_discretization_applicability=produced "
           "numerical_time_discretization_owner=\"FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work\" "
           "numerical_kinetic_domain_transport_applicability=produced "
           "numerical_kinetic_domain_transport_owner=\"FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work\" "
           "numerical_gravitational_transport_coupling_applicability=produced "
           "numerical_gravitational_transport_coupling_owner=\"FreeSurfaceGeometrySnapshot.active_volume_energy\" "
-          "numerical_convection_applicability=produced numerical_convection_owner=\"EnergyGolden.convection\" "
+          "numerical_convection_applicability=produced numerical_convection_owner=\"energy.convection\" "
           "numerical_pressure_continuity_applicability=not_applicable "
-          "numerical_pressure_continuity_owner=\"EnergyGolden.pressure_continuity\" "
+          "numerical_pressure_continuity_owner=\"energy.pressure_continuity\" "
           "numerical_surface_transport_coupling_applicability=produced "
           "numerical_surface_transport_coupling_owner=\"FreeSurfaceGeometrySnapshot.endpoint_functional_power\" "
           "numerical_weak_boundary_applicability=not_applicable "
-          "numerical_weak_boundary_owner=\"EnergyGolden.weak_boundary\" "
-          "numerical_vms_pspg_applicability=not_applicable numerical_vms_pspg_owner=\"EnergyGolden.vms_pspg\" "
+          "numerical_weak_boundary_owner=\"energy.weak_boundary\" "
+          "numerical_vms_pspg_applicability=not_applicable numerical_vms_pspg_owner=\"energy.vms_pspg\" "
           "numerical_cut_stabilization_applicability=not_applicable "
-          "numerical_cut_stabilization_owner=\"EnergyGolden.cut_stabilization\" "
+          "numerical_cut_stabilization_owner=\"energy.cut_stabilization\" "
           "numerical_ghost_penalty_applicability=not_applicable "
-          "numerical_ghost_penalty_owner=\"EnergyGolden.ghost_penalty\" "
+          "numerical_ghost_penalty_owner=\"energy.ghost_penalty\" "
           "numerical_aggregation_applicability=not_applicable "
           "numerical_aggregation_owner=\"SmallCutAggregationConstraint.accepted_projection\" "
           "numerical_extension_applicability=not_applicable "
@@ -14394,7 +14318,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       energy.has_dynamic_contact_stage, energy.free_surface_declarations,
       run.sim.fe_system->dofHandler().getNumDofs());
   energy.beginAttempt(h);
-  scatterFeOrderedSolution(h.u(), run.accepted);
+  scatterFeOrderedSolution(h.u(), run.solution);
   h.acceptStep(h.dt());
   energy.bindAcceptedEndpoint(h, contact);
   const auto published =
