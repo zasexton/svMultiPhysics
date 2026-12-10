@@ -9,13 +9,24 @@
 
 #include "Core/FEException.h"
 
+#include "Assembly/TimeIntegrationContext.h"
+#include "Systems/OperatorStageMetadata.h"
+#include "TimeStepping/GeneralizedAlpha.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace ts_test = svmp::FE::timestepping::test;
@@ -211,4 +222,762 @@ TEST(TimeSteppingUtils, InitializeSecondOrderStateFromDisplacementHistoryRespect
     EXPECT_TRUE(rep.initialized_acceleration);
     EXPECT_EQ(rep.velocity_points, 3);
     EXPECT_EQ(rep.acceleration_points, 3);
+}
+
+// ---------------------------------------------------------------------------
+// The time level of an attempt (TimeStepping/StepIntegration.h)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+namespace ts = svmp::FE::timestepping;
+namespace systems = svmp::FE::systems;
+using svmp::FE::Real;
+using Level = systems::OperatorStageMeasurementMetadata;
+using Capabilities = systems::OperatorStageCapabilities;
+
+std::uint64_t bits(double value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+double fromBits(std::uint64_t word)
+{
+    return std::bit_cast<double>(word);
+}
+
+ts::TimeLoopOptions schemeOptions(ts::SchemeKind scheme, double rho_inf = 1.0)
+{
+    ts::TimeLoopOptions options;
+    options.scheme = scheme;
+    options.generalized_alpha_rho_inf = rho_inf;
+    return options;
+}
+
+// The bit words of every real of a level, in member order, then its
+// parameter values: equal words mean bitwise-equal times.
+std::vector<std::uint64_t> realWords(const Level& level)
+{
+    std::vector<std::uint64_t> words{bits(level.step_start_time), bits(level.step_end_time), bits(level.state_time),
+                                     bits(level.rate_time),       bits(level.dt),            bits(level.stage_fraction),
+                                     bits(level.rate_fraction),   bits(level.rate_stencil_time)};
+    for (const auto& [name, value] : level.integrator_parameters) {
+        words.push_back(bits(value));
+    }
+    return words;
+}
+
+// Clock words of the F0.3 golden TimeLoopStageTimes.CandidateStageClockKeepsItsBits:
+// a run from t = 1 to 1.25 with dt = 0.1 (steps 0.1, 0.1 and the remainder),
+// and one step from 0.2 to the requested end 0.9.
+constexpr std::uint64_t kOne = 0x3ff0000000000000u;
+constexpr std::uint64_t kT11 = 0x3ff199999999999au;        // 1.1
+constexpr std::uint64_t kT12 = 0x3ff3333333333334u;        // 1.2000000000000002
+constexpr std::uint64_t kT125 = 0x3ff4000000000000u;       // 1.25
+constexpr std::uint64_t kTenth = 0x3fb999999999999au;      // 0.1
+constexpr std::uint64_t kRemainder = 0x3fa9999999999980u;  // 0.04999999999999982
+constexpr std::uint64_t kT02 = 0x3fc999999999999au;        // 0.2
+constexpr std::uint64_t kT09 = 0x3feccccccccccccdu;        // 0.9, while 0.2 + 0.7 rounds below it
+constexpr std::uint64_t kT07 = 0x3fe6666666666666u;        // 0.7
+
+ts::TimeHistory historyAt(double time, int step_index, double dt, double end_time)
+{
+    ts::TimeHistory history;
+    history.setStepIndex(step_index);
+    history.setTime(time);
+    history.setAttemptInterval(dt, end_time);
+    return history;
+}
+
+} // namespace
+
+// The capability table for every scheme, with its record name.  The rows are
+// for a temporal-order-one system: DG0 is observed only (its endpoint stage and
+// endpoint work are not qualified), BDF2 and VSVO-BDF certify an endpoint stage
+// without an observation, and generalized-alpha requires exact capture.
+TEST(TimeLevel, CapabilityTableCoversEveryScheme)
+{
+    struct Row {
+        ts::SchemeKind scheme;
+        Capabilities capabilities;
+        const char* record_name;
+    };
+    const Capabilities none{};
+    const std::vector<Row> rows{
+        {ts::SchemeKind::BackwardEuler, {.observation_available = true, .endpoint_stage = true,
+                                         .exact_capture_required = false, .endpoint_work_eligible = true},
+         "BackwardEuler"},
+        {ts::SchemeKind::BDF2, {.endpoint_stage = true}, "BDF2"},
+        {ts::SchemeKind::ThetaMethod, none, "ThetaMethod"},
+        {ts::SchemeKind::TRBDF2, none, "TRBDF2"},
+        {ts::SchemeKind::GeneralizedAlpha, {.observation_available = true, .exact_capture_required = true},
+         "GeneralizedAlphaFirstOrder"},
+        {ts::SchemeKind::Newmark, none, "Newmark"},
+        {ts::SchemeKind::VSVO_BDF, {.endpoint_stage = true}, "VSVO_BDF"},
+        {ts::SchemeKind::DG0, {.observation_available = true}, "DG0"},
+        {ts::SchemeKind::DG1, none, "DG1"},
+        {ts::SchemeKind::DG, none, "DG"},
+        {ts::SchemeKind::CG1, none, "CG1"},
+        {ts::SchemeKind::CG2, none, "CG2"},
+        {ts::SchemeKind::CG, none, "CG"},
+    };
+    ASSERT_EQ(rows.size(), 13u);
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.record_name);
+        const auto options = schemeOptions(row.scheme);
+        const auto capabilities = ts::operatorStageCapabilities(options);
+        EXPECT_EQ(capabilities, row.capabilities);
+        EXPECT_EQ(ts::operatorStageRecordName(options), row.record_name);
+        // An endpoint stage carries no parameters, so it never needs exact capture.
+        EXPECT_FALSE(capabilities.endpoint_stage && capabilities.exact_capture_required);
+        // Endpoint work needs an observed endpoint stage.
+        EXPECT_TRUE(!capabilities.endpoint_work_eligible ||
+                    (capabilities.observation_available && capabilities.endpoint_stage));
+    }
+}
+
+// The one endpoint-shaped body, field by field, on the F0.3 endpoint rows: the
+// rate-stencil time is state_time - step_start_time (1.1 - 1 is one rounding
+// away from dt = 0.1), and the body copies whatever row and name it is given.
+TEST(TimeLevel, EndpointBodyCopiesItsOperands)
+{
+    struct Row {
+        const char* name;
+        std::uint64_t start, end, dt, rate_stencil_time;
+    };
+    const std::vector<Row> rows{
+        {"first step of 0.1 from t = 1", kOne, kT11, kTenth, 0x3fb99999999999a0u},
+        {"shorter third step", kT12, kT125, kRemainder, kRemainder},
+        {"from 0.2 to the requested end 0.9", kT02, kT09, kT07, kT07},
+    };
+    const Capabilities off_table{.observation_available = true, .endpoint_stage = true,
+                                 .exact_capture_required = true, .endpoint_work_eligible = true};
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        const auto level = ts::endpointTimeLevel(off_table, "X", 1, 7u, 2u, fromBits(row.start), fromBits(row.end),
+                                                 fromBits(row.dt));
+        EXPECT_EQ(level.scheme_name, "X");
+        EXPECT_EQ(level.capabilities, off_table);
+        EXPECT_EQ(level.temporal_order, 1);
+        EXPECT_EQ(level.prospective_accepted_step, 7u);
+        EXPECT_EQ(level.prospective_attempt, 2u);
+        EXPECT_EQ(realWords(level), (std::vector<std::uint64_t>{row.start, row.end, row.end, row.end, row.dt, kOne,
+                                                                kOne, row.rate_stencil_time}));
+        EXPECT_FALSE(level.generalized_alpha.has_value());
+        EXPECT_FALSE(level.rate_stencil.has_value());
+        EXPECT_FALSE(level.expected_stage_geometry.has_value());
+        EXPECT_EQ(level.state_revision, 0u);
+        EXPECT_EQ(level.rate_revision, 0u);
+        EXPECT_TRUE(level.derivative_fields.empty());
+        EXPECT_TRUE(level.integrator_parameters.empty());
+    }
+    EXPECT_NE(bits(ts::endpointTimeLevel({}, "", 1, 1u, 0u, 1.0, fromBits(kT11), fromBits(kTenth)).rate_stencil_time),
+              kTenth);
+
+    // The body is pure: non-finite and inconsistent operands are copied, not checked.
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Level odd;
+    ASSERT_NO_THROW(odd = ts::endpointTimeLevel({}, "", 0, 0u, 0u, inf, nan, -1.0));
+    EXPECT_TRUE(std::isinf(odd.step_start_time));
+    EXPECT_TRUE(std::isnan(odd.state_time));
+    EXPECT_TRUE(std::isnan(odd.rate_stencil_time));
+    EXPECT_EQ(odd.dt, -1.0);
+}
+
+// The wrappers are the body on the operands they forward: the attempt interval
+// of a history (end = attemptEndTime(), not time() + dt()), and a state no
+// attempt produced (start = end, dt = 0, no capability).  Endpoint levels of
+// backward Euler, BDF2 at step 0 (the Crank-Nicolson start, reported at the
+// endpoint) and at step 1, and VSVO-BDF.
+TEST(TimeLevel, EndpointWrappersAreTheBodyOnTheirOperands)
+{
+    for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::BDF2, ts::SchemeKind::VSVO_BDF}) {
+        const auto options = schemeOptions(scheme);
+        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto name = ts::operatorStageRecordName(options);
+        struct Interval {
+            const char* label;
+            int step_index;
+            std::uint64_t start, dt, end;
+        };
+        for (const auto& interval : {Interval{"step 0 at t = 1, dt = 0.1", 0, kOne, kTenth, kT11},
+                                     Interval{"step 1 at t = 1.1, dt = 0.1", 1, kT11, kTenth, kT12},
+                                     Interval{"unequal: 0.2 to the requested end 0.9", 1, kT02, kT07, kT09}}) {
+            SCOPED_TRACE(std::string(name) + ", " + interval.label);
+            const auto history =
+                historyAt(fromBits(interval.start), interval.step_index, fromBits(interval.dt), fromBits(interval.end));
+            const auto level = ts::endpointTimeLevel(capabilities, name, 1, history, 3);
+            EXPECT_EQ(level, ts::endpointTimeLevel(capabilities, name, 1,
+                                                   static_cast<std::uint64_t>(interval.step_index + 1), 3u,
+                                                   fromBits(interval.start), fromBits(interval.end),
+                                                   fromBits(interval.dt)));
+            EXPECT_EQ(bits(level.state_time), bits(static_cast<Real>(history.attemptEndTime())));
+            EXPECT_EQ(level.prospective_accepted_step, static_cast<std::uint64_t>(interval.step_index + 1));
+            EXPECT_EQ(level.capabilities, capabilities);
+            EXPECT_EQ(level.scheme_name, name);
+            EXPECT_EQ(level.stage_fraction, 1.0);
+        }
+    }
+    {
+        SCOPED_TRACE("unequal interval: the end is the attempt end, not time() + dt()");
+        const auto history = historyAt(fromBits(kT02), 1, fromBits(kT07), fromBits(kT09));
+        ASSERT_NE(bits(history.time() + history.dt()), kT09);
+        EXPECT_EQ(bits(ts::endpointTimeLevel({}, "", 1, history, 0).step_end_time), kT09);
+    }
+
+    // A state no attempt produced: the exempt row.
+    const auto exempt = ts::endpointTimeLevel(Real{0.75});
+    EXPECT_EQ(exempt, ts::endpointTimeLevel({}, "", 0, 0u, 0u, 0.75, 0.75, 0.0));
+    EXPECT_EQ(exempt.scheme_name, "");
+    EXPECT_EQ(exempt.capabilities, Capabilities{});
+    EXPECT_EQ(exempt.temporal_order, 0);
+    EXPECT_EQ(exempt.prospective_accepted_step, 0u);
+    EXPECT_EQ(exempt.prospective_attempt, 0u);
+    EXPECT_EQ(realWords(exempt), (std::vector<std::uint64_t>{bits(0.75), bits(0.75), bits(0.75), bits(0.75),
+                                                             bits(0.0), kOne, kOne, bits(0.0)}));
+    EXPECT_TRUE(exempt.integrator_parameters.empty());
+    EXPECT_FALSE(exempt.generalized_alpha.has_value());
+    EXPECT_FALSE(exempt.rate_stencil.has_value());
+    const auto identities = systems::operatorStageTimeIdentities(exempt, 64.0);
+    EXPECT_TRUE(identities.finite_times);
+    EXPECT_TRUE(identities.stage_fraction);
+    EXPECT_TRUE(identities.shape);
+    EXPECT_FALSE(identities.positive_step);
+    EXPECT_TRUE(identities.end_time);
+    EXPECT_TRUE(identities.state_time);
+    EXPECT_TRUE(identities.rate_time);
+    EXPECT_TRUE(identities.rate_stencil_time);
+}
+
+// The one parameter body: the list is exactly (alpha_m, alpha_f, gamma, dt)
+// with the input doubles, the stage and rate fractions are alpha_f and alpha_m,
+// the payload holds the same doubles, the rate-stencil time is
+// gamma alpha_f dt / alpha_m, and the row and name are the ones passed in.
+TEST(TimeLevel, ParameterBodyIssuesTheListInRecordOrder)
+{
+    const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    const auto capabilities = ts::operatorStageCapabilities(options);
+    const auto name = ts::operatorStageRecordName(options);
+    const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, fromBits(kRemainder));
+    const auto level = ts::generalizedAlphaTimeLevel(capabilities, name, params, 1, 3u, 1u, fromBits(kT12),
+                                                     fromBits(kT125), fromBits(kRemainder), 1.23, 1.24);
+    EXPECT_EQ(level.scheme_name, "GeneralizedAlphaFirstOrder");
+    EXPECT_EQ(level.capabilities, capabilities);
+    EXPECT_EQ(level.temporal_order, 1);
+    EXPECT_EQ(level.prospective_accepted_step, 3u);
+    EXPECT_EQ(level.prospective_attempt, 1u);
+    ASSERT_EQ(level.integrator_parameters.size(), 4u);
+    const std::vector<std::string> names{"alpha_m", "alpha_f", "gamma", "dt"};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        EXPECT_EQ(level.integrator_parameters[i].first, names[i]);
+    }
+    const double rate_stencil_time = params.gamma * params.alpha_f * fromBits(kRemainder) / params.alpha_m;
+    EXPECT_EQ(realWords(level),
+              (std::vector<std::uint64_t>{kT12, kT125, bits(1.23), bits(1.24), kRemainder, bits(params.alpha_f),
+                                          bits(params.alpha_m), bits(rate_stencil_time), bits(params.alpha_m),
+                                          bits(params.alpha_f), bits(params.gamma), kRemainder}));
+    ASSERT_TRUE(level.generalized_alpha.has_value());
+    EXPECT_EQ(bits(level.generalized_alpha->alpha_f), bits(params.alpha_f));
+    EXPECT_EQ(bits(level.generalized_alpha->alpha_m), bits(params.alpha_m));
+    ASSERT_TRUE(level.generalized_alpha->gamma.has_value());
+    EXPECT_EQ(bits(*level.generalized_alpha->gamma), bits(params.gamma));
+    EXPECT_FALSE(level.rate_stencil.has_value());
+    // Exact capture exactly when the list is not empty.
+    EXPECT_EQ(level.capabilities.exact_capture_required, !level.integrator_parameters.empty());
+
+    // The body copies the row and the name it receives, and checks nothing.
+    const Capabilities off_table{.observation_available = true, .endpoint_stage = true,
+                                 .exact_capture_required = true, .endpoint_work_eligible = true};
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    Level odd;
+    ASSERT_NO_THROW(odd = ts::generalizedAlphaTimeLevel(off_table, "X", {.alpha_m = nan, .alpha_f = 2.0, .gamma = -1.0},
+                                                        2, 0u, 0u, 0.0, 1.0, 0.0, 5.0, 6.0));
+    EXPECT_EQ(odd.capabilities, off_table);
+    EXPECT_EQ(odd.scheme_name, "X");
+    EXPECT_EQ(odd.stage_fraction, 2.0);
+    EXPECT_TRUE(std::isnan(odd.rate_fraction));
+    EXPECT_EQ(odd.state_time, 5.0);
+
+    // Whole-level equality covers the new members, the operator stencil included.
+    auto copy = level;
+    EXPECT_EQ(copy, level);
+    copy.rate_stencil = svmp::FE::assembly::TimeDerivativeStencil{.order = 1, .a = {10.0, -10.0}};
+    EXPECT_NE(copy, level);
+    auto same_stencil = copy;
+    EXPECT_EQ(same_stencil, copy);
+    same_stencil.rate_stencil->a[1] = -9.0;
+    EXPECT_NE(same_stencil, copy);
+    copy = level;
+    copy.integrator_parameters[2].second += 0.125;
+    EXPECT_NE(copy, level);
+}
+
+// The stored rate-stencil time equals operatorStageRateStencilTime of the same
+// level bit for bit, on the F0.3 rows: endpoint levels (state - start), and
+// parameter levels at rho_inf = 0.5 (equal and shorter steps) and at
+// alpha_f = 1.  The gamma fallback of that function (gamma = 1/2 + alpha_m -
+// alpha_f when no gamma is recorded) agrees with the issued gamma on equal
+// steps, where the issued gamma is that value.
+TEST(TimeLevel, RateStencilTimeEqualsTheRecordedStageFunction)
+{
+    const auto endpoint = ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler));
+    for (const auto& [start, end, dt] : {std::array<std::uint64_t, 3>{kOne, kT11, kTenth},
+                                         std::array<std::uint64_t, 3>{kT12, kT125, kRemainder},
+                                         std::array<std::uint64_t, 3>{kT02, kT09, kT07}}) {
+        const auto level = ts::endpointTimeLevel(endpoint, "BackwardEuler", 1, 1u, 0u, fromBits(start), fromBits(end),
+                                                 fromBits(dt));
+        EXPECT_EQ(bits(level.rate_stencil_time), bits(systems::operatorStageRateStencilTime(level)));
+    }
+    const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha);
+    const auto capabilities = ts::operatorStageCapabilities(options);
+    struct Row {
+        const char* name;
+        double rho_inf;
+        double previous_step;
+        std::uint64_t dt;
+        std::uint64_t rate_stencil_time;  // the F0.3 golden's bits
+    };
+    for (const auto& row : {Row{"rho_inf = 0.5", 0.5, 0.1, kTenth, 0x3fab4e81b4e81b50u},
+                            Row{"rho_inf = 0.5, shorter step", 0.5, 0.1, kRemainder, 0x3f9c71c71c71c701u},
+                            Row{"alpha_f = 1", 0.0, 0.1, kTenth, 0x3fb1111111111111u},
+                            Row{"alpha_f = 1, shorter step", 0.0, 0.1, kRemainder, 0x3fa3333333333323u}}) {
+        SCOPED_TRACE(row.name);
+        const auto params = ts::utils::generalizedAlphaFirstOrderForStep(row.rho_inf, row.previous_step, fromBits(row.dt));
+        const auto level = ts::generalizedAlphaTimeLevel(capabilities, "GeneralizedAlphaFirstOrder", params, 1, 1u, 0u,
+                                                         1.0, 1.0 + fromBits(row.dt), fromBits(row.dt), 1.0, 1.0);
+        EXPECT_EQ(bits(level.rate_stencil_time), bits(systems::operatorStageRateStencilTime(level)));
+        EXPECT_EQ(bits(level.rate_stencil_time), row.rate_stencil_time);
+        if (row.dt == kTenth) {
+            auto fallback = level;
+            fallback.generalized_alpha->gamma.reset();
+            EXPECT_EQ(bits(level.rate_stencil_time), bits(systems::operatorStageRateStencilTime(fallback)));
+        }
+    }
+}
+
+// The level of the next attempt follows the time loop's clock bit for bit: the
+// parameters of the carried-rate rule (the rate continues only after the first
+// step and when the history holds one), their stage and rate times, and the
+// table's row and name.  The expected words are those of the F0.3 golden
+// TimeLoopStageTimes.CandidateStageClockKeepsItsBits.
+TEST(TimeLevel, NextAttemptLevelFollowsTheTimeLoopClock)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory, nullptr);
+    const auto committed = [&](std::uint64_t time, int step_index, bool carries_rate) {
+        auto history = ts::TimeHistory::allocate(*factory, 1, 2, carries_rate);
+        history.setStepIndex(step_index);
+        history.setTime(fromBits(time));
+        history.setPrevDt(fromBits(kTenth));
+        return history;
+    };
+    struct Row {
+        const char* name;
+        double rho_inf;
+        std::uint64_t start;
+        int step_index;
+        bool carries_rate;
+        std::uint64_t dt, end, state, rate, alpha_f, alpha_m, gamma;
+    };
+    const std::vector<Row> rows{
+        {"rho_inf = 0.5, first step", 0.5, kOne, 0, false, kTenth, kT11, 0x3ff1111111111111u, 0x3ff1555555555555u,
+         0x3fe5555555555555u, 0x3feaaaaaaaaaaaabu, 0x3fe5555555555557u},
+        {"rho_inf = 0.5, third step, continuing rate", 0.5, kT12, 2, true, kRemainder, kT125, 0x3ff3bbbbbbbbbbbcu,
+         0x3ff3e2be2be2be2cu, 0x3fe5555555555555u, 0x3feb6db6db6db6ddu, 0x3fe6db6db6db6db9u},
+        // Without a carried rate a later step starts a new estimate: equal-step parameters.
+        {"rho_inf = 0.5, third step, no carried rate", 0.5, kT12, 2, false, kRemainder, kT125,
+         bits(fromBits(kT12) + fromBits(0x3fe5555555555555u) * fromBits(kRemainder)),
+         bits(fromBits(kT12) + fromBits(0x3feaaaaaaaaaaaabu) * fromBits(kRemainder)), 0x3fe5555555555555u,
+         0x3feaaaaaaaaaaaabu, 0x3fe5555555555557u},
+        // alpha_f = 1: the stage time is the end itself, yet exact capture is required.
+        {"alpha_f = 1, first step", 0.0, kOne, 0, false, kTenth, kT11, kT11, 0x3ff2666666666666u, kOne,
+         0x3ff8000000000000u, kOne},
+        {"alpha_f = 1, second step", 0.0, kT11, 1, true, kTenth, kT12, kT12, kT125, kOne, 0x3ff8000000000000u, kOne},
+        {"alpha_f = 1, third step", 0.0, kT12, 2, true, kRemainder, kT125, kT125, 0x3ff4444444444444u, kOne,
+         0x3ff5555555555552u, kOne},
+        {"alpha_f = 1, from 0.2 to the requested end 0.9", 0.0, kT02, 0, false, kT07, kT09, kT09,
+         0x3ff3ffffffffffffu, kOne, 0x3ff8000000000000u, kOne},
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, row.rho_inf);
+        const auto history = committed(row.start, row.step_index, row.carries_rate);
+        const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(row.dt), fromBits(row.end));
+        EXPECT_EQ(level.capabilities, ts::operatorStageCapabilities(options));
+        EXPECT_EQ(level.scheme_name, ts::operatorStageRecordName(options));
+        EXPECT_EQ(level.scheme_name, "GeneralizedAlphaFirstOrder");
+        EXPECT_TRUE(level.capabilities.exact_capture_required);
+        EXPECT_EQ(level.prospective_accepted_step, static_cast<std::uint64_t>(row.step_index + 1));
+        EXPECT_EQ(level.prospective_attempt, 0u);
+        const auto params = ts::utils::GeneralizedAlphaFirstOrderParams{
+            .alpha_m = fromBits(row.alpha_m), .alpha_f = fromBits(row.alpha_f), .gamma = fromBits(row.gamma)};
+        EXPECT_EQ(realWords(level),
+                  realWords(ts::generalizedAlphaTimeLevel(level.capabilities, level.scheme_name, params, 1,
+                                                          level.prospective_accepted_step, 0u, fromBits(row.start),
+                                                          fromBits(row.end), fromBits(row.dt), fromBits(row.state),
+                                                          fromBits(row.rate))));
+        EXPECT_EQ(bits(level.state_time), row.state);
+        EXPECT_EQ(bits(level.rate_time), row.rate);
+        EXPECT_EQ(bits(level.stage_fraction), row.alpha_f);
+        EXPECT_FALSE(level.integrator_parameters.empty());
+    }
+
+    // Backward Euler and DG0: one call of the endpoint body with their rows.
+    for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
+        const auto options = schemeOptions(scheme);
+        const auto history = committed(kT02, 4, true);
+        const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(kT07), fromBits(kT09));
+        EXPECT_EQ(level, ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
+                                               ts::operatorStageRecordName(options), 1, 5u, 0u, fromBits(kT02),
+                                               fromBits(kT09), fromBits(kT07)));
+        EXPECT_EQ(level.scheme_name, scheme == ts::SchemeKind::DG0 ? "DG0" : "BackwardEuler");
+    }
+
+    // Refused: schemes without an observed level, and exact capture at another order.
+    const auto history = committed(kOne, 0, false);
+    for (const auto scheme : {ts::SchemeKind::BDF2, ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod,
+                              ts::SchemeKind::Newmark, ts::SchemeKind::CG}) {
+        EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(scheme), 1, history, 0.1, 1.1),
+                     svmp::FE::InvalidArgumentException);
+    }
+    EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5), 2, history,
+                                                0.1, 1.1),
+                 svmp::FE::InvalidArgumentException);
+    // The carried-rate rule keeps the step checks of the parameter function.
+    EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5), 1, history,
+                                                0.0, 1.0),
+                 svmp::FE::InvalidArgumentException);
+}
+
+// The shape of every issued row: backward Euler and DG0 levels carry no
+// parameters and have both fractions 1; DG0 does not certify an endpoint
+// stage; generalized-alpha levels carry parameters, also at alpha_f = 1.  All
+// neutral identities hold on each.
+TEST(TimeLevel, IssuedRowsHaveTheirShape)
+{
+    const auto history = historyAt(1.0, 0, 0.1, 1.1);
+    for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
+        const auto options = schemeOptions(scheme);
+        const auto level = ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
+                                                 ts::operatorStageRecordName(options), 1, history, 0);
+        EXPECT_TRUE(level.integrator_parameters.empty());
+        EXPECT_EQ(level.stage_fraction, 1.0);
+        EXPECT_EQ(level.rate_fraction, 1.0);
+        EXPECT_FALSE(level.capabilities.exact_capture_required);
+        EXPECT_EQ(level.capabilities.endpoint_stage, scheme == ts::SchemeKind::BackwardEuler);
+        const auto identities = systems::operatorStageTimeIdentities(level, 64.0);
+        EXPECT_TRUE(identities.finite_times && identities.positive_step && identities.stage_fraction &&
+                    identities.shape && identities.end_time && identities.state_time && identities.rate_time &&
+                    identities.rate_stencil_time);
+    }
+    for (const double rho_inf : {0.5, 0.0}) {
+        const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, rho_inf);
+        const auto params = ts::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
+        const auto level = ts::generalizedAlphaTimeLevel(
+            ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), params, 1, 1u, 0u, 1.0, 1.1,
+            0.1, ts::utils::stageCoordinateTime(params.alpha_f, 1.0, 0.1, 1.1),
+            ts::utils::stageCoordinateTime(params.alpha_m, 1.0, 0.1, 1.1));
+        EXPECT_FALSE(level.integrator_parameters.empty());
+        EXPECT_TRUE(level.capabilities.exact_capture_required);
+        const auto identities = systems::operatorStageTimeIdentities(level, 64.0);
+        EXPECT_TRUE(identities.finite_times && identities.positive_step && identities.stage_fraction &&
+                    identities.shape && identities.end_time && identities.state_time && identities.rate_time &&
+                    identities.rate_stencil_time);
+    }
+}
+
+// The state at the stage is the expression (1 - theta) u_start + theta u_end,
+// bit for bit, with 1 - theta rounded once.  It is not the identity at
+// theta = 1: an end entry of -0 over a start entry with a clear sign bit gives
+// +0, and a non-finite start entry gives NaN.
+TEST(TimeLevel, StateAtTheStageIsTheBlendExpression)
+{
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<Real> start{0.0, -0.0, 1.0, -1.0, 3.5, inf, nan, -0.0, 2.0, 1.0e300};
+    const std::vector<Real> end{-0.0, -0.0, -0.0, -0.0, 0.25, 2.0, 2.0, 0.0, inf, -1.0e300};
+    const auto params = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+    const auto stage_level = ts::generalizedAlphaTimeLevel({}, "", params, 1, 1u, 0u, 0.0, 0.1, 0.1, 0.0, 0.0);
+    const auto endpoint_level = ts::endpointTimeLevel({}, "", 1, 1u, 0u, 0.0, 0.1, 0.1);
+    auto shifted_level = endpoint_level;
+    shifted_level.stage_fraction = 0.5;
+    for (const Level* level : std::initializer_list<const Level*>{&endpoint_level, &stage_level, &shifted_level}) {
+        const Real theta = level->stage_fraction;
+        SCOPED_TRACE(::testing::Message() << "theta = " << theta);
+        std::vector<Real> out(start.size(), Real{7.0});
+        ts::operatorStageStateAtStage(*level, start, end, out);
+        for (std::size_t i = 0; i < start.size(); ++i) {
+            const Real expression = (Real{1.0} - theta) * start[i] + theta * end[i];
+            EXPECT_EQ(bits(out[i]), bits(expression)) << "entry " << i;
+        }
+    }
+    // The explicit signed-zero and non-finite rows at theta = 1.
+    std::vector<Real> out(start.size());
+    ts::operatorStageStateAtStage(endpoint_level, start, end, out);
+    EXPECT_EQ(bits(out[0]), bits(0.0));   // +0 over -0 gives +0, not the end's -0
+    EXPECT_EQ(bits(out[1]), bits(-0.0));  // -0 over -0 keeps -0
+    EXPECT_EQ(bits(out[2]), bits(0.0));   // 1 over -0 gives +0
+    EXPECT_EQ(bits(out[3]), bits(-0.0));  // -1 over -0 gives -0
+    EXPECT_EQ(out[4], 0.25);
+    EXPECT_TRUE(std::isnan(out[5]));      // 0 * inf
+    EXPECT_TRUE(std::isnan(out[6]));
+    EXPECT_NE(bits(out[0]), bits(end[0]));
+    // The kernel's own checks: equal sizes and a finite weight.
+    std::vector<Real> short_out(start.size() - 1);
+    EXPECT_THROW(ts::operatorStageStateAtStage(endpoint_level, start, end, short_out),
+                 svmp::FE::InvalidArgumentException);
+    auto nan_level = endpoint_level;
+    nan_level.stage_fraction = nan;
+    EXPECT_THROW(ts::operatorStageStateAtStage(nan_level, start, end, out), svmp::FE::InvalidArgumentException);
+}
+
+// The carried-rate rule is the parameter function of the selected step: the
+// previous step when the rate continues, the step itself when it starts anew.
+TEST(TimeLevel, CarriedRateRuleSelectsTheStep)
+{
+    for (const double rho_inf : {0.5, 0.0, 1.0}) {
+        for (const auto& [previous, step] : {std::pair{0.1, 0.1}, std::pair{0.1, fromBits(kRemainder)},
+                                             std::pair{0.05, 0.2}}) {
+            SCOPED_TRACE(::testing::Message() << rho_inf << ", " << previous << " -> " << step);
+            EXPECT_EQ(ts::utils::generalizedAlphaFirstOrderForAttempt(rho_inf, true, previous, step),
+                      ts::utils::generalizedAlphaFirstOrderForStep(rho_inf, previous, step));
+            EXPECT_EQ(ts::utils::generalizedAlphaFirstOrderForAttempt(rho_inf, false, previous, step),
+                      ts::utils::generalizedAlphaFirstOrderForStep(rho_inf, step, step));
+        }
+    }
+    // A run that carries its rate from the first step: the step functions use
+    // a continuing rate from step 1 on, as before.
+    const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    const auto map_words = [](const svmp::FE::systems::StageEndpointMap& map) {
+        return std::array<std::uint64_t, 5>{bits(map.stage_scale), bits(map.previous_scale), bits(map.stage_lag),
+                                            bits(map.increment_scale), bits(map.previous_rate_scale)};
+    };
+    for (const auto& [step_index, rate_step] : {std::pair{1, 0.1}, std::pair{0, 0.05}}) {
+        const auto p = ts::utils::generalizedAlphaFirstOrderForStep(0.5, rate_step, 0.05);
+        EXPECT_EQ(map_words(ts::stepIntegrationForStep(options, step_index, 0.05, 0.1).stage_map),
+                  map_words(ts::generalizedAlphaStageEndpointMap(p.alpha_f, p.gamma, 0.05)));
+    }
+
+    // The stage coordinate time: the end itself at coordinate one.
+    ASSERT_NE(bits(fromBits(kT02) + fromBits(kT07)), kT09);
+    EXPECT_EQ(bits(ts::utils::stageCoordinateTime(1.0, fromBits(kT02), fromBits(kT07), fromBits(kT09))), kT09);
+    EXPECT_EQ(bits(ts::utils::stageCoordinateTime(0.5, fromBits(kT02), fromBits(kT07), fromBits(kT09))),
+              bits(fromBits(kT02) + 0.5 * fromBits(kT07)));
+}
+
+// Parameter agreement reports each part: the family, the stage fraction
+// against the alpha_f entry and the dt entry against the step.  A level
+// without parameters agrees in every part; a list with other names or another
+// length agrees in none.
+TEST(TimeLevel, ParameterAgreementReportsEachPart)
+{
+    const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    const auto capabilities = ts::operatorStageCapabilities(options);
+    const auto name = ts::operatorStageRecordName(options);
+    const double dt = fromBits(kRemainder);
+    const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, dt);
+    const auto level = ts::generalizedAlphaTimeLevel(capabilities, name, params, 1, 3u, 0u, fromBits(kT12),
+                                                     fromBits(kT125), dt, 0.0, 0.0);
+    using Agreement = ts::TimeLevelParameterAgreement;
+    const auto parts = [](const Agreement& a) { return std::array<bool, 3>{a.family, a.stage_fraction, a.step}; };
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(level, dt)), (std::array<bool, 3>{true, true, true}));
+    EXPECT_TRUE(ts::timeLevelParametersAgree(level, dt).all());
+    {
+        SCOPED_TRACE("alpha_f = 1, equal steps");
+        const auto zero = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.0);
+        EXPECT_TRUE(ts::timeLevelParametersAgree(
+                        ts::generalizedAlphaTimeLevel(capabilities, name, zero, 1, 1u, 0u, 1.0, 1.1, 0.1, 1.1, 1.15),
+                        0.1)
+                        .all());
+    }
+    auto off_stage = level;
+    off_stage.stage_fraction += 1.0e-3;
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(off_stage, dt)), (std::array<bool, 3>{true, false, true}));
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(level, dt * 1.01)), (std::array<bool, 3>{true, true, false}));
+    auto out_of_family = level;
+    out_of_family.integrator_parameters[2].second += 0.125;  // gamma
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(out_of_family, dt)), (std::array<bool, 3>{false, true, true}));
+    auto other_names = level;
+    other_names.integrator_parameters[0].first = "x";
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(other_names, dt)), (std::array<bool, 3>{false, false, false}));
+    auto other_order = level;
+    std::swap(other_order.integrator_parameters[0], other_order.integrator_parameters[1]);
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(other_order, dt)), (std::array<bool, 3>{false, false, false}));
+    auto shorter = level;
+    shorter.integrator_parameters.pop_back();
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(shorter, dt)), (std::array<bool, 3>{false, false, false}));
+    auto longer = level;
+    longer.integrator_parameters.emplace_back("dt", dt);
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(longer, dt)), (std::array<bool, 3>{false, false, false}));
+    const auto endpoint = ts::endpointTimeLevel(ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler)),
+                                                "BackwardEuler", 1, 1u, 0u, 1.0, 1.1, 0.1);
+    EXPECT_EQ(parts(ts::timeLevelParametersAgree(endpoint, 123.0)), (std::array<bool, 3>{true, true, true}));
+    // Agreement within 512 epsilons of scale, not beyond.
+    const double eps = std::numeric_limits<double>::epsilon();
+    EXPECT_TRUE(ts::timeLevelParametersAgree(level, dt * (1.0 + 500.0 * eps)).step);
+    EXPECT_FALSE(ts::timeLevelParametersAgree(level, dt + 600.0 * eps).step);
+}
+
+// Membership: a captured level belongs to the current attempt when its step,
+// attempt, start, dt and end agree with the attempt interval of the history.
+TEST(TimeLevel, MembershipChecksTheAttemptInterval)
+{
+    const auto history = historyAt(fromBits(kT12), 2, fromBits(kRemainder), fromBits(kT125));
+    const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, fromBits(kRemainder));
+    const auto level = ts::generalizedAlphaTimeLevel(
+        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), params, 1, 3u, 1u,
+        fromBits(kT12), fromBits(kT125), fromBits(kRemainder), 1.23, 1.24);
+    EXPECT_TRUE(ts::timeLevelBelongsToAttempt(level, history, 1));
+    EXPECT_FALSE(ts::timeLevelBelongsToAttempt(level, history, 0));
+    auto other_step = level;
+    other_step.prospective_accepted_step = 2u;
+    EXPECT_FALSE(ts::timeLevelBelongsToAttempt(other_step, history, 1));
+    for (const auto member : {&Level::step_start_time, &Level::dt, &Level::step_end_time}) {
+        auto stale = level;
+        stale.*member += 1.0e-3;
+        EXPECT_FALSE(ts::timeLevelBelongsToAttempt(stale, history, 1));
+        auto rounded = level;
+        rounded.*member += 100.0 * std::numeric_limits<double>::epsilon() * std::abs(level.*member);
+        EXPECT_TRUE(ts::timeLevelBelongsToAttempt(rounded, history, 1));
+    }
+    auto non_finite = level;
+    non_finite.step_end_time = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(ts::timeLevelBelongsToAttempt(non_finite, history, 1));
+}
+
+// Resolution of the current attempt's level from the capabilities: an
+// endpoint stage resolves to the attempt interval's endpoint level and refuses
+// a captured level; exact capture resolves to the captured level when it
+// belongs to the attempt; anything else is missing.
+TEST(TimeLevel, ResolutionMapsEveryCase)
+{
+    using Status = ts::AttemptTimeLevelStatus;
+    const auto history = historyAt(fromBits(kT12), 2, fromBits(kRemainder), fromBits(kT125));
+    const auto ga = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    const auto ga_capabilities = ts::operatorStageCapabilities(ga);
+    const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, fromBits(kRemainder));
+    const auto captured = ts::generalizedAlphaTimeLevel(ga_capabilities, ts::operatorStageRecordName(ga), params, 1,
+                                                        3u, 1u, fromBits(kT12), fromBits(kT125), fromBits(kRemainder),
+                                                        1.23, 1.24);
+    for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::BDF2, ts::SchemeKind::VSVO_BDF}) {
+        const auto options = schemeOptions(scheme);
+        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto name = ts::operatorStageRecordName(options);
+        const auto resolved = ts::resolveAttemptTimeLevel(capabilities, name, 1, history, 1, nullptr);
+        EXPECT_EQ(resolved.status, Status::Resolved);
+        EXPECT_EQ(resolved.level, ts::endpointTimeLevel(capabilities, name, 1, history, 1));
+        EXPECT_EQ(bits(resolved.level.state_time), kT125);
+        EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, name, 1, history, 1, &captured).status,
+                  Status::UnexpectedCapture);
+    }
+    const auto name = ts::operatorStageRecordName(ga);
+    const auto resolved = ts::resolveAttemptTimeLevel(ga_capabilities, name, 1, history, 1, &captured);
+    EXPECT_EQ(resolved.status, Status::Resolved);
+    EXPECT_EQ(resolved.level, captured);
+    EXPECT_EQ(ts::resolveAttemptTimeLevel(ga_capabilities, name, 1, history, 1, nullptr).status,
+              Status::MissingCapture);
+    EXPECT_EQ(ts::resolveAttemptTimeLevel(ga_capabilities, name, 1, history, 2, &captured).status, Status::Stale);
+    auto stale = captured;
+    stale.step_start_time += 1.0e-3;
+    EXPECT_EQ(ts::resolveAttemptTimeLevel(ga_capabilities, name, 1, history, 1, &stale).status, Status::Stale);
+    // DG0 and the schemes without an observed level: missing, with or without a captured level.
+    for (const auto scheme : {ts::SchemeKind::DG0, ts::SchemeKind::ThetaMethod, ts::SchemeKind::TRBDF2,
+                              ts::SchemeKind::Newmark, ts::SchemeKind::CG}) {
+        const auto options = schemeOptions(scheme);
+        const auto capabilities = ts::operatorStageCapabilities(options);
+        EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, ts::operatorStageRecordName(options), 1, history, 1,
+                                              nullptr)
+                      .status,
+                  Status::MissingCapture);
+        EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, ts::operatorStageRecordName(options), 1, history, 1,
+                                              &captured)
+                      .status,
+                  Status::MissingCapture);
+    }
+}
+
+// The recorded-stage check reports each part: complete (finite times and a
+// stage fraction in (0, 1]), shape, the stage time end - (1 - theta) step at
+// the caller's factor (512 for records, 256 for the maintenance context), and
+// parameter agreement with the accepted step.
+TEST(TimeLevel, RecordedCheckReportsEachPart)
+{
+    const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
+    const auto capabilities = ts::operatorStageCapabilities(options);
+    const auto name = ts::operatorStageRecordName(options);
+    const double start = fromBits(kT12);
+    const double end = fromBits(kT125);
+    const double dt = fromBits(kRemainder);
+    const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, dt);
+    const auto level = ts::generalizedAlphaTimeLevel(capabilities, name, params, 1, 3u, 0u, start, end, dt,
+                                                     ts::utils::stageCoordinateTime(params.alpha_f, start, dt, end),
+                                                     ts::utils::stageCoordinateTime(params.alpha_m, start, dt, end));
+    const auto endpoint = ts::endpointTimeLevel(ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler)),
+                                                "BackwardEuler", 1, 3u, 0u, start, end, dt);
+    using Parts = std::array<bool, 6>;  // complete, shape, stage_time, family, stage fraction, step
+    const auto parts = [](const ts::RecordedTimeLevelCheck& c) {
+        return Parts{c.complete, c.shape, c.stage_time, c.parameters.family, c.parameters.stage_fraction,
+                     c.parameters.step};
+    };
+    const Parts all{true, true, true, true, true, true};
+    for (const double factor : {512.0, 256.0}) {
+        SCOPED_TRACE(::testing::Message() << "factor " << factor);
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(level, end, dt, factor)), all);
+        EXPECT_TRUE(ts::checkRecordedTimeLevel(level, end, dt, factor).all());
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(endpoint, end, dt, factor)), all);
+        // A state no attempt produced, recorded at its own time with step 0.
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(ts::endpointTimeLevel(Real{0.5}), 0.5, 0.0, factor)), all);
+
+        // Complete: a non-finite stage time or a stage fraction outside (0, 1].
+        auto row = level;
+        row.state_time = std::numeric_limits<double>::infinity();
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(row, end, dt, factor)), (Parts{false, true, false, true, true, true}));
+        for (const double theta : {0.0, -0.25, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
+            row = endpoint;
+            row.stage_fraction = theta;
+            const auto check = ts::checkRecordedTimeLevel(row, end, dt, factor);
+            EXPECT_FALSE(check.complete) << theta;
+            EXPECT_FALSE(check.all()) << theta;
+        }
+        // Shape: a fraction below one without parameters.
+        row = endpoint;
+        row.stage_fraction = 0.5;
+        row.state_time = end - 0.5 * dt;
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(row, end, dt, factor)), (Parts{true, false, true, true, true, true}));
+        // Parameters: family, stage fraction and step, each on its own.
+        row = level;
+        row.integrator_parameters[2].second += 0.125;
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(row, end, dt, factor)), (Parts{true, true, true, false, true, true}));
+        row = level;
+        row.stage_fraction = 0.75;
+        row.state_time = end - 0.25 * dt;
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(row, end, dt, factor)), (Parts{true, true, true, true, false, true}));
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(level, end, dt * 1.01, factor)),
+                  (Parts{true, true, false, true, true, false}));
+        // Non-finite accepted step and end time (the maintenance context's rows).
+        const double inf = std::numeric_limits<double>::infinity();
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(endpoint, end, inf, factor)),
+                  (Parts{true, true, false, true, true, true}));  // end - 0 * inf is NaN
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(level, end, inf, factor)),
+                  (Parts{true, true, false, true, true, false}));
+        EXPECT_EQ(parts(ts::checkRecordedTimeLevel(endpoint, inf, dt, factor)),
+                  (Parts{true, true, false, true, true, true}));
+    }
+
+    // The stage time off by 300 machine epsilons of its scale: rejected at 256,
+    // accepted at 512.
+    const double expected = end - (1.0 - level.stage_fraction) * dt;
+    auto off = level;
+    off.state_time = expected + 300.0 * std::numeric_limits<double>::epsilon() * std::abs(expected);
+    const double scale = std::max({1.0, std::abs(off.state_time), std::abs(expected)});
+    const double difference = std::abs(off.state_time - expected) / (std::numeric_limits<double>::epsilon() * scale);
+    ASSERT_GT(difference, 256.0);
+    ASSERT_LT(difference, 512.0);
+    EXPECT_FALSE(ts::checkRecordedTimeLevel(off, end, dt, 256.0).stage_time);
+    EXPECT_TRUE(ts::checkRecordedTimeLevel(off, end, dt, 512.0).stage_time);
 }

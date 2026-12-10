@@ -7,6 +7,7 @@
 
 #include "TimeStepping/StepParticipants.h"
 
+#include "Backends/Interfaces/GenericVector.h"
 #include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/TimeHistory.h"
 
@@ -16,6 +17,18 @@
 namespace svmp {
 namespace FE {
 namespace timestepping {
+
+bool candidateStageStateReady(const CandidateStageObservation& observation, GlobalIndex expected_size) noexcept
+{
+    return observation.step_index > 0 && observation.attempt_index >= 0 && observation.state_vector != nullptr &&
+           observation.state_vector->size() == expected_size && observation.mesh_revision.has_value();
+}
+
+bool candidateStageObservationReady(const CandidateStageObservation& observation, GlobalIndex expected_size) noexcept
+{
+    return candidateStageStateReady(observation, expected_size) && observation.rate_vector != nullptr &&
+           observation.rate_vector != observation.state_vector && observation.rate_vector->size() == expected_size;
+}
 
 void IStepParticipant::onStepStart(const TimeHistory& /*history*/) {}
 

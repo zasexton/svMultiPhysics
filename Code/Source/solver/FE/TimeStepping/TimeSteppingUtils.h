@@ -92,6 +92,32 @@ generalizedAlphaFirstOrderFromRhoInf(double rho_inf)
     return p;
 }
 
+/**
+ * @brief The parameters of an attempt of @p step: the one carried-rate rule
+ *
+ * A continued carried rate keeps the clock of its last accepted step, so the
+ * parameters are those of (previous_step, step); a new rate estimate starts
+ * at the current accepted state, so they are those of (step, step).  The
+ * caller states whether the rate continues.
+ */
+[[nodiscard]] inline GeneralizedAlphaFirstOrderParams generalizedAlphaFirstOrderForAttempt(
+    double rho_inf, bool continuing_rate, double previous_step, double step)
+{
+    return generalizedAlphaFirstOrderForStep(rho_inf, continuing_rate ? previous_step : step, step);
+}
+
+/**
+ * @brief The time of a stage coordinate of a step [start, end] of length dt
+ *
+ * The end itself at coordinate one, so a stage at the endpoint keeps the
+ * end's bits even when start + dt rounds elsewhere; start + coordinate dt
+ * otherwise.
+ */
+[[nodiscard]] inline double stageCoordinateTime(double coordinate, double start, double dt, double end) noexcept
+{
+    return coordinate == 1.0 ? end : start + coordinate * dt;
+}
+
 struct GeneralizedAlphaSecondOrderParams {
     double alpha_m{0.0};
     double alpha_f{0.0};

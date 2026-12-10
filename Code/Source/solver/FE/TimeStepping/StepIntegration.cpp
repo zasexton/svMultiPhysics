@@ -10,10 +10,16 @@
 #include "Core/FEException.h"
 #include "Systems/SummationRounding.h"
 #include "TimeStepping/GeneralizedAlpha.h"
+#include "TimeStepping/MovingMeshTimeIntegration.h"
+#include "TimeStepping/TimeHistory.h"
+#include "TimeStepping/TimeHistoryCheckpoint.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <string>
 
 namespace svmp {
 namespace FE {
@@ -39,9 +45,9 @@ StepIntegration stepIntegrationForStep(const TimeLoopOptions& options,
             out.integrator = std::make_shared<systems::BDF2Integrator>();
             return out;
         case SchemeKind::GeneralizedAlpha: {
-            // As TimeLoop: a continued carried rate keeps the clock of the last accepted step.
-            const double rate_step = step_index > 0 ? previous : step;
-            const auto p = utils::generalizedAlphaFirstOrderForStep(options.generalized_alpha_rho_inf, rate_step, step);
+            // As TimeLoop, for a run that carries its rate from the first step.
+            const auto p = utils::generalizedAlphaFirstOrderForAttempt(options.generalized_alpha_rho_inf,
+                                                                       step_index > 0, previous, step);
             out.integrator = std::make_shared<GeneralizedAlphaFirstOrderIntegrator>(
                 GeneralizedAlphaFirstOrderIntegratorOptions{
                     .alpha_m = p.alpha_m, .alpha_f = p.alpha_f, .gamma = p.gamma, .history_rate_order = 0});
@@ -77,6 +83,210 @@ bool generalizedAlphaFirstOrderFamilyContains(Real alpha_m, Real alpha_f, Real g
     return s >= -tolerance && s <= 1.0 / (1.5 - f) + tolerance &&
            systems::finiteValuesAgree(m, 1.0 + m_slope * s, Real{512.0}) &&
            systems::finiteValuesAgree(gamma, 1.0 + gamma_slope * s, Real{512.0});
+}
+
+namespace {
+
+/// The parameter names of a first-order generalized-alpha level, in record order.
+constexpr std::array<std::string_view, 4> kFirstOrderParameterNames{"alpha_m", "alpha_f", "gamma", "dt"};
+
+} // namespace
+
+systems::OperatorStageCapabilities operatorStageCapabilities(const TimeLoopOptions& options) noexcept
+{
+    switch (options.scheme) {
+        case SchemeKind::BackwardEuler:
+            return {.observation_available = true, .endpoint_stage = true, .endpoint_work_eligible = true};
+        case SchemeKind::DG0:
+            // DG0 runs the backward-Euler step, but its endpoint reconstruction and endpoint work are not
+            // qualified, so it is observed only.  Admitting it is this one row plus a qualification test.
+            return {.observation_available = true};
+        case SchemeKind::GeneralizedAlpha:
+            return {.observation_available = true, .exact_capture_required = true};
+        case SchemeKind::BDF2:      // step 0 (the Crank-Nicolson start) is reported nominally
+        case SchemeKind::VSVO_BDF:
+            return {.endpoint_stage = true};
+        case SchemeKind::ThetaMethod:
+        case SchemeKind::TRBDF2:
+        case SchemeKind::Newmark:
+        case SchemeKind::DG1:
+        case SchemeKind::DG:
+        case SchemeKind::CG1:
+        case SchemeKind::CG2:
+        case SchemeKind::CG:
+            break;
+    }
+    return {};
+}
+
+std::string_view operatorStageRecordName(const TimeLoopOptions& options) noexcept
+{
+    return options.scheme == SchemeKind::GeneralizedAlpha ? std::string_view{"GeneralizedAlphaFirstOrder"}
+                                                          : schemeName(options.scheme);
+}
+
+systems::OperatorStageMeasurementMetadata
+endpointTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::string_view record_name,
+                  int temporal_order, std::uint64_t step, std::uint64_t attempt, Real start, Real end, Real dt)
+{
+    systems::OperatorStageMeasurementMetadata level;
+    level.scheme_name = std::string(record_name);
+    level.temporal_order = temporal_order;
+    level.prospective_accepted_step = step;
+    level.prospective_attempt = attempt;
+    level.step_start_time = start;
+    level.step_end_time = end;
+    level.state_time = end;
+    level.rate_time = end;
+    level.dt = dt;
+    level.stage_fraction = Real{1.0};
+    level.rate_fraction = Real{1.0};
+    level.rate_stencil_time = level.state_time - level.step_start_time;
+    level.capabilities = capabilities;
+    return level;
+}
+
+systems::OperatorStageMeasurementMetadata
+endpointTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::string_view record_name,
+                  int temporal_order, const TimeHistory& history, int attempt)
+{
+    return endpointTimeLevel(capabilities, record_name, temporal_order,
+                             static_cast<std::uint64_t>(history.stepIndex() + 1), static_cast<std::uint64_t>(attempt),
+                             static_cast<Real>(history.time()), static_cast<Real>(history.attemptEndTime()),
+                             static_cast<Real>(history.dt()));
+}
+
+systems::OperatorStageMeasurementMetadata endpointTimeLevel(Real state_time)
+{
+    return endpointTimeLevel({}, {}, 0, 0u, 0u, state_time, state_time, Real{0.0});
+}
+
+systems::OperatorStageMeasurementMetadata
+generalizedAlphaTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::string_view record_name,
+                          const utils::GeneralizedAlphaFirstOrderParams& params, int temporal_order,
+                          std::uint64_t step, std::uint64_t attempt, Real start, Real end, Real dt, Real state_time,
+                          Real rate_time)
+{
+    const auto alpha_m = static_cast<Real>(params.alpha_m);
+    const auto alpha_f = static_cast<Real>(params.alpha_f);
+    const auto gamma = static_cast<Real>(params.gamma);
+    systems::OperatorStageMeasurementMetadata level;
+    level.scheme_name = std::string(record_name);
+    level.temporal_order = temporal_order;
+    level.prospective_accepted_step = step;
+    level.prospective_attempt = attempt;
+    level.step_start_time = start;
+    level.step_end_time = end;
+    level.state_time = state_time;
+    level.rate_time = rate_time;
+    level.dt = dt;
+    level.generalized_alpha =
+        systems::OperatorStageGeneralizedAlphaMetadata{.alpha_f = alpha_f, .alpha_m = alpha_m, .gamma = gamma};
+    level.stage_fraction = alpha_f;
+    level.rate_fraction = alpha_m;
+    level.rate_stencil_time = gamma * alpha_f * dt / alpha_m;
+    level.capabilities = capabilities;
+    level.integrator_parameters = {
+        {std::string(kFirstOrderParameterNames[0]), alpha_m},
+        {std::string(kFirstOrderParameterNames[1]), alpha_f},
+        {std::string(kFirstOrderParameterNames[2]), gamma},
+        {std::string(kFirstOrderParameterNames[3]), dt},
+    };
+    return level;
+}
+
+systems::OperatorStageMeasurementMetadata
+nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const TimeHistory& committed, Real dt,
+                     Real end_time)
+{
+    const auto capabilities = operatorStageCapabilities(options);
+    const auto record_name = operatorStageRecordName(options);
+    const auto step = static_cast<std::uint64_t>(committed.stepIndex() + 1);
+    const auto start = static_cast<Real>(committed.time());
+    if (capabilities.exact_capture_required) {
+        FE_THROW_IF(temporal_order != 1, InvalidArgumentException,
+                    "nextAttemptTimeLevel: a level with integrator parameters is issued for temporal order one only");
+        const bool continuing_rate = committed.stepIndex() > 0 && committed.hasUDotState();
+        const auto params = utils::generalizedAlphaFirstOrderForAttempt(options.generalized_alpha_rho_inf,
+                                                                        continuing_rate, committed.dtPrev(), dt);
+        return generalizedAlphaTimeLevel(capabilities, record_name, params, temporal_order, step, 0u, start,
+                                         end_time, dt, utils::stageCoordinateTime(params.alpha_f, start, dt, end_time),
+                                         utils::stageCoordinateTime(params.alpha_m, start, dt, end_time));
+    }
+    FE_THROW_IF(!capabilities.observation_available, InvalidArgumentException,
+                "nextAttemptTimeLevel: the scheme issues no time level for its attempts");
+    return endpointTimeLevel(capabilities, record_name, temporal_order, step, 0u, start, end_time, dt);
+}
+
+void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& level, std::span<const Real> start,
+                               std::span<const Real> end, std::span<Real> out)
+{
+    moving_mesh::blendStates(start, end, level.stage_fraction, out);
+}
+
+bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level, const TimeHistory& history,
+                               int attempt) noexcept
+{
+    return level.prospective_accepted_step == static_cast<std::uint64_t>(history.stepIndex() + 1) &&
+           level.prospective_attempt == static_cast<std::uint64_t>(attempt) &&
+           systems::finiteValuesAgree(level.step_start_time, static_cast<Real>(history.time()), Real{512.0}) &&
+           systems::finiteValuesAgree(level.dt, static_cast<Real>(history.dt()), Real{512.0}) &&
+           systems::finiteValuesAgree(level.step_end_time, static_cast<Real>(history.attemptEndTime()), Real{512.0});
+}
+
+AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilities& capabilities,
+                                         std::string_view record_name, int temporal_order, const TimeHistory& history,
+                                         int attempt, const systems::OperatorStageMeasurementMetadata* captured)
+{
+    if (capabilities.endpoint_stage) {
+        if (captured != nullptr) {
+            return {.status = AttemptTimeLevelStatus::UnexpectedCapture};
+        }
+        return {.status = AttemptTimeLevelStatus::Resolved,
+                .level = endpointTimeLevel(capabilities, record_name, temporal_order, history, attempt)};
+    }
+    if (!capabilities.exact_capture_required || captured == nullptr) {
+        return {.status = AttemptTimeLevelStatus::MissingCapture};
+    }
+    if (!timeLevelBelongsToAttempt(*captured, history, attempt)) {
+        return {.status = AttemptTimeLevelStatus::Stale};
+    }
+    return {.status = AttemptTimeLevelStatus::Resolved, .level = *captured};
+}
+
+TimeLevelParameterAgreement timeLevelParametersAgree(const systems::OperatorStageMeasurementMetadata& level,
+                                                     Real step) noexcept
+{
+    const auto& parameters = level.integrator_parameters;
+    if (parameters.empty()) {
+        return {.family = true, .stage_fraction = true, .step = true};
+    }
+    const bool issued_entries =
+        parameters.size() == kFirstOrderParameterNames.size() &&
+        std::equal(parameters.begin(), parameters.end(), kFirstOrderParameterNames.begin(),
+                   [](const auto& entry, std::string_view name) { return entry.first == name; });
+    if (!issued_entries) {
+        return {};
+    }
+    const Real alpha_m = parameters[0].second;
+    const Real alpha_f = parameters[1].second;
+    const Real gamma = parameters[2].second;
+    const Real dt = parameters[3].second;
+    return {.family = generalizedAlphaFirstOrderFamilyContains(alpha_m, alpha_f, gamma, dt),
+            .stage_fraction = systems::finiteValuesAgree(level.stage_fraction, alpha_f, Real{512.0}),
+            .step = systems::finiteValuesAgree(dt, step, Real{512.0})};
+}
+
+RecordedTimeLevelCheck checkRecordedTimeLevel(const systems::OperatorStageMeasurementMetadata& level,
+                                              Real accepted_end_time, Real accepted_step,
+                                              Real stage_time_factor) noexcept
+{
+    const auto identities = systems::operatorStageTimeIdentities(level, stage_time_factor);
+    const Real expected_stage_time = accepted_end_time - (Real{1.0} - level.stage_fraction) * accepted_step;
+    return {.complete = identities.finite_times && identities.stage_fraction,
+            .shape = identities.shape,
+            .stage_time = systems::finiteValuesAgree(level.state_time, expected_stage_time, stage_time_factor),
+            .parameters = timeLevelParametersAgree(level, accepted_step)};
 }
 
 } // namespace timestepping

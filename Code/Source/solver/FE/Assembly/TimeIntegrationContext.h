@@ -83,6 +83,9 @@ struct TimeDerivativeStencil {
         }
         return a[idx];
     }
+
+    [[nodiscard]] friend bool operator==(const TimeDerivativeStencil&,
+                                         const TimeDerivativeStencil&) = default;
 };
 
 /**

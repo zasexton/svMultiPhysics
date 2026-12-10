@@ -140,7 +140,9 @@ struct DiscreteEnergyLaw {
  * trapezoidal law at step 0 (the TimeLoop's Crank-Nicolson start), then the
  * one-leg law of the BDF2 integrator's stencil for (step, previous_step).
  * GeneralizedAlpha: the law of the first-order parameters the TimeLoop uses
- * for (previous_step, step).  Other schemes are refused.
+ * for (previous_step, step), for a run that carries its rate from the first
+ * step (utils::generalizedAlphaFirstOrderForAttempt).  Other schemes are
+ * refused.
  */
 [[nodiscard]] DiscreteEnergyLaw energyLawForStep(const TimeLoopOptions& options,
                                                  int step_index,

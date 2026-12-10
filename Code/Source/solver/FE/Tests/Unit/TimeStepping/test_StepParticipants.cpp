@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include "Backends/Interfaces/BackendFactory.h"
+#include "Backends/Interfaces/GenericVector.h"
 #include "Systems/FESystemHandle.h"
 #include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/StepContext.h"
@@ -14,6 +16,7 @@
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
 #include "Tests/Support/RecordingStepParticipant.h"
+#include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #include <memory>
 #include <optional>
@@ -264,6 +267,54 @@ const std::unique_ptr<svmp::FE::systems::FESystem>& systemOf(
 }
 
 } // namespace
+
+// The layered readiness of a candidate-stage observation: the state part (a
+// step after the start, a valid attempt, a state vector of the expected size
+// and the mesh stamp) and the full predicate, which adds a rate vector of the
+// same size that is not the state vector.
+TEST(StepParticipants, CandidateStageReadinessIsLayered)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    auto factory = svmp::FE::timestepping::test::createTestFactory();
+    ASSERT_NE(factory, nullptr);
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const auto shorter = factory->createVector(3);
+    ts::CandidateStageObservation ready;
+    ready.step_index = 2;
+    ready.attempt_index = 0;
+    ready.state_vector = state.get();
+    ready.rate_vector = rate.get();
+    ready.mesh_revision = ts::CandidateStageMeshRevision{};
+    struct Row {
+        const char* name;
+        ts::CandidateStageObservation observation;
+        bool state_ready;
+        bool ready;
+    };
+    std::vector<Row> rows{{"ready", ready, true, true}};
+    const auto with = [&](const char* name, auto&& edit, bool state_ready, bool full) {
+        auto observation = ready;
+        edit(observation);
+        rows.push_back({name, observation, state_ready, full});
+    };
+    with("step 0", [](auto& o) { o.step_index = 0; }, false, false);
+    with("attempt -1", [](auto& o) { o.attempt_index = -1; }, false, false);
+    with("no state vector", [](auto& o) { o.state_vector = nullptr; }, false, false);
+    with("short state vector", [&](auto& o) { o.state_vector = shorter.get(); }, false, false);
+    with("no mesh stamp", [](auto& o) { o.mesh_revision.reset(); }, false, false);
+    with("no rate vector", [](auto& o) { o.rate_vector = nullptr; }, true, false);
+    with("short rate vector", [&](auto& o) { o.rate_vector = shorter.get(); }, true, false);
+    with("rate vector is the state vector", [](auto& o) { o.rate_vector = o.state_vector; }, true, false);
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(ts::candidateStageStateReady(row.observation, 4), row.state_ready);
+        EXPECT_EQ(ts::candidateStageObservationReady(row.observation, 4), row.ready);
+    }
+    EXPECT_FALSE(ts::candidateStageStateReady(ready, 3));
+}
 
 TEST(StepContext, RunComponentsAndSystemHandleReferToTheHostPointers)
 {

@@ -14,9 +14,12 @@
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/MeshNormalConstraintStageMeasurements.h"
 #include "TimeStepping/MeshNormalStageParticipant.h"
+#include "TimeStepping/StepIntegration.h"
 
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -407,4 +410,144 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoH
     context.scheme_name = "BDF2";
     MeshNormalStageParticipant bdf2(context);
     EXPECT_EQ(bdf2.hooks(), StepHook::None);
+}
+
+// The neutral identities of a time level, each reported on its own.  Every
+// member holds on the backward-Euler, DG0 and generalized-alpha levels the
+// integrator issues (also at alpha_f = 1).  Each perturbation turns its
+// member false; a non-finite time or stage fraction also fails the identity
+// it enters, because no comparison accepts a non-finite operand.
+TEST(OperatorStageMetadata, TimeIdentitiesReportEachIdentity)
+{
+    namespace ts = svmp::FE::timestepping;
+    namespace systems = svmp::FE::systems;
+    using Level = systems::OperatorStageMeasurementMetadata;
+    // finite_times, positive_step, stage_fraction, shape, end_time,
+    // state_time, rate_time, rate_stencil_time
+    using Answers = std::array<bool, 8>;
+    const auto answers = [](const Level& level) {
+        const auto i = systems::operatorStageTimeIdentities(level, 64.0);
+        return Answers{i.finite_times, i.positive_step, i.stage_fraction, i.shape,
+                       i.end_time,     i.state_time,    i.rate_time,      i.rate_stencil_time};
+    };
+    const auto options = [](SchemeKind scheme, double rho_inf) {
+        ts::TimeLoopOptions out;
+        out.scheme = scheme;
+        out.generalized_alpha_rho_inf = rho_inf;
+        return out;
+    };
+    const auto endpoint_level = [&](SchemeKind scheme) {
+        const auto o = options(scheme, 1.0);
+        return ts::endpointTimeLevel(ts::operatorStageCapabilities(o), ts::operatorStageRecordName(o), 1, 1u, 0u,
+                                     fromBits(kOne), fromBits(kOnePointOne), fromBits(kStepTenth));
+    };
+    const auto parameter_level = [&](double rho_inf) {
+        const auto o = options(SchemeKind::GeneralizedAlpha, rho_inf);
+        const auto p = ts::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
+        const double start = fromBits(kOne);
+        const double dt = fromBits(kStepTenth);
+        const double end = fromBits(kOnePointOne);
+        return ts::generalizedAlphaTimeLevel(ts::operatorStageCapabilities(o), ts::operatorStageRecordName(o), p, 1,
+                                             1u, 0u, start, end, dt, ts::utils::stageCoordinateTime(p.alpha_f, start, dt, end),
+                                             ts::utils::stageCoordinateTime(p.alpha_m, start, dt, end));
+    };
+    constexpr Answers all{true, true, true, true, true, true, true, true};
+    const auto backward_euler = endpoint_level(SchemeKind::BackwardEuler);
+    const auto dg0 = endpoint_level(SchemeKind::DG0);
+    const auto rho_half = parameter_level(0.5);
+    const auto alpha_f_one = parameter_level(0.0);
+    ASSERT_EQ(alpha_f_one.stage_fraction, 1.0);
+    for (const auto* level : {&backward_euler, &dg0, &rho_half, &alpha_f_one}) {
+        SCOPED_TRACE(level->scheme_name + " stage fraction " + std::to_string(level->stage_fraction));
+        EXPECT_EQ(answers(*level), all);
+    }
+
+    const double eps = std::numeric_limits<double>::epsilon();
+    // value moved by ulps machine epsilons of its scale, with the moved distance checked
+    const auto moved = [&](double value, double ulps) {
+        const double out = value + ulps * eps * std::max(1.0, std::abs(value));
+        const double distance = std::abs(out - value) / (eps * std::max({1.0, std::abs(out), std::abs(value)}));
+        EXPECT_EQ(distance > 64.0, ulps > 64.0) << value << " moved by " << ulps;
+        return out;
+    };
+    struct Row {
+        const char* name;
+        Level level;
+        Answers expected;
+    };
+    std::vector<Row> rows;
+    {
+        auto level = rho_half;
+        level.rate_time = std::numeric_limits<double>::infinity();
+        rows.push_back({"a non-finite rate time", level, {false, true, true, true, true, true, false, true}});
+    }
+    {
+        auto level = backward_euler;
+        level.dt = 0.0;
+        level.step_end_time = level.state_time = level.rate_time = level.step_start_time;
+        rows.push_back({"dt = 0", level, {true, false, true, true, true, true, true, true}});
+    }
+    {
+        auto level = rho_half;
+        level.stage_fraction = 0.0;
+        level.state_time = level.step_start_time;
+        rows.push_back({"stage fraction 0, with its stage time", level, {true, true, false, true, true, true, true, true}});
+    }
+    {
+        auto level = rho_half;
+        level.stage_fraction = std::numeric_limits<double>::quiet_NaN();
+        rows.push_back({"stage fraction NaN", level, {true, true, false, true, true, false, true, true}});
+    }
+    {
+        auto level = backward_euler;
+        level.integrator_parameters = rho_half.integrator_parameters;
+        rows.push_back({"parameters on a level without exact capture", level,
+                        {true, true, true, false, true, true, true, true}});
+    }
+    {
+        auto level = backward_euler;
+        level.capabilities.exact_capture_required = true;
+        rows.push_back({"exact capture without parameters", level, {true, true, true, false, true, true, true, true}});
+    }
+    {
+        auto level = backward_euler;
+        level.rate_fraction = 0.5;
+        rows.push_back({"rate fraction 1/2 without parameters", level, {true, true, true, false, true, true, true, true}});
+    }
+    {
+        auto level = rho_half;
+        level.step_end_time = moved(level.step_end_time, 65.0);
+        rows.push_back({"end 65 epsilons off", level, {true, true, true, true, false, true, true, true}});
+    }
+    {
+        auto level = rho_half;
+        level.state_time = moved(level.state_time, 65.0);
+        rows.push_back({"state time 65 epsilons off", level, {true, true, true, true, true, false, true, true}});
+    }
+    {
+        auto level = rho_half;
+        level.rate_time = moved(level.rate_time, 65.0);
+        rows.push_back({"rate time 65 epsilons off", level, {true, true, true, true, true, true, false, true}});
+    }
+    {
+        auto level = backward_euler;
+        level.state_time = moved(level.state_time, 65.0);
+        rows.push_back({"endpoint state time 65 epsilons off", level, {true, true, true, true, true, false, true, true}});
+    }
+    {
+        auto level = rho_half;
+        level.rate_stencil_time = 0.0;
+        rows.push_back({"rate-stencil time 0", level, {true, true, true, true, true, true, true, false}});
+    }
+    {
+        auto level = rho_half;
+        level.step_end_time = moved(level.step_end_time, 60.0);
+        level.state_time = moved(level.state_time, 60.0);
+        level.rate_time = moved(level.rate_time, 60.0);
+        rows.push_back({"every time 60 epsilons off", level, all});
+    }
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(answers(row.level), row.expected);
+    }
 }

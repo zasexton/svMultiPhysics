@@ -18,13 +18,22 @@
  * helper builds both from the TimeLoop options, as the TimeLoop builds them,
  * so the caller reads no scheme parameter (alpha_f, alpha_m, gamma) and does
  * not branch on the scheme kind.
+ *
+ * The file also issues the time level of an attempt (below): the integrator
+ * states where each attempt's operator sampled its state and rate and what it
+ * certifies, so that consumers outside FE/TimeStepping need no scheme either.
  */
 
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/StageEndpointMap.h"
 #include "Systems/TimeIntegrator.h"
 #include "TimeStepping/TimeLoop.h"
+#include "TimeStepping/TimeSteppingUtils.h"
 
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <string_view>
 
 namespace svmp {
 namespace FE {
@@ -42,7 +51,9 @@ struct StepIntegration {
  * identity map.  BDF2 from step 1 on: the BDF2 integrator for (step,
  * previous_step), the identity map.  GeneralizedAlpha (first order): the
  * carried-rate integrator with the parameters the TimeLoop uses for
- * (previous_step, step) and their stage-to-endpoint map.  Refused: step 0 of
+ * (previous_step, step), for a run that carries its rate from the first step
+ * (utils::generalizedAlphaFirstOrderForAttempt with a continuing rate from
+ * step 1), and their stage-to-endpoint map.  Refused: step 0 of
  * BDF2 (the TimeLoop's Crank-Nicolson start averages endpoint residuals; no
  * TimeIntegrator holds that step) and every other scheme.
  */
@@ -63,6 +74,151 @@ struct StepIntegration {
  */
 [[nodiscard]] bool generalizedAlphaFirstOrderFamilyContains(Real alpha_m, Real alpha_f, Real gamma,
                                                             Real dt) noexcept;
+
+// ---------------------------------------------------------------------------
+// The time level of an attempt
+//
+// For each solve attempt the integrator issues one time level, a
+// systems::OperatorStageMeasurementMetadata: where the converged operator
+// sampled the state and the rate, the stage fraction, the rate-stencil time,
+// what the integrator certifies (the capability answers) and, for a level
+// that requires exact capture, the integrator's named parameters in its
+// record order.  Every level is built by one of two bodies, endpointTimeLevel (no
+// parameters) and generalizedAlphaTimeLevel (parameters); both copy the
+// capability row and the record name they receive, and the table functions
+// operatorStageCapabilities and operatorStageRecordName are the only writers
+// of a row and a name.  The bodies check nothing; validation is the separate
+// systems::operatorStageTimeIdentities, timeLevelParametersAgree,
+// timeLevelBelongsToAttempt and checkRecordedTimeLevel.
+// ---------------------------------------------------------------------------
+
+/**
+ * @brief What the integrator of a run with @p options certifies about every attempt, for a system of temporal
+ *        order one (a consumer keeps its own order test)
+ *
+ * BackwardEuler: observed, endpoint stage, endpoint work.  DG0: observed only (it runs the backward-Euler step,
+ * but its endpoint reconstruction and endpoint work are not qualified).  GeneralizedAlpha: observed, exact capture
+ * (also at alpha_f = 1).  BDF2 and VSVO_BDF: endpoint stage only (BDF2 step 0, the Crank-Nicolson start, is
+ * reported nominally).  Every other scheme: no answer is true.
+ */
+[[nodiscard]] systems::OperatorStageCapabilities operatorStageCapabilities(const TimeLoopOptions& options) noexcept;
+
+/// The record name of a level issued under @p options: "GeneralizedAlphaFirstOrder" for GeneralizedAlpha,
+/// otherwise schemeName(options.scheme) ("BackwardEuler", "DG0", "BDF2", ...).
+[[nodiscard]] std::string_view operatorStageRecordName(const TimeLoopOptions& options) noexcept;
+
+/**
+ * @brief The one endpoint-shaped level body: a level without parameters for the attempt [start, end] of length dt
+ *
+ * Copies @p capabilities, @p record_name, the order, step, attempt, start, end and dt; state_time = rate_time =
+ * end; stage_fraction = rate_fraction = 1; rate_stencil_time = state_time - step_start_time; no parameters, no
+ * rate stencil.  Pure: it checks nothing.
+ */
+[[nodiscard]] systems::OperatorStageMeasurementMetadata
+endpointTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::string_view record_name,
+                  int temporal_order, std::uint64_t step, std::uint64_t attempt, Real start, Real end, Real dt);
+
+/// The endpoint level of the attempt interval @p history holds: endpointTimeLevel(capabilities, record_name,
+/// temporal_order, stepIndex() + 1, attempt, time(), attemptEndTime(), dt()).
+[[nodiscard]] systems::OperatorStageMeasurementMetadata
+endpointTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::string_view record_name,
+                  int temporal_order, const TimeHistory& history, int attempt);
+
+/// The level of a state that no observed attempt produced (an initial state, a steady solve):
+/// endpointTimeLevel({}, "", 0, 0, 0, state_time, state_time, 0), so dt = 0, rate_stencil_time = 0 and no
+/// capability is true.
+[[nodiscard]] systems::OperatorStageMeasurementMetadata endpointTimeLevel(Real state_time);
+
+/**
+ * @brief The one parameter level body: a first-order generalized-alpha level
+ *
+ * Copies @p capabilities, @p record_name, the order, step, attempt, start, end, dt, state and rate times;
+ * stage_fraction = alpha_f, rate_fraction = alpha_m, rate_stencil_time = gamma alpha_f dt / alpha_m, the
+ * parameters ("alpha_m", "alpha_f", "gamma", "dt") in that order, and the same doubles in the generalized_alpha
+ * member.  Pure: it checks nothing.
+ */
+[[nodiscard]] systems::OperatorStageMeasurementMetadata
+generalizedAlphaTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::string_view record_name,
+                          const utils::GeneralizedAlphaFirstOrderParams& params, int temporal_order,
+                          std::uint64_t step, std::uint64_t attempt, Real start, Real end, Real dt, Real state_time,
+                          Real rate_time);
+
+/**
+ * @brief The level of the next attempt after the accepted state @p committed, for a caller that prepares
+ *        geometry before the solve
+ *
+ * Step committed.stepIndex() + 1, attempt 0, start committed.time(), end @p end_time, step @p dt.  With exact
+ * capture (GeneralizedAlpha) the parameters of utils::generalizedAlphaFirstOrderForAttempt, with the rate
+ * continuing when committed.stepIndex() > 0 and the history holds a rate, and their stage and rate times;
+ * otherwise, for an observed scheme (BackwardEuler, DG0), the endpoint body.  Refused: every scheme that issues
+ * no observed level, and exact capture at a temporal order other than one.
+ */
+[[nodiscard]] systems::OperatorStageMeasurementMetadata
+nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const TimeHistory& committed, Real dt,
+                     Real end_time);
+
+/// The state at the stage of @p level: out = (1 - stage_fraction) start + stage_fraction end, through
+/// moving_mesh::blendStates (the expression, not an interpolant: see there).
+void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& level, std::span<const Real> start,
+                               std::span<const Real> end, std::span<Real> out);
+
+/// Whether @p level belongs to the current attempt of @p history: step stepIndex() + 1, attempt @p attempt, and
+/// start, dt and end equal to time(), dt() and attemptEndTime() within factor 512 (systems::finiteValuesAgree).
+[[nodiscard]] bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level,
+                                             const TimeHistory& history, int attempt) noexcept;
+
+/// The outcome of resolveAttemptTimeLevel.
+enum class AttemptTimeLevelStatus : std::uint8_t {
+    Resolved,           ///< level holds the attempt's level
+    UnexpectedCapture,  ///< an endpoint stage received a captured level
+    MissingCapture,     ///< the integrator certifies no endpoint stage and no captured level was supplied
+    Stale,              ///< the captured level belongs to another attempt
+};
+
+struct AttemptTimeLevel {
+    AttemptTimeLevelStatus status{AttemptTimeLevelStatus::MissingCapture};
+    systems::OperatorStageMeasurementMetadata level{};  ///< the resolved level; default unless Resolved
+};
+
+/**
+ * @brief The time level of the current attempt of @p history
+ *
+ * With an endpoint stage: the endpoint level of the attempt interval, or UnexpectedCapture when @p captured is
+ * given.  With exact capture: the captured level when it belongs to the attempt (timeLevelBelongsToAttempt),
+ * Stale when it does not, MissingCapture when none is given.  Otherwise MissingCapture.
+ */
+[[nodiscard]] AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilities& capabilities,
+                                                       std::string_view record_name, int temporal_order,
+                                                       const TimeHistory& history, int attempt,
+                                                       const systems::OperatorStageMeasurementMetadata* captured);
+
+/// Whether a level's integrator parameters belong to the issuing integrator's family and agree with its stage
+/// fraction and with a step.  Every member is true for a level without parameters.
+struct TimeLevelParameterAgreement {
+    bool family{false};          ///< exactly the issued entries, in order, inside the family
+    bool stage_fraction{false};  ///< stage_fraction ~ the alpha_f entry (finiteValuesAgree, 512)
+    bool step{false};            ///< the dt entry ~ the step (finiteValuesAgree, 512)
+    [[nodiscard]] bool all() const noexcept { return family && stage_fraction && step; }
+};
+
+/// The parameter agreement of @p level with a step of length @p step.
+[[nodiscard]] TimeLevelParameterAgreement
+timeLevelParametersAgree(const systems::OperatorStageMeasurementMetadata& level, Real step) noexcept;
+
+/// A recorded level against the accepted end time and step it is recorded for.
+struct RecordedTimeLevelCheck {
+    bool complete{false};    ///< operatorStageTimeIdentities: finite_times and stage_fraction
+    bool shape{false};       ///< operatorStageTimeIdentities: shape
+    bool stage_time{false};  ///< state_time ~ accepted_end_time - (1 - stage_fraction) accepted_step
+    TimeLevelParameterAgreement parameters{};  ///< timeLevelParametersAgree(level, accepted_step)
+    [[nodiscard]] bool all() const noexcept { return complete && shape && stage_time && parameters.all(); }
+};
+
+/// Check @p level against the accepted step it is recorded for; "~" is finiteValuesAgree with
+/// @p stage_time_factor for the stage time and 512 for the parameters.
+[[nodiscard]] RecordedTimeLevelCheck checkRecordedTimeLevel(const systems::OperatorStageMeasurementMetadata& level,
+                                                            Real accepted_end_time, Real accepted_step,
+                                                            Real stage_time_factor) noexcept;
 
 } // namespace timestepping
 } // namespace FE

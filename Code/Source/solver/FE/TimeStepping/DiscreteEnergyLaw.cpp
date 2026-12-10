@@ -204,9 +204,11 @@ DiscreteEnergyLaw energyLawForStep(const TimeLoopOptions& options,
             return oneLegEnergyLaw(*context.dt1, step);
         }
         case SchemeKind::GeneralizedAlpha: {
-            const double rate_step = step_index > 0 ? previous : step;
+            // As TimeLoop, for a run that carries its rate from the first step.
             return generalizedAlphaEnergyLaw(
-                utils::generalizedAlphaFirstOrderForStep(options.generalized_alpha_rho_inf, rate_step, step), step);
+                utils::generalizedAlphaFirstOrderForAttempt(options.generalized_alpha_rho_inf, step_index > 0,
+                                                            previous, step),
+                step);
         }
         default:
             break;

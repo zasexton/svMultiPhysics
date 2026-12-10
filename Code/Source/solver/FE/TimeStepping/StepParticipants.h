@@ -117,6 +117,27 @@ public:
     virtual void onDtUpdated(double old_dt, double new_dt, int step_index, int attempt_index);
 };
 
+/**
+ * @brief The state part of a candidate-stage observation's readiness, for a
+ *        participant that reads the stage state only
+ *
+ * A prospective step after the start (step_index > 0), a valid attempt
+ * (attempt_index >= 0), a state vector of @p expected_size entries, and the
+ * rank-local mesh stamp.
+ */
+[[nodiscard]] bool candidateStageStateReady(const CandidateStageObservation& observation,
+                                            GlobalIndex expected_size) noexcept;
+
+/**
+ * @brief A candidate-stage observation's readiness for a participant that
+ *        reads the stage state and rate
+ *
+ * The state part, plus a rate vector of @p expected_size entries that is not
+ * the state vector.
+ */
+[[nodiscard]] bool candidateStageObservationReady(const CandidateStageObservation& observation,
+                                                  GlobalIndex expected_size) noexcept;
+
 /// Ordered step participants and their composition with base callbacks.
 class StepParticipantList {
 public:
