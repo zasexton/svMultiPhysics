@@ -462,6 +462,24 @@ struct CanonicalWordsDisagreementReport {
     const CollectiveCommunicator& comm);
 
 /**
+ * @brief Rank-local revision of an algebraic state: the byte-wise word digest
+ * (kBytesShortBasis) of its length and of the bit patterns of its values, in
+ * order, never zero.  Equal states give equal revisions on every rank and
+ * rank count; -0 and +0 differ.
+ */
+[[nodiscard]] std::uint64_t stateRevision(std::span<const Real> state) noexcept;
+
+/**
+ * @brief stateRevision(@p state), required to be the same on every rank:
+ * otherwise every rank throws std::runtime_error(@p divergence_text)
+ * (requireWordConsensus).  Collective over @p comm.
+ */
+[[nodiscard]] std::uint64_t collectiveStateRevision(
+    std::span<const Real> state,
+    const CollectiveCommunicator& comm,
+    std::string_view divergence_text);
+
+/**
  * @brief Assign a replicated FE-ordered vector to a distributed vector.
  *
  * Each rank sets its owned rows from @p values (all ranks pass the same

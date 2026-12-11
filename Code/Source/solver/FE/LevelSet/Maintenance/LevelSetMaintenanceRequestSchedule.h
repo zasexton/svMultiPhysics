@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace svmp {
@@ -143,13 +144,19 @@ void requireCollectiveLevelSetMaintenanceRequestSchedule(
     const CanonicalLevelSetMaintenanceSchedule& schedule,
     const systems::CollectiveCommunicator& comm);
 
-/// Rank-local revision of an algebraic state: a 64-bit FNV-1a digest of its
-/// length and value bit patterns, never zero.
+/// The text every rank throws when the algebraic state revision of
+/// collectiveLevelSetMaintenanceAlgebraicRevision differs across ranks; the
+/// callers of systems::collectiveFieldRevision pass it as their divergence text.
+inline constexpr std::string_view kMaintenanceAlgebraicRevisionDivergenceText =
+    "[svMultiPhysics::Application] Level-set maintenance algebraic state revision differs across the FE communicator.";
+
+/// systems::stateRevision (FE/Systems/SystemCollectives.h) under its
+/// maintenance name: the rank-local revision of an algebraic state.
 [[nodiscard]] std::uint64_t levelSetMaintenanceAlgebraicRevision(
     std::span<const Real> state) noexcept;
 
-/// levelSetMaintenanceAlgebraicRevision, required to agree on every rank
-/// (throws std::runtime_error otherwise).  Collective over @p comm.
+/// systems::collectiveStateRevision with
+/// kMaintenanceAlgebraicRevisionDivergenceText.  Collective over @p comm.
 [[nodiscard]] std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(
     std::span<const Real> state,
     const systems::CollectiveCommunicator& comm);

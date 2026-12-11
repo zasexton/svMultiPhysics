@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace level_set = svmp::FE::level_set;
@@ -136,4 +137,19 @@ TEST(LevelSetMaintenanceRequestSchedule, AlgebraicRevisionFollowsTheStateBits)
     EXPECT_EQ(level_set::collectiveLevelSetMaintenanceAlgebraicRevision(
                   state, svmp::FE::systems::CollectiveCommunicator{}),
               revision);
+}
+
+// The maintenance names forward to the FE system revisions; the divergence
+// text they bind keeps the bytes the maintenance revision threw.
+TEST(LevelSetMaintenanceRequestSchedule, AlgebraicRevisionIsTheSystemStateRevision)
+{
+    const std::vector<svmp::FE::Real> state{1.0, -2.0, 0.5, -0.0};
+    const auto revision = svmp::FE::systems::stateRevision(state);
+    EXPECT_EQ(level_set::levelSetMaintenanceAlgebraicRevision(state), revision);
+    EXPECT_EQ(level_set::collectiveLevelSetMaintenanceAlgebraicRevision(
+                  state, svmp::FE::systems::CollectiveCommunicator{}),
+              revision);
+    EXPECT_EQ(level_set::kMaintenanceAlgebraicRevisionDivergenceText,
+              std::string_view("[svMultiPhysics::Application] Level-set maintenance algebraic state "
+                               "revision differs across the FE communicator."));
 }

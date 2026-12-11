@@ -8,7 +8,6 @@
 #include "LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 
 #include "Assembly/CutIntegrationContext.h"
-#include "Core/WordDigest.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetOptions.h"
@@ -624,26 +623,15 @@ void requireCollectiveLevelSetMaintenanceRequestSchedule(
 std::uint64_t levelSetMaintenanceAlgebraicRevision(
     std::span<const Real> state) noexcept
 {
-  WordDigest revision(kBytesShortBasis);
-  revision.append(static_cast<std::uint64_t>(state.size()));
-  for (const auto value : state) {
-    revision.append(value);
-  }
-  return revision.nonzeroValue();
+  return systems::stateRevision(state);
 }
 
 std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(
     std::span<const Real> state,
     const systems::CollectiveCommunicator& comm)
 {
-  const auto revision = levelSetMaintenanceAlgebraicRevision(state);
-  const auto [minimum, maximum] =
-      systems::collectiveMinMaxUint64(revision, comm);
-  if (minimum != maximum) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Level-set maintenance algebraic state revision differs across the FE communicator.");
-  }
-  return revision;
+  return systems::collectiveStateRevision(
+      state, comm, kMaintenanceAlgebraicRevisionDivergenceText);
 }
 
 } // namespace level_set

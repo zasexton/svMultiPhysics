@@ -894,3 +894,48 @@ TEST(SystemCollectivesMPI, ChunkedWordAgreementSeesEachChunkAndStopsWhereTheCall
     EXPECT_EQ(chunk_starts, (std::vector<std::size_t>{0u, 384u, 768u}));
     EXPECT_EQ(agree, size == 1);
 }
+
+namespace {
+
+// A fixed FE-ordered state: i/3 - 2, with -0 at index 6, where it is 0.
+std::vector<svmp::FE::Real> fixedState(std::size_t size)
+{
+    std::vector<svmp::FE::Real> state(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        state[i] = static_cast<svmp::FE::Real>(i) / 3.0 - 2.0;
+    }
+    state[6] = -0.0;
+    return state;
+}
+
+} // namespace
+
+// The state revision of a fixed state keeps the value of the maintenance
+// revision it replaces (level_set::levelSetMaintenanceAlgebraicRevision,
+// captured at 2d8c27414 on 1, 2 and 4 ranks) on every rank count; -0 and +0
+// differ; an empty state is not zero; a rank whose state differs makes every
+// rank throw the caller's text.
+TEST(SystemCollectivesMPI, StateRevisionKeepsItsValueAndAgreesOnEveryRank)
+{
+    const auto comm = world();
+    const auto state = fixedState(16u);
+    EXPECT_EQ(systems::stateRevision(state), 0x1e9ef9d9f84da546ull);
+    EXPECT_EQ(systems::collectiveStateRevision(state, comm, "state revision differs"), 0x1e9ef9d9f84da546ull);
+    EXPECT_EQ(systems::stateRevision({}), 0x47fe0d7eaf8e51e3ull);
+    auto positive_zero = state;
+    positive_zero[6] = 0.0;
+    EXPECT_NE(systems::stateRevision(positive_zero), systems::stateRevision(state));
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    auto local = state;
+    if (worldRank() == worldSize() - 1) {
+        local[3] += 1.0;
+    }
+    try {
+        (void)systems::collectiveStateRevision(local, comm, "state revision differs");
+        ADD_FAILURE() << "expected the divergence text";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string(error.what()), "state revision differs");
+    }
+}

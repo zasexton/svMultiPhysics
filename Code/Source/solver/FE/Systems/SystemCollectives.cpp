@@ -808,6 +808,26 @@ std::vector<Real> captureFeOrderedVectorCollectively(
       "[svMultiPhysics::Application] Could not collectively gather FE-ordered state values.");
 }
 
+std::uint64_t stateRevision(std::span<const Real> state) noexcept
+{
+  WordDigest revision(kBytesShortBasis);
+  revision.append(static_cast<std::uint64_t>(state.size()));
+  for (const auto value : state) {
+    revision.append(value);
+  }
+  return revision.nonzeroValue();
+}
+
+std::uint64_t collectiveStateRevision(
+    std::span<const Real> state,
+    const CollectiveCommunicator& comm,
+    std::string_view divergence_text)
+{
+  const auto revision = stateRevision(state);
+  requireWordConsensus(std::span<const std::uint64_t>(&revision, 1u), comm, divergence_text);
+  return revision;
+}
+
 void assignFeOrderedVectorCollectively(
     svmp::FE::backends::GenericVector& solution,
     std::span<const svmp::FE::Real> values,
