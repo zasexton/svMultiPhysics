@@ -5,6 +5,7 @@
 #include "Quadrature/QuadratureFactory.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 
 #include <algorithm>
 #include <bit>
@@ -452,36 +453,32 @@ template <typename ValueAt>
     ReplicatedRealMismatch mismatch;
 #if FE_HAS_MPI
     if (context.active && value_count != 0u) {
-        constexpr std::size_t maximum_chunk = 4096u;
-        std::array<std::uint64_t, maximum_chunk> local{};
-        std::array<std::uint64_t, maximum_chunk> minimum{};
-        std::array<std::uint64_t, maximum_chunk> maximum{};
-        for (std::size_t offset = 0u; offset < value_count;) {
-            const std::size_t count =
-                std::min(maximum_chunk, value_count - offset);
-            for (std::size_t index = 0u; index < count; ++index) {
-                local[index] =
-                    std::bit_cast<std::uint64_t>(value_at(offset + index));
-            }
-            MPI_Allreduce(local.data(), minimum.data(),
-                          static_cast<int>(count), mpiUnsigned64Type(), MPI_MIN,
-                          context.communicator);
-            MPI_Allreduce(local.data(), maximum.data(),
-                          static_cast<int>(count), mpiUnsigned64Type(), MPI_MAX,
-                          context.communicator);
-            for (std::size_t index = 0u; index < count; ++index) {
-                if (minimum[index] != maximum[index]) {
-                    mismatch.present = true;
-                    mismatch.index = offset + index;
-                    mismatch.minimum =
-                        std::bit_cast<Real>(minimum[index]);
-                    mismatch.maximum =
-                        std::bit_cast<Real>(maximum[index]);
-                    return mismatch;
+        systems::agreeOnWordChunks(
+            value_count,
+            systems::CollectiveCommunicator(context.communicator, context.rank, context.size),
+            "Replicated value agreement requires MPI.",
+            [&](std::size_t offset, std::span<std::uint64_t> local) {
+                for (std::size_t index = 0u; index < local.size(); ++index) {
+                    local[index] =
+                        std::bit_cast<std::uint64_t>(value_at(offset + index));
                 }
-            }
-            offset += count;
-        }
+            },
+            [&](std::size_t offset, std::span<const std::uint64_t>,
+                std::span<const std::uint64_t> minimum,
+                std::span<const std::uint64_t> maximum) {
+                for (std::size_t index = 0u; index < minimum.size(); ++index) {
+                    if (minimum[index] != maximum[index]) {
+                        mismatch.present = true;
+                        mismatch.index = offset + index;
+                        mismatch.minimum =
+                            std::bit_cast<Real>(minimum[index]);
+                        mismatch.maximum =
+                            std::bit_cast<Real>(maximum[index]);
+                        return false;
+                    }
+                }
+                return true;
+            });
     }
 #else
     (void)context;

@@ -1080,7 +1080,7 @@ void appendConservativePhaseCandidateStageWords(
 } // namespace
 
 bool collectiveConservativePhaseVelocityBitsAgree(
-    std::span<const std::array<svmp::FE::Real, 3>> velocity,
+    std::span<const std::array<svmp::FE::Real, 3>> node_vectors,
     const svmp::FE::systems::CollectiveCommunicator& comm)
 {
 #if FE_HAS_MPI
@@ -1098,57 +1098,45 @@ bool collectiveConservativePhaseVelocityBitsAgree(
     static_assert(
         sizeof(svmp::FE::Real) == sizeof(std::uint64_t),
         "Conservative phase exact velocity comparison expects binary64 FE scalars");
+    // 128 nodes of three words per chunk.
     constexpr std::size_t chunk_nodes = 128u;
-    constexpr std::size_t chunk_words = 3u * chunk_nodes;
-    std::array<std::uint64_t, chunk_words> local_words{};
-    std::array<std::uint64_t, chunk_words> minimum_words{};
-    std::array<std::uint64_t, chunk_words> maximum_words{};
     const auto [minimum_nodes, maximum_nodes] = globalMinMaxUint64(
-        static_cast<std::uint64_t>(velocity.size()), comm);
+        static_cast<std::uint64_t>(node_vectors.size()), comm);
     const bool sizes_agree = minimum_nodes == maximum_nodes;
     const auto collective_nodes =
         static_cast<std::size_t>(maximum_nodes);
     bool values_agree = true;
-#ifdef MPI_UINT64_T
-    const MPI_Datatype datatype = MPI_UINT64_T;
-#else
-    const MPI_Datatype datatype = MPI_UNSIGNED_LONG_LONG;
-#endif
-    for (std::size_t offset = 0u; offset < collective_nodes;) {
-      const auto nodes =
-          std::min(chunk_nodes, collective_nodes - offset);
-      const auto words = nodes * 3u;
-      std::fill_n(local_words.begin(), words, 0u);
-      const auto local_nodes = offset < velocity.size()
-          ? std::min(nodes, velocity.size() - offset)
-          : 0u;
-      for (std::size_t node = 0u; node < local_nodes; ++node) {
-        for (std::size_t component = 0u; component < 3u; ++component) {
-          local_words[3u * node + component] =
-              std::bit_cast<std::uint64_t>(
-                  velocity[offset + node][component]);
-        }
-      }
-      const auto count = static_cast<int>(words);
-      MPI_Allreduce(
-          local_words.data(), minimum_words.data(), count, datatype,
-          MPI_MIN, comm.native());
-      MPI_Allreduce(
-          local_words.data(), maximum_words.data(), count, datatype,
-          MPI_MAX, comm.native());
-      values_agree =
-          std::equal(
-              minimum_words.begin(),
-              minimum_words.begin() +
-                  static_cast<std::ptrdiff_t>(words),
-              maximum_words.begin()) &&
-          values_agree;
-      offset += nodes;
-    }
+    svmp::FE::systems::agreeOnWordChunks<3u * chunk_nodes>(
+        3u * collective_nodes, comm,
+        "[svMultiPhysics::Application] Conservative phase node-vector agreement requires MPI.",
+        [&](std::size_t word_offset, std::span<std::uint64_t> local_words) {
+          std::fill(local_words.begin(), local_words.end(), 0u);
+          const auto offset = word_offset / 3u;
+          const auto nodes = local_words.size() / 3u;
+          const auto local_nodes = offset < node_vectors.size()
+              ? std::min(nodes, node_vectors.size() - offset)
+              : 0u;
+          for (std::size_t node = 0u; node < local_nodes; ++node) {
+            for (std::size_t component = 0u; component < 3u; ++component) {
+              local_words[3u * node + component] =
+                  std::bit_cast<std::uint64_t>(
+                      node_vectors[offset + node][component]);
+            }
+          }
+        },
+        [&](std::size_t, std::span<const std::uint64_t>,
+            std::span<const std::uint64_t> minimum_words,
+            std::span<const std::uint64_t> maximum_words) {
+          values_agree =
+              std::equal(minimum_words.begin(), minimum_words.end(),
+                         maximum_words.begin()) &&
+              values_agree;
+          return true;
+        });
     return sizes_agree && values_agree;
   }
 #else
-  (void)velocity;
+  (void)node_vectors;
   (void)comm;
 #endif
   return true;

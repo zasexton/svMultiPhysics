@@ -21,6 +21,8 @@
 #include "Core/Types.h"
 #include "Systems/ExactAccumulator.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -172,6 +174,63 @@ void requireCollectiveDeclarationCoverage(
     std::size_t selected_count,
     const CollectiveCommunicator& comm,
     const DeclarationCoverageTexts& texts);
+
+/// Words per chunk of agreeOnWordChunks unless a caller chooses another size.
+inline constexpr std::size_t kWordChunkCapacity = 4096u;
+
+/**
+ * @brief MPI_MIN and MPI_MAX of local[0, n) into minimum[0, n) and
+ * maximum[0, n) as 64-bit unsigned words (MPI_UINT64_T, else
+ * MPI_UNSIGNED_LONG_LONG); on a single rank @p local is copied into both.
+ *
+ * A parallel communicator in a build without MPI throws
+ * std::runtime_error(@p requires_mpi_text).  The three spans have equal
+ * sizes.
+ */
+void reduceWordChunk(
+    std::span<const std::uint64_t> local,
+    std::span<std::uint64_t> minimum,
+    std::span<std::uint64_t> maximum,
+    const CollectiveCommunicator& comm,
+    std::string_view requires_mpi_text);
+
+/**
+ * @brief Exact rank agreement of a word stream with bounded scratch.
+ *
+ * For offset = 0, ChunkWords, ... below @p word_count:
+ * fill(offset, std::span<std::uint64_t> local) writes the chunk's words,
+ * reduceWordChunk takes their minimum and maximum, and
+ * compare(offset, local, minimum, maximum) returns whether to go on (every
+ * rank sees the same minimum and maximum, so every rank stops at the same
+ * chunk).  Scratch: three arrays of ChunkWords words; nothing is allocated.
+ * Collective: every rank passes the same word_count and ChunkWords.
+ */
+template <std::size_t ChunkWords = kWordChunkCapacity, class Fill, class Compare>
+    requires(ChunkWords > 0u)
+void agreeOnWordChunks(
+    std::size_t word_count,
+    const CollectiveCommunicator& comm,
+    std::string_view requires_mpi_text,
+    Fill&& fill,
+    Compare&& compare)
+{
+    std::array<std::uint64_t, ChunkWords> local{};
+    std::array<std::uint64_t, ChunkWords> minimum{};
+    std::array<std::uint64_t, ChunkWords> maximum{};
+    for (std::size_t offset = 0u; offset < word_count; offset += ChunkWords) {
+        const auto count = std::min(ChunkWords, word_count - offset);
+        const std::span<std::uint64_t> chunk(local.data(), count);
+        fill(offset, chunk);
+        reduceWordChunk(chunk, std::span<std::uint64_t>(minimum.data(), count),
+                        std::span<std::uint64_t>(maximum.data(), count), comm, requires_mpi_text);
+        if (!compare(offset,
+                     std::span<const std::uint64_t>(local.data(), count),
+                     std::span<const std::uint64_t>(minimum.data(), count),
+                     std::span<const std::uint64_t>(maximum.data(), count))) {
+            return;
+        }
+    }
+}
 
 /// Concatenate variable-length word streams in communicator rank order.
 [[nodiscard]] std::vector<std::uint64_t> collectiveGatherWords(

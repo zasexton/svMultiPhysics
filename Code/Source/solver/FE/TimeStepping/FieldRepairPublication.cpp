@@ -206,58 +206,26 @@ bool postacceptMaintenanceHistoryPublicationContentAgrees(
   static_assert(
       sizeof(svmp::FE::Real) == sizeof(std::uint64_t),
       "Exact maintained-field publication consensus requires a 64-bit FE scalar.");
-  constexpr std::size_t chunk_capacity = 4096u;
-  std::array<std::uint64_t, chunk_capacity> local_bits{};
-  std::array<std::uint64_t, chunk_capacity> minimum_bits{};
-  std::array<std::uint64_t, chunk_capacity> maximum_bits{};
   bool agrees = true;
   const auto compare = [&](std::span<const svmp::FE::Real> values) {
-    for (std::size_t offset = 0u; offset < values.size();
-         offset += chunk_capacity) {
-      const auto count = std::min(chunk_capacity, values.size() - offset);
-      for (std::size_t i = 0u; i < count; ++i) {
-        local_bits[i] =
-            std::bit_cast<std::uint64_t>(values[offset + i]);
-      }
-#if FE_HAS_MPI
-      if (comm.isParallel()) {
-#ifdef MPI_UINT64_T
-        const MPI_Datatype datatype = MPI_UINT64_T;
-#else
-        static_assert(sizeof(std::uint64_t) == sizeof(unsigned long long));
-        const MPI_Datatype datatype = MPI_UNSIGNED_LONG_LONG;
-#endif
-        MPI_Allreduce(
-            local_bits.data(),
-            minimum_bits.data(),
-            static_cast<int>(count),
-            datatype,
-            MPI_MIN,
-            comm.native());
-        MPI_Allreduce(
-            local_bits.data(),
-            maximum_bits.data(),
-            static_cast<int>(count),
-            datatype,
-            MPI_MAX,
-            comm.native());
-      } else {
-        std::copy_n(local_bits.begin(), count, minimum_bits.begin());
-        std::copy_n(local_bits.begin(), count, maximum_bits.begin());
-      }
-#else
-      if (comm.isParallel()) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Distributed maintained-field "
-            "publication consensus requires MPI.");
-      }
-      std::copy_n(local_bits.begin(), count, minimum_bits.begin());
-      std::copy_n(local_bits.begin(), count, maximum_bits.begin());
-#endif
-      for (std::size_t i = 0u; i < count; ++i) {
-        agrees = minimum_bits[i] == maximum_bits[i] && agrees;
-      }
-    }
+    systems::agreeOnWordChunks(
+        values.size(), comm,
+        "[svMultiPhysics::Application] Distributed maintained-field "
+        "publication consensus requires MPI.",
+        [&](std::size_t offset, std::span<std::uint64_t> local_bits) {
+          for (std::size_t i = 0u; i < local_bits.size(); ++i) {
+            local_bits[i] =
+                std::bit_cast<std::uint64_t>(values[offset + i]);
+          }
+        },
+        [&](std::size_t, std::span<const std::uint64_t>,
+            std::span<const std::uint64_t> minimum_bits,
+            std::span<const std::uint64_t> maximum_bits) {
+          for (std::size_t i = 0u; i < minimum_bits.size(); ++i) {
+            agrees = minimum_bits[i] == maximum_bits[i] && agrees;
+          }
+          return true;
+        });
   };
 
   compare(staged.current);

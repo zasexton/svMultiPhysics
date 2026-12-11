@@ -497,6 +497,36 @@ void logCanonicalWordDisagreement(
 } // namespace
 #endif
 
+void reduceWordChunk(
+    std::span<const std::uint64_t> local,
+    std::span<std::uint64_t> minimum,
+    std::span<std::uint64_t> maximum,
+    const CollectiveCommunicator& comm,
+    std::string_view requires_mpi_text)
+{
+#if FE_HAS_MPI
+  if (comm.isParallel()) {
+#ifdef MPI_UINT64_T
+    const MPI_Datatype datatype = MPI_UINT64_T;
+#else
+    static_assert(sizeof(std::uint64_t) == sizeof(unsigned long long));
+    const MPI_Datatype datatype = MPI_UNSIGNED_LONG_LONG;
+#endif
+    const auto count = static_cast<int>(local.size());
+    MPI_Allreduce(local.data(), minimum.data(), count, datatype, MPI_MIN, comm.native());
+    MPI_Allreduce(local.data(), maximum.data(), count, datatype, MPI_MAX, comm.native());
+    return;
+  }
+#else
+  if (comm.isParallel()) {
+    throw std::runtime_error(std::string(requires_mpi_text));
+  }
+#endif
+  (void)requires_mpi_text;
+  std::copy(local.begin(), local.end(), minimum.begin());
+  std::copy(local.begin(), local.end(), maximum.begin());
+}
+
 bool collectiveCanonicalWordsAgree(
     std::span<const std::uint64_t> local_words,
     const CollectiveCommunicator& comm,
@@ -530,54 +560,38 @@ bool collectiveCanonicalWordsAgree(
   // Keep the comparison scratch bounded and allocation-free after ranks have
   // entered the collective schedule. A rank-local allocation failure here
   // would otherwise strand peers inside the first value reduction.
-  constexpr std::size_t chunk_words = 4096u;
-  std::array<std::uint64_t, chunk_words> words{};
-  std::array<std::uint64_t, chunk_words> minimum_words{};
-  std::array<std::uint64_t, chunk_words> maximum_words{};
   bool values_agree = true;
   std::array<WordDifference, kMaxReportedWordDifferences> differences{};
   std::size_t difference_count = 0u;
-  const auto global_word_count =
-      static_cast<std::size_t>(maximum_word_count);
-  for (std::size_t offset = 0u; offset < global_word_count;
-       offset += chunk_words) {
-    const auto words_this_chunk = std::min(
-        chunk_words, global_word_count - offset);
-    std::fill_n(words.begin(), words_this_chunk, 0u);
-    const auto local_words_this_chunk = offset < local_words.size()
-        ? std::min(words_this_chunk, local_words.size() - offset)
-        : 0u;
-    std::copy_n(
-        local_words.begin() + static_cast<std::ptrdiff_t>(
-                                  std::min(offset, local_words.size())),
-        local_words_this_chunk,
-        words.begin());
-    const auto count = static_cast<int>(words_this_chunk);
-    MPI_Allreduce(
-        words.data(),
-        minimum_words.data(),
-        count,
-        MPI_UINT64_T,
-        MPI_MIN,
-        comm.native());
-    MPI_Allreduce(
-        words.data(),
-        maximum_words.data(),
-        count,
-        MPI_UINT64_T,
-        MPI_MAX,
-        comm.native());
-    for (std::size_t i = 0u; i < words_this_chunk; ++i) {
-      if (minimum_words[i] != maximum_words[i]) {
-        values_agree = false;
-        if (difference_count < differences.size()) {
-          differences[difference_count++] = WordDifference{
-              static_cast<std::uint64_t>(offset + i), words[i],
-              minimum_words[i], maximum_words[i]};
+  agreeOnWordChunks(
+      static_cast<std::size_t>(maximum_word_count), comm,
+      "Canonical word agreement requires MPI.",
+      [&](std::size_t offset, std::span<std::uint64_t> words) {
+        std::fill(words.begin(), words.end(), 0u);
+        const auto local_words_this_chunk = offset < local_words.size()
+            ? std::min(words.size(), local_words.size() - offset)
+            : 0u;
+        std::copy_n(
+            local_words.begin() + static_cast<std::ptrdiff_t>(
+                                      std::min(offset, local_words.size())),
+            local_words_this_chunk,
+            words.begin());
+      },
+      [&](std::size_t offset, std::span<const std::uint64_t> words,
+          std::span<const std::uint64_t> minimum_words,
+          std::span<const std::uint64_t> maximum_words) {
+        for (std::size_t i = 0u; i < words.size(); ++i) {
+          if (minimum_words[i] != maximum_words[i]) {
+            values_agree = false;
+            if (difference_count < differences.size()) {
+              differences[difference_count++] = WordDifference{
+                  static_cast<std::uint64_t>(offset + i), words[i],
+                  minimum_words[i], maximum_words[i]};
+            }
+          }
         }
-      }
-    }
-  }
+        return true;
+      });
 
   const bool agree =
       minimum_word_count == maximum_word_count && values_agree;

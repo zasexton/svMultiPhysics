@@ -22,6 +22,7 @@
 
 #include <mpi.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -824,4 +825,72 @@ TEST(SystemCollectivesMPI, StageStampMatchesTheBaseMeshAndIgnoresGeneratedRevisi
     }
     const SingleQuadBoundaryMesh untracked(/*marker=*/7);
     EXPECT_FALSE(rs::operatorStageBaseGeometryMatches(rs::captureOperatorStageGeometry(untracked), untracked));
+}
+
+// The chunked agreement of a word stream: chunk boundaries at multiples of
+// the chunk size, the difference seen at its offset, an early stop that
+// reduces no further chunk, and a caller-chosen chunk size.
+TEST(SystemCollectivesMPI, ChunkedWordAgreementSeesEachChunkAndStopsWhereTheCallerSays)
+{
+    const auto comm = world();
+    const int rank = worldRank();
+    const int size = worldSize();
+    constexpr std::size_t n = 3u * systems::kWordChunkCapacity + 17u;
+    const auto words = sequence(n);
+    auto local_words = words;
+    if (size > 1 && rank == size - 1) {
+        local_words[n - 5u] ^= 1u;
+    }
+    std::vector<std::size_t> offsets;
+    std::vector<std::size_t> counts;
+    std::vector<std::size_t> differing;
+    systems::agreeOnWordChunks(
+        n, comm, "requires MPI",
+        [&](std::size_t offset, std::span<std::uint64_t> chunk) {
+            offsets.push_back(offset);
+            counts.push_back(chunk.size());
+            std::copy_n(local_words.begin() + static_cast<std::ptrdiff_t>(offset), chunk.size(), chunk.begin());
+        },
+        [&](std::size_t offset, std::span<const std::uint64_t> local, std::span<const std::uint64_t> minimum,
+            std::span<const std::uint64_t> maximum) {
+            EXPECT_EQ(local.size(), minimum.size());
+            for (std::size_t i = 0; i < minimum.size(); ++i) {
+                if (minimum[i] != maximum[i]) differing.push_back(offset + i);
+            }
+            return true;
+        });
+    EXPECT_EQ(offsets, (std::vector<std::size_t>{0u, 4096u, 8192u, 12288u}));
+    EXPECT_EQ(counts, (std::vector<std::size_t>{4096u, 4096u, 4096u, 17u}));
+    EXPECT_EQ(differing, size > 1 ? std::vector<std::size_t>{n - 5u} : std::vector<std::size_t>{});
+
+    // An early stop after the first chunk reduces no other chunk.
+    std::size_t filled = 0u;
+    systems::agreeOnWordChunks(
+        n, comm, "requires MPI",
+        [&](std::size_t offset, std::span<std::uint64_t> chunk) {
+            ++filled;
+            std::copy_n(words.begin() + static_cast<std::ptrdiff_t>(offset), chunk.size(), chunk.begin());
+        },
+        [](std::size_t, auto, auto, auto) { return false; });
+    EXPECT_EQ(filled, 1u);
+
+    // A chunk of 384 words; a rank with fewer words pads with zeros, so the
+    // padded tail differs from a rank that holds words there.
+    std::vector<std::size_t> chunk_starts;
+    bool agree = true;
+    const std::size_t held = size > 1 && rank == 0 ? 700u : 1000u;
+    systems::agreeOnWordChunks<384u>(
+        1000u, comm, "requires MPI",
+        [&](std::size_t offset, std::span<std::uint64_t> chunk) {
+            chunk_starts.push_back(offset);
+            std::fill(chunk.begin(), chunk.end(), 0u);
+            for (std::size_t i = 0; i < chunk.size() && offset + i < held; ++i) chunk[i] = words[offset + i];
+        },
+        [&](std::size_t, std::span<const std::uint64_t>, std::span<const std::uint64_t> minimum,
+            std::span<const std::uint64_t> maximum) {
+            agree = std::equal(minimum.begin(), minimum.end(), maximum.begin()) && agree;
+            return true;
+        });
+    EXPECT_EQ(chunk_starts, (std::vector<std::size_t>{0u, 384u, 768u}));
+    EXPECT_EQ(agree, size == 1);
 }
