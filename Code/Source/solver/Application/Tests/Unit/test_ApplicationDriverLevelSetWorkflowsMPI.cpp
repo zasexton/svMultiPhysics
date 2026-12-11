@@ -7513,6 +7513,155 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
             maximum_bound_stage_revision);
 }
 
+// The wall-aware maintenance context's rank agreement of an interface's
+// accepted dynamic contact stage, pinned on the stage's time level before the
+// stage holds that level (F1.7): every rank holds the same stage time, stage
+// fraction and number of integrator parameters, then the same value of each
+// parameter in list order.  Each rank's stage alone is accepted; a stage that
+// differs across ranks is refused on every rank with its text, and a stage
+// that every rank holds reaches the geometry snapshot this system does not
+// have.  Requires two ranks.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     WallAwareMaintenanceAgreesOnTheAcceptedDynamicStageAcrossRanks)
+{
+  int rank = 0;
+  int size = 0;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    GTEST_SKIP() << "This wall-aware stage agreement fixture requires two ranks.";
+  }
+  namespace ts = svmp::FE::timestepping;
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+  constexpr int interface_marker = 741;
+  constexpr int wall_marker = static_cast<int>(kHorizontalWall);
+  auto mesh = makePartitionedQuadStrip();
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4, /*order=*/1);
+  auto velocity_space =
+      std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "velocity", .space = velocity_space, .components = 2});
+  fs::FreeSurfaceDiscreteFunctionalParameters parameters;
+  parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
+  parameters.surface_tension = svmp::FE::Real{0.75};
+  constexpr svmp::FE::Real angle = 1.04719755119659774615421446109316763;
+  parameters.young_wall_coefficients.push_back(
+      {.boundary_marker = wall_marker,
+       .equilibrium_contact_angle_radians = angle});
+  parameters.dynamic_contact_coefficients.push_back(
+      {.boundary_marker = wall_marker,
+       .equilibrium_contact_angle_radians = angle,
+       .mobility = 0.5,
+       .slip_length = 0.2,
+       .dynamic_viscosity = 0.4});
+  fs::functionalRecords(*system).declareFunctional(
+      fs::FreeSurfaceDiscreteFunctionalDeclaration{
+          .interface_marker = interface_marker,
+          .level_set_field = phi,
+          .velocity_field = velocity,
+          .geometry_domain_id = "mpi_wall_aware_stage",
+          .parameters = parameters,
+          .owner_component =
+              "ApplicationDriverLevelSetWorkflowsMPI.WallAwareStage",
+      });
+  ASSERT_NO_THROW(
+      system->setup(partitionedWorkflowSetupOptions(rank, size)));
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  const auto factory = ts::test::createTestFactory();
+  if (!factory) {
+    GTEST_SKIP() << "Requires a serial backend for the step history.";
+  }
+  // The context reads only the step length of the history.
+  auto history = ts::TimeHistory::allocate(*factory, 1);
+  history.setTime(0.05);
+  history.setDt(0.05);
+  history.setPrevDt(0.05);
+  history.setStepIndex(1);
+  const ts::test::IssuedAttempt attempt{
+      .step = 2u, .attempt = 0u, .start = 0.05, .end = 0.10, .dt = 0.05};
+  const auto uniform =
+      ts::test::issuedParameterLevel(0.5, attempt);
+  // The same stage fraction and stage time as `uniform`, with the
+  // parameters of a step after one twice as long.
+  const auto nonuniform = ts::test::issuedParameterLevel(
+      ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, 0.05), attempt);
+  const auto unit_fraction = ts::test::issuedParameterLevel(0.0, attempt);
+  const auto endpoint =
+      ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
+
+  // The text the context raises on this rank when this rank's stage is at
+  // @p level.
+  const auto outcome = [&](const Level& level) {
+    fs::FreeSurfaceAcceptedContactStageState stage;
+    stage.stage_time = level.state_time;
+    stage.stage_alpha_f = level.stage_fraction;
+    if (!level.integrator_parameters.empty()) {
+      const auto& p = level.integrator_parameters;
+      stage.first_order_generalized_alpha =
+          fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
+              .alpha_m = p.at(0).second,
+              .alpha_f = p.at(1).second,
+              .gamma = p.at(2).second,
+              .dt = p.at(3).second};
+    }
+    stage.previous_state_revision = 11u;
+    stage.endpoint_state_revision = 12u;
+    stage.stage_state_revision = 13u;
+    stage.geometry_revision.source_id = "field:" + std::to_string(phi);
+    stage.geometry_revision.domain_id = "mpi_wall_aware_stage";
+    stage.geometry_revision.interface_marker = interface_marker;
+    stage.geometry_revision.source_value_revision = 5u;
+    stage.geometry_revision.snapshot_revision_key = 17u;
+    stage.state.snapshot_revision_key = 17u;
+    stage.state.walls.emplace_back();
+    stage.state.walls.back().boundary_marker = wall_marker;
+    const std::vector<fs::FreeSurfaceAcceptedContactStageState> stages{stage};
+    try {
+      (void)resolveLevelSetWallAwareMaintenanceContext(
+          sim, history, phi, svmp::FE::Real{0.10}, stages, {});
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+    return std::string("accepted without a snapshot");
+  };
+  const std::string accepted =
+      "[svMultiPhysics::Application] Wall-aware level-set maintenance "
+      "requires an authoritative geometry snapshot on every rank.";
+  const std::string different_stage =
+      "[svMultiPhysics::Application] Wall-aware level-set maintenance "
+      "received different accepted dynamic stages across ranks for "
+      "interface marker 741.";
+  const std::string different_parameters =
+      "[svMultiPhysics::Application] Wall-aware level-set maintenance "
+      "received different generalized-alpha contact-stage parameters across "
+      "ranks for interface marker 741.";
+
+  for (const auto& level : {uniform, nonuniform, unit_fraction, endpoint}) {
+    EXPECT_EQ(outcome(level), accepted);
+  }
+  // Another stage time and stage fraction on rank 1.
+  EXPECT_EQ(outcome(rank == 0 ? uniform
+                              : ts::test::issuedParameterLevel(1.0, attempt)),
+            different_stage);
+  // The same stage time and fraction one, with four parameters on rank 0
+  // and none on rank 1.
+  EXPECT_EQ(outcome(rank == 0 ? unit_fraction : endpoint), different_stage);
+  // The same stage time, fraction and count, with other parameter values on
+  // rank 1.
+  EXPECT_EQ(outcome(rank == 0 ? uniform : nonuniform), different_parameters);
+  // Another attempt of the same level on rank 1.
+  auto retried = uniform;
+  retried.prospective_attempt = 3u;
+  EXPECT_EQ(outcome(rank == 0 ? uniform : retried), accepted);
+}
+
 TEST(ApplicationDriverLevelSetWorkflowsMPI,
      ContactStageFailureRestoresEveryRankBeforeCollectiveRejection)
 {

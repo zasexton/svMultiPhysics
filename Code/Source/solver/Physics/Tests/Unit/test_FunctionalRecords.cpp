@@ -23,6 +23,7 @@
 #include "FE/Systems/SummationRounding.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Tests/Support/CapturedLogLines.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Core/MeshBase.h"
 #include "Mesh/Mesh.h"
@@ -1047,6 +1048,176 @@ TEST(FunctionalRecords, HistoryRecordAcceptsAnOverflowedIdentityOperand)
         expected.emplace_back(kConsoleLineAfterPrecisionChange);
     }
     EXPECT_EQ(lines, expected);
+}
+
+// The record's check of a contact stage against the accepted step it is
+// recorded for (accepted time 0.35, dt = 0.05), pinned on the stage's time
+// level before the stage holds that level (F1.7).  Each failing part raises
+// its own text, in the record's order: an incomplete stage, a stale endpoint
+// revision, a stage time other than end - (1 - theta) dt within 512 machine
+// epsilons of scale, a non-endpoint stage without integrator parameters,
+// parameters outside the integrator's family, and a stage fraction or a step
+// that disagrees with them.  The endpoint level of the attempt and the level
+// of a state no attempt produced are accepted, and so is a replay whose level
+// differs only in its attempt.
+TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
+{
+    namespace ts = svmp::FE::timestepping;
+    using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+    constexpr Real accepted_time = 0.35;
+    constexpr Real dt = 0.05;
+    const ts::test::IssuedAttempt attempt{.step = 1u, .attempt = 0u, .start = 0.30, .end = accepted_time, .dt = dt};
+    const auto rho_half = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+    const auto parameter_level = ts::test::issuedParameterLevel(
+        rho_half, attempt, accepted_time - (1.0 - rho_half.alpha_f) * dt, accepted_time - (1.0 - rho_half.alpha_m) * dt);
+    const auto endpoint_level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
+    // The owner interface's contact stage at @p level.
+    const auto with_level = [](fs::AcceptedFreeSurfaceDiscreteFunctionalState& owner, const Level& level) {
+        auto& stage = *owner.contact_stage;
+        stage.stage_time = level.state_time;
+        stage.stage_alpha_f = level.stage_fraction;
+        stage.first_order_generalized_alpha.reset();
+        if (!level.integrator_parameters.empty()) {
+            const auto& p = level.integrator_parameters;
+            stage.first_order_generalized_alpha = fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
+                .alpha_m = p.at(0).second, .alpha_f = p.at(1).second, .gamma = p.at(2).second, .dt = p.at(3).second};
+        }
+    };
+    // The text the record raises for the golden states with the owner's stage
+    // at @p level, then edited by @p edit_stage, on a fresh system; "accepted"
+    // when it records them.
+    const auto outcome = [&](const Level& level, const auto& edit_stage) -> std::string {
+        GoldenFunctionalSystem golden;
+        functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
+        functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+        EXPECT_NO_THROW(golden.system.setup({}));
+        auto states = goldenStates(golden, false, nullptr);
+        with_level(states.front(), level);
+        edit_stage(*states.front().contact_stage);
+        try {
+            functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states);
+        } catch (const svmp::FE::InvalidArgumentException& e) {
+            return e.message();
+        }
+        return "accepted";
+    };
+    const auto keep = [](fs::FreeSurfaceAcceptedContactStageState&) {};
+    const auto at = [&](Level level, const auto& edit_level) {
+        edit_level(level);
+        return outcome(level, keep);
+    };
+    const std::string prefix = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: ";
+    const std::string incomplete = prefix + "contact-stage provenance is incomplete";
+    const std::string stale_endpoint =
+        prefix + "contact-stage endpoint revision does not match the pre-maintenance endpoint revision";
+    const std::string stage_time = prefix + "contact-stage time is inconsistent";
+    const std::string no_parameters =
+        prefix + "a non-endpoint contact stage requires authentic first-order generalized-alpha provenance";
+    const std::string family =
+        prefix + "contact-stage first-order generalized-alpha provenance is outside the supported rho-infinity family";
+    const std::string stage_fraction = prefix + "contact-stage generalized-alpha alpha_f is inconsistent";
+    const std::string step = prefix + "contact-stage generalized-alpha dt is inconsistent";
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+
+    EXPECT_EQ(outcome(parameter_level, keep), "accepted");
+    EXPECT_EQ(outcome(endpoint_level, keep), "accepted");
+    EXPECT_EQ(outcome(ts::endpointTimeLevel(accepted_time), keep), "accepted");
+
+    // An incomplete stage: theta outside (0, 1], a non-finite stage time, a
+    // zero revision.
+    for (const Real theta : {Real{0.0}, Real{1.5}, nan}) {
+        SCOPED_TRACE(theta);
+        EXPECT_EQ(at(parameter_level, [&](Level& l) { l.stage_fraction = theta; }), incomplete);
+    }
+    EXPECT_EQ(at(parameter_level, [&](Level& l) { l.state_time = nan; }), incomplete);
+    EXPECT_EQ(outcome(parameter_level, [](auto& s) { s.stage_state_revision = 0u; }), incomplete);
+    EXPECT_EQ(outcome(parameter_level, [](auto& s) { s.previous_state_revision = 0u; }), incomplete);
+    // A stale endpoint revision.
+    EXPECT_EQ(outcome(parameter_level, [](auto& s) { s.endpoint_state_revision = 99u; }), stale_endpoint);
+    // The stage time: 300 machine epsilons of scale are inside the factor 512,
+    // 600 are not.
+    EXPECT_EQ(at(parameter_level, [](Level& l) { l.state_time = ts::test::movedByEpsilons(l.state_time, 300.0); }),
+              "accepted");
+    EXPECT_EQ(at(parameter_level, [](Level& l) { l.state_time = ts::test::movedByEpsilons(l.state_time, 600.0); }),
+              stage_time);
+    EXPECT_EQ(at(endpoint_level, [](Level& l) { l.state_time += 1.0e-3; }), stage_time);
+    // A non-endpoint stage without parameters.
+    EXPECT_EQ(at(parameter_level, [](Level& l) { l.integrator_parameters.clear(); }), no_parameters);
+    // Parameters outside the family, a stage fraction other than the alpha_f
+    // entry (with the stage time of that fraction), a dt entry other than the
+    // recorded step.
+    EXPECT_EQ(at(parameter_level, [](Level& l) { l.integrator_parameters.at(0).second += 0.01; }), family);
+    EXPECT_EQ(at(parameter_level,
+                 [&](Level& l) {
+                     l.stage_fraction += 6.0e-13;
+                     l.state_time = accepted_time - (1.0 - l.stage_fraction) * dt;
+                 }),
+              stage_fraction);
+    EXPECT_EQ(at(parameter_level, [](Level& l) { l.integrator_parameters.at(3).second += 1.0e-10; }), step);
+    // The order: each part is reported before the ones after it.
+    EXPECT_EQ(outcome(parameter_level,
+                      [](auto& s) {
+                          s.stage_state_revision = 0u;
+                          s.endpoint_state_revision = 99u;
+                      }),
+              incomplete);
+    EXPECT_EQ(at(parameter_level,
+                 [](Level& l) {
+                     l.stage_fraction = 0.0;
+                     l.integrator_parameters.clear();
+                 }),
+              incomplete);
+    {
+        auto stale_and_late = parameter_level;
+        stale_and_late.state_time += 1.0e-3;
+        EXPECT_EQ(outcome(stale_and_late, [](auto& s) { s.endpoint_state_revision = 99u; }), stale_endpoint);
+    }
+    EXPECT_EQ(at(parameter_level,
+                 [](Level& l) {
+                     l.state_time += 1.0e-3;
+                     l.integrator_parameters.clear();
+                 }),
+              stage_time);
+    EXPECT_EQ(at(parameter_level,
+                 [](Level& l) {
+                     l.state_time += 1.0e-3;
+                     l.integrator_parameters.at(0).second += 0.01;
+                 }),
+              stage_time);
+    EXPECT_EQ(at(parameter_level,
+                 [](Level& l) {
+                     l.integrator_parameters.at(0).second += 0.01;
+                     l.integrator_parameters.at(3).second += 1.0e-10;
+                 }),
+              family);
+    EXPECT_EQ(at(parameter_level,
+                 [&](Level& l) {
+                     l.stage_fraction += 6.0e-13;
+                     l.state_time = accepted_time - (1.0 - l.stage_fraction) * dt;
+                     l.integrator_parameters.at(3).second += 1.0e-10;
+                 }),
+              stage_fraction);
+
+    // A replay compares the stage time, stage fraction and parameters of the
+    // recorded level, not its attempt.
+    GoldenFunctionalSystem golden;
+    functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
+    functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+    ASSERT_NO_THROW(golden.system.setup({}));
+    auto states = goldenStates(golden, false, nullptr);
+    with_level(states.front(), parameter_level);
+    ASSERT_NO_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states));
+    auto retried = parameter_level;
+    retried.prospective_attempt = 3u;
+    with_level(states.front(), retried);
+    EXPECT_NO_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states));
+    EXPECT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 2u);
+    auto other_step = parameter_level;
+    other_step.integrator_parameters.at(3).second = std::nextafter(dt, Real{1.0});
+    with_level(states.front(), other_step);
+    EXPECT_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states),
+                 svmp::FE::InvalidArgumentException);
+    EXPECT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 2u);
 }
 
 // The functional records are printed by every rank (map scope "every"): at

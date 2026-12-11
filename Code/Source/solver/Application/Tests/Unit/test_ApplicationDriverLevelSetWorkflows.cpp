@@ -10917,6 +10917,255 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// The wall-aware maintenance context's check of each interface's accepted
+// dynamic contact stage against the step it was accepted on ([0.05, 0.10],
+// dt = 0.05), pinned on the stage's time level before the stage holds that
+// level (F1.7).  A stage is accepted when its stage time and stage fraction
+// are complete, its stage time is end - (1 - theta) dt within 256 machine
+// epsilons of scale, a stage without integrator parameters is the endpoint,
+// and its parameters belong to the integrator's family and agree with theta
+// and the step; the context then needs the field's geometry snapshot, which
+// this system does not have, so an accepted stage reaches that text.  The two
+// interfaces of the maintained field must use one stage: the same stage time,
+// stage fraction and parameters, whatever the attempt.
+TEST(ApplicationDriverLevelSetWorkflows,
+     WallAwareMaintenanceChecksEachAcceptedDynamicStageAgainstTheStep)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace ts = svmp::FE::timestepping;
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+  constexpr int wall_marker = 29;
+  constexpr std::array<int, 2> interface_markers{731, 732};
+  auto mesh = makeWorkflowQuadPatch2x2Mesh();
+  for (const auto face : mesh->local_mesh().boundary_faces()) {
+    mesh->local_mesh().set_boundary_label(face, wall_marker);
+  }
+  auto scalar_space = std::make_shared<svmp::FE::spaces::H1Space>(
+      svmp::FE::ElementType::Quad4, /*order=*/1);
+  auto velocity_space =
+      std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2);
+  auto system = std::make_unique<svmp::FE::systems::FESystem>(mesh);
+  const auto phi = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "phi", .space = scalar_space, .components = 1});
+  const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
+      .name = "velocity", .space = velocity_space, .components = 2});
+  fs::FreeSurfaceDiscreteFunctionalParameters parameters;
+  parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
+  parameters.surface_tension = svmp::FE::Real{0.8};
+  constexpr svmp::FE::Real angle = 1.04719755119659774615421446109316763;
+  parameters.young_wall_coefficients.push_back(
+      {.boundary_marker = wall_marker,
+       .equilibrium_contact_angle_radians = angle});
+  parameters.dynamic_contact_coefficients.push_back(
+      {.boundary_marker = wall_marker,
+       .equilibrium_contact_angle_radians = angle,
+       .mobility = 0.5,
+       .slip_length = 0.2,
+       .dynamic_viscosity = 0.4});
+  for (const int marker : interface_markers) {
+    const std::string domain = "wall_aware_stage_" + std::to_string(marker);
+    application_test::declared_free_surface_functionals::
+        declareFreeSurfaceFunctionalWithForms(
+            *system,
+            fs::FreeSurfaceDiscreteFunctionalDeclaration{
+                .interface_marker = marker,
+                .level_set_field = phi,
+                .velocity_field = velocity,
+                .geometry_domain_id = domain,
+                .parameters = parameters,
+                .owner_component =
+                    "ApplicationDriverLevelSetWorkflows.WallAwareStage",
+            },
+            velocity_space.get(),
+            /*dimension=*/2);
+    svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
+    key.source = svmp::FE::interfaces::LevelSetInterfaceSource::fromField(phi);
+    key.domain_id = domain;
+    key.isovalue = 0.0;
+    key.interface_marker = marker;
+    key.boundary_marker = wall_marker;
+    system->registerGeneratedEmbeddedInterfaceMarker(
+        svmp::FE::interfaces::
+            stableGeneratedInterfaceBoundaryIntersectionMarker(key));
+  }
+  ASSERT_NO_THROW(system->setup({}));
+
+  application::core::SimulationComponents sim;
+  sim.primary_mesh = mesh;
+  sim.fe_system = std::move(system);
+  auto factory = svmp::FE::backends::BackendFactory::create(
+      svmp::FE::backends::BackendKind::FSILS);
+  ASSERT_NE(factory, nullptr);
+  auto history = svmp::FE::timestepping::TimeHistory::allocate(
+      *factory, sim.fe_system->dofHandler().getNumDofs());
+  history.setTime(0.05);
+  history.setDt(0.05);
+  history.setPrevDt(0.05);
+  history.setStepIndex(1);
+  constexpr svmp::FE::Real endpoint_time = 0.10;
+  const ts::test::IssuedAttempt attempt{
+      .step = 2u, .attempt = 0u, .start = 0.05, .end = 0.10, .dt = 0.05};
+  const auto rho_half = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+  const auto rho_zero = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.0);
+  const auto parameter_level =
+      ts::test::issuedParameterLevel(rho_half, attempt);
+  const auto endpoint_level = ts::test::issuedEndpointLevel(
+      ts::SchemeKind::BackwardEuler, attempt);
+
+  // The accepted stage of @p marker at @p level: complete revisions and one
+  // dynamic wall without owned contact.
+  const auto stage_at = [&](int marker, const Level& level) {
+    fs::FreeSurfaceAcceptedContactStageState stage;
+    stage.stage_time = level.state_time;
+    stage.stage_alpha_f = level.stage_fraction;
+    if (!level.integrator_parameters.empty()) {
+      const auto& p = level.integrator_parameters;
+      stage.first_order_generalized_alpha =
+          fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
+              .alpha_m = p.at(0).second,
+              .alpha_f = p.at(1).second,
+              .gamma = p.at(2).second,
+              .dt = p.at(3).second};
+    }
+    stage.previous_state_revision = 11u;
+    stage.endpoint_state_revision = 12u;
+    stage.stage_state_revision = 13u;
+    stage.geometry_revision.source_id = "field:" + std::to_string(phi);
+    stage.geometry_revision.domain_id =
+        "wall_aware_stage_" + std::to_string(marker);
+    stage.geometry_revision.interface_marker = marker;
+    stage.geometry_revision.source_value_revision = 5u;
+    stage.geometry_revision.snapshot_revision_key =
+        static_cast<std::uint64_t>(marker);
+    stage.state.snapshot_revision_key = static_cast<std::uint64_t>(marker);
+    stage.state.walls.emplace_back();
+    stage.state.walls.back().boundary_marker = wall_marker;
+    return stage;
+  };
+  // The text the context raises for the stages at @p first and @p second.
+  const auto outcome = [&](const Level& first, const Level& second) {
+    const std::vector<fs::FreeSurfaceAcceptedContactStageState> stages{
+        stage_at(interface_markers[0], first),
+        stage_at(interface_markers[1], second)};
+    try {
+      (void)resolveLevelSetWallAwareMaintenanceContext(
+          sim, history, phi, endpoint_time, stages, {});
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+    return std::string("accepted without a snapshot");
+  };
+  const auto both = [&](const Level& level) { return outcome(level, level); };
+  const auto edited = [](Level level, const auto& edit) {
+    edit(level);
+    return level;
+  };
+  const auto reject_first = [&](const Level& level) {
+    return outcome(level, parameter_level);
+  };
+  const std::string accepted =
+      "[svMultiPhysics::Application] Wall-aware level-set maintenance "
+      "requires an authoritative geometry snapshot on every rank.";
+  const auto rejected = [](int marker) {
+    return "[svMultiPhysics::Application] Wall-aware level-set maintenance "
+           "rejected incomplete, stale, or time-inconsistent accepted dynamic "
+           "contact provenance for interface marker " +
+           std::to_string(marker) + ".";
+  };
+  const std::string multiple =
+      "[svMultiPhysics::Application] One maintained level-set field cannot "
+      "use multiple accepted dynamic contact stages.";
+  const svmp::FE::Real nan = std::numeric_limits<svmp::FE::Real>::quiet_NaN();
+
+  EXPECT_EQ(both(parameter_level), accepted);
+  EXPECT_EQ(both(endpoint_level), accepted);
+  EXPECT_EQ(both(ts::test::issuedParameterLevel(rho_zero, attempt)), accepted);
+
+  // A rejected stage is reported for its interface.
+  for (const svmp::FE::Real theta :
+       {svmp::FE::Real{0.0}, svmp::FE::Real{1.5}, nan}) {
+    SCOPED_TRACE(theta);
+    EXPECT_EQ(reject_first(edited(parameter_level,
+                                  [&](Level& l) { l.stage_fraction = theta; })),
+              rejected(interface_markers[0]));
+  }
+  EXPECT_EQ(reject_first(edited(parameter_level,
+                                [&](Level& l) { l.state_time = nan; })),
+            rejected(interface_markers[0]));
+  // The stage time: 200 machine epsilons of scale are inside the factor 256,
+  // 300 are not.
+  EXPECT_EQ(both(edited(parameter_level,
+                        [](Level& l) {
+                          l.state_time =
+                              ts::test::movedByEpsilons(l.state_time, 200.0);
+                        })),
+            accepted);
+  EXPECT_EQ(reject_first(edited(parameter_level,
+                                [](Level& l) {
+                                  l.state_time = ts::test::movedByEpsilons(
+                                      l.state_time, 300.0);
+                                })),
+            rejected(interface_markers[0]));
+  EXPECT_EQ(outcome(endpoint_level,
+                    edited(endpoint_level,
+                           [](Level& l) { l.state_time += 1.0e-3; })),
+            rejected(interface_markers[1]));
+  // A non-endpoint stage without parameters, parameters outside the family,
+  // a stage fraction other than the alpha_f entry, a dt entry other than the
+  // step.
+  EXPECT_EQ(reject_first(edited(parameter_level,
+                                [](Level& l) {
+                                  l.integrator_parameters.clear();
+                                })),
+            rejected(interface_markers[0]));
+  EXPECT_EQ(reject_first(edited(parameter_level,
+                                [](Level& l) {
+                                  l.integrator_parameters.at(0).second += 0.01;
+                                })),
+            rejected(interface_markers[0]));
+  EXPECT_EQ(reject_first(edited(parameter_level,
+                                [&](Level& l) {
+                                  l.stage_fraction += 6.0e-13;
+                                  l.state_time =
+                                      endpoint_time -
+                                      (1.0 - l.stage_fraction) * 0.05;
+                                })),
+            rejected(interface_markers[0]));
+  EXPECT_EQ(reject_first(edited(parameter_level,
+                                [](Level& l) {
+                                  l.integrator_parameters.at(3).second +=
+                                      1.0e-10;
+                                })),
+            rejected(interface_markers[0]));
+
+  // One stage per maintained field: another stage fraction, other parameters
+  // at the same stage fraction (a nonuniform step), or parameters against
+  // none at the endpoint is refused; another attempt of the same level is
+  // not.
+  EXPECT_EQ(outcome(parameter_level,
+                    ts::test::issuedParameterLevel(
+                        ts::utils::generalizedAlphaFirstOrderFromRhoInf(1.0),
+                        attempt)),
+            multiple);
+  EXPECT_EQ(outcome(parameter_level,
+                    ts::test::issuedParameterLevel(
+                        ts::utils::generalizedAlphaFirstOrderForStep(
+                            0.5, 0.1, 0.05),
+                        attempt)),
+            multiple);
+  EXPECT_EQ(outcome(ts::test::issuedParameterLevel(rho_zero, attempt),
+                    endpoint_level),
+            multiple);
+  EXPECT_EQ(outcome(parameter_level,
+                    edited(parameter_level,
+                           [](Level& l) { l.prospective_attempt = 3u; })),
+            accepted);
+#endif
+}
+
 TEST(ApplicationDriverLevelSetWorkflows,
      ActiveOnlyRetentionRejectsInactiveCutVolumeConsumerWithoutRules)
 {
