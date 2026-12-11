@@ -16,7 +16,8 @@ production runs add LTO and PGO on top of it (decision D16, see
 translation units add `-ftree-vectorize -funroll-loops` (FSILS, assembly,
 basis), and `Interfaces/detail/ProducerArithmeticAssessment.cpp` is pinned to
 `-ffp-contract=off -fno-lto -msse2`.  Every GCC build compiles with
-`-ffp-contract=off` (`Code/CMake/SimVascularBuildOptimization.cmake`): GCC's
+`-ffp-contract=off` (`Code/CMake/SimVascularBuildOptimization.cmake`; FE's
+standalone project applies the same rule in `FE/CMakeLists.txt`): GCC's
 default `-ffp-contract=fast` fuses multiply-adds wherever the target has FMA
 instructions (arm64, or x86 with `-march`), so results would depend at
 round-off on inlining and LTO/PGO builds would no longer be bitwise identical

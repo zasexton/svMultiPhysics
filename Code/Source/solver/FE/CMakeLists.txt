@@ -277,6 +277,18 @@ if(FE_ENABLE_COVERAGE)
     endif()
 endif()
 
+# Floating-point contraction in a standalone build
+#
+# The whole-stack build compiles every C and C++ target with GCC's
+# -ffp-contract=off (Code/CMake/SimVascularBuildOptimization.cmake,
+# Docs/BuildOptimization.md): GCC's default fuses multiply-adds wherever the
+# target has FMA instructions, and the FE tests compare results bit for bit.
+# A standalone build applies the same rule before its first target, so FE, Mesh
+# and the third-party libraries compile as they do in the whole-stack build.
+if(FE_STANDALONE_BUILD AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
+endif()
+
 #------------------------------------------------------------------------------
 # Include directories setup
 #------------------------------------------------------------------------------
