@@ -129,61 +129,15 @@ void coordinateFinalizedReportLocalFailure(
     const std::exception_ptr& local_exception,
     std::string_view phase)
 {
-    static_cast<void>(system);
-    bool any_failed = local_exception != nullptr;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(communicator, &world_size);
-        if (world_size > 1) {
-            const int local_ok =
-                local_exception == nullptr ? 1 : 0;
-            int all_ok = 0;
-            const auto sequence =
-                debug::nextMpiCollectiveTraceSeq();
-            debug::traceMpiCollective(
-                "before",
-                sequence,
-                "FESystem::coordinateFinalizedReportLocalFailure",
-                1,
-                MPI_INT,
-                MPI_MIN,
-                communicator);
-            MPI_Allreduce(&local_ok,
-                          &all_ok,
-                          1,
-                          MPI_INT,
-                          MPI_MIN,
-                          communicator);
-            debug::traceMpiCollective(
-                "after",
-                sequence,
-                "FESystem::coordinateFinalizedReportLocalFailure",
-                1,
-                MPI_INT,
-                MPI_MIN,
-                communicator);
-            any_failed = all_ok == 0;
-        }
-    }
-#endif
-    if (!any_failed) {
+    if (!collectiveAnyTrue(local_exception != nullptr, activeCollectiveCommunicator(system.dofHandler()),
+                           "FESystem::coordinateFinalizedReportLocalFailure")) {
         return;
     }
-    if (local_exception != nullptr) {
-        std::rethrow_exception(local_exception);
-    }
-    throw std::runtime_error(
-        "FESystem: diagnostic=distributed_constraint_phase_failure phase='" +
-        std::string(phase) +
-        "' another communicator rank rejected finalized report storage");
+    rethrowLocalOrThrowRemote(local_exception, RemoteRankFailure::Kind::Runtime, [&] {
+        return "FESystem: diagnostic=distributed_constraint_phase_failure phase='" +
+               std::string(phase) +
+               "' another communicator rank rejected finalized report storage";
+    });
 }
 
 void coordinateExteriorBoundaryMeasureLocalFailure(
@@ -192,68 +146,18 @@ void coordinateExteriorBoundaryMeasureLocalFailure(
     std::string_view phase,
     bool use_dof_handler_communicator = false)
 {
-    static_cast<void>(system);
-    bool any_failed = local_exception != nullptr;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator =
-            use_dof_handler_communicator
-                ? system.dofHandler().mpiComm()
-                : system.activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            int world_size = 1;
-            MPI_Comm_size(communicator, &world_size);
-            if (world_size > 1) {
-                const int local_ok =
-                    local_exception == nullptr ? 1 : 0;
-                int all_ok = 0;
-                const auto sequence =
-                    debug::nextMpiCollectiveTraceSeq();
-                debug::traceMpiCollective(
-                    "before",
-                    sequence,
-                    "FESystem::coordinateExteriorBoundaryMeasureLocalFailure",
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                MPI_Allreduce(
-                    &local_ok,
-                    &all_ok,
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                debug::traceMpiCollective(
-                    "after",
-                    sequence,
-                    "FESystem::coordinateExteriorBoundaryMeasureLocalFailure",
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                any_failed = all_ok == 0;
-            }
-        }
-    }
-#endif
-    if (!any_failed) {
+    if (!collectiveAnyTrue(local_exception != nullptr, use_dof_handler_communicator
+                               ? activeCollectiveCommunicator(system.dofHandler())
+                               : activeCollectiveCommunicator(system),
+                           "FESystem::coordinateExteriorBoundaryMeasureLocalFailure")) {
         return;
     }
-    if (local_exception != nullptr) {
-        std::rethrow_exception(local_exception);
-    }
-    throw std::runtime_error(
-        "FESystem: diagnostic=distributed_exterior_boundary_measure_failure "
-        "phase='" +
-        std::string(phase) +
-        "' another communicator rank rejected its local boundary provenance");
+    rethrowLocalOrThrowRemote(local_exception, RemoteRankFailure::Kind::Runtime, [&] {
+        return "FESystem: diagnostic=distributed_exterior_boundary_measure_failure "
+               "phase='" +
+               std::string(phase) +
+               "' another communicator rank rejected its local boundary provenance";
+    });
 }
 
 void coordinateAuxiliaryInputEvaluationLocalFailure(
@@ -261,64 +165,16 @@ void coordinateAuxiliaryInputEvaluationLocalFailure(
     const std::exception_ptr& local_exception,
     std::string_view phase)
 {
-    bool any_failed = local_exception != nullptr;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            int communicator_size = 1;
-            MPI_Comm_size(communicator, &communicator_size);
-            if (communicator_size > 1) {
-                const int local_ok = local_exception == nullptr ? 1 : 0;
-                int all_ok = 0;
-                const auto sequence = debug::nextMpiCollectiveTraceSeq();
-                debug::traceMpiCollective(
-                    "before",
-                    sequence,
-                    "FESystem::coordinateAuxiliaryInputEvaluationLocalFailure",
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                MPI_Allreduce(
-                    &local_ok,
-                    &all_ok,
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                debug::traceMpiCollective(
-                    "after",
-                    sequence,
-                    "FESystem::coordinateAuxiliaryInputEvaluationLocalFailure",
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                any_failed = all_ok == 0;
-            }
-        }
-    }
-#else
-    static_cast<void>(system);
-#endif
-    if (!any_failed) {
+    if (!collectiveAnyTrue(local_exception != nullptr, activeCollectiveCommunicator(system),
+                           "FESystem::coordinateAuxiliaryInputEvaluationLocalFailure")) {
         return;
     }
-    if (local_exception != nullptr) {
-        std::rethrow_exception(local_exception);
-    }
-    throw std::runtime_error(
-        "FESystem: diagnostic=distributed_auxiliary_input_evaluation_failure "
-        "phase='" +
-        std::string(phase) +
-        "' another communicator rank rejected the evaluation phase");
+    rethrowLocalOrThrowRemote(local_exception, RemoteRankFailure::Kind::Runtime, [&] {
+        return "FESystem: diagnostic=distributed_auxiliary_input_evaluation_failure "
+               "phase='" +
+               std::string(phase) +
+               "' another communicator rank rejected the evaluation phase";
+    });
 }
 
 void coordinatePartitionedAuxiliaryLocalFailure(
@@ -326,66 +182,16 @@ void coordinatePartitionedAuxiliaryLocalFailure(
     const std::exception_ptr& local_exception,
     std::string_view phase)
 {
-    bool any_failed = local_exception != nullptr;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            int communicator_size = 1;
-            MPI_Comm_size(communicator, &communicator_size);
-            if (communicator_size > 1) {
-                const int local_ok =
-                    local_exception == nullptr ? 1 : 0;
-                int all_ok = 0;
-                const auto sequence =
-                    debug::nextMpiCollectiveTraceSeq();
-                debug::traceMpiCollective(
-                    "before",
-                    sequence,
-                    "FESystem::coordinatePartitionedAuxiliaryLocalFailure",
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                MPI_Allreduce(
-                    &local_ok,
-                    &all_ok,
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                debug::traceMpiCollective(
-                    "after",
-                    sequence,
-                    "FESystem::coordinatePartitionedAuxiliaryLocalFailure",
-                    1,
-                    MPI_INT,
-                    MPI_MIN,
-                    communicator);
-                any_failed = all_ok == 0;
-            }
-        }
-    }
-#else
-    static_cast<void>(system);
-#endif
-    if (!any_failed) {
+    if (!collectiveAnyTrue(local_exception != nullptr, activeCollectiveCommunicator(system),
+                           "FESystem::coordinatePartitionedAuxiliaryLocalFailure")) {
         return;
     }
-    if (local_exception != nullptr) {
-        std::rethrow_exception(local_exception);
-    }
-    throw std::runtime_error(
-        "FESystem: diagnostic=distributed_partitioned_auxiliary_failure "
-        "phase='" +
-        std::string(phase) +
-        "' another communicator rank rejected its local auxiliary phase");
+    rethrowLocalOrThrowRemote(local_exception, RemoteRankFailure::Kind::Runtime, [&] {
+        return "FESystem: diagnostic=distributed_partitioned_auxiliary_failure "
+               "phase='" +
+               std::string(phase) +
+               "' another communicator rank rejected its local auxiliary phase";
+    });
 }
 
 void requireConsistentPartitionedAuxiliaryRoute(

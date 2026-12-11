@@ -137,61 +137,15 @@ void coordinateConstraintPrepublicationFailure(
     const std::exception_ptr& local_exception,
     std::string_view phase)
 {
-    static_cast<void>(system);
-    bool any_failed = local_exception != nullptr;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.activeMpiCommunicator();
-        int world_size = 1;
-        MPI_Comm_size(communicator, &world_size);
-        if (world_size > 1) {
-            const int local_ok =
-                local_exception == nullptr ? 1 : 0;
-            int all_ok = 0;
-            const auto sequence =
-                debug::nextMpiCollectiveTraceSeq();
-            debug::traceMpiCollective(
-                "before",
-                sequence,
-                "SystemSetup::coordinateConstraintPrepublicationFailure",
-                1,
-                MPI_INT,
-                MPI_MIN,
-                communicator);
-            MPI_Allreduce(&local_ok,
-                          &all_ok,
-                          1,
-                          MPI_INT,
-                          MPI_MIN,
-                          communicator);
-            debug::traceMpiCollective(
-                "after",
-                sequence,
-                "SystemSetup::coordinateConstraintPrepublicationFailure",
-                1,
-                MPI_INT,
-                MPI_MIN,
-                communicator);
-            any_failed = all_ok == 0;
-        }
-    }
-#endif
-    if (!any_failed) {
+    if (!collectiveAnyTrue(local_exception != nullptr, activeCollectiveCommunicator(system),
+                           "SystemSetup::coordinateConstraintPrepublicationFailure")) {
         return;
     }
-    if (local_exception != nullptr) {
-        std::rethrow_exception(local_exception);
-    }
-    throw std::runtime_error(
-        "FESystem: diagnostic=distributed_constraint_phase_failure phase='" +
-        std::string(phase) +
-        "' another communicator rank rejected its local constraint state");
+    rethrowLocalOrThrowRemote(local_exception, RemoteRankFailure::Kind::Runtime, [&] {
+        return "FESystem: diagnostic=distributed_constraint_phase_failure phase='" +
+               std::string(phase) +
+               "' another communicator rank rejected its local constraint state";
+    });
 }
 
 template <typename Callback>
