@@ -11,6 +11,7 @@
 #include "FE/Assembly/MeshAccess.h"
 #include "FE/Backends/Interfaces/BackendKind.h"
 #include "FE/Forms/Vocabulary.h"
+#include "FE/LevelSet/LevelSetCutTopology.h"
 #include "FE/Spaces/GlobalSpace.h"
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
@@ -668,6 +669,27 @@ TEST(PlanarMaterialFlowHistory, PacketRestoresUsingTheSerialCustomAllocator)
     auto restored = restorePlanarMaterialTimeHistory(flow.system, custom, flow.u, flow.p, *layout, cut, words);
     EXPECT_EQ(custom.allocations, packetSlots(restored).size());
     checkPacket(flow, *layout, restored, true, comm);
+}
+
+TEST(PlanarMaterialFlowHistory, PacketWordsOfAFixedFixtureKeepTheirBytes)
+{
+    const systems::CollectiveCommunicator comm;
+    Flow flow(comm);
+    const auto cut = seedCut(flow.system.meshAccess(), comm);
+    const auto layout = flow.restrictTo(cut, comm);
+    const auto native = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    auto saved = ts::TimeHistory::allocate(*native, flow.system.dofHandler().getNumDofs(), 3, true);
+    seedPacket(flow, *layout, saved, comm);
+    const auto words = packPlanarMaterialTimeHistory(flow.system, saved, flow.u, flow.p, *layout, cut);
+    // The magic, the geometry digest and the row count lead the packet; the fold covers every word.
+    std::uint64_t fold = level_set::kCutContextHashOffset;
+    for (const auto word : words) level_set::mixCutContextHash(fold, word);
+    EXPECT_EQ(words.size(), 455u);
+    ASSERT_GE(words.size(), 3u);
+    EXPECT_EQ(words[0], 0x5356504d48495331ull); // SVPMHIS1
+    EXPECT_EQ(words[1], 0x49134d7561be7ce7ull);
+    EXPECT_EQ(words[2], 26u);
+    EXPECT_EQ(fold, 0xd4ca2c4b31267ae2ull);
 }
 
 TEST(PlanarMaterialFlowHistory, PacketRestoresEverySlotOnRenumberedDisconnectedSupports)

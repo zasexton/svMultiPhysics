@@ -2805,6 +2805,62 @@ TEST(OpenVesselExamples,
   }
 }
 
+TEST(OpenVesselExamples, MaterialRestartFileWordsKeepTheirBytes)
+{
+  using namespace application::core;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto temp = fs::temp_directory_path() / ("svmp_restart_words_" + std::to_string(stamp));
+  ASSERT_TRUE(fs::create_directory(temp));
+  struct Cleanup {
+    fs::path directory;
+    ~Cleanup() { std::error_code ec; fs::remove_all(directory, ec); }
+  } cleanup{temp};
+  const auto prefix = temp/"state";
+  PlanarMaterialRestart s;
+  s.scheme = 2;
+  s.spectral_radius = .5;
+  s.density = 998.25;
+  s.map_elapsed = .375;
+  s.next_dt = .125;
+  s.accepted_step = 3;
+  s.geometry = {11, 12};
+  s.history = {21, 22, 23};
+  s.background = {31};
+  s.initial_wet_volume = {{"7", 2.5}};
+  s.maintenance_sequence = 4;
+  s.energy_sequence = 5;
+  s.energy_history_contiguous = true;
+  s.output_directory = temp/"frames";
+  s.outputs = {{.5, "a.vtu", 1}};
+  s.policy = PlanarMaterialRestartPolicy{.25, .75, "fixed", PlanarMaterialScheduleOrigin{2, .5}};
+  s.scalar_history = "step,time,m\n1,0.25,2\n2,0.5,3.25\n";
+  s.scalar_endpoint = PlanarMaterialStepTime{2, .5};
+  writePlanarMaterialRestart(prefix, true, s, {});
+
+  std::ifstream in(prefix.string() + "_last.bin", std::ios::binary);
+  const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  ASSERT_EQ(bytes.size() % 8, 0u);
+  std::vector<std::uint64_t> words(bytes.size() / 8);
+  for (std::size_t i = 0; i < bytes.size(); ++i)
+    words[i / 8] |= static_cast<std::uint64_t>(bytes[i]) << (8 * (i % 8));
+  // Every word encode() writes, the last being the restart digest.
+  const std::vector<std::uint64_t> expected{
+      0x53564d5046525336ull, 2, 0x3fe0000000000000ull, 0x408f320000000000ull, 0x3fd8000000000000ull,
+      0x3fc0000000000000ull, 3, 4, 5, 1,                       // format V6, scheme, reals, step, sequences, flag
+      2, 11, 12, 3, 21, 22, 23, 1, 31,                         // geometry, history and background blocks
+      1, 1, 0x37, 0x4004000000000000ull,                        // one initial volume: key "7", 2.5
+      6, 0x66, 0x72, 0x61, 0x6d, 0x65, 0x73,                  // output directory "frames"
+      1, 0x3fe0000000000000ull, 1, 5, 0x61, 0x2e, 0x76, 0x74, 0x75, // one output: 0.5, part 1, "a.vtu"
+      0x3fd0000000000000ull, 0x3fe8000000000000ull, 5, 0x66, 0x69, 0x78, 0x65, 0x64, // policy, "fixed"
+      1, 32, 0x6d69742c70657473ull, 0x2e302c310a6d2c65ull, 0x302c320a322c3532ull,
+      0x0a35322e332c352eull,                                    // scalar history bytes
+      2, 0x3fe0000000000000ull, 2, 0x3fe0000000000000ull,      // budget origin, scalar endpoint
+      0xc734d29545d6dd8cull};                                   // restart digest
+  ASSERT_EQ(words.size(), expected.size());
+  for (std::size_t i = 0; i < words.size(); ++i)
+    EXPECT_EQ(words[i], expected[i]) << "word " << i;
+}
+
 TEST(OpenVesselExamples,
      SimulationDependencyPreflightResolvesTwoFluidMaterialInterfaceInEitherOrder)
 {
