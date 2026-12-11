@@ -5449,8 +5449,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   EXPECT_EQ(
       contact_stage.endpoint_state_revision,
       functional_record.pre_maintenance_endpoint_state_revision);
-  EXPECT_DOUBLE_EQ(contact_stage.stage_time, svmp::FE::Real{0.10});
-  EXPECT_DOUBLE_EQ(contact_stage.stage_alpha_f, svmp::FE::Real{1.0});
+  EXPECT_DOUBLE_EQ(contact_stage.stage_level.state_time, svmp::FE::Real{0.10});
+  EXPECT_DOUBLE_EQ(contact_stage.stage_level.stage_fraction, svmp::FE::Real{1.0});
   EXPECT_NEAR(contact_stage.state.owned_contact_measure, 2.0, 1.0e-12);
   EXPECT_NEAR(contact_stage.state.line_friction_dissipation,
               0.25,
@@ -7391,15 +7391,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   EXPECT_EQ(communicator_signed_zero_rejection, 1);
 
   svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState stage;
-  stage.stage_time = svmp::FE::Real{0.075};
-  stage.stage_alpha_f = svmp::FE::Real{0.5};
-  stage.first_order_generalized_alpha =
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-              .alpha_m = svmp::FE::Real{0.5},
-              .alpha_f = svmp::FE::Real{0.5},
-              .gamma = svmp::FE::Real{0.5},
-              .dt = svmp::FE::Real{0.05},
-          };
+  stage.stage_level = rank_inconsistent_operator_stage.time_level;
   stage.previous_state_revision = content_revision;
   stage.endpoint_state_revision = 17u;
   stage.stage_state_revision = 19u;
@@ -7451,14 +7443,19 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     const auto rank_zero_parameters =
         svmp::FE::timestepping::utils::
             generalizedAlphaFirstOrderFromRhoInf(0.2);
+    // Rank 0 holds the parameters of rho_inf = 0.2 at the same stage time
+    // and stage fraction.
     rank_inconsistent_provenance_stages.front()
-        .first_order_generalized_alpha =
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-                .alpha_m = rank_zero_parameters.alpha_m,
-                .alpha_f = rank_zero_parameters.alpha_f,
-                .gamma = rank_zero_parameters.gamma,
-                .dt = svmp::FE::Real{0.05},
-            };
+        .stage_level.integrator_parameters =
+        svmp::FE::timestepping::test::issuedParameterLevel(
+            rank_zero_parameters,
+            {.step = 2u,
+             .attempt = 0u,
+             .start = svmp::FE::Real{0.05},
+             .end = svmp::FE::Real{0.10},
+             .dt = svmp::FE::Real{0.05}},
+            svmp::FE::Real{0.075}, svmp::FE::Real{0.075})
+            .integrator_parameters;
   }
   bool local_provenance_bind_rejected = false;
   try {
@@ -7500,10 +7497,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           stages.front().previous_state_revision,
           content_revision,
           stages.front().geometry_revision.snapshot_revision_key,
-          stages.front().stage_time,
-          stages.front().stage_alpha_f,
-          consistent_stage_solution,
-          stages.front().first_order_generalized_alpha));
+          stages.front().stage_level,
+          consistent_stage_solution));
   const auto [minimum_bound_stage_revision,
               maximum_bound_stage_revision] =
       globalMinMaxUint64(
@@ -7600,17 +7595,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   // @p level.
   const auto outcome = [&](const Level& level) {
     fs::FreeSurfaceAcceptedContactStageState stage;
-    stage.stage_time = level.state_time;
-    stage.stage_alpha_f = level.stage_fraction;
-    if (!level.integrator_parameters.empty()) {
-      const auto& p = level.integrator_parameters;
-      stage.first_order_generalized_alpha =
-          fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-              .alpha_m = p.at(0).second,
-              .alpha_f = p.at(1).second,
-              .gamma = p.at(2).second,
-              .dt = p.at(3).second};
-    }
+    stage.stage_level = level;
     stage.previous_state_revision = 11u;
     stage.endpoint_state_revision = 12u;
     stage.stage_state_revision = 13u;

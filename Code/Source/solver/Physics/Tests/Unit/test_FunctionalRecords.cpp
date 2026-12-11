@@ -654,16 +654,17 @@ std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> goldenStates(
         work.identity_residual = work.step_integrated_inertia_work - work.kinetic_energy_change_on_endpoint_domain -
                                  work.time_discretization_loss;
         owner.backward_euler_kinetic_work = work;
-        // An endpoint stage: the stage is the accepted endpoint.
-        stage.stage_time = accepted_time - (1.0 - 1.0) * dt;
-        stage.stage_alpha_f = 1.0;
+        // An endpoint stage: the stage is the accepted endpoint, the level the
+        // backward-Euler integrator issues for the step.
+        stage.stage_level = svmp::FE::timestepping::test::issuedEndpointLevel(
+            svmp::FE::timestepping::SchemeKind::BackwardEuler,
+            {.step = 2u, .attempt = 0u, .start = accepted_time - dt, .end = accepted_time - (1.0 - 1.0) * dt, .dt = dt});
     } else {
         // A first-order generalized-alpha stage, rho_inf = 0.5.
         const auto alpha = svmp::FE::timestepping::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
-        stage.stage_alpha_f = alpha.alpha_f;
-        stage.stage_time = accepted_time - (1.0 - alpha.alpha_f) * dt;
-        stage.first_order_generalized_alpha = fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-            .alpha_m = alpha.alpha_m, .alpha_f = alpha.alpha_f, .gamma = alpha.gamma, .dt = dt};
+        stage.stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
+            alpha, {.step = 1u, .attempt = 0u, .start = accepted_time - dt, .end = accepted_time, .dt = dt},
+            accepted_time - (1.0 - alpha.alpha_f) * dt, accepted_time - (1.0 - alpha.alpha_m) * dt);
     }
     owner.contact_stage = stage;
     if (previous_owner_record != nullptr) {
@@ -1073,15 +1074,7 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
     const auto endpoint_level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
     // The owner interface's contact stage at @p level.
     const auto with_level = [](fs::AcceptedFreeSurfaceDiscreteFunctionalState& owner, const Level& level) {
-        auto& stage = *owner.contact_stage;
-        stage.stage_time = level.state_time;
-        stage.stage_alpha_f = level.stage_fraction;
-        stage.first_order_generalized_alpha.reset();
-        if (!level.integrator_parameters.empty()) {
-            const auto& p = level.integrator_parameters;
-            stage.first_order_generalized_alpha = fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-                .alpha_m = p.at(0).second, .alpha_f = p.at(1).second, .gamma = p.at(2).second, .dt = p.at(3).second};
-        }
+        owner.contact_stage->stage_level = level;
     };
     // The text the record raises for the golden states with the owner's stage
     // at @p level, then edited by @p edit_stage, on a fresh system; "accepted"

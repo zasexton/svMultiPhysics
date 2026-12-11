@@ -15,6 +15,7 @@
 #include "FE/Core/Logger.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/SummationRounding.h"
+#include "FE/TimeStepping/StepIntegration.h"
 
 #include <algorithm>
 #include <array>
@@ -402,10 +403,13 @@ bool sameFreeSurfaceAcceptedContactStageState(
     const FreeSurfaceAcceptedContactStageState& lhs,
     const FreeSurfaceAcceptedContactStageState& rhs) noexcept
 {
-    if (lhs.stage_time != rhs.stage_time ||
-        lhs.stage_alpha_f != rhs.stage_alpha_f ||
-        lhs.first_order_generalized_alpha !=
-            rhs.first_order_generalized_alpha ||
+    // The recorded part of the stages' time levels: the stage time, the
+    // stage fraction and the integrator parameters (names and values in list
+    // order), not the attempt or the other members a level is issued with.
+    if (lhs.stage_level.state_time != rhs.stage_level.state_time ||
+        lhs.stage_level.stage_fraction != rhs.stage_level.stage_fraction ||
+        lhs.stage_level.integrator_parameters !=
+            rhs.stage_level.integrator_parameters ||
         lhs.previous_state_revision != rhs.previous_state_revision ||
         lhs.endpoint_state_revision != rhs.endpoint_state_revision ||
         lhs.stage_state_revision != rhs.stage_state_revision ||
@@ -502,10 +506,11 @@ deriveAcceptedContactLineKinematics(
         return result;
     }
     const auto& prior = *previous.contact_stage;
-    const Real stage_time_interval = current.stage_time - prior.stage_time;
+    const Real stage_time_interval =
+        current.stage_level.state_time - prior.stage_level.state_time;
     if (!std::isfinite(previous.accepted_time) ||
-        !std::isfinite(prior.stage_time) ||
-        !std::isfinite(current.stage_time) ||
+        !std::isfinite(prior.stage_level.state_time) ||
+        !std::isfinite(current.stage_level.state_time) ||
         !std::isfinite(stage_time_interval) ||
         !(stage_time_interval > Real{0.0}) ||
         prior.stage_state_revision == 0u ||
@@ -602,7 +607,7 @@ deriveAcceptedContactLineKinematics(
                 .boundary_marker = wall.boundary_marker,
                 .previous_accepted_step = previous.accepted_step,
                 .previous_accepted_time = previous.accepted_time,
-                .previous_stage_time = prior.stage_time,
+                .previous_stage_time = prior.stage_level.state_time,
                 .previous_stage_state_revision =
                     prior.stage_state_revision,
                 .previous_snapshot_revision_key =
@@ -1709,11 +1714,15 @@ void FunctionalRecords::recordAcceptedFunctionals(
             const auto& contact_revision =
                 contact_stage.geometry_revision;
             const auto& contact_state = contact_stage.state;
+            // The stage's time level against the accepted step it is
+            // recorded for: complete, its parameter shape, its stage time
+            // (factor 512) and its parameters' agreement with the stage
+            // fraction and the step; each failed part keeps its text.
+            const auto level_check =
+                svmp::FE::timestepping::checkRecordedTimeLevel(
+                    contact_stage.stage_level, accepted_time, dt, Real{512.0});
             FE_THROW_IF(
-                !std::isfinite(contact_stage.stage_time) ||
-                    !std::isfinite(contact_stage.stage_alpha_f) ||
-                    !(contact_stage.stage_alpha_f > Real{0.0}) ||
-                    contact_stage.stage_alpha_f > Real{1.0} ||
+                !level_check.complete ||
                     contact_stage.previous_state_revision == 0u ||
                     contact_stage.endpoint_state_revision == 0u ||
                     contact_stage.stage_state_revision == 0u,
@@ -1727,37 +1736,33 @@ void FunctionalRecords::recordAcceptedFunctionals(
                 "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                 "contact-stage endpoint revision does not match the "
                 "pre-maintenance endpoint revision");
-            require_near(
-                contact_stage.stage_time,
-                accepted_time -
-                    (Real{1.0} - contact_stage.stage_alpha_f) * dt,
-                "contact-stage time");
             FE_THROW_IF(
-                contact_stage.stage_alpha_f < Real{1.0} &&
-                    !contact_stage.first_order_generalized_alpha.has_value(),
+                !level_check.stage_time,
+                InvalidArgumentException,
+                "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                "contact-stage time is inconsistent");
+            FE_THROW_IF(
+                !level_check.shape,
                 InvalidArgumentException,
                 "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                 "a non-endpoint contact stage requires authentic first-order "
                 "generalized-alpha provenance");
-            if (contact_stage.first_order_generalized_alpha.has_value()) {
-                const auto& generalized_alpha =
-                    *contact_stage.first_order_generalized_alpha;
-                FE_THROW_IF(
-                    !firstOrderGeneralizedAlphaContactProvenanceValid(
-                        generalized_alpha),
-                    InvalidArgumentException,
-                    "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                    "contact-stage first-order generalized-alpha provenance "
-                    "is outside the supported rho-infinity family");
-                require_near(
-                    generalized_alpha.alpha_f,
-                    contact_stage.stage_alpha_f,
-                    "contact-stage generalized-alpha alpha_f");
-                require_near(
-                    generalized_alpha.dt,
-                    dt,
-                    "contact-stage generalized-alpha dt");
-            }
+            FE_THROW_IF(
+                !level_check.parameters.family,
+                InvalidArgumentException,
+                "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                "contact-stage first-order generalized-alpha provenance "
+                "is outside the supported rho-infinity family");
+            FE_THROW_IF(
+                !level_check.parameters.stage_fraction,
+                InvalidArgumentException,
+                "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                "contact-stage generalized-alpha alpha_f is inconsistent");
+            FE_THROW_IF(
+                !level_check.parameters.step,
+                InvalidArgumentException,
+                "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                "contact-stage generalized-alpha dt is inconsistent");
             FE_THROW_IF(
                 !contact_revision.complete() ||
                     contact_revision.interface_marker !=
@@ -2244,7 +2249,7 @@ void FunctionalRecords::recordAcceptedFunctionals(
                     "contact-line kinematics projection direction");
                 require_near(
                     kinematics.stage_time_interval,
-                    contact_stage.stage_time -
+                    contact_stage.stage_level.state_time -
                         kinematics.previous_stage_time,
                     "contact-line kinematics stage interval");
                 require_near(
@@ -2646,8 +2651,9 @@ void FunctionalRecords::recordAcceptedFunctionals(
         }
         if (accepted.contact_stage.has_value()) {
             const auto& contact_stage = *accepted.contact_stage;
-            log_line.value("contact_stage_time", contact_stage.stage_time)
-                .value("contact_stage_alpha_f", contact_stage.stage_alpha_f)
+            const auto& stage_level = contact_stage.stage_level;
+            log_line.value("contact_stage_time", stage_level.state_time)
+                .value("contact_stage_alpha_f", stage_level.stage_fraction)
                 .value("contact_stage_previous_state_revision", contact_stage.previous_state_revision)
                 .value("contact_stage_endpoint_state_revision", contact_stage.endpoint_state_revision)
                 .value("contact_stage_state_revision", contact_stage.stage_state_revision)
@@ -2658,14 +2664,15 @@ void FunctionalRecords::recordAcceptedFunctionals(
                 .value("contact_stage_line_friction_dissipation", contact_stage.state.line_friction_dissipation)
                 .value("contact_stage_wall_slip_dissipation", contact_stage.state.wall_slip_dissipation)
                 .value("contact_stage_total_dissipation", contact_stage.state.total_dissipation);
-            if (contact_stage.first_order_generalized_alpha.has_value()) {
-                const auto& generalized_alpha = *contact_stage.first_order_generalized_alpha;
-                log_line.value("contact_stage_generalized_alpha_alpha_m", generalized_alpha.alpha_m)
-                    .value("contact_stage_generalized_alpha_alpha_f", generalized_alpha.alpha_f)
-                    .value("contact_stage_generalized_alpha_gamma", generalized_alpha.gamma)
-                    .value("contact_stage_generalized_alpha_dt", generalized_alpha.dt);
+            // The level's integrator parameters in list order, each keyed by
+            // the record's parameter key and the entry's name, or "none".
+            const std::string parameters_key = "contact_stage_generalized_alpha";
+            if (!stage_level.integrator_parameters.empty()) {
+                for (const auto& [name, parameter] : stage_level.integrator_parameters) {
+                    log_line.value(parameters_key + "_" + name, parameter);
+                }
             } else {
-                log_line.text("contact_stage_generalized_alpha", "none");
+                log_line.text(parameters_key, "none");
             }
             for (const auto& contact : contact_stage.state.walls) {
                 const char* motion = "Absent";

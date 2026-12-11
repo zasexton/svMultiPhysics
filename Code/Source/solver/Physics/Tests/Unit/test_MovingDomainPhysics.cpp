@@ -5683,6 +5683,14 @@ TEST(MovingDomainPhysics,
         });
     svmp::Physics::formulations::navier_stokes::free_surface::finalizeFreeSurfaceDynamicContactState(contact_state);
 
+    // The level a generalized-alpha integrator issues at alpha_f = 1/2 for
+    // the step from 0.30 to 0.35, with the stage time 0.325.
+    const auto stage_level_of_step = [](FE::Real dt) {
+        return FE::timestepping::test::issuedParameterLevel(
+            {.alpha_m = FE::Real{0.5}, .alpha_f = FE::Real{0.5}, .gamma = FE::Real{0.5}},
+            {.step = 7u, .attempt = 0u, .start = FE::Real{0.30}, .end = FE::Real{0.35}, .dt = dt},
+            FE::Real{0.325}, FE::Real{0.325});
+    };
     std::vector<svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState>
         accepted_states{
             svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState{
@@ -5692,15 +5700,7 @@ TEST(MovingDomainPhysics,
                 .state = functional_state,
                 .contact_stage =
                     svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState{
-                        .stage_time = FE::Real{0.325},
-                        .stage_alpha_f = FE::Real{0.5},
-                        .first_order_generalized_alpha =
-                            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-                                    .alpha_m = FE::Real{0.5},
-                                    .alpha_f = FE::Real{0.5},
-                                    .gamma = FE::Real{0.5},
-                                    .dt = FE::Real{0.05},
-                                },
+                        .stage_level = stage_level_of_step(FE::Real{0.05}),
                         .previous_state_revision = 12u,
                         .endpoint_state_revision = 13u,
                         .stage_state_revision = 201u,
@@ -5725,17 +5725,17 @@ TEST(MovingDomainPhysics,
     const auto& stage = *history.front().contact_stage;
     EXPECT_EQ(stage.state.snapshot_revision_key,
               stage.geometry_revision.snapshot_revision_key);
-    EXPECT_DOUBLE_EQ(stage.stage_time, FE::Real{0.325});
-    EXPECT_DOUBLE_EQ(stage.stage_alpha_f, FE::Real{0.5});
-    ASSERT_TRUE(stage.first_order_generalized_alpha.has_value());
+    EXPECT_DOUBLE_EQ(stage.stage_level.state_time, FE::Real{0.325});
+    EXPECT_DOUBLE_EQ(stage.stage_level.stage_fraction, FE::Real{0.5});
+    ASSERT_EQ(stage.stage_level.integrator_parameters.size(), 4u);
     EXPECT_DOUBLE_EQ(
-        stage.first_order_generalized_alpha->alpha_m, FE::Real{0.5});
+        stage.stage_level.integrator_parameters[0].second, FE::Real{0.5});
     EXPECT_DOUBLE_EQ(
-        stage.first_order_generalized_alpha->alpha_f, FE::Real{0.5});
+        stage.stage_level.integrator_parameters[1].second, FE::Real{0.5});
     EXPECT_DOUBLE_EQ(
-        stage.first_order_generalized_alpha->gamma, FE::Real{0.5});
+        stage.stage_level.integrator_parameters[2].second, FE::Real{0.5});
     EXPECT_DOUBLE_EQ(
-        stage.first_order_generalized_alpha->dt, FE::Real{0.05});
+        stage.stage_level.integrator_parameters[3].second, FE::Real{0.05});
     ASSERT_EQ(stage.state.walls.size(), 1u);
     ASSERT_TRUE(
         stage.state.walls.front().mean_dynamic_angle_radians.has_value());
@@ -5772,8 +5772,8 @@ TEST(MovingDomainPhysics,
 
     auto generalized_alpha_replay_mismatch = accepted_states;
     generalized_alpha_replay_mismatch.front()
-        .contact_stage->first_order_generalized_alpha->dt = std::nextafter(
-            FE::Real{0.05}, FE::Real{0.10});
+        .contact_stage->stage_level = stage_level_of_step(std::nextafter(
+            FE::Real{0.05}, FE::Real{0.10}));
     EXPECT_THROW(
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
             7u,
@@ -5787,7 +5787,7 @@ TEST(MovingDomainPhysics,
 
     auto generalized_alpha_replay_drop = accepted_states;
     generalized_alpha_replay_drop.front()
-        .contact_stage->first_order_generalized_alpha.reset();
+        .contact_stage->stage_level.integrator_parameters.clear();
     EXPECT_THROW(
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
             7u,

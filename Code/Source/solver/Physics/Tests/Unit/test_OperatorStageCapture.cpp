@@ -35,10 +35,26 @@
 namespace ts = svmp::FE::timestepping;
 namespace interfaces = svmp::FE::interfaces;
 using svmp::FE::Real;
-using Provenance =
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance;
 
 namespace {
+
+/// The four first-order generalized-alpha values a test builds a parameter
+/// level from, in the order the integrator issues them.
+struct Provenance {
+    Real alpha_m{1.0};
+    Real alpha_f{1.0};
+    Real gamma{1.0};
+    Real dt{0.0};
+};
+
+/// The parameter level of @p p for the attempt [start, start + p.dt] of step
+/// 1, with the stage time @p state_time; the rate time is the stage time.
+svmp::FE::systems::OperatorStageMeasurementMetadata parameterLevel(const Provenance& p, Real start, Real state_time)
+{
+    return ts::test::issuedParameterLevel({.alpha_m = p.alpha_m, .alpha_f = p.alpha_f, .gamma = p.gamma},
+                                          {.step = 1u, .attempt = 0u, .start = start, .end = start + p.dt, .dt = p.dt},
+                                          state_time, state_time);
+}
 
 /// The first-order generalized-alpha parameters of rho_inf = 0.5:
 /// alpha_f = 1 / (1 + rho_inf), alpha_m = 2 alpha_f - 1/2, gamma = alpha_f.
@@ -90,68 +106,40 @@ svmp::FE::systems::OperatorStageMeasurementMetadata resolveContactStage(
 
 TEST(OperatorStageCapture, GeneralizedAlphaProvenanceIsTheRhoInfinityFamily)
 {
+    using ts::generalizedAlphaFirstOrderFamilyContains;
+    using svmp::FE::systems::finiteValuesAgree;
     const auto valid = rhoInfinityHalf(0.1);
-    EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::free_surface::firstOrderGeneralizedAlphaContactProvenanceValid(valid));
+    EXPECT_TRUE(generalizedAlphaFirstOrderFamilyContains(valid.alpha_m, valid.alpha_f, valid.gamma, valid.dt));
 
     auto other_alpha_m = valid;
     other_alpha_m.alpha_m += Real{1.0e-6};
-    EXPECT_FALSE(
-        svmp::Physics::formulations::navier_stokes::free_surface::firstOrderGeneralizedAlphaContactProvenanceValid(other_alpha_m));
+    EXPECT_FALSE(generalizedAlphaFirstOrderFamilyContains(other_alpha_m.alpha_m, other_alpha_m.alpha_f,
+                                                          other_alpha_m.gamma, other_alpha_m.dt));
     auto small_alpha_f = valid;
     small_alpha_f.alpha_f = Real{0.4};
-    EXPECT_FALSE(
-        svmp::Physics::formulations::navier_stokes::free_surface::firstOrderGeneralizedAlphaContactProvenanceValid(small_alpha_f));
+    EXPECT_FALSE(generalizedAlphaFirstOrderFamilyContains(small_alpha_f.alpha_m, small_alpha_f.alpha_f,
+                                                          small_alpha_f.gamma, small_alpha_f.dt));
     auto no_step = valid;
     no_step.dt = Real{0.0};
-    EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::free_surface::firstOrderGeneralizedAlphaContactProvenanceValid(no_step));
+    EXPECT_FALSE(generalizedAlphaFirstOrderFamilyContains(no_step.alpha_m, no_step.alpha_f, no_step.gamma, no_step.dt));
 
-    EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch(1.0, 1.0 + 1.0e-14));
-    EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch(1.0, 1.0 + 1.0e-12));
-    EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch(
-        1.0, std::numeric_limits<Real>::quiet_NaN()));
-}
-
-// The contact-stage comparator is the shared FE comparator at factor 512, on
-// finite, signed-zero and non-finite operands in both orders.
-TEST(OperatorStageCapture, ContactStageComparatorIsTheSharedComparatorAtFactor512)
-{
-    using svmp::FE::systems::finiteValuesAgree;
-    using svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch;
-    constexpr Real eps = std::numeric_limits<Real>::epsilon();
-    constexpr Real inf = std::numeric_limits<Real>::infinity();
-    const Real nan = std::numeric_limits<Real>::quiet_NaN();
-    const std::vector<std::pair<Real, Real>> rows{
-        {1.0, 1.0},
-        {Real{0.0}, -Real{0.0}},
-        {1.0, 1.0 + 511.0 * eps},
-        {1.0, 1.0 + 513.0 * eps},
-        {1024.0, 1024.0 + 513.0 * eps * 1024.0},
-        {1.0e-20, -1.0e-20},
-        {inf, inf},
-        {-inf, -inf},
-        {inf, 5.0},
-        {nan, nan},
-        {nan, 1.0},
-    };
-    for (const auto& [lhs, rhs] : rows) {
-        SCOPED_TRACE(::testing::Message() << lhs << " and " << rhs);
-        EXPECT_EQ(contactStageRealValuesMatch(lhs, rhs), finiteValuesAgree(lhs, rhs, Real{512.0}));
-        EXPECT_EQ(contactStageRealValuesMatch(rhs, lhs), finiteValuesAgree(rhs, lhs, Real{512.0}));
-    }
-    EXPECT_TRUE(contactStageRealValuesMatch(1.0, 1.0 + 511.0 * eps));
-    EXPECT_FALSE(contactStageRealValuesMatch(1.0, 1.0 + 513.0 * eps));
+    EXPECT_TRUE(finiteValuesAgree(1.0, 1.0 + 1.0e-14, Real{512.0}));
+    EXPECT_FALSE(finiteValuesAgree(1.0, 1.0 + 1.0e-12, Real{512.0}));
+    EXPECT_FALSE(finiteValuesAgree(1.0, std::numeric_limits<Real>::quiet_NaN(), Real{512.0}));
 }
 
 TEST(OperatorStageCapture, NonuniformGeneralizedAlphaStagesRequireOneConsistentStepRatio)
 {
-    using svmp::Physics::formulations::navier_stokes::free_surface::firstOrderGeneralizedAlphaContactProvenanceValid;
+    const auto family_contains = [](const Provenance& stage) {
+        return ts::generalizedAlphaFirstOrderFamilyContains(stage.alpha_m, stage.alpha_f, stage.gamma, stage.dt);
+    };
     for (const auto stage : {
              Provenance{.alpha_m = 6.0/7, .alpha_f = 2.0/3, .gamma = 5.0/7, .dt = 0.1},
              Provenance{.alpha_m = 9.0/11, .alpha_f = 2.0/3, .gamma = 7.0/11, .dt = 0.2},
              Provenance{.alpha_m = 1.0, .alpha_f = 0.75, .gamma = 0.8, .dt = 0.1},
              Provenance{.alpha_m = 5.0/3, .alpha_f = 1.0, .gamma = 1.0, .dt = 0.2},
          }) {
-        EXPECT_TRUE(firstOrderGeneralizedAlphaContactProvenanceValid(stage));
+        EXPECT_TRUE(family_contains(stage));
     }
     // Inconsistent coordinates, including a consistent straight-line extension
     // outside the positive step-ratio interval, and an invalid midpoint tuple.
@@ -160,25 +148,24 @@ TEST(OperatorStageCapture, NonuniformGeneralizedAlphaStagesRequireOneConsistentS
              Provenance{.alpha_m = 1.0, .alpha_f = 0.75, .gamma = 0.5, .dt = 0.1},
              Provenance{.alpha_m = 0.6, .alpha_f = 0.5, .gamma = 0.6, .dt = 0.1},
          }) {
-        EXPECT_FALSE(firstOrderGeneralizedAlphaContactProvenanceValid(stage));
+        EXPECT_FALSE(family_contains(stage));
     }
 }
 
 TEST(OperatorStageCapture, AcceptedStageRevisionCoversItsInputsAndNotTheSignOfZero)
 {
+    using svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision;
     const std::vector<Real> solution{0.0, 1.5, -2.0};
     const std::vector<Real> negative_zero{-0.0, 1.5, -2.0};
-    const auto base = svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision(
-        3u, 5u, 7u, 0.25, 1.0, solution);
+    // A parameter level at stage fraction 1, unlike its alpha_f entry.
+    auto with_parameters = parameterLevel(rhoInfinityHalf(0.1), 0.15, 0.25);
+    with_parameters.stage_fraction = 1.0;
+    const auto base = acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.25), solution);
     EXPECT_NE(base, 0u);
-    EXPECT_EQ(base, svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision(
-                        3u, 5u, 7u, 0.25, 1.0, negative_zero));
-    EXPECT_NE(base, svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision(
-                        3u, 6u, 7u, 0.25, 1.0, solution));
-    EXPECT_NE(base, svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision(
-                        3u, 5u, 7u, 0.5, 1.0, solution));
-    EXPECT_NE(base, svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision(
-                        3u, 5u, 7u, 0.25, 1.0, solution, rhoInfinityHalf(0.1)));
+    EXPECT_EQ(base, acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.25), negative_zero));
+    EXPECT_NE(base, acceptedContactStageRevision(3u, 6u, 7u, ts::endpointTimeLevel(0.25), solution));
+    EXPECT_NE(base, acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.5), solution));
+    EXPECT_NE(base, acceptedContactStageRevision(3u, 5u, 7u, with_parameters, solution));
 }
 
 TEST(OperatorStageCapture, ObservesACompleteFirstOrderGeneralizedAlphaStage)
@@ -433,42 +420,39 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
         .dt = fromBits(kTenth),
     };
     const Real half_stage_time = fromBits(0x3ff1111111111111u);
+    const auto half_level = parameterLevel(half, 1.0, half_stage_time);
 
     // Endpoint stage at the end 1.1 of a step from t = 1.
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, fromBits(kT11), 1.0, solution),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT11)), solution),
               0x3d3a9521c2a9eca6u);
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, fromBits(kT11), 1.0, flipped_zeros),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT11)), flipped_zeros),
               0x3d3a9521c2a9eca6u);
     // Generalized-alpha stage of the same step.
-    EXPECT_EQ(acceptedContactStageRevision(
-                  3u, 5u, 7u, half_stage_time, half.alpha_f, solution, half),
-              0xeb79e65cd4de0f84u);
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, half_level, solution), 0xeb79e65cd4de0f84u);
     auto swapped = half;
     swapped.alpha_m = half.alpha_f;
     swapped.alpha_f = half.alpha_m;
-    EXPECT_EQ(acceptedContactStageRevision(
-                  3u, 5u, 7u, half_stage_time, half.alpha_f, solution, swapped),
-              0x099ba52f54b1e240u);
+    auto swapped_level = parameterLevel(swapped, 1.0, half_stage_time);
+    swapped_level.stage_fraction = half.alpha_f;
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, swapped_level, solution), 0x099ba52f54b1e240u);
     // alpha_f = 1 with its coordinates is not the endpoint stage of the
     // same clock.
     const Provenance unit{.alpha_m = 1.5, .alpha_f = 1.0, .gamma = 1.0, .dt = fromBits(kT07)};
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, fromBits(kT09), 1.0, solution, unit),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(unit, 1.0, fromBits(kT09)), solution),
               0xa0af5c3f1719fceeu);
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, fromBits(kT09), 1.0, solution),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT09)), solution),
               0xe84e32a196cc53b9u);
     // -0 is written as +0 in the stage time and in the coordinates.
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, 0.0, 1.0, solution),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.0), solution),
               0x59e11fc5fb37c0f4u);
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, -0.0, 1.0, solution),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(-0.0), solution),
               0x59e11fc5fb37c0f4u);
     auto zero_step = half;
     zero_step.dt = 0.0;
-    EXPECT_EQ(acceptedContactStageRevision(
-                  3u, 5u, 7u, half_stage_time, half.alpha_f, solution, zero_step),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time), solution),
               0x91d1bfba855c1606u);
     zero_step.dt = -0.0;
-    EXPECT_EQ(acceptedContactStageRevision(
-                  3u, 5u, 7u, half_stage_time, half.alpha_f, solution, zero_step),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time), solution),
               0x91d1bfba855c1606u);
     // One -0 at a time.  The words are mixed by xor and then a multiply by an
     // odd constant, so a sign flip changes only the top bit of the revision
@@ -476,19 +460,16 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
     // -0 of `solution` would match without the normalization.  Each row below
     // has exactly one -0 (`solution` alone has one, in its last entry).
     const std::vector<Real> positive_zeros{0.0, 1.5, -2.0, 0.0};
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, -0.0, 1.0, positive_zeros),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(-0.0), positive_zeros),
               0x59e11fc5fb37c0f4u);
-    EXPECT_EQ(acceptedContactStageRevision(
-                  3u, 5u, 7u, half_stage_time, half.alpha_f, positive_zeros, zero_step),
+    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time),
+                                           positive_zeros),
               0x91d1bfba855c1606u);
 
     // Before and after binding to the accepted endpoint revision 11.
     std::vector<free_surface::FreeSurfaceAcceptedContactStageState> stages(2u);
-    stages[0].stage_time = fromBits(kT11);
-    stages[0].stage_alpha_f = 1.0;
-    stages[1].stage_time = half_stage_time;
-    stages[1].stage_alpha_f = half.alpha_f;
-    stages[1].first_order_generalized_alpha = half;
+    stages[0].stage_level = ts::endpointTimeLevel(fromBits(kT11));
+    stages[1].stage_level = half_level;
     for (auto& stage : stages) {
         stage.previous_state_revision = 3u;
         stage.endpoint_state_revision = 5u;
@@ -497,10 +478,8 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
             stage.previous_state_revision,
             stage.endpoint_state_revision,
             stage.geometry_revision.snapshot_revision_key,
-            stage.stage_time,
-            stage.stage_alpha_f,
-            solution,
-            stage.first_order_generalized_alpha);
+            stage.stage_level,
+            solution);
     }
     EXPECT_EQ(stages[0].stage_state_revision, 0x3d3a9521c2a9eca6u);
     EXPECT_EQ(stages[1].stage_state_revision, 0xeb79e65cd4de0f84u);

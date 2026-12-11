@@ -2872,26 +2872,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
       (void)makeDynamicContactOperatorStageCapture(
           observe(invalid_parameters), 4),
       std::invalid_argument);
-  const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance
-      unsupported_custom_parameters{
-          .alpha_m = 0.75,
-          .alpha_f = 0.75,
-          .gamma = 0.5,
-          .dt = 0.1,
-      };
-  EXPECT_FALSE(firstOrderGeneralizedAlphaContactProvenanceValid(
-      unsupported_custom_parameters));
+  // alpha_m = 0.75, alpha_f = 0.75, gamma = 0.5 at dt = 0.1.
+  EXPECT_FALSE(ts::generalizedAlphaFirstOrderFamilyContains(
+      0.75, 0.75, 0.5, 0.1));
   for (const double supported_rho : {0.0, 0.2, 1.0}) {
     const auto supported =
         svmp::FE::timestepping::utils::
             generalizedAlphaFirstOrderFromRhoInf(supported_rho);
-    EXPECT_TRUE(firstOrderGeneralizedAlphaContactProvenanceValid(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-                .alpha_m = supported.alpha_m,
-                .alpha_f = supported.alpha_f,
-                .gamma = supported.gamma,
-                .dt = 0.1,
-            }));
+    EXPECT_TRUE(ts::generalizedAlphaFirstOrderFamilyContains(
+        supported.alpha_m, supported.alpha_f, supported.gamma, 0.1));
   }
 
   for (const auto endpoint_scheme : {
@@ -9230,12 +9219,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
       collectiveLevelSetMaintenanceAlgebraicRevision(
           finalized_endpoint_solution,
           activeFESystemCommunicator(*sim.fe_system));
-  const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance
-          generalized_alpha_provenance{
+  const svmp::FE::timestepping::utils::GeneralizedAlphaFirstOrderParams
+          generalized_alpha_parameters{
               .alpha_m = svmp::FE::Real{0.5},
               .alpha_f = svmp::FE::Real{0.5},
               .gamma = svmp::FE::Real{0.5},
-              .dt = svmp::FE::Real{0.05},
           };
   const auto& contact_stage_mesh = sim.fe_system->meshAccess();
   std::vector<svmp::FE::Real> exact_stage_phi_vertex_values(
@@ -9269,14 +9257,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // above for attempt 0 of step 2 from 0.05 to 0.10.
   const auto generalized_alpha_level =
       svmp::FE::timestepping::test::issuedParameterLevel(
-          {.alpha_m = generalized_alpha_provenance.alpha_m,
-           .alpha_f = generalized_alpha_provenance.alpha_f,
-           .gamma = generalized_alpha_provenance.gamma},
+          generalized_alpha_parameters,
           {.step = 2u,
            .attempt = 0u,
            .start = svmp::FE::Real{0.05},
            .end = svmp::FE::Real{0.10},
-           .dt = generalized_alpha_provenance.dt},
+           .dt = svmp::FE::Real{0.05}},
           svmp::FE::Real{0.075}, svmp::FE::Real{0.075});
   DynamicContactOperatorStageCapture
       exact_operator_stage_observation{
@@ -9351,11 +9337,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto& contact_stage_constraints =
       contact_stage_candidate.constraints;
   ASSERT_EQ(contact_stages.size(), 1u);
-  ASSERT_TRUE(
-      contact_stages.front().first_order_generalized_alpha.has_value());
+  ASSERT_FALSE(
+      contact_stages.front().stage_level.integrator_parameters.empty());
   EXPECT_EQ(
-      *contact_stages.front().first_order_generalized_alpha,
-      generalized_alpha_provenance);
+      contact_stages.front().stage_level.integrator_parameters,
+      generalized_alpha_level.integrator_parameters);
   EXPECT_DOUBLE_EQ(
       contact_stage_candidate.stage_solution[*retained_velocity_entry],
       svmp::FE::Real{0.35});
@@ -9397,10 +9383,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
           previous_state_revision,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
-          svmp::FE::Real{0.075},
-          svmp::FE::Real{0.5},
-          contact_stage_candidate.stage_solution,
-          generalized_alpha_provenance));
+          generalized_alpha_level,
+          contact_stage_candidate.stage_solution));
   auto changed_stage_solution = contact_stage_candidate.stage_solution;
   ASSERT_FALSE(changed_stage_solution.empty());
   changed_stage_solution.back() += svmp::FE::Real{0.125};
@@ -9410,23 +9394,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
           previous_state_revision,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
-          svmp::FE::Real{0.075},
-          svmp::FE::Real{0.5},
-          changed_stage_solution,
-          generalized_alpha_provenance));
-  auto changed_generalized_alpha_provenance =
-      generalized_alpha_provenance;
-  changed_generalized_alpha_provenance.dt = svmp::FE::Real{0.10};
+          generalized_alpha_level,
+          changed_stage_solution));
+  auto changed_step_level = generalized_alpha_level;
+  changed_step_level.integrator_parameters.at(3).second =
+      svmp::FE::Real{0.10};
   EXPECT_NE(
       contact_stages.front().stage_state_revision,
       acceptedContactStageRevision(
           previous_state_revision,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
-          svmp::FE::Real{0.075},
-          svmp::FE::Real{0.5},
-          contact_stage_candidate.stage_solution,
-          changed_generalized_alpha_provenance));
+          changed_step_level,
+          contact_stage_candidate.stage_solution));
   const auto raw_endpoint_revision_before_accept =
       acceptance_order_history.u().valueRevision();
   acceptance_order_history.acceptStep(0.05);
@@ -9460,6 +9440,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(
       contact_stages.front().endpoint_state_revision,
       pre_maintenance_endpoint_state_revision);
+  // The stage's own stage time and fraction, with the parameters issued
+  // above.
+  auto bound_stage_level = generalized_alpha_level;
+  bound_stage_level.state_time =
+      contact_stages.front().stage_level.state_time;
+  bound_stage_level.stage_fraction =
+      contact_stages.front().stage_level.stage_fraction;
   EXPECT_EQ(
       contact_stages.front().stage_state_revision,
       acceptedContactStageRevision(
@@ -9467,10 +9454,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
           pre_maintenance_endpoint_state_revision,
           contact_stages.front()
               .geometry_revision.snapshot_revision_key,
-          contact_stages.front().stage_time,
-          contact_stages.front().stage_alpha_f,
-          contact_stage_candidate.stage_solution,
-          generalized_alpha_provenance));
+          bound_stage_level,
+          contact_stage_candidate.stage_solution));
   ASSERT_NO_THROW(
       assertAcceptedFreeSurfaceContactStageEndpointUnchanged(
           pre_maintenance_endpoint_state_revision,
@@ -9560,10 +9545,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
       endpoint_maintenance_stage_candidate.stage_solution,
       endpoint_solution);
   EXPECT_DOUBLE_EQ(
-      endpoint_maintenance_stages.front().stage_time,
+      endpoint_maintenance_stages.front().stage_level.state_time,
       svmp::FE::Real{0.10});
   EXPECT_DOUBLE_EQ(
-      endpoint_maintenance_stages.front().stage_alpha_f,
+      endpoint_maintenance_stages.front().stage_level.stage_fraction,
       svmp::FE::Real{1.0});
   EXPECT_NEAR(
       endpoint_maintenance_stages.front()
@@ -9609,10 +9594,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(
       history.front().contact_stage->endpoint_state_revision,
       history.front().pre_maintenance_endpoint_state_revision);
-  EXPECT_DOUBLE_EQ(history.front().contact_stage->stage_time,
+  EXPECT_DOUBLE_EQ(history.front().contact_stage->stage_level.state_time,
                    svmp::FE::Real{0.10});
-  EXPECT_DOUBLE_EQ(history.front().contact_stage->stage_alpha_f,
-                   svmp::FE::Real{1.0});
+  EXPECT_DOUBLE_EQ(
+      history.front().contact_stage->stage_level.stage_fraction,
+      svmp::FE::Real{1.0});
   EXPECT_EQ(history.front().contact_stage->geometry_revision
                 .snapshot_revision_key,
             endpoint_maintenance_stages.front()
@@ -9977,12 +9963,11 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
   EXPECT_EQ(bits(endpoint_stage.stage_solution[velocity_offset + 1u]), 0u);
 
   // First-order generalized-alpha stage of the step from 0.05 to 0.10.
-  const svmp::Physics::formulations::navier_stokes::free_surface::
-      FreeSurfaceFirstOrderGeneralizedAlphaProvenance provenance{
+  const svmp::FE::timestepping::utils::GeneralizedAlphaFirstOrderParams
+      provenance{
           .alpha_m = std::bit_cast<svmp::FE::Real>(0x3feaaaaaaaaaaaabu),
           .alpha_f = std::bit_cast<svmp::FE::Real>(0x3fe5555555555555u),
           .gamma = std::bit_cast<svmp::FE::Real>(0x3fe5555555555557u),
-          .dt = svmp::FE::Real{0.05},
       };
   auto factory = svmp::FE::backends::BackendFactory::create(
       svmp::FE::backends::BackendKind::FSILS);
@@ -10005,7 +9990,7 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       .attempt = 0u,
       .start = svmp::FE::Real{0.05},
       .end = svmp::FE::Real{0.10},
-      .dt = provenance.dt,
+      .dt = svmp::FE::Real{0.05},
   };
   DynamicContactOperatorStageCapture observation{
       .time_level = svmp::FE::timestepping::test::issuedParameterLevel(
@@ -10076,12 +10061,11 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
   // it.  The stage fraction is 1, as for the endpoint stage above, but the
   // captured level-set and velocity slices still replace the interpolation,
   // -0 included; the passive field keeps (1 - 1) * previous + 1 * endpoint.
-  const svmp::Physics::formulations::navier_stokes::free_surface::
-      FreeSurfaceFirstOrderGeneralizedAlphaProvenance unit_provenance{
+  const svmp::FE::timestepping::utils::GeneralizedAlphaFirstOrderParams
+      unit_provenance{
           .alpha_m = svmp::FE::Real{1.5},
           .alpha_f = svmp::FE::Real{1.0},
           .gamma = svmp::FE::Real{1.0},
-          .dt = svmp::FE::Real{0.05},
       };
   auto unit_observation = observation;
   unit_observation.time_level = svmp::FE::timestepping::test::issuedParameterLevel(
@@ -10106,12 +10090,14 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       &unit_observation);
   ASSERT_EQ(unit_stage.stages.size(), 1u);
   ASSERT_EQ(unit_stage.stage_solution.size(), size);
-  EXPECT_EQ(bits(unit_stage.stages.front().stage_time), 0x3fb999999999999au);
-  EXPECT_EQ(bits(unit_stage.stages.front().stage_alpha_f), 0x3ff0000000000000u);
-  ASSERT_TRUE(
-      unit_stage.stages.front().first_order_generalized_alpha.has_value());
-  EXPECT_EQ(*unit_stage.stages.front().first_order_generalized_alpha,
-            unit_provenance);
+  EXPECT_EQ(bits(unit_stage.stages.front().stage_level.state_time),
+            0x3fb999999999999au);
+  EXPECT_EQ(bits(unit_stage.stages.front().stage_level.stage_fraction),
+            0x3ff0000000000000u);
+  ASSERT_FALSE(
+      unit_stage.stages.front().stage_level.integrator_parameters.empty());
+  EXPECT_EQ(unit_stage.stages.front().stage_level.integrator_parameters,
+            unit_observation.time_level.integrator_parameters);
   // Every captured entry is the operator-stage bits.  They differ from the
   // stage-fraction-1 interpolation in every level-set entry (crossing 0.40
   // against 0.60) and in the first two velocity entries.
@@ -11019,17 +11005,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // dynamic wall without owned contact.
   const auto stage_at = [&](int marker, const Level& level) {
     fs::FreeSurfaceAcceptedContactStageState stage;
-    stage.stage_time = level.state_time;
-    stage.stage_alpha_f = level.stage_fraction;
-    if (!level.integrator_parameters.empty()) {
-      const auto& p = level.integrator_parameters;
-      stage.first_order_generalized_alpha =
-          fs::FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-              .alpha_m = p.at(0).second,
-              .alpha_f = p.at(1).second,
-              .gamma = p.at(2).second,
-              .dt = p.at(3).second};
-    }
+    stage.stage_level = level;
     stage.previous_state_revision = 11u;
     stage.endpoint_state_revision = 12u;
     stage.stage_state_revision = 13u;

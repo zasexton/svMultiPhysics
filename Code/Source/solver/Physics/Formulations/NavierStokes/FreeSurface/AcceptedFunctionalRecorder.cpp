@@ -34,6 +34,7 @@
 #include "FE/Systems/FunctionalForms.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 #include "FE/Systems/SystemState.h"
+#include "FE/TimeStepping/StepIntegration.h"
 
 #include <algorithm>
 #include <array>

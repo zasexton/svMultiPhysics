@@ -2717,8 +2717,6 @@ void requireCollectivePhasePreparation(
 // observables (FE/Interfaces/ContactLineStageObservables.h), the accepted
 // wall-contact cells (FE/LevelSet/Maintenance/LevelSetWallAwareMaintenance.h)
 // and the step participant (FE/LevelSet/LevelSetContactStageParticipant.h).
-using svmp::Physics::formulations::navier_stokes::free_surface::firstOrderGeneralizedAlphaContactProvenanceValid;
-using svmp::Physics::formulations::navier_stokes::free_surface::contactStageRealValuesMatch;
 using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageFieldSlice;
 using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageState;
 using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageCapture;
@@ -3134,10 +3132,7 @@ svmp::FE::level_set::LevelSetMaintenanceHost levelSetMaintenanceHost(
 struct LevelSetWallAwareMaintenanceContext {
   std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
       local_constraints{};
-  svmp::FE::Real stage_time{0.0};
-  svmp::FE::Real stage_alpha_f{1.0};
-  std::optional<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceFirstOrderGeneralizedAlphaProvenance>
-      first_order_generalized_alpha{};
+  svmp::FE::systems::OperatorStageMeasurementMetadata stage_level{};
   std::uint64_t previous_state_revision{0u};
   std::uint64_t endpoint_state_revision{0u};
   std::uint64_t stage_state_revision{0u};
@@ -3303,44 +3298,18 @@ resolveLevelSetWallAwareMaintenanceContext(
           stage_by_interface.find(declaration.interface_marker);
       const auto* accepted_dynamic_stage =
           stage_it != stage_by_interface.end() ? stage_it->second : nullptr;
-      const auto expected_stage_time =
-          endpoint_time -
-          (svmp::FE::Real{1.0} -
-           (accepted_dynamic_stage != nullptr
-                ? accepted_dynamic_stage->stage_alpha_f
-                : svmp::FE::Real{0.0})) *
-              static_cast<svmp::FE::Real>(history.dt());
-      const auto stage_time_tolerance =
-          svmp::FE::Real{256.0} *
-          std::numeric_limits<svmp::FE::Real>::epsilon() *
-          std::max(
-              {svmp::FE::Real{1.0},
-               std::abs(expected_stage_time),
-               accepted_dynamic_stage != nullptr
-                   ? std::abs(accepted_dynamic_stage->stage_time)
-                   : svmp::FE::Real{0.0}});
-      const bool local_temporal_provenance_valid =
-          accepted_dynamic_stage != nullptr &&
-          (!accepted_dynamic_stage->first_order_generalized_alpha.has_value()
-               ? accepted_dynamic_stage->stage_alpha_f ==
-                     svmp::FE::Real{1.0}
-               : firstOrderGeneralizedAlphaContactProvenanceValid(
-                     *accepted_dynamic_stage
-                          ->first_order_generalized_alpha) &&
-                     contactStageRealValuesMatch(
-                         accepted_dynamic_stage->stage_alpha_f,
-                         accepted_dynamic_stage
-                             ->first_order_generalized_alpha->alpha_f) &&
-                     contactStageRealValuesMatch(
-                         static_cast<svmp::FE::Real>(history.dt()),
-                         accepted_dynamic_stage
-                             ->first_order_generalized_alpha->dt));
+      // The stage's time level against the step it was accepted on: complete,
+      // its parameter shape, its stage time end - (1 - theta) dt within 256
+      // machine epsilons of scale, and its parameters' agreement with theta
+      // and the step.
       const bool local_stage_valid =
           accepted_dynamic_stage != nullptr &&
-          std::isfinite(accepted_dynamic_stage->stage_time) &&
-          std::isfinite(accepted_dynamic_stage->stage_alpha_f) &&
-          accepted_dynamic_stage->stage_alpha_f > svmp::FE::Real{0.0} &&
-          accepted_dynamic_stage->stage_alpha_f <= svmp::FE::Real{1.0} &&
+          svmp::FE::timestepping::checkRecordedTimeLevel(
+              accepted_dynamic_stage->stage_level,
+              endpoint_time,
+              static_cast<svmp::FE::Real>(history.dt()),
+              svmp::FE::Real{256.0})
+              .all() &&
           accepted_dynamic_stage->previous_state_revision != 0u &&
           accepted_dynamic_stage->endpoint_state_revision != 0u &&
           accepted_dynamic_stage->stage_state_revision != 0u &&
@@ -3349,10 +3318,7 @@ resolveLevelSetWallAwareMaintenanceContext(
               declaration.interface_marker &&
           accepted_dynamic_stage->state.snapshot_revision_key ==
               accepted_dynamic_stage->geometry_revision
-                  .snapshot_revision_key &&
-          local_temporal_provenance_valid &&
-          std::abs(accepted_dynamic_stage->stage_time -
-                   expected_stage_time) <= stage_time_tolerance;
+                  .snapshot_revision_key;
       if (globalMinDouble(local_stage_valid ? 1.0 : 0.0, comm) != 1.0) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected incomplete, stale, or time-inconsistent accepted dynamic contact provenance for interface marker " +
@@ -3367,55 +3333,43 @@ resolveLevelSetWallAwareMaintenanceContext(
       const auto [minimum_endpoint_revision, maximum_endpoint_revision] =
           globalMinMaxUint64(
               accepted_dynamic_stage->endpoint_state_revision, comm);
+      const auto& stage_level = accepted_dynamic_stage->stage_level;
       const auto minimum_stage_time = globalMinDouble(
-          static_cast<double>(accepted_dynamic_stage->stage_time), comm);
+          static_cast<double>(stage_level.state_time), comm);
       const auto maximum_stage_time = globalMaxDouble(
-          static_cast<double>(accepted_dynamic_stage->stage_time), comm);
-      const auto minimum_stage_alpha = globalMinDouble(
-          static_cast<double>(accepted_dynamic_stage->stage_alpha_f), comm);
-      const auto maximum_stage_alpha = globalMaxDouble(
-          static_cast<double>(accepted_dynamic_stage->stage_alpha_f), comm);
-      const auto [minimum_generalized_alpha_present,
-                  maximum_generalized_alpha_present] =
+          static_cast<double>(stage_level.state_time), comm);
+      const auto minimum_stage_fraction = globalMinDouble(
+          static_cast<double>(stage_level.stage_fraction), comm);
+      const auto maximum_stage_fraction = globalMaxDouble(
+          static_cast<double>(stage_level.stage_fraction), comm);
+      const auto [minimum_parameter_count, maximum_parameter_count] =
           globalMinMaxUint64(
-              accepted_dynamic_stage->first_order_generalized_alpha.has_value()
-                  ? 1u
-                  : 0u,
+              static_cast<std::uint64_t>(
+                  stage_level.integrator_parameters.size()),
               comm);
       if (minimum_stage_revision != maximum_stage_revision ||
           minimum_previous_revision != maximum_previous_revision ||
           minimum_endpoint_revision != maximum_endpoint_revision ||
           minimum_stage_time != maximum_stage_time ||
-          minimum_stage_alpha != maximum_stage_alpha ||
-          minimum_generalized_alpha_present !=
-              maximum_generalized_alpha_present) {
+          minimum_stage_fraction != maximum_stage_fraction ||
+          minimum_parameter_count != maximum_parameter_count) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Wall-aware level-set maintenance received different accepted dynamic stages across ranks for interface marker " +
             std::to_string(declaration.interface_marker) + ".");
       }
-      if (maximum_generalized_alpha_present != 0u) {
-        const auto& provenance =
-            *accepted_dynamic_stage->first_order_generalized_alpha;
-        const std::array<double, 4> local_parameters{{
-            static_cast<double>(provenance.alpha_m),
-            static_cast<double>(provenance.alpha_f),
-            static_cast<double>(provenance.gamma),
-            static_cast<double>(provenance.dt),
-        }};
-        for (const auto parameter : local_parameters) {
-          if (globalMinDouble(parameter, comm) !=
-              globalMaxDouble(parameter, comm)) {
-            throw std::runtime_error(
-                "[svMultiPhysics::Application] Wall-aware level-set maintenance received different generalized-alpha contact-stage parameters across ranks for interface marker " +
-                std::to_string(declaration.interface_marker) + ".");
-          }
+      // Every rank holds the same number of integrator parameters, so each
+      // value is agreed in list order with the same collectives on every
+      // rank.
+      for (const auto& parameter : stage_level.integrator_parameters) {
+        const auto value = static_cast<double>(parameter.second);
+        if (globalMinDouble(value, comm) != globalMaxDouble(value, comm)) {
+          throw std::runtime_error(
+              "[svMultiPhysics::Application] Wall-aware level-set maintenance received different generalized-alpha contact-stage parameters across ranks for interface marker " +
+              std::to_string(declaration.interface_marker) + ".");
         }
       }
       if (!dynamic_stage_initialized) {
-        resolved.stage_time = accepted_dynamic_stage->stage_time;
-        resolved.stage_alpha_f = accepted_dynamic_stage->stage_alpha_f;
-        resolved.first_order_generalized_alpha =
-            accepted_dynamic_stage->first_order_generalized_alpha;
+        resolved.stage_level = stage_level;
         resolved.previous_state_revision =
             accepted_dynamic_stage->previous_state_revision;
         resolved.endpoint_state_revision =
@@ -3424,12 +3378,14 @@ resolveLevelSetWallAwareMaintenanceContext(
             accepted_dynamic_stage->stage_state_revision;
         dynamic_stage_initialized = true;
       } else {
+        // One stage: the same stage time, stage fraction and integrator
+        // parameters (names and values in list order), whatever the attempt.
         const bool local_same_stage_provenance =
-            resolved.stage_time == accepted_dynamic_stage->stage_time &&
-            resolved.stage_alpha_f ==
-                accepted_dynamic_stage->stage_alpha_f &&
-            resolved.first_order_generalized_alpha ==
-                accepted_dynamic_stage->first_order_generalized_alpha &&
+            resolved.stage_level.state_time == stage_level.state_time &&
+            resolved.stage_level.stage_fraction ==
+                stage_level.stage_fraction &&
+            resolved.stage_level.integrator_parameters ==
+                stage_level.integrator_parameters &&
             resolved.previous_state_revision ==
                 accepted_dynamic_stage->previous_state_revision &&
             resolved.endpoint_state_revision ==

@@ -22,6 +22,7 @@
 #include "FE/Core/Types.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/Systems/OperatorRegistry.h"
+#include "FE/Systems/OperatorStageMetadata.h"
 
 #include <array>
 #include <cstdint>
@@ -158,28 +159,12 @@ struct FreeSurfaceDiscreteFunctionalDeclaration {
     std::string owner_component{};
 };
 
-/**
- * Authentic first-order generalized-alpha parameters retained with an
- * accepted contact stage.  This is optional only for endpoint stages.  The
- * supported TimeLoop rho-infinity family has alpha_f == gamma in [0.5, 1]
- * and alpha_m == 2*alpha_f - 0.5 in [0.5, 1.5].
- */
-struct FreeSurfaceFirstOrderGeneralizedAlphaProvenance {
-    FE::Real alpha_m{1.0};
-    FE::Real alpha_f{1.0};
-    FE::Real gamma{1.0};
-    FE::Real dt{0.0};
-
-    [[nodiscard]] friend bool operator==(
-        const FreeSurfaceFirstOrderGeneralizedAlphaProvenance&,
-        const FreeSurfaceFirstOrderGeneralizedAlphaProvenance&) = default;
-};
-
 struct FreeSurfaceAcceptedContactStageState {
-    FE::Real stage_time{0.0};
-    FE::Real stage_alpha_f{1.0};
-    std::optional<FreeSurfaceFirstOrderGeneralizedAlphaProvenance>
-        first_order_generalized_alpha{};
+    // The time level of the stage: the level the integrator issued for the
+    // accepted attempt, or FE::timestepping::endpointTimeLevel(t) for a state
+    // that no attempt produced (an initial or steady state).  The record
+    // keeps its stage time, stage fraction and integrator parameters.
+    FE::systems::OperatorStageMeasurementMetadata stage_level{};
     // Communicator-consistent fingerprints of FE-ordered algebraic content.
     std::uint64_t previous_state_revision{0};
     std::uint64_t endpoint_state_revision{0};

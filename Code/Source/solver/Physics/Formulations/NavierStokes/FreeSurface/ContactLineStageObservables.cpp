@@ -20,6 +20,7 @@
 #include "FE/Systems/FunctionalForms.h"
 #include "FE/Systems/SnapshotFieldAccess.h"
 #include "FE/Systems/SystemState.h"
+#include "FE/TimeStepping/StepIntegration.h"
 
 #include <algorithm>
 #include <cmath>
@@ -109,7 +110,7 @@ void applyDeclaredStageWallSlipDissipation(
   }
   svmp::FE::systems::SystemStateView view;
   view.u = stage_solution;
-  view.time = stage.stage_time;
+  view.time = stage.stage_level.state_time;
   view.dt = step_length;
   const auto values =
       svmp::FE::systems::evaluateFunctionalForms(system, forms, view, comm);
@@ -131,39 +132,14 @@ void applyDeclaredStageWallSlipDissipation(
       state.line_friction_dissipation + state.wall_slip_dissipation;
 }
 
-/**
- * The parameters of @p level in the flat record of an accepted contact
- * stage, which holds the four values the integrator issues in its list order
- * (temporary: the record takes the level itself next).  Filled by position;
- * no entry is read by name.
- */
-std::optional<FreeSurfaceFirstOrderGeneralizedAlphaProvenance> flatStageParameters(
-    const svmp::FE::systems::OperatorStageMeasurementMetadata& level)
-{
-  const auto& parameters = level.integrator_parameters;
-  if (parameters.empty()) {
-    return std::nullopt;
-  }
-  if (parameters.size() != 4u) {
-    throw std::invalid_argument(
-        "Accepted contact-stage parameters do not fill the stage record.");
-  }
-  return FreeSurfaceFirstOrderGeneralizedAlphaProvenance{
-      parameters[0].second, parameters[1].second, parameters[2].second,
-      parameters[3].second};
-}
-
 } // namespace
 
 std::uint64_t acceptedContactStageRevision(
     std::uint64_t previous_state_revision,
     std::uint64_t endpoint_state_revision,
     std::uint64_t snapshot_revision,
-    svmp::FE::Real stage_time,
-    svmp::FE::Real stage_alpha_f,
-    std::span<const svmp::FE::Real> stage_solution,
-    const std::optional<FreeSurfaceFirstOrderGeneralizedAlphaProvenance>&
-        first_order_generalized_alpha)
+    const svmp::FE::systems::OperatorStageMeasurementMetadata& stage_level,
+    std::span<const svmp::FE::Real> stage_solution)
 {
   constexpr std::uint64_t offset = 1469598103934665603ull;
   constexpr std::uint64_t prime = 1099511628211ull;
@@ -184,14 +160,12 @@ std::uint64_t acceptedContactStageRevision(
   mix(previous_state_revision);
   mix(endpoint_state_revision);
   mix(snapshot_revision);
-  mix(real_bits(stage_time));
-  mix(real_bits(stage_alpha_f));
-  mix(first_order_generalized_alpha.has_value() ? 1u : 0u);
-  if (first_order_generalized_alpha.has_value()) {
-    mix(real_bits(first_order_generalized_alpha->alpha_m));
-    mix(real_bits(first_order_generalized_alpha->alpha_f));
-    mix(real_bits(first_order_generalized_alpha->gamma));
-    mix(real_bits(first_order_generalized_alpha->dt));
+  mix(real_bits(stage_level.state_time));
+  mix(real_bits(stage_level.stage_fraction));
+  const auto& parameters = stage_level.integrator_parameters;
+  mix(parameters.empty() ? 0u : 1u);
+  for (const auto& parameter : parameters) {
+    mix(real_bits(parameter.second));
   }
   mix(static_cast<std::uint64_t>(stage_solution.size()));
   for (const auto value : stage_solution) {
@@ -451,24 +425,17 @@ evaluateAcceptedFreeSurfaceContactStages(
     std::exception_ptr local_completion_failure;
     try {
       finalizeFreeSurfaceDynamicContactState(state);
-      // Until the stage holds its level, its flat members are copies of the
-      // level's stage time, stage fraction and parameters.
-      const auto flat_parameters = flatStageParameters(stage_level);
       stages.push_back(
           FreeSurfaceAcceptedContactStageState{
-              .stage_time = stage_time,
-              .stage_alpha_f = stage_level.stage_fraction,
-              .first_order_generalized_alpha = flat_parameters,
+              .stage_level = stage_level,
               .previous_state_revision = previous_state_revision,
               .endpoint_state_revision = endpoint_state_revision,
               .stage_state_revision = acceptedContactStageRevision(
                   previous_state_revision,
                   endpoint_state_revision,
                   snapshot_revision,
-                  stage_time,
-                  stage_level.stage_fraction,
-                  stage_solution,
-                  flat_parameters),
+                  stage_level,
+                  stage_solution),
               .geometry_revision = snapshot.revision(),
               .state = std::move(state),
           });
@@ -525,10 +492,8 @@ void bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
         stage.previous_state_revision,
         endpoint_state_revision,
         stage.geometry_revision.snapshot_revision_key,
-        stage.stage_time,
-        stage.stage_alpha_f,
-        stage_solution,
-        stage.first_order_generalized_alpha);
+        stage.stage_level,
+        stage_solution);
     const auto [minimum_stage_revision, maximum_stage_revision] =
         collectiveMinMaxUint64(bound_stage_revision, comm);
     if (minimum_stage_revision != maximum_stage_revision) {

@@ -32,11 +32,8 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 #include "FE/Systems/SystemCollectives.h"
-#include "FE/Systems/SummationRounding.h"
-#include "FE/TimeStepping/StepIntegration.h"
 
 #include <cstdint>
-#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -52,37 +49,17 @@ class FESystem;
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
-/// True for the exact first-order generalized-alpha parameter family of the
-/// time loop on constant or nonuniform steps, with finite,
-/// admissible values: the time loop's family test on the record's four
-/// values, in member order.
-[[nodiscard]] inline bool firstOrderGeneralizedAlphaContactProvenanceValid(
-    const FreeSurfaceFirstOrderGeneralizedAlphaProvenance&
-        provenance) noexcept
-{
-  const auto& [m, f, gamma, dt] = provenance;
-  return FE::timestepping::generalizedAlphaFirstOrderFamilyContains(m, f, gamma, dt);
-}
-
-/// Equality of two stage reals within 512 ulp of their scale.
-[[nodiscard]] inline bool contactStageRealValuesMatch(FE::Real left, FE::Real right) noexcept
-{
-  return FE::systems::finiteValuesAgree(left, right, FE::Real{512.0});
-}
-
 /// The composite revision of an accepted contact stage: the previous and
-/// endpoint state revisions, the snapshot revision, the stage time and
-/// alpha_f, the generalized-alpha provenance and the stage solution.
+/// endpoint state revisions, the snapshot revision, the stage time and stage
+/// fraction of the stage's time level @p stage_level, a word for whether the
+/// level has integrator parameters, each parameter value in list order, and
+/// the stage solution; every real with -0 written as +0.
 [[nodiscard]] std::uint64_t acceptedContactStageRevision(
     std::uint64_t previous_state_revision,
     std::uint64_t endpoint_state_revision,
     std::uint64_t snapshot_revision,
-    FE::Real stage_time,
-    FE::Real stage_alpha_f,
-    std::span<const FE::Real> stage_solution,
-    const std::optional<
-        FreeSurfaceFirstOrderGeneralizedAlphaProvenance>&
-        first_order_generalized_alpha = std::nullopt);
+    const FE::systems::OperatorStageMeasurementMetadata& stage_level,
+    std::span<const FE::Real> stage_solution);
 
 /// The accepted contact stages of the @p declarations with a dynamic contact
 /// law, on the current authoritative geometry snapshots of @p system at
