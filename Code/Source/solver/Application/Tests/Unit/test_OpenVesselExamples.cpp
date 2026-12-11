@@ -1731,7 +1731,8 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
 }
 
 enum class ContinuationCheck { None, Scalars, Schedule, Legacy, Auxiliary, DecimalClock, ScalarGap, StepBudget,
-                               RebasedClock, RewoundScalarGap, OrdinaryPhaseClock, DisabledLegacyNoOp };
+                               RebasedClock, RewoundScalarGap, OrdinaryPhaseClock, DisabledLegacyNoOp,
+                               IntegratorIdentity, OrdinaryPhaseIntegrator };
 
 struct ContinuationDeck {
   double dt{1./1024}, min_dt{}, max_dt{};
@@ -1739,6 +1740,9 @@ struct ContinuationDeck {
   bool scalars{true}, adaptive{}, rcr{}, resolve{}, ordinary_phase{};
   double increase_factor{2.};
   int max_steps_multiplier{8};
+  // The deck's time integrator and spectral radius when set.
+  std::string scheme{};
+  std::optional<double> spectral_radius{};
 };
 
 void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& options)
@@ -1762,6 +1766,8 @@ void editContinuationDeck(tinyxml2::XMLDocument& xml, const ContinuationDeck& op
   set(general, "Adaptive_time_loop_increase_factor", options.increase_factor);
   set(general, "Adaptive_time_loop_max_steps_multiplier", options.max_steps_multiplier);
   set(general, "Adaptive_time_loop_target_newton_iterations", 100);
+  if (!options.scheme.empty()) set(general, "Transient_time_integration_scheme", options.scheme.c_str());
+  if (options.spectral_radius) set(general, "Spectral_radius_of_infinite_time_step", *options.spectral_radius);
   auto* fluid = deck->FirstChildElement("Add_equation");
   set(fluid, "Force_x", 0.);
   set(fluid->FirstChildElement("Add_BC"), "External_pressure", 0.);
@@ -1856,6 +1862,50 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     sync();
   };
   ContinuationDeck fixed;
+  if (test == ContinuationCheck::IntegratorIdentity) {
+    // A checkpoint resumes only under the integrator that wrote it: the scheme word and, for the integrator whose
+    // restart identity holds it, the spectral radius.
+    const auto resumed = [&](const std::string& folder, const ContinuationDeck& deck) -> std::string {
+      try {
+        run(2, true, folder, "state", &deck);
+      } catch (const std::invalid_argument& error) {
+        return error.what();
+      }
+      return "resumed";
+    };
+    const std::string refused = "Carried material checkpoint has a different time scheme or density";
+    for (const std::string written : {"GeneralizedAlpha", "BackwardEuler"}) {
+      SCOPED_TRACE(written);
+      const std::string folder = "identity_" + written;
+      fixed.scheme = written;
+      fixed.spectral_radius = .5;
+      run(1, false, folder, "state", &fixed);
+      auto other = fixed;
+      other.scheme = written == "GeneralizedAlpha" ? "BackwardEuler" : "GeneralizedAlpha";
+      EXPECT_EQ(resumed(folder, other), refused);
+      auto radius = fixed;
+      radius.spectral_radius = .25;
+      EXPECT_EQ(resumed(folder, radius), written == "GeneralizedAlpha" ? refused : "resumed");
+    }
+    return;
+  }
+  if (test == ContinuationCheck::OrdinaryPhaseIntegrator) {
+    // The conservative-phase split transport runs only under an integrator whose endpoint is its stage and whose
+    // rate is the one-step difference of accepted endpoints; any other is refused before the time loop.
+    fixed.ordinary_phase = true;
+    fixed.scheme = "GeneralizedAlpha";
+    try {
+      run(1, false, "phase_integrator", "unused", &fixed);
+      ADD_FAILURE() << "the conservative-phase transport ran under generalized-alpha";
+    } catch (const std::runtime_error& error) {
+      EXPECT_STREQ(error.what(),
+                   "[svMultiPhysics::Application] Conservative phase split transport currently supports only "
+                   "temporal-order-one Backward Euler; generalized-alpha, DG, BDF, and other time schemes fail closed "
+                   "before TimeLoop.");
+    }
+    sync();
+    return;
+  }
   if (test == ContinuationCheck::DisabledLegacyNoOp) {
     const fs::path directory = "disabled_v5";
     const auto prefix = directory / "state";
@@ -2230,7 +2280,9 @@ void checkCarriedFreeSurfaceOutput(std::string_view scheme, bool redistance, boo
 <VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian"><UnstructuredGrid>
 <Piece NumberOfPoints="5" NumberOfCells="4">
 <PointData><DataArray type="Float64" Name="phi" format="ascii">)xml"
-      << (continuation == ContinuationCheck::OrdinaryPhaseClock ? "-.25 -.25 .25 .25 -.25" : ".25 .25 .25 .25 -.25")
+      << (continuation == ContinuationCheck::OrdinaryPhaseClock ||
+          continuation == ContinuationCheck::OrdinaryPhaseIntegrator ? "-.25 -.25 .25 .25 -.25"
+                                                                     : ".25 .25 .25 .25 -.25")
       << R"xml(</DataArray></PointData>
 <Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">0 0 0 1 0 0 0 1 0 1 1 0 .5 .5 0</DataArray></Points>
 <Cells><DataArray type="Int32" Name="connectivity" format="ascii">0 1 4 1 3 4 3 2 4 2 0 4</DataArray>
@@ -2513,6 +2565,16 @@ TEST(OpenVesselExamples, OrdinaryConservativePhasePublishesItsClippedAdaptiveInt
 TEST(OpenVesselExamples, DisabledLegacyScalarNoOpLeavesAnUnreadableHistoryAlone)
 {
   checkCarriedFreeSurfaceOutput("BackwardEuler", false, true, true, ContinuationCheck::DisabledLegacyNoOp);
+}
+
+TEST(OpenVesselExamples, OrdinaryConservativePhaseRefusesAnIntegratorWithoutEndpointWork)
+{
+  checkCarriedFreeSurfaceOutput("BackwardEuler", false, true, true, ContinuationCheck::OrdinaryPhaseIntegrator);
+}
+
+TEST(OpenVesselExamples, MaterialCheckpointResumesOnlyUnderItsRecordedIntegrator)
+{
+  checkCarriedFreeSurfaceOutput("GeneralizedAlpha", false, true, true, ContinuationCheck::IntegratorIdentity);
 }
 
 TEST(OpenVesselExamples, CarriedRestartReopensAnAbsoluteTerminalEpochAfterDecimalRebase)

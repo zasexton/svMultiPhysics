@@ -18359,6 +18359,138 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   result.geometry_transaction.reset();
 }
 
+// The conservative-phase transport binds one candidate stage: the exact
+// endpoint stage of a temporal-order-one integrator eligible for endpoint
+// work, issued for the history's next step.  The snapshot copies its words bit
+// for bit; every other stage is refused with one text, whichever word differs.
+TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
+       CandidateStageSnapshotTakesOnlyAnExactOrderOneEndpointWorkStage)
+{
+  namespace ts = svmp::FE::timestepping;
+  using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
+  const auto comm = activeFESystemCommunicator(*sim_.fe_system);
+  const auto bindings = captureConservativePhaseFixedGraphBindings(
+      *sim_.fe_system, requests_, comm);
+  const auto stamp =
+      svmp::FE::systems::record_support::captureOperatorStageGeometry(
+          sim_.fe_system->meshAccess());
+  const int step = history().stepIndex() + 1;
+  const auto attempt = energy_golden::historyAttempt(history(), step, 0);
+  const auto observed = [&](ts::SchemeKind scheme, Level level) {
+    return ts::test::issuedObservation(scheme, std::move(level), {},
+                                       &history().u(), &history().uDot(),
+                                       stamp);
+  };
+  const auto endpoint = [&](ts::SchemeKind scheme,
+                            const ts::test::IssuedAttempt& issued) {
+    return observed(scheme, ts::test::issuedEndpointLevel(scheme, issued));
+  };
+  const auto snapshot = [&](const ts::CandidateStageObservation& observation) {
+    return buildConservativePhaseCandidateStageSnapshot(
+        sim_, history(), requests_, bindings, observation, comm);
+  };
+  const auto bits = [](double value) {
+    return std::bit_cast<std::uint64_t>(value);
+  };
+
+  const auto accepted =
+      snapshot(endpoint(ts::SchemeKind::BackwardEuler, attempt));
+  EXPECT_EQ(accepted.temporal_order, 1);
+  EXPECT_EQ(accepted.prospective_step, static_cast<std::uint64_t>(step));
+  EXPECT_EQ(accepted.attempt, 1u);
+  EXPECT_EQ(bits(accepted.step_start_time), bits(history().time()));
+  EXPECT_EQ(bits(accepted.step_end_time), bits(history().attemptEndTime()));
+  EXPECT_EQ(bits(accepted.q_input_time), bits(history().time()));
+  EXPECT_EQ(bits(accepted.velocity_state_time),
+            bits(history().attemptEndTime()));
+  EXPECT_EQ(bits(accepted.time_step), bits(history().dt()));
+  auto retry = attempt;
+  retry.attempt = 2u;
+  EXPECT_EQ(snapshot(endpoint(ts::SchemeKind::BackwardEuler, retry)).attempt,
+            3u);
+
+  const std::string refusal =
+      "[svMultiPhysics::Application] Conservative phase transport requires "
+      "one exact temporal-order-one Backward Euler endpoint-stage observation "
+      "on every active FE rank.";
+  const auto refused = [&](const char* name,
+                           const ts::CandidateStageObservation& observation) {
+    SCOPED_TRACE(name);
+    try {
+      (void)snapshot(observation);
+      ADD_FAILURE() << "the stage was accepted";
+    } catch (const std::runtime_error& error) {
+      EXPECT_EQ(std::string(error.what()), refusal);
+    }
+  };
+  const auto parameters =
+      ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+  refused("an observed endpoint stage without endpoint work (DG0)",
+          endpoint(ts::SchemeKind::DG0, attempt));
+  refused("a captured stage",
+          observed(ts::SchemeKind::GeneralizedAlpha,
+                   ts::test::issuedParameterLevel(parameters, attempt)));
+  {
+    auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+                                               attempt);
+    const auto captured = ts::test::issuedParameterLevel(parameters, attempt);
+    level.integrator_parameters = captured.integrator_parameters;
+    level.generalized_alpha = captured.generalized_alpha;
+    refused("an endpoint stage with integrator parameters",
+            observed(ts::SchemeKind::BackwardEuler, std::move(level)));
+  }
+  {
+    const auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+    refused("temporal order two",
+            observed(ts::SchemeKind::BackwardEuler,
+                     ts::endpointTimeLevel(
+                         ts::operatorStageCapabilities(options),
+                         ts::operatorStageRecordName(options), 2,
+                         attempt.step, attempt.attempt, attempt.start,
+                         attempt.end, attempt.dt)));
+  }
+  refused("a step after the next",
+          endpoint(ts::SchemeKind::BackwardEuler,
+                   energy_golden::historyAttempt(history(), step + 1, 0)));
+  refused("the largest attempt index",
+          endpoint(ts::SchemeKind::BackwardEuler,
+                   energy_golden::historyAttempt(
+                       history(), step, std::numeric_limits<int>::max())));
+  refused("a negative attempt index",
+          endpoint(ts::SchemeKind::BackwardEuler,
+                   energy_golden::historyAttempt(history(), step, -1)));
+  const double up = std::numeric_limits<double>::infinity();
+  for (const auto& [name, word] :
+       std::vector<std::pair<const char*, svmp::FE::Real Level::*>>{
+           {"a start one ulp late", &Level::step_start_time},
+           {"an end one ulp late", &Level::step_end_time},
+           {"a state time one ulp late", &Level::state_time},
+           {"a rate time one ulp late", &Level::rate_time},
+           {"a step one ulp long", &Level::dt}}) {
+    auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+                                               attempt);
+    level.*word = std::nextafter(level.*word, up);
+    refused(name, observed(ts::SchemeKind::BackwardEuler, std::move(level)));
+  }
+  {
+    auto observation = endpoint(ts::SchemeKind::BackwardEuler, attempt);
+    observation.mesh_revision.reset();
+    observation.time_level.expected_stage_geometry.reset();
+    refused("no mesh stamp", observation);
+  }
+  {
+    auto observation = endpoint(ts::SchemeKind::BackwardEuler, attempt);
+    ++observation.mesh_revision->geometry_revision;
+    ++observation.time_level.expected_stage_geometry->geometry_revision;
+    refused("a stale mesh stamp", observation);
+  }
+  {
+    auto observation = endpoint(ts::SchemeKind::BackwardEuler, attempt);
+    observation.state_vector = nullptr;
+    refused("no stage state", observation);
+  }
+}
+
 class ApplicationDriverConservativePhaseSquareTest
     : public ApplicationDriverConservativePhaseCandidatesTest {
   std::shared_ptr<svmp::Mesh> makePhaseMesh() override
