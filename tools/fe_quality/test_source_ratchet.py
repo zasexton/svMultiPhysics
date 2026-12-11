@@ -129,16 +129,69 @@ class SourceRatchetTest(unittest.TestCase):
         self.assertEqual(self.run_ratchet(), 1)
         self.assertEqual(self.rose_lines(), ['ROSE folders/Physics/Formulations/Model: new subfolder Part'])
 
-    def test_top_level_lines_are_reported_not_ratcheted(self):
+    def lift_lines(self, name, lines):
+        """The hand edit that lifts the line baseline of a file directly in the folder."""
+        recorded = json.loads(self.baseline.read_text())
+        recorded['folders']['Physics/Formulations/Model']['top_level_lines'][name] = lines
+        self.baseline.write_text(json.dumps(recorded, indent=2, sort_keys=True) + '\n')
+
+    def test_top_level_line_growth_fails_and_record_refuses_it(self):
         self.append('Physics/Formulations/Model/Model.cpp', 'double a = 0.0;\ndouble b = 0.0;\n')
-        self.append('Physics/Formulations/Model/Part/Part.cpp', 'int c = 0;\n')
-        self.assertEqual(self.run_ratchet(), 0)
-        out = self.out.getvalue()
-        self.assertIn('lines folders/Physics/Formulations/Model/Model.cpp: 3 lines (recorded 1, +2) '
-                      '(reported, not ratcheted)', out)
-        self.assertNotIn('Part.cpp', out)
+        self.append('Physics/Formulations/Model/Part/Part.cpp', 'int c = 0;\n')  # below a subfolder: not ratcheted
+        before = self.baseline.read_text()
+        self.assertEqual(self.run_ratchet(), 1)
+        self.assertEqual(self.rose_lines(),
+                         ['ROSE folders/Physics/Formulations/Model/Model.cpp: 3 lines (recorded 1, +2)'])
+        err, out = self.err.getvalue(), self.out.getvalue()
+        self.assertIn('a file directly in a listed folder grew; it may grow only by forms or data', err)
+        self.assertIn(f"raise the file's top_level_lines entry in {self.baseline} to its new count in the same "
+                      'commit as the growth, and itemize every added line as a form or data in the commit body', err)
+        self.assertNotIn('Part.cpp', err + out)
         self.assertNotIn('fell', out)
-        self.assertIn('files directly in it: 2, 4 lines', out)
+        self.assertIn('files directly in it: 2, 4 lines\n  Model.cpp: 3 lines\n  Model.h: 1 lines\n', out)
+        self.assertEqual(self.run_ratchet('--record'), 1)
+        self.assertEqual(self.baseline.read_text(), before)
+
+    def test_top_level_line_fall_passes_and_record_lowers_it(self):
+        self.write('Physics/Formulations/Model/Model.cpp', '')
+        self.assertEqual(self.run_ratchet(), 0)
+        self.assertIn('fell folders/Physics/Formulations/Model/Model.cpp: 0 lines (recorded 1, -1)\n'
+                      'counts fell; lower the baseline with --record', self.out.getvalue())
+        self.assertEqual(self.run_ratchet('--record'), 0)
+        folder = json.loads(self.baseline.read_text())['folders']['Physics/Formulations/Model']
+        self.assertEqual(folder['top_level_lines'], {'Model.cpp': 0, 'Model.h': 1})
+        self.write('Physics/Formulations/Model/Model.cpp', 'double pressure = 1.0;\n')  # the count before the fall
+        self.assertEqual(self.run_ratchet(), 1)
+        self.assertEqual(self.rose_lines(),
+                         ['ROSE folders/Physics/Formulations/Model/Model.cpp: 1 lines (recorded 0, +1)'])
+
+    def test_hand_lifted_line_baseline_passes(self):
+        self.append('Physics/Formulations/Model/Model.cpp', 'double a = 0.0;\ndouble b = 0.0;\n')
+        self.assertEqual(self.run_ratchet(), 1)
+        self.lift_lines('Model.cpp', 3)
+        self.assertEqual(self.run_ratchet(), 0)
+        self.assertEqual(self.err.getvalue(), '')
+        self.assertNotIn('fell', self.out.getvalue())
+        # A lift above the count is a fall, which --record lowers to the count.
+        self.lift_lines('Model.cpp', 5)
+        self.assertEqual(self.run_ratchet(), 0)
+        self.assertIn('fell folders/Physics/Formulations/Model/Model.cpp: 3 lines (recorded 5, -2)',
+                      self.out.getvalue())
+        self.assertEqual(self.run_ratchet('--record'), 0)
+        folder = json.loads(self.baseline.read_text())['folders']['Physics/Formulations/Model']
+        self.assertEqual(folder['top_level_lines'], {'Model.cpp': 3, 'Model.h': 1})
+
+    def test_help_says_growth_is_lifted_by_hand(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as raised:
+            source_ratchet.main(['--help'])
+        self.assertEqual(raised.exception.code, 0)
+        text = ' '.join(out.getvalue().split())
+        self.assertIn('Such growth is lifted by a hand edit of the baseline JSON in the same commit as the growth',
+                      text)
+        self.assertIn('itemize every added line as a form or data in the commit body', text)
+        self.assertIn('No option records growth; --record only lowers', text)
+        self.assertIn('growth of a file is lifted by a hand edit of the baseline, never by an option', text)
 
     def test_scheme_rise_fails_outside_time_stepping_only(self):
         # Not counted: FE/TimeStepping, a string literal (data) and FE/Tests.
@@ -168,7 +221,8 @@ class SourceRatchetTest(unittest.TestCase):
         self.assertEqual(tokens('/* first-order generalized-alpha, alphaF */'), ['alpha_f', 'generalized_alpha'])
 
     def test_vocabulary_rise_fails_in_fe_only(self):
-        self.append('Physics/Formulations/Model/Model.cpp', 'double velocity = 0.0;\n')
+        # Rewritten at its line count: the files directly in a listed folder may not grow.
+        self.write('Physics/Formulations/Model/Model.cpp', 'double pressure = 1.0, velocity = 0.0;\n')
         self.assertEqual(self.run_ratchet(), 0)
         self.append('FE/Core/Types.h', 'using VelocityField = Real;\n')
         self.assertEqual(self.run_ratchet(), 1)

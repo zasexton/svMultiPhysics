@@ -359,11 +359,14 @@ add_subdirectory(Physics)
 add_subdirectory(Application)
 
 # Source ratchets (tools/fe_quality/source_ratchet.py): the file count of the
-# folders listed in its baseline, the scheme tokens outside FE/TimeStepping,
-# the physics vocabulary of FE and the FE include-graph cycles may only fall,
-# and no new subfolder and no new file directly in a listed folder may appear.
-# The second entry tests the ratchets on a synthetic tree. The scripts need
-# Python 3.7 or later; with an older interpreter the entries are not added.
+# folders listed in its baseline, the line count of each file directly in such
+# a folder, the scheme tokens outside FE/TimeStepping, the physics vocabulary of
+# FE and the FE include-graph cycles may only fall, and no new subfolder and no
+# new file directly in a listed folder may appear. Growth of a file directly in
+# a listed folder is lifted only by a hand edit of the baseline in the same
+# commit (the script's help says how). The second entry tests the ratchets on a
+# synthetic tree. The scripts need Python 3.7 or later; with an older
+# interpreter the entries are not added.
 if(FE_BUILD_TESTS)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND AND Python3_VERSION VERSION_GREATER_EQUAL 3.7)
