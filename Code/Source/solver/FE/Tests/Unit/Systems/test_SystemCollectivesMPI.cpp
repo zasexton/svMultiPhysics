@@ -5,6 +5,7 @@
  * See Copyright-SimVascular.txt for additional details.
  */
 
+#include "Dofs/DofHandler.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
@@ -575,4 +576,20 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
         }
         EXPECT_EQ(agreed(local), row.agrees);
     }
+}
+
+// The active communicator of a DOF handler is its communicator while MPI
+// runs: the same handle, rank and size.
+TEST(SystemCollectivesMPI, ActiveCommunicatorOfADofHandlerIsItsCommunicator)
+{
+    svmp::FE::dofs::DofHandler dofs;
+    const auto comm = systems::activeCollectiveCommunicator(dofs);
+    EXPECT_EQ(comm.native(), MPI_COMM_WORLD);
+    EXPECT_EQ(comm.rank(), worldRank());
+    EXPECT_EQ(comm.size(), worldSize());
+    dofs.setMpiComm(MPI_COMM_SELF);
+    const auto self = systems::activeCollectiveCommunicator(dofs);
+    EXPECT_EQ(self.native(), MPI_COMM_SELF);
+    EXPECT_EQ(self.rank(), 0);
+    EXPECT_EQ(self.size(), 1);
 }
