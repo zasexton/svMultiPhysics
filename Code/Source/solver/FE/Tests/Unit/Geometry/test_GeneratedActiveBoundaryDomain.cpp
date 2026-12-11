@@ -785,62 +785,6 @@ interfaces::LevelSetInterfaceDomain linearQuadCutDomain(
     return domain;
 }
 
-interfaces::LevelSetInterfaceDomain linearTriangleCutDomain(
-    int marker,
-    const std::array<FE::Real, 3>& level_set_values,
-    FE::Real tolerance = 1.0e-12,
-    interfaces::LevelSetCoefficientClassificationPolicy policy =
-        interfaces::LevelSetCoefficientClassificationPolicy::
-            LegacyAbsoluteBand)
-{
-    auto request = interfaceRequest(marker);
-    request.tolerance = tolerance;
-    request.coefficient_classification_policy = policy;
-    interfaces::LevelSetCellCutInput input;
-    input.parent_cell = 0;
-    input.element_type = FE::ElementType::Triangle3;
-    input.node_coordinates = {
-        {{0.0, 0.0, 0.0}},
-        {{1.0, 0.0, 0.0}},
-        {{0.0, 1.0, 0.0}},
-    };
-    input.level_set_values.assign(level_set_values.begin(),
-                                  level_set_values.end());
-    auto cut = interfaces::cutLinearLevelSetCell2D(request, input);
-    interfaces::LevelSetInterfaceDomain domain(request);
-    for (auto& fragment : cut.fragments) {
-        domain.addFragment(std::move(fragment));
-    }
-    for (auto& region : cut.volume_regions) {
-        domain.addVolumeRegion(std::move(region));
-    }
-    return domain;
-}
-
-interfaces::LevelSetGeometryScalarEvaluator affineTriangleScalar(
-    std::array<FE::Real, 3> values)
-{
-    interfaces::LevelSetGeometryScalarEvaluator scalar;
-    scalar.value =
-        [values](FE::GlobalIndex,
-                 const std::array<FE::Real, 3>& point,
-                 const FE::geometry::CutQuadratureProvenance&) {
-            return values[0] *
-                       (FE::Real{1.0} - point[0] - point[1]) +
-                   values[1] * point[0] + values[2] * point[1];
-        };
-    scalar.reference_gradient =
-        [values](FE::GlobalIndex,
-                 const std::array<FE::Real, 3>&,
-                 const FE::geometry::CutQuadratureProvenance&) {
-            return std::array<FE::Real, 3>{{
-                values[1] - values[0],
-                values[2] - values[0],
-                FE::Real{0.0}}};
-        };
-    return scalar;
-}
-
 interfaces::LevelSetInterfaceDomain linearTetraCutDomain(
     int marker,
     const std::array<FE::Real, 4>& level_set_values,
