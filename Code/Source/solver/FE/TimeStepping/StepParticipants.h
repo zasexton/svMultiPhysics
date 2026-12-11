@@ -34,6 +34,7 @@
  * valid after the list is destroyed.
  */
 
+#include "Systems/OperatorStageMetadata.h"
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/TimeLoop.h"
 
@@ -138,6 +139,20 @@ public:
  */
 [[nodiscard]] bool candidateStageObservationReady(const CandidateStageObservation& observation,
                                                   GlobalIndex expected_size) noexcept;
+
+/**
+ * @brief Whether a candidate-stage observation carries a level this run's
+ *        integrator issued, in the shape its answers certify
+ *
+ * The observation is ready (candidateStageObservationReady), its level
+ * carries the run's capability row @p run_capabilities, that row hands every
+ * attempt to the candidate-stage hook, the level holds integrator parameters
+ * exactly when the row requires exact capture, and the level is of temporal
+ * order one.  The terms are tested in that order.
+ */
+[[nodiscard]] bool candidateStageIssuedLevelReady(const CandidateStageObservation& observation,
+                                                  GlobalIndex expected_size,
+                                                  const systems::OperatorStageCapabilities& run_capabilities) noexcept;
 
 /// Ordered step participants and their composition with base callbacks.
 class StepParticipantList {

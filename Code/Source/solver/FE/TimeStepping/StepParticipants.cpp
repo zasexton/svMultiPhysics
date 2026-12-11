@@ -36,6 +36,16 @@ bool candidateStageObservationReady(const CandidateStageObservation& observation
            observation.rate_vector != observation.state_vector && observation.rate_vector->size() == expected_size;
 }
 
+bool candidateStageIssuedLevelReady(const CandidateStageObservation& observation, GlobalIndex expected_size,
+                                    const systems::OperatorStageCapabilities& run_capabilities) noexcept
+{
+    const auto& level = observation.time_level;
+    return candidateStageObservationReady(observation, expected_size) && level.capabilities == run_capabilities &&
+           level.capabilities.observation_available &&
+           level.capabilities.exact_capture_required == !level.integrator_parameters.empty() &&
+           level.temporal_order == 1;
+}
+
 void IStepParticipant::onStepStart(const TimeHistory& /*history*/) {}
 
 bool IStepParticipant::onBeforePhysicsSolve(TimeHistory& /*history*/,

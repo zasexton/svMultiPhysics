@@ -328,6 +328,91 @@ TEST(StepParticipants, CandidateStageReadinessIsLayered)
     EXPECT_FALSE(ts::candidateStageStateReady(ready, 3));
 }
 
+// The issued-level readiness: the full readiness, then the level carries the
+// run's capability row, that row hands every attempt to the candidate-stage
+// hook, the level holds integrator parameters exactly when the row requires
+// exact capture, and the level is of temporal order one.  Each integrator's
+// own level in its own run is ready exactly when its row is observed, and
+// each row of failures below breaks one term only.
+TEST(StepParticipants, CandidateStageIssuedLevelReadinessFollowsTheRunsRow)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    namespace tt = svmp::FE::timestepping::test;
+    using svmp::FE::systems::OperatorStageCapabilities;
+    using svmp::FE::systems::OperatorStageMeasurementMetadata;
+    auto factory = tt::createTestFactory();
+    ASSERT_NE(factory, nullptr);
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const auto observed = [&](OperatorStageMeasurementMetadata level) {
+        return tt::issuedObservation(std::move(level), {}, state.get(), rate.get());
+    };
+    static_assert(noexcept(ts::candidateStageIssuedLevelReady(std::declval<const ts::CandidateStageObservation&>(),
+                                                              4, std::declval<const OperatorStageCapabilities&>())));
+
+    // Every integrator's own level, in its own run.
+    std::size_t observed_rows = 0u;
+    for (const auto scheme : tt::kSchemeKinds) {
+        const auto row = tt::issuedRow(scheme);
+        SCOPED_TRACE(std::string(row.record_name));
+        const auto observation = observed(row.capabilities.exact_capture_required ? tt::issuedParameterLevel(0.5)
+                                                                                  : tt::issuedEndpointLevel(scheme));
+        EXPECT_EQ(ts::candidateStageIssuedLevelReady(observation, 4, row.capabilities),
+                  row.capabilities.observation_available);
+        EXPECT_FALSE(ts::candidateStageIssuedLevelReady(observation, 3, row.capabilities));
+        observed_rows += row.capabilities.observation_available ? 1u : 0u;
+    }
+    EXPECT_GT(observed_rows, 0u);
+    EXPECT_LT(observed_rows, tt::kSchemeKinds.size());
+
+    const auto endpoint_run = tt::issuedRow(ts::SchemeKind::BackwardEuler).capabilities;
+    const auto observed_only_run = tt::issuedRow(ts::SchemeKind::DG0).capabilities;
+    const auto parameter_run = tt::issuedRow(ts::SchemeKind::GeneralizedAlpha).capabilities;
+    const auto endpoint = observed(tt::issuedEndpointLevel(ts::SchemeKind::BackwardEuler));
+    const auto observed_only = observed(tt::issuedEndpointLevel(ts::SchemeKind::DG0));
+    const auto parameters = observed(tt::issuedParameterLevel(0.5));
+    struct Row {
+        const char* name;
+        ts::CandidateStageObservation observation;
+        OperatorStageCapabilities run;
+        bool ready;
+    };
+    std::vector<Row> rows{
+        {"an endpoint level in its run", endpoint, endpoint_run, true},
+        {"an observed-only level in its run", observed_only, observed_only_run, true},
+        {"a parameter level in its run", parameters, parameter_run, true},
+        {"an observed-only level in an endpoint run", observed_only, endpoint_run, false},
+        {"an endpoint level in an observed-only run", endpoint, observed_only_run, false},
+        {"an endpoint level in a parameter run", endpoint, parameter_run, false},
+        {"a parameter level in an endpoint run", parameters, endpoint_run, false},
+    };
+    const auto with = [&](const char* name, const ts::CandidateStageObservation& base,
+                          const OperatorStageCapabilities& run, auto&& edit) {
+        auto observation = base;
+        edit(observation);
+        rows.push_back({name, std::move(observation), run, false});
+    };
+    with("the rate vector is the state vector", endpoint, endpoint_run,
+         [](auto& o) { o.rate_vector = o.state_vector; });
+    with("no mesh stamp", parameters, parameter_run, [](auto& o) { o.time_level.expected_stage_geometry.reset(); });
+    auto unobserved_run = endpoint_run;
+    unobserved_run.observation_available = false;
+    with("a row that hands no attempt to the hook, in its run", endpoint, unobserved_run,
+         [&](auto& o) { o.time_level.capabilities = unobserved_run; });
+    with("exact capture without parameters", parameters, parameter_run,
+         [](auto& o) { o.time_level.integrator_parameters.clear(); });
+    with("parameters without exact capture", endpoint, endpoint_run,
+         [&](auto& o) { o.time_level.integrator_parameters = parameters.time_level.integrator_parameters; });
+    with("temporal order two", observed_only, observed_only_run, [](auto& o) { o.time_level.temporal_order = 2; });
+    with("temporal order zero", parameters, parameter_run, [](auto& o) { o.time_level.temporal_order = 0; });
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.name);
+        EXPECT_EQ(ts::candidateStageIssuedLevelReady(row.observation, 4, row.run), row.ready);
+    }
+}
+
 TEST(StepContext, RunComponentsAndSystemHandleReferToTheHostPointers)
 {
     HostComponents host;

@@ -85,18 +85,10 @@ svmp::FE::timestepping::StepHook TwoFluidStageParticipant::hooks() const noexcep
 void TwoFluidStageParticipant::onCandidateStage(
     const svmp::FE::timestepping::CandidateStageObservation& observation)
 {
-  // The level the integrator issued for this attempt: of the run's own
-  // integrator, observed, at temporal order one and in the parameter shape
-  // its answers certify.
-  const auto& level = observation.time_level;
   const bool local_stage_ready =
-      svmp::FE::timestepping::candidateStageObservationReady(
-          observation, two_fluid_stage_state_size) &&
-      level.capabilities == transient_scheme.stage_capabilities &&
-      level.capabilities.observation_available &&
-      level.capabilities.exact_capture_required ==
-          !level.integrator_parameters.empty() &&
-      level.temporal_order == 1;
+      svmp::FE::timestepping::candidateStageIssuedLevelReady(
+          observation, two_fluid_stage_state_size,
+          transient_scheme.stage_capabilities);
   if (collectiveAnyTrue(
           !local_stage_ready,
           active_comm)) {
@@ -128,7 +120,7 @@ void TwoFluidStageParticipant::onCandidateStage(
         stage_view,
         active_comm);
     // The issued level with the revisions this participant certifies.
-    auto metadata = level;
+    auto metadata = observation.time_level;
     metadata.state_revision = stage_state_revision;
     metadata.rate_revision = stage_rate_revision;
     stage_metadata.emplace(std::move(metadata));

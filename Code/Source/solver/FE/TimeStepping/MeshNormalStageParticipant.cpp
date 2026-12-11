@@ -100,18 +100,10 @@ StepHook MeshNormalStageParticipant::hooks() const noexcept
 void MeshNormalStageParticipant::onCandidateStage(
     const CandidateStageObservation& observation)
 {
-  // The level the integrator issued for this attempt: of the run's own
-  // integrator, observed, at temporal order one and in the parameter shape
-  // its answers certify.
   const auto& level = observation.time_level;
-  const bool local_stage_ready =
-      candidateStageObservationReady(observation,
-                                     fitted_ale_operator_stage_state_size) &&
-      level.capabilities == context_.stage_capabilities &&
-      level.capabilities.observation_available &&
-      level.capabilities.exact_capture_required ==
-          !level.integrator_parameters.empty() &&
-      level.temporal_order == 1;
+  const bool local_stage_ready = candidateStageIssuedLevelReady(
+      observation, fitted_ale_operator_stage_state_size,
+      context_.stage_capabilities);
   if (systems::collectiveAnyTrue(!local_stage_ready, context_.comm)) {
     if (!local_stage_ready) {
       throw std::runtime_error(
