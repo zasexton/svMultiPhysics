@@ -91,14 +91,9 @@
   },
   "scheme": {
     "Application": {
-      "comment": {
-        "generalized_alpha": 4
-      },
       "identifier": {
-        "SchemeKind": 20,
-        "alpha_f": 27,
-        "alpha_m": 1,
-        "generalized_alpha": 69
+        "SchemeKind": 8,
+        "generalized_alpha": 13
       }
     },
     "FE/Analysis": {
@@ -121,41 +116,7 @@
         "generalized_alpha": 2
       },
       "identifier": {
-        "SchemeKind": 1,
-        "generalized_alpha": 3
-      }
-    },
-    "FE/PostProcessing": {
-      "comment": {
-        "alpha_f": 1,
-        "generalized_alpha": 1
-      }
-    },
-    "FE/Systems": {
-      "comment": {
-        "alpha_f": 4,
-        "alpha_m": 3,
-        "generalized_alpha": 16
-      },
-      "identifier": {
-        "alpha_f": 10,
-        "alpha_m": 8,
-        "effectiveGamma": 7,
-        "generalized_alpha": 23
-      }
-    },
-    "Physics": {
-      "comment": {
-        "alpha_f": 5,
-        "alpha_m": 2,
-        "generalized_alpha": 19
-      },
-      "identifier": {
-        "SchemeKind": 25,
-        "alpha_f": 48,
-        "alpha_m": 14,
-        "effectiveGamma": 2,
-        "generalized_alpha": 149
+        "generalized_alpha": 2
       }
     }
   },
@@ -181,13 +142,13 @@
       "outflow": 12,
       "pressure": 75,
       "stokes": 14,
-      "velocity": 2615,
+      "velocity": 2592,
       "viscosity": 12,
       "wall": 880,
       "water": 2,
       "wave": 33,
       "wet": 108
     },
-    "total": 4632
+    "total": 4609
   }
 }
