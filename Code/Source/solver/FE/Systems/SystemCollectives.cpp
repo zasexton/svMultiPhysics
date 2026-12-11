@@ -828,6 +828,31 @@ std::uint64_t collectiveStateRevision(
   return revision;
 }
 
+std::uint64_t collectiveFieldRevision(
+    const FESystem& system,
+    FieldId field,
+    std::span<const Real> state,
+    const CollectiveCommunicator& comm,
+    const FieldRevisionTexts& texts)
+{
+  const auto offset = system.fieldDofOffset(field);
+  const auto count = system.fieldDofHandler(field).getNumDofs();
+  if (offset < 0 || count < 0 ||
+      static_cast<std::size_t>(offset) > state.size() ||
+      static_cast<std::size_t>(count) >
+          state.size() - static_cast<std::size_t>(offset)) {
+    throw std::runtime_error(std::string(texts.slice_outside_state));
+  }
+  auto revision = WordDigest::resume(
+      kWordsShortBasis,
+      collectiveStateRevision(
+          state.subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(count)),
+          comm,
+          texts.divergence));
+  revision.append(static_cast<std::uint64_t>(static_cast<std::int64_t>(field)));
+  return revision.nonzeroValue();
+}
+
 void assignFeOrderedVectorCollectively(
     svmp::FE::backends::GenericVector& solution,
     std::span<const svmp::FE::Real> values,

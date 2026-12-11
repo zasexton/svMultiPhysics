@@ -61,6 +61,7 @@ using namespace svmp::FE::level_set;
 
 using svmp::FE::systems::FESystemHandle;
 using svmp::FE::systems::activeMeshCommunicator;
+using svmp::FE::systems::collectiveFieldRevision;
 using svmp::FE::systems::collectiveMaxDouble;
 using svmp::FE::systems::collectiveMinDouble;
 using svmp::FE::systems::collectiveMinMaxUint64;
@@ -841,37 +842,6 @@ void attachAcceptedFreeSurfaceExternalPressurePowers(
 
 } // namespace
 
-std::uint64_t collectiveFieldRevision(
-    const svmp::FE::systems::FESystem& system,
-    svmp::FE::FieldId field,
-    std::span<const svmp::FE::Real> solution,
-    const svmp::MeshComm& comm,
-    std::string_view diagnostic_context)
-{
-  const auto offset = system.fieldDofOffset(field);
-  const auto count = system.fieldDofHandler(field).getNumDofs();
-  if (offset < 0 || count < 0 ||
-      static_cast<std::size_t>(offset) > solution.size() ||
-      static_cast<std::size_t>(count) >
-          solution.size() - static_cast<std::size_t>(offset)) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] " +
-        std::string(diagnostic_context) +
-        " field slice is outside the FE-ordered solution.");
-  }
-  auto revision =
-      collectiveLevelSetMaintenanceAlgebraicRevision(
-          solution.subspan(
-              static_cast<std::size_t>(offset),
-              static_cast<std::size_t>(count)),
-          comm);
-  mixCutContextHash(
-      revision,
-      static_cast<std::uint64_t>(
-          static_cast<std::int64_t>(field)));
-  return revision == 0u ? 1u : revision;
-}
-
 namespace {
 
 void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
@@ -951,14 +921,18 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
               declaration.velocity_field,
               previous_solution,
               comm,
-              "Backward-Euler previous velocity revision");
+              {.slice_outside_state =
+                   "[svMultiPhysics::Application] Backward-Euler previous velocity revision field slice is outside the FE-ordered solution.",
+               .divergence = kMaintenanceAlgebraicRevisionDivergenceText});
       velocity_revisions_it->second.second =
           collectiveFieldRevision(
               *sim.fe_system,
               declaration.velocity_field,
               accepted_solution,
               comm,
-              "Backward-Euler endpoint velocity revision");
+              {.slice_outside_state =
+                   "[svMultiPhysics::Application] Backward-Euler endpoint velocity revision field slice is outside the FE-ordered solution.",
+               .divergence = kMaintenanceAlgebraicRevisionDivergenceText});
     }
     const auto previous_velocity_revision =
         velocity_revisions_it->second.first;

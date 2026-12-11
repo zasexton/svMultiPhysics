@@ -6328,14 +6328,20 @@ TEST(ApplicationDriverLevelSetWorkflows,
           velocity,
           previous_solution,
           activeFESystemCommunicator(*sim.fe_system),
-          "ApplicationDriver previous velocity revision");
+          {.slice_outside_state =
+               "[svMultiPhysics::Application] ApplicationDriver previous velocity revision field slice is outside the FE-ordered solution.",
+           .divergence =
+               svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText});
   const auto endpoint_velocity_revision =
       collectiveFieldRevision(
           *sim.fe_system,
           velocity,
           solution,
           activeFESystemCommunicator(*sim.fe_system),
-          "ApplicationDriver endpoint velocity revision");
+          {.slice_outside_state =
+               "[svMultiPhysics::Application] ApplicationDriver endpoint velocity revision field slice is outside the FE-ordered solution.",
+           .divergence =
+               svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText});
   ASSERT_NO_THROW(recordInitialAcceptedFunctionalBaseline(
       sim,
       /*initial_step=*/0u,

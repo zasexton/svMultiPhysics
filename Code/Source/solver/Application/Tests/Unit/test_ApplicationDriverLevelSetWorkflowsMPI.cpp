@@ -1931,7 +1931,10 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           velocity,
           previous,
           activeFESystemCommunicator(*system),
-          "MPI previous velocity revision");
+          {.slice_outside_state =
+               "[svMultiPhysics::Application] MPI previous velocity revision field slice is outside the FE-ordered solution.",
+           .divergence =
+               svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText});
   auto unrelated_fields_changed = previous;
   for (svmp::FE::GlobalIndex i = 0;
        i < phi_dofs.getNumDofs();
@@ -1953,7 +1956,10 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           velocity,
           unrelated_fields_changed,
           activeFESystemCommunicator(*system),
-          "MPI unchanged velocity revision"),
+          {.slice_outside_state =
+               "[svMultiPhysics::Application] MPI unchanged velocity revision field slice is outside the FE-ordered solution.",
+           .divergence =
+               svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText}),
       previous_velocity_revision);
   EXPECT_NE(
       collectiveFieldRevision(
@@ -1961,7 +1967,10 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           velocity,
           older,
           activeFESystemCommunicator(*system),
-          "MPI changed velocity revision"),
+          {.slice_outside_state =
+               "[svMultiPhysics::Application] MPI changed velocity revision field slice is outside the FE-ordered solution.",
+           .divergence =
+               svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText}),
       previous_velocity_revision);
 
   application::core::SimulationComponents sim;

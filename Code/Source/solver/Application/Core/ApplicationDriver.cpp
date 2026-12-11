@@ -2745,7 +2745,6 @@ using svmp::Physics::formulations::navier_stokes::free_surface::acceptedFunction
 using svmp::Physics::formulations::navier_stokes::free_surface::currentAcceptedFunctionalLayouts;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateDeclaredAcceptedFunctionals;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateDeclaredFreeSurfaceFunctionals;
-using svmp::Physics::formulations::navier_stokes::free_surface::collectiveFieldRevision;
 using svmp::Physics::formulations::navier_stokes::free_surface::levelSetMaintenanceFunctionalValues;
 using svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFunctionalCoverage;
 using svmp::Physics::formulations::navier_stokes::free_surface::requireCommunicatorConsistentAcceptedFunctionalCoverage;
@@ -2760,8 +2759,10 @@ using svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidMomentumRec
 using svmp::Physics::formulations::navier_stokes::two_fluid::makeTwoFluidAcceptedStageSolveTelemetry;
 
 // The algebraic state revision is in
-// FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h.
+// FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h; the field
+// revision is an FE system collective (FE/Systems/SystemCollectives.h).
 using svmp::FE::level_set::levelSetMaintenanceAlgebraicRevision;
+using svmp::FE::systems::collectiveFieldRevision;
 
 std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(
     std::span<const svmp::FE::Real> state,

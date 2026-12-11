@@ -116,14 +116,6 @@ std::optional<std::vector<FE::Real>> evaluateDeclaredFreeSurfaceFunctionals(
     FE::Real time = 0.0,
     FE::Real dt = 0.0);
 
-/// A communicator-consistent revision of one field's values.
-std::uint64_t collectiveFieldRevision(
-    const FE::systems::FESystem& system,
-    FE::FieldId field,
-    std::span<const FE::Real> solution,
-    const svmp::MeshComm& comm,
-    std::string_view diagnostic_context);
-
 /// The functional values that the level-set maintenance ledger reads.
 std::vector<LevelSetAuthoritativeFunctionalValue>
 levelSetMaintenanceFunctionalValues(

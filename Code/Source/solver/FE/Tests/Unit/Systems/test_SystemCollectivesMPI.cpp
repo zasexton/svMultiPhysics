@@ -9,6 +9,9 @@
 #include "Core/FEException.h"
 #include "Core/WordDigest.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
+#include "Spaces/H1Space.h"
+#include "Spaces/ProductSpace.h"
+#include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
@@ -30,6 +33,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -908,6 +912,28 @@ std::vector<svmp::FE::Real> fixedState(std::size_t size)
     return state;
 }
 
+// One tetrahedron with a three-component field (12 DOFs) and a scalar field
+// (4 DOFs), set up on every rank alone, so both slices are the same on every
+// rank count.
+struct TwoFieldSystem {
+    std::unique_ptr<systems::FESystem> system;
+    svmp::FE::FieldId vector_field{};
+    svmp::FE::FieldId scalar_field{};
+};
+
+TwoFieldSystem twoFieldSystem()
+{
+    auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+    auto scalar = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
+    auto vector = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar, 3);
+    TwoFieldSystem out;
+    out.system = std::make_unique<systems::FESystem>(mesh);
+    out.vector_field = out.system->addField({.name = "a", .space = vector, .components = 3});
+    out.scalar_field = out.system->addField({.name = "b", .space = scalar});
+    out.system->setup();
+    return out;
+}
+
 } // namespace
 
 // The state revision of a fixed state keeps the value of the maintenance
@@ -937,5 +963,71 @@ TEST(SystemCollectivesMPI, StateRevisionKeepsItsValueAndAgreesOnEveryRank)
         ADD_FAILURE() << "expected the divergence text";
     } catch (const std::runtime_error& error) {
         EXPECT_EQ(std::string(error.what()), "state revision differs");
+    }
+}
+
+// The field revisions of a fixed two-field state keep the values of the
+// formulation's field revision they replace (captured at 2d8c27414 on 1, 2
+// and 4 ranks): the previous and endpoint states of the three-component field,
+// and the scalar field.
+TEST(SystemCollectivesMPI, FieldRevisionsOfAFixedTwoFieldStateKeepTheirValues)
+{
+    const auto two = twoFieldSystem();
+    const auto& system = *two.system;
+    ASSERT_EQ(system.dofHandler().getNumDofs(), 16);
+    ASSERT_EQ(system.fieldDofOffset(two.vector_field), 0);
+    ASSERT_EQ(system.fieldDofOffset(two.scalar_field), 12);
+    const auto previous = fixedState(16u);
+    auto endpoint = previous;
+    for (std::size_t i = 0; i < 12u; ++i) {
+        endpoint[i] += 0.125;
+    }
+    const auto comm = world();
+    const systems::FieldRevisionTexts texts{.slice_outside_state = "slice", .divergence = "differs"};
+    EXPECT_EQ(systems::collectiveFieldRevision(system, two.vector_field, previous, comm, texts),
+              0x2b2d56d767170dbcull);
+    EXPECT_EQ(systems::collectiveFieldRevision(system, two.vector_field, endpoint, comm, texts),
+              0x4c1e9f6af6fc249eull);
+    EXPECT_EQ(systems::collectiveFieldRevision(system, two.scalar_field, previous, comm, texts),
+              0x13ded163f4e89df4ull);
+}
+
+// A field revision reads only its own slice.  A slice outside the state
+// throws the caller's slice text on the rank, before the collective; a slice
+// that differs on one rank makes every rank throw the caller's divergence text.
+TEST(SystemCollectivesMPI, FieldRevisionReadsOnlyItsSliceAndThrowsTheCallersTexts)
+{
+    const auto two = twoFieldSystem();
+    const auto& system = *two.system;
+    const auto comm = world();
+    const systems::FieldRevisionTexts texts{.slice_outside_state = "slice outside",
+                                            .divergence = "field revision differs"};
+    const auto state = fixedState(16u);
+    const auto revision = systems::collectiveFieldRevision(system, two.vector_field, state, comm, texts);
+    auto scalar_changed = state;
+    scalar_changed[13] += 1.0;
+    EXPECT_EQ(systems::collectiveFieldRevision(system, two.vector_field, scalar_changed, comm, texts), revision);
+    EXPECT_NE(systems::collectiveFieldRevision(system, two.scalar_field, scalar_changed, comm, texts),
+              systems::collectiveFieldRevision(system, two.scalar_field, state, comm, texts));
+    const std::vector<svmp::FE::Real> short_state(state.begin(), state.begin() + 15);
+    EXPECT_EQ(systems::collectiveFieldRevision(system, two.vector_field, short_state, comm, texts), revision);
+    try {
+        (void)systems::collectiveFieldRevision(system, two.scalar_field, short_state, comm, texts);
+        ADD_FAILURE() << "expected the slice text";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string(error.what()), "slice outside");
+    }
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    auto local = state;
+    if (worldRank() == worldSize() - 1) {
+        local[2] += 1.0;
+    }
+    try {
+        (void)systems::collectiveFieldRevision(system, two.vector_field, local, comm, texts);
+        ADD_FAILURE() << "expected the divergence text";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string(error.what()), "field revision differs");
     }
 }

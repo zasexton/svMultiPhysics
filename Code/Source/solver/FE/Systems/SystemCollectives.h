@@ -479,6 +479,29 @@ struct CanonicalWordsDisagreementReport {
     const CollectiveCommunicator& comm,
     std::string_view divergence_text);
 
+/// The texts of collectiveFieldRevision: data of the caller.
+struct FieldRevisionTexts {
+    std::string_view slice_outside_state;  ///< thrown when the field's slice is outside the state
+    std::string_view divergence;           ///< passed to collectiveStateRevision
+};
+
+/**
+ * @brief Revision of one field's values in an FE-ordered state, the same on
+ * every rank: collectiveStateRevision(texts.divergence) of the field's slice
+ * [fieldDofOffset(field), fieldDofOffset(field) +
+ * fieldDofHandler(field).getNumDofs()), resumed as a whole-word digest
+ * (kWordsShortBasis) with the field id, never zero.
+ *
+ * A slice outside @p state throws std::runtime_error(texts.slice_outside_state)
+ * on this rank before the collective.  Collective over @p comm.
+ */
+[[nodiscard]] std::uint64_t collectiveFieldRevision(
+    const FESystem& system,
+    FieldId field,
+    std::span<const Real> state,
+    const CollectiveCommunicator& comm,
+    const FieldRevisionTexts& texts);
+
 /**
  * @brief Assign a replicated FE-ordered vector to a distributed vector.
  *
