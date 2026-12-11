@@ -161,6 +161,17 @@ struct TimeLoopOptions {
     // history fallback directly.
     bool initialize_first_order_rate_from_pde{true};
 
+    /**
+     * @brief Whether the run initializes a first-order rate: the request
+     *        above, applied only by the integrator that carries a first-order
+     *        rate (first-order generalized-alpha); every other integrator
+     *        ignores the request.
+     */
+    [[nodiscard]] bool initializesFirstOrderRate() const noexcept
+    {
+        return scheme == SchemeKind::GeneralizedAlpha && initialize_first_order_rate_from_pde;
+    }
+
     // Newmark-β family parameters (structural dynamics).
     // - For systems with temporalOrder()==2, TimeLoop uses a displacement-only Newmark-β update
     //   and requires `TimeHistory` to store velocity/acceleration (`uDot`, `uDDot`).

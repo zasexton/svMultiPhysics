@@ -4772,10 +4772,6 @@ TEST(ApplicationDriverLevelSetWorkflows,
       default_selection.generalized_alpha_rho_inf.has_value());
   EXPECT_DOUBLE_EQ(
       *default_selection.generalized_alpha_rho_inf, 0.5);
-  EXPECT_NEAR(
-      static_cast<double>(default_selection.stage_alpha_f),
-      2.0 / 3.0,
-      1.0e-15);
 
   parameters.transient_time_integration_scheme.set_raw_value(
       "BackwardEuler");
@@ -4790,9 +4786,6 @@ TEST(ApplicationDriverLevelSetWorkflows,
       backward_euler_selection.canonical_name, "BackwardEuler");
   EXPECT_FALSE(
       backward_euler_selection.generalized_alpha_rho_inf.has_value());
-  EXPECT_DOUBLE_EQ(
-      static_cast<double>(backward_euler_selection.stage_alpha_f),
-      1.0);
 
   parameters.transient_time_integration_scheme.set_raw_value(
       "GeneralizedAlpha");
@@ -13857,10 +13850,8 @@ public:
     return ts::StepContext{
         .sim = *sim_,
         .transient = *transient_,
-        .opts = {scheme},
         .transient_scheme =
-            {.scheme = scheme,
-             .canonical_name = scheme_name,
+            {.canonical_name = scheme_name,
              .stage_capabilities = ts::operatorStageCapabilities(
                  ts::test::schemeOptions(scheme)),
              .stage_record_name = ts::operatorStageRecordName(

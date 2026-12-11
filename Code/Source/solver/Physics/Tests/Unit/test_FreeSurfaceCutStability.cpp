@@ -13122,10 +13122,8 @@ TEST(FreeSurfaceCutStabilityMPI,
     const ts::StepContext context{
         .sim = run,
         .transient = transient,
-        .opts = {ts::SchemeKind::BackwardEuler},
         .transient_scheme =
-            {.scheme = ts::SchemeKind::BackwardEuler,
-             .canonical_name = "BackwardEuler",
+            {.canonical_name = "BackwardEuler",
              .stage_capabilities = ts::operatorStageCapabilities(backward_euler),
              .stage_record_name = ts::operatorStageRecordName(backward_euler)},
         .active_comm = MeshComm(comm),

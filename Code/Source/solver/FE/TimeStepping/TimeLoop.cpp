@@ -1521,7 +1521,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
     // The first-order generalized-alpha start-up rate solve refuses a declared
     // overlap on its residual operator.  Refused here, before the step loop, so
     // that a retrying step controller does not turn it into a failed attempt.
-    if (options_.scheme == SchemeKind::GeneralizedAlpha && options_.initialize_first_order_rate_from_pde &&
+    if (options_.initializesFirstOrderRate() &&
         !history.hasUDotState()) {
         if (const auto* overlap = findOverlappingFields(transient.system());
             overlap != nullptr && overlap->residual_operator == options_.newton.residual_op &&

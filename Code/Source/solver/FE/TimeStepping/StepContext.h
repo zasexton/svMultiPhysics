@@ -16,7 +16,9 @@
  *
  * A participant may derive from StepContext, so that code moved out of a
  * host's transient loop keeps the names it used there (sim, transient,
- * opts.scheme, transient_scheme, active_comm and the service functions).
+ * transient_scheme, active_comm and the service functions).  A participant
+ * decides by what the run's integrator certifies about its attempts
+ * (transient_scheme.stage_capabilities), never by the scheme.
  * A service becomes an FE call once FE provides it.
  */
 
@@ -76,14 +78,9 @@ struct RunComponents {
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 struct StepContext {
-    /// The time-loop options the participants read.
-    struct TimeLoopSchemeOptions {
-        SchemeKind scheme{SchemeKind::BackwardEuler};
-    };
-
-    /// The resolved transient time-integration selection.
+    /// The run's transient time integration, as its participants see it.
     struct TransientScheme {
-        SchemeKind scheme{SchemeKind::BackwardEuler};
+        /// The host's name of the integrator (a configuration word).
         std::string_view canonical_name{};
         /// What the run's integrator certifies about every attempt
         /// (operatorStageCapabilities of the run's options).
@@ -97,7 +94,6 @@ struct StepContext {
     RunComponents sim;
     /// The transient system the time loop solves.
     systems::TransientSystem& transient;
-    TimeLoopSchemeOptions opts{};
     TransientScheme transient_scheme{};
     /// The active FE communicator of the run.
     svmp::MeshComm active_comm{};

@@ -6007,10 +6007,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const ts::StepContext context{
       .sim = sim,
       .transient = transient,
-      .opts = {ts::SchemeKind::GeneralizedAlpha},
       .transient_scheme =
-          {.scheme = ts::SchemeKind::GeneralizedAlpha,
-           .canonical_name = "generalized_alpha",
+          {.canonical_name = "generalized_alpha",
            .stage_capabilities = ts::operatorStageCapabilities(
                ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha)),
            .stage_record_name = ts::operatorStageRecordName(
@@ -6141,10 +6139,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const ts::StepContext context{
       .sim = sim,
       .transient = transient,
-      .opts = {.scheme = ts::SchemeKind::BackwardEuler},
       .transient_scheme =
-          {.scheme = ts::SchemeKind::BackwardEuler,
-           .canonical_name = "backward_euler",
+          {.canonical_name = "backward_euler",
            .stage_capabilities = ts::operatorStageCapabilities(
                ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)),
            .stage_record_name = ts::operatorStageRecordName(

@@ -309,6 +309,26 @@ TEST(TimeLevel, CapabilityTableCoversEveryScheme)
     }
 }
 
+// A requested first-rate initialization is applied only by the integrator that
+// carries a first-order rate (first-order generalized-alpha); every other
+// integrator ignores the request, so a host may store it as made.
+TEST(TimeLoopOptions, FirstRateInitializationNeedsACarriedFirstOrderRate)
+{
+    ASSERT_EQ(ts_test::kSchemeKinds.size(), 13u);
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        SCOPED_TRACE(std::string(ts::operatorStageRecordName(schemeOptions(scheme))));
+        for (const bool requested : {true, false}) {
+            auto options = schemeOptions(scheme);
+            options.initialize_first_order_rate_from_pde = requested;
+            EXPECT_EQ(options.initializesFirstOrderRate(),
+                      requested && scheme == ts::SchemeKind::GeneralizedAlpha);
+        }
+    }
+    // The default request is the PDE-consistent rate.
+    EXPECT_TRUE(schemeOptions(ts::SchemeKind::GeneralizedAlpha).initializesFirstOrderRate());
+    EXPECT_FALSE(schemeOptions(ts::SchemeKind::BackwardEuler).initializesFirstOrderRate());
+}
+
 // The one endpoint-shaped body, field by field, on the F0.3 endpoint rows: the
 // rate-stencil time is state_time - step_start_time (1.1 - 1 is one rounding
 // away from dt = 0.1), and the body copies whatever row and name it is given.

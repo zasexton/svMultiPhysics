@@ -590,8 +590,8 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
 #if FE_HAS_MPI
             energy_comm = MeshComm(comm.native());
 #endif
-            energy.emplace(ts::StepContext{.sim=sim, .transient=transient, .opts={options.scheme},
-                .transient_scheme={.scheme=options.scheme, .canonical_name="backward_euler",
+            energy.emplace(ts::StepContext{.sim=sim, .transient=transient,
+                .transient_scheme={.canonical_name="backward_euler",
                     .stage_capabilities=ts::operatorStageCapabilities(options),
                     .stage_record_name=ts::operatorStageRecordName(options)}, .active_comm=energy_comm,
                 .current_velocity_extension_revision=[] { return std::optional<std::uint64_t>{}; }});

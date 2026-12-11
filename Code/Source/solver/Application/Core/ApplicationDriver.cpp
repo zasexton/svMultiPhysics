@@ -92,6 +92,7 @@
 #include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/StepParticipants.h"
 #include "FE/TimeStepping/TimeHistory.h"
+#include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 #include "FE/TimeStepping/TimeLoop.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Core/MeshBase.h"
@@ -575,7 +576,6 @@ struct TransientTimeIntegrationSelection {
       svmp::FE::timestepping::SchemeKind::GeneralizedAlpha};
   std::string_view canonical_name{"GeneralizedAlpha"};
   std::optional<double> generalized_alpha_rho_inf{0.5};
-  svmp::FE::Real stage_alpha_f{svmp::FE::Real{1.0}};
 };
 
 constexpr std::array<std::pair<
@@ -638,18 +638,16 @@ TransientTimeIntegrationSelection resolveTransientTimeIntegrationSelection(
     // A spectral radius is deliberately inapplicable to backward Euler,
     // which uses the accepted endpoint.
     selection.generalized_alpha_rho_inf = std::nullopt;
-    selection.stage_alpha_f = svmp::FE::Real{1.0};
     return selection;
   }
 
   const double rho_inf =
       parameters.spectral_radius_of_infinite_time_step.value();
-  const auto generalized_alpha =
-      svmp::FE::timestepping::utils::generalizedAlphaFirstOrderFromRhoInf(
-          rho_inf);
+  // The integrator's own admissibility check of the spectral radius, with its
+  // exception and text.
+  (void)svmp::FE::timestepping::utils::generalizedAlphaFirstOrderFromRhoInf(
+      rho_inf);
   selection.generalized_alpha_rho_inf = rho_inf;
-  selection.stage_alpha_f =
-      static_cast<svmp::FE::Real>(generalized_alpha.alpha_f);
   return selection;
 }
 
@@ -7419,16 +7417,17 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         "Auto backend and the Fail fallback (the cut-structure key); refusing "
         "to start the transient solve rather than disabling the gate.");
   }
-  // A first-order generalized-alpha state is (u_n, uDot_n).  Starting an
-  // active-cut free-surface problem with uDot_n=0 is generally inconsistent
-  // with gravity, pressure, and capillary forces and excites the algorithmic
-  // startup mode (the capillary-wave benchmark lost roughly half its apparent
-  // stiffness this way).  TimeLoop regularizes only exact zero-mass rows
-  // outside a retained cut domain, so the PDE-consistent solve is also the
-  // correctness default for active-cut systems.  <Generalized_alpha_initial_rate>
-  // Zero is the explicit opt-out (the capillary-rise protocol uses it).
+  // An integrator that carries a first-order rate starts from (u_n, uDot_n).
+  // Starting an active-cut free-surface problem with uDot_n=0 is generally
+  // inconsistent with gravity, pressure, and capillary forces and excites the
+  // algorithmic startup mode (the capillary-wave benchmark lost roughly half
+  // its apparent stiffness this way).  TimeLoop regularizes only exact
+  // zero-mass rows outside a retained cut domain, so the PDE-consistent solve
+  // is also the correctness default for active-cut systems.  The deck's
+  // initial rate Zero is the explicit opt-out (the capillary-rise protocol
+  // uses it).  The request is stored as made; the integrator applies it only
+  // if it carries a first-order rate (TimeLoopOptions::initializesFirstOrderRate).
   opts.initialize_first_order_rate_from_pde =
-      opts.scheme == svmp::FE::timestepping::SchemeKind::GeneralizedAlpha &&
       generalizedAlphaPdeRateInitializationRequested(
           params.general_simulation_parameters,
           !transient_active_cut_requests.empty());
@@ -7531,7 +7530,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     oopCout() << " rho_inf=n/a";
   }
   oopCout() << " pde_udot_init="
-            << (opts.initialize_first_order_rate_from_pde ? 1 : 0)
+            << (opts.initializesFirstOrderRate() ? 1 : 0)
             << " last_step_absorb_fraction="
             << opts.last_step_absorb_fraction
             << " newton(max_it=" << opts.newton.max_iterations
@@ -7718,9 +7717,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   std::map<std::string, svmp::FE::Real> initial_wet_volume_by_key;
   (void)cut_geometry->refreshCached(sim.time_history->u(), "initial");
   if (restart) {
-    if (restart->scheme != static_cast<std::uint64_t>(opts.scheme) ||
-        (opts.scheme == svmp::FE::timestepping::SchemeKind::GeneralizedAlpha &&
-         restart->spectral_radius != opts.generalized_alpha_rho_inf) ||
+    if (!svmp::FE::timestepping::integratorWordsMatch(opts, restart->scheme, restart->spectral_radius) ||
         restart->density != carried_flow->density)
       throw std::invalid_argument("Carried material checkpoint has a different time scheme or density");
     auto& system = *sim.fe_system;
@@ -7896,10 +7893,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     throw std::runtime_error(
         "[svMultiPhysics::Application] Conservative_phase_impermeable_normal_velocity_tolerance requests a pointwise velocity-normal wall contract that the current conservative-phase split does not implement; the configured boundary policy enforces only discrete q-flux and can be blind where q=0.");
   }
+  // What the run's integrator certifies about every attempt.
+  const auto stage_capabilities =
+      svmp::FE::timestepping::operatorStageCapabilities(opts);
   const bool local_conservative_phase_scheme_supported =
       !local_has_conservative_phase ||
-      (opts.scheme ==
-           svmp::FE::timestepping::SchemeKind::BackwardEuler &&
+      (stage_capabilities.endpoint_work_eligible &&
        sim.fe_system->temporalOrder() == 1);
   const auto [minimum_conservative_phase_scheme_supported,
               maximum_conservative_phase_scheme_supported] =
@@ -7939,12 +7938,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   const svmp::FE::timestepping::StepContext free_surface_step_context{
       .sim = svmp::FE::timestepping::RunComponents(sim),
       .transient = transient,
-      .opts = {.scheme = opts.scheme},
       .transient_scheme =
-          {.scheme = transient_scheme.scheme,
-           .canonical_name = transient_scheme.canonical_name,
-           .stage_capabilities =
-               svmp::FE::timestepping::operatorStageCapabilities(opts),
+          {.canonical_name = transient_scheme.canonical_name,
+           .stage_capabilities = stage_capabilities,
            .stage_record_name =
                svmp::FE::timestepping::operatorStageRecordName(opts)},
       .active_comm = velocity_extension_artifact_comm,
@@ -7966,8 +7962,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       std::make_shared<svmp::FE::timestepping::MeshNormalStageParticipant>(
           svmp::FE::timestepping::MeshNormalStageContext{
               .system = sim.fe_system.get(),
-              .stage_capabilities =
-                  svmp::FE::timestepping::operatorStageCapabilities(opts),
+              .stage_capabilities = stage_capabilities,
               .scheme_name = transient_scheme.canonical_name,
               .comm = feCollectiveCommunicator(velocity_extension_artifact_comm),
               .state_fingerprint =
@@ -8216,10 +8211,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   }
   const bool has_precommit_maintenance = has_conservative_phase;
   if (has_dynamic_contact_stage &&
-      opts.scheme != svmp::FE::timestepping::SchemeKind::BackwardEuler &&
-      opts.scheme != svmp::FE::timestepping::SchemeKind::BDF2 &&
-      opts.scheme != svmp::FE::timestepping::SchemeKind::VSVO_BDF &&
-      opts.scheme != svmp::FE::timestepping::SchemeKind::GeneralizedAlpha) {
+      !stage_capabilities.endpoint_stage &&
+      !stage_capabilities.exact_capture_required) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Dynamic contact-stage provenance currently supports backward Euler, BDF2, VSVO BDF, and generalized-alpha time integration only.");
   }
@@ -10247,7 +10240,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           .value("interface_segments", distance.interface_segments).value("open_ends", distance.open_ends)
           .value("trajectory_source_digest", source->trajectorySourceDigest()));
     }
-    outputResults(sim, params, h.stepIndex(), h.time(), pvd, opts.scheme,
+    outputResults(sim, params, h.stepIndex(), h.time(), pvd, stage_capabilities,
                   carried_flow ? cut_geometry.get() : nullptr, redistance_carried);
     vtk_total_time += std::chrono::duration<double>(std::chrono::steady_clock::now() - vtk_start).count();
     if (svmp::MeshComm::world().rank() == 0) {
@@ -10522,7 +10515,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
 
 void ApplicationDriver::outputResults(const SimulationComponents& sim, const Parameters& params, int step, double time,
                                       VtkTimeSeriesCollection* pvd,
-                                      std::optional<svmp::FE::timestepping::SchemeKind> transient_scheme,
+                                      std::optional<svmp::FE::systems::OperatorStageCapabilities> stage_capabilities,
                                       svmp::FE::level_set::LevelSetGeometryService* material_geometry,
                                       bool material_distance_current)
 {
@@ -10725,22 +10718,23 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
     const auto& rec = sim.fe_system->fieldRecord(*velocity);
     if (rec.source_kind == svmp::FE::systems::FieldSourceKind::DerivedFromUnknown) {
       const auto source = rec.derived.source_field;
-      if (!transient_scheme) {
+      if (!stage_capabilities) {
         const auto components = static_cast<std::size_t>(rec.components);
         const auto h = ensure_point_field(rec.name, components);
         std::fill_n(static_cast<double*>(mesh.field_data(h)), mesh.n_vertices() * components, 0.0);
       } else {
-        using svmp::FE::timestepping::SchemeKind;
-        const bool backward_euler = *transient_scheme == SchemeKind::BackwardEuler;
+        // An integrator eligible for endpoint work has the one-step difference
+        // of the accepted endpoints as its rate; any other carries its rate.
+        const bool endpoint_difference = stage_capabilities->endpoint_work_eligible;
         // acceptStep has already shifted u_{n+1} into uPrev and u_n into uPrev2.
         auto& history = *sim.time_history;
-        auto& coefficients = backward_euler ? history.uPrev2() : history.uDot();
+        auto& coefficients = endpoint_difference ? history.uPrev2() : history.uDot();
         coefficients.updateGhosts();
         auto rate_state = state;
         rate_state.u_vector = &coefficients;
         rate_state.u = coefficients.localSpan();
         const auto values = write_point_field(source, rec.name, rate_state);
-        if (backward_euler) {
+        if (endpoint_difference) {
           const auto& displacement = sim.fe_system->fieldRecord(source);
           const auto h = mesh.field_handle(svmp::EntityKind::Vertex, displacement.name);
           const auto* current = static_cast<const double*>(mesh.field_data(h));

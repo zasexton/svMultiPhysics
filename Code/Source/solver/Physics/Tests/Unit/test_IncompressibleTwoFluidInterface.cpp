@@ -3909,10 +3909,8 @@ struct TwoFluidParticipantRun {
     return ts::StepContext{
         .sim = *this,
         .transient = *transient,
-        .opts = {scheme},
         .transient_scheme =
-            {.scheme = scheme,
-             .canonical_name = "test_scheme",
+            {.canonical_name = "test_scheme",
              .stage_capabilities = ts::operatorStageCapabilities(
                  ts::test::schemeOptions(scheme)),
              .stage_record_name = ts::operatorStageRecordName(

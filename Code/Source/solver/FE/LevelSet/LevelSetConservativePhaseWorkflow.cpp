@@ -24,6 +24,7 @@
 #include "LevelSet/LevelSetConservativePhaseArtifact.h"
 #include "LevelSet/LevelSetConservativePhaseState.h"
 #include "Systems/SystemState.h"
+#include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
 
@@ -1383,37 +1384,39 @@ buildConservativePhaseCandidateStageSnapshot(
       comm,
       "candidate_stage_fixed_background_preflight");
 
+  // The split stage is the endpoint of an attempt of a temporal-order-one
+  // integrator eligible for endpoint work, with no integrator parameters, for
+  // the history's next step; its times are the history's own words.
+  const auto& level = observation.time_level;
   bool local_observation_ready = false;
   std::exception_ptr local_observation_failure;
   try {
     const auto& mesh = host.fe_system->meshAccess();
     const auto expected_end_time = history.attemptEndTime();
     local_observation_ready =
-        observation.scheme ==
-            svmp::FE::timestepping::SchemeKind::BackwardEuler &&
-        observation.temporal_order == 1 &&
-        observation.step_index == history.stepIndex() + 1 &&
-        observation.attempt_index >= 0 &&
-        observation.attempt_index < std::numeric_limits<int>::max() &&
-        observation.state_vector != nullptr &&
-        observation.state_vector->size() ==
-            host.fe_system->dofHandler().getNumDofs() &&
-        !observation.generalized_alpha.has_value() &&
-        observation.mesh_revision.has_value() &&
-        std::isfinite(observation.step_start_time) &&
-        std::isfinite(observation.step_end_time) &&
-        std::isfinite(observation.state_time) &&
-        std::isfinite(observation.dt) && observation.dt > 0.0 &&
+        level.capabilities.endpoint_work_eligible &&
+        level.temporal_order == 1 &&
+        level.prospective_accepted_step ==
+            static_cast<std::uint64_t>(history.stepIndex() + 1) &&
+        svmp::FE::timestepping::candidateStageStateReady(
+            observation, host.fe_system->dofHandler().getNumDofs()) &&
+        level.prospective_attempt <
+            static_cast<std::uint64_t>(std::numeric_limits<int>::max()) &&
+        level.integrator_parameters.empty() &&
+        std::isfinite(level.step_start_time) &&
+        std::isfinite(level.step_end_time) &&
+        std::isfinite(level.state_time) &&
+        std::isfinite(level.dt) && level.dt > 0.0 &&
         sameConservativePhaseStageRealBits(
-            observation.step_start_time, history.time()) &&
+            level.step_start_time, history.time()) &&
         sameConservativePhaseStageRealBits(
-            observation.step_end_time, expected_end_time) &&
+            level.step_end_time, expected_end_time) &&
         sameConservativePhaseStageRealBits(
-            observation.state_time, observation.step_end_time) &&
+            level.state_time, level.step_end_time) &&
         sameConservativePhaseStageRealBits(
-            observation.rate_time, observation.step_end_time) &&
+            level.rate_time, level.step_end_time) &&
         sameConservativePhaseStageRealBits(
-            observation.dt, history.dt());
+            level.dt, history.dt());
     if (local_observation_ready) {
       const auto& revision = *observation.mesh_revision;
       local_observation_ready =
@@ -1443,16 +1446,14 @@ buildConservativePhaseCandidateStageSnapshot(
   ConservativePhaseCandidateStageSnapshot snapshot;
   std::exception_ptr local_state_failure;
   try {
-    snapshot.temporal_order = observation.temporal_order;
-    snapshot.prospective_step =
-        static_cast<std::uint64_t>(observation.step_index);
-    snapshot.attempt =
-        static_cast<std::uint64_t>(observation.attempt_index) + 1u;
-    snapshot.step_start_time = observation.step_start_time;
-    snapshot.step_end_time = observation.step_end_time;
-    snapshot.q_input_time = observation.step_start_time;
-    snapshot.velocity_state_time = observation.state_time;
-    snapshot.time_step = observation.dt;
+    snapshot.temporal_order = level.temporal_order;
+    snapshot.prospective_step = level.prospective_accepted_step;
+    snapshot.attempt = level.prospective_attempt + 1u;
+    snapshot.step_start_time = level.step_start_time;
+    snapshot.step_end_time = level.step_end_time;
+    snapshot.q_input_time = level.step_start_time;
+    snapshot.velocity_state_time = level.state_time;
+    snapshot.time_step = level.dt;
     auto request_schedule =
         host.prospective_request_schedule(
             observation.step_index);
