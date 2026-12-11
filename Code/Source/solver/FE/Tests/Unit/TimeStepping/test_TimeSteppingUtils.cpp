@@ -356,7 +356,6 @@ TEST(TimeLevel, EndpointBodyCopiesItsOperands)
         EXPECT_EQ(level.prospective_attempt, 2u);
         EXPECT_EQ(realWords(level), (std::vector<std::uint64_t>{row.start, row.end, row.end, row.end, row.dt, kOne,
                                                                 kOne, row.rate_stencil_time}));
-        EXPECT_FALSE(level.generalized_alpha.has_value());
         EXPECT_FALSE(level.rate_stencil.has_value());
         EXPECT_FALSE(level.expected_stage_geometry.has_value());
         EXPECT_EQ(level.state_revision, 0u);
@@ -430,7 +429,6 @@ TEST(TimeLevel, EndpointWrappersAreTheBodyOnTheirOperands)
     EXPECT_EQ(realWords(exempt), (std::vector<std::uint64_t>{bits(0.75), bits(0.75), bits(0.75), bits(0.75),
                                                              bits(0.0), kOne, kOne, bits(0.0)}));
     EXPECT_TRUE(exempt.integrator_parameters.empty());
-    EXPECT_FALSE(exempt.generalized_alpha.has_value());
     EXPECT_FALSE(exempt.rate_stencil.has_value());
     const auto identities = systems::operatorStageTimeIdentities(exempt, 64.0);
     EXPECT_TRUE(identities.finite_times);
@@ -470,11 +468,6 @@ TEST(TimeLevel, ParameterBodyIssuesTheListInRecordOrder)
               (std::vector<std::uint64_t>{kT12, kT125, bits(1.23), bits(1.24), kRemainder, bits(params.alpha_f),
                                           bits(params.alpha_m), bits(rate_stencil_time), bits(params.alpha_m),
                                           bits(params.alpha_f), bits(params.gamma), kRemainder}));
-    ASSERT_TRUE(level.generalized_alpha.has_value());
-    EXPECT_EQ(bits(level.generalized_alpha->alpha_f), bits(params.alpha_f));
-    EXPECT_EQ(bits(level.generalized_alpha->alpha_m), bits(params.alpha_m));
-    ASSERT_TRUE(level.generalized_alpha->gamma.has_value());
-    EXPECT_EQ(bits(*level.generalized_alpha->gamma), bits(params.gamma));
     EXPECT_FALSE(level.rate_stencil.has_value());
     // Exact capture exactly when the list is not empty.
     EXPECT_EQ(level.capabilities.exact_capture_required, !level.integrator_parameters.empty());

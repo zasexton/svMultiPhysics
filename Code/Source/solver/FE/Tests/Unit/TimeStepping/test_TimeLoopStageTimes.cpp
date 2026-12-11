@@ -751,7 +751,6 @@ TEST(TimeLoopStageTimes, IssuesTheEndpointLevelBodyForBackwardEulerAndDG0)
                 EXPECT_EQ(realWords(body), realWords(expected));
                 // The endpoint shape, which DG0 has without certifying an endpoint stage.
                 EXPECT_TRUE(level.integrator_parameters.empty());
-                EXPECT_FALSE(level.generalized_alpha.has_value());
                 EXPECT_EQ(level.stage_fraction, 1.0);
                 EXPECT_EQ(level.rate_fraction, 1.0);
                 EXPECT_EQ(bits(level.state_time), bits(level.step_end_time));

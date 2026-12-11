@@ -33,29 +33,6 @@ namespace svmp {
 namespace FE {
 namespace systems {
 
-/**
- * @brief Generalized-alpha coordinates for a neutral operator-stage record.
- *
- * These coordinates describe where the converged operator sampled state and
- * rate.  They do not assert that either sample is an accepted-step endpoint.
- */
-struct OperatorStageGeneralizedAlphaMetadata {
-    Real alpha_f{1.0};
-    Real alpha_m{1.0};
-    // Older fixed-step records carry only alpha_f and alpha_m.
-    std::optional<Real> gamma{};
-
-    [[nodiscard]] Real effectiveGamma() const noexcept {
-        return gamma.value_or(Real{0.5} + alpha_m - alpha_f);
-    }
-
-    [[nodiscard]] friend bool operator==(const OperatorStageGeneralizedAlphaMetadata& lhs,
-                                         const OperatorStageGeneralizedAlphaMetadata& rhs) noexcept {
-        return lhs.alpha_f == rhs.alpha_f && lhs.alpha_m == rhs.alpha_m &&
-               lhs.effectiveGamma() == rhs.effectiveGamma();
-    }
-};
-
 /** Rank-local mesh stamp captured with an operator-stage state snapshot. */
 struct OperatorStageGeometryMetadata {
     std::uint64_t geometry_revision{0};
@@ -120,8 +97,6 @@ struct OperatorStageMeasurementMetadata {
     Real state_time{0.0};
     Real rate_time{0.0};
     Real dt{0.0};
-    std::optional<OperatorStageGeneralizedAlphaMetadata>
-        generalized_alpha{};
     /** Expected rank-local stamp; deliberately excluded from MPI consensus. */
     std::optional<OperatorStageGeometryMetadata> expected_stage_geometry{};
     /**

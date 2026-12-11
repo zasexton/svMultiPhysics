@@ -760,11 +760,11 @@ public:
      * The bordered values are the Newton iterate.  Their accepted history is
      * kept beside them as TimeHistory keeps the field DOFs': history slot 1
      * holds the committed values (the last accepted step), slot k the values
-     * k - 1 steps before, and the committed first-order generalized-alpha
+     * k - 1 steps before, and the integrator's committed first-order
      * rates are kept apart.  commitTimeStep() shifts the slots and commits
      * the rates of the accepted step; beginTimeStep(reset_auxiliary_state)
      * and the rollbacks of a rejected step drop the iterate and the rates of
-     * the step.  While a generalized-alpha stage keeps the rate of the field
+     * the step.  While the integrator's stage keeps the rate of the field
      * DOFs in history slot 2 (setBorderedGlobalRateInSecondSlot), slot 2 of
      * the bordered DOFs is their rate, as the time loop does with the fields.
      */
@@ -1334,7 +1334,7 @@ public:
      * @brief Time-dependent constraint values at a one-step stage time.
      *
      * A stage at t_n + w (t_{n+1} - t_n) whose endpoint is recovered as
-     * u_{n+1} = (u_stage - (1 - w) u_n) / w (generalized-alpha) reaches
+     * u_{n+1} = (u_stage - (1 - w) u_n) / w (the StageEndpointMap) reaches
      * g(t_{n+1}) at constrained DOFs only if the stage imposes the
      * interpolant (1 - w) g(t_n) + w g(t_{n+1}).  g(t_stage) differs from it
      * by O(dt^2) per step, which the endpoint projection turns into a
@@ -2861,7 +2861,7 @@ private:
     std::vector<Real> bordered_global_committed_values_{};
     /// History slots 2, 3, ... of the bordered DOFs (the committed values of the steps before).
     std::vector<std::vector<Real>> bordered_global_older_values_{std::vector<Real>{}};
-    /// The committed first-order generalized-alpha rates of the bordered DOFs.
+    /// The integrator's committed first-order rates of the bordered DOFs.
     std::vector<Real> bordered_global_committed_rates_{};
     /// The rates of the step being finalized, committed by commitTimeStep().
     std::optional<std::vector<Real>> bordered_global_pending_rates_{};
@@ -3202,7 +3202,7 @@ private:
         std::vector<Real>& out) const;
 
     /// Ensure monolithic auxiliary committed-rate buffers exist and are seeded
-    /// for first-order generalized-alpha stage assembly.
+    /// for stage assembly with a dt stencil that carries a first-order rate.
     void ensureMonolithicCommittedRates(const SystemStateView& state);
 
     /// Seed one monolithic block's committed-rate buffer from the committed

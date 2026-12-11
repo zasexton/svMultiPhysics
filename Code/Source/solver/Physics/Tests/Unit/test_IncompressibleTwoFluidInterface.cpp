@@ -3779,7 +3779,6 @@ TEST(IncompressibleTwoFluidModule,
   with("an end time 65 epsilons off the step", rho_half, end_time,
        [](Level& l) { l.step_end_time = movedByEpsilons(l.step_end_time, 65.0); });
   with("DG0 with integrator parameters", dg0, endpoint_branch, [&](Level& l) {
-    l.generalized_alpha = rho_half.generalized_alpha;
     l.integrator_parameters = rho_half.integrator_parameters;
   });
   with("a DG0 state time off the end", dg0, endpoint_branch,
@@ -3790,7 +3789,6 @@ TEST(IncompressibleTwoFluidModule,
        [](Level& l) { l.rate_time = movedByEpsilons(l.rate_time, 65.0); });
   with("generalized-alpha without parameters", rho_half, parameter_branch,
        [](Level& l) {
-         l.generalized_alpha.reset();
          l.integrator_parameters.clear();
        });
   with("a negative gamma", with_gamma(-0.75), parameter_branch, none);
@@ -4085,12 +4083,10 @@ TEST(IncompressibleTwoFluidModule,
   };
   with("generalized-alpha without parameters",
        ts::SchemeKind::GeneralizedAlpha, rho_half, [](auto& o) {
-         o.time_level.generalized_alpha.reset();
          o.time_level.integrator_parameters.clear();
        });
   with("backward Euler with parameters", ts::SchemeKind::BackwardEuler,
        backward_euler, [&](auto& o) {
-         o.time_level.generalized_alpha = rho_half.time_level.generalized_alpha;
          o.time_level.integrator_parameters =
              rho_half.time_level.integrator_parameters;
        });

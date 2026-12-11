@@ -18415,7 +18415,6 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
                                                attempt);
     const auto captured = ts::test::issuedParameterLevel(parameters, attempt);
     level.integrator_parameters = captured.integrator_parameters;
-    level.generalized_alpha = captured.generalized_alpha;
     refused("an endpoint stage with integrator parameters",
             observed(std::move(level)));
   }

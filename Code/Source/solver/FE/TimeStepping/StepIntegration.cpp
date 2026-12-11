@@ -188,8 +188,6 @@ generalizedAlphaTimeLevel(const systems::OperatorStageCapabilities& capabilities
     level.state_time = state_time;
     level.rate_time = rate_time;
     level.dt = dt;
-    level.generalized_alpha =
-        systems::OperatorStageGeneralizedAlphaMetadata{.alpha_f = alpha_f, .alpha_m = alpha_m, .gamma = gamma};
     level.stage_fraction = alpha_f;
     level.rate_fraction = alpha_m;
     level.rate_stencil_time = gamma * alpha_f * dt / alpha_m;

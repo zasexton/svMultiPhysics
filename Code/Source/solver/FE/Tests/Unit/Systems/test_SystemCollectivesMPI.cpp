@@ -489,8 +489,9 @@ TEST(SystemCollectivesMPI, ExactSumSeesANonFiniteTermOnAnyRank)
 
 // The mesh-boundary consensus of an operator-stage record on the
 // communicator: identical records agree, a rank-local geometry stamp or a
-// missing gamma equal to its fallback still agrees, and a record that
-// differs on one rank in one decisive member fails on every rank.
+// gamma recomputed as 0.5 + alpha_m - alpha_f with the same bits still
+// agrees, and a record that differs on one rank in one decisive member fails
+// on every rank.
 TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
 {
     if (worldSize() < 2) {
@@ -549,7 +550,7 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
                  systems::OperatorStageGeometryMetadata{.geometry_revision = 11u};
          },
          true},
-        {"gamma missing, equal to its fallback",
+        {"gamma recomputed as 0.5 + alpha_m - alpha_f, the same bits",
          [&](Stage& s) {
              auto& p = s.integrator_parameters;
              p[kGamma].second = 0.5 + p[kAlphaM].second - p[kAlphaF].second;

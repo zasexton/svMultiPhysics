@@ -8392,12 +8392,12 @@ bool FESystem::borderedGlobalDofIsTimeDependent(GlobalIndex index) const
 
 void FESystem::predictBorderedGlobalStage(const StageEndpointMap& map)
 {
-    // The time loop's predictor of the field DOFs: u += alpha_dt * v.
-    const Real alpha_dt = map.predictor_rate_scale;
+    // The time loop's predictor of the field DOFs: u += predictor_rate_scale * v.
+    const Real predictor_rate_scale = map.predictor_rate_scale;
     for (std::size_t i = 0; i < bordered_global_values_.size(); ++i) {
         if (borderedGlobalDofIsTimeDependent(static_cast<GlobalIndex>(i))) {
             bordered_global_values_[i] = bordered_global_committed_values_[i];
-            bordered_global_values_[i] += alpha_dt * bordered_global_committed_rates_[i];
+            bordered_global_values_[i] += predictor_rate_scale * bordered_global_committed_rates_[i];
         }
     }
 }
@@ -8407,9 +8407,9 @@ void FESystem::finalizeBorderedGlobalStage(const StageEndpointMap& map)
     FE_THROW_IF(!map.updates_rate, InvalidArgumentException,
                 "FESystem::finalizeBorderedGlobalStage: the integrator's map must update the rate");
     // The time loop's constants and update of the field DOFs.
-    const Real inv_af = map.stage_scale;
+    const Real stage_scale = map.stage_scale;
     const Real c_prev = map.previous_scale;
-    const Real inv_gamma_dt = map.increment_scale;
+    const Real increment_scale = map.increment_scale;
     const Real c_old = map.previous_rate_scale;
     std::vector<Real> rates(bordered_global_values_.size(), Real(0.0));
     for (std::size_t i = 0; i < bordered_global_values_.size(); ++i) {
@@ -8417,9 +8417,9 @@ void FESystem::finalizeBorderedGlobalStage(const StageEndpointMap& map)
             continue;
         }
         const Real x_n = bordered_global_committed_values_[i];
-        const Real x = static_cast<Real>(inv_af) * bordered_global_values_[i] + static_cast<Real>(c_prev) * x_n;
+        const Real x = static_cast<Real>(stage_scale) * bordered_global_values_[i] + static_cast<Real>(c_prev) * x_n;
         bordered_global_values_[i] = x;
-        rates[i] = static_cast<Real>(inv_gamma_dt) * (x - x_n) -
+        rates[i] = static_cast<Real>(increment_scale) * (x - x_n) -
                    static_cast<Real>(c_old) * bordered_global_committed_rates_[i];
     }
     bordered_global_pending_rates_ = std::move(rates);
@@ -15824,7 +15824,7 @@ void collectTimeDerivativeInputsFromKernel(const assembly::AssemblyKernel* kerne
     // block's own trial-field identity.  Otherwise a transient field in a
     // fused coupled formulation (for example dt(phi) in level-set transport
     // coupled to an algebraic extension velocity) is incorrectly classified
-    // as algebraic by generalized-alpha time integration.
+    // as algebraic by the time integrator's derivative-field classification.
     if (const auto* k = dynamic_cast<const forms::MonolithicCellKernel*>(kernel)) {
         for (std::size_t i = 0; i < k->numBlocks(); ++i) {
             const auto& block = k->blockSpec(i);
@@ -16435,7 +16435,7 @@ void FESystem::updateMonolithicFinalRates_(const StageEndpointMap& map)
         return;
     }
 
-    const Real inv_gamma_dt = map.increment_scale;
+    const Real increment_scale = map.increment_scale;
     const Real c_old = map.previous_rate_scale;
 
     for (const auto& entry : deployed_aux_entries_) {
@@ -16469,7 +16469,7 @@ void FESystem::updateMonolithicFinalRates_(const StageEndpointMap& map)
                     continue;
                 }
                 final_rate[i] =
-                    inv_gamma_dt * (final_state[i] - committed[i]) -
+                    increment_scale * (final_state[i] - committed[i]) -
                     c_old * committed_rate[i];
             }
             scatterMonolithicCommittedRate(entry, e, final_rate);

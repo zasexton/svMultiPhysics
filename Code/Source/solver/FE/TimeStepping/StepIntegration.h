@@ -133,9 +133,8 @@ endpointTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::s
  * @brief The one parameter level body: a first-order generalized-alpha level
  *
  * Copies @p capabilities, @p record_name, the order, step, attempt, start, end, dt, state and rate times;
- * stage_fraction = alpha_f, rate_fraction = alpha_m, rate_stencil_time = gamma alpha_f dt / alpha_m, the
- * parameters ("alpha_m", "alpha_f", "gamma", "dt") in that order, and the same doubles in the generalized_alpha
- * member.  Pure: it checks nothing.
+ * stage_fraction = alpha_f, rate_fraction = alpha_m, rate_stencil_time = gamma alpha_f dt / alpha_m, and the
+ * parameters ("alpha_m", "alpha_f", "gamma", "dt") in that order.  Pure: it checks nothing.
  */
 [[nodiscard]] systems::OperatorStageMeasurementMetadata
 generalizedAlphaTimeLevel(const systems::OperatorStageCapabilities& capabilities, std::string_view record_name,

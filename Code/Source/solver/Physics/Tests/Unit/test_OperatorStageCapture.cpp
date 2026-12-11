@@ -618,19 +618,10 @@ const std::string kStaleCapture =
     "Dynamic-contact generalized-alpha stage provenance is stale for the "
     "current candidate step.";
 
-/// A level whose parameter @p index is moved by @p delta, in the list and in
-/// the generalized_alpha member that mirrors it.
+/// A level whose parameter @p index is moved by @p delta.
 Level withMovedParameter(Level level, std::size_t index, Real delta)
 {
     level.integrator_parameters.at(index).second += delta;
-    auto& mirror = *level.generalized_alpha;
-    if (index == 0u) {
-        mirror.alpha_m += delta;
-    } else if (index == 1u) {
-        mirror.alpha_f += delta;
-    } else if (index == 2u) {
-        mirror.gamma = *mirror.gamma + delta;
-    }
     return level;
 }
 
@@ -709,7 +700,6 @@ TEST(OperatorStageCapture, CaptureRefusesAnIncompleteOrInconsistentStageWithItsT
     incomplete.emplace_back("step of zero length", generalized_alpha([](Level& level) { level.dt = 0.0; }));
     incomplete.emplace_back("exact-capture level without parameters", generalized_alpha([](Level& level) {
                                 level.integrator_parameters.clear();
-                                level.generalized_alpha.reset();
                             }));
     // The capture's readiness also refuses vectors of another size (with the
     // completeness text) and one vector for both state and rate.

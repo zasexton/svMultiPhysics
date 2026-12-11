@@ -120,8 +120,7 @@ TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGa
         return result;
     };
     // Records of alpha_f = 0.75 and alpha_m = 1 as the parameter level body
-    // issues them; the older record carries the gamma of the fallback,
-    // 0.5 + alpha_m - alpha_f.
+    // issues them, with gamma 0.75 and 0.8: the consensus words carry gamma.
     const auto record = [](double gamma) {
         const auto options = ts::test::schemeOptions(SchemeKind::GeneralizedAlpha);
         return ts::generalizedAlphaTimeLevel(ts::operatorStageCapabilities(options),
@@ -130,12 +129,8 @@ TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGa
                                              /*temporal_order=*/0, /*step=*/0u, /*attempt=*/0u, /*start=*/0.0,
                                              /*end=*/0.0, /*dt=*/0.0, /*state_time=*/0.0, /*rate_time=*/0.0);
     };
-    const auto old_record = record(0.5 + 1.0 - 0.75);
-    auto new_record = record(0.75);
-    EXPECT_EQ(old_record, new_record);
-    EXPECT_EQ(tokens(old_record), tokens(new_record));
-
-    new_record = record(0.8);
+    const auto old_record = record(0.75);
+    const auto new_record = record(0.8);
     EXPECT_NE(old_record, new_record);
     EXPECT_NE(tokens(old_record), tokens(new_record));
 }
@@ -195,9 +190,8 @@ svmp::FE::systems::OperatorStageMeasurementMetadata endpointLevel(
 }
 
 // The level the parameter body issues with alpha_f, alpha_m and gamma of
-// these bits for a step of dt; without gamma it passes the fallback
-// gamma = 0.5 + alpha_m - alpha_f, the value effectiveGamma() gives a record
-// without one.
+// these bits for a step of dt; without gamma it passes the equal-step
+// relation gamma = 0.5 + alpha_m - alpha_f.
 svmp::FE::systems::OperatorStageMeasurementMetadata generalizedAlphaStage(
     std::uint64_t alpha_f,
     std::uint64_t alpha_m,
@@ -216,8 +210,7 @@ svmp::FE::systems::OperatorStageMeasurementMetadata generalizedAlphaStage(
 // The time 1/|a_0| of the rate stencil that a level carries, bit for bit, as
 // the level bodies compute it: the endpoint form state_time - step_start_time
 // (not dt), and the generalized-alpha form gamma * alpha_f * dt / alpha_m,
-// also with the fallback gamma = 0.5 + alpha_m - alpha_f of a record without
-// gamma.
+// also with the equal-step gamma = 0.5 + alpha_m - alpha_f.
 TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
 {
     struct Row {
@@ -241,15 +234,15 @@ TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
         {"generalized-alpha rho_inf = 0.5",
          generalizedAlphaStage(kAlphaFHalf, kAlphaMHalf, kGammaHalf, kStepTenth),
          0x3fab4e81b4e81b50u},
-        {"generalized-alpha rho_inf = 0.5, fallback gamma",
+        {"generalized-alpha rho_inf = 0.5, gamma = 0.5 + alpha_m - alpha_f",
          generalizedAlphaStage(kAlphaFHalf, kAlphaMHalf, std::nullopt, kStepTenth),
          0x3fab4e81b4e81b50u},
         {"generalized-alpha rho_inf = 0.5, shorter step",
          generalizedAlphaStage(kAlphaFHalf, kAlphaMHalfShorter, kGammaHalfShorter, kThirdStep),
          0x3f9c71c71c71c701u},
-        // The fallback is the equal-step gamma, not the recorded
+        // 0.5 + alpha_m - alpha_f is the equal-step gamma, not the
         // nonuniform one.
-        {"generalized-alpha rho_inf = 0.5, shorter step, fallback gamma",
+        {"generalized-alpha rho_inf = 0.5, shorter step, gamma = 0.5 + alpha_m - alpha_f",
          generalizedAlphaStage(kAlphaFHalf, kAlphaMHalfShorter, std::nullopt, kThirdStep),
          0x3f9b7f0d4629b7d4u},
         // alpha_f = 1 is still a generalized-alpha stage: gamma dt / alpha_m,
@@ -267,18 +260,6 @@ TEST(OperatorStageMetadata, RateStencilTimeKeepsItsOperandsBitForBit)
     }
     EXPECT_NE(bits(rows[0].stage.rate_stencil_time), kStepTenth);
     EXPECT_NE(bits(rows[8].stage.rate_stencil_time), kStepTenth);
-
-    // The fallback gamma itself, on equal and on unequal steps, of a record
-    // without gamma.
-    using svmp::FE::systems::OperatorStageGeneralizedAlphaMetadata;
-    EXPECT_EQ(bits(OperatorStageGeneralizedAlphaMetadata{.alpha_f = fromBits(kAlphaFHalf),
-                                                         .alpha_m = fromBits(kAlphaMHalf)}
-                       .effectiveGamma()),
-              kGammaHalf);
-    EXPECT_EQ(bits(OperatorStageGeneralizedAlphaMetadata{.alpha_f = fromBits(kAlphaFHalf),
-                                                         .alpha_m = fromBits(kAlphaMHalfShorter)}
-                       .effectiveGamma()),
-              0x3fe6186186186187u);
 }
 
 // The outcome of the mesh-boundary consensus of an operator-stage record:
@@ -336,7 +317,7 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
                  systems::OperatorStageGeometryMetadata{.geometry_revision = 11u};
          },
          true, false},
-        {"gamma missing, equal to its fallback",
+        {"gamma recomputed as 0.5 + alpha_m - alpha_f, the same bits",
          [&](Stage& s) {
              auto& p = s.integrator_parameters;
              p[kGamma].second = Real{0.5} + p[kAlphaM].second - p[kAlphaF].second;
@@ -370,16 +351,16 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
         }
     }
 
-    // A recorded gamma that differs from the fallback disagrees with a
-    // record that carries the fallback.
+    // A gamma that differs from 0.5 + alpha_m - alpha_f disagrees with a
+    // record that carries 0.5 + alpha_m - alpha_f.
     auto recorded = generalized_alpha;
     recorded.integrator_parameters[kGamma].second = fromBits(kAlphaFHalf);
-    auto fallback = generalized_alpha;
-    fallback.integrator_parameters[kGamma].second = Real{0.5} +
-                                                    fallback.integrator_parameters[kAlphaM].second -
-                                                    fallback.integrator_parameters[kAlphaF].second;
-    EXPECT_FALSE(agree(recorded, fallback));
-    EXPECT_FALSE(agree(fallback, recorded));
+    auto equal_step = generalized_alpha;
+    equal_step.integrator_parameters[kGamma].second = Real{0.5} +
+                                                      equal_step.integrator_parameters[kAlphaM].second -
+                                                      equal_step.integrator_parameters[kAlphaF].second;
+    EXPECT_FALSE(agree(recorded, equal_step));
+    EXPECT_FALSE(agree(equal_step, recorded));
 }
 
 // The consensus words of a level carry the count of its integrator
@@ -672,14 +653,12 @@ TEST(MeshNormalConstraintStageMeasurements, StageAcceptsEveryObservedLevelAndKee
     with("an end time 65 epsilons off the step", rho_half, end_time,
          [](Level& l) { l.step_end_time = movedByEpsilons(l.step_end_time, 65.0); });
     with("DG0 with integrator parameters", dg0, endpoint_branch, [&](Level& l) {
-        l.generalized_alpha = rho_half.generalized_alpha;
         l.integrator_parameters = rho_half.integrator_parameters;
     });
     with("a DG0 state time off the end", dg0, endpoint_branch, [&](Level& l) { l.state_time += later; });
     with("a backward-Euler rate time off the end", backward_euler, endpoint_branch,
          [&](Level& l) { l.rate_time += later; });
     with("generalized-alpha without parameters", rho_half, parameters_missing, [](Level& l) {
-        l.generalized_alpha.reset();
         l.integrator_parameters.clear();
     });
     with("a generalized-alpha state time off the stage", rho_half, parameter_branch,
@@ -793,11 +772,9 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
         rows.push_back({name, run, std::move(observation)});
     };
     with("generalized-alpha without parameters", SchemeKind::GeneralizedAlpha, rho_half, [](auto& o) {
-        o.time_level.generalized_alpha.reset();
         o.time_level.integrator_parameters.clear();
     });
     with("backward Euler with parameters", SchemeKind::BackwardEuler, backward_euler, [&](auto& o) {
-        o.time_level.generalized_alpha = rho_half.time_level.generalized_alpha;
         o.time_level.integrator_parameters = rho_half.time_level.integrator_parameters;
     });
     with("temporal order two", SchemeKind::DG0, dg0, [](auto& o) {
