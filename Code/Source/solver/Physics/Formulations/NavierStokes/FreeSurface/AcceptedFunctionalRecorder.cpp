@@ -1505,7 +1505,7 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
     return out;
   }
   const auto& system = *sim.fe_system;
-  const systems::CollectiveCommunicator comm(activeMeshCommunicator(system));
+  const auto comm = systems::activeCollectiveCommunicator(system);
   const auto record_declarations =
       functionalRecords(*sim.fe_system).functionalDeclarations();
   const auto* context = system.cutIntegrationContext();
@@ -1805,7 +1805,7 @@ std::optional<std::vector<svmp::FE::Real>> evaluateDeclaredFreeSurfaceFunctional
         "[svMultiPhysics::Application] Declared free-surface functionals require an FE system.");
   }
   const auto& system = *sim.fe_system;
-  const systems::CollectiveCommunicator comm(activeMeshCommunicator(system));
+  const auto comm = systems::activeCollectiveCommunicator(system);
   std::vector<svmp::FE::forms::FormExpr> forms;
   bool complete = !sums.empty();
   for (const auto& terms : sums) {

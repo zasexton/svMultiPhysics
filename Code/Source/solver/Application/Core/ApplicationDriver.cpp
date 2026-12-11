@@ -300,7 +300,7 @@ std::shared_ptr<svmp::FE::post::ScalarHistoryWriter> makeScalarHistoryWriter(
       !general.save_results_in_folder.value().empty()) {
     directory = general.save_results_in_folder.value();
   }
-  const svmp::FE::systems::CollectiveCommunicator comm(svmp::FE::systems::activeMeshCommunicator(*sim.fe_system));
+  const auto comm = svmp::FE::systems::activeCollectiveCommunicator(*sim.fe_system);
   std::exception_ptr failure;
   if (comm.rank() == 0) try { std::filesystem::create_directories(directory); }
   catch (...) { failure = std::current_exception(); }

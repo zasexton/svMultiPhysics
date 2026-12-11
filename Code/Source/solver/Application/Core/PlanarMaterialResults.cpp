@@ -113,7 +113,7 @@ level_set::PlanarMaterialSignedDistance updatePlanarMaterialDistance(
 {
     auto& system = *sim.fe_system;
     auto& mesh = *sim.primary_mesh;
-    const systems::CollectiveCommunicator comm = systems::activeMeshCommunicator(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
     const auto& field = system.fieldDofHandler(fluid.level_set);
     auto result = level_set::derivePlanarMaterialSignedDistance(cut, assembly::MeshAccess(mesh), field);
     if (result.interface_segments == 0)

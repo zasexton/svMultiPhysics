@@ -28,16 +28,6 @@ using FE::interfaces::PlanarMaterialTriangle;
 using FE::interfaces::PlanarTriangleCoordinates;
 using FE::systems::CollectiveCommunicator;
 
-CollectiveCommunicator flowCommunicator(const FE::systems::FESystem& system)
-{
-#if FE_HAS_MPI
-    return CollectiveCommunicator(system.activeMpiCommunicator());
-#else
-    (void)system;
-    return {};
-#endif
-}
-
 template<class F>
 void prepareCollectively(const CollectiveCommunicator& comm, const char* phase, F&& prepare)
 {
@@ -180,7 +170,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
 {
     auto& system = transient.system();
     const auto& mesh = system.meshAccess();
-    const auto comm = flowCommunicator(system);
+    const auto comm = FE::systems::activeCollectiveCommunicator(system);
     const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
     const Real start_time = committed.time();
     const Real dt = requested.dt;
@@ -695,7 +685,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     const std::function<void(const PlanarMaterialCut&, const PlanarMaterialP1Layout&, Real, Real)>& on_material_accepted,
     const PlanarMaterialFlowBalanceObserver& on_component_balance, Real initial_step_ceiling)
 {
-    const auto comm = flowCommunicator(transient.system());
+    const auto comm = FE::systems::activeCollectiveCommunicator(transient.system());
     prepareCollectively(comm, "validate carried flow schedule", [&] {
         const ts::TimeLoop validated(schedule);
     });

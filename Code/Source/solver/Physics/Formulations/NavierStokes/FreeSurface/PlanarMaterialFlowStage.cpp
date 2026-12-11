@@ -85,11 +85,7 @@ private:
 
     void validate(const fs::FESystem& system, bool assembly) const
     {
-#if FE_HAS_MPI
-        const fs::CollectiveCommunicator comm(system.dofHandler().mpiComm());
-#else
-        const fs::CollectiveCommunicator comm;
-#endif
+        const auto comm = fs::activeCollectiveCommunicator(system.dofHandler());
         const auto* context = system.cutIntegrationContext();
         if (!context || !context->materialTrajectoryBinding(marker_)) {
             // The initial setup is also used to allocate the level-set seed.
@@ -445,11 +441,7 @@ void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& 
 PlanarMaterialFlowStage preparePlanarMaterialFlowStage(const FE::systems::FESystem& system,
     const FE::interfaces::PlanarMaterialCut& cut, FE::Real map_elapsed, FE::Real assembly_elapsed)
 {
-#if FE_HAS_MPI
-    const FE::systems::CollectiveCommunicator comm(system.activeMpiCommunicator());
-#else
-    const FE::systems::CollectiveCommunicator comm;
-#endif
+    const auto comm = FE::systems::activeCollectiveCommunicator(system);
     const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
     const auto* frozen = system.cutIntegrationContext();
     const auto& mesh = system.meshAccess();

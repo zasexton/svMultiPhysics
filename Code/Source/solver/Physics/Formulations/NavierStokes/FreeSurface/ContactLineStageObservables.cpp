@@ -49,20 +49,6 @@ using svmp::FE::systems::collectiveSumSize;
 using svmp::FE::systems::requireCollectivePhasePreparation;
 using svmp::FE::systems::snapshotFieldAccess;
 
-// The active communicator of the FE system (the Mesh communicator of the
-// callers when FE is built with the Mesh library).
-svmp::FE::systems::CollectiveCommunicator activeSystemCommunicator(
-    const svmp::FE::systems::FESystem& system)
-{
-#if FE_HAS_MPI
-  return svmp::FE::systems::CollectiveCommunicator(
-      system.activeMpiCommunicator());
-#else
-  (void)system;
-  return {};
-#endif
-}
-
 /**
  * The wall-slip dissipation of each wall of an accepted contact stage as the
  * declared wall functional "wall.<b>.wall_slip_dissipation" of its interface
@@ -169,7 +155,7 @@ evaluateAcceptedFreeSurfaceContactStages(
     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
     std::span<const svmp::FE::Real> stage_solution)
 {
-  const auto comm = activeSystemCommunicator(system);
+  const auto comm = svmp::FE::systems::activeCollectiveCommunicator(system);
   const auto dynamic_count = static_cast<std::size_t>(std::count_if(
       declarations.begin(),
       declarations.end(),
@@ -504,11 +490,7 @@ captureAcceptedContactStageWallConstraints(
         accepted_contact_stages)
 {
   std::vector<svmp::FE::level_set::LevelSetWallContactConstraint> captured;
-#if FE_HAS_MPI
-  const svmp::FE::systems::CollectiveCommunicator comm(system.activeMpiCommunicator());
-#else
-  const svmp::FE::systems::CollectiveCommunicator comm{};
-#endif
+  const auto comm = svmp::FE::systems::activeCollectiveCommunicator(system);
   const auto* context = system.cutIntegrationContext();
   if (collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) != 1.0) {
     throw std::runtime_error(

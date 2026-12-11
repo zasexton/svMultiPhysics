@@ -43,21 +43,6 @@ using BackgroundKey = std::array<std::uint64_t, 5>;
 using BackgroundRows = std::map<BackgroundKey, GlobalIndex>;
 constexpr auto non_volume = std::numeric_limits<std::uint64_t>::max();
 
-systems::CollectiveCommunicator communicator(const systems::FESystem& system)
-{
-#if FE_HAS_MPI
-    int initialized = 0, finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized)
-        MPI_Finalized(&finalized);
-    if (initialized && !finalized && system.activeMpiCommunicator() != MPI_COMM_NULL)
-        return systems::CollectiveCommunicator(system.activeMpiCommunicator());
-#else
-    (void)system;
-#endif
-    return {};
-}
-
 template <typename Work>
 void collectivelyPrepare(const systems::CollectiveCommunicator& comm, std::string_view phase, Work&& work)
 {
@@ -589,7 +574,7 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
     FieldId velocity, FieldId pressure, const Layout& source_layout,
     const interfaces::PlanarMaterialCut& source_cut, PlanarMaterialFlowTimeLevel level)
 {
-    const auto comm = communicator(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
     std::shared_ptr<PlanarMaterialFlowHistory::Data> data;
     collectivelyPrepare(comm, "validate native flow history vector sizes", [&] {
         const auto n = system.dofHandler().getNumDofs();
@@ -677,7 +662,7 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
     const backends::BackendFactory& factory, int quadrature_order,
     const systems::PlanarMaterialSourceDensity& density)
 {
-    const auto comm = communicator(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
     std::vector<std::uint64_t> words;
     collectivelyPrepare(comm, "select accepted flow history", [&] {
         if (!captured.data_)
@@ -749,7 +734,7 @@ std::vector<std::uint64_t> packPlanarMaterialTimeHistory(
     const systems::FESystem& system, const timestepping::TimeHistory& history,
     FieldId velocity, FieldId pressure, const Layout& layout, const interfaces::PlanarMaterialCut& cut)
 {
-    const auto comm = communicator(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
     auto packet = packetLayout(system, velocity, pressure, layout, cut, comm);
     auto words = std::move(packet.identity);
     collectivelyPrepare(comm, "prepare native flow restart slots", [&] {
@@ -792,7 +777,7 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
     FieldId velocity, FieldId pressure, const Layout& layout, const interfaces::PlanarMaterialCut& cut,
     std::span<const std::uint64_t> words)
 {
-    const auto comm = communicator(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
     if (!systems::collectiveCanonicalWordsAgree(words, comm, "read native flow restart"))
         throw std::invalid_argument("native flow restart packets differ across ranks");
     collectivelyPrepare(comm, "check native flow restart packet", [&] {
