@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include "Constraints/DirichletBC.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormKernels.h"
 #include "Forms/Forms.h"
@@ -36,6 +37,7 @@
 #include "TimeStepping/TimeLoop.h"
 
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -57,25 +59,39 @@ struct PressureRun {
     std::vector<double> stage_p{};
 };
 
-std::optional<PressureRun> runStagePressure(double rho_inf,
-                                            double dt,
-                                            double t_end,
-                                            double p0,
-                                            const std::function<double(double)>& f)
+/// The single tetrahedron with the field u (P1, du/dt = 0) and the field p
+/// (P0, p = f(t), declared an endpoint field) in the operator "op", set up
+/// with the DOFs @p fixed_dofs of u held at @p fixed_values.
+struct EndpointFieldSystem {
+    std::shared_ptr<forms::test::SingleTetraMeshAccess> mesh{};
+    std::shared_ptr<svmp::FE::spaces::H1Space> u_space{};
+    std::shared_ptr<svmp::FE::spaces::L2Space> p_space{};
+    std::unique_ptr<svmp::FE::systems::FESystem> sys{};
+    svmp::FE::FieldId u_id{};
+    svmp::FE::FieldId p_id{};
+};
+
+EndpointFieldSystem endpointFieldSystem(const std::function<double(double)>& f,
+                                        std::vector<svmp::FE::GlobalIndex> fixed_dofs = {},
+                                        std::vector<double> fixed_values = {})
 {
-    auto mesh = std::make_shared<forms::test::SingleTetraMeshAccess>();
-    auto u_space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
-    auto p_space = std::make_shared<svmp::FE::spaces::L2Space>(svmp::FE::ElementType::Tetra4, 0);
-    svmp::FE::systems::FESystem sys(mesh);
-    const auto u_id = sys.addField(svmp::FE::systems::FieldSpec{.name = "u", .space = u_space, .components = 1});
-    const auto p_id = sys.addField(svmp::FE::systems::FieldSpec{.name = "p", .space = p_space, .components = 1});
+    EndpointFieldSystem out;
+    out.mesh = std::make_shared<forms::test::SingleTetraMeshAccess>();
+    out.u_space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
+    out.p_space = std::make_shared<svmp::FE::spaces::L2Space>(svmp::FE::ElementType::Tetra4, 0);
+    out.sys = std::make_unique<svmp::FE::systems::FESystem>(out.mesh);
+    auto& sys = *out.sys;
+    const auto u_id = out.u_id =
+        sys.addField(svmp::FE::systems::FieldSpec{.name = "u", .space = out.u_space, .components = 1});
+    const auto p_id = out.p_id =
+        sys.addField(svmp::FE::systems::FieldSpec{.name = "p", .space = out.p_space, .components = 1});
     sys.addOperator("op");
     sys.attachment<ts::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(p_id);
 
-    const auto u = forms::FormExpr::trialFunction(*u_space, "u");
-    const auto v = forms::FormExpr::testFunction(*u_space, "v");
-    const auto p = forms::FormExpr::trialFunction(*p_space, "p");
-    const auto q = forms::FormExpr::testFunction(*p_space, "q");
+    const auto u = forms::FormExpr::trialFunction(*out.u_space, "u");
+    const auto v = forms::FormExpr::testFunction(*out.u_space, "v");
+    const auto p = forms::FormExpr::trialFunction(*out.p_space, "p");
+    const auto q = forms::FormExpr::testFunction(*out.p_space, "q");
     const auto source = forms::FormExpr::coefficient(
         "stage_pressure", forms::TimeScalarCoefficient([f](Real, Real, Real, Real t) {
             return static_cast<Real>(f(static_cast<double>(t)));
@@ -87,9 +103,25 @@ std::optional<PressureRun> runStagePressure(double rho_inf,
     sys.addCellKernel("op", p_id, p_id,
                       std::make_shared<forms::NonlinearFormKernel>(
                           compiler.compileResidual(((p - source) * q).dx()), forms::ADMode::Forward));
+    if (!fixed_dofs.empty()) {
+        sys.addConstraint(std::make_unique<svmp::FE::constraints::DirichletBC>(std::move(fixed_dofs),
+                                                                              std::move(fixed_values)));
+    }
     svmp::FE::systems::SetupInputs inputs;
     inputs.topology_override = ts_test::singleTetraTopology();
     sys.setup({}, inputs);
+    return out;
+}
+
+std::optional<PressureRun> runStagePressure(double rho_inf,
+                                            double dt,
+                                            double t_end,
+                                            double p0,
+                                            const std::function<double(double)>& f)
+{
+    const auto system = endpointFieldSystem(f);
+    auto& sys = *system.sys;
+    const auto p_id = system.p_id;
 
     svmp::FE::systems::TransientSystem transient(
         sys, std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
@@ -303,6 +335,71 @@ TEST(TimeLoopEndpointPressure, StageConstraintLeavesAnAlternatingEndpointDefectA
             EXPECT_NEAR(next, -rho_inf * defect, 1e-12) << "step " << n;
             defect = next;
         }
+    }
+}
+
+/// A history transferred to the system of endpointFieldSystem with u_0 and u_1
+/// held at 0.65 and -1.25: its endpoint misses both values and every entry
+/// carries a rate.  @p distribute reapplies the endpoint constraints.
+struct TransferredEndpoint {
+    std::vector<Real> projected{0.4, -1.0, 0.3, 0.7, 2.25};
+    std::vector<Real> rate{0.125, 1.5, -0.375, 0.875, 0.625};
+    std::vector<Real> fixed{0.65, -1.25};
+    std::vector<Real> u{};
+    std::vector<Real> u_dot{};
+};
+
+std::optional<TransferredEndpoint>
+transferEndpoint(const std::function<void(svmp::FE::systems::FESystem&, ts::TimeHistory&)>& distribute)
+{
+    TransferredEndpoint out;
+    const auto system = endpointFieldSystem([](double) { return 0.0; }, {0, 1}, out.fixed);
+    auto& sys = *system.sys;
+    auto factory = ts_test::createTestFactory();
+    if (!factory) {
+        ADD_FAILURE() << "Eigen backend not available";
+        return std::nullopt;
+    }
+    EXPECT_EQ(sys.fieldDofOffset(system.u_id), 0);
+    EXPECT_EQ(sys.fieldDofOffset(system.p_id), 4);
+    auto history = ts::TimeHistory::allocate(*factory, sys.dofHandler().getNumDofs(), 2, true);
+    ts_test::setVectorByDof(history.u(), out.projected);
+    ts_test::setVectorByDof(history.uDot(), out.rate);
+    distribute(sys, history);
+    out.u = ts_test::getVectorByDof(history.u());
+    out.u_dot = ts_test::getVectorByDof(history.uDot());
+    return out;
+}
+
+TEST(TimeLoopEndpointTransfer, ReappliedConstraintsCorrectTheCarriedRateOverTheRateUpdateInterval)
+{
+    // The interval of a first-order generalized-alpha step of length dt after
+    // a step of previous_dt is dt gamma, in the operand order the planar
+    // material step used (dt, then times gamma); an endpoint step's is dt.
+    constexpr double dt = 0.05;
+    constexpr double previous_dt = 0.035;
+    const auto parameters = ts::utils::generalizedAlphaFirstOrderForStep(0.5, previous_dt, dt);
+    double gamma_dt = dt;
+    gamma_dt *= parameters.gamma;
+    ASSERT_NE(ts_test::bits(gamma_dt), ts_test::bits(dt * parameters.alpha_f));
+    for (const double interval : {gamma_dt, dt}) {
+        SCOPED_TRACE(interval);
+        const auto out = transferEndpoint([&](auto& sys, auto& history) {
+            ts::distributeTransferredGeneralizedAlphaEndpoint(sys, history, "op", interval);
+        });
+        ASSERT_TRUE(out.has_value());
+        ASSERT_EQ(out->u.size(), 5u);
+        ASSERT_EQ(out->u_dot.size(), 5u);
+        for (std::size_t i = 0; i < 4u; ++i) {
+            SCOPED_TRACE(i);
+            const Real endpoint = i < 2u ? out->fixed[i] : out->projected[i];
+            EXPECT_EQ(ts_test::bits(out->u[i]), ts_test::bits(endpoint));
+            EXPECT_EQ(ts_test::bits(out->u_dot[i]),
+                      ts_test::bits(out->rate[i] + (endpoint - out->projected[i]) / interval));
+        }
+        // The field without a time derivative keeps its endpoint and carries no rate.
+        EXPECT_EQ(ts_test::bits(out->u[4]), ts_test::bits(out->projected[4]));
+        EXPECT_EQ(ts_test::bits(out->u_dot[4]), ts_test::bits(0.0));
     }
 }
 

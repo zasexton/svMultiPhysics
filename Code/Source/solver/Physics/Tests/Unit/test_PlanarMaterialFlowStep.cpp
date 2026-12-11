@@ -16,6 +16,7 @@
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
+#include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
 #include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
@@ -72,7 +73,12 @@ private:
     }
 };
 
-void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, bool rebased_clock = false)
+/// The integrators checkAcceleratingDrop runs: the generalized-alpha step of its other modes, every integrator
+/// at the planar step's gate, or one step under backward Euler.
+enum class DropIntegrators { GeneralizedAlpha, Gate, BackwardEuler };
+
+void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, bool rebased_clock = false,
+                           DropIntegrators integrators = DropIntegrators::GeneralizedAlpha)
 {
     constexpr double speed = .4, acceleration = .4, dt = .05, previous_dt = .035, pressure = 1.7;
     const CellShape tri{CellFamily::Triangle, 3, 1};
@@ -161,6 +167,55 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         ts::GeneralizedAlphaFirstOrderIntegratorOptions{a.alpha_m, a.alpha_f, a.gamma, 0});
     FE::systems::TransientSystem transient(system, integrator);
     const auto refresh = [&](const ts::TimeHistory&) { (void)geometry.refresh(); };
+    if (integrators == DropIntegrators::Gate) {
+        // Only an integrator whose attempts are observed (backward Euler, DG0, generalized-alpha) prepares a
+        // material stage: every other one is refused before any geometry, and the three reach the stage's
+        // geometry refresh.
+        struct ReachedStageGeometry {};
+        for (const auto scheme : ts::test::kSchemeKinds) {
+            SCOPED_TRACE(static_cast<int>(scheme));
+            const bool observed = scheme == ts::SchemeKind::BackwardEuler || scheme == ts::SchemeKind::DG0 ||
+                                  scheme == ts::SchemeKind::GeneralizedAlpha;
+            auto gated = options;
+            gated.scheme = scheme;
+            try {
+                (void)flow::advancePlanarMaterialFlow(transient, *service, input, gated, 4, 1.e-11, make_solvers,
+                    [](const ts::TimeHistory&) { throw ReachedStageGeometry{}; });
+                ADD_FAILURE() << "the step neither refused the integrator nor prepared a stage";
+            } catch (const ReachedStageGeometry&) {
+                EXPECT_TRUE(observed);
+            } catch (const std::invalid_argument& refused) {
+                EXPECT_FALSE(observed);
+                EXPECT_STREQ(refused.what(), "invalid first-order planar material fluid step");
+            }
+            EXPECT_EQ(system.cutIntegrationContext(), accepted_context);
+            EXPECT_EQ(service->captureMaterialSource("drop"), source);
+        }
+        return;
+    }
+    if (integrators == DropIntegrators::BackwardEuler) {
+        // The stage of an endpoint integrator is the endpoint, dt bit for bit, and the material moves with the
+        // solved endpoint velocity over the whole step: its centroid advances by dt (speed + dt acceleration),
+        // where the generalized-alpha stage's trajectory, linear in time, gives dt (speed + dt acceleration / 2).
+        auto endpoint_options = options;
+        endpoint_options.scheme = ts::SchemeKind::BackwardEuler;
+        FE::systems::TransientSystem endpoint(system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
+        const auto step = flow::advancePlanarMaterialFlow(endpoint, *service, input, endpoint_options, 4, 1.e-11,
+                                                          make_solvers, refresh);
+        EXPECT_EQ(ts::test::bits(step.map_elapsed), ts::test::bits(dt));
+        EXPECT_LE(step.kinematic_defect, 1.e-11);
+        double area = 0., moment = 0.;
+        for (const auto& rule : step.material->domain.volumeQuadratureRules()) {
+            if (rule.side != FE::geometry::CutIntegrationSide::Negative) continue;
+            for (const auto& q : FE::geometry::mapCutQuadratureRuleToPhysical(system.meshAccess(), rule).points) {
+                area += q.physical_weight;
+                moment += q.physical_weight * q.physical_point[0];
+            }
+        }
+        EXPECT_NEAR(area, .02, 1.e-13);
+        EXPECT_NEAR(moment / area, .8/3. + dt * (speed + dt * acceleration), 1.e-10);
+        return;
+    }
     if (rebased_clock) {
         constexpr double start = .001, end = .01, interval = end - start;
         ASSERT_NE(start + interval, end);
@@ -340,6 +395,11 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
     }
     auto step = flow::advancePlanarMaterialFlow(transient, *service, input, options, 4, 1.e-11,
                                                      make_solvers, refresh);
+    // The stage lies alpha_f dt into the step (dt, then times alpha_f), so the
+    // map after the endpoint transfer spans the rest of the step bit for bit.
+    double stage_elapsed = dt;
+    stage_elapsed *= a.alpha_f;
+    EXPECT_EQ(ts::test::bits(step.map_elapsed), ts::test::bits(dt - stage_elapsed));
     EXPECT_EQ(step.geometry_iterations, 2);
     EXPECT_LE(step.kinematic_defect, 1.e-11);
     EXPECT_NEAR(step.history.time(), .25, 1.e-14);
@@ -390,6 +450,16 @@ TEST(PlanarMaterialFlow, ReimposesNewStrongEndpointConditionsAndReconcilesTheMat
 TEST(PlanarMaterialFlow, RetriesTheProjectedEndpointAndPublishesOnlyAcceptedIntervals)
 {
     checkAcceleratingDrop(true, true);
+}
+
+TEST(PlanarMaterialFlow, PreparesAStageOnlyUnderAnIntegratorWithObservedAttempts)
+{
+    checkAcceleratingDrop(false, false, false, DropIntegrators::Gate);
+}
+
+TEST(PlanarMaterialFlow, MovesTheMaterialWithTheEndpointVelocityUnderBackwardEuler)
+{
+    checkAcceleratingDrop(false, false, false, DropIntegrators::BackwardEuler);
 }
 
 class PredictorController final : public ts::StepController {
