@@ -90,6 +90,14 @@ namespace {
 /// The parameter names of a first-order generalized-alpha level, in record order.
 constexpr std::array<std::string_view, 4> kFirstOrderParameterNames{"alpha_m", "alpha_f", "gamma", "dt"};
 
+/// Whether @p parameters are exactly the entries generalizedAlphaTimeLevel issues, in its order.
+bool issuedFirstOrderEntries(const std::vector<std::pair<std::string, Real>>& parameters) noexcept
+{
+    return parameters.size() == kFirstOrderParameterNames.size() &&
+           std::equal(parameters.begin(), parameters.end(), kFirstOrderParameterNames.begin(),
+                      [](const auto& entry, std::string_view name) { return entry.first == name; });
+}
+
 } // namespace
 
 systems::OperatorStageCapabilities operatorStageCapabilities(const TimeLoopOptions& options) noexcept
@@ -261,11 +269,7 @@ TimeLevelParameterAgreement timeLevelParametersAgree(const systems::OperatorStag
     if (parameters.empty()) {
         return {.family = true, .stage_fraction = true, .step = true};
     }
-    const bool issued_entries =
-        parameters.size() == kFirstOrderParameterNames.size() &&
-        std::equal(parameters.begin(), parameters.end(), kFirstOrderParameterNames.begin(),
-                   [](const auto& entry, std::string_view name) { return entry.first == name; });
-    if (!issued_entries) {
+    if (!issuedFirstOrderEntries(parameters)) {
         return {};
     }
     const Real alpha_m = parameters[0].second;
@@ -275,6 +279,21 @@ TimeLevelParameterAgreement timeLevelParametersAgree(const systems::OperatorStag
     return {.family = generalizedAlphaFirstOrderFamilyContains(alpha_m, alpha_f, gamma, dt),
             .stage_fraction = systems::finiteValuesAgree(level.stage_fraction, alpha_f, Real{512.0}),
             .step = systems::finiteValuesAgree(dt, step, Real{512.0})};
+}
+
+Real timeLevelRateUpdateInterval(const systems::OperatorStageMeasurementMetadata& level) noexcept
+{
+    const auto& parameters = level.integrator_parameters;
+    if (parameters.empty()) {
+        return level.capabilities.endpoint_work_eligible ? level.dt : std::numeric_limits<Real>::quiet_NaN();
+    }
+    if (!issuedFirstOrderEntries(parameters)) {
+        return std::numeric_limits<Real>::quiet_NaN();
+    }
+    // The first-order rate update divides the endpoint increment by gamma dt.
+    Real interval = level.dt;
+    interval *= parameters[2].second;
+    return interval;
 }
 
 RecordedTimeLevelCheck checkRecordedTimeLevel(const systems::OperatorStageMeasurementMetadata& level,

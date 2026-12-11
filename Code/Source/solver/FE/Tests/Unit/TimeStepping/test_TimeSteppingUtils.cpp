@@ -772,6 +772,41 @@ TEST(TimeLevel, ParameterAgreementReportsEachPart)
     EXPECT_FALSE(ts::timeLevelParametersAgree(level, dt + 600.0 * eps).step);
 }
 
+// The rate-update interval: dt times the issued gamma entry (dt, then times
+// gamma) for a level with parameters; dt for a level eligible for endpoint
+// work; NaN for every other level and for parameters that are not the
+// entries the parameter body issues.
+TEST(TimeLevel, RateUpdateIntervalIsTheStepTimesTheIssuedGamma)
+{
+    const double dt = fromBits(kRemainder);
+    const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, dt);
+    const ts_test::IssuedAttempt attempt{.step = 3u, .attempt = 0u, .start = fromBits(kT12), .end = fromBits(kT125),
+                                         .dt = dt};
+    double gamma_dt = dt;
+    gamma_dt *= params.gamma;
+    const auto level = ts_test::issuedParameterLevel(params, attempt);
+    EXPECT_EQ(bits(ts::timeLevelRateUpdateInterval(level)), bits(gamma_dt));
+    EXPECT_NE(bits(ts::timeLevelRateUpdateInterval(level)), bits(level.rate_stencil_time));
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        const double interval = ts::timeLevelRateUpdateInterval(ts_test::issuedEndpointLevel(scheme, attempt));
+        if (scheme == ts::SchemeKind::BackwardEuler) {
+            EXPECT_EQ(bits(interval), bits(dt));
+        } else {
+            EXPECT_TRUE(std::isnan(interval));
+        }
+    }
+    auto other_names = level;
+    other_names.integrator_parameters[2].first = "x";
+    EXPECT_TRUE(std::isnan(ts::timeLevelRateUpdateInterval(other_names)));
+    auto other_order = level;
+    std::swap(other_order.integrator_parameters[1], other_order.integrator_parameters[2]);
+    EXPECT_TRUE(std::isnan(ts::timeLevelRateUpdateInterval(other_order)));
+    auto shorter = level;
+    shorter.integrator_parameters.pop_back();
+    EXPECT_TRUE(std::isnan(ts::timeLevelRateUpdateInterval(shorter)));
+}
+
 // Membership: a captured level belongs to the current attempt when its step,
 // attempt, start, dt and end agree with the attempt interval of the history.
 TEST(TimeLevel, MembershipChecksTheAttemptInterval)

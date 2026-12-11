@@ -347,10 +347,14 @@ private:
 };
 
 /// Reapply endpoint constraints after a reconstructed first-order endpoint
-/// and its rate have been transferred to another FE layout. Previous solution
-/// slots stay at their own times.
-void distributeTransferredGeneralizedAlphaEndpoint(systems::FESystem& system, TimeHistory& history,
-                                                   const systems::OperatorTag& residual_op, double gamma_dt);
+/// and its rate have been transferred to another FE layout, and correct the
+/// carried rate by the constraint change over the rate-update interval of
+/// @p level, the time level the integrator issued for the attempt
+/// (timeLevelRateUpdateInterval). Fields without a time derivative carry no
+/// rate. Previous solution slots stay at their own times.
+void distributeTransferredEndpoint(systems::FESystem& system, TimeHistory& history,
+                                   const systems::OperatorTag& residual_op,
+                                   const systems::OperatorStageMeasurementMetadata& level);
 
 } // namespace timestepping
 } // namespace FE

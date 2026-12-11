@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include "Constraints/DirichletBC.h"
+#include "Core/FEException.h"
 #include "Forms/FormCompiler.h"
 #include "Forms/FormKernels.h"
 #include "Forms/Forms.h"
@@ -376,16 +377,24 @@ TEST(TimeLoopEndpointTransfer, ReappliedConstraintsCorrectTheCarriedRateOverTheR
     // The interval of a first-order generalized-alpha step of length dt after
     // a step of previous_dt is dt gamma, in the operand order the planar
     // material step used (dt, then times gamma); an endpoint step's is dt.
+    // The transfer takes it from the level the integrator issued.
     constexpr double dt = 0.05;
     constexpr double previous_dt = 0.035;
     const auto parameters = ts::utils::generalizedAlphaFirstOrderForStep(0.5, previous_dt, dt);
     double gamma_dt = dt;
     gamma_dt *= parameters.gamma;
     ASSERT_NE(ts_test::bits(gamma_dt), ts_test::bits(dt * parameters.alpha_f));
-    for (const double interval : {gamma_dt, dt}) {
+    const ts_test::IssuedAttempt attempt{.step = 3u, .attempt = 0u, .start = 0.2, .end = 0.25, .dt = dt};
+    struct Row {
+        svmp::FE::systems::OperatorStageMeasurementMetadata level;
+        double interval;
+    };
+    for (const auto& row : {Row{ts_test::issuedParameterLevel(parameters, attempt), gamma_dt},
+                            Row{ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt), dt}}) {
+        const double interval = row.interval;
         SCOPED_TRACE(interval);
         const auto out = transferEndpoint([&](auto& sys, auto& history) {
-            ts::distributeTransferredGeneralizedAlphaEndpoint(sys, history, "op", interval);
+            ts::distributeTransferredEndpoint(sys, history, "op", row.level);
         });
         ASSERT_TRUE(out.has_value());
         ASSERT_EQ(out->u.size(), 5u);
@@ -400,6 +409,27 @@ TEST(TimeLoopEndpointTransfer, ReappliedConstraintsCorrectTheCarriedRateOverTheR
         // The field without a time derivative keeps its endpoint and carries no rate.
         EXPECT_EQ(ts_test::bits(out->u[4]), ts_test::bits(out->projected[4]));
         EXPECT_EQ(ts_test::bits(out->u_dot[4]), ts_test::bits(0.0));
+    }
+}
+
+TEST(TimeLoopEndpointTransfer, RefusesALevelWithoutARateUpdateInterval)
+{
+    // A level whose rate is not a one-step endpoint difference (DG0's endpoint
+    // rate is not qualified) and parameters other than the issued entries have
+    // no rate-update interval: the transfer refuses both, before it changes
+    // the history.
+    auto renamed = ts_test::issuedParameterLevel(ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.035, 0.05),
+                                                 {.dt = 0.05});
+    renamed.integrator_parameters[2].first = "x";
+    for (const auto& level : {ts_test::issuedEndpointLevel(ts::SchemeKind::DG0), renamed}) {
+        SCOPED_TRACE(level.scheme_name);
+        const auto out = transferEndpoint([&](auto& sys, auto& history) {
+            EXPECT_THROW(ts::distributeTransferredEndpoint(sys, history, "op", level),
+                         svmp::FE::InvalidArgumentException);
+        });
+        ASSERT_TRUE(out.has_value());
+        EXPECT_EQ(out->u, out->projected);
+        EXPECT_EQ(out->u_dot, out->rate);
     }
 }
 

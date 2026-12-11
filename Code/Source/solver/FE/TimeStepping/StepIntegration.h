@@ -205,6 +205,16 @@ struct TimeLevelParameterAgreement {
 [[nodiscard]] TimeLevelParameterAgreement
 timeLevelParametersAgree(const systems::OperatorStageMeasurementMetadata& level, Real step) noexcept;
 
+/**
+ * @brief The interval over which the integrator that issued @p level turns a change of the step's endpoint into a
+ *        change of its carried rate
+ *
+ * For a level with parameters: dt times the issued gamma entry (dt, then times gamma).  For a level eligible for
+ * endpoint work, whose rate is the one-step difference of the accepted endpoints: dt.  NaN otherwise, and for
+ * parameters that are not the entries generalizedAlphaTimeLevel issues.
+ */
+[[nodiscard]] Real timeLevelRateUpdateInterval(const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
 /// A recorded level against the accepted end time and step it is recorded for.
 struct RecordedTimeLevelCheck {
     bool complete{false};    ///< operatorStageTimeIdentities: finite_times and stage_fraction

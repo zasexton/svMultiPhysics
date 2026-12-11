@@ -1251,21 +1251,21 @@ void utils::distributeAcceptedMasterBearingState(systems::FESystem& system, Time
     }
 }
 
-void distributeTransferredGeneralizedAlphaEndpoint(systems::FESystem& system, TimeHistory& history,
-                                                   const systems::OperatorTag& residual_op, double gamma_dt)
+void distributeTransferredEndpoint(systems::FESystem& system, TimeHistory& history, const systems::OperatorTag& residual_op,
+                                   const systems::OperatorStageMeasurementMetadata& level)
 {
-    FE_CHECK_ARG(std::isfinite(gamma_dt) && gamma_dt > 0, "invalid generalized-alpha endpoint interval");
+    const Real interval = timeLevelRateUpdateInterval(level);
+    FE_CHECK_ARG(std::isfinite(interval) && interval > 0, "invalid generalized-alpha endpoint interval");
     const auto before = std::as_const(history).uSpan();
     const std::vector<Real> projected(before.begin(), before.end());
     system.constraints().updateGhostsAndDistribute(history.u());
-    if (!history.hasUDotState())
-        return;
+    if (!history.hasUDotState()) return;
     const auto constrained = std::as_const(history).uSpan();
     auto rate = history.uDotSpan();
     FE_CHECK_ARG(rate.size() == constrained.size() && projected.size() == rate.size(),
                  "inconsistent transferred generalized-alpha endpoint vectors");
     for (std::size_t i = 0; i < rate.size(); ++i)
-        rate[i] += (constrained[i] - projected[i]) / gamma_dt;
+        rate[i] += (constrained[i] - projected[i]) / interval;
     const auto algebraic = generalizedAlphaAlgebraicDofs(system, system.timeDerivativeFields(residual_op));
     zeroVectorEntries(algebraic.all, history.uDot());
     history.uDot().updateGhosts();

@@ -50,7 +50,7 @@ class PlanarMaterialFlowHistory
 /// Collective on the system's communicator. Capture before replacing its DOF
 /// layout. The source can have ordinary nodal P1 or material-restricted P1
 /// coefficients. Provide at least the two solution slots used by the native
-/// generalized-alpha loop. Slot 1 holds the accepted endpoint, including pressure.
+/// time loop. Slot 1 holds the accepted endpoint, including pressure.
 [[nodiscard]] PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
     const FE::systems::FESystem& system, const FE::timestepping::TimeHistory& history,
     FE::FieldId velocity, FE::FieldId pressure, const FE::dofs::PlanarMaterialP1Layout& source_layout,

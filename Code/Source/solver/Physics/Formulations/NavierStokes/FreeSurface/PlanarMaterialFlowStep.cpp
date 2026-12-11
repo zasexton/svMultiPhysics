@@ -9,6 +9,7 @@
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialP1VertexTrace.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
+#include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include <bit>
 #include <cmath>
@@ -184,21 +185,20 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     const Real start_time = committed.time();
     const Real dt = requested.dt;
     const Real end_time = run ? requested.t_end : start_time + dt;
-    const bool generalized_alpha = requested.scheme == ts::SchemeKind::GeneralizedAlpha;
-    Real stage_elapsed = dt, gamma_dt = dt;
+    // The integrator's level of this attempt: where its stage lies, whether the stage is interior (exact capture
+    // with a carried rate) and the rate update of the endpoint transfer.
+    FE::systems::OperatorStageMeasurementMetadata level;
+    Real stage_elapsed = dt;
+    bool interior = false;
     prepareCollectively(comm, "prepare material fluid time step", [&] {
         if (!fluid || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
             !std::isfinite(dt) || dt <= 0 || !std::isfinite(displacement_tolerance) || displacement_tolerance < 0 ||
             !std::isfinite(committed.time()+dt) || !(committed.time()+dt > committed.time()) ||
-            system.temporalOrder() != 1 ||
-            (!generalized_alpha && requested.scheme != ts::SchemeKind::BackwardEuler && requested.scheme != ts::SchemeKind::DG0))
+            system.temporalOrder() != 1 || !ts::operatorStageCapabilities(requested).observation_available)
             throw std::invalid_argument("invalid first-order planar material fluid step");
-        if (generalized_alpha) {
-            const Real previous = committed.stepIndex() > 0 && committed.hasUDotState() ? committed.dtPrev() : dt;
-            const auto alpha = ts::utils::generalizedAlphaFirstOrderForStep(requested.generalized_alpha_rho_inf, previous, dt);
-            stage_elapsed *= alpha.alpha_f;
-            gamma_dt *= alpha.gamma;
-        }
+        level = ts::nextAttemptTimeLevel(requested, 1, committed, dt, end_time);
+        stage_elapsed = dt * level.stage_fraction;
+        interior = level.capabilities.exact_capture_required;
     });
     const std::array<std::uint64_t, 6> policy{static_cast<std::uint64_t>(requested.scheme),
         static_cast<std::uint64_t>(max_geometry_iterations), std::bit_cast<std::uint64_t>(dt),
@@ -313,7 +313,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 }
                 trial.reserve(images.size());
                 for (std::size_t i = 0; i < images.size(); ++i) {
-                    if (generalized_alpha) {
+                    if (interior) {
                         trial.push_back(images[i].withLinearVelocityInTime(stage_elapsed, initial_velocity[i],
                                                                            trial_velocity[i]));
                     } else {
@@ -409,7 +409,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 });
                 defect = FE::systems::collectiveMaxDouble(local_defect, comm);
                 velocity_change = FE::systems::collectiveMaxDouble(velocity_change, comm);
-                vertex_correction = (generalized_alpha ? stage_elapsed / 2 : stage_elapsed) * velocity_change;
+                vertex_correction = (interior ? stage_elapsed / 2 : stage_elapsed) * velocity_change;
                 // Before adding a new mode, measure the ordinary corner
                 // residual in the same units as the full supremum defect.
                 fit_facets = defect > displacement_tolerance && dt * velocity_change <= displacement_tolerance &&
@@ -448,7 +448,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     auto history = restorePlanarMaterialFlowHistory(endpoint_fields, *stage.layout,
                         *endpoint.layout, *cut, system, *backend.factory, 3, density);
                     if (FE::systems::collectiveAnyTrue(!system.constraints().empty(), comm))
-                        ts::distributeTransferredGeneralizedAlphaEndpoint(system, history, options.newton.residual_op, gamma_dt);
+                        ts::distributeTransferredEndpoint(system, history, options.newton.residual_op, level);
                     result.layout = std::move(endpoint.layout);
                     result.material = std::move(cut);
                     result.map_elapsed = dt - stage_elapsed;
