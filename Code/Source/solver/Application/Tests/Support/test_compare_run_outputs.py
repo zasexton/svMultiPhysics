@@ -3,7 +3,8 @@
 measurements, and each compared output (a record family, a Transient solve: line, a manifest line, a number
 in a timing block other than a duration or its share, a VTK array value by its bits, the effective
 configuration, a file or a case on one side only) fails on a one-value change and is named in the report.
-Also tests free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
+A moved source line in a failure text passes while its file, function or message still fail.  Also tests
+free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
 from __future__ import annotations
 
 import contextlib
@@ -42,6 +43,15 @@ STDERR_R0 = """\
 *******************************************
 [01:02:03.470] [R0] [WARN] LevelSetGeometryService: cut-context refresh miss diagnostic=cut_context_refresh_miss step=1
 """
+# A rank's failure text as the solver prints it before it calls MPI_Abort (an exception's source coordinate in
+# it), and a failed test's source coordinate.
+FAILURE_R1 = """\
+[svMultiPhysics] ERROR: New OOP solver failed: [FE Exception] Convergence error (Rank 1)
+  Location: /src/Code/Source/solver/FE/TimeStepping/TimeLoop.cpp:5026 in run()
+  Message: TimeLoop: nonlinear solve did not converge in step 0 (t=0, dt=0.0001) after 25 Newton iterations
+
+"""
+TEST_FAILURE = "/src/Code/Source/solver/Application/Tests/Unit/test_OpenVesselExamples.cpp:412: Failure\n"
 
 
 def vtu(values, ghost=0, extra=()):
@@ -191,6 +201,28 @@ class CompareRunOutputsTest(unittest.TestCase):
                 self.assertIn("rank.0/stderr other line", out)
                 self.assertIn(new, out)
                 self.tearDown()
+
+    def test_the_line_number_of_a_source_coordinate_is_not_compared(self):
+        # Code moved: the exception and the failed test print other line numbers.
+        self.write(self.base / "decks/b/rank_output/1/rank.1/stderr", FAILURE_R1 + TEST_FAILURE)
+        self.write(self.new / "decks/b/rank_output/1/rank.1/stderr",
+                   FAILURE_R1.replace("TimeLoop.cpp:5026", "TimeLoop.cpp:5031") +
+                   TEST_FAILURE.replace(".cpp:412:", ".cpp:418:"))
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        # The path, the file, the function and the message stay compared.
+        for old, new in (("TimeStepping/TimeLoop.cpp:5031", "Systems/TimeLoop.cpp:5031"),
+                         ("TimeLoop.cpp:5031", "StepController.cpp:5031"),
+                         ("in run()", "in step()"),
+                         ("did not converge", "diverged"),
+                         ("test_OpenVesselExamples.cpp:418", "test_ApplicationDriver.cpp:418")):
+            with self.subTest(changed=new):
+                self.edit("decks/b/rank_output/1/rank.1/stderr", old, new)
+                rc, out = self.compare()
+                self.assertEqual(rc, 1)
+                self.assertIn("rank.1/stderr other line", out)
+                self.assertIn(new.split(":")[0], out)
+                self.edit("decks/b/rank_output/1/rank.1/stderr", new, old)
 
     def test_a_vtk_value_is_compared_by_its_bits_not_its_repacked_value(self):
         # A signalling and a quiet NaN with the same payload in a Float32 array: unpacked into a Python float
