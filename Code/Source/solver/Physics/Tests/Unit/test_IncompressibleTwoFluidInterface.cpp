@@ -3890,15 +3890,13 @@ struct TwoFluidParticipantRun {
   /// The step context of a run of @p scheme: state revision 41, rate
   /// revision 42.
   [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme) {
+    const auto run_row = ts::test::issuedRow(scheme);
     return ts::StepContext{
         .sim = *this,
         .transient = *transient,
-        .transient_scheme =
-            {.canonical_name = "test_scheme",
-             .stage_capabilities = ts::operatorStageCapabilities(
-                 ts::test::schemeOptions(scheme)),
-             .stage_record_name = ts::operatorStageRecordName(
-                 ts::test::schemeOptions(scheme))},
+        .transient_scheme = {.canonical_name = "test_scheme",
+                             .stage_capabilities = run_row.capabilities,
+                             .stage_record_name = run_row.record_name},
         .active_comm = svmp::MeshComm{},
         .collectiveMeshBoundaryStateFingerprint =
             [this](const FE::backends::GenericVector& vector,

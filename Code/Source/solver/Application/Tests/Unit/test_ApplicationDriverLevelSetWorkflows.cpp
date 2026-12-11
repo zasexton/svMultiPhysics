@@ -2836,11 +2836,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto resolve =
       [&](ts::SchemeKind scheme, int expected_attempt_index,
           const std::optional<DynamicContactOperatorStageCapture>& captured) {
-        const auto options = ts::test::schemeOptions(scheme);
+        const auto run_row = ts::test::issuedRow(scheme);
         return svmp::Physics::formulations::navier_stokes::free_surface::
             resolveFreeSurfaceContactStageTimeLevel(
-                ts::operatorStageCapabilities(options),
-                ts::operatorStageRecordName(options), 1, history,
+                run_row.capabilities, run_row.record_name, 1, history,
                 expected_attempt_index, captured);
       };
   const auto observation = observe(parameters);
@@ -13846,15 +13845,13 @@ public:
   [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme,
                                         std::string_view scheme_name)
   {
+    const auto run_row = ts::test::issuedRow(scheme);
     return ts::StepContext{
         .sim = *sim_,
         .transient = *transient_,
-        .transient_scheme =
-            {.canonical_name = scheme_name,
-             .stage_capabilities = ts::operatorStageCapabilities(
-                 ts::test::schemeOptions(scheme)),
-             .stage_record_name = ts::operatorStageRecordName(
-                 ts::test::schemeOptions(scheme))},
+        .transient_scheme = {.canonical_name = scheme_name,
+                             .stage_capabilities = run_row.capabilities,
+                             .stage_record_name = run_row.record_name},
         .active_comm = activeFESystemCommunicator(*sim_->fe_system),
         .current_velocity_extension_revision =
             [] { return std::optional<std::uint64_t>{}; },
@@ -14805,8 +14802,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
        {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0,
         ts::SchemeKind::GeneralizedAlpha, ts::SchemeKind::BDF2,
         ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod}) {
-    const auto name =
-        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    const auto name = ts::test::issuedRow(scheme).record_name;
     const fs::EnergyParticipant energy(run.context(scheme, name));
     const bool evaluated = scheme == ts::SchemeKind::BackwardEuler;
     EXPECT_EQ(energy.evaluate_free_surface_residual_work, evaluated) << name;
@@ -14977,8 +14973,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   namespace ts = svmp::FE::timestepping;
   using ts::test::bits;
   for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
-    const auto name =
-        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    const auto name = ts::test::issuedRow(scheme).record_name;
     energy_golden::CompleteEnergyGoldenRun run;
     auto& h = run.history();
     fs::EnergyParticipant energy(run.context(scheme, name));
@@ -14998,8 +14993,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     EXPECT_EQ(bits(row.time_after), bits(h.attemptEndTime()));
     EXPECT_EQ(bits(row.dt), bits(h.dt()));
     EXPECT_EQ(row.stage_capabilities,
-              ts::operatorStageCapabilities(
-                  ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)));
+              ts::test::issuedRow(ts::SchemeKind::BackwardEuler).capabilities);
   }
 #endif
 }
@@ -15025,8 +15019,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   for (const auto scheme :
        {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0,
         ts::SchemeKind::GeneralizedAlpha}) {
-    const auto name =
-        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    const auto name = ts::test::issuedRow(scheme).record_name;
     energy_golden::CompleteEnergyGoldenRun run;
     auto& h = run.history();
     fs::EnergyParticipant energy(run.context(scheme, name));
@@ -15156,8 +15149,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(run.sim.fe_system->temporalOrder(), 1);
   const auto n = run.sim.fe_system->dofHandler().getNumDofs();
   for (const auto scheme : ts::test::kSchemeKinds) {
-    const auto name =
-        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    const auto name = ts::test::issuedRow(scheme).record_name;
     SCOPED_TRACE(std::string(name));
     const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
     const fs::ContactStageParticipant armed(run.context(scheme, name), true,
@@ -15190,8 +15182,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     EXPECT_EQ(error.what(), refused);
   }
   for (const auto scheme : ts::test::kSchemeKinds) {
-    const auto name =
-        ts::operatorStageRecordName(ts::test::schemeOptions(scheme));
+    const auto name = ts::test::issuedRow(scheme).record_name;
     SCOPED_TRACE(std::string(name));
     const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
     if (!exact) {
@@ -15249,8 +15240,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto& level = ready.time_level;
   const auto participant = [&](ts::SchemeKind scheme) {
     return std::make_unique<fs::ContactStageParticipant>(
-        run.context(scheme,
-                    ts::operatorStageRecordName(ts::test::schemeOptions(scheme))),
+        run.context(scheme, ts::test::issuedRow(scheme).record_name),
         true, declarations, n);
   };
   const auto capture = [](fs::ContactStageParticipant& contact,
@@ -15273,10 +15263,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
         EXPECT_EQ(bits(stage.state_time), bits(h.attemptEndTime()));
         EXPECT_EQ(bits(stage.stage_fraction), bits(1.0));
         // The attempt's endpoint level with the run's row and record name.
-        const auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
-        EXPECT_EQ(stage, ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
-                                               ts::operatorStageRecordName(options),
-                                               1, h, attempt_index));
+        const auto run_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
+        EXPECT_EQ(stage, ts::endpointTimeLevel(run_row.capabilities,
+                                               run_row.record_name, 1, h,
+                                               attempt_index));
         return std::string("endpoint");
       }
       EXPECT_EQ(bits(stage.state_time), bits(level.state_time));
@@ -18419,11 +18409,10 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
             observed(std::move(level)));
   }
   {
-    const auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+    const auto run_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
     refused("temporal order two",
             observed(ts::endpointTimeLevel(
-                         ts::operatorStageCapabilities(options),
-                         ts::operatorStageRecordName(options), 2,
+                         run_row.capabilities, run_row.record_name, 2,
                          attempt.step, attempt.attempt, attempt.start,
                          attempt.end, attempt.dt)));
   }

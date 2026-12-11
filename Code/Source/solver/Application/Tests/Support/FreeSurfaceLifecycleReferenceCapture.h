@@ -1008,12 +1008,11 @@ energySchemeName(const svmp::FE::systems::OperatorStageCapabilities &row) {
   if (row == svmp::FE::systems::OperatorStageCapabilities{}) {
     return "unspecified";
   }
-  if (row == ts::operatorStageCapabilities(
-                 ts::test::schemeOptions(ts::SchemeKind::BackwardEuler))) {
+  if (row == ts::test::issuedRow(ts::SchemeKind::BackwardEuler).capabilities) {
     return "backward_euler";
   }
-  if (row == ts::operatorStageCapabilities(ts::test::schemeOptions(
-                 ts::SchemeKind::GeneralizedAlpha))) {
+  if (row ==
+      ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha).capabilities) {
     return "generalized_alpha_unsupported";
   }
   throw std::runtime_error("unknown energy temporal scheme");

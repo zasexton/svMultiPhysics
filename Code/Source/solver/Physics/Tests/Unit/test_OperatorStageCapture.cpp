@@ -95,10 +95,9 @@ svmp::FE::systems::OperatorStageMeasurementMetadata resolveContactStage(
     const std::optional<svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageCapture>&
         captured)
 {
-    const auto options = ts::test::schemeOptions(scheme);
+    const auto run_row = ts::test::issuedRow(scheme);
     return svmp::Physics::formulations::navier_stokes::free_surface::resolveFreeSurfaceContactStageTimeLevel(
-        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), 1, history,
-        expected_attempt_index, captured);
+        run_row.capabilities, run_row.record_name, 1, history, expected_attempt_index, captured);
 }
 
 } // namespace
@@ -772,9 +771,8 @@ TEST(OperatorStageCapture, ResolverTakesTheEndpointOrTheCapturedStageOfEachInteg
                 EXPECT_EQ(realBits(stage.state_time), realBits(clock.attemptEndTime()));
                 EXPECT_EQ(realBits(stage.stage_fraction), kOne);
                 // The attempt's endpoint level, with the integrator's row and name.
-                const auto options = ts::test::schemeOptions(scheme);
-                EXPECT_EQ(stage, ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
-                                                       ts::operatorStageRecordName(options), 1, clock,
+                const auto run_row = ts::test::issuedRow(scheme);
+                EXPECT_EQ(stage, ts::endpointTimeLevel(run_row.capabilities, run_row.record_name, 1, clock,
                                                        attempt_index));
                 return std::string("endpoint");
             }
@@ -787,7 +785,7 @@ TEST(OperatorStageCapture, ResolverTakesTheEndpointOrTheCapturedStageOfEachInteg
         }
     };
     for (const auto scheme : ts::test::kSchemeKinds) {
-        SCOPED_TRACE(std::string(ts::operatorStageRecordName(ts::test::schemeOptions(scheme))));
+        SCOPED_TRACE(std::string(ts::test::issuedRow(scheme).record_name));
         const bool endpoint = scheme == ts::SchemeKind::BackwardEuler || scheme == ts::SchemeKind::BDF2 ||
                               scheme == ts::SchemeKind::VSVO_BDF;
         const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;

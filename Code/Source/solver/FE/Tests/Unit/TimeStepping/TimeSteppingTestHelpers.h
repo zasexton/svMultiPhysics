@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -181,6 +182,22 @@ inline constexpr std::array<SchemeKind, 13> kSchemeKinds{
     return options;
 }
 
+/// What the integrator stamps on every level it issues under a run's options:
+/// its capability row and the record name of its levels.
+struct IssuedRow {
+    systems::OperatorStageCapabilities capabilities{};
+    std::string_view record_name{};
+};
+
+/// The row of the integrator of @p scheme: operatorStageCapabilities and
+/// operatorStageRecordName of schemeOptions(scheme).  The record name views
+/// static storage.
+[[nodiscard]] inline IssuedRow issuedRow(SchemeKind scheme)
+{
+    const auto options = schemeOptions(scheme);
+    return {operatorStageCapabilities(options), operatorStageRecordName(options)};
+}
+
 // The bit words of every real of a level, in member order, then its
 // parameter values: equal words mean bitwise-equal times.
 [[nodiscard]] inline std::vector<std::uint64_t> realWords(const systems::OperatorStageMeasurementMetadata& level)
@@ -211,9 +228,8 @@ struct IssuedAttempt {
 [[nodiscard]] inline systems::OperatorStageMeasurementMetadata issuedEndpointLevel(SchemeKind scheme,
                                                                                    const IssuedAttempt& a = {})
 {
-    const auto options = schemeOptions(scheme);
-    return endpointTimeLevel(operatorStageCapabilities(options), operatorStageRecordName(options), 1, a.step,
-                             a.attempt, a.start, a.end, a.dt);
+    const auto row = issuedRow(scheme);
+    return endpointTimeLevel(row.capabilities, row.record_name, 1, a.step, a.attempt, a.start, a.end, a.dt);
 }
 
 /// The level the integrator issues with the parameters @p p for the attempt
@@ -224,9 +240,9 @@ struct IssuedAttempt {
 issuedParameterLevel(const utils::GeneralizedAlphaFirstOrderParams& p, const IssuedAttempt& a, double state_time,
                      double rate_time)
 {
-    const auto options = schemeOptions(SchemeKind::GeneralizedAlpha);
-    return generalizedAlphaTimeLevel(operatorStageCapabilities(options), operatorStageRecordName(options), p, 1,
-                                     a.step, a.attempt, a.start, a.end, a.dt, state_time, rate_time);
+    const auto row = issuedRow(SchemeKind::GeneralizedAlpha);
+    return generalizedAlphaTimeLevel(row.capabilities, row.record_name, p, 1, a.step, a.attempt, a.start, a.end,
+                                     a.dt, state_time, rate_time);
 }
 
 /// The same, with the stage and rate times of the time loop

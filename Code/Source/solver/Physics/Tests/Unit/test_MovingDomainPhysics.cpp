@@ -13848,8 +13848,7 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
                               FE::timestepping::SchemeKind::GeneralizedAlpha}) {
         FE::timestepping::MeshNormalStageContext context;
         context.system = &system;
-        context.stage_capabilities = FE::timestepping::operatorStageCapabilities(
-            FE::timestepping::test::schemeOptions(scheme));
+        context.stage_capabilities = FE::timestepping::test::issuedRow(scheme).capabilities;
         const FE::timestepping::MeshNormalStageParticipant participant(context);
         EXPECT_TRUE(participant.evaluate_fitted_ale_operator_stage);
         EXPECT_EQ(participant.hooks(), FE::timestepping::StepHook::CandidateStage);
@@ -13858,8 +13857,7 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
                               FE::timestepping::SchemeKind::ThetaMethod}) {
         FE::timestepping::MeshNormalStageContext context;
         context.system = &system;
-        context.stage_capabilities = FE::timestepping::operatorStageCapabilities(
-            FE::timestepping::test::schemeOptions(scheme));
+        context.stage_capabilities = FE::timestepping::test::issuedRow(scheme).capabilities;
         context.scheme_name = "unobserved";
         try {
             const FE::timestepping::MeshNormalStageParticipant participant(context);

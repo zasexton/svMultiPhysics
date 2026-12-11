@@ -13118,14 +13118,14 @@ TEST(FreeSurfaceCutStabilityMPI,
         *run.backend, dofs, /*history_depth=*/2, /*allocate_second_order_state=*/true));
     FE::systems::TransientSystem transient(
         *run.fe_system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
-    const auto backward_euler = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
+    const auto backward_euler = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
     const ts::StepContext context{
         .sim = run,
         .transient = transient,
         .transient_scheme =
             {.canonical_name = "BackwardEuler",
-             .stage_capabilities = ts::operatorStageCapabilities(backward_euler),
-             .stage_record_name = ts::operatorStageRecordName(backward_euler)},
+             .stage_capabilities = backward_euler.capabilities,
+             .stage_record_name = backward_euler.record_name},
         .active_comm = MeshComm(comm),
         .collectiveMeshBoundaryStateFingerprint =
             [](const FE::backends::GenericVector&, const MeshComm&) { return std::uint64_t{1}; },

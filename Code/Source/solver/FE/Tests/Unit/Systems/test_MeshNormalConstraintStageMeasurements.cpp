@@ -122,9 +122,8 @@ TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGa
     // Records of alpha_f = 0.75 and alpha_m = 1 as the parameter level body
     // issues them, with gamma 0.75 and 0.8: the consensus words carry gamma.
     const auto record = [](double gamma) {
-        const auto options = ts::test::schemeOptions(SchemeKind::GeneralizedAlpha);
-        return ts::generalizedAlphaTimeLevel(ts::operatorStageCapabilities(options),
-                                             ts::operatorStageRecordName(options),
+        const auto run_row = ts::test::issuedRow(SchemeKind::GeneralizedAlpha);
+        return ts::generalizedAlphaTimeLevel(run_row.capabilities, run_row.record_name,
                                              {.alpha_m = 1.0, .alpha_f = 0.75, .gamma = gamma},
                                              /*temporal_order=*/0, /*step=*/0u, /*attempt=*/0u, /*start=*/0.0,
                                              /*end=*/0.0, /*dt=*/0.0, /*state_time=*/0.0, /*rate_time=*/0.0);
@@ -428,8 +427,7 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoH
     TwoVectorFields f;
     MeshNormalStageContext context;
     context.system = &f.system;
-    context.stage_capabilities = svmp::FE::timestepping::operatorStageCapabilities(
-        svmp::FE::timestepping::test::schemeOptions(SchemeKind::BackwardEuler));
+    context.stage_capabilities = svmp::FE::timestepping::test::issuedRow(SchemeKind::BackwardEuler).capabilities;
     context.scheme_name = "BackwardEuler";
     int fingerprints = 0;
     context.state_fingerprint = [&](const svmp::FE::backends::GenericVector&) {
@@ -445,8 +443,7 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantWithoutMeasurementsHasNoH
     EXPECT_EQ(fingerprints, 0);
 
     // Without measurements an unsupported scheme is not an error.
-    context.stage_capabilities = svmp::FE::timestepping::operatorStageCapabilities(
-        svmp::FE::timestepping::test::schemeOptions(SchemeKind::BDF2));
+    context.stage_capabilities = svmp::FE::timestepping::test::issuedRow(SchemeKind::BDF2).capabilities;
     context.scheme_name = "BDF2";
     MeshNormalStageParticipant bdf2(context);
     EXPECT_EQ(bdf2.hooks(), StepHook::None);
@@ -721,7 +718,7 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
     const auto stage = [&](SchemeKind run, const ts::CandidateStageObservation& observation) -> std::string {
         MeshNormalStageContext context;
         context.system = &f.system;
-        context.stage_capabilities = ts::operatorStageCapabilities(ts::test::schemeOptions(run));
+        context.stage_capabilities = ts::test::issuedRow(run).capabilities;
         context.state_fingerprint = [&](const svmp::FE::backends::GenericVector& vector) {
             return &vector == state.get() ? std::uint64_t{0x5151u} : std::uint64_t{0x5252u};
         };

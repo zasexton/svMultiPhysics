@@ -81,7 +81,7 @@ EnergyBalanceAttemptMetadata metadata(std::uint64_t transaction_id,
         .time_before = time_before,
         .time_after = time_before + 0.25,
         .dt = 0.25,
-        .stage_capabilities = ts::operatorStageCapabilities(ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)),
+        .stage_capabilities = ts::test::issuedRow(ts::SchemeKind::BackwardEuler).capabilities,
         .physical_evaluation_time = time_before + 0.25,
         .physical_evaluation_stage_fraction = 1.0,
         .algebraic_state_revision_before = revision + 1u,
@@ -199,9 +199,9 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
           ts::SchemeKind::Newmark, ts::SchemeKind::VSVO_BDF, ts::SchemeKind::DG0, ts::SchemeKind::DG1,
           ts::SchemeKind::DG, ts::SchemeKind::CG1, ts::SchemeKind::CG2, ts::SchemeKind::CG}) {
         auto row = metadata(1u);
-        const auto options = ts::test::schemeOptions(scheme);
-        row.stage_capabilities = ts::operatorStageCapabilities(options);
-        rows.emplace_back(std::string(ts::operatorStageRecordName(options)), row);
+        const auto run_row = ts::test::issuedRow(scheme);
+        row.stage_capabilities = run_row.capabilities;
+        rows.emplace_back(std::string(run_row.record_name), row);
     }
     for (const double fraction : {0.5, std::nextafter(1.0, 0.0), kNaN}) {
         auto row = metadata(1u);

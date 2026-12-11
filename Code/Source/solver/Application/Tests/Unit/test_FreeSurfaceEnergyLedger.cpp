@@ -49,14 +49,7 @@ using FreeSurfaceEnergyStageCapabilities =
     svmp::FE::systems::OperatorStageCapabilities;
 using svmp::FE::systems::EnergyChannelKind;
 using svmp::FE::timestepping::SchemeKind;
-
-/// The capability row of a run of @p scheme
-/// (timestepping::operatorStageCapabilities); the unspecified row has none.
-FreeSurfaceEnergyStageCapabilities runCapabilities(SchemeKind scheme)
-{
-  return svmp::FE::timestepping::operatorStageCapabilities(
-      svmp::FE::timestepping::test::schemeOptions(scheme));
-}
+using svmp::FE::timestepping::test::issuedRow;
 
 /// A ledger over the free-surface channel catalogue.
 class FreeSurfaceEnergyLedger : public svmp::FE::systems::EnergyBalanceLedger {
@@ -86,7 +79,7 @@ FreeSurfaceEnergyAttemptMetadata metadata(
       .time_after = 1.0,
       .dt = 0.25,
       .stage_capabilities =
-          runCapabilities(SchemeKind::BackwardEuler),
+          issuedRow(SchemeKind::BackwardEuler).capabilities,
       .physical_evaluation_time = 1.0,
       .physical_evaluation_stage_fraction = 1.0,
       .algebraic_state_revision_before = 11u,
@@ -119,7 +112,7 @@ FreeSurfaceEnergyAttemptMetadata continuationMetadata(
       .time_after = 1.25,
       .dt = 0.25,
       .stage_capabilities =
-          runCapabilities(SchemeKind::BackwardEuler),
+          issuedRow(SchemeKind::BackwardEuler).capabilities,
       .physical_evaluation_time = 1.25,
       .physical_evaluation_stage_fraction = 1.0,
       .algebraic_state_revision_before = 13u,
@@ -540,7 +533,7 @@ TEST(FreeSurfaceEnergyLedger,
       FreeSurfaceEnergyAttemptStatus::Accepted);
   EXPECT_EQ(
       ledger.acceptedAttempts().front().metadata.stage_capabilities,
-      runCapabilities(SchemeKind::BackwardEuler));
+      issuedRow(SchemeKind::BackwardEuler).capabilities);
   EXPECT_DOUBLE_EQ(
       ledger.acceptedAttempts().front()
           .metadata.physical_evaluation_time,
@@ -652,7 +645,7 @@ TEST(FreeSurfaceEnergyLedger,
 
   auto generalized_alpha = metadata(1u);
   generalized_alpha.stage_capabilities =
-      runCapabilities(SchemeKind::GeneralizedAlpha);
+      issuedRow(SchemeKind::GeneralizedAlpha).capabilities;
   expect_stage_rejection(generalized_alpha);
 
   auto nonendpoint_backward_euler = metadata(1u);
@@ -748,7 +741,7 @@ TEST(FreeSurfaceEnergyLedger,
       ledger.acceptedAttempts().back().metadata.time_before);
   EXPECT_EQ(
       ledger.acceptedAttempts().back().metadata.stage_capabilities,
-      runCapabilities(SchemeKind::BackwardEuler));
+      issuedRow(SchemeKind::BackwardEuler).capabilities);
 }
 
 TEST(FreeSurfaceEnergyLedger,
@@ -830,7 +823,7 @@ TEST(FreeSurfaceEnergyLedger,
   generalized_alpha_retry.time_after = 0.875;
   generalized_alpha_retry.dt = 0.125;
   generalized_alpha_retry.stage_capabilities =
-      runCapabilities(SchemeKind::GeneralizedAlpha);
+      issuedRow(SchemeKind::GeneralizedAlpha).capabilities;
   generalized_alpha_retry.physical_evaluation_time = 0.875;
   generalized_alpha_retry.physical_evaluation_stage_fraction = 1.0;
   ledger.beginAttempt(generalized_alpha_retry);
@@ -863,14 +856,14 @@ TEST(FreeSurfaceEnergyLedger,
   ASSERT_EQ(ledger.rejectedAttempts().size(), 2u);
   EXPECT_EQ(
       ledger.rejectedAttempts().back().metadata.stage_capabilities,
-      runCapabilities(SchemeKind::GeneralizedAlpha));
+      issuedRow(SchemeKind::GeneralizedAlpha).capabilities);
   EXPECT_FALSE(ledger.rejectedAttempts().back().balance_staged);
   ASSERT_EQ(ledger.acceptedAttempts().size(), 1u);
   const auto& accepted = ledger.acceptedAttempts().front().metadata;
   EXPECT_EQ(accepted.attempt, 3u);
   EXPECT_EQ(
       accepted.stage_capabilities,
-      runCapabilities(SchemeKind::BackwardEuler));
+      issuedRow(SchemeKind::BackwardEuler).capabilities);
   EXPECT_DOUBLE_EQ(accepted.dt, 0.0625);
   EXPECT_DOUBLE_EQ(accepted.physical_evaluation_time, accepted.time_after);
   EXPECT_DOUBLE_EQ(accepted.physical_evaluation_stage_fraction, 1.0);

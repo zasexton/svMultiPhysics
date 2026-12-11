@@ -6004,15 +6004,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   svmp::FE::systems::TransientSystem transient(
       *sim.fe_system,
       std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
+  const auto run_row = ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha);
   const ts::StepContext context{
       .sim = sim,
       .transient = transient,
-      .transient_scheme =
-          {.canonical_name = "generalized_alpha",
-           .stage_capabilities = ts::operatorStageCapabilities(
-               ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha)),
-           .stage_record_name = ts::operatorStageRecordName(
-               ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha))},
+      .transient_scheme = {.canonical_name = "generalized_alpha",
+                           .stage_capabilities = run_row.capabilities,
+                           .stage_record_name = run_row.record_name},
       .active_comm = activeFESystemCommunicator(*sim.fe_system),
       .current_velocity_extension_revision =
           [] { return std::optional<std::uint64_t>{}; },
@@ -6136,15 +6134,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       *sim.fe_system,
       std::make_shared<svmp::FE::systems::BackwardDifferenceIntegrator>());
   const auto active_comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto run_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
   const ts::StepContext context{
       .sim = sim,
       .transient = transient,
-      .transient_scheme =
-          {.canonical_name = "backward_euler",
-           .stage_capabilities = ts::operatorStageCapabilities(
-               ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)),
-           .stage_record_name = ts::operatorStageRecordName(
-               ts::test::schemeOptions(ts::SchemeKind::BackwardEuler))},
+      .transient_scheme = {.canonical_name = "backward_euler",
+                           .stage_capabilities = run_row.capabilities,
+                           .stage_record_name = run_row.record_name},
       .active_comm = active_comm,
       .collectiveMeshBoundaryStateFingerprint =
           [](const svmp::FE::backends::GenericVector& state,
@@ -6157,8 +6153,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto fitted_ale = std::make_shared<ts::MeshNormalStageParticipant>(
       ts::MeshNormalStageContext{
           .system = sim.fe_system.get(),
-          .stage_capabilities = ts::operatorStageCapabilities(
-              ts::test::schemeOptions(ts::SchemeKind::BackwardEuler)),
+          .stage_capabilities = run_row.capabilities,
           .scheme_name = "backward_euler",
           .comm = feCollectiveCommunicator(active_comm),
           .state_fingerprint =
