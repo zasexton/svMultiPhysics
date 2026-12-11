@@ -2228,23 +2228,6 @@ FE::systems::OperatorStageMeasurementMetadata makeTwoFluidStageMetadata(
       ts::test::issuedEndpointLevel(scheme, stage_attempt));
 }
 
-/// The certified parameter level of attempt @p attempt of the same step with
-/// the parameters @p p, its state at @p state_time and its rate at
-/// @p rate_time.
-FE::systems::OperatorStageMeasurementMetadata
-makeTwoFluidParameterStageMetadata(
-    const ts::utils::GeneralizedAlphaFirstOrderParams& p,
-    FE::Real state_time,
-    FE::Real rate_time,
-    std::uint64_t attempt = 1u) {
-  const auto options = ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha);
-  return certifiedTwoFluidStage(ts::generalizedAlphaTimeLevel(
-      ts::operatorStageCapabilities(options),
-      ts::operatorStageRecordName(options), p, 1, kTwoFluidAttempt.step,
-      attempt, kTwoFluidAttempt.start, kTwoFluidAttempt.end,
-      kTwoFluidAttempt.dt, state_time, rate_time));
-}
-
 void bindAcceptedTwoFluidStageNumerics(
     FE::systems::FESystem& system,
     const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration,
@@ -2284,9 +2267,9 @@ TEST(IncompressibleTwoFluidModule,
   constexpr FE::Real alpha_f = FE::Real{2.0} / FE::Real{3.0};
   constexpr FE::Real alpha_m = FE::Real{5.0} / FE::Real{6.0};
   constexpr FE::Real gamma = FE::Real{0.5} + alpha_m - alpha_f;
-  auto metadata = makeTwoFluidParameterStageMetadata(
-      {.alpha_m = alpha_m, .alpha_f = alpha_f, .gamma = gamma}, alpha_f * dt,
-      alpha_m * dt);
+  auto metadata = certifiedTwoFluidStage(ts::test::issuedParameterLevel(
+      {.alpha_m = alpha_m, .alpha_f = alpha_f, .gamma = gamma},
+      kTwoFluidAttempt, alpha_f * dt, alpha_m * dt));
   EXPECT_NEAR(metadata.rate_stencil_time, gamma * alpha_f * dt / alpha_m,
               1.0e-15);
   EXPECT_NEAR(makeTwoFluidStageMetadata().rate_stencil_time, dt, 1.0e-15);
@@ -2317,8 +2300,9 @@ TEST(IncompressibleTwoFluidModule,
 
   // At alpha_f=3/4, alpha_m=1 for every step ratio. The actual gamma
   // distinguishes the rate stencil on a half step from its uniform-grid value.
-  metadata = makeTwoFluidParameterStageMetadata(
-      {.alpha_m = 1.0, .alpha_f = 0.75, .gamma = 0.8}, 0.75 * dt, dt);
+  metadata = certifiedTwoFluidStage(ts::test::issuedParameterLevel(
+      {.alpha_m = 1.0, .alpha_f = 0.75, .gamma = 0.8}, kTwoFluidAttempt,
+      0.75 * dt, dt));
   EXPECT_TRUE(stage_with(0.6 * dt));
   EXPECT_FALSE(stage_with(0.5625 * dt));
 }
@@ -3266,11 +3250,13 @@ makeGeneralizedAlphaTwoFluidStageMetadata(std::uint64_t attempt) {
   constexpr FE::Real dt = FE::Real{0.1};
   constexpr FE::Real alpha_f = FE::Real{2.0} / FE::Real{3.0};
   constexpr FE::Real alpha_m = FE::Real{5.0} / FE::Real{6.0};
-  return makeTwoFluidParameterStageMetadata(
+  auto stage_attempt = kTwoFluidAttempt;
+  stage_attempt.attempt = attempt;
+  return certifiedTwoFluidStage(ts::test::issuedParameterLevel(
       {.alpha_m = alpha_m,
        .alpha_f = alpha_f,
        .gamma = FE::Real{0.5} + alpha_m - alpha_f},
-      alpha_f * dt, alpha_m * dt, attempt);
+      stage_attempt, alpha_f * dt, alpha_m * dt));
 }
 
 /// The reconciliation of @p raw against a corrected snapshot (revision 92)

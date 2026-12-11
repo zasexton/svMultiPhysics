@@ -501,15 +501,15 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
     // The generalized-alpha level as the parameter body issues it; its
     // parameters are (alpha_m, alpha_f, gamma, dt) in that order.
     namespace ts = svmp::FE::timestepping;
-    const auto options = ts::test::schemeOptions(ts::SchemeKind::GeneralizedAlpha);
-    Stage base = ts::generalizedAlphaTimeLevel(
-        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options),
+    Stage base = ts::test::issuedParameterLevel(
         {.alpha_m = std::bit_cast<double>(0x3feaaaaaaaaaaaabull),
          .alpha_f = std::bit_cast<double>(0x3fe5555555555555ull),
          .gamma = std::bit_cast<double>(0x3fe5555555555557ull)},
-        /*temporal_order=*/1, /*step=*/3u, /*attempt=*/1u, /*start=*/1.0,
-        /*end=*/std::bit_cast<double>(0x3ff199999999999aull),
-        /*dt=*/std::bit_cast<double>(0x3fb999999999999aull),
+        {.step = 3u,
+         .attempt = 1u,
+         .start = 1.0,
+         .end = std::bit_cast<double>(0x3ff199999999999aull),
+         .dt = std::bit_cast<double>(0x3fb999999999999aull)},
         /*state_time=*/std::bit_cast<double>(0x3ff1111111111111ull),
         /*rate_time=*/std::bit_cast<double>(0x3ff1555555555555ull));
     constexpr std::size_t kAlphaM = 0;

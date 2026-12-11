@@ -284,13 +284,10 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
 
     // The generalized-alpha level as the parameter body issues it; its
     // parameters are (alpha_m, alpha_f, gamma, dt) in that order.
-    namespace ts = svmp::FE::timestepping;
-    const auto options = ts::test::schemeOptions(SchemeKind::GeneralizedAlpha);
-    auto generalized_alpha = ts::generalizedAlphaTimeLevel(
-        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options),
+    auto generalized_alpha = issuedParameterLevel(
         {.alpha_m = fromBits(kAlphaMHalf), .alpha_f = fromBits(kAlphaFHalf), .gamma = fromBits(kGammaHalf)},
-        /*temporal_order=*/1, /*step=*/3u, /*attempt=*/1u, fromBits(kOne), fromBits(kOnePointOne),
-        fromBits(kStepTenth), fromBits(0x3ff1111111111111u), fromBits(0x3ff1555555555555u));
+        {.step = 3u, .attempt = 1u, .start = fromBits(kOne), .end = fromBits(kOnePointOne), .dt = fromBits(kStepTenth)},
+        /*state_time=*/fromBits(0x3ff1111111111111u), /*rate_time=*/fromBits(0x3ff1555555555555u));
     constexpr std::size_t kAlphaM = 0;
     constexpr std::size_t kAlphaF = 1;
     constexpr std::size_t kGamma = 2;
