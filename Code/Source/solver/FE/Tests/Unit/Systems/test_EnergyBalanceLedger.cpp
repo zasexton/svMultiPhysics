@@ -194,10 +194,10 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
         row.stage_capabilities = {};
         rows.emplace_back("no capabilities", row);
     }
-    for (const auto scheme :
-         {ts::SchemeKind::BDF2, ts::SchemeKind::ThetaMethod, ts::SchemeKind::TRBDF2, ts::SchemeKind::GeneralizedAlpha,
-          ts::SchemeKind::Newmark, ts::SchemeKind::VSVO_BDF, ts::SchemeKind::DG0, ts::SchemeKind::DG1,
-          ts::SchemeKind::DG, ts::SchemeKind::CG1, ts::SchemeKind::CG2, ts::SchemeKind::CG}) {
+    for (const auto scheme : ts::test::kSchemeKinds) {
+        if (scheme == ts::SchemeKind::BackwardEuler) {
+            continue;
+        }
         auto row = metadata(1u);
         const auto run_row = ts::test::issuedRow(scheme);
         row.stage_capabilities = run_row.capabilities;
