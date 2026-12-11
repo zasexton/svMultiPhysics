@@ -533,10 +533,10 @@ bool parseBoolEnv(const char* name, bool default_value)
   return parseBoolValue(svmp::FE::environment::value(name), default_value);
 }
 
-// <Generalized_alpha_initial_rate> chooses the first generalized-alpha rate
-// uDot_0: Consistent (default) solves the PDE-consistent rate, Zero starts
-// from zero.
-bool generalizedAlphaInitialRateIsConsistent(
+// The deck's initial-rate key (named in the error below) chooses the first
+// rate uDot_0: Consistent (default) solves the PDE-consistent rate, Zero
+// starts from zero.
+bool initialRateIsConsistent(
     const GeneralSimulationParameters& general)
 {
   const auto& key = general.generalized_alpha_initial_rate;
@@ -557,7 +557,7 @@ bool generalizedAlphaInitialRateIsConsistent(
       "be Consistent or Zero; got '" + key.value() + "'.");
 }
 
-bool generalizedAlphaPdeRateInitializationRequested(
+bool pdeRateInitializationRequested(
     const GeneralSimulationParameters& general,
     bool active_cut_domain_present)
 {
@@ -568,7 +568,7 @@ bool generalizedAlphaPdeRateInitializationRequested(
   // argument explicit so this policy remains covered at the application
   // boundary if active-cut startup handling changes again.
   (void)active_cut_domain_present;
-  return generalizedAlphaInitialRateIsConsistent(general);
+  return initialRateIsConsistent(general);
 }
 
 struct TransientTimeIntegrationSelection {
@@ -6914,7 +6914,7 @@ void ApplicationDriver::runWithParameters(const Parameters& params, RunMode mode
             << " equations=" << equation_blocks << std::endl;
   // Validate the initial-rate key before the setup work (it is applied by
   // the transient solve).
-  (void)generalizedAlphaInitialRateIsConsistent(params.general_simulation_parameters);
+  (void)initialRateIsConsistent(params.general_simulation_parameters);
 
   SimulationBuilder builder(params);
   auto sim = builder.build();
@@ -7428,7 +7428,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   // uses it).  The request is stored as made; the integrator applies it only
   // if it carries a first-order rate (TimeLoopOptions::initializesFirstOrderRate).
   opts.initialize_first_order_rate_from_pde =
-      generalizedAlphaPdeRateInitializationRequested(
+      pdeRateInitializationRequested(
           params.general_simulation_parameters,
           !transient_active_cut_requests.empty());
   auto level_set_advection_velocity = levelSetAdvectionVelocityRequests(params);

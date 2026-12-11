@@ -4734,7 +4734,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
      ActiveCutGeneralizedAlphaPdeRateInitializationDefaultsOn)
 {
   const GeneralSimulationParameters no_key;
-  EXPECT_TRUE(generalizedAlphaPdeRateInitializationRequested(
+  EXPECT_TRUE(pdeRateInitializationRequested(
       no_key, /*active_cut_domain_present=*/true));
 }
 
@@ -4743,15 +4743,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
 {
   GeneralSimulationParameters zero;
   zero.generalized_alpha_initial_rate.set(std::string("Zero"));
-  EXPECT_FALSE(generalizedAlphaPdeRateInitializationRequested(
+  EXPECT_FALSE(pdeRateInitializationRequested(
       zero, /*active_cut_domain_present=*/true));
   GeneralSimulationParameters consistent;
   consistent.generalized_alpha_initial_rate.set(std::string(" consistent "));
-  EXPECT_TRUE(generalizedAlphaPdeRateInitializationRequested(
+  EXPECT_TRUE(pdeRateInitializationRequested(
       consistent, /*active_cut_domain_present=*/true));
   GeneralSimulationParameters invalid;
   invalid.generalized_alpha_initial_rate.set(std::string("Extrapolated"));
-  EXPECT_THROW((void)generalizedAlphaPdeRateInitializationRequested(
+  EXPECT_THROW((void)pdeRateInitializationRequested(
                    invalid, /*active_cut_domain_present=*/true),
                std::runtime_error);
 }
