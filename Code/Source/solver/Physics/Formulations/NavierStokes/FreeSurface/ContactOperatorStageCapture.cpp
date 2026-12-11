@@ -10,6 +10,7 @@
 #include "FE/Assembly/GlobalSystemView.h"
 #include "FE/Assembly/Assembler.h"
 #include "FE/Backends/Interfaces/GenericVector.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/StepParticipants.h"
@@ -42,17 +43,6 @@ namespace {
 
 using svmp::FE::systems::collectiveMinMaxUint64;
 using svmp::FE::systems::requireCollectivePhasePreparation;
-
-// 64-bit FNV-1a word mixing, as the cut-context fingerprints of
-// FE/LevelSet/LevelSetCutTopology.
-constexpr std::uint64_t kStageHashOffset = 1469598103934665603ull;
-constexpr std::uint64_t kStageHashPrime = 1099511628211ull;
-
-void mixStageHash(std::uint64_t& h, std::uint64_t value) noexcept
-{
-  h ^= value;
-  h *= kStageHashPrime;
-}
 
 } // namespace
 
@@ -105,12 +95,11 @@ std::uint64_t dynamicContactWallBoundaryFingerprint(
         "Dynamic-contact wall provenance requires at least one wall marker.");
   }
 
-  std::uint64_t fingerprint = kStageHashOffset;
+  svmp::FE::WordDigest fingerprint(svmp::FE::kWordsShortBasis);
   constexpr std::uint64_t contract_tag =
       0x44594e57414c4c31ull; // "DYNWALL1"
-  mixStageHash(fingerprint, contract_tag);
-  mixStageHash(
-      fingerprint, static_cast<std::uint64_t>(wall_markers.size()));
+  fingerprint.append(contract_tag);
+  fingerprint.append(static_cast<std::uint64_t>(wall_markers.size()));
   for (const auto marker : wall_markers) {
     std::vector<
         std::pair<svmp::FE::GlobalIndex, svmp::FE::GlobalIndex>> faces;
@@ -130,19 +119,15 @@ std::uint64_t dynamicContactWallBoundaryFingerprint(
           faces.emplace_back(face, parent_cell);
         });
     std::sort(faces.begin(), faces.end());
-    mixStageHash(
-        fingerprint,
+    fingerprint.append(
         static_cast<std::uint64_t>(static_cast<std::int64_t>(marker)));
-    mixStageHash(
-        fingerprint, static_cast<std::uint64_t>(faces.size()));
+    fingerprint.append(static_cast<std::uint64_t>(faces.size()));
     for (const auto& [face, parent_cell] : faces) {
-      mixStageHash(
-          fingerprint, static_cast<std::uint64_t>(face));
-      mixStageHash(
-          fingerprint, static_cast<std::uint64_t>(parent_cell));
+      fingerprint.append(static_cast<std::uint64_t>(face));
+      fingerprint.append(static_cast<std::uint64_t>(parent_cell));
     }
   }
-  return fingerprint == 0u ? 1u : fingerprint;
+  return fingerprint.nonzeroValue();
 }
 
 bool dynamicContactStageProvenanceMatches(
@@ -199,46 +184,34 @@ namespace {
 std::uint64_t dynamicContactOperatorStageCaptureRevision(
     const DynamicContactOperatorStageCapture& observation)
 {
-  constexpr std::uint64_t offset = 1469598103934665603ull;
-  constexpr std::uint64_t prime = 1099511628211ull;
-  std::uint64_t hash = offset;
-  const auto mix = [&hash](std::uint64_t value) {
-    hash ^= value;
-    hash *= prime;
-  };
-  const auto mix_real = [&](svmp::FE::Real value) {
-    std::uint64_t bits = 0u;
-    static_assert(sizeof(value) <= sizeof(bits));
-    std::memcpy(&bits, &value, sizeof(value));
-    mix(bits);
-  };
+  svmp::FE::WordDigest revision(svmp::FE::kWordsShortBasis);
   const auto& level = observation.time_level;
-  mix(level.prospective_accepted_step);
-  mix(level.prospective_attempt);
-  mix_real(level.step_start_time);
-  mix_real(level.step_end_time);
-  mix_real(level.state_time);
-  mix_real(level.rate_time);
+  revision.append(level.prospective_accepted_step);
+  revision.append(level.prospective_attempt);
+  revision.append(level.step_start_time);
+  revision.append(level.step_end_time);
+  revision.append(level.state_time);
+  revision.append(level.rate_time);
   for (const auto& [name, value] : level.integrator_parameters) {
-    mix_real(value);
+    revision.append(value);
   }
-  mix(static_cast<std::uint64_t>(
+  revision.append(static_cast<std::uint64_t>(
       observation.operator_stage_state.full_state_size));
-  mix(static_cast<std::uint64_t>(
+  revision.append(static_cast<std::uint64_t>(
       observation.operator_stage_state.fields.size()));
   for (const auto& field : observation.operator_stage_state.fields) {
-    mix(static_cast<std::uint64_t>(field.field));
-    mix(static_cast<std::uint64_t>(field.offset));
-    mix(static_cast<std::uint64_t>(field.count));
-    mix(static_cast<std::uint64_t>(field.values.size()));
+    revision.append(static_cast<std::uint64_t>(field.field));
+    revision.append(static_cast<std::uint64_t>(field.offset));
+    revision.append(static_cast<std::uint64_t>(field.count));
+    revision.append(static_cast<std::uint64_t>(field.values.size()));
     for (const auto value : field.values) {
-      mix_real(value);
+      revision.append(value);
     }
   }
   // Mesh revision stamps and contact-wall incidence fingerprints are
   // deliberately excluded: they are rank-local and are checked against each
   // rank's live mesh instead of compared across ranks.
-  return hash == 0u ? 1u : hash;
+  return revision.nonzeroValue();
 }
 
 std::vector<DynamicContactOperatorStageFieldSlice>
@@ -314,21 +287,15 @@ canonicalDynamicContactOperatorStageFieldSlices(
 std::uint64_t dynamicContactOperatorStageLayoutRevision(
     const DynamicContactOperatorStageState& state) noexcept
 {
-  constexpr std::uint64_t offset = 1469598103934665603ull;
-  constexpr std::uint64_t prime = 1099511628211ull;
-  std::uint64_t hash = offset;
-  const auto mix = [&hash](std::uint64_t value) {
-    hash ^= value;
-    hash *= prime;
-  };
-  mix(static_cast<std::uint64_t>(state.full_state_size));
-  mix(static_cast<std::uint64_t>(state.fields.size()));
+  svmp::FE::WordDigest revision(svmp::FE::kWordsShortBasis);
+  revision.append(static_cast<std::uint64_t>(state.full_state_size));
+  revision.append(static_cast<std::uint64_t>(state.fields.size()));
   for (const auto& field : state.fields) {
-    mix(static_cast<std::uint64_t>(field.field));
-    mix(static_cast<std::uint64_t>(field.offset));
-    mix(static_cast<std::uint64_t>(field.count));
+    revision.append(static_cast<std::uint64_t>(field.field));
+    revision.append(static_cast<std::uint64_t>(field.offset));
+    revision.append(static_cast<std::uint64_t>(field.count));
   }
-  return hash == 0u ? 1u : hash;
+  return revision.nonzeroValue();
 }
 
 } // namespace

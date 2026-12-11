@@ -3,6 +3,7 @@
 #include "Application/Core/ApplicationDriver.h"
 #include "Application/Core/BackendEnvironment.h"
 #include "FE/Core/LogRecord.h"
+#include "FE/Core/WordDigest.h"
 
 #include "Application/Core/ActiveDomainOutput.h"
 #include "Application/Core/LevelSetCutConfiguration.h"
@@ -3151,56 +3152,45 @@ resolveLevelSetWallAwareMaintenanceContext(
   const auto declarations =
       svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations();
   const auto comm = activeFESystemCommunicator(*sim.fe_system);
-  std::uint64_t declaration_signature = 1469598103934665603ull;
-  const auto mix_declaration_value = [&declaration_signature](
-                                         std::uint64_t value) {
-    declaration_signature ^= value;
-    declaration_signature *= 1099511628211ull;
-  };
-  const auto mix_declaration_real = [&](svmp::FE::Real value) {
-    static_assert(sizeof(value) <= sizeof(std::uint64_t));
-    std::uint64_t bits = 0u;
-    std::memcpy(&bits, &value, sizeof(value));
-    mix_declaration_value(bits);
-  };
-  mix_declaration_value(static_cast<std::uint64_t>(declarations.size()));
+  svmp::FE::WordDigest declaration_signature(svmp::FE::kWordsShortBasis);
+  declaration_signature.append(static_cast<std::uint64_t>(declarations.size()));
   for (const auto& declaration : declarations) {
-    mix_declaration_value(static_cast<std::uint64_t>(
+    declaration_signature.append(static_cast<std::uint64_t>(
         static_cast<std::int64_t>(declaration.level_set_field)));
-    mix_declaration_value(static_cast<std::uint64_t>(
+    declaration_signature.append(static_cast<std::uint64_t>(
         static_cast<std::int64_t>(declaration.interface_marker)));
-    mix_declaration_value(static_cast<std::uint64_t>(
+    declaration_signature.append(static_cast<std::uint64_t>(
         declaration.parameters.active_side));
-    mix_declaration_value(static_cast<std::uint64_t>(
+    declaration_signature.append(static_cast<std::uint64_t>(
         declaration.capillary_balance_method));
-    mix_declaration_value(static_cast<std::uint64_t>(
+    declaration_signature.append(static_cast<std::uint64_t>(
         declaration.capillary_balance_qualification));
-    mix_declaration_value(static_cast<std::uint64_t>(
+    declaration_signature.append(static_cast<std::uint64_t>(
         declaration.parameters.young_wall_coefficients.size()));
     for (const auto& coefficient :
          declaration.parameters.young_wall_coefficients) {
-      mix_declaration_value(static_cast<std::uint64_t>(
+      declaration_signature.append(static_cast<std::uint64_t>(
           static_cast<std::int64_t>(coefficient.boundary_marker)));
-      mix_declaration_real(
+      declaration_signature.append(
           coefficient.equilibrium_contact_angle_radians);
     }
-    mix_declaration_value(static_cast<std::uint64_t>(
+    declaration_signature.append(static_cast<std::uint64_t>(
         declaration.parameters.dynamic_contact_coefficients.size()));
     for (const auto& coefficient :
          declaration.parameters.dynamic_contact_coefficients) {
-      mix_declaration_value(static_cast<std::uint64_t>(
+      declaration_signature.append(static_cast<std::uint64_t>(
           static_cast<std::int64_t>(coefficient.boundary_marker)));
-      mix_declaration_real(
+      declaration_signature.append(
           coefficient.equilibrium_contact_angle_radians);
-      mix_declaration_value(static_cast<std::uint64_t>(coefficient.law));
-      mix_declaration_real(coefficient.mobility);
-      mix_declaration_real(coefficient.slip_length);
-      mix_declaration_real(coefficient.dynamic_viscosity);
+      declaration_signature.append(static_cast<std::uint64_t>(coefficient.law));
+      declaration_signature.append(coefficient.mobility);
+      declaration_signature.append(coefficient.slip_length);
+      declaration_signature.append(coefficient.dynamic_viscosity);
     }
   }
   const auto [minimum_declaration_signature,
               maximum_declaration_signature] =
-      globalMinMaxUint64(declaration_signature, comm);
+      globalMinMaxUint64(declaration_signature.value(), comm);
   if (minimum_declaration_signature != maximum_declaration_signature) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Wall-aware level-set maintenance declarations differ across the FE communicator.");
@@ -3733,13 +3723,13 @@ std::vector<LevelSetKinematicBaseline> initialLevelSetKinematicBaselines(
 // FNV-1a fingerprint of a name that enters the extension revision.
 std::uint64_t velocityExtensionNameFingerprint(std::string_view key) noexcept
 {
-  std::uint64_t fingerprint = 1469598103934665603ull;
+  // Each character as a word, without the closing word of WordDigest's text form.
+  svmp::FE::WordDigest fingerprint(svmp::FE::kWordsShortBasis);
   for (const char character : key) {
-    fingerprint ^=
-        static_cast<std::uint64_t>(static_cast<unsigned char>(character));
-    fingerprint *= 1099511628211ull;
+    fingerprint.append(
+        static_cast<std::uint64_t>(static_cast<unsigned char>(character)));
   }
-  return fingerprint == 0u ? 1u : fingerprint;
+  return fingerprint.nonzeroValue();
 }
 
 // The revision of the installed frozen extension rows of every monolithic
@@ -3748,14 +3738,7 @@ std::optional<std::uint64_t> currentLevelSetVelocityExtensionRevision(
     const svmp::FE::systems::FESystem& system,
     const std::vector<LevelSetAdvectionVelocityRequest>& requests)
 {
-  std::uint64_t revision = 1469598103934665603ull;
-  constexpr std::uint64_t prime = 1099511628211ull;
-  const auto mix = [&](std::uint64_t value) {
-    for (std::size_t byte = 0u; byte < sizeof(value); ++byte) {
-      revision ^= (value >> (byte * 8u)) & 0xffu;
-      revision *= prime;
-    }
-  };
+  svmp::FE::WordDigest revision(svmp::FE::kBytesShortBasis);
   bool found_current = false;
   for (const auto& request : requests) {
     const auto target =
@@ -3770,15 +3753,15 @@ std::optional<std::uint64_t> currentLevelSetVelocityExtensionRevision(
       continue;
     }
     found_current = true;
-    mix(velocityExtensionNameFingerprint(request.level_set_field_name));
-    mix(velocityExtensionNameFingerprint(request.target_velocity_field_name));
-    mix(velocityExtensionNameFingerprint(request.operator_tag));
-    mix(static_cast<std::uint64_t>(target));
-    mix(kernel->frozenMapRevision());
+    revision.append(velocityExtensionNameFingerprint(request.level_set_field_name));
+    revision.append(velocityExtensionNameFingerprint(request.target_velocity_field_name));
+    revision.append(velocityExtensionNameFingerprint(request.operator_tag));
+    revision.append(static_cast<std::uint64_t>(target));
+    revision.append(kernel->frozenMapRevision());
   }
   std::optional<std::uint64_t> resolved;
   if (found_current) {
-    resolved = revision == 0u ? std::uint64_t{1u} : revision;
+    resolved = revision.nonzeroValue();
   }
   const auto [minimum, maximum] = globalMinMaxUint64(
       resolved.value_or(0u), activeFESystemCommunicator(system));

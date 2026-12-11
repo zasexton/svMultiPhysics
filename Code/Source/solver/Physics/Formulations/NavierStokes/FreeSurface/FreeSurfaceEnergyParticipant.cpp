@@ -8,6 +8,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
 
 #include "FE/Core/LogRecord.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/Core/RankLog.h"
 #include "FE/LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
@@ -745,13 +746,15 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
             preceding_gravitational_energy;
         std::optional<int>
             active_volume_owner_interface_marker;
-        std::uint64_t preceding_snapshot_set_revision =
-            1469598103934665603ull;
-        std::uint64_t
-            preceding_mesh_topology_set_revision =
-                1469598103934665603ull;
-        std::uint64_t preceding_cut_topology_set_revision =
-            1469598103934665603ull;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>>
+            preceding_snapshot_set;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>>
+            preceding_mesh_topology_set;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>>
+            preceding_cut_topology_set;
+        preceding_snapshot_set.reserve(declaration_count);
+        preceding_mesh_topology_set.reserve(declaration_count);
+        preceding_cut_topology_set.reserve(declaration_count);
         for (std::size_t index = 0u;
              index < declaration_count; ++index) {
           const auto& record = preceding_group[index];
@@ -787,27 +790,14 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
                   record.state.liquid_gas_surface_energy) +
               static_cast<double>(
                   record.state.young_wall_energy);
-          mixMaintenanceRevision(
-              preceding_snapshot_set_revision,
-              static_cast<std::uint64_t>(
-                  record.declaration.interface_marker));
-          mixMaintenanceRevision(
-              preceding_snapshot_set_revision,
-              record.geometry_revision.snapshot_revision_key);
-          mixMaintenanceRevision(
-              preceding_mesh_topology_set_revision,
-              static_cast<std::uint64_t>(
-                  record.declaration.interface_marker));
-          mixMaintenanceRevision(
-              preceding_mesh_topology_set_revision,
-              record.geometry_revision.mesh_topology_revision);
-          mixMaintenanceRevision(
-              preceding_cut_topology_set_revision,
-              static_cast<std::uint64_t>(
-                  record.declaration.interface_marker));
-          mixMaintenanceRevision(
-              preceding_cut_topology_set_revision,
-              record.cut_topology_revision);
+          const auto set_key = static_cast<std::uint64_t>(
+              record.declaration.interface_marker);
+          preceding_snapshot_set.emplace_back(
+              set_key, record.geometry_revision.snapshot_revision_key);
+          preceding_mesh_topology_set.emplace_back(
+              set_key, record.geometry_revision.mesh_topology_revision);
+          preceding_cut_topology_set.emplace_back(
+              set_key, record.cut_topology_revision);
           if (record.active_volume_energy.has_value()) {
             if (preceding_gravitational_energy.has_value() ||
                 !std::isfinite(
@@ -829,18 +819,12 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
           throw std::overflow_error(
               "[svMultiPhysics::Application] The preceding accepted surface and wall energy sum is not finite.");
         }
-        preceding_snapshot_set_revision =
-            preceding_snapshot_set_revision == 0u
-                ? 1u
-                : preceding_snapshot_set_revision;
-        preceding_mesh_topology_set_revision =
-            preceding_mesh_topology_set_revision == 0u
-                ? 1u
-                : preceding_mesh_topology_set_revision;
-        preceding_cut_topology_set_revision =
-            preceding_cut_topology_set_revision == 0u
-                ? 1u
-                : preceding_cut_topology_set_revision;
+        const auto preceding_snapshot_set_revision =
+            svmp::FE::revisionSetDigest(preceding_snapshot_set);
+        const auto preceding_mesh_topology_set_revision =
+            svmp::FE::revisionSetDigest(preceding_mesh_topology_set);
+        const auto preceding_cut_topology_set_revision =
+            svmp::FE::revisionSetDigest(preceding_cut_topology_set);
         pending_accepted_step_physical_endpoint_channels =
             evaluateLevelSetMaintenancePhysicalEndpointChannels(
                     account,
@@ -1006,12 +990,15 @@ void EnergyParticipant::publishAcceptedEnergy(
       double current_solid_liquid_wall_energy = 0.0;
       std::optional<double> current_kinetic_energy;
       std::optional<double> current_gravitational_energy;
-      std::uint64_t current_snapshot_set_revision =
-          1469598103934665603ull;
-      std::uint64_t current_mesh_topology_set_revision =
-          1469598103934665603ull;
-      std::uint64_t current_cut_topology_set_revision =
-          1469598103934665603ull;
+      std::vector<std::pair<std::uint64_t, std::uint64_t>>
+          current_snapshot_set;
+      std::vector<std::pair<std::uint64_t, std::uint64_t>>
+          current_mesh_topology_set;
+      std::vector<std::pair<std::uint64_t, std::uint64_t>>
+          current_cut_topology_set;
+      current_snapshot_set.reserve(declaration_count);
+      current_mesh_topology_set.reserve(declaration_count);
+      current_cut_topology_set.reserve(declaration_count);
       for (std::size_t index = 0u;
            index < declaration_count; ++index) {
         const auto& state =
@@ -1036,27 +1023,14 @@ void EnergyParticipant::publishAcceptedEnergy(
         current_solid_liquid_wall_energy +=
             static_cast<double>(
                 state.state.young_wall_energy);
-        mixMaintenanceRevision(
-            current_snapshot_set_revision,
-            static_cast<std::uint64_t>(
-                state.interface_marker));
-        mixMaintenanceRevision(
-            current_snapshot_set_revision,
-            state.geometry_revision.snapshot_revision_key);
-        mixMaintenanceRevision(
-            current_mesh_topology_set_revision,
-            static_cast<std::uint64_t>(
-                state.interface_marker));
-        mixMaintenanceRevision(
-            current_mesh_topology_set_revision,
-            state.geometry_revision.mesh_topology_revision);
-        mixMaintenanceRevision(
-            current_cut_topology_set_revision,
-            static_cast<std::uint64_t>(
-                state.interface_marker));
-        mixMaintenanceRevision(
-            current_cut_topology_set_revision,
-            state.cut_topology_revision);
+        const auto set_key =
+            static_cast<std::uint64_t>(state.interface_marker);
+        current_snapshot_set.emplace_back(
+            set_key, state.geometry_revision.snapshot_revision_key);
+        current_mesh_topology_set.emplace_back(
+            set_key, state.geometry_revision.mesh_topology_revision);
+        current_cut_topology_set.emplace_back(
+            set_key, state.cut_topology_revision);
         if (state.active_volume_energy.has_value()) {
           if (current_kinetic_energy.has_value() ||
               !std::isfinite(
@@ -1091,18 +1065,12 @@ void EnergyParticipant::publishAcceptedEnergy(
         throw std::logic_error(
             "[svMultiPhysics::Application] The current accepted endpoint and maintenance endpoint have inconsistent stored-energy coverage.");
       }
-      current_snapshot_set_revision =
-          current_snapshot_set_revision == 0u
-              ? 1u
-              : current_snapshot_set_revision;
-      current_mesh_topology_set_revision =
-          current_mesh_topology_set_revision == 0u
-              ? 1u
-              : current_mesh_topology_set_revision;
-      current_cut_topology_set_revision =
-          current_cut_topology_set_revision == 0u
-              ? 1u
-              : current_cut_topology_set_revision;
+      const auto current_snapshot_set_revision =
+          svmp::FE::revisionSetDigest(current_snapshot_set);
+      const auto current_mesh_topology_set_revision =
+          svmp::FE::revisionSetDigest(current_mesh_topology_set);
+      const auto current_cut_topology_set_revision =
+          svmp::FE::revisionSetDigest(current_cut_topology_set);
       const auto current_extension_map_revision =
           accepted_functional_extension_map_revision;
       const double kinetic_energy_change =

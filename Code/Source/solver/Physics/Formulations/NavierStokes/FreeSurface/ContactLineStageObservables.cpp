@@ -13,6 +13,7 @@
 #include <set>
 
 #include "FE/Assembly/CutIntegrationContext.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/Interfaces/SnapshotFieldEvaluator.h"
 #include "FE/Systems/FESystem.h"
@@ -141,37 +142,22 @@ std::uint64_t acceptedContactStageRevision(
     const svmp::FE::systems::OperatorStageMeasurementMetadata& stage_level,
     std::span<const svmp::FE::Real> stage_solution)
 {
-  constexpr std::uint64_t offset = 1469598103934665603ull;
-  constexpr std::uint64_t prime = 1099511628211ull;
-  std::uint64_t hash = offset;
-  const auto mix = [&hash](std::uint64_t value) {
-    hash ^= value;
-    hash *= prime;
-  };
-  const auto real_bits = [](svmp::FE::Real value) {
-    if (value == svmp::FE::Real{0.0}) {
-      value = svmp::FE::Real{0.0};
-    }
-    std::uint64_t bits = 0u;
-    static_assert(sizeof(value) <= sizeof(bits));
-    std::memcpy(&bits, &value, sizeof(value));
-    return bits;
-  };
-  mix(previous_state_revision);
-  mix(endpoint_state_revision);
-  mix(snapshot_revision);
-  mix(real_bits(stage_level.state_time));
-  mix(real_bits(stage_level.stage_fraction));
+  svmp::FE::WordDigest revision(svmp::FE::kWordsShortBasisCanonicalZero);
+  revision.append(previous_state_revision);
+  revision.append(endpoint_state_revision);
+  revision.append(snapshot_revision);
+  revision.append(stage_level.state_time);
+  revision.append(stage_level.stage_fraction);
   const auto& parameters = stage_level.integrator_parameters;
-  mix(parameters.empty() ? 0u : 1u);
+  revision.append(std::uint64_t{parameters.empty() ? 0u : 1u});
   for (const auto& parameter : parameters) {
-    mix(real_bits(parameter.second));
+    revision.append(parameter.second);
   }
-  mix(static_cast<std::uint64_t>(stage_solution.size()));
+  revision.append(static_cast<std::uint64_t>(stage_solution.size()));
   for (const auto value : stage_solution) {
-    mix(real_bits(value));
+    revision.append(value);
   }
-  return hash == 0u ? 1u : hash;
+  return revision.nonzeroValue();
 }
 
 std::vector<FreeSurfaceAcceptedContactStageState>

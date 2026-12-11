@@ -325,11 +325,6 @@ private:
   std::vector<LevelSetMaintenanceWorkAttempt> rejected_attempts_{};
 };
 
-/** FNV-1a mixing of one 64-bit word into a maintenance revision. */
-void mixMaintenanceRevision(
-    std::uint64_t& revision,
-    std::uint64_t value) noexcept;
-
 /**
  * The log record of one maintenance work row (map entry R2.144,
  * diagnostic=level_set_maintenance_work; rank 0 prints it), with one child

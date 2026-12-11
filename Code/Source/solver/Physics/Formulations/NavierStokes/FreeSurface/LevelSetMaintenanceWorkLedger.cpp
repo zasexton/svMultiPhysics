@@ -8,6 +8,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
 
 #include "FE/Core/LogRecord.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/Core/RankLog.h"
 
 #include <algorithm>
@@ -28,17 +29,6 @@ using FE::LogRecord;
 using FE::Real;
 using FE::level_set::MaintenanceSubstage;
 
-void mixMaintenanceRevision(
-    std::uint64_t& revision,
-    std::uint64_t value) noexcept
-{
-  constexpr std::uint64_t prime = 1099511628211ull;
-  for (std::size_t byte = 0u; byte < sizeof(value); ++byte) {
-    revision ^= (value >> (byte * 8u)) & 0xffu;
-    revision *= prime;
-  }
-}
-
 namespace {
 
 enum class MaintenanceRevisionKind : std::uint8_t {
@@ -49,28 +39,27 @@ enum class MaintenanceRevisionKind : std::uint8_t {
 
 std::uint64_t maintenanceRevisionSet(
     const std::vector<LevelSetAuthoritativeFunctionalValue>& values,
-    MaintenanceRevisionKind kind) noexcept
+    MaintenanceRevisionKind kind)
 {
-  if (values.empty()) {
-    return 0u;
-  }
-  std::uint64_t revision = 1469598103934665603ull;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> pairs;
+  pairs.reserve(values.size());
   for (const auto& value : values) {
-    mixMaintenanceRevision(
-        revision, static_cast<std::uint64_t>(value.interface_marker));
+    std::uint64_t revision = 0u;
     switch (kind) {
       case MaintenanceRevisionKind::Snapshot:
-        mixMaintenanceRevision(revision, value.snapshot_revision);
+        revision = value.snapshot_revision;
         break;
       case MaintenanceRevisionKind::MeshTopology:
-        mixMaintenanceRevision(revision, value.mesh_topology_revision);
+        revision = value.mesh_topology_revision;
         break;
       case MaintenanceRevisionKind::CutTopology:
-        mixMaintenanceRevision(revision, value.cut_topology_revision);
+        revision = value.cut_topology_revision;
         break;
     }
+    pairs.emplace_back(
+        static_cast<std::uint64_t>(value.interface_marker), revision);
   }
-  return revision == 0u ? 1u : revision;
+  return svmp::FE::revisionSetDigest(pairs);
 }
 
 void validateMaintenanceFunctionalValues(

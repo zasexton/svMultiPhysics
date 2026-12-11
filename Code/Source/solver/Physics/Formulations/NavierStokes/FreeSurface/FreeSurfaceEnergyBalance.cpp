@@ -8,6 +8,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
 
 #include "FE/Core/LogRecord.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/Core/RankLog.h"
 
 #include <algorithm>
@@ -326,9 +327,12 @@ FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
       .extension_map_revision =
           records.front().extension_map_revision,
   };
-  group.snapshot_set_revision = 1469598103934665603ull;
-  group.mesh_topology_set_revision = 1469598103934665603ull;
-  group.cut_topology_set_revision = 1469598103934665603ull;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> snapshot_set;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> mesh_topology_set;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> cut_topology_set;
+  snapshot_set.reserve(records.size());
+  mesh_topology_set.reserve(records.size());
+  cut_topology_set.reserve(records.size());
   bool surface_power_complete = true;
   bool pressure_power_complete = true;
   bool contact_dissipation_complete = true;
@@ -361,27 +365,13 @@ FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
     group.geometry_pruning_occurred =
         group.geometry_pruning_occurred ||
         record.geometry_pruning_occurred;
-    mixMaintenanceRevision(
-        group.snapshot_set_revision,
-        static_cast<std::uint64_t>(
-            record.declaration.interface_marker));
-    mixMaintenanceRevision(
-        group.snapshot_set_revision,
-        record.geometry_revision.snapshot_revision_key);
-    mixMaintenanceRevision(
-        group.mesh_topology_set_revision,
-        static_cast<std::uint64_t>(
-            record.declaration.interface_marker));
-    mixMaintenanceRevision(
-        group.mesh_topology_set_revision,
-        record.geometry_revision.mesh_topology_revision);
-    mixMaintenanceRevision(
-        group.cut_topology_set_revision,
-        static_cast<std::uint64_t>(
-            record.declaration.interface_marker));
-    mixMaintenanceRevision(
-        group.cut_topology_set_revision,
-        record.cut_topology_revision);
+    const auto set_key =
+        static_cast<std::uint64_t>(record.declaration.interface_marker);
+    snapshot_set.emplace_back(
+        set_key, record.geometry_revision.snapshot_revision_key);
+    mesh_topology_set.emplace_back(
+        set_key, record.geometry_revision.mesh_topology_revision);
+    cut_topology_set.emplace_back(set_key, record.cut_topology_revision);
 
     if (record.declaration.endpoint_functional_power_enabled) {
       if (!record.endpoint_functional_power.has_value()) {
@@ -477,18 +467,11 @@ FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
     throw std::invalid_argument(
         "The accepted free-surface energy endpoint contains a nonfinite or inadmissible value.");
   }
-  group.snapshot_set_revision =
-      group.snapshot_set_revision == 0u
-          ? 1u
-          : group.snapshot_set_revision;
+  group.snapshot_set_revision = svmp::FE::revisionSetDigest(snapshot_set);
   group.mesh_topology_set_revision =
-      group.mesh_topology_set_revision == 0u
-          ? 1u
-          : group.mesh_topology_set_revision;
+      svmp::FE::revisionSetDigest(mesh_topology_set);
   group.cut_topology_set_revision =
-      group.cut_topology_set_revision == 0u
-          ? 1u
-          : group.cut_topology_set_revision;
+      svmp::FE::revisionSetDigest(cut_topology_set);
   if (surface_power_complete) {
     group.surface_wall_potential_power = surface_power;
   }
