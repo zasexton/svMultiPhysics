@@ -234,6 +234,66 @@ CutTopologyFingerprintMultiset collectiveCutTopologyFingerprintMultiset(
   return global;
 }
 
+namespace {
+
+// The words of one rule of snapshotOwnedRuleTopologyRevision.
+std::uint64_t ownedRuleTopologyRevisionWord(
+    const svmp::FE::interfaces::LevelSetGeometryRuleRecord& rule)
+{
+  std::uint64_t revision = kCutContextHashOffset;
+  mixCutContextHash(
+      revision, static_cast<std::uint64_t>(rule.role));
+  mixCutContextHash(
+      revision, static_cast<std::uint64_t>(rule.retention));
+  mixCutContextHash(
+      revision,
+      static_cast<std::uint64_t>(
+          static_cast<std::int64_t>(rule.physical_boundary_marker)));
+  mixCutContextHash(
+      revision,
+      static_cast<std::uint64_t>(
+          rule.reference_rule.geometric_dimension));
+  mixCutContextHash(
+      revision,
+      static_cast<std::uint64_t>(
+          rule.reference_rule.provenance.parent_entity_global_id));
+  mixCutContextHash(
+      revision,
+      rule.reference_rule.provenance.cut_topology_revision);
+  mixCutContextHash(
+      revision,
+      rule.physical_rule.cut_topology_revision);
+  mixCutContextHash(
+      revision,
+      static_cast<std::uint64_t>(rule.component_id));
+  mixCutContextHash(revision, rule.topology_id);
+  mixCutContextHash(
+      revision,
+      static_cast<std::uint64_t>(
+          rule.source_fragment_stable_ids.size()));
+  for (const auto stable_id : rule.source_fragment_stable_ids) {
+    mixCutContextHash(revision, stable_id);
+  }
+  return revision;
+}
+
+} // namespace
+
+std::uint64_t snapshotOwnedRuleTopologyRevision(
+    const svmp::FE::interfaces::LevelSetGeometrySnapshot& snapshot,
+    const svmp::FE::systems::CollectiveCommunicator& comm)
+{
+  CutTopologyFingerprintMultiset local_digest;
+  for (const auto& rule : snapshot.rules()) {
+    if (rule.locally_owned) {
+      local_digest.insert(ownedRuleTopologyRevisionWord(rule));
+    }
+  }
+  return finalizeCutTopologyFingerprintMultiset(
+      collectiveCutTopologyFingerprintMultiset(local_digest, comm),
+      static_cast<std::uint64_t>(snapshot.revision().interface_marker));
+}
+
 std::uint64_t collectivePartitionIndependentCutTopologyFingerprint(
     std::span<const std::uint64_t> request_identities,
     std::span<const std::uint64_t> local_owned_rule_fingerprints,

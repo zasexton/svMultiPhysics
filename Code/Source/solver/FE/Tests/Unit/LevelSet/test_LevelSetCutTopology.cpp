@@ -9,8 +9,12 @@
 
 #include "LevelSet/LevelSetCutTopology.h"
 
+#include "Interfaces/LevelSetGeometrySnapshot.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
+
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -18,6 +22,28 @@
 namespace {
 
 namespace ls = svmp::FE::level_set;
+namespace quad_cut = svmp::FE::testing::quad_cut;
+
+// A snapshot of the reference triangle cut by the linear level set
+// (-1/4, 3/4, 1/2) at its corners: the interface and both volume rules of the
+// generic cutter, on a simplex parent.
+std::shared_ptr<const svmp::FE::interfaces::LevelSetGeometrySnapshot> cutTriangleSnapshot(
+    const quad_cut::SingleQuadBoundaryMesh& mesh, int interface_marker)
+{
+  const std::array<svmp::FE::Real, 3> values{{-0.25, 0.75, 0.5}};
+  svmp::FE::interfaces::LevelSetGeometrySnapshotPolicy policy;
+  policy.require_complete_exterior_boundary_partition = false;
+  return svmp::FE::interfaces::buildLevelSetGeometrySnapshot(
+      quad_cut::linearTriangleCutDomain(interface_marker, values), {}, {}, mesh, policy,
+      quad_cut::affineTriangleScalar(values), "owned_rule_revision_test");
+}
+
+quad_cut::SingleQuadBoundaryMesh referenceTriangle()
+{
+  return quad_cut::SingleQuadBoundaryMesh(
+      /*marker=*/13, /*rank=*/0, /*size=*/1, /*owner_rank=*/0, /*owned=*/true, svmp::FE::ElementType::Triangle3,
+      {{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}});
+}
 
 ls::ActiveCutContextRefreshReport reportWithKey(std::uint64_t key)
 {
@@ -212,4 +238,26 @@ TEST(LevelSetCutTopologyFingerprint, HashMixersAreFnv1a)
   EXPECT_EQ(s, expected);
   EXPECT_EQ(ls::avalancheCutTopologyFingerprint(0u), 0u);
   EXPECT_NE(ls::avalancheCutTopologyFingerprint(1u), 1u);
+}
+
+// The owned-rule revision of a snapshot keeps the values of the formulation's
+// cut-topology revision it replaces (its body run on these snapshots at
+// 2d8c27414) on a simplex parent (the generic cutter's triangle: interface and
+// both volume rules) and a quadrilateral parent (interface, both volumes,
+// contact and both active boundary rules); the interface marker is the tag.
+TEST(LevelSetCutTopologyFingerprint, SnapshotOwnedRuleRevisionKeepsItsValueOnASimplexAndAQuadrilateral)
+{
+  const svmp::FE::systems::CollectiveCommunicator serial;
+  const auto triangle = referenceTriangle();
+  const auto triangle_snapshot = cutTriangleSnapshot(triangle, /*interface_marker=*/107);
+  const auto other_marker = cutTriangleSnapshot(triangle, /*interface_marker=*/108);
+  ASSERT_TRUE(triangle_snapshot);
+  ASSERT_TRUE(other_marker);
+  EXPECT_EQ(ls::snapshotOwnedRuleTopologyRevision(*triangle_snapshot, serial), 0xcfdff7fe706a5f81ull);
+  EXPECT_EQ(ls::snapshotOwnedRuleTopologyRevision(*other_marker, serial), 0xec1c896be8fcfce4ull);
+
+  const quad_cut::SingleQuadBoundaryMesh quad(/*marker=*/13);
+  const auto quad_snapshot = quad_cut::verticalCutSnapshot(quad, /*interface_marker=*/107, /*boundary_marker=*/13);
+  ASSERT_TRUE(quad_snapshot);
+  EXPECT_EQ(ls::snapshotOwnedRuleTopologyRevision(*quad_snapshot, serial), 0x4b88b1fdd343700aull);
 }

@@ -998,68 +998,6 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
   }
 }
 
-std::uint64_t levelSetMaintenanceCutTopologyRevision(
-    const svmp::FE::interfaces::LevelSetGeometrySnapshot& snapshot,
-    const svmp::MeshComm& comm)
-{
-  CutTopologyFingerprintMultiset local_digest;
-  for (const auto& rule : snapshot.rules()) {
-    if (!rule.locally_owned) {
-      continue;
-    }
-    std::uint64_t revision = kCutContextHashOffset;
-    mixCutContextHash(
-        revision, static_cast<std::uint64_t>(rule.role));
-    mixCutContextHash(
-        revision, static_cast<std::uint64_t>(rule.retention));
-    mixCutContextHash(
-        revision,
-        static_cast<std::uint64_t>(
-            static_cast<std::int64_t>(rule.physical_boundary_marker)));
-    mixCutContextHash(
-        revision,
-        static_cast<std::uint64_t>(
-            rule.reference_rule.geometric_dimension));
-    mixCutContextHash(
-        revision,
-        static_cast<std::uint64_t>(
-            rule.reference_rule.provenance.parent_entity_global_id));
-    mixCutContextHash(
-        revision,
-        rule.reference_rule.provenance.cut_topology_revision);
-    mixCutContextHash(
-        revision,
-        rule.physical_rule.cut_topology_revision);
-    mixCutContextHash(
-        revision,
-        static_cast<std::uint64_t>(rule.component_id));
-    mixCutContextHash(revision, rule.topology_id);
-    mixCutContextHash(
-        revision,
-        static_cast<std::uint64_t>(
-            rule.source_fragment_stable_ids.size()));
-    for (const auto stable_id : rule.source_fragment_stable_ids) {
-      mixCutContextHash(revision, stable_id);
-    }
-    local_digest.insert(revision);
-  }
-
-  const auto global_digest =
-      collectiveCutTopologyFingerprintMultiset(local_digest, comm);
-  std::uint64_t revision = kCutContextHashOffset;
-  mixCutContextHash(
-      revision,
-      static_cast<std::uint64_t>(
-          snapshot.revision().interface_marker));
-  for (const auto word : global_digest.sums) {
-    mixCutContextHash(revision, word);
-  }
-  for (const auto word : global_digest.xors) {
-    mixCutContextHash(revision, word);
-  }
-  return revision == 0u ? 1u : revision;
-}
-
 // D49 step E3.  The logged copies of the free-surface functionals are the
 // values of the measured 0-forms the formulation declares
 // (Systems/FunctionalForms.h, "free_surface.<interface marker>.<quantity>"),
@@ -1958,7 +1896,7 @@ levelSetMaintenanceFunctionalValues(
             .mesh_topology_revision =
                 state.geometry_revision.mesh_topology_revision,
             .cut_topology_revision =
-                levelSetMaintenanceCutTopologyRevision(
+                snapshotOwnedRuleTopologyRevision(
                     **found, comm),
             .active_measure = state.state.owned_liquid_volume,
             .liquid_gas_area = state.state.owned_liquid_gas_area,
@@ -2310,7 +2248,7 @@ recordAcceptedFunctionals(
           "[svMultiPhysics::Application] Accepted free-surface functional history cannot resolve its authoritative geometry snapshot.");
     }
     accepted_state.cut_topology_revision =
-        levelSetMaintenanceCutTopologyRevision(
+        snapshotOwnedRuleTopologyRevision(
             **accepted_snapshot, comm);
     const auto contact_stage =
         contact_stage_by_marker.find(declaration.interface_marker);

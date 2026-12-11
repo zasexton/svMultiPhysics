@@ -451,6 +451,24 @@ struct CutTopologyFingerprintMultiset {
     const CutTopologyFingerprintMultiset& local,
     const svmp::FE::systems::CollectiveCommunicator& comm);
 
+/**
+ * @brief Revision of the rank-owned rules of @p snapshot, the same on every
+ * rank.
+ *
+ * Per owned rule (every role and retention) one word digest of its role,
+ * retention, physical boundary marker, geometric dimension, parent entity id,
+ * the cut-topology revisions of its reference and physical rules, component
+ * id, topology id and source fragment stable ids (count, then each); the rules
+ * of all ranks as one multiset (collectiveCutTopologyFingerprintMultiset),
+ * finalised with the snapshot's interface marker as the tag
+ * (finalizeCutTopologyFingerprintMultiset).  Unlike the epoch-free
+ * fingerprints below, it mixes epoch words: the cut-topology revisions and
+ * the stable ids.  Collective.
+ */
+[[nodiscard]] std::uint64_t snapshotOwnedRuleTopologyRevision(
+    const svmp::FE::interfaces::LevelSetGeometrySnapshot& snapshot,
+    const svmp::FE::systems::CollectiveCommunicator& comm);
+
 /// Fingerprint of the request identities (equal on every rank, else throws)
 /// and of the owned rule fingerprints of all ranks.  Collective.
 [[nodiscard]] std::uint64_t collectivePartitionIndependentCutTopologyFingerprint(
