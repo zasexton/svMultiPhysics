@@ -2085,17 +2085,13 @@ std::vector<WetVolumeDiagnostic> collectWetVolumeDiagnostics(
       }
       diagnostic.source_value_revision =
           (*found)->revision().source_value_revision;
-      const auto [minimum_snapshot_revision, maximum_snapshot_revision] =
-          globalMinMaxUint64(
-              diagnostic.level_set_snapshot_revision_key, comm);
-      const auto [minimum_source_revision, maximum_source_revision] =
-          globalMinMaxUint64(diagnostic.source_value_revision, comm);
-      if (minimum_snapshot_revision != maximum_snapshot_revision ||
-          minimum_source_revision != maximum_source_revision) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Wet-volume geometry revision "
-            "differs across the FE communicator.");
-      }
+      const std::array<std::uint64_t, 2> revision_words{
+          diagnostic.level_set_snapshot_revision_key,
+          diagnostic.source_value_revision};
+      svmp::FE::systems::requireWordConsensus(
+          revision_words, feCollectiveCommunicator(comm),
+          "[svMultiPhysics::Application] Wet-volume geometry revision "
+          "differs across the FE communicator.");
     }
     const auto local_measure_summary =
         application::core::collectCutVolumeMeasures(mesh, rules, cut_context);
@@ -3048,23 +3044,16 @@ void recordAcceptedMeshBoundaryProvenanceAtEndpoint(
       system.meshNormalBoundaryConstraints();
   const auto tangential_declarations =
       system.meshTangentialBoundaryPolicies();
-  const auto [minimum_normal_count, maximum_normal_count] =
-      globalMinMaxUint64(
-          static_cast<std::uint64_t>(normal_declarations.size()),
-          comm);
-  const auto [minimum_tangential_count, maximum_tangential_count] =
-      globalMinMaxUint64(
-          static_cast<std::uint64_t>(tangential_declarations.size()),
-          comm);
-  if (minimum_normal_count != maximum_normal_count ||
-      minimum_tangential_count != maximum_tangential_count) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Mesh normal or tangential boundary "
-        "history declaration count differs across the active FE "
-        "communicator.");
-  }
-  if (maximum_normal_count == 0u &&
-      maximum_tangential_count == 0u) {
+  const std::array<std::uint64_t, 2> declaration_counts{
+      static_cast<std::uint64_t>(normal_declarations.size()),
+      static_cast<std::uint64_t>(tangential_declarations.size())};
+  svmp::FE::systems::requireWordConsensus(
+      declaration_counts, feCollectiveCommunicator(comm),
+      "[svMultiPhysics::Application] Mesh normal or tangential boundary "
+      "history declaration count differs across the active FE "
+      "communicator.");
+  // Every rank holds the same two counts now.
+  if (declaration_counts[0] == 0u && declaration_counts[1] == 0u) {
     return;
   }
 
@@ -3312,50 +3301,36 @@ resolveLevelSetWallAwareMaintenanceContext(
             "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected incomplete, stale, or time-inconsistent accepted dynamic contact provenance for interface marker " +
             std::to_string(declaration.interface_marker) + ".");
       }
-      const auto [minimum_stage_revision, maximum_stage_revision] =
-          globalMinMaxUint64(
-              accepted_dynamic_stage->stage_state_revision, comm);
-      const auto [minimum_previous_revision, maximum_previous_revision] =
-          globalMinMaxUint64(
-              accepted_dynamic_stage->previous_state_revision, comm);
-      const auto [minimum_endpoint_revision, maximum_endpoint_revision] =
-          globalMinMaxUint64(
-              accepted_dynamic_stage->endpoint_state_revision, comm);
       const auto& stage_level = accepted_dynamic_stage->stage_level;
-      const auto minimum_stage_time = globalMinDouble(
-          static_cast<double>(stage_level.state_time), comm);
-      const auto maximum_stage_time = globalMaxDouble(
-          static_cast<double>(stage_level.state_time), comm);
-      const auto minimum_stage_fraction = globalMinDouble(
-          static_cast<double>(stage_level.stage_fraction), comm);
-      const auto maximum_stage_fraction = globalMaxDouble(
-          static_cast<double>(stage_level.stage_fraction), comm);
-      const auto [minimum_parameter_count, maximum_parameter_count] =
-          globalMinMaxUint64(
-              static_cast<std::uint64_t>(
-                  stage_level.integrator_parameters.size()),
-              comm);
-      if (minimum_stage_revision != maximum_stage_revision ||
-          minimum_previous_revision != maximum_previous_revision ||
-          minimum_endpoint_revision != maximum_endpoint_revision ||
-          minimum_stage_time != maximum_stage_time ||
-          minimum_stage_fraction != maximum_stage_fraction ||
-          minimum_parameter_count != maximum_parameter_count) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Wall-aware level-set maintenance received different accepted dynamic stages across ranks for interface marker " +
-            std::to_string(declaration.interface_marker) + ".");
+      const auto stage_comm = feCollectiveCommunicator(comm);
+      // The texts and lists of the agreements below are built before the
+      // first of them, so no rank allocates between two of them.
+      const std::string stage_text =
+          "[svMultiPhysics::Application] Wall-aware level-set maintenance received different accepted dynamic stages across ranks for interface marker " +
+          std::to_string(declaration.interface_marker) + ".";
+      const std::string parameter_text =
+          "[svMultiPhysics::Application] Wall-aware level-set maintenance received different generalized-alpha contact-stage parameters across ranks for interface marker " +
+          std::to_string(declaration.interface_marker) + ".";
+      std::vector<svmp::FE::Real> stage_parameters;
+      for (const auto& parameter : stage_level.integrator_parameters) {
+        stage_parameters.push_back(parameter.second);
       }
+      const std::array<std::uint64_t, 4> stage_words{
+          accepted_dynamic_stage->stage_state_revision,
+          accepted_dynamic_stage->previous_state_revision,
+          accepted_dynamic_stage->endpoint_state_revision,
+          static_cast<std::uint64_t>(
+              stage_level.integrator_parameters.size())};
+      svmp::FE::systems::requireWordConsensus(stage_words, stage_comm, stage_text);
+      const std::array<svmp::FE::Real, 2> stage_clock{
+          stage_level.state_time, stage_level.stage_fraction};
+      svmp::FE::systems::requireCoefficientWordConsensus(
+          stage_clock, stage_comm, stage_text);
       // Every rank holds the same number of integrator parameters, so each
       // value is agreed in list order with the same collectives on every
       // rank.
-      for (const auto& parameter : stage_level.integrator_parameters) {
-        const auto value = static_cast<double>(parameter.second);
-        if (globalMinDouble(value, comm) != globalMaxDouble(value, comm)) {
-          throw std::runtime_error(
-              "[svMultiPhysics::Application] Wall-aware level-set maintenance received different generalized-alpha contact-stage parameters across ranks for interface marker " +
-              std::to_string(declaration.interface_marker) + ".");
-        }
-      }
+      svmp::FE::systems::requireCoefficientWordConsensus(
+          stage_parameters, stage_comm, parameter_text);
       if (!dynamic_stage_initialized) {
         resolved.stage_level = stage_level;
         resolved.previous_state_revision =

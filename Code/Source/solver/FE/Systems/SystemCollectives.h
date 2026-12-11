@@ -128,6 +128,51 @@ private:
     std::uint64_t local,
     const CollectiveCommunicator& comm);
 
+/**
+ * @brief Rank agreement of real coefficients: for each value in order, its
+ * collective minimum and maximum; throws std::runtime_error(@p text) at the
+ * first value whose minimum and maximum differ (every rank throws there).
+ */
+void requireCoefficientWordConsensus(
+    std::span<const Real> values,
+    const CollectiveCommunicator& comm,
+    std::string_view text);
+
+/// requireCoefficientWordConsensus on 64-bit words (collectiveMinMaxUint64).
+void requireWordConsensus(
+    std::span<const std::uint64_t> words,
+    const CollectiveCommunicator& comm,
+    std::string_view text);
+
+/// The texts of requireCollectiveDeclarationCoverage, one per check.
+struct DeclarationCoverageTexts {
+    std::string_view count;
+    std::string_view content;
+    std::string_view coefficients;
+    std::string_view selected_count;
+};
+
+/// One declaration of a rank's ordered list: its content key and the real
+/// coefficients that must also agree.
+struct DeclarationWords {
+    std::uint64_t content_key{0u};
+    std::span<const Real> coefficients{};
+};
+
+/**
+ * @brief Every rank holds the same ordered declarations: the same count
+ * (texts.count), then per declaration the same content key (texts.content)
+ * and coefficients (texts.coefficients), then the same count of the
+ * caller-selected subset (texts.selected_count).  Counts and coefficients
+ * agree on their double minimum and maximum, content keys on their 64-bit
+ * minimum and maximum.
+ */
+void requireCollectiveDeclarationCoverage(
+    std::span<const DeclarationWords> declarations,
+    std::size_t selected_count,
+    const CollectiveCommunicator& comm,
+    const DeclarationCoverageTexts& texts);
+
 /// Concatenate variable-length word streams in communicator rank order.
 [[nodiscard]] std::vector<std::uint64_t> collectiveGatherWords(
     std::span<const std::uint64_t> local,

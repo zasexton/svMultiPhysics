@@ -11,9 +11,12 @@
 #include "FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 #include "FE/Systems/FESystem.h"
 
+#include <cstdint>
 #include <exception>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
@@ -186,6 +189,9 @@ ContactStageParticipant::resolveTimeLevelCollectively(
     std::string_view phase)
 {
   std::optional<svmp::FE::systems::OperatorStageMeasurementMetadata> resolved;
+  // The values of the level agreement below: state time, stage fraction and
+  // each parameter in issue order, built inside the phase.
+  std::vector<svmp::FE::Real> level_values;
   std::exception_ptr local_failure;
   try {
     if (pending_dynamic_contact_operator_stage_capture.has_value() &&
@@ -205,6 +211,12 @@ ContactStageParticipant::resolveTimeLevelCollectively(
         history,
         expected_attempt_index,
         pending_dynamic_contact_operator_stage_capture);
+    if (resolved.has_value()) {
+      level_values = {resolved->state_time, resolved->stage_fraction};
+      for (const auto& [name, value] : resolved->integrator_parameters) {
+        level_values.push_back(value);
+      }
+    }
   } catch (...) {
     local_failure = std::current_exception();
   }
@@ -216,35 +228,16 @@ ContactStageParticipant::resolveTimeLevelCollectively(
         "coordinates remained unavailable after collective validation.");
   }
   // Every rank holds the same level: the same parameter count first, so the
-  // per-parameter agreements below run equally often on every rank.
-  const auto& parameters = resolved->integrator_parameters;
-  const auto [minimum_parameter_count, maximum_parameter_count] =
-      collectiveMinMaxUint64(
-          static_cast<std::uint64_t>(parameters.size()), active_comm);
-  bool parameters_agree =
-      minimum_parameter_count == maximum_parameter_count;
-  const auto require_real_agreement = [&](svmp::FE::Real value) {
-    parameters_agree =
-        collectiveMinDouble(
-            static_cast<double>(value),
-            active_comm) ==
-            collectiveMaxDouble(
-                static_cast<double>(value),
-                active_comm) &&
-        parameters_agree;
-  };
-  require_real_agreement(resolved->state_time);
-  require_real_agreement(resolved->stage_fraction);
-  if (parameters_agree && maximum_parameter_count != 0u) {
-    for (const auto& [name, value] : parameters) {
-      require_real_agreement(value);
-    }
-  }
-  if (!parameters_agree) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Contact-stage temporal "
-        "provenance differs across the active FE communicator.");
-  }
+  // per-parameter agreements run equally often on every rank.
+  constexpr std::string_view provenance_text =
+      "[svMultiPhysics::Application] Contact-stage temporal "
+      "provenance differs across the active FE communicator.";
+  const std::uint64_t parameter_count = resolved->integrator_parameters.size();
+  svmp::FE::systems::requireWordConsensus(
+      std::span<const std::uint64_t>(&parameter_count, 1u), active_comm,
+      provenance_text);
+  svmp::FE::systems::requireCoefficientWordConsensus(
+      level_values, active_comm, provenance_text);
   return *resolved;
 }
 

@@ -1207,51 +1207,20 @@ void EnergyParticipant::publishAcceptedEnergy(
         std::span<const svmp::FE::Real>(
             accepted_state_solution.data(),
             accepted_state_solution.size()));
-    const auto [minimum_aggregation_present,
-                maximum_aggregation_present] =
-        collectiveMinMaxUint64(
-            aggregation_energy.present ? 1u : 0u,
-            active_comm);
-    const auto [minimum_aggregation_neutral,
-                maximum_aggregation_neutral] =
-        collectiveMinMaxUint64(
-            aggregation_energy.neutral ? 1u : 0u,
-            active_comm);
-    const auto [minimum_aggregation_rootless,
-                maximum_aggregation_rootless] =
-        collectiveMinMaxUint64(
-            aggregation_energy.rootless ? 1u : 0u,
-            active_comm);
-    const auto [minimum_aggregation_rooted_rows,
-                maximum_aggregation_rooted_rows] =
-        collectiveMinMaxUint64(
-            static_cast<std::uint64_t>(
-                aggregation_energy.rooted_row_count),
-            active_comm);
-    const auto [minimum_installed_pins, maximum_installed_pins] =
-        collectiveMinMaxUint64(aggregation_energy.installed_pin_count, active_comm);
-    const auto minimum_aggregation_residual =
-        collectiveMinDouble(
-            aggregation_energy.maximum_constraint_residual,
-            active_comm);
-    const auto maximum_aggregation_residual =
-        collectiveMaxDouble(
-            aggregation_energy.maximum_constraint_residual,
-            active_comm);
-    if (minimum_aggregation_present !=
-            maximum_aggregation_present ||
-        minimum_aggregation_neutral !=
-            maximum_aggregation_neutral ||
-        minimum_aggregation_rootless !=
-            maximum_aggregation_rootless ||
-        minimum_aggregation_rooted_rows !=
-            maximum_aggregation_rooted_rows ||
-        minimum_installed_pins != maximum_installed_pins ||
-        minimum_aggregation_residual !=
-            maximum_aggregation_residual) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Accepted aggregation energy classification differs across the active FE communicator.");
-    }
+    const char* const aggregation_text =
+        "[svMultiPhysics::Application] Accepted aggregation energy classification differs across the active FE communicator.";
+    const std::array<std::uint64_t, 5> aggregation_words{
+        aggregation_energy.present ? 1u : 0u,
+        aggregation_energy.neutral ? 1u : 0u,
+        aggregation_energy.rootless ? 1u : 0u,
+        static_cast<std::uint64_t>(aggregation_energy.rooted_row_count),
+        static_cast<std::uint64_t>(aggregation_energy.installed_pin_count)};
+    svmp::FE::systems::requireWordConsensus(
+        aggregation_words, active_comm, aggregation_text);
+    const std::array<svmp::FE::Real, 1> aggregation_residual{
+        aggregation_energy.maximum_constraint_residual};
+    svmp::FE::systems::requireCoefficientWordConsensus(
+        aggregation_residual, active_comm, aggregation_text);
 
     const auto functional_history =
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).acceptedFunctionalHistory();

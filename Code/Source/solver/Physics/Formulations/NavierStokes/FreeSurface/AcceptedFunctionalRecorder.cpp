@@ -2061,52 +2061,49 @@ requireCommunicatorConsistentAcceptedFunctionalCoverage(
         declarations,
     const svmp::MeshComm& comm)
 {
-  const auto local_declaration_count =
-      static_cast<double>(declarations.size());
-  if (collectiveMinDouble(local_declaration_count, comm) !=
-      collectiveMaxDouble(local_declaration_count, comm)) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Free-surface functional declaration coverage differs across the FE communicator.");
-  }
+  std::vector<std::array<svmp::FE::Real, 3>> method_metadata;
+  method_metadata.reserve(declarations.size());
   for (const auto& declaration : declarations) {
-    const auto declaration_content_key =
-        acceptedFunctionalDeclarationContentKey(
-            declaration);
-    const auto [minimum_content_key, maximum_content_key] =
-        collectiveMinMaxUint64(declaration_content_key, comm);
-    if (minimum_content_key != maximum_content_key) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Free-surface functional declaration content differs across the FE communicator.");
-    }
-    const std::array<double, 3> method_metadata{
+    method_metadata.push_back({
         static_cast<double>(declaration.interface_marker),
         static_cast<double>(declaration.capillary_balance_method),
         static_cast<double>(
-            declaration.capillary_balance_qualification)};
-    for (const auto value : method_metadata) {
-      if (collectiveMinDouble(value, comm) !=
-          collectiveMaxDouble(value, comm)) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Free-surface capillary-balance method declarations differ across the FE communicator.");
-      }
-    }
+            declaration.capillary_balance_qualification)});
   }
-  const auto local_dynamic_contact_count =
-      static_cast<double>(std::count_if(
+  std::vector<systems::DeclarationWords> words;
+  words.reserve(declarations.size());
+  for (std::size_t index = 0u; index < declarations.size(); ++index) {
+    words.push_back(systems::DeclarationWords{
+        .content_key =
+            acceptedFunctionalDeclarationContentKey(declarations[index]),
+        .coefficients = method_metadata[index],
+    });
+  }
+  const auto local_dynamic_contact_count = static_cast<std::size_t>(
+      std::count_if(
           declarations.begin(),
           declarations.end(),
           [](const auto& declaration) {
             return !declaration.parameters.dynamic_contact_coefficients
                         .empty();
           }));
-  if (collectiveMinDouble(local_dynamic_contact_count, comm) !=
-      collectiveMaxDouble(local_dynamic_contact_count, comm)) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Dynamic contact-stage declaration coverage differs across the FE communicator.");
-  }
+  systems::requireCollectiveDeclarationCoverage(
+      words,
+      local_dynamic_contact_count,
+      comm,
+      systems::DeclarationCoverageTexts{
+          .count =
+              "[svMultiPhysics::Application] Free-surface functional declaration coverage differs across the FE communicator.",
+          .content =
+              "[svMultiPhysics::Application] Free-surface functional declaration content differs across the FE communicator.",
+          .coefficients =
+              "[svMultiPhysics::Application] Free-surface capillary-balance method declarations differ across the FE communicator.",
+          .selected_count =
+              "[svMultiPhysics::Application] Dynamic contact-stage declaration coverage differs across the FE communicator.",
+      });
   return AcceptedFunctionalCoverage{
       .has_functional = !declarations.empty(),
-      .has_dynamic_contact = local_dynamic_contact_count > 0.0,
+      .has_dynamic_contact = local_dynamic_contact_count > 0u,
   };
 }
 
@@ -2403,39 +2400,20 @@ recordAcceptedFunctionals(
           "[svMultiPhysics::Application] Latest accepted free-surface history is not one complete declaration-aligned provenance group on every rank.");
     }
     const auto& latest = existing_history[previous_group_begin];
-    const auto [minimum_latest_step, maximum_latest_step] =
-        collectiveMinMaxUint64(latest.accepted_step, comm);
-    const auto [minimum_latest_pre_maintenance_revision,
-                maximum_latest_pre_maintenance_revision] =
-        collectiveMinMaxUint64(
-            latest.pre_maintenance_endpoint_state_revision,
-            comm);
-    const auto [minimum_latest_state_revision,
-                maximum_latest_state_revision] =
-        collectiveMinMaxUint64(latest.state_revision, comm);
-    const double extension_available =
-        latest.extension_map_revision.has_value() ? 1.0 : 0.0;
-    const auto [minimum_latest_extension_revision,
-                maximum_latest_extension_revision] =
-        collectiveMinMaxUint64(
-            latest.extension_map_revision.value_or(0u),
-            comm);
-    if (minimum_latest_step != maximum_latest_step ||
-        collectiveMinDouble(latest.accepted_time, comm) !=
-            collectiveMaxDouble(latest.accepted_time, comm) ||
-        collectiveMinDouble(latest.dt, comm) !=
-            collectiveMaxDouble(latest.dt, comm) ||
-        minimum_latest_pre_maintenance_revision !=
-            maximum_latest_pre_maintenance_revision ||
-        minimum_latest_state_revision !=
-            maximum_latest_state_revision ||
-        collectiveMinDouble(extension_available, comm) !=
-            collectiveMaxDouble(extension_available, comm) ||
-        minimum_latest_extension_revision !=
-            maximum_latest_extension_revision) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Latest accepted free-surface history provenance differs across the FE communicator.");
-    }
+    constexpr std::string_view latest_provenance_text =
+        "[svMultiPhysics::Application] Latest accepted free-surface history provenance differs across the FE communicator.";
+    const std::array<std::uint64_t, 4> latest_words{
+        latest.accepted_step,
+        latest.pre_maintenance_endpoint_state_revision,
+        latest.state_revision,
+        latest.extension_map_revision.value_or(0u)};
+    systems::requireWordConsensus(latest_words, comm, latest_provenance_text);
+    const std::array<svmp::FE::Real, 3> latest_values{
+        latest.accepted_time,
+        latest.dt,
+        latest.extension_map_revision.has_value() ? 1.0 : 0.0};
+    systems::requireCoefficientWordConsensus(
+        latest_values, comm, latest_provenance_text);
     for (std::size_t index = 0u; index < accepted_states.size(); ++index) {
       auto& accepted = accepted_states[index];
       if (!accepted.contact_stage.has_value()) {

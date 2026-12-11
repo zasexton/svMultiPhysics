@@ -24,6 +24,7 @@
 #include "FE/TimeStepping/StepIntegration.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -200,10 +201,9 @@ evaluateAcceptedFreeSurfaceContactStages(
     throw std::runtime_error(
         "[svMultiPhysics::Application] Accepted contact-stage provenance is incomplete.");
   }
-  if (collectiveMinDouble(stage_time, comm) != collectiveMaxDouble(stage_time, comm) ||
-      collectiveMinDouble(step_length, comm) != collectiveMaxDouble(step_length, comm)) {
-    throw std::runtime_error("Contact-stage evaluation clocks differ across the FE communicator.");
-  }
+  svmp::FE::systems::requireCoefficientWordConsensus(
+      std::array<svmp::FE::Real, 2>{stage_time, step_length}, comm,
+      "Contact-stage evaluation clocks differ across the FE communicator.");
   const double local_solution_size =
       static_cast<double>(stage_solution.size());
   if (collectiveMinDouble(local_solution_size, comm) !=
@@ -227,44 +227,26 @@ evaluateAcceptedFreeSurfaceContactStages(
         static_cast<double>(declaration.velocity_field);
     const double local_contact_count = static_cast<double>(
         declaration.parameters.dynamic_contact_coefficients.size());
-    if (collectiveMinDouble(local_marker, comm) !=
-            collectiveMaxDouble(local_marker, comm) ||
-        collectiveMinDouble(local_velocity_field, comm) !=
-            collectiveMaxDouble(local_velocity_field, comm) ||
-        collectiveMinDouble(local_contact_count, comm) !=
-            collectiveMaxDouble(local_contact_count, comm)) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Dynamic contact-stage declaration ordering differs across the FE communicator.");
-    }
+    const std::array<double, 3> ordering{
+        local_marker, local_velocity_field, local_contact_count};
+    const std::string wall_text =
+        "[svMultiPhysics::Application] Dynamic contact-stage wall coefficients differ across the FE communicator for marker " +
+        std::to_string(declaration.interface_marker) + ".";
+    svmp::FE::systems::requireCoefficientWordConsensus(
+        ordering, comm,
+        "[svMultiPhysics::Application] Dynamic contact-stage declaration ordering differs across the FE communicator.");
     for (const auto& coefficient :
          declaration.parameters.dynamic_contact_coefficients) {
-      const double boundary_marker =
-          static_cast<double>(coefficient.boundary_marker);
-      const double equilibrium_angle =
+      const std::array<double, 6> wall{
+          static_cast<double>(coefficient.boundary_marker),
           static_cast<double>(
-              coefficient.equilibrium_contact_angle_radians);
-      const double contact_law = static_cast<double>(coefficient.law);
-      const double mobility = static_cast<double>(coefficient.mobility);
-      const double slip_length =
-          static_cast<double>(coefficient.slip_length);
-      const double dynamic_viscosity =
-          static_cast<double>(coefficient.dynamic_viscosity);
-      if (collectiveMinDouble(boundary_marker, comm) !=
-              collectiveMaxDouble(boundary_marker, comm) ||
-          collectiveMinDouble(equilibrium_angle, comm) !=
-              collectiveMaxDouble(equilibrium_angle, comm) ||
-          collectiveMinDouble(contact_law, comm) !=
-              collectiveMaxDouble(contact_law, comm) ||
-          collectiveMinDouble(mobility, comm) !=
-              collectiveMaxDouble(mobility, comm) ||
-          collectiveMinDouble(slip_length, comm) !=
-              collectiveMaxDouble(slip_length, comm) ||
-          collectiveMinDouble(dynamic_viscosity, comm) !=
-              collectiveMaxDouble(dynamic_viscosity, comm)) {
-        throw std::runtime_error(
-            "[svMultiPhysics::Application] Dynamic contact-stage wall coefficients differ across the FE communicator for marker " +
-            std::to_string(declaration.interface_marker) + ".");
-      }
+              coefficient.equilibrium_contact_angle_radians),
+          static_cast<double>(coefficient.law),
+          static_cast<double>(coefficient.mobility),
+          static_cast<double>(coefficient.slip_length),
+          static_cast<double>(coefficient.dynamic_viscosity)};
+      svmp::FE::systems::requireCoefficientWordConsensus(
+          wall, comm, wall_text);
     }
     const bool local_marker_available =
         context->hasLevelSetGeometrySnapshotForMarker(
@@ -460,20 +442,16 @@ void bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
       "accepted_contact_stage_bound_revision_storage");
   for (std::size_t index = 0u; index < stages.size(); ++index) {
     const auto& stage = stages[index];
-    const auto bound_stage_revision = acceptedContactStageRevision(
+    bound_stage_revisions[index] = acceptedContactStageRevision(
         stage.previous_state_revision,
         endpoint_state_revision,
         stage.geometry_revision.snapshot_revision_key,
         stage.stage_level,
         stage_solution);
-    const auto [minimum_stage_revision, maximum_stage_revision] =
-        collectiveMinMaxUint64(bound_stage_revision, comm);
-    if (minimum_stage_revision != maximum_stage_revision) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Accepted contact-stage composite revision differs across the FE communicator.");
-    }
-    bound_stage_revisions[index] = bound_stage_revision;
   }
+  svmp::FE::systems::requireWordConsensus(
+      bound_stage_revisions, comm,
+      "[svMultiPhysics::Application] Accepted contact-stage composite revision differs across the FE communicator.");
 
   for (std::size_t index = 0u; index < stages.size(); ++index) {
     stages[index].endpoint_state_revision = endpoint_state_revision;

@@ -330,6 +330,50 @@ void rethrowLocalOrThrowRemote(const std::exception_ptr& local, const RemoteRank
   rethrowLocalOrThrowRemote(local, remote.kind, [&remote] { return std::string(remote.text); });
 }
 
+void requireCoefficientWordConsensus(
+    std::span<const Real> values,
+    const CollectiveCommunicator& comm,
+    std::string_view text)
+{
+  for (const auto value : values) {
+    const double minimum = collectiveMinDouble(static_cast<double>(value), comm);
+    const double maximum = collectiveMaxDouble(static_cast<double>(value), comm);
+    if (minimum != maximum) {
+      throw std::runtime_error(std::string(text));
+    }
+  }
+}
+
+void requireWordConsensus(
+    std::span<const std::uint64_t> words,
+    const CollectiveCommunicator& comm,
+    std::string_view text)
+{
+  for (const auto word : words) {
+    const auto [minimum, maximum] = collectiveMinMaxUint64(word, comm);
+    if (minimum != maximum) {
+      throw std::runtime_error(std::string(text));
+    }
+  }
+}
+
+void requireCollectiveDeclarationCoverage(
+    std::span<const DeclarationWords> declarations,
+    std::size_t selected_count,
+    const CollectiveCommunicator& comm,
+    const DeclarationCoverageTexts& texts)
+{
+  const Real count = static_cast<Real>(declarations.size());
+  requireCoefficientWordConsensus(std::span<const Real>(&count, 1u), comm, texts.count);
+  for (const auto& declaration : declarations) {
+    requireWordConsensus(
+        std::span<const std::uint64_t>(&declaration.content_key, 1u), comm, texts.content);
+    requireCoefficientWordConsensus(declaration.coefficients, comm, texts.coefficients);
+  }
+  const Real selected = static_cast<Real>(selected_count);
+  requireCoefficientWordConsensus(std::span<const Real>(&selected, 1u), comm, texts.selected_count);
+}
+
 void requireCollectivePhasePreparation(
     const std::exception_ptr& local_failure,
     const CollectiveCommunicator& comm,
@@ -575,13 +619,11 @@ std::vector<Real> captureFeOrderedVectorCollectively(
       kLocalPreparationFailure,
       "collective_fe_vector_capture_size_before_consensus");
   const auto global_size = static_cast<std::uint64_t>(local_size);
-  const auto [minimum_size, maximum_size] =
-      collectiveMinMaxUint64(global_size, comm);
-  if (minimum_size != maximum_size) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Collective FE-vector sizes "
-        "differ across the active FE communicator.");
-  }
+  requireWordConsensus(
+      std::span<const std::uint64_t>(&global_size, 1u),
+      comm,
+      "[svMultiPhysics::Application] Collective FE-vector sizes "
+      "differ across the active FE communicator.");
 
   std::vector<svmp::FE::Real> values;
   std::vector<svmp::FE::GlobalIndex> owned_rows;

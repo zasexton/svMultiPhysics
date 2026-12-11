@@ -20,6 +20,7 @@
 
 #include <mpi.h>
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -660,4 +661,78 @@ TEST(SystemCollectivesMPI, CollectivePreparationRunsLocallyAndAgreesOnEveryRank)
                       "failed local preparation for collective phase 'p4'.");
         }
     }
+}
+
+// Per-value rank agreement of coefficients and words: every rank throws the
+// caller's text at the first value whose minimum and maximum differ.
+TEST(SystemCollectivesMPI, CoefficientAndWordConsensusThrowAtTheFirstDifferenceOnEveryRank)
+{
+    const auto comm = world();
+    const int rank = worldRank();
+    const int size = worldSize();
+    const std::vector<svmp::FE::Real> same{0.5, -0.0, 3.0};
+    const std::vector<std::uint64_t> same_words{1u, 0xffffffffffffffffull};
+    EXPECT_NO_THROW(systems::requireCoefficientWordConsensus(same, comm, "coefficients"));
+    EXPECT_NO_THROW(systems::requireWordConsensus(same_words, comm, "words"));
+    EXPECT_NO_THROW(systems::requireCoefficientWordConsensus({}, comm, "coefficients"));
+    if (size < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    auto values = same;
+    auto words = same_words;
+    if (rank == size - 1) {
+        values[1] = 1.0;
+        words[1] -= 1u;
+    }
+    for (const auto& [run, text] :
+         std::vector<std::pair<std::function<void()>, std::string>>{
+             {[&] { systems::requireCoefficientWordConsensus(values, comm, "coefficients differ"); },
+              "coefficients differ"},
+             {[&] { systems::requireWordConsensus(words, comm, "words differ"); }, "words differ"}}) {
+        try {
+            run();
+            ADD_FAILURE() << "expected " << text;
+        } catch (const std::runtime_error& error) {
+            EXPECT_EQ(std::string(error.what()), text);
+        }
+    }
+}
+
+// The declaration coverage of every rank: count, then content key and
+// coefficients per declaration, then the selected count, each with its text.
+TEST(SystemCollectivesMPI, DeclarationCoverageNamesTheFirstCheckThatDiffers)
+{
+    const auto comm = world();
+    const int rank = worldRank();
+    const int size = worldSize();
+    const systems::DeclarationCoverageTexts texts{
+        .count = "count", .content = "content", .coefficients = "coefficients", .selected_count = "selected"};
+    const std::array<svmp::FE::Real, 2> a{1.0, 2.0};
+    const std::array<svmp::FE::Real, 2> b{1.0, 3.0};
+    const std::vector<systems::DeclarationWords> two{{.content_key = 11u, .coefficients = a},
+                                                     {.content_key = 12u, .coefficients = a}};
+    EXPECT_NO_THROW(systems::requireCollectiveDeclarationCoverage(two, 1u, comm, texts));
+    if (size < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    const bool last = rank == size - 1;
+    const auto expect = [&](std::span<const systems::DeclarationWords> declarations, std::size_t selected,
+                            const std::string& text) {
+        try {
+            systems::requireCollectiveDeclarationCoverage(declarations, selected, comm, texts);
+            ADD_FAILURE() << "expected " << text;
+        } catch (const std::runtime_error& error) {
+            EXPECT_EQ(std::string(error.what()), text);
+        }
+    };
+    expect(last ? std::span(two).first(1) : std::span(two), 1u, "count");
+    std::vector<systems::DeclarationWords> content = two;
+    std::vector<systems::DeclarationWords> coefficients = two;
+    if (last) {
+        content[1].content_key = 13u;
+        coefficients[0].coefficients = b;
+    }
+    expect(content, 1u, "content");
+    expect(coefficients, 1u, "coefficients");
+    expect(two, last ? 2u : 1u, "selected");
 }
