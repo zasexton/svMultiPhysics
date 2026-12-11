@@ -57,7 +57,13 @@ if(FE_BUILD_TESTS)
         set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
         set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 
+        # Several test executables are linked without a build RPATH, so the
+        # test framework is built as static libraries. A package found earlier
+        # may have declared BUILD_SHARED_LIBS=ON (VTK's package file does);
+        # the normal variable shadows that cache entry for googletest only.
+        set(BUILD_SHARED_LIBS OFF)
         FetchContent_MakeAvailable(googletest)
+        unset(BUILD_SHARED_LIBS)
 
         # Set variables for consistency
         set(GTest_FOUND TRUE)
