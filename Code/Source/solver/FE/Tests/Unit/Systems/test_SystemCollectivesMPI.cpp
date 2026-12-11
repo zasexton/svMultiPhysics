@@ -7,6 +7,7 @@
 
 #include "Dofs/DofHandler.h"
 #include "Core/FEException.h"
+#include "Core/WordDigest.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
@@ -14,6 +15,7 @@
 #include "TimeStepping/StepIntegration.h"
 
 #include "Interfaces/LevelSetGeometrySnapshot.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
 #include "Mesh/Core/MeshComm.h"
 
 #include <gtest/gtest.h>
@@ -735,4 +737,91 @@ TEST(SystemCollectivesMPI, DeclarationCoverageNamesTheFirstCheckThatDiffers)
     expect(content, 1u, "content");
     expect(coefficients, 1u, "coefficients");
     expect(two, last ? 2u : 1u, "selected");
+}
+
+// The incidence fingerprint of a boundary marker set, bit for bit: the tag,
+// the marker count and, per marker in increasing order, the marker, its face
+// count and its sorted (face, parent cell) pairs.  On a quadrilateral the
+// literals are the ones a caller's boundary fingerprint pins with the same tag
+// (test_OperatorStageCapture.cpp, WallBoundaryFingerprintGoldens); on a
+// tetrahedron without boundary faces each marker contributes a zero count.
+TEST(SystemCollectivesMPI, BoundaryIncidenceFingerprintIsOrderFreeAndElementGeneric)
+{
+    using svmp::FE::testing::quad_cut::SingleQuadBoundaryMesh;
+    namespace rs = systems::record_support;
+    constexpr std::uint64_t tag = 0x44594e57414c4c31ull;
+    const rs::BoundaryIncidenceTexts texts{
+        .invalid_marker = "invalid marker",
+        .empty_set = "empty marker set",
+        .invalid_incidence = "invalid incidence"};
+
+    const SingleQuadBoundaryMesh one_face(/*marker=*/7);
+    const std::vector<int> seven{7};
+    EXPECT_EQ(rs::boundaryFaceIncidenceFingerprint(one_face, seven, tag, texts), 0x1ccd8e7184669dfdull);
+
+    const SingleQuadBoundaryMesh two_faces(/*marker=*/7, /*rank=*/0, /*size=*/1,
+                                           /*owner_rank=*/0, /*owned=*/true,
+                                           svmp::FE::ElementType::Quad4, {},
+                                           /*expose_opposite_face=*/true);
+    for (const std::vector<int>& markers : {std::vector<int>{9, 7, 7}, std::vector<int>{7, 9},
+                                            std::vector<int>{9, 7}}) {
+        EXPECT_EQ(rs::boundaryFaceIncidenceFingerprint(two_faces, markers, tag, texts), 0x0f9dcd3c614c0d11ull);
+    }
+
+    const svmp::FE::timestepping::test::RevisionTrackingSingleTetraMeshAccess tetra({1, 2, 3, 4, 5, 6, 7, 8});
+    svmp::FE::WordDigest expected(svmp::FE::kWordsShortBasis);
+    for (const std::uint64_t word : {tag, std::uint64_t{2}, std::uint64_t{3}, std::uint64_t{0},
+                                     std::uint64_t{5}, std::uint64_t{0}}) {
+        expected.append(word);
+    }
+    const std::vector<int> three_five{5, 3};
+    EXPECT_EQ(rs::boundaryFaceIncidenceFingerprint(tetra, three_five, tag, texts), expected.nonzeroValue());
+
+    const std::vector<int> none;
+    const std::vector<int> negative{3, -1};
+    try {
+        (void)rs::boundaryFaceIncidenceFingerprint(tetra, none, tag, texts);
+        ADD_FAILURE() << "an empty marker set was accepted";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), "empty marker set");
+    }
+    try {
+        (void)rs::boundaryFaceIncidenceFingerprint(tetra, negative, tag, texts);
+        ADD_FAILURE() << "a negative marker was accepted";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), "invalid marker");
+    }
+}
+
+// A stage stamp matches the live mesh on its six base words; the field-layout
+// and label revisions are free to advance.  Simplex and tensor-product meshes.
+TEST(SystemCollectivesMPI, StageStampMatchesTheBaseMeshAndIgnoresGeneratedRevisions)
+{
+    using svmp::FE::testing::quad_cut::SingleQuadBoundaryMesh;
+    namespace rs = systems::record_support;
+    const svmp::FE::timestepping::test::RevisionTrackingSingleTetraMeshAccess tetra({1, 2, 3, 4, 5, 6, 7, 8});
+    SingleQuadBoundaryMesh quad(/*marker=*/7);
+    quad.enableRevisionTracking();
+    for (const svmp::FE::assembly::IMeshAccess* mesh :
+         {static_cast<const svmp::FE::assembly::IMeshAccess*>(&tetra),
+          static_cast<const svmp::FE::assembly::IMeshAccess*>(&quad)}) {
+        const auto stamp = rs::captureOperatorStageGeometry(*mesh);
+        EXPECT_TRUE(rs::operatorStageBaseGeometryMatches(stamp, *mesh));
+        auto generated = stamp;
+        generated.field_layout_revision += 1u;
+        generated.label_revision += 1u;
+        EXPECT_TRUE(rs::operatorStageBaseGeometryMatches(generated, *mesh));
+        for (auto word : {&svmp::FE::systems::OperatorStageGeometryMetadata::geometry_revision,
+                          &svmp::FE::systems::OperatorStageGeometryMetadata::topology_revision,
+                          &svmp::FE::systems::OperatorStageGeometryMetadata::ownership_revision,
+                          &svmp::FE::systems::OperatorStageGeometryMetadata::numbering_revision,
+                          &svmp::FE::systems::OperatorStageGeometryMetadata::active_configuration_epoch,
+                          &svmp::FE::systems::OperatorStageGeometryMetadata::coordinate_configuration_key}) {
+            auto moved = stamp;
+            moved.*word += 1u;
+            EXPECT_FALSE(rs::operatorStageBaseGeometryMatches(moved, *mesh));
+        }
+    }
+    const SingleQuadBoundaryMesh untracked(/*marker=*/7);
+    EXPECT_FALSE(rs::operatorStageBaseGeometryMatches(rs::captureOperatorStageGeometry(untracked), untracked));
 }

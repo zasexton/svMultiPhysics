@@ -118,6 +118,43 @@ void appendMeshNormalDeclaration(
 [[nodiscard]] OperatorStageGeometryMetadata captureOperatorStageGeometry(
     const assembly::IMeshAccess& mesh);
 
+/**
+ * @brief The base mesh and coordinate frame of a stage stamp still match the
+ * live mesh: revision tracking is available and the geometry, topology,
+ * ownership and numbering revisions, the active configuration epoch and the
+ * coordinate configuration key are equal.
+ *
+ * The field-layout and label revisions are not compared: publishing
+ * generated data between capture and use may advance them.
+ */
+[[nodiscard]] bool operatorStageBaseGeometryMatches(
+    const OperatorStageGeometryMetadata& stamp,
+    const assembly::IMeshAccess& mesh);
+
+/// The texts of boundaryFaceIncidenceFingerprint's refusals (data of the caller).
+struct BoundaryIncidenceTexts {
+    std::string_view invalid_marker;     ///< std::invalid_argument: a negative marker
+    std::string_view empty_set;          ///< std::invalid_argument: no marker
+    std::string_view invalid_incidence;  ///< std::runtime_error: a face or parent cell is invalid
+};
+
+/**
+ * @brief Rank-local fingerprint of the boundary faces of a marker set.
+ *
+ * Validates @p markers in the given order, then sorts and de-duplicates
+ * them.  The digest (whole words from the short basis, never zero) mixes
+ * @p tag, the marker count and, per marker in increasing order, the marker,
+ * its face count and its (face, parent cell) pairs in increasing order.  A
+ * marker with no face on this rank contributes its marker and a zero count.
+ * Local face and parent identifiers are stable while the base numbering and
+ * ownership revisions are (operatorStageBaseGeometryMatches).
+ */
+[[nodiscard]] std::uint64_t boundaryFaceIncidenceFingerprint(
+    const assembly::IMeshAccess& mesh,
+    std::span<const int> markers,
+    std::uint64_t tag,
+    const BoundaryIncidenceTexts& texts);
+
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(
     const CollectiveCommunicator& comm,
     bool local_failed,

@@ -9,9 +9,11 @@
 
 #include "Core/FEException.h"
 #include "Core/MpiCollectiveTrace.h"
+#include "Core/WordDigest.h"
 #include "Forms/FormExpr.h"
 #include "Systems/SystemsExceptions.h"
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -291,6 +293,67 @@ void appendOperatorStageMeasurementMetadata(
         .coordinate_configuration_key =
             mesh.coordinateConfigurationKey(),
     };
+}
+
+bool operatorStageBaseGeometryMatches(
+    const OperatorStageGeometryMetadata& stamp,
+    const assembly::IMeshAccess& mesh)
+{
+    return mesh.revisionTrackingAvailable() &&
+           stamp.geometry_revision == mesh.geometryRevision() &&
+           stamp.topology_revision == mesh.topologyRevision() &&
+           stamp.ownership_revision == mesh.ownershipRevision() &&
+           stamp.numbering_revision == mesh.numberingRevision() &&
+           stamp.active_configuration_epoch ==
+               mesh.activeConfigurationEpoch() &&
+           stamp.coordinate_configuration_key ==
+               mesh.coordinateConfigurationKey();
+}
+
+std::uint64_t boundaryFaceIncidenceFingerprint(
+    const assembly::IMeshAccess& mesh,
+    std::span<const int> markers,
+    std::uint64_t tag,
+    const BoundaryIncidenceTexts& texts)
+{
+    std::vector<int> sorted;
+    sorted.reserve(markers.size());
+    for (const auto marker : markers) {
+        if (marker < 0) {
+            throw std::invalid_argument(std::string(texts.invalid_marker));
+        }
+        sorted.push_back(marker);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    if (sorted.empty()) {
+        throw std::invalid_argument(std::string(texts.empty_set));
+    }
+
+    WordDigest fingerprint(kWordsShortBasis);
+    fingerprint.append(tag);
+    fingerprint.append(static_cast<std::uint64_t>(sorted.size()));
+    for (const auto marker : sorted) {
+        std::vector<std::pair<GlobalIndex, GlobalIndex>> faces;
+        mesh.forEachBoundaryFace(
+            marker,
+            [&](GlobalIndex face, GlobalIndex parent_cell) {
+                if (face < 0 || parent_cell < 0 ||
+                    mesh.getBoundaryFaceMarker(face) != marker) {
+                    throw std::runtime_error(std::string(texts.invalid_incidence));
+                }
+                faces.emplace_back(face, parent_cell);
+            });
+        std::sort(faces.begin(), faces.end());
+        fingerprint.append(
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(marker)));
+        fingerprint.append(static_cast<std::uint64_t>(faces.size()));
+        for (const auto& [face, parent_cell] : faces) {
+            fingerprint.append(static_cast<std::uint64_t>(face));
+            fingerprint.append(static_cast<std::uint64_t>(parent_cell));
+        }
+    }
+    return fingerprint.nonzeroValue();
 }
 
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(

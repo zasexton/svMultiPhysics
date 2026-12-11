@@ -12,6 +12,7 @@
 #include "FE/Backends/Interfaces/GenericVector.h"
 #include "FE/Core/WordDigest.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/StepParticipants.h"
 
@@ -56,17 +57,9 @@ bool dynamicContactStageMeshRevisionMatches(
   // reconstructing that stage. Generated-domain publication may attach mesh
   // fields and rewrite generated labels, so those two global mesh epochs are
   // expected to advance. The retained slices are checked independently
-  // against the current FE field layout before overlay. The immutable base
-  // mesh and selected coordinate frame must still match exactly.
-  return live_mesh.revisionTrackingAvailable() &&
-         captured.geometry_revision == live_mesh.geometryRevision() &&
-         captured.topology_revision == live_mesh.topologyRevision() &&
-         captured.ownership_revision == live_mesh.ownershipRevision() &&
-         captured.numbering_revision == live_mesh.numberingRevision() &&
-         captured.active_configuration_epoch ==
-             live_mesh.activeConfigurationEpoch() &&
-         captured.coordinate_configuration_key ==
-             live_mesh.coordinateConfigurationKey();
+  // against the current FE field layout before overlay.
+  return svmp::FE::systems::record_support::operatorStageBaseGeometryMatches(
+      captured, live_mesh);
 }
 
 std::uint64_t dynamicContactWallBoundaryFingerprint(
@@ -78,56 +71,21 @@ std::uint64_t dynamicContactWallBoundaryFingerprint(
   for (const auto& declaration : declarations) {
     for (const auto& coefficient :
          declaration.parameters.dynamic_contact_coefficients) {
-      if (coefficient.boundary_marker < 0) {
-        throw std::invalid_argument(
-            "Dynamic-contact wall provenance contains an invalid boundary "
-            "marker.");
-      }
       wall_markers.push_back(coefficient.boundary_marker);
     }
   }
-  std::sort(wall_markers.begin(), wall_markers.end());
-  wall_markers.erase(
-      std::unique(wall_markers.begin(), wall_markers.end()),
-      wall_markers.end());
-  if (wall_markers.empty()) {
-    throw std::invalid_argument(
-        "Dynamic-contact wall provenance requires at least one wall marker.");
-  }
-
-  svmp::FE::WordDigest fingerprint(svmp::FE::kWordsShortBasis);
   constexpr std::uint64_t contract_tag =
       0x44594e57414c4c31ull; // "DYNWALL1"
-  fingerprint.append(contract_tag);
-  fingerprint.append(static_cast<std::uint64_t>(wall_markers.size()));
-  for (const auto marker : wall_markers) {
-    std::vector<
-        std::pair<svmp::FE::GlobalIndex, svmp::FE::GlobalIndex>> faces;
-    mesh.forEachBoundaryFace(
-        marker,
-        [&](svmp::FE::GlobalIndex face,
-            svmp::FE::GlobalIndex parent_cell) {
-          if (face < 0 || parent_cell < 0 ||
-              mesh.getBoundaryFaceMarker(face) != marker) {
-            throw std::runtime_error(
-                "Dynamic-contact wall provenance encountered invalid "
-                "boundary incidence.");
-          }
-          // This digest is rank-local. The base numbering/ownership epochs
-          // above make local face and parent identifiers stable across the
-          // generated-domain publication being admitted here.
-          faces.emplace_back(face, parent_cell);
-        });
-    std::sort(faces.begin(), faces.end());
-    fingerprint.append(
-        static_cast<std::uint64_t>(static_cast<std::int64_t>(marker)));
-    fingerprint.append(static_cast<std::uint64_t>(faces.size()));
-    for (const auto& [face, parent_cell] : faces) {
-      fingerprint.append(static_cast<std::uint64_t>(face));
-      fingerprint.append(static_cast<std::uint64_t>(parent_cell));
-    }
-  }
-  return fingerprint.nonzeroValue();
+  return svmp::FE::systems::record_support::boundaryFaceIncidenceFingerprint(
+      mesh, wall_markers, contract_tag,
+      {.invalid_marker =
+           "Dynamic-contact wall provenance contains an invalid boundary "
+           "marker.",
+       .empty_set =
+           "Dynamic-contact wall provenance requires at least one wall marker.",
+       .invalid_incidence =
+           "Dynamic-contact wall provenance encountered invalid "
+           "boundary incidence."});
 }
 
 bool dynamicContactStageProvenanceMatches(
