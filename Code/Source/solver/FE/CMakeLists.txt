@@ -350,6 +350,7 @@ set(FE_CORE_HEADERS
     Core/RankLog.h
     Core/OptionSchema.h
     Core/EnvironmentNames.h
+    Core/WordDigest.h
 )
 
 set(FE_CORE_SOURCES

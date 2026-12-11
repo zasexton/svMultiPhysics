@@ -11,6 +11,7 @@
 #include "Backends/Interfaces/GenericVector.h"
 #include "Constraints/AffineConstraints.h"
 #include "Core/Logger.h"
+#include "Core/WordDigest.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemState.h"
@@ -42,18 +43,6 @@ constexpr std::string_view kLocalPreparationFailure{
     "failed local preparation for collective phase"};
 constexpr std::string_view kRecoveryPhaseFailure{
     "failed postaccept maintenance recovery phase"};
-
-// FNV-1a-style 64-bit mixing with the cut-context key constants of the
-// application driver; the offset constant is not the standard FNV basis, and
-// keys must stay equal to the driver's.
-constexpr std::uint64_t kFnv1aOffset = 1469598103934665603ull;
-constexpr std::uint64_t kFnv1aPrime = 1099511628211ull;
-
-void mixFnv1a(std::uint64_t& h, std::uint64_t value) noexcept
-{
-  h ^= value;
-  h *= kFnv1aPrime;
-}
 
 double maxAbsDifference(std::span<const svmp::FE::Real> left,
                         std::span<const svmp::FE::Real> right)
@@ -1083,15 +1072,14 @@ std::uint64_t collectiveConstraintSemanticsKey(
       std::span<const std::uint64_t>(
           local_words.data(), local_words.size()));
 
-  std::uint64_t key = kFnv1aOffset;
-  mixFnv1a(
-      key, static_cast<std::uint64_t>(comm.size()));
-  mixFnv1a(
-      key, static_cast<std::uint64_t>(global_words.size()));
+  // A printed key: its configuration never changes.
+  WordDigest key(kWordsShortBasis);
+  key.append(static_cast<std::uint64_t>(comm.size()));
+  key.append(static_cast<std::uint64_t>(global_words.size()));
   for (const auto word : global_words) {
-    mixFnv1a(key, word);
+    key.append(word);
   }
-  return key == 0u ? 1u : key;
+  return key.nonzeroValue();
 }
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH

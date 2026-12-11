@@ -8,6 +8,7 @@
 #include "LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 
 #include "Assembly/CutIntegrationContext.h"
+#include "Core/WordDigest.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetOptions.h"
@@ -623,22 +624,12 @@ void requireCollectiveLevelSetMaintenanceRequestSchedule(
 std::uint64_t levelSetMaintenanceAlgebraicRevision(
     std::span<const Real> state) noexcept
 {
-  std::uint64_t revision = 1469598103934665603ull;
-  constexpr std::uint64_t prime = 1099511628211ull;
-  const auto mix = [&](std::uint64_t value) {
-    for (std::size_t byte = 0u; byte < sizeof(value); ++byte) {
-      revision ^= (value >> (byte * 8u)) & 0xffu;
-      revision *= prime;
-    }
-  };
-  mix(static_cast<std::uint64_t>(state.size()));
+  WordDigest revision(kBytesShortBasis);
+  revision.append(static_cast<std::uint64_t>(state.size()));
   for (const auto value : state) {
-    std::uint64_t bits = 0u;
-    static_assert(sizeof(bits) == sizeof(value));
-    std::memcpy(&bits, &value, sizeof(bits));
-    mix(bits);
+    revision.append(value);
   }
-  return revision == 0u ? 1u : revision;
+  return revision.nonzeroValue();
 }
 
 std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(

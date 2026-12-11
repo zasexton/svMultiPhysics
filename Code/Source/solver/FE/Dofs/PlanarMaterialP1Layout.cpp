@@ -300,7 +300,7 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
     try {
         if (comm.isParallel()) {
             global = unpackOwned(gathered, comm.size());
-            interfaces::detail::PlanarMaterialWordDigest digest;
+            WordDigest digest(kBytesStandardAvalanche);
             for (const auto word : gathered)
                 digest.append(word);
             layout.receiving_chart_digest_ = digest.value();

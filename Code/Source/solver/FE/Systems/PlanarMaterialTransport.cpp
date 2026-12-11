@@ -29,7 +29,7 @@ namespace svmp::FE::systems
 {
 std::uint64_t planarMaterialWordDigest(std::span<const std::uint64_t> words)
 {
-    interfaces::detail::PlanarMaterialWordDigest digest;
+    WordDigest digest(kBytesStandardAvalanche);
     for (const auto word : words) digest.append(word);
     return digest.value();
 }
@@ -411,12 +411,11 @@ PlanarMaterialTriangle unpack(std::span<const std::uint64_t>& records)
 }
 
 #if SVMP_FE_WITH_MESH
-using WordDigest = interfaces::detail::PlanarMaterialWordDigest;
 constexpr std::uint64_t checkpoint_magic = 0x5356504d43555431ull; // SVPMCUT1
 
 std::uint64_t checkpointDomain(const interfaces::CutInterfaceDomainRequest& request)
 {
-    WordDigest digest;
+    WordDigest digest(kBytesStandardAvalanche);
     const auto text = [&](const std::string& value) {
         digest.append(value.size());
         for (const unsigned char c : value) digest.append(c);
@@ -451,7 +450,7 @@ std::uint64_t checkpointMesh(const assembly::MeshAccess& mesh, const CollectiveC
             if (mesh.getCellType(cell) != ElementType::Triangle3 || mesh.getCellGeometryOrder(cell) != 1 ||
                 nodes.size() != 3 || points.size() != 3)
                 throw std::invalid_argument("material restart requires affine Triangle3 parent charts");
-            WordDigest chart;
+            WordDigest chart(kBytesStandardAvalanche);
             for (std::size_t i = 0; i < 3; ++i) {
                 chart.append(static_cast<std::uint64_t>(mesh.vertexGlobalId(nodes[i])));
                 for (const Real x : points[i])
@@ -462,7 +461,7 @@ std::uint64_t checkpointMesh(const assembly::MeshAccess& mesh, const CollectiveC
         });
     });
     const auto all = collectiveGatherWords(local, comm, "identify material restart mesh");
-    WordDigest digest;
+    WordDigest digest(kBytesStandardAvalanche);
     collectivePreparation(comm, "order material restart parents", [&] {
         std::map<std::uint64_t, std::uint64_t> parents;
         for (std::size_t i = 0; i < all.size(); i += 2)

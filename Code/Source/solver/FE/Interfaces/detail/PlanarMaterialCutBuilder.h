@@ -6,6 +6,7 @@
 #define SVMP_FE_INTERFACES_DETAIL_PLANARMATERIALCUTBUILDER_H
 
 #include "Interfaces/PlanarMaterialCut.h"
+#include "Core/WordDigest.h"
 #include <bit>
 #include <compare>
 #include <map>
@@ -34,31 +35,6 @@ void forEachSourceWord(const PlanarMaterialTriangle& t, Emit emit)
     for (const auto word : t.source_chart_words)
         emit(word);
 }
-
-// Content digest of an ordered word sequence. Keep the established trajectory
-// signature byte order and finalization for transport, chart and layout records.
-class PlanarMaterialWordDigest {
-  public:
-    void append(std::uint64_t word)
-    {
-        for (unsigned i = 0; i < 8; ++i) {
-            hash_ ^= word & 0xffu;
-            hash_ *= 1099511628211ull;
-            word >>= 8;
-        }
-    }
-    [[nodiscard]] std::uint64_t value() const
-    {
-        auto h = hash_;
-        h ^= h >> 33;
-        h *= 0xff51afd7ed558ccdull;
-        h ^= h >> 33;
-        h *= 0xc4ceb9fe1a85ec53ull;
-        return h ^ (h >> 33);
-    }
-  private:
-    std::uint64_t hash_{14695981039346656037ull};
-};
 
 using interfaces::PlanarMaterialSourceId;
 

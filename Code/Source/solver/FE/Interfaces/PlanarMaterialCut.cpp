@@ -1087,7 +1087,7 @@ struct ParentChart {
 
     std::uint64_t digest() const
     {
-        detail::PlanarMaterialWordDigest content;
+        WordDigest content(kBytesStandardAvalanche);
         content.append(static_cast<std::uint64_t>(global));
         content.append(static_cast<std::uint64_t>(owner));
         if (vertices.global_mask != all_chart_vertices)
@@ -4101,7 +4101,7 @@ std::uint64_t detail::PlanarMaterialCutBuilder::sourceDigest(std::span<const Pla
 {
     std::uint64_t sum = 0;
     for (const auto& t : owned) {
-        PlanarMaterialWordDigest content;
+        WordDigest content(kBytesStandardAvalanche);
         forEachSourceWord(t, [&](std::uint64_t word) { content.append(word); });
         const auto digest = content.value();
         if (signatures && !signatures->emplace(sourceId(t), digest).second)

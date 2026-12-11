@@ -30,6 +30,7 @@
  */
 
 #include "Core/Types.h"
+#include "Core/WordDigest.h"
 #include "LevelSet/LevelSetGeometry.h"
 #include "Systems/SystemCollectives.h"
 
@@ -382,21 +383,19 @@ private:
 // Topology keys and fingerprints
 // ---------------------------------------------------------------------------
 
-inline constexpr std::uint64_t kCutContextHashOffset = 1469598103934665603ull;
-inline constexpr std::uint64_t kCutContextHashPrime = 1099511628211ull;
+inline constexpr std::uint64_t kCutContextHashOffset = kShortOffsetBasis;
+inline constexpr std::uint64_t kCutContextHashPrime = kFnvPrime;
 
 inline void mixCutContextHash(std::uint64_t& h, std::uint64_t value) noexcept
 {
-  h ^= value;
-  h *= kCutContextHashPrime;
+  h = WordDigest::mix(h, value, WordMix::Word);
 }
 
 inline void mixCutContextHash(std::uint64_t& h, const std::string& value) noexcept
 {
-  for (const char c : value) {
-    mixCutContextHash(h, static_cast<unsigned char>(c));
-  }
-  mixCutContextHash(h, 0xffu);
+  auto digest = WordDigest::resume(kWordsShortBasis, h);
+  digest.append(std::string_view(value));
+  h = digest.state();
 }
 
 /// Rank-local key of the active fragments and volume regions of @p domain.
