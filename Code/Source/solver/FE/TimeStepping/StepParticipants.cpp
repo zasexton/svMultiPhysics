@@ -46,6 +46,16 @@ bool candidateStageIssuedLevelReady(const CandidateStageObservation& observation
            level.temporal_order == 1;
 }
 
+systems::OperatorStageMeasurementMetadata certifiedStageLevel(const CandidateStageObservation& observation,
+                                                              std::uint64_t state_revision,
+                                                              std::uint64_t rate_revision)
+{
+    auto level = observation.time_level;
+    level.state_revision = state_revision;
+    level.rate_revision = rate_revision;
+    return level;
+}
+
 void IStepParticipant::onStepStart(const TimeHistory& /*history*/) {}
 
 bool IStepParticipant::onBeforePhysicsSolve(TimeHistory& /*history*/,

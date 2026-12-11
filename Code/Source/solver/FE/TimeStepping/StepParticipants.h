@@ -154,6 +154,16 @@ public:
                                                   GlobalIndex expected_size,
                                                   const systems::OperatorStageCapabilities& run_capabilities) noexcept;
 
+/**
+ * @brief The level of @p observation with the state and rate revisions a
+ *        participant certifies for the observation's two vectors
+ *
+ * Every other member is the issued level's, unchanged.
+ */
+[[nodiscard]] systems::OperatorStageMeasurementMetadata
+certifiedStageLevel(const CandidateStageObservation& observation, std::uint64_t state_revision,
+                    std::uint64_t rate_revision);
+
 /// Ordered step participants and their composition with base callbacks.
 class StepParticipantList {
 public:

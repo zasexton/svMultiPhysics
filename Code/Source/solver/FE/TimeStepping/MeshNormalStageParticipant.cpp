@@ -139,11 +139,8 @@ void MeshNormalStageParticipant::onCandidateStage(
     stage_state->u_history = {};
     stage_state->dt_history = {};
 
-    // The issued level with the revisions this participant certifies.
-    auto metadata = level;
-    metadata.state_revision = stage_state_revision;
-    metadata.rate_revision = stage_rate_revision;
-    stage_metadata.emplace(std::move(metadata));
+    stage_metadata.emplace(certifiedStageLevel(
+        observation, stage_state_revision, stage_rate_revision));
   } catch (...) {
     local_stage_construction_failure = std::current_exception();
   }

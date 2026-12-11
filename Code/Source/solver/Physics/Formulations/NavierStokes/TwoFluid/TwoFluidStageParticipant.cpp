@@ -119,11 +119,9 @@ void TwoFluidStageParticipant::onCandidateStage(
     stage_solution = captureFeOrderedVectorCollectively(
         stage_view,
         active_comm);
-    // The issued level with the revisions this participant certifies.
-    auto metadata = observation.time_level;
-    metadata.state_revision = stage_state_revision;
-    metadata.rate_revision = stage_rate_revision;
-    stage_metadata.emplace(std::move(metadata));
+    stage_metadata.emplace(
+        svmp::FE::timestepping::certifiedStageLevel(
+            observation, stage_state_revision, stage_rate_revision));
   } catch (...) {
     local_preparation_failure = std::current_exception();
   }

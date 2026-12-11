@@ -413,6 +413,35 @@ TEST(StepParticipants, CandidateStageIssuedLevelReadinessFollowsTheRunsRow)
     }
 }
 
+// The certified level is the issued level with the two revisions a
+// participant certifies; every other member keeps its value and its bits.
+TEST(StepParticipants, CertifiedStageLevelSetsOnlyTheTwoRevisions)
+{
+    namespace tt = svmp::FE::timestepping::test;
+    ts::CandidateStageMeshRevision stamp;
+    stamp.geometry_revision = 3u;
+    stamp.coordinate_configuration_key = 5u;
+    const std::vector<svmp::FE::FieldId> fields{0, 2};
+    auto parameters = tt::issuedParameterLevel(0.5, {.step = 4u, .attempt = 2u, .start = 0.3, .end = 0.35, .dt = 0.05});
+    parameters.rate_stencil = svmp::FE::assembly::TimeDerivativeStencil{.order = 1, .a = {30.0, -30.0}};
+    for (const auto& level : {tt::issuedEndpointLevel(ts::SchemeKind::BackwardEuler), parameters}) {
+        SCOPED_TRACE(level.scheme_name);
+        auto observation = tt::issuedObservation(level, fields, nullptr, nullptr, stamp);
+        observation.time_level.state_revision = 7u;
+        observation.time_level.rate_revision = 8u;
+        const auto certified = ts::certifiedStageLevel(observation, 0x5151u, 0x5252u);
+        auto expected = observation.time_level;
+        expected.state_revision = 0x5151u;
+        expected.rate_revision = 0x5252u;
+        EXPECT_EQ(certified, expected);
+        EXPECT_EQ(tt::realWords(certified), tt::realWords(observation.time_level));
+        EXPECT_EQ(certified.state_revision, 0x5151u);
+        EXPECT_EQ(certified.rate_revision, 0x5252u);
+        EXPECT_EQ(observation.time_level.state_revision, 7u);
+        EXPECT_EQ(observation.time_level.rate_revision, 8u);
+    }
+}
+
 TEST(StepContext, RunComponentsAndSystemHandleReferToTheHostPointers)
 {
     HostComponents host;
