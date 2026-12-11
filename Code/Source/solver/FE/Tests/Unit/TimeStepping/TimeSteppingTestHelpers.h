@@ -256,37 +256,18 @@ issuedParameterLevel(const utils::GeneralizedAlphaFirstOrderParams& p, const Iss
     return out;
 }
 
-/// A candidate-stage observation as the time loop issues it under @p scheme
-/// with @p level: the loose members and the level hold the same values, with
-/// the stage stamp @p stamp, the derivative fields @p fields and the state and
-/// rate vectors.
+/// A candidate-stage observation as the time loop issues it with @p level:
+/// the level with the stage stamp @p stamp and the derivative fields
+/// @p fields, and the state and rate vectors.
 [[nodiscard]] inline CandidateStageObservation
-issuedObservation(SchemeKind scheme, systems::OperatorStageMeasurementMetadata level, const std::vector<FieldId>& fields,
+issuedObservation(systems::OperatorStageMeasurementMetadata level, const std::vector<FieldId>& fields,
                   const backends::GenericVector* state, const backends::GenericVector* rate,
                   const CandidateStageMeshRevision& stamp = {})
 {
     CandidateStageObservation observation;
-    observation.scheme = scheme;
-    observation.temporal_order = level.temporal_order;
-    observation.step_index = static_cast<int>(level.prospective_accepted_step);
-    observation.attempt_index = static_cast<int>(level.prospective_attempt);
-    observation.step_start_time = level.step_start_time;
-    observation.step_end_time = level.step_end_time;
-    observation.state_time = level.state_time;
-    observation.rate_time = level.rate_time;
-    observation.dt = level.dt;
-    if (level.generalized_alpha.has_value()) {
-        observation.generalized_alpha = GeneralizedAlphaStageMetadata{
-            .alpha_f = level.generalized_alpha->alpha_f,
-            .alpha_m = level.generalized_alpha->alpha_m,
-            .gamma = *level.generalized_alpha->gamma,
-        };
-    }
-    observation.time_derivative_fields = fields;
-    observation.mesh_revision = stamp;
     observation.state_vector = state;
     observation.rate_vector = rate;
-    level.expected_stage_geometry = observation.mesh_revision;
+    level.expected_stage_geometry = stamp;
     level.derivative_fields = fields;
     observation.time_level = std::move(level);
     return observation;

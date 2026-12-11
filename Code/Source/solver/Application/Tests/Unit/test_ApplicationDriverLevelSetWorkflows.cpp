@@ -2828,7 +2828,6 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // with parameters p, as a candidate-stage observation.
   const auto observe = [&](const ts::utils::GeneralizedAlphaFirstOrderParams& p) {
     return ts::test::issuedObservation(
-        ts::SchemeKind::GeneralizedAlpha,
         ts::test::issuedParameterLevel(
             p, {.step = 4u, .attempt = 2u, .start = 0.3, .end = 0.4, .dt = 0.1},
             0.3 + parameters.alpha_f * 0.1, 0.3 + parameters.alpha_m * 0.1),
@@ -13933,7 +13932,6 @@ ts::CandidateStageObservation backwardEulerObservation(
     int attempt_index)
 {
   return ts::test::issuedObservation(
-      ts::SchemeKind::BackwardEuler,
       ts::test::issuedEndpointLevel(
           ts::SchemeKind::BackwardEuler,
           historyAttempt(history, step_index, attempt_index)),
@@ -14851,9 +14849,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto endpoint = [&](ts::SchemeKind scheme) {
     return ts::test::issuedEndpointLevel(scheme, attempt);
   };
-  const auto observe = [&](ts::SchemeKind scheme, Level level) {
-    return ts::test::issuedObservation(scheme, std::move(level), {}, &h.u(),
-                                       &h.uDot(), stamp);
+  const auto observe = [&](Level level) {
+    return ts::test::issuedObservation(std::move(level), {}, &h.u(), &h.uDot(),
+                                       stamp);
   };
   const auto stage = [&](const ts::CandidateStageObservation& observation) {
     try {
@@ -14870,24 +14868,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto backward_euler = [&](auto edit) {
     auto level = endpoint(ts::SchemeKind::BackwardEuler);
     edit(level);
-    return observe(ts::SchemeKind::BackwardEuler, std::move(level));
+    return observe(std::move(level));
   };
-  const auto ready = observe(ts::SchemeKind::BackwardEuler,
-                             endpoint(ts::SchemeKind::BackwardEuler));
+  const auto ready = observe(endpoint(ts::SchemeKind::BackwardEuler));
 
   std::vector<std::pair<std::string, ts::CandidateStageObservation>> refused;
-  refused.emplace_back("DG0 level", observe(ts::SchemeKind::DG0,
-                                            endpoint(ts::SchemeKind::DG0)));
+  refused.emplace_back("DG0 level", observe(endpoint(ts::SchemeKind::DG0)));
   refused.emplace_back(
       "generalized-alpha level",
-      observe(ts::SchemeKind::GeneralizedAlpha,
-              ts::test::issuedParameterLevel(0.5, attempt)));
+      observe(ts::test::issuedParameterLevel(0.5, attempt)));
   refused.emplace_back(
       "generalized-alpha level at alpha_f = 1",
-      observe(ts::SchemeKind::GeneralizedAlpha,
-              ts::test::issuedParameterLevel(0.0, attempt)));
-  refused.emplace_back("BDF2 level", observe(ts::SchemeKind::BDF2,
-                                             endpoint(ts::SchemeKind::BDF2)));
+      observe(ts::test::issuedParameterLevel(0.0, attempt)));
+  refused.emplace_back("BDF2 level", observe(endpoint(ts::SchemeKind::BDF2)));
   {
     auto level = ts::test::issuedParameterLevel(0.0, attempt);
     const auto row = endpoint(ts::SchemeKind::BackwardEuler);
@@ -14895,7 +14888,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
     level.scheme_name = row.scheme_name;
     ASSERT_EQ(level.state_time, level.step_end_time);
     refused.emplace_back("backward-Euler row with parameters",
-                         observe(ts::SchemeKind::BackwardEuler, level));
+                         observe(level));
   }
   refused.emplace_back("temporal order 2", backward_euler([](Level& level) {
                          level.temporal_order = 2;
@@ -14910,8 +14903,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
                              std::numeric_limits<double>::quiet_NaN();
                        }));
   refused.emplace_back("step of zero length",
-                       observe(ts::SchemeKind::BackwardEuler,
-                               ts::test::issuedEndpointLevel(
+                       observe(ts::test::issuedEndpointLevel(
                                    ts::SchemeKind::BackwardEuler,
                                    {.step = 1u, .attempt = 0u,
                                     .start = attempt.end, .end = attempt.end,
@@ -14924,7 +14916,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
                        }));
   {
     auto observation = ready;
-    observation.attempt_index = -1;
+    // The word the time loop issues for an attempt of -1.
+    observation.time_level.prospective_attempt =
+        static_cast<std::uint64_t>(-1);
     refused.emplace_back("attempt -1", observation);
   }
   {
@@ -14941,12 +14935,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   }
   {
     auto observation = ready;
-    observation.mesh_revision.reset();
+    observation.time_level.expected_stage_geometry.reset();
     refused.emplace_back("no stage stamp", observation);
   }
   {
     auto observation = ready;
-    observation.mesh_revision->geometry_revision += 1u;
+    observation.time_level.expected_stage_geometry->geometry_revision += 1u;
     refused.emplace_back("stamp of another geometry", observation);
   }
   for (const auto& [name, observation] : refused) {
@@ -15247,12 +15241,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::systems::record_support::captureOperatorStageGeometry(
           run.sim.fe_system->meshAccess());
   const auto attempt = energy_golden::historyAttempt(h, 1, 0);
-  const auto observe = [&](ts::SchemeKind scheme, Level level) {
-    return ts::test::issuedObservation(scheme, std::move(level), {}, &h.u(),
-                                       &h.uDot(), stamp);
+  const auto observe = [&](Level level) {
+    return ts::test::issuedObservation(std::move(level), {}, &h.u(), &h.uDot(),
+                                       stamp);
   };
-  const auto ready = observe(ts::SchemeKind::GeneralizedAlpha,
-                             ts::test::issuedParameterLevel(0.5, attempt));
+  const auto ready = observe(ts::test::issuedParameterLevel(0.5, attempt));
   const auto& level = ready.time_level;
   const auto participant = [&](ts::SchemeKind scheme) {
     return std::make_unique<fs::ContactStageParticipant>(
@@ -15343,19 +15336,16 @@ TEST(ApplicationDriverLevelSetWorkflows,
   std::vector<std::pair<std::string, ts::CandidateStageObservation>> refused;
   refused.emplace_back(
       "another attempt",
-      observe(ts::SchemeKind::GeneralizedAlpha,
-              ts::test::issuedParameterLevel(
+      observe(ts::test::issuedParameterLevel(
                   0.5, energy_golden::historyAttempt(h, 1, 1))));
   {
     auto observation = ready;
-    observation.mesh_revision->geometry_revision += 1u;
-    observation.time_level.expected_stage_geometry = observation.mesh_revision;
+    observation.time_level.expected_stage_geometry->geometry_revision += 1u;
     refused.emplace_back("stamp of another geometry", observation);
   }
   refused.emplace_back(
       "backward-Euler level",
-      observe(ts::SchemeKind::BackwardEuler,
-              ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+      observe(ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
                                             attempt)));
   {
     auto observation = ready;
@@ -18367,14 +18357,14 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
           sim_.fe_system->meshAccess());
   const int step = history().stepIndex() + 1;
   const auto attempt = energy_golden::historyAttempt(history(), step, 0);
-  const auto observed = [&](ts::SchemeKind scheme, Level level) {
-    return ts::test::issuedObservation(scheme, std::move(level), {},
+  const auto observed = [&](Level level) {
+    return ts::test::issuedObservation(std::move(level), {},
                                        &history().u(), &history().uDot(),
                                        stamp);
   };
   const auto endpoint = [&](ts::SchemeKind scheme,
                             const ts::test::IssuedAttempt& issued) {
-    return observed(scheme, ts::test::issuedEndpointLevel(scheme, issued));
+    return observed(ts::test::issuedEndpointLevel(scheme, issued));
   };
   const auto snapshot = [&](const ts::CandidateStageObservation& observation) {
     return buildConservativePhaseCandidateStageSnapshot(
@@ -18419,8 +18409,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   refused("an observed endpoint stage without endpoint work (DG0)",
           endpoint(ts::SchemeKind::DG0, attempt));
   refused("a captured stage",
-          observed(ts::SchemeKind::GeneralizedAlpha,
-                   ts::test::issuedParameterLevel(parameters, attempt)));
+          observed(ts::test::issuedParameterLevel(parameters, attempt)));
   {
     auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
                                                attempt);
@@ -18428,13 +18417,12 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
     level.integrator_parameters = captured.integrator_parameters;
     level.generalized_alpha = captured.generalized_alpha;
     refused("an endpoint stage with integrator parameters",
-            observed(ts::SchemeKind::BackwardEuler, std::move(level)));
+            observed(std::move(level)));
   }
   {
     const auto options = ts::test::schemeOptions(ts::SchemeKind::BackwardEuler);
     refused("temporal order two",
-            observed(ts::SchemeKind::BackwardEuler,
-                     ts::endpointTimeLevel(
+            observed(ts::endpointTimeLevel(
                          ts::operatorStageCapabilities(options),
                          ts::operatorStageRecordName(options), 2,
                          attempt.step, attempt.attempt, attempt.start,
@@ -18461,17 +18449,15 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
     auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
                                                attempt);
     level.*word = std::nextafter(level.*word, up);
-    refused(name, observed(ts::SchemeKind::BackwardEuler, std::move(level)));
+    refused(name, observed(std::move(level)));
   }
   {
     auto observation = endpoint(ts::SchemeKind::BackwardEuler, attempt);
-    observation.mesh_revision.reset();
     observation.time_level.expected_stage_geometry.reset();
     refused("no mesh stamp", observation);
   }
   {
     auto observation = endpoint(ts::SchemeKind::BackwardEuler, attempt);
-    ++observation.mesh_revision->geometry_revision;
     ++observation.time_level.expected_stage_geometry->geometry_revision;
     refused("a stale mesh stamp", observation);
   }

@@ -421,7 +421,6 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     measured_stage_velocity = std::move(field);
                 if (observers.on_candidate_stage) {
                     auto stage_observation = observed;
-                    stage_observation.attempt_index = stage_attempt;
                     stage_observation.time_level.prospective_attempt = static_cast<std::uint64_t>(stage_attempt);
                     observers.on_candidate_stage(stage_observation);
                 }

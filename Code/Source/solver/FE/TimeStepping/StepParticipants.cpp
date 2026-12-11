@@ -11,6 +11,8 @@
 #include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/TimeHistory.h"
 
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -20,8 +22,12 @@ namespace timestepping {
 
 bool candidateStageStateReady(const CandidateStageObservation& observation, GlobalIndex expected_size) noexcept
 {
-    return observation.step_index > 0 && observation.attempt_index >= 0 && observation.state_vector != nullptr &&
-           observation.state_vector->size() == expected_size && observation.mesh_revision.has_value();
+    // The step and attempt words are the time loop's int counters as issued: step > 0 and attempt >= 0.
+    constexpr auto counter_limit = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    const auto& level = observation.time_level;
+    return level.prospective_accepted_step > 0u && level.prospective_accepted_step <= counter_limit &&
+           level.prospective_attempt <= counter_limit && observation.state_vector != nullptr &&
+           observation.state_vector->size() == expected_size && level.expected_stage_geometry.has_value();
 }
 
 bool candidateStageObservationReady(const CandidateStageObservation& observation, GlobalIndex expected_size) noexcept

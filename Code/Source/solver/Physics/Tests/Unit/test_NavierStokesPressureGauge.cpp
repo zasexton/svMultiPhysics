@@ -619,7 +619,7 @@ TEST(NavierStokesPressureGauge, GeneralizedAlphaPublishesNaturalTractionPressure
                 EXPECT_DOUBLE_EQ(restored.uSpan()[p_dof], exact(options.t0));
             };
             callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
-                last_stage_time = stage.state_time;
+                last_stage_time = stage.time_level.state_time;
                 EXPECT_NEAR(stage.state_vector->localSpan()[p_dof], exact(last_stage_time), 1e-11);
             };
             callbacks.on_step_accepted = [&](const ts::TimeHistory& accepted) {

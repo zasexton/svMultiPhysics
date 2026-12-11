@@ -121,9 +121,10 @@ public:
  * @brief The state part of a candidate-stage observation's readiness, for a
  *        participant that reads the stage state only
  *
- * A prospective step after the start (step_index > 0), a valid attempt
- * (attempt_index >= 0), a state vector of @p expected_size entries, and the
- * rank-local mesh stamp.
+ * A prospective step after the start and a valid attempt (the level's step
+ * and attempt words are those the time loop issues for its int counters with
+ * step > 0 and attempt >= 0), a state vector of @p expected_size entries, and
+ * the level's rank-local stage geometry stamp.
  */
 [[nodiscard]] bool candidateStageStateReady(const CandidateStageObservation& observation,
                                             GlobalIndex expected_size) noexcept;

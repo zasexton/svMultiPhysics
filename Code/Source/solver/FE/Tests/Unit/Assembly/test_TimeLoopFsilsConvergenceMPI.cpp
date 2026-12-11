@@ -1590,8 +1590,8 @@ TEST(TimeLoopFsilsConvergenceMPI,
             observation_shape_ok =
                 observation.state_vector != nullptr &&
                 observation.rate_vector != nullptr &&
-                observation.time_derivative_fields.size() == 1u &&
-                observation.time_derivative_fields.front() == u_field;
+                observation.time_level.derivative_fields.size() == 1u &&
+                observation.time_level.derivative_fields.front() == u_field;
             if (rank == 0) {
                 throw systems::InvalidStateException(
                     "rank-zero candidate-stage observer failure");

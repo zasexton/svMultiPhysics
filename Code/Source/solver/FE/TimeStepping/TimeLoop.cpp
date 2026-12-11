@@ -2892,9 +2892,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
             auto prepareCandidateStageObservation = [
                 &](const systems::TimeIntegrator& stage_integrator,
-                    const auto& make_level,
-                    std::optional<GeneralizedAlphaStageMetadata>
-                        generalized_alpha) {
+                    const auto& make_level) {
                 if (!callbacks.on_candidate_stage) {
                     return;
                 }
@@ -2903,10 +2901,17 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 FE_CHECK_NOT_NULL(candidate_stage_rate.get(),
                                   "TimeLoop candidate-stage rate scratch");
 
-                // The issuing site's level body, called only for a listener: a run without one builds no level.
+                // The issuing site's level body, called only for a listener:
+                // a run without one builds no level.  The level is the
+                // observation's only record of the attempt: its order, its
+                // step and attempt words (the loop's int counters as
+                // std::uint64_t, which the readiness predicates check against
+                // the int range), its times and its integrator parameters.
                 const int level_order = transient.system().temporalOrder();
-                auto level = make_level(level_order, static_cast<std::uint64_t>(history.stepIndex() + 1),
-                                        static_cast<std::uint64_t>(attempt));
+                auto level = make_level(
+                    level_order,
+                    static_cast<std::uint64_t>(history.stepIndex() + 1),
+                    static_cast<std::uint64_t>(attempt));
 
                 auto stage_view =
                     makeAcceptedTimeStepStateView(history, level.state_time);
@@ -2977,24 +2982,15 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         "failed with an unknown exception");
                 }
 
-                auto derivative_fields = transient.system().timeDerivativeFields(options_.newton.residual_op);
-                level.rate_stencil = stencil;  // what only the observation has: stencil, stamp, fields
-                level.expected_stage_geometry = stage_mesh_revision;
-                level.derivative_fields = derivative_fields;
+                // What only the observation has: the operator's stencil, the
+                // derivative fields and the stage stamp.
+                level.rate_stencil = stencil;
+                level.derivative_fields =
+                    transient.system().timeDerivativeFields(
+                        options_.newton.residual_op);
+                level.expected_stage_geometry =
+                    std::move(stage_mesh_revision);
                 prepared_candidate_stage = CandidateStageObservation{
-                    .scheme = options_.scheme,
-                    .temporal_order = level_order,
-                    .step_index = history.stepIndex() + 1,
-                    .attempt_index = attempt,
-                    .step_start_time = t,
-                    .step_end_time = solve_time,
-                    .state_time = level.state_time,
-                    .rate_time = level.rate_time,
-                    .dt = dt,
-                    .generalized_alpha = std::move(generalized_alpha),
-                    .time_derivative_fields = std::move(derivative_fields),
-                    .mesh_revision =
-                        std::move(stage_mesh_revision),
                     .state_vector = candidate_stage_state.get(),
                     .rate_vector = candidate_stage_rate.get(),
                     .time_level = std::move(level),
@@ -3009,11 +3005,14 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     if (nr.converged) {
                         prepareCandidateStageObservation(
                             transient.integrator(),
-                            [&](int level_order, std::uint64_t level_step, std::uint64_t level_attempt) {
-                                return endpointTimeLevel(stage_capabilities, stage_record_name, level_order,
-                                                         level_step, level_attempt, t, solve_time, dt);
-                            },
-                            std::nullopt);
+                            [&](int level_order,
+                                std::uint64_t level_step,
+                                std::uint64_t level_attempt) {
+                                return endpointTimeLevel(
+                                    stage_capabilities, stage_record_name,
+                                    level_order, level_step, level_attempt,
+                                    t, solve_time, dt);
+                            });
                     }
                 } else if (options_.scheme == SchemeKind::BDF2) {
                     if (history.stepIndex() < 1) {
@@ -3533,16 +3532,17 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                         if (nr.converged) {
                             prepareCandidateStageObservation(
                                 *generalized_alpha_fo,
-                                [&](int level_order, std::uint64_t level_step, std::uint64_t level_attempt) {
+                                [&](int level_order,
+                                    std::uint64_t level_step,
+                                    std::uint64_t level_attempt) {
                                     return generalizedAlphaTimeLevel(
-                                        stage_capabilities, stage_record_name, *ga1_params, level_order,
-                                        level_step, level_attempt, t, solve_time, dt, stage_time,
-                                        utils::stageCoordinateTime(ga1_params->alpha_m, t, dt, solve_time));
-                                },
-                                GeneralizedAlphaStageMetadata{
-                                    .alpha_f = ga1_params->alpha_f,
-                                    .alpha_m = ga1_params->alpha_m,
-                                    .gamma = ga1_params->gamma,
+                                        stage_capabilities, stage_record_name,
+                                        *ga1_params, level_order, level_step,
+                                        level_attempt, t, solve_time, dt,
+                                        stage_time,
+                                        utils::stageCoordinateTime(
+                                            ga1_params->alpha_m, t, dt,
+                                            solve_time));
                                 });
                             const Real inv_af = stage_endpoint.stage_scale;
                             const Real c_prev = stage_endpoint.previous_scale;

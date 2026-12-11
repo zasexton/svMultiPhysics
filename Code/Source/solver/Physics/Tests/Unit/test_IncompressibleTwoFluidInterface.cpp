@@ -3927,13 +3927,12 @@ struct TwoFluidParticipantRun {
     };
   }
 
-  /// The observation the time loop issues under @p scheme with @p level, on
-  /// this run's vectors and derivative fields.
+  /// The observation the time loop issues with @p level, on this run's
+  /// vectors and derivative fields.
   [[nodiscard]] ts::CandidateStageObservation observed(
-      ts::SchemeKind scheme,
       const FE::systems::OperatorStageMeasurementMetadata& level) const {
-    return ts::test::issuedObservation(scheme, level, derivative_fields,
-                                       state.get(), rate.get());
+    return ts::test::issuedObservation(level, derivative_fields, state.get(),
+                                       rate.get());
   }
 
   [[nodiscard]] tf::TwoFluidStageRecords records() {
@@ -4031,7 +4030,7 @@ TEST(IncompressibleTwoFluidModule,
   };
   for (const auto& row : accepted) {
     SCOPED_TRACE(row.name);
-    const auto observation = run.observed(row.scheme, row.level);
+    const auto observation = run.observed(row.level);
     ASSERT_EQ(stage(row.scheme, observation), "");
     const auto pending = run.records().pendingTwoFluidAcceptedStageDiagnostics();
     ASSERT_EQ(pending.size(), 1u);
@@ -4059,11 +4058,9 @@ TEST(IncompressibleTwoFluidModule,
       "[svMultiPhysics::Application] Two-fluid accepted-stage diagnostics "
       "require matching temporal-order-one state/rate vectors, scheme "
       "coordinates, and a complete mesh revision.";
-  const auto backward_euler =
-      run.observed(ts::SchemeKind::BackwardEuler, accepted[0].level);
-  const auto dg0 = run.observed(ts::SchemeKind::DG0, accepted[1].level);
-  const auto rho_half =
-      run.observed(ts::SchemeKind::GeneralizedAlpha, accepted[2].level);
+  const auto backward_euler = run.observed(accepted[0].level);
+  const auto dg0 = run.observed(accepted[1].level);
+  const auto rho_half = run.observed(accepted[2].level);
   struct Refused {
     const char* name;
     ts::SchemeKind run;
@@ -4088,26 +4085,22 @@ TEST(IncompressibleTwoFluidModule,
   };
   with("generalized-alpha without parameters",
        ts::SchemeKind::GeneralizedAlpha, rho_half, [](auto& o) {
-         o.generalized_alpha.reset();
          o.time_level.generalized_alpha.reset();
          o.time_level.integrator_parameters.clear();
        });
   with("backward Euler with parameters", ts::SchemeKind::BackwardEuler,
        backward_euler, [&](auto& o) {
-         o.generalized_alpha = rho_half.generalized_alpha;
          o.time_level.generalized_alpha = rho_half.time_level.generalized_alpha;
          o.time_level.integrator_parameters =
              rho_half.time_level.integrator_parameters;
        });
   with("temporal order two", ts::SchemeKind::DG0, dg0, [](auto& o) {
-    o.temporal_order = 2;
     o.time_level.temporal_order = 2;
   });
   with("the rate vector is the state vector", ts::SchemeKind::BackwardEuler,
        backward_euler, [](auto& o) { o.rate_vector = o.state_vector; });
   with("no stage stamp", ts::SchemeKind::GeneralizedAlpha, rho_half,
        [](auto& o) {
-         o.mesh_revision.reset();
          o.time_level.expected_stage_geometry.reset();
        });
   for (const auto& row : refused) {

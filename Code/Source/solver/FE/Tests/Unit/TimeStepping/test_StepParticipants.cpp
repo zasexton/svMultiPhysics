@@ -18,6 +18,8 @@
 #include "Tests/Support/RecordingStepParticipant.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -271,7 +273,9 @@ const std::unique_ptr<svmp::FE::systems::FESystem>& systemOf(
 // The layered readiness of a candidate-stage observation: the state part (a
 // step after the start, a valid attempt, a state vector of the expected size
 // and the mesh stamp) and the full predicate, which adds a rate vector of the
-// same size that is not the state vector.
+// same size that is not the state vector.  The step and attempt are the
+// level's words, which the time loop issues as static_cast<std::uint64_t> of
+// its int counters: a negative attempt is a word above the int range.
 TEST(StepParticipants, CandidateStageReadinessIsLayered)
 {
 #if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
@@ -283,11 +287,11 @@ TEST(StepParticipants, CandidateStageReadinessIsLayered)
     const auto rate = factory->createVector(4);
     const auto shorter = factory->createVector(3);
     ts::CandidateStageObservation ready;
-    ready.step_index = 2;
-    ready.attempt_index = 0;
+    ready.time_level.prospective_accepted_step = 2u;
+    ready.time_level.prospective_attempt = 0u;
     ready.state_vector = state.get();
     ready.rate_vector = rate.get();
-    ready.mesh_revision = ts::CandidateStageMeshRevision{};
+    ready.time_level.expected_stage_geometry = ts::CandidateStageMeshRevision{};
     struct Row {
         const char* name;
         ts::CandidateStageObservation observation;
@@ -300,11 +304,19 @@ TEST(StepParticipants, CandidateStageReadinessIsLayered)
         edit(observation);
         rows.push_back({name, observation, state_ready, full});
     };
-    with("step 0", [](auto& o) { o.step_index = 0; }, false, false);
-    with("attempt -1", [](auto& o) { o.attempt_index = -1; }, false, false);
+    constexpr auto int_limit = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    with("step 0", [](auto& o) { o.time_level.prospective_accepted_step = 0u; }, false, false);
+    with("step at the int limit", [&](auto& o) { o.time_level.prospective_accepted_step = int_limit; }, true, true);
+    with("step beyond the int limit",
+         [&](auto& o) { o.time_level.prospective_accepted_step = int_limit + 1u; }, false, false);
+    with("attempt -1", [](auto& o) { o.time_level.prospective_attempt = static_cast<std::uint64_t>(-1); }, false,
+         false);
+    with("attempt at the int limit", [&](auto& o) { o.time_level.prospective_attempt = int_limit; }, true, true);
+    with("attempt beyond the int limit", [&](auto& o) { o.time_level.prospective_attempt = int_limit + 1u; }, false,
+         false);
     with("no state vector", [](auto& o) { o.state_vector = nullptr; }, false, false);
     with("short state vector", [&](auto& o) { o.state_vector = shorter.get(); }, false, false);
-    with("no mesh stamp", [](auto& o) { o.mesh_revision.reset(); }, false, false);
+    with("no mesh stamp", [](auto& o) { o.time_level.expected_stage_geometry.reset(); }, false, false);
     with("no rate vector", [](auto& o) { o.rate_vector = nullptr; }, true, false);
     with("short rate vector", [&](auto& o) { o.rate_vector = shorter.get(); }, true, false);
     with("rate vector is the state vector", [](auto& o) { o.rate_vector = o.state_vector; }, true, false);

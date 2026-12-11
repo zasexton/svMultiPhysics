@@ -190,7 +190,7 @@ DynamicContactOperatorStageCapture makeDynamicContactOperatorStageCapture(
   }
   return DynamicContactOperatorStageCapture{
       .time_level = level,
-      .mesh_revision = *observation.mesh_revision,
+      .mesh_revision = *level.expected_stage_geometry,
   };
 }
 

@@ -162,7 +162,7 @@ std::optional<PressureRun> runStagePressure(double rho_inf,
     // the endpoint recovery.
     callbacks.on_candidate_stage = [&run, p_dof](const ts::CandidateStageObservation& stage) {
         ASSERT_NE(stage.state_vector, nullptr);
-        run.stage_times.push_back(stage.state_time);
+        run.stage_times.push_back(stage.time_level.state_time);
         run.stage_p.push_back(static_cast<double>(stage.state_vector->localSpan()[p_dof]));
     };
     callbacks.on_step_accepted = [&run, p_dof](ts::TimeHistory& accepted) {

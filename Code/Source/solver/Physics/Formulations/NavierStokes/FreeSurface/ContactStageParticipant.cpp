@@ -118,7 +118,7 @@ void ContactStageParticipant::onCandidateStage(
     // Contact geometry/functionals consume only operator-stage state
     // values. Retaining the exact phi and velocity slices makes
     // algebraic fields authentic here; this path neither consumes nor
-    // infers a field-rate value from time_derivative_fields.
+    // infers a field-rate value from the level's derivative fields.
   } catch (...) {
     local_capture_failure = std::current_exception();
   }

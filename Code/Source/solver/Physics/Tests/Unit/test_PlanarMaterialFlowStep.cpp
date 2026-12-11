@@ -235,9 +235,9 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
             return true;
         };
         observers.on_candidate_stage = [&](const auto& stage) {
-            EXPECT_EQ(stage.attempt_index, starts-1);
-            EXPECT_EQ(stage.time_level.prospective_attempt, static_cast<std::uint64_t>(stage.attempt_index));
-            EXPECT_EQ(stage.step_start_time, start); EXPECT_EQ(stage.step_end_time, end); EXPECT_EQ(stage.dt, interval);
+            const auto& level = stage.time_level;
+            EXPECT_EQ(level.prospective_attempt, static_cast<std::uint64_t>(starts-1));
+            EXPECT_EQ(level.step_start_time, start); EXPECT_EQ(level.step_end_time, end); EXPECT_EQ(level.dt, interval);
         };
         observers.on_step_accepted = [&](auto& h) { ++accepted; EXPECT_EQ(h.time(), end); EXPECT_EQ(h.dtPrev(), interval); };
         observers.on_step_completed = [&](const auto& h, const auto&) { ++completed; EXPECT_EQ(h.time(), end); };
@@ -299,8 +299,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
             }
         };
         observers.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
-            EXPECT_EQ(stage.step_index, last_step + 1);
-            EXPECT_EQ(stage.attempt_index, attempt);
+            EXPECT_EQ(stage.time_level.prospective_accepted_step, static_cast<std::uint64_t>(last_step + 1));
             EXPECT_EQ(stage.time_level.prospective_attempt, static_cast<std::uint64_t>(attempt));
             ++stages;
         };
@@ -689,8 +688,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             }
         };
         callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
-            EXPECT_EQ(stage.attempt_index, static_cast<int>(starts.size()) - 1);
-            EXPECT_EQ(stage.time_level.prospective_attempt, static_cast<std::uint64_t>(stage.attempt_index));
+            EXPECT_EQ(stage.time_level.prospective_attempt, static_cast<std::uint64_t>(starts.size()) - 1u);
             if (energy) energy->onCandidateStage(stage);
         };
         callbacks.on_step_candidate_ready = [&](ts::TimeHistory& history, const ts::NewtonReport&)

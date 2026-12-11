@@ -13137,23 +13137,13 @@ TEST(FreeSurfaceCutStabilityMPI,
     EXPECT_TRUE(participant.evaluate_two_fluid_stage);
     EXPECT_TRUE(participant.reconcile_two_fluid_momentum);
     ts::CandidateStageObservation observation;
-    observation.scheme = ts::SchemeKind::BackwardEuler;
-    observation.temporal_order = 1;
-    observation.step_index = 1;
-    observation.attempt_index = 0;
-    observation.step_start_time = 0.0;
-    observation.step_end_time = 0.1;
-    observation.state_time = 0.1;
-    observation.rate_time = 0.1;
-    observation.dt = 0.1;
     observation.state_vector = &run.time_history->u();
     observation.rate_vector = &run.time_history->uDot();
     observation.time_level = ts::test::issuedEndpointLevel(
         ts::SchemeKind::BackwardEuler,
         {.step = 1u, .attempt = 0u, .start = 0.0, .end = 0.1, .dt = 0.1});
     if (rank == 0) {
-        observation.mesh_revision = ts::CandidateStageMeshRevision{};
-        observation.time_level.expected_stage_geometry = observation.mesh_revision;
+        observation.time_level.expected_stage_geometry = ts::CandidateStageMeshRevision{};
     }
     const auto readiness = error_of([&] { participant.onCandidateStage(observation); });
     EXPECT_FALSE(any_rank(

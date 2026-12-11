@@ -1974,22 +1974,20 @@ TEST(TimeLoopCallbacks,
                 [&](const svmp::FE::timestepping::
                         CandidateStageObservation& observation) {
                     events.emplace_back("stage");
-                    EXPECT_EQ(observation.scheme,
-                              svmp::FE::timestepping::SchemeKind::
-                                  BackwardEuler);
-                    EXPECT_EQ(observation.temporal_order, 1);
-                    EXPECT_EQ(observation.step_index, 1);
-                    EXPECT_EQ(observation.attempt_index, 0);
-                    EXPECT_NEAR(observation.step_start_time, 0.0, 1.0e-15);
-                    EXPECT_NEAR(observation.step_end_time, dt, 1.0e-15);
-                    EXPECT_NEAR(observation.state_time, dt, 1.0e-15);
-                    EXPECT_NEAR(observation.rate_time, dt, 1.0e-15);
-                    EXPECT_NEAR(observation.dt, dt, 1.0e-15);
-                    EXPECT_FALSE(observation.generalized_alpha.has_value());
+                    const auto& level = observation.time_level;
+                    EXPECT_EQ(level.scheme_name, "BackwardEuler");
+                    EXPECT_EQ(level.temporal_order, 1);
+                    EXPECT_EQ(level.prospective_accepted_step, 1u);
+                    EXPECT_EQ(level.prospective_attempt, 0u);
+                    EXPECT_NEAR(level.step_start_time, 0.0, 1.0e-15);
+                    EXPECT_NEAR(level.step_end_time, dt, 1.0e-15);
+                    EXPECT_NEAR(level.state_time, dt, 1.0e-15);
+                    EXPECT_NEAR(level.rate_time, dt, 1.0e-15);
+                    EXPECT_NEAR(level.dt, dt, 1.0e-15);
+                    EXPECT_TRUE(level.integrator_parameters.empty());
                     ASSERT_NE(observation.state_vector, nullptr);
                     ASSERT_NE(observation.rate_vector, nullptr);
-                    EXPECT_FALSE(
-                        observation.time_derivative_fields.empty());
+                    EXPECT_FALSE(level.derivative_fields.empty());
                     const auto state =
                         observation.state_vector->localSpan();
                     const auto rate =
@@ -2080,8 +2078,10 @@ TEST(TimeLoopCallbacks,
                         CandidateStageObservation& observation) {
                     candidate_called = true;
                     EXPECT_TRUE(nonlinear_done_called);
-                    ASSERT_TRUE(observation.mesh_revision.has_value());
-                    const auto& captured = *observation.mesh_revision;
+                    ASSERT_TRUE(observation.time_level.expected_stage_geometry
+                                    .has_value());
+                    const auto& captured =
+                        *observation.time_level.expected_stage_geometry;
                     EXPECT_EQ(captured.geometry_revision, revisions[0]);
                     EXPECT_EQ(captured.topology_revision, revisions[1]);
                     EXPECT_EQ(captured.ownership_revision, revisions[2]);
@@ -2092,9 +2092,6 @@ TEST(TimeLoopCallbacks,
                               revisions[6]);
                     EXPECT_EQ(captured.coordinate_configuration_key,
                               revisions[7]);
-                    // The issued level carries the same stamp.
-                    EXPECT_EQ(observation.time_level.expected_stage_geometry,
-                              observation.mesh_revision);
                     EXPECT_EQ(mesh->geometryRevision(),
                               mutated_geometry_revision);
                 };
@@ -2151,11 +2148,10 @@ TEST(TimeLoopCallbacks,
                 [&](const svmp::FE::timestepping::
                         CandidateStageObservation& observation) {
                     candidate_observed = true;
-                    ASSERT_EQ(observation.time_derivative_fields.size(), 1u);
-                    EXPECT_EQ(observation.time_derivative_fields.front(),
-                              observed_field);
-                    EXPECT_EQ(observation.time_level.derivative_fields,
-                              observation.time_derivative_fields);
+                    const auto& fields =
+                        observation.time_level.derivative_fields;
+                    ASSERT_EQ(fields.size(), 1u);
+                    EXPECT_EQ(fields.front(), observed_field);
                 };
             callbacks.on_step_candidate_ready =
                 [&](svmp::FE::timestepping::TimeHistory& history,
@@ -2278,34 +2274,33 @@ TEST(TimeLoopCallbacks,
                 [&](const svmp::FE::timestepping::
                         CandidateStageObservation& observation) {
                     events.emplace_back("stage");
-                    EXPECT_EQ(observation.scheme,
-                              svmp::FE::timestepping::SchemeKind::
-                                  GeneralizedAlpha);
-                    ASSERT_TRUE(
-                        observation.generalized_alpha.has_value());
+                    // The issued parameter list is (alpha_m, alpha_f, gamma, dt).
+                    const auto& level = observation.time_level;
+                    EXPECT_EQ(level.scheme_name,
+                              "GeneralizedAlphaFirstOrder");
+                    ASSERT_FALSE(level.integrator_parameters.empty());
                     EXPECT_NEAR(
-                        observation.generalized_alpha->alpha_f,
+                        level.integrator_parameters.at(1).second,
                         parameters.alpha_f,
                         1.0e-15);
                     EXPECT_NEAR(
-                        observation.generalized_alpha->alpha_m,
+                        level.integrator_parameters.at(0).second,
                         parameters.alpha_m,
                         1.0e-15);
                     EXPECT_NEAR(
-                        observation.generalized_alpha->gamma,
+                        level.integrator_parameters.at(2).second,
                         parameters.gamma,
                         1.0e-15);
-                    EXPECT_NEAR(observation.state_time,
+                    EXPECT_NEAR(level.state_time,
                                 parameters.alpha_f * dt,
                                 1.0e-15);
-                    EXPECT_NEAR(observation.rate_time,
+                    EXPECT_NEAR(level.rate_time,
                                 parameters.alpha_m * dt,
                                 1.0e-15);
-                    EXPECT_NEAR(observation.step_end_time, dt, 1.0e-15);
+                    EXPECT_NEAR(level.step_end_time, dt, 1.0e-15);
                     ASSERT_NE(observation.state_vector, nullptr);
                     ASSERT_NE(observation.rate_vector, nullptr);
-                    EXPECT_FALSE(
-                        observation.time_derivative_fields.empty());
+                    EXPECT_FALSE(level.derivative_fields.empty());
                     const auto state =
                         observation.state_vector->localSpan();
                     const auto rate =
@@ -2410,9 +2405,12 @@ TEST(TimeLoopCallbacks,
             callbacks.on_candidate_stage =
                 [&](const svmp::FE::timestepping::
                         CandidateStageObservation& observation) {
-                    EXPECT_EQ(observation.attempt_index, tracked_attempt);
+                    const auto& level = observation.time_level;
+                    EXPECT_EQ(level.prospective_attempt,
+                              static_cast<std::uint64_t>(tracked_attempt));
                     observed_step_attempts.emplace_back(
-                        observation.step_index, observation.attempt_index);
+                        static_cast<int>(level.prospective_accepted_step),
+                        static_cast<int>(level.prospective_attempt));
                 };
             callbacks.on_step_rejected =
                 [&](const svmp::FE::timestepping::TimeHistory&,
@@ -6782,18 +6780,20 @@ TEST(TimeLoopConvergence, GeneralizedAlphaRetriedContinuationIntegratesTimeForci
         h.ensureSecondOrderState(*rate_factory);
         setVectorByDof(h.uDot(), std::vector<Real>(4, start - lag * previous_dt));
         cb.on_candidate_stage = [&](const ts::CandidateStageObservation& observation) {
-            attempted_steps.push_back(observation.dt);
-            ASSERT_TRUE(observation.generalized_alpha);
+            // The issued parameter list is (alpha_m, alpha_f, gamma, dt).
+            const auto& level = observation.time_level;
+            attempted_steps.push_back(level.dt);
+            ASSERT_FALSE(level.integrator_parameters.empty());
             // Only the retry has previous_dt / dt = 2. The rejected proposal
             // is followed by two equal accepted steps.
-            const bool retry = observation.attempt_index == 1;
+            const bool retry = level.prospective_attempt == 1u;
             const double m = retry ? 6.0 / 7.0 : 5.0 / 6.0;
             const double gamma = retry ? 5.0 / 7.0 : 2.0 / 3.0;
-            const double state_time = observation.step_start_time + alpha_f * observation.dt;
-            EXPECT_NEAR(observation.generalized_alpha->gamma, gamma, 1.e-14);
-            EXPECT_NEAR(observation.generalized_alpha->alpha_m, m, 1.e-14);
-            EXPECT_NEAR(observation.state_time, state_time, 1.e-14);
-            EXPECT_NEAR(observation.rate_time, observation.step_start_time + m * observation.dt, 1.e-14);
+            const double state_time = level.step_start_time + alpha_f * level.dt;
+            EXPECT_NEAR(level.integrator_parameters.at(2).second, gamma, 1.e-14);
+            EXPECT_NEAR(level.integrator_parameters.at(0).second, m, 1.e-14);
+            EXPECT_NEAR(level.state_time, state_time, 1.e-14);
+            EXPECT_NEAR(level.rate_time, level.step_start_time + m * level.dt, 1.e-14);
             ASSERT_NE(observation.rate_vector, nullptr);
             for (const Real rate : observation.rate_vector->localSpan()) {
                 EXPECT_NEAR(rate, state_time, 2.e-13);

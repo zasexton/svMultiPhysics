@@ -757,13 +757,13 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
         }
         return {};
     };
-    const auto observed = [&](SchemeKind scheme, const svmp::FE::systems::OperatorStageMeasurementMetadata& level) {
-        return issuedObservation(scheme, level, fields, state.get(), rate.get());
+    const auto observed = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& level) {
+        return issuedObservation(level, fields, state.get(), rate.get());
     };
-    const auto backward_euler = observed(SchemeKind::BackwardEuler, issuedEndpointLevel(SchemeKind::BackwardEuler));
-    const auto dg0 = observed(SchemeKind::DG0, issuedEndpointLevel(SchemeKind::DG0));
-    const auto rho_half = observed(SchemeKind::GeneralizedAlpha, issuedParameterLevel(0.5));
-    const auto alpha_f_one = observed(SchemeKind::GeneralizedAlpha, issuedParameterLevel(0.0));
+    const auto backward_euler = observed(issuedEndpointLevel(SchemeKind::BackwardEuler));
+    const auto dg0 = observed(issuedEndpointLevel(SchemeKind::DG0));
+    const auto rho_half = observed(issuedParameterLevel(0.5));
+    const auto alpha_f_one = observed(issuedParameterLevel(0.0));
     EXPECT_EQ(stage(SchemeKind::BackwardEuler, backward_euler), "");
     EXPECT_EQ(stage(SchemeKind::DG0, dg0), "");
     EXPECT_EQ(stage(SchemeKind::GeneralizedAlpha, rho_half), "");
@@ -784,7 +784,7 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
         {"a backward-Euler level in a generalized-alpha run", SchemeKind::GeneralizedAlpha, backward_euler},
         {"a generalized-alpha level in a backward-Euler run", SchemeKind::BackwardEuler, rho_half},
         {"a level without observations in its own run", SchemeKind::BDF2,
-         observed(SchemeKind::BDF2, issuedEndpointLevel(SchemeKind::BDF2))},
+         observed(issuedEndpointLevel(SchemeKind::BDF2))},
     };
     const auto with = [&](const char* name, SchemeKind run, const ts::CandidateStageObservation& base,
                           auto&& edit) {
@@ -793,17 +793,14 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
         rows.push_back({name, run, std::move(observation)});
     };
     with("generalized-alpha without parameters", SchemeKind::GeneralizedAlpha, rho_half, [](auto& o) {
-        o.generalized_alpha.reset();
         o.time_level.generalized_alpha.reset();
         o.time_level.integrator_parameters.clear();
     });
     with("backward Euler with parameters", SchemeKind::BackwardEuler, backward_euler, [&](auto& o) {
-        o.generalized_alpha = rho_half.generalized_alpha;
         o.time_level.generalized_alpha = rho_half.time_level.generalized_alpha;
         o.time_level.integrator_parameters = rho_half.time_level.integrator_parameters;
     });
     with("temporal order two", SchemeKind::DG0, dg0, [](auto& o) {
-        o.temporal_order = 2;
         o.time_level.temporal_order = 2;
     });
     with("the rate vector is the state vector", SchemeKind::BackwardEuler, backward_euler,

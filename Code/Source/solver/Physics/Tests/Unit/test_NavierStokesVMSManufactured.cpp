@@ -389,7 +389,7 @@ Result solve(const ManufacturedRun& run)
     PressureHistory pressure_history;
     ts::TimeLoopCallbacks callbacks;
     callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
-        stage_time = stage.state_time;
+        stage_time = stage.time_level.state_time;
         const auto state = stage.state_vector->localSpan();
         for (std::size_t v = 0; v < dofs.size(); ++v) {
             stage_pressure[v] = state[dofs[v].p];

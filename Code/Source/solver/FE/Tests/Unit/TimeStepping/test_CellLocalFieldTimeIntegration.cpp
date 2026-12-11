@@ -921,7 +921,7 @@ RunRecord runModel(ElementType type, Scheme scheme, const RunControl& control = 
     }
     if (control.observe_stages) {
         callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& stage) {
-            rec.stage_times.push_back(stage.state_time);
+            rec.stage_times.push_back(stage.time_level.state_time);
             rec.stage_states.push_back(copyOf(stage.state_vector->localSpan()));
         };
     }

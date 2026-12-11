@@ -286,7 +286,7 @@ void EnergyParticipant::onCandidateStage(
       svmp::FE::timestepping::candidateStageStateReady(
           observation, expected_size) &&
       dynamicContactStageMeshRevisionMatches(
-          *observation.mesh_revision,
+          *level.expected_stage_geometry,
           sim.fe_system->meshAccess()) &&
       free_surface_residual_work_scratch != nullptr &&
       free_surface_residual_work_scratch->size() ==
@@ -444,9 +444,9 @@ void EnergyParticipant::onCandidateStage(
           pairings, level.dt);
   pending_free_surface_residual_work_stage.emplace(
       FreeSurfaceResidualWorkStage{
-          .step = static_cast<std::uint64_t>(
-              observation.step_index),
-          .attempt_index = observation.attempt_index,
+          .step = level.prospective_accepted_step,
+          .attempt_index =
+              static_cast<int>(level.prospective_attempt),
           .time = level.state_time,
           .dt = level.dt,
           .algebraic_state_revision =

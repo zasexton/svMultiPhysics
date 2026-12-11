@@ -1418,7 +1418,7 @@ buildConservativePhaseCandidateStageSnapshot(
         sameConservativePhaseStageRealBits(
             level.dt, history.dt());
     if (local_observation_ready) {
-      const auto& revision = *observation.mesh_revision;
+      const auto& revision = *level.expected_stage_geometry;
       local_observation_ready =
           revision.geometry_revision == mesh.geometryRevision() &&
           revision.topology_revision == mesh.topologyRevision() &&
@@ -1456,7 +1456,7 @@ buildConservativePhaseCandidateStageSnapshot(
     snapshot.time_step = level.dt;
     auto request_schedule =
         host.prospective_request_schedule(
-            observation.step_index);
+            static_cast<int>(level.prospective_accepted_step));
     if (!request_schedule.supported) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Conservative phase operator-stage provenance cannot bind an unsupported maintenance request schedule.");
@@ -1485,9 +1485,9 @@ buildConservativePhaseCandidateStageSnapshot(
   }
 
   svmp::FE::systems::SystemStateView operator_state;
-  operator_state.time = observation.state_time;
-  operator_state.dt = observation.dt;
-  operator_state.effective_dt = observation.dt;
+  operator_state.time = level.state_time;
+  operator_state.dt = level.dt;
+  operator_state.effective_dt = level.dt;
   operator_state.dt_prev = history.dtPrev();
   operator_state.u_vector = observation.state_vector;
   operator_state.u_prev = history.uPrevSpan();

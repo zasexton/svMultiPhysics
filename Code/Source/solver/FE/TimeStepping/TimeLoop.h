@@ -54,19 +54,6 @@ enum class CollocationSolveStrategy : std::uint8_t {
 };
 
 /**
- * @brief Generalized-alpha parameters attached to an operator-stage observation.
- *
- * The operator samples explicit time dependence at state_time = t_n + alpha_f*dt.
- * rate_time = t_n + alpha_m*dt records the interpolation weight of the carried
- * algorithmic rates. gamma gives the rate weight in the endpoint update.
- */
-struct GeneralizedAlphaStageMetadata {
-    double alpha_f{1.0};
-    double alpha_m{1.0};
-    double gamma{1.0};
-};
-
-/**
  * Rank-local mesh identity captured with a converged operator stage: the
  * operator-stage geometry stamp, filled by
  * systems::record_support::captureOperatorStageGeometry.
@@ -79,34 +66,15 @@ using CandidateStageMeshRevision = systems::OperatorStageGeometryMetadata;
  * The state and rate vectors are copied before any endpoint reconstruction,
  * generated geometry replacement, or history rotation.  The rate vector is
  * obtained by applying the exact first-derivative stencil used by the
- * converged operator; it is physically meaningful only for fields listed in
- * `time_derivative_fields`.  Algebraic-field entries are deliberately not
- * advertised as rates.  The const backend-vector pointers remain valid only
- * for the duration of the callback; consumers may read them through a const
- * local span or pass them to a `SystemStateView`-based evaluator that creates
- * the backend's global-indexed read view.
+ * converged operator; it is meaningful only for the fields listed in
+ * `time_level.derivative_fields`.  Algebraic-field entries are deliberately
+ * not advertised as rates.  The const backend-vector pointers remain valid
+ * only for the duration of the callback; consumers may read them through a
+ * const local span or pass them to a `SystemStateView`-based evaluator that
+ * creates the backend's global-indexed read view.  Every time, index and
+ * stamp of the attempt is read from `time_level`.
  */
 struct CandidateStageObservation {
-    SchemeKind scheme{SchemeKind::BackwardEuler};
-    int temporal_order{0};
-    int step_index{0};
-    int attempt_index{0};
-
-    double step_start_time{0.0};
-    double step_end_time{0.0};
-    double state_time{0.0};
-    double rate_time{0.0};
-    double dt{0.0};
-
-    std::optional<GeneralizedAlphaStageMetadata> generalized_alpha{};
-
-    std::vector<FieldId> time_derivative_fields{};
-    /**
-     * Rank-local mesh revisions captured before `on_nonlinear_done` runs.
-     * Consumers that combine the copied state/rate with live mesh geometry
-     * must require this value and prove that the live revisions still match.
-     */
-    std::optional<CandidateStageMeshRevision> mesh_revision{};
     const backends::GenericVector* state_vector{nullptr};
     const backends::GenericVector* rate_vector{nullptr};
     /**
@@ -114,10 +82,11 @@ struct CandidateStageObservation {
      * of the issuing site (endpointTimeLevel or generalizedAlphaTimeLevel,
      * StepIntegration.h) with the run's capability row and record name,
      * plus what only the observation has: the operator's first-derivative
-     * stencil (`rate_stencil`), the stage geometry stamp
-     * (`expected_stage_geometry`, equal to `mesh_revision`) and the
-     * derivative fields (equal to `time_derivative_fields`).  The loose
-     * members above hold the same values.
+     * stencil (`rate_stencil`), the derivative fields and the rank-local
+     * stage geometry stamp (`expected_stage_geometry`), captured before
+     * `on_nonlinear_done` runs.  Consumers that combine the copied state or
+     * rate with live mesh geometry must require the stamp and prove that the
+     * live revisions still match.
      */
     systems::OperatorStageMeasurementMetadata time_level{};
 };
