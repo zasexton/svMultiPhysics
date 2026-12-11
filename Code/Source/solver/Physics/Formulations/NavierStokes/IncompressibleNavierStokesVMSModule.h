@@ -409,8 +409,8 @@ struct FreeSurfaceBoundary {
  * (c_nu and c_a per cell type and degree: dynamicSubscaleDampingCoefficients).
  * Each dt() term is its own integral (FE::forms::dynamicSubscaleForms builds
  * the subscale rows; navierStokesVMSIntegrands states the equations).  With
- * constant steps the scheme obeys a discrete energy identity (BDF2 G-norm,
- * carried-rate generalized-alpha), so the option requires constant steps
+ * constant steps the scheme obeys the integrator's discrete energy identity
+ * (FE::timestepping::energyLawForStep), so the option requires constant steps
  * (FE::timestepping::requireConstantSteps).  The combined mass is singular on
  * (v, -v); the first step starts from FE overlap initialization
  * (FE::timestepping::initializeOverlappingFields).  The Newton solves
