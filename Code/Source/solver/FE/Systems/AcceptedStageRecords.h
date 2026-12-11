@@ -95,10 +95,9 @@ void runCollectiveRecordPhase(
     if (record_support::coordinateMeshBoundaryLocalFailure(
             collective, local_exception != nullptr, phase)) {
         std::forward<OnFailure>(on_failure)();
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(remote_failure_message);
+        rethrowLocalOrThrowRemote(
+            local_exception,
+            {remote_failure_message, RemoteRankFailure::Kind::InvalidArgument});
     }
 }
 

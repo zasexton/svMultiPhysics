@@ -81,10 +81,7 @@ void prepareTrace(const FESystem& system, bool distributed_interpolation, std::s
         operation();
         return;
     }
-    std::exception_ptr failure;
-    try { operation(); } catch (...) { failure = std::current_exception(); }
-    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
-    systems::requireCollectivePhasePreparation(failure, comm, phase);
+    systems::runCollectivePreparation(systems::activeCollectiveCommunicator(system.dofHandler()), phase, operation);
 }
 
 /// A prescribed field a strong value reads, sampled at the constrained nodes.

@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <exception>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -102,6 +103,10 @@ private:
 
 /// True on every rank when @p local is true on at least one rank.
 [[nodiscard]] bool collectiveAnyTrue(bool local, const CollectiveCommunicator& comm);
+
+/// collectiveAnyTrue with the reduction between the "before" and "after" lines
+/// of the MPI collective trace, labelled @p trace_label (only on more than one rank).
+[[nodiscard]] bool collectiveAnyTrue(bool local, const CollectiveCommunicator& comm, const char* trace_label);
 
 /// Sum of @p local over all ranks.
 [[nodiscard]] double collectiveSumDouble(double local, const CollectiveCommunicator& comm);
@@ -188,6 +193,41 @@ void requireCollectivePhase(
     std::string_view phase);
 
 /**
+ * @brief What a rank without a local failure throws once the ranks agreed
+ * that some rank failed: the exception kind and its text.
+ *
+ * The text is a view (a literal or a caller's buffer); it becomes a
+ * std::string only when the exception is thrown.
+ */
+struct RemoteRankFailure {
+    enum class Kind : std::uint8_t {
+        Runtime,         ///< std::runtime_error
+        InvalidArgument  ///< FE InvalidArgumentException (no source location)
+    };
+    std::string_view text;
+    Kind kind;
+};
+
+/// Throws @p kind with @p text.
+[[noreturn]] void throwRemoteRankFailure(RemoteRankFailure::Kind kind, std::string&& text);
+
+/// After an agreement that some rank failed: rethrows @p local when it is
+/// set, otherwise throws @p remote.
+[[noreturn]] void rethrowLocalOrThrowRemote(const std::exception_ptr& local, const RemoteRankFailure& remote);
+
+/// The same with a composed text: @p build_text() (a std::string) runs only
+/// on a rank without a local failure, after the agreement.
+template <class BuildText>
+[[noreturn]] void rethrowLocalOrThrowRemote(
+    const std::exception_ptr& local,
+    RemoteRankFailure::Kind kind,
+    BuildText&& build_text)
+{
+    if (local) std::rethrow_exception(local);
+    throwRemoteRankFailure(kind, std::string(std::forward<BuildText>(build_text)()));
+}
+
+/**
  * @brief requireCollectivePhase for a failed local preparation.
  *
  * The other ranks throw "[svMultiPhysics::Application] Another active FE
@@ -198,6 +238,22 @@ void requireCollectivePhasePreparation(
     const std::exception_ptr& local_failure,
     const CollectiveCommunicator& comm,
     std::string_view phase);
+
+/**
+ * @brief Run a rank-local phase and agree on its outcome: @p work() runs on
+ * this rank, then requireCollectivePhasePreparation(failure, comm, phase).
+ */
+template <class Work>
+void runCollectivePreparation(const CollectiveCommunicator& comm, std::string_view phase, Work&& work)
+{
+    std::exception_ptr failure;
+    try {
+        std::forward<Work>(work)();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    requireCollectivePhasePreparation(failure, comm, phase);
+}
 
 /**
  * @brief Log "<owner>: diagnostic=rank_local_collective_failure phase='<phase>'

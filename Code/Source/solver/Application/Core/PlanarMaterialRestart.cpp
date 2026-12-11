@@ -49,14 +49,6 @@ constexpr std::uint64_t policy_format = 0x53564d5046525334ull; // SVMPFRS4
 constexpr std::uint64_t budget_format = 0x53564d5046525335ull; // SVMPFRS5
 constexpr std::uint64_t scalar_endpoint_format = 0x53564d5046525336ull; // SVMPFRS6
 
-template <class F>
-void collective(const Comm& comm, const char* operation, F&& work)
-{
-    std::exception_ptr failure;
-    try { work(); } catch (...) { failure = std::current_exception(); }
-    systems::requireCollectivePhasePreparation(failure, comm, operation);
-}
-
 void append(Words& dst, View values)
 {
     dst.push_back(values.size());
@@ -501,7 +493,7 @@ BackgroundVertices backgroundVertices(const SimulationComponents& sim, FieldId p
     const auto& mesh = *sim.primary_mesh;
     BackgroundVertices result;
     Words owned;
-    collective(comm, "identify material restart background vertices", [&] {
+    systems::runCollectivePreparation(comm, "identify material restart background vertices", [&] {
         const auto& field = system.fieldDofHandler(phi);
         const auto* entities = field.getEntityDofMap();
         const auto& name = system.fieldRecord(phi).name;
@@ -524,7 +516,7 @@ BackgroundVertices backgroundVertices(const SimulationComponents& sim, FieldId p
     const auto [lo, hi] = systems::collectiveMinMaxUint64(result.components, comm);
     if (lo != hi) throw std::invalid_argument("material restart background field width differs across ranks");
     const auto all = systems::collectiveGatherWords(owned, comm, "material restart background numbering");
-    collective(comm, "validate material restart background numbering", [&] {
+    systems::runCollectivePreparation(comm, "validate material restart background numbering", [&] {
         const auto n = static_cast<std::size_t>(system.fieldDofHandler(phi).getNumDofs());
         std::vector<bool> used(n, false);
         for (std::size_t i = 0; i < all.size(); i += 2) {
@@ -543,7 +535,7 @@ BackgroundVertices backgroundVertices(const SimulationComponents& sim, FieldId p
 
 void prepareMaterialRestartDirectory(const fs::path& directory, const Comm& comm)
 {
-    collective(comm, "prepare material restart output directory", [&] {
+    systems::runCollectivePreparation(comm, "prepare material restart output directory", [&] {
         if (comm.rank() == 0) createRestartDirectory(directory);
     });
 }
@@ -551,7 +543,7 @@ void prepareMaterialRestartDirectory(const fs::path& directory, const Comm& comm
 void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwrite,
                                const PlanarMaterialRestart& state, const Comm& comm)
 {
-    collective(comm, "publish accepted material restart file", [&] {
+    systems::runCollectivePreparation(comm, "publish accepted material restart file", [&] {
         if (comm.rank() == 0) publish(prefix, overwrite, state.accepted_step, encode(state, prefix));
     });
 }
@@ -559,12 +551,12 @@ void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwr
 PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& prefix, const Comm& comm)
 {
     Words root;
-    collective(comm, "read accepted material restart file", [&] {
+    systems::runCollectivePreparation(comm, "read accepted material restart file", [&] {
         if (comm.rank() == 0) root = readFile(prefix.string() + "_last.bin");
     });
     const auto words = systems::collectiveGatherWords(root, comm, "distribute accepted material restart");
     PlanarMaterialRestart state;
-    collective(comm, "decode accepted material restart", [&] { state = decode(words); });
+    systems::runCollectivePreparation(comm, "decode accepted material restart", [&] { state = decode(words); });
     return state;
 }
 
@@ -572,7 +564,7 @@ std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection& collection,
                                            const fs::path& prefix, const Comm& comm)
 {
     std::size_t missing = 0;
-    collective(comm, "restore material output references", [&] {
+    systems::runCollectivePreparation(comm, "restore material output references", [&] {
         if (comm.rank() != 0) return;
         const auto destination = fs::absolute(collection.pvd_path).parent_path();
         auto directories = outputOrigins(state, prefix);
@@ -641,7 +633,7 @@ RetainedMaterialScalarHistory retainMaterialScalarHistory(const fs::path& destin
     const PlanarMaterialRestart& state, const fs::path& prefix, double accepted_time, const Comm& comm)
 {
     RetainedMaterialScalarHistory result;
-    collective(comm, "retain scalar observations across disabled output", [&] {
+    systems::runCollectivePreparation(comm, "retain scalar observations across disabled output", [&] {
         if (comm.rank() != 0) return;
         if (state.scalar_endpoint || state.scalar_history) {
             result.endpoint = state.scalar_endpoint.value_or(PlanarMaterialStepTime{state.accepted_step, accepted_time});
@@ -659,7 +651,7 @@ std::string restoreMaterialScalarHistory(const fs::path& destination, const std:
 {
     std::string restored;
     new_segment = false;
-    collective(comm, "restore accepted scalar history", [&] {
+    systems::runCollectivePreparation(comm, "restore accepted scalar history", [&] {
         if (comm.rank() != 0) return;
         const auto schema = csvHeader(header);
         std::optional<std::string> current;
@@ -708,7 +700,7 @@ std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponent
     const auto vertices = backgroundVertices(sim, phi, comm);
     const auto width = vertices.components + 2;
     Words local, result;
-    collective(comm, "capture material restart background values", [&] {
+    systems::runCollectivePreparation(comm, "capture material restart background values", [&] {
         const auto& name = system.fieldRecord(phi).name;
         const auto coefficients = system.prescribedFieldCoefficients(phi);
         if (coefficients.size() != vertices.rows.size())
@@ -722,7 +714,7 @@ std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponent
         }
     });
     const auto all = systems::collectiveGatherWords(local, comm, "material restart vertex values");
-    collective(comm, "order material restart background values", [&] {
+    systems::runCollectivePreparation(comm, "order material restart background values", [&] {
         std::map<std::uint64_t, View> ordered;
         for (std::size_t i = 0; i < all.size(); i += width) {
             const auto values = View(all).subspan(i, width);
@@ -745,7 +737,7 @@ void restoreMaterialBackgroundField(SimulationComponents& sim, FieldId phi, View
     const auto vertices = backgroundVertices(sim, phi, comm);
     const auto& name = system.fieldRecord(phi).name;
     std::vector<Real> coefficients, mesh_values;
-    collective(comm, "restore material restart background values", [&] {
+    systems::runCollectivePreparation(comm, "restore material restart background values", [&] {
         if (takeString(words) != name || take(words) != vertices.components)
             throw std::invalid_argument("material restart background field schema differs");
         const auto width = vertices.components + 2;
@@ -763,7 +755,7 @@ void restoreMaterialBackgroundField(SimulationComponents& sim, FieldId phi, View
         for (const auto id : vertices.local)
             for (const auto value : values.at(id)) mesh_values.push_back(number(value));
     });
-    collective(comm, "install material restart background values", [&] {
+    systems::runCollectivePreparation(comm, "install material restart background values", [&] {
         system.setPrescribedFieldCoefficients(phi, coefficients);
         if (!mesh_values.empty()) {
             auto* data = mesh.field_data_as<double>(mesh.field_handle(EntityKind::Vertex, name));

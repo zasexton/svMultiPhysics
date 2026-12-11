@@ -43,18 +43,6 @@ using BackgroundKey = std::array<std::uint64_t, 5>;
 using BackgroundRows = std::map<BackgroundKey, GlobalIndex>;
 constexpr auto non_volume = std::numeric_limits<std::uint64_t>::max();
 
-template <typename Work>
-void collectivelyPrepare(const systems::CollectiveCommunicator& comm, std::string_view phase, Work&& work)
-{
-    std::exception_ptr failure;
-    try {
-        work();
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    systems::requireCollectivePhasePreparation(failure, comm, phase);
-}
-
 const dofs::DofMap& flowCellMap(const systems::FESystem& system, FieldId field, int components)
 {
     const auto& rec = system.fieldRecord(field);
@@ -74,7 +62,7 @@ std::vector<FlowRows> materialRows(const systems::FESystem& system, FieldId velo
     std::vector<FlowRows> local, result;
     std::vector<std::uint64_t> owned;
     bool restricted = false;
-    collectivelyPrepare(comm, "identify material flow history rows", [&] {
+    systems::runCollectivePreparation(comm, "identify material flow history rows", [&] {
         if (!system.isSetup() || velocity == pressure)
             throw std::invalid_argument("planar flow history requires a prepared system and two fields");
         const auto* endpoints = system.findAttachment<systems::EndpointAlgebraicFields>();
@@ -128,7 +116,7 @@ std::vector<FlowRows> materialRows(const systems::FESystem& system, FieldId velo
         }
     });
     const auto records = systems::collectiveGatherWords(owned, comm, "material flow history rows");
-    collectivelyPrepare(comm, "validate material flow history rows", [&] {
+    systems::runCollectivePreparation(comm, "validate material flow history rows", [&] {
         const auto n = static_cast<std::uint64_t>(system.dofHandler().getNumDofs());
         if (records.size() % 4u != 0)
             throw std::invalid_argument("incomplete material flow history row record");
@@ -163,7 +151,7 @@ BackgroundRows unchangedRows(const systems::FESystem& system, FieldId velocity, 
     std::vector<std::uint64_t> local;
     std::vector<std::optional<BackgroundKey>> keys;
     GlobalIndex expected = 0;
-    collectivelyPrepare(comm, "identify unchanged flow history rows", [&] {
+    systems::runCollectivePreparation(comm, "identify unchanged flow history rows", [&] {
         const auto& fields = system.fieldMap();
         const auto n = system.dofHandler().getNumDofs();
         const auto& mesh = system.meshAccess();
@@ -238,7 +226,7 @@ BackgroundRows unchangedRows(const systems::FESystem& system, FieldId velocity, 
 
     const auto records = systems::collectiveGatherWords(local, comm, "unchanged flow history rows");
     BackgroundRows unchanged;
-    collectivelyPrepare(comm, "validate unchanged flow history rows", [&] {
+    systems::runCollectivePreparation(comm, "validate unchanged flow history rows", [&] {
         keys.assign(keys.size(), std::nullopt);
         constexpr auto record_size = 1 + std::tuple_size_v<BackgroundKey>;
         if (records.size() % record_size != 0)
@@ -372,7 +360,7 @@ PacketLayout packetLayout(const systems::FESystem& system, FieldId velocity, Fie
     std::uint64_t geometry = 0;
 #if SVMP_FE_WITH_MESH
     const assembly::MeshAccess* mesh{};
-    collectivelyPrepare(comm, "identify accepted flow system and geometry", [&] {
+    systems::runCollectivePreparation(comm, "identify accepted flow system and geometry", [&] {
         mesh = dynamic_cast<const assembly::MeshAccess*>(&system.meshAccess());
         const auto* context = system.cutIntegrationContext();
         if (!mesh || !system.isSetup() || !layout.matchesCut(cut) || !context ||
@@ -389,7 +377,7 @@ PacketLayout packetLayout(const systems::FESystem& system, FieldId velocity, Fie
     const auto material = materialRows(system, velocity, pressure, layout, cut, comm, true);
     const auto background = unchangedRows(system, velocity, pressure, comm);
     PacketLayout packet;
-    collectivelyPrepare(comm, "identify physical rows of the native flow packet", [&] {
+    systems::runCollectivePreparation(comm, "identify physical rows of the native flow packet", [&] {
         const auto n = static_cast<std::size_t>(system.dofHandler().getNumDofs());
         auto& words = packet.identity;
         words = {history_magic, geometry, n};
@@ -454,7 +442,7 @@ void requireReceivingHistoryLayout(timestepping::TimeHistory& history, std::size
                                    const systems::CollectiveCommunicator& comm)
 {
     Words local_rows, communication;
-    collectivelyPrepare(comm, "check receiving native flow vector layouts", [&] {
+    systems::runCollectivePreparation(comm, "check receiving native flow vector layouts", [&] {
         const auto& current = std::as_const(history).u();
         const auto owned = current.ownedGlobalRows();
         const auto local_size = current.localSpan().size();
@@ -485,7 +473,7 @@ void requireReceivingHistoryLayout(timestepping::TimeHistory& history, std::size
     if (systems::collectiveSumSize(local_rows.size(), comm) != size)
         throw std::invalid_argument("native flow restart requires exactly one backend owner for every FE row");
     const auto owners = systems::collectiveGatherWords(local_rows, comm, "receiving native flow vector ownership");
-    collectivelyPrepare(comm, "check receiving native flow row coverage", [&] {
+    systems::runCollectivePreparation(comm, "check receiving native flow row coverage", [&] {
         std::vector<bool> seen(size);
         for (const auto row : owners) {
             if (seen[row])
@@ -576,7 +564,7 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
 {
     const auto comm = systems::activeCollectiveCommunicator(system);
     std::shared_ptr<PlanarMaterialFlowHistory::Data> data;
-    collectivelyPrepare(comm, "validate native flow history vector sizes", [&] {
+    systems::runCollectivePreparation(comm, "validate native flow history vector sizes", [&] {
         const auto n = system.dofHandler().getNumDofs();
         if (history.historyDepth() < 2 || history.u().size() != n ||
             history.hasUDotState() != history.hasUDDotState() ||
@@ -586,7 +574,7 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
             if (history.uPrevK(k).size() != n)
                 throw std::invalid_argument("invalid native flow history vector sizes");
     });
-    collectivelyPrepare(comm, "capture native flow history metadata", [&] {
+    systems::runCollectivePreparation(comm, "capture native flow history metadata", [&] {
         const auto positive_or_unset = [](double dt) { return std::isfinite(dt) && dt >= 0; };
         const auto n = system.dofHandler().getNumDofs();
         if (history.stepIndex() < 0 || !std::isfinite(history.time()) || !positive_or_unset(history.dt()) ||
@@ -634,7 +622,7 @@ PlanarMaterialFlowHistory capturePlanarMaterialFlowHistory(
         data->rate = readVector(history.uDot(), comm);
         data->acceleration = readVector(history.uDDot(), comm);
     }
-    collectivelyPrepare(comm, "capture accepted material flow coefficients", [&] {
+    systems::runCollectivePreparation(comm, "capture accepted material flow coefficients", [&] {
         data->coefficients.reserve(rows.size() * data->channels());
         for (const auto& row : rows) {
             for (std::size_t k = 0; k < data->solutions.size(); ++k) {
@@ -664,7 +652,7 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
 {
     const auto comm = systems::activeCollectiveCommunicator(system);
     std::vector<std::uint64_t> words;
-    collectivelyPrepare(comm, "select accepted flow history", [&] {
+    systems::runCollectivePreparation(comm, "select accepted flow history", [&] {
         if (!captured.data_)
             throw std::invalid_argument("receiving flow history requires a captured source");
         const auto& source = *captured.data_;
@@ -684,7 +672,7 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
     const auto unchanged = unchangedRows(system, source.velocity, source.pressure, comm);
     std::vector<std::pair<GlobalIndex, GlobalIndex>> copies;
     std::vector<Real> values;
-    collectivelyPrepare(comm, "prepare receiving flow TimeHistory", [&] {
+    systems::runCollectivePreparation(comm, "prepare receiving flow TimeHistory", [&] {
         if (comm.isParallel()) requireReceivingCommunicator(factory, comm);
         if (source.unchanged.size() != unchanged.size())
             throw std::invalid_argument("receiving flow history changed an unrelated FE field");
@@ -698,7 +686,7 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
         source_layout, target_layout, arriving, system.meshAccess(), source.coefficients,
         source.channels(), quadrature_order, comm, density);
     timestepping::TimeHistory receiving;
-    collectivelyPrepare(comm, "allocate receiving flow TimeHistory", [&] {
+    systems::runCollectivePreparation(comm, "allocate receiving flow TimeHistory", [&] {
         receiving = timestepping::TimeHistory::allocate(
             factory, system.dofHandler().getNumDofs(), static_cast<int>(source.dt_history.size()), source.has_rate);
         receiving.setTime(source.time);
@@ -737,7 +725,7 @@ std::vector<std::uint64_t> packPlanarMaterialTimeHistory(
     const auto comm = systems::activeCollectiveCommunicator(system);
     auto packet = packetLayout(system, velocity, pressure, layout, cut, comm);
     auto words = std::move(packet.identity);
-    collectivelyPrepare(comm, "prepare native flow restart slots", [&] {
+    systems::runCollectivePreparation(comm, "prepare native flow restart slots", [&] {
         const auto depth = history.historyDepth();
         if (depth <= 0 || history.dtHistory().size() != static_cast<std::size_t>(depth) ||
             history.hasUDotState() != history.hasUDDotState())
@@ -780,7 +768,7 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
     const auto comm = systems::activeCollectiveCommunicator(system);
     if (!systems::collectiveCanonicalWordsAgree(words, comm, "read native flow restart"))
         throw std::invalid_argument("native flow restart packets differ across ranks");
-    collectivelyPrepare(comm, "check native flow restart packet", [&] {
+    systems::runCollectivePreparation(comm, "check native flow restart packet", [&] {
         if (words.size() < 2 || words.front() != history_magic ||
             words.back() != systems::planarMaterialWordDigest(words.first(words.size() - 1)))
             throw std::invalid_argument("invalid native flow restart version or checksum");
@@ -792,7 +780,7 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
     std::vector<double> intervals;
     std::vector<Real> values;
     std::span<const std::uint64_t> payload;
-    collectivelyPrepare(comm, "validate native flow restart layout and slots", [&] {
+    systems::runCollectivePreparation(comm, "validate native flow restart layout and slots", [&] {
         auto body = words.first(words.size() - 1);
         if (body.size() < packet.identity.size() || !std::equal(packet.identity.begin(), packet.identity.end(), body.begin()))
             throw std::invalid_argument("native flow restart belongs to a different geometry, field schema or basis");
@@ -821,7 +809,7 @@ timestepping::TimeHistory restorePlanarMaterialTimeHistory(
     const auto size = static_cast<GlobalIndex>(packet.rows.size());
     const auto& allocator = factory.requireCompatibleVectorCreation(size, comm);
     timestepping::TimeHistory history;
-    collectivelyPrepare(comm, "allocate native flow restart vectors", [&] {
+    systems::runCollectivePreparation(comm, "allocate native flow restart vectors", [&] {
         history = timestepping::TimeHistory::allocate(allocator, size, static_cast<int>(intervals.size()), rates);
         history.setStepIndex(step);
         history.setTime(time);

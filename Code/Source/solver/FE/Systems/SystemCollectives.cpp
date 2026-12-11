@@ -10,7 +10,9 @@
 #include "Assembly/GlobalSystemView.h"
 #include "Backends/Interfaces/GenericVector.h"
 #include "Constraints/AffineConstraints.h"
+#include "Core/FEException.h"
 #include "Core/Logger.h"
+#include "Core/MpiCollectiveTrace.h"
 #include "Core/WordDigest.h"
 #include "Dofs/DofHandler.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
@@ -109,6 +111,22 @@ bool collectiveAnyTrue(bool local, const CollectiveCommunicator& comm)
 #endif
 
   return local;
+}
+
+bool collectiveAnyTrue(bool local, const CollectiveCommunicator& comm, const char* trace_label)
+{
+#if FE_HAS_MPI
+  if (comm.size() > 1) {
+    const auto sequence = debug::nextMpiCollectiveTraceSeq();
+    debug::traceMpiCollective("before", sequence, trace_label, 1, MPI_INT, MPI_MAX, comm.native());
+    const bool any = collectiveAnyTrue(local, comm);
+    debug::traceMpiCollective("after", sequence, trace_label, 1, MPI_INT, MPI_MAX, comm.native());
+    return any;
+  }
+#else
+  (void)trace_label;
+#endif
+  return collectiveAnyTrue(local, comm);
 }
 
 // Moved from Application/Core/ApplicationDriver.cpp (globalSumDouble).
@@ -293,12 +311,23 @@ void requireCollectivePhase(
   if (!collectiveAnyTrue(local_failure != nullptr, comm)) {
     return;
   }
-  if (local_failure != nullptr) {
-    std::rethrow_exception(local_failure);
+  rethrowLocalOrThrowRemote(local_failure, RemoteRankFailure::Kind::Runtime, [&] {
+    return "[svMultiPhysics::Application] Another active FE communicator rank " +
+           std::string(failure) + " '" + std::string(phase) + "'.";
+  });
+}
+
+void throwRemoteRankFailure(RemoteRankFailure::Kind kind, std::string&& text)
+{
+  if (kind == RemoteRankFailure::Kind::InvalidArgument) {
+    throw InvalidArgumentException(text);
   }
-  throw std::runtime_error(
-      "[svMultiPhysics::Application] Another active FE communicator rank " +
-      std::string(failure) + " '" + std::string(phase) + "'.");
+  throw std::runtime_error(text);
+}
+
+void rethrowLocalOrThrowRemote(const std::exception_ptr& local, const RemoteRankFailure& remote)
+{
+  rethrowLocalOrThrowRemote(local, remote.kind, [&remote] { return std::string(remote.text); });
 }
 
 void requireCollectivePhasePreparation(
@@ -359,13 +388,11 @@ bool agreeOnLocalPhase(
   (void)owner;
 #endif
   if (any_failed) {
-    if (local_failure != nullptr) {
-      std::rethrow_exception(local_failure);
-    }
-    throw std::runtime_error(
-        std::string(owner) +
-        ": another communicator rank rejected cut-context callback phase '" +
-        std::string(phase) + "'");
+    rethrowLocalOrThrowRemote(local_failure, RemoteRankFailure::Kind::Runtime, [&] {
+      return std::string(owner) +
+             ": another communicator rank rejected cut-context callback phase '" +
+             std::string(phase) + "'";
+    });
   }
   return all_available;
 }

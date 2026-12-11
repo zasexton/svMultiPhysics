@@ -38,16 +38,11 @@ namespace
 {
 using interfaces::PlanarMaterialTriangle;
 using Point = std::array<Real, 3>;
+// Each material phase runs and agrees through runCollectivePreparation.
 template <class F>
 void collectivePreparation(const CollectiveCommunicator& comm, const char* phase, F&& prepare)
 {
-    std::exception_ptr failure;
-    try {
-        prepare();
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    requireCollectivePhasePreparation(failure, comm, phase);
+    runCollectivePreparation(comm, phase, std::forward<F>(prepare));
 }
 
 // The request's mesh revision counters are rank-local. The distributed

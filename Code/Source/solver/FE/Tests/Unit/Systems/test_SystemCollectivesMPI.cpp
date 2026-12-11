@@ -6,6 +6,7 @@
  */
 
 #include "Dofs/DofHandler.h"
+#include "Core/FEException.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
@@ -592,4 +593,71 @@ TEST(SystemCollectivesMPI, ActiveCommunicatorOfADofHandlerIsItsCommunicator)
     EXPECT_EQ(self.native(), MPI_COMM_SELF);
     EXPECT_EQ(self.rank(), 0);
     EXPECT_EQ(self.size(), 1);
+}
+
+// One failure agreement: a failing rank rethrows its own exception, every
+// other rank throws the remote kind with the caller's text, and a composed
+// text is built only on the ranks that throw it.
+TEST(SystemCollectivesMPI, RemoteRankFailureRethrowsLocallyAndThrowsTheRemoteKindElsewhere)
+{
+    using Kind = systems::RemoteRankFailure::Kind;
+    EXPECT_THROW(systems::rethrowLocalOrThrowRemote(nullptr, {"remote text", Kind::Runtime}),
+                 std::runtime_error);
+    try {
+        systems::rethrowLocalOrThrowRemote(nullptr, {"remote text", Kind::InvalidArgument});
+        ADD_FAILURE() << "expected the remote kind";
+    } catch (const svmp::FE::InvalidArgumentException& error) {
+        EXPECT_EQ(error.message(), "remote text");
+    }
+    int built = 0;
+    const auto local = std::make_exception_ptr(std::invalid_argument("local"));
+    EXPECT_THROW(systems::rethrowLocalOrThrowRemote(local, Kind::Runtime, [&] {
+                     ++built;
+                     return std::string("never built");
+                 }),
+                 std::invalid_argument);
+    EXPECT_EQ(built, 0);
+    try {
+        systems::rethrowLocalOrThrowRemote(nullptr, Kind::Runtime, [&] {
+            ++built;
+            return std::string("composed ") + std::to_string(7);
+        });
+        ADD_FAILURE() << "expected the remote kind";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string(error.what()), "composed 7");
+    }
+    EXPECT_EQ(built, 1);
+}
+
+// The run-and-agree template runs the local phase, then agrees on its
+// outcome; the traced any-true decides what the untraced one decides.
+TEST(SystemCollectivesMPI, CollectivePreparationRunsLocallyAndAgreesOnEveryRank)
+{
+    const auto comm = world();
+    const int rank = worldRank();
+    const int size = worldSize();
+    int runs = 0;
+    EXPECT_NO_THROW(systems::runCollectivePreparation(comm, "ok", [&] { ++runs; }));
+    EXPECT_EQ(runs, 1);
+    EXPECT_EQ(systems::collectiveAnyTrue(rank == size - 1, comm, "unit trace label"), true);
+    EXPECT_EQ(systems::collectiveAnyTrue(false, comm, "unit trace label"), false);
+    EXPECT_EQ(systems::collectiveAnyTrue(true, systems::CollectiveCommunicator{}, "unit trace label"), true);
+    if (size < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    const auto phase = [&] {
+        if (rank == 0) throw std::invalid_argument("local");
+    };
+    if (rank == 0) {
+        EXPECT_THROW(systems::runCollectivePreparation(comm, "p4", phase), std::invalid_argument);
+    } else {
+        try {
+            systems::runCollectivePreparation(comm, "p4", phase);
+            ADD_FAILURE() << "expected a remote-failure exception";
+        } catch (const std::runtime_error& error) {
+            EXPECT_EQ(std::string(error.what()),
+                      "[svMultiPhysics::Application] Another active FE communicator rank "
+                      "failed local preparation for collective phase 'p4'.");
+        }
+    }
 }

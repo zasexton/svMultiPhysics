@@ -298,42 +298,7 @@ void appendOperatorStageMeasurementMetadata(
     bool local_failed,
     const char* phase)
 {
-    bool any_failed = local_failed;
-#if FE_HAS_MPI
-    if (comm.size() > 1) {
-        const int local_value = local_failed ? 1 : 0;
-        int global_value = local_value;
-        const auto sequence = debug::nextMpiCollectiveTraceSeq();
-        debug::traceMpiCollective(
-            "before",
-            sequence,
-            phase,
-            1,
-            MPI_INT,
-            MPI_MAX,
-            comm.native());
-        MPI_Allreduce(
-            &local_value,
-            &global_value,
-            1,
-            MPI_INT,
-            MPI_MAX,
-            comm.native());
-        debug::traceMpiCollective(
-            "after",
-            sequence,
-            phase,
-            1,
-            MPI_INT,
-            MPI_MAX,
-            comm.native());
-        any_failed = global_value != 0;
-    }
-#else
-    static_cast<void>(comm);
-    static_cast<void>(phase);
-#endif
-    return any_failed;
+    return collectiveAnyTrue(local_failed, comm, phase);
 }
 
 void requireMeshBoundaryTokenConsensus(

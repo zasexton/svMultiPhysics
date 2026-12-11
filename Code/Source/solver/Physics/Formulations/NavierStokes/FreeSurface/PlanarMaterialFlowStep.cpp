@@ -28,14 +28,6 @@ using FE::interfaces::PlanarMaterialTriangle;
 using FE::interfaces::PlanarTriangleCoordinates;
 using FE::systems::CollectiveCommunicator;
 
-template<class F>
-void prepareCollectively(const CollectiveCommunicator& comm, const char* phase, F&& prepare)
-{
-    std::exception_ptr failure;
-    try { prepare(); } catch (...) { failure = std::current_exception(); }
-    FE::systems::requireCollectivePhasePreparation(failure, comm, phase);
-}
-
 std::vector<Real> regionalVelocity(const FE::backends::GenericVector* vector,
                                 const FE::systems::FESystem& system, FE::FieldId velocity,
                                 const PlanarMaterialP1Layout& layout, const CollectiveCommunicator& comm)
@@ -44,7 +36,7 @@ std::vector<Real> regionalVelocity(const FE::backends::GenericVector* vector,
     state.u_vector = vector;
     const auto values = FE::systems::captureFeOrderedVectorCollectively(state, comm);
     std::vector<Real> field;
-    prepareCollectively(comm, "read regional Newton stage", [&] {
+    FE::systems::runCollectivePreparation(comm, "read regional Newton stage", [&] {
         field.resize(2 * layout.numRows());
         const auto& map = system.fieldMap();
         const auto u = map.getFieldIndex(system.fieldRecord(velocity).name);
@@ -180,7 +172,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     FE::systems::OperatorStageMeasurementMetadata level;
     Real stage_elapsed = dt;
     bool interior = false;
-    prepareCollectively(comm, "prepare material fluid time step", [&] {
+    FE::systems::runCollectivePreparation(comm, "prepare material fluid time step", [&] {
         if (!fluid || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
             !std::isfinite(dt) || dt <= 0 || !std::isfinite(displacement_tolerance) || displacement_tolerance < 0 ||
             !std::isfinite(committed.time()+dt) || !(committed.time()+dt > committed.time()) ||
@@ -261,7 +253,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     auto images = FE::systems::conformingPlanarMaterialSources(*source, mesh, comm);
     const auto acceptedVelocities = [&](const std::vector<PlanarMaterialTriangle>& sources) {
         std::vector<PlanarTriangleCoordinates> result;
-        prepareCollectively(comm, "predict material motion from accepted velocity", [&] {
+        FE::systems::runCollectivePreparation(comm, "predict material motion from accepted velocity", [&] {
             result.reserve(sources.size());
             for (const auto& image : sources) {
                 const auto& rows = source_layout.volumeRows(image.source_parent_global_id, image.source_region);
@@ -278,7 +270,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     auto trial_velocity = initial_velocity;
     const auto make_solvers = [&] {
         PlanarMaterialFlowSolvers solvers;
-        prepareCollectively(comm, "prepare native solver for regional field layout", [&] {
+        FE::systems::runCollectivePreparation(comm, "prepare native solver for regional field layout", [&] {
             solvers = create_solvers();
             if (!solvers.factory || !solvers.linear)
                 throw std::invalid_argument("material fluid step requires a receiving backend and linear solver");
@@ -296,7 +288,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
         PlanarMaterialFlowStep result;
         try {
             std::vector<PlanarMaterialTriangle> trial;
-            prepareCollectively(comm, "trace corrected material vertices", [&] {
+            FE::systems::runCollectivePreparation(comm, "trace corrected material vertices", [&] {
                 if (refined_trial) {
                     trial = std::move(*refined_trial);
                     return;
@@ -317,7 +309,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             });
             auto arriving = stage_images(*source, trial, 0, stage_elapsed);
             auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
-                prepareCollectively(comm, "refresh material geometry", [&] { refresh_geometry(previous); });
+                FE::systems::runCollectivePreparation(comm, "refresh material geometry", [&] { refresh_geometry(previous); });
                 auto stage = preparePlanarMaterialFlowStage(system, cut, elapsed, elapsed);
                 system.setCutIntegrationContext(stage.context);
                 system.rebindCutFieldLayout();
@@ -383,7 +375,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                                                                        mesh, field, 2, comm);
                 }
                 Real local_defect = 0, velocity_change = refined_update.maximum_velocity_change;
-                prepareCollectively(comm, "measure material kinematic defect", [&] {
+                FE::systems::runCollectivePreparation(comm, "measure material kinematic defect", [&] {
                     local_defect = dt * arriving->maximumP1TrajectoryVelocityMismatch(stage_elapsed, [&](const auto& region) {
                         return coefficients(field, region);
                     });
@@ -424,7 +416,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 try {
                     std::vector<PlanarMaterialTriangle> continuation;
                     std::vector<FE::interfaces::PlanarMaterialSourceId> origins;
-                    prepareCollectively(comm, "continue converged material to the endpoint", [&] {
+                    FE::systems::runCollectivePreparation(comm, "continue converged material to the endpoint", [&] {
                         continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt, &origins);
                     });
                     endpoint_install_started = true;
@@ -460,7 +452,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     prepare_endpoint(pending);
                     if (run && run->required_contact) {
                         bool same=false;
-                        prepareCollectively(comm,"match the localized material span on the corrected endpoint",[&] {
+                        FE::systems::runCollectivePreparation(comm,"match the localized material span on the corrected endpoint",[&] {
                             const auto& required=run->required_contact->event;
                             same=endpoint_contact && endpoint_contact->coversMaterialEvent(required) &&
                                 retained_contact.intersectsEachMaterialSpan(required);
@@ -537,7 +529,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 std::vector<std::uint64_t> demand;
                 if (fit_facets) {
                     std::vector<std::uint64_t> local;
-                    prepareCollectively(comm, "locate unresolved receiving facets", [&] {
+                    FE::systems::runCollectivePreparation(comm, "locate unresolved receiving facets", [&] {
                         local = arriving->trajectoryCorrectionKnots(stage_elapsed, displacement_tolerance / dt,
                             [&](const auto& region) { return coefficients(refinement_field, region); });
                     });
@@ -603,13 +595,13 @@ PlanarMaterialFlowRefit refitPlanarMaterialFlowStage(std::span<const PlanarMater
     // field. A generated simplex number belongs only to its own subdivision.
     const auto correctSubdivision = [&]() -> std::optional<FE::systems::PlanarMaterialP1Correction> {
         std::vector<PlanarMaterialTriangle> children;
-        prepareCollectively(comm, "subdivide the frozen material map", [&] {
+        FE::systems::runCollectivePreparation(comm, "subdivide the frozen material map", [&] {
             children = FE::interfaces::refinePlanarMaterialTrajectories(trial, demand);
         });
         if (!FE::systems::collectiveAnyTrue(children.size() > trial.size(), comm)) return std::nullopt;
         const auto frozen = FE::systems::buildDistributedPlanarMaterialCut(arriving.domain.request(), mesh, children, comm);
         const auto frozen_layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
-        prepareCollectively(comm, "bind the lagged regional field after subdivision", [&] {
+        FE::systems::runCollectivePreparation(comm, "bind the lagged regional field after subdivision", [&] {
             if (frozen_layout.canonicalVolumeWords() != layout.canonicalVolumeWords())
                 throw std::logic_error("material subdivision changed regional field rows");
         });
@@ -634,7 +626,7 @@ PlanarMaterialFlowRefit refitPlanarMaterialFlowStage(std::span<const PlanarMater
         std::set<Group> fitted;
         while (proposal && proposal->status == CorrectionStatus::Folded) {
             std::vector<FE::interfaces::PlanarMaterialSourceId> selected;
-            prepareCollectively(comm, "select original material groups with folded children", [&] {
+            FE::systems::runCollectivePreparation(comm, "select original material groups with folded children", [&] {
                 std::set<Group> new_groups;
                 for (const auto& id : proposal->owned_folded_sources) {
                     const Group group{id.parent, id.region};
@@ -649,7 +641,7 @@ PlanarMaterialFlowRefit refitPlanarMaterialFlowStage(std::span<const PlanarMater
             });
             const auto facets = FE::systems::gatherPlanarMaterialSourceFacets(arriving, selected, comm);
             if (facets.empty()) break;
-            prepareCollectively(comm, "retain all selected original material facets", [&] {
+            FE::systems::runCollectivePreparation(comm, "retain all selected original material facets", [&] {
                 demand.insert(demand.end(), facets.begin(), facets.end());
             });
             proposal = correctSubdivision();
@@ -686,7 +678,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
     const PlanarMaterialFlowBalanceObserver& on_component_balance, Real initial_step_ceiling)
 {
     const auto comm = FE::systems::activeCollectiveCommunicator(transient.system());
-    prepareCollectively(comm, "validate carried flow schedule", [&] {
+    FE::systems::runCollectivePreparation(comm, "validate carried flow schedule", [&] {
         const ts::TimeLoop validated(schedule);
     });
     const std::array<std::uint64_t, 12> schedule_words{
@@ -739,7 +731,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 ? std::make_shared<PhysicalAttempt>(schedule, physical_step, attempt) : nullptr;
             std::vector<PlanarMaterialFlowIntervalBalance> balances;
             if (measure_components)
-                prepareCollectively(comm, "allocate accepted material interval balances", [&] { balances.reserve(2); });
+                FE::systems::runCollectivePreparation(comm, "allocate accepted material interval balances", [&] { balances.reserve(2); });
             RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt,
                            contact_dt ? &*localized_contact : nullptr,
                            measure_components ? &balances : nullptr};
@@ -769,10 +761,10 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
                 } restore{committed, committed.dt()};
                 committed.setDt(dt);
                 if (!conflict.solved_stage)
-                    prepareCollectively(comm, "start rejected material predictor attempt", [&] {
+                    FE::systems::runCollectivePreparation(comm, "start rejected material predictor attempt", [&] {
                         run.startObservation(committed);
                     });
-                prepareCollectively(comm, "observe rejected material image", [&] {
+                FE::systems::runCollectivePreparation(comm, "observe rejected material image", [&] {
                     if (observers.on_step_rejected) observers.on_step_rejected(committed, reason, newton);
                 });
                 if (conflict.contact) {
@@ -812,7 +804,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             }
             if (rejection) {
                 ts::StepDecision decision;
-                prepareCollectively(comm, "decide physical carried flow retry", [&] {
+                FE::systems::runCollectivePreparation(comm, "decide physical carried flow retry", [&] {
                     decision = policy->decision ? *policy->decision
                         : schedule.step_controller->onRejected(policy->info, *policy->reason);
                 });
@@ -839,7 +831,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             if (observers.on_step_accepted) observers.on_step_accepted(committed);
             if (refresh_after_accept) ts::utils::distributeAcceptedMasterBearingState(transient.system(), committed);
             if (measure_components)
-                prepareCollectively(comm, "publish accepted material component balance", [&] {
+                FE::systems::runCollectivePreparation(comm, "publish accepted material component balance", [&] {
                     if (on_component_balance) on_component_balance(committed.stepIndex(), balances);
                 });
             if (policy && policy->decision && policy->decision->next_dt > 0) {
