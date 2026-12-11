@@ -519,8 +519,7 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
     base.rate_revision = 0x5252u;
     base.derivative_fields = {1, 2};
 
-    const auto context = systems::record_support::MeshBoundaryCollectiveContext{
-        .size = worldSize(), .communicator = MPI_COMM_WORLD};
+    const systems::CollectiveCommunicator context(MPI_COMM_WORLD);
     const auto agreed = [&](const Stage& local) {
         systems::record_support::MeshBoundaryConsensusTokens tokens;
         systems::record_support::appendOperatorStageMeasurementMetadata(tokens, local);

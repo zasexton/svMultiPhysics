@@ -1469,13 +1469,11 @@ void mixGeneratedBoundaryTraceString(
 
 // Accepted-step record consensus (Systems/MeshBoundaryRecordSupport.h).
 using record_support::MeshBoundaryConsensusTokens;
-using record_support::MeshBoundaryCollectiveContext;
 using record_support::generatedBoundaryTraceRealBits;
 using record_support::appendMeshBoundaryToken;
 using record_support::appendMeshBoundaryIntegral;
 using record_support::appendMeshBoundaryString;
 using record_support::appendOperatorStageMeasurementMetadata;
-using record_support::meshBoundaryCollectiveContext;
 using record_support::captureOperatorStageGeometry;
 using record_support::coordinateMeshBoundaryLocalFailure;
 using record_support::requireMeshBoundaryTokenConsensus;

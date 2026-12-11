@@ -1138,7 +1138,7 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
     OperatorStageMeasurementMetadata metadata,
     std::span<const AcceptedTwoFluidStageDiagnosticState> states)
 {
-    const auto collective = meshBoundaryCollectiveContext(*system_);
+    const auto collective = activeCollectiveCommunicator(*system_);
     MeshBoundaryConsensusTokens local_tokens;
     MeshBoundaryConsensusTokens minimum_tokens;
     MeshBoundaryConsensusTokens maximum_tokens;
@@ -1680,7 +1680,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
     std::span<const IncompressibleTwoFluidMomentumReconciliation>
         reconciliations)
 {
-    const auto collective = meshBoundaryCollectiveContext(*system_);
+    const auto collective = activeCollectiveCommunicator(*system_);
     MeshBoundaryConsensusTokens local_tokens;
     MeshBoundaryConsensusTokens minimum_tokens;
     MeshBoundaryConsensusTokens maximum_tokens;
@@ -1818,7 +1818,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
     std::span<const constraints::SmallCutAggregationRefreshReport>
         aggregation_reports)
 {
-    const auto collective = meshBoundaryCollectiveContext(*system_);
+    const auto collective = activeCollectiveCommunicator(*system_);
     MeshBoundaryConsensusTokens local_tokens;
     MeshBoundaryConsensusTokens minimum_tokens;
     MeshBoundaryConsensusTokens maximum_tokens;
@@ -2014,7 +2014,7 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
     Real accepted_time,
     Real dt)
 {
-    const auto collective = meshBoundaryCollectiveContext(*system_);
+    const auto collective = activeCollectiveCommunicator(*system_);
     MeshBoundaryConsensusTokens local_tokens;
     MeshBoundaryConsensusTokens minimum_tokens;
     MeshBoundaryConsensusTokens maximum_tokens;
@@ -2279,15 +2279,7 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
     pending_two_fluid_accepted_stage_diagnostics_.clear();
     two_fluid_accepted_stage_transaction_active_ = false;
 
-    bool emit_diagnostics = true;
-#if FE_HAS_MPI
-    if (collective.size > 1) {
-        int rank = 0;
-        MPI_Comm_rank(collective.communicator, &rank);
-        emit_diagnostics = rank == 0;
-    }
-#endif
-    if (!emit_diagnostics) {
+    if (collective.rank() != 0) {
         return;
     }
 

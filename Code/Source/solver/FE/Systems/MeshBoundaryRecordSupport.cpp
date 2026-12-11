@@ -277,29 +277,6 @@ void appendOperatorStageMeasurementMetadata(
     }
 }
 
-[[nodiscard]] MeshBoundaryCollectiveContext
-meshBoundaryCollectiveContext(const FESystem& system) noexcept
-{
-    MeshBoundaryCollectiveContext context;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        context.communicator = system.activeMpiCommunicator();
-        if (context.communicator != MPI_COMM_NULL) {
-            MPI_Comm_size(context.communicator, &context.size);
-        }
-    }
-#else
-    static_cast<void>(system);
-#endif
-    return context;
-}
-
 [[nodiscard]] OperatorStageGeometryMetadata captureOperatorStageGeometry(
     const assembly::IMeshAccess& mesh)
 {
@@ -317,13 +294,13 @@ meshBoundaryCollectiveContext(const FESystem& system) noexcept
 }
 
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(
-    const MeshBoundaryCollectiveContext& context,
+    const CollectiveCommunicator& comm,
     bool local_failed,
     const char* phase)
 {
     bool any_failed = local_failed;
 #if FE_HAS_MPI
-    if (context.size > 1) {
+    if (comm.size() > 1) {
         const int local_value = local_failed ? 1 : 0;
         int global_value = local_value;
         const auto sequence = debug::nextMpiCollectiveTraceSeq();
@@ -334,14 +311,14 @@ meshBoundaryCollectiveContext(const FESystem& system) noexcept
             1,
             MPI_INT,
             MPI_MAX,
-            context.communicator);
+            comm.native());
         MPI_Allreduce(
             &local_value,
             &global_value,
             1,
             MPI_INT,
             MPI_MAX,
-            context.communicator);
+            comm.native());
         debug::traceMpiCollective(
             "after",
             sequence,
@@ -349,25 +326,25 @@ meshBoundaryCollectiveContext(const FESystem& system) noexcept
             1,
             MPI_INT,
             MPI_MAX,
-            context.communicator);
+            comm.native());
         any_failed = global_value != 0;
     }
 #else
-    static_cast<void>(context);
+    static_cast<void>(comm);
     static_cast<void>(phase);
 #endif
     return any_failed;
 }
 
 void requireMeshBoundaryTokenConsensus(
-    const MeshBoundaryCollectiveContext& context,
+    const CollectiveCommunicator& comm,
     const MeshBoundaryConsensusTokens& local_tokens,
     MeshBoundaryConsensusTokens& minimum_tokens,
     MeshBoundaryConsensusTokens& maximum_tokens,
     const char* phase)
 {
 #if FE_HAS_MPI
-    if (context.size <= 1) {
+    if (comm.size() <= 1) {
         return;
     }
     const std::uint64_t local_count =
@@ -382,14 +359,14 @@ void requireMeshBoundaryTokenConsensus(
         1,
         MPI_UINT64_T,
         MPI_MIN,
-        context.communicator);
+        comm.native());
     MPI_Allreduce(
         &local_count,
         &minimum_count,
         1,
         MPI_UINT64_T,
         MPI_MIN,
-        context.communicator);
+        comm.native());
     debug::traceMpiCollective(
         "after",
         sequence,
@@ -397,7 +374,7 @@ void requireMeshBoundaryTokenConsensus(
         1,
         MPI_UINT64_T,
         MPI_MIN,
-        context.communicator);
+        comm.native());
     sequence = debug::nextMpiCollectiveTraceSeq();
     debug::traceMpiCollective(
         "before",
@@ -406,14 +383,14 @@ void requireMeshBoundaryTokenConsensus(
         1,
         MPI_UINT64_T,
         MPI_MAX,
-        context.communicator);
+        comm.native());
     MPI_Allreduce(
         &local_count,
         &maximum_count,
         1,
         MPI_UINT64_T,
         MPI_MAX,
-        context.communicator);
+        comm.native());
     debug::traceMpiCollective(
         "after",
         sequence,
@@ -421,7 +398,7 @@ void requireMeshBoundaryTokenConsensus(
         1,
         MPI_UINT64_T,
         MPI_MAX,
-        context.communicator);
+        comm.native());
     FE_THROW_IF(
         minimum_count != maximum_count,
         InvalidArgumentException,
@@ -440,14 +417,14 @@ void requireMeshBoundaryTokenConsensus(
         token_count,
         MPI_UINT64_T,
         MPI_MIN,
-        context.communicator);
+        comm.native());
     MPI_Allreduce(
         local_tokens.data(),
         minimum_tokens.data(),
         token_count,
         MPI_UINT64_T,
         MPI_MIN,
-        context.communicator);
+        comm.native());
     debug::traceMpiCollective(
         "after",
         sequence,
@@ -455,7 +432,7 @@ void requireMeshBoundaryTokenConsensus(
         token_count,
         MPI_UINT64_T,
         MPI_MIN,
-        context.communicator);
+        comm.native());
     sequence = debug::nextMpiCollectiveTraceSeq();
     debug::traceMpiCollective(
         "before",
@@ -464,14 +441,14 @@ void requireMeshBoundaryTokenConsensus(
         token_count,
         MPI_UINT64_T,
         MPI_MAX,
-        context.communicator);
+        comm.native());
     MPI_Allreduce(
         local_tokens.data(),
         maximum_tokens.data(),
         token_count,
         MPI_UINT64_T,
         MPI_MAX,
-        context.communicator);
+        comm.native());
     debug::traceMpiCollective(
         "after",
         sequence,
@@ -479,14 +456,14 @@ void requireMeshBoundaryTokenConsensus(
         token_count,
         MPI_UINT64_T,
         MPI_MAX,
-        context.communicator);
+        comm.native());
     FE_THROW_IF(
         minimum_tokens != maximum_tokens,
         InvalidArgumentException,
         "FESystem: fitted-ALE normal declarations, stage metadata, or raw "
         "moments differ across active communicator ranks");
 #else
-    static_cast<void>(context);
+    static_cast<void>(comm);
     static_cast<void>(local_tokens);
     static_cast<void>(minimum_tokens);
     static_cast<void>(maximum_tokens);

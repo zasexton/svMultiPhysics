@@ -22,6 +22,7 @@
 
 #include "Core/Types.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 
 #include <bit>
 #include <cstddef>
@@ -89,13 +90,6 @@ void appendMeshBoundaryIntegral(
     }
 }
 
-struct MeshBoundaryCollectiveContext {
-    int size{1};
-#if FE_HAS_MPI
-    MPI_Comm communicator{MPI_COMM_NULL};
-#endif
-};
-
 /**
  * @brief Append the canonical tokens of an operator-stage time level: its
  * record name, temporal order, step, attempt, times and dt, the count of its
@@ -121,19 +115,16 @@ void appendMeshNormalDeclaration(
     const MeshNormalBoundaryConstraintDeclaration& declaration,
     bool& contains_opaque_callable);
 
-[[nodiscard]] MeshBoundaryCollectiveContext
-meshBoundaryCollectiveContext(const FESystem& system) noexcept;
-
 [[nodiscard]] OperatorStageGeometryMetadata captureOperatorStageGeometry(
     const assembly::IMeshAccess& mesh);
 
 [[nodiscard]] bool coordinateMeshBoundaryLocalFailure(
-    const MeshBoundaryCollectiveContext& context,
+    const CollectiveCommunicator& comm,
     bool local_failed,
     const char* phase);
 
 void requireMeshBoundaryTokenConsensus(
-    const MeshBoundaryCollectiveContext& context,
+    const CollectiveCommunicator& comm,
     const MeshBoundaryConsensusTokens& local_tokens,
     MeshBoundaryConsensusTokens& minimum_tokens,
     MeshBoundaryConsensusTokens& maximum_tokens,

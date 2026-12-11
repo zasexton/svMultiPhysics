@@ -80,7 +80,7 @@ struct AcceptedStageRecordStore {
  */
 template <class Local, class OnFailure>
 void runCollectiveRecordPhase(
-    const record_support::MeshBoundaryCollectiveContext& collective,
+    const CollectiveCommunicator& collective,
     const char* phase,
     const char* remote_failure_message,
     Local&& local,
@@ -105,7 +105,7 @@ void runCollectiveRecordPhase(
 /// runCollectiveRecordPhase without a failure action.
 template <class Local>
 void runCollectiveRecordPhase(
-    const record_support::MeshBoundaryCollectiveContext& collective,
+    const CollectiveCommunicator& collective,
     const char* phase,
     const char* remote_failure_message,
     Local&& local)
@@ -199,7 +199,7 @@ public:
      * @return the history index of the first published record
      */
     std::size_t publishPendingCollectively(
-        const record_support::MeshBoundaryCollectiveContext& collective,
+        const CollectiveCommunicator& collective,
         const char* phase,
         const char* remote_failure_message)
     {

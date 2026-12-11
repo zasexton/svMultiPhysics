@@ -520,7 +520,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
     const SystemStateView& state,
     OperatorStageMeasurementMetadata metadata)
 {
-    const auto collective = meshBoundaryCollectiveContext(*system_);
+    const auto collective = activeCollectiveCommunicator(*system_);
     MeshBoundaryConsensusTokens local_tokens;
     MeshBoundaryConsensusTokens minimum_tokens;
     MeshBoundaryConsensusTokens maximum_tokens;
@@ -759,7 +759,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             static_cast<std::uint64_t>(
                 fitted_ale_normal_measurement_history_.size()));
         FE_THROW_IF(
-            collective.size > 1 && contains_opaque_callable,
+            collective.size() > 1 && contains_opaque_callable,
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "distributed declarations may not contain opaque callbacks");
@@ -1113,7 +1113,7 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
     Real accepted_time,
     Real dt)
 {
-    const auto collective = meshBoundaryCollectiveContext(*system_);
+    const auto collective = activeCollectiveCommunicator(*system_);
     MeshBoundaryConsensusTokens local_tokens;
     MeshBoundaryConsensusTokens minimum_tokens;
     MeshBoundaryConsensusTokens maximum_tokens;
@@ -1333,7 +1333,7 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
         appendMeshBoundaryToken(
             local_tokens, identical_replay ? 1u : 0u);
         FE_THROW_IF(
-            collective.size > 1 && contains_opaque_callable,
+            collective.size() > 1 && contains_opaque_callable,
             InvalidArgumentException,
             "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
             "distributed history may not contain opaque callbacks");

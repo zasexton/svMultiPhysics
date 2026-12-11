@@ -50,11 +50,9 @@ std::shared_ptr<svmp::FE::forms::test::SingleTetraMeshAccess> tetraMesh()
 }
 
 /// A one-rank collective: every phase agrees locally.
-record_support::MeshBoundaryCollectiveContext serialCollective()
+svmp::FE::systems::CollectiveCommunicator serialCollective()
 {
-    record_support::MeshBoundaryCollectiveContext collective{};
-    collective.size = 1;
-    return collective;
+    return {};
 }
 
 std::vector<TestRecord> group(int step)
