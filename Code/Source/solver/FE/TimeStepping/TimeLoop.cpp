@@ -1079,7 +1079,7 @@ GeneralizedAlphaAlgebraicDofs generalizedAlphaAlgebraicDofs(
     if (dt_fields.empty()) {
         return dofs;
     }
-    const auto* endpoints = system.findAttachment<GeneralizedAlphaEndpointFields>();
+    const auto* endpoints = system.findAttachment<systems::EndpointAlgebraicFields>();
     const auto& fmap = system.fieldMap();
     for (std::size_t i = 0; i < fmap.numFields(); ++i) {
         const auto field = system.findFieldByName(fmap.getField(i).name);

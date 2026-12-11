@@ -11,6 +11,8 @@
 
 #include "Core/Types.h"
 
+#include <set>
+
 namespace svmp {
 namespace FE {
 namespace systems {
@@ -41,6 +43,21 @@ struct StageEndpointMap {
     bool updates_rate{false};
     Real increment_scale{0.0};
     Real previous_rate_scale{0.0};
+};
+
+/**
+ * @brief Per-system declaration of the unknown fields without a time
+ *        derivative whose stored values are endpoint data.
+ *
+ * When an integrator samples the operator at an interior stage, the converged
+ * stage value of such a field is the linear interpolant of successive endpoint
+ * values, and the integrator recovers the endpoint from it (FE/TimeStepping).
+ * The initial and restarted values of these fields are endpoint data.  Their
+ * time derivatives remain absent from the semidiscrete equations.  A system
+ * holds it as an attachment (FESystem::attachment / findAttachment).
+ */
+struct EndpointAlgebraicFields {
+    std::set<FieldId> algebraic_fields;
 };
 
 } // namespace systems

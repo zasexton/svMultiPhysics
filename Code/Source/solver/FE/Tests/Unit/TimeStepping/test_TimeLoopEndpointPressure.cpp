@@ -28,11 +28,11 @@
 #include "Spaces/H1Space.h"
 #include "Spaces/L2Space.h"
 #include "Systems/FESystem.h"
+#include "Systems/StageEndpointMap.h"
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
-#include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
 
@@ -86,7 +86,7 @@ EndpointFieldSystem endpointFieldSystem(const std::function<double(double)>& f,
     const auto p_id = out.p_id =
         sys.addField(svmp::FE::systems::FieldSpec{.name = "p", .space = out.p_space, .components = 1});
     sys.addOperator("op");
-    sys.attachment<ts::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(p_id);
+    sys.attachment<svmp::FE::systems::EndpointAlgebraicFields>().algebraic_fields.insert(p_id);
 
     const auto u = forms::FormExpr::trialFunction(*out.u_space, "u");
     const auto v = forms::FormExpr::testFunction(*out.u_space, "v");

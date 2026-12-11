@@ -10,7 +10,7 @@
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
-#include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/Systems/StageEndpointMap.h"
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 #include "FE/Assembly/MeshAccess.h"
 #include "Mesh/Core/InterfaceMesh.h"
@@ -92,7 +92,7 @@ std::vector<FlowRows> materialRows(const systems::FESystem& system, FieldId velo
     collectivelyPrepare(comm, "identify material flow history rows", [&] {
         if (!system.isSetup() || velocity == pressure)
             throw std::invalid_argument("planar flow history requires a prepared system and two fields");
-        const auto* endpoints = system.findAttachment<timestepping::GeneralizedAlphaEndpointFields>();
+        const auto* endpoints = system.findAttachment<systems::EndpointAlgebraicFields>();
         if (!endpoints || !endpoints->algebraic_fields.contains(pressure))
             throw std::invalid_argument("planar flow history requires pressure declared as an endpoint field");
         const auto& u = flowCellMap(system, velocity, 2);
@@ -323,7 +323,7 @@ void appendString(Words& words, std::string_view text)
 std::map<FieldId, std::size_t> appendFieldSchema(Words& words, const systems::FESystem& system,
                                                  FieldId velocity, FieldId pressure)
 {
-    const auto* endpoints = system.findAttachment<timestepping::GeneralizedAlphaEndpointFields>();
+    const auto* endpoints = system.findAttachment<systems::EndpointAlgebraicFields>();
     if (!endpoints || !endpoints->algebraic_fields.contains(pressure) || endpoints->algebraic_fields.contains(velocity))
         throw std::invalid_argument("material restart requires differential velocity and endpoint pressure");
     auto ids = system.unknownFieldIdsInDofMapOrder();

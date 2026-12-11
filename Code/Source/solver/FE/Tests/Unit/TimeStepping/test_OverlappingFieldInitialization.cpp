@@ -53,10 +53,10 @@
 #include "Systems/FESystem.h"
 #include "Systems/FieldBinding.h"
 #include "Systems/FormsInstaller.h"
+#include "Systems/StageEndpointMap.h"
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
-#include "TimeStepping/GeneralizedAlpha.h"
 #include "TimeStepping/OverlappingFieldInitialization.h"
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/TimeHistory.h"
@@ -460,7 +460,7 @@ Model buildModel(ElementType type, const BuildOptions& build = {})
         (void)systems::installFormulation(*m.sys, "plain", {m.u, m.z, m.p}, own_rates + spatial, compiledInstall());
     }
     m.sys->addSystemConstraint(std::make_unique<HeldDofs>(m.mesh, m.u, m.p));
-    m.sys->attachment<ts::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(m.p);
+    m.sys->attachment<svmp::FE::systems::EndpointAlgebraicFields>().algebraic_fields.insert(m.p);
     if (build.declare_overlap) {
         ts::declareOverlappingFields(*m.sys, "op", m.u, m.z, compiledInstall());
     }
@@ -1744,7 +1744,7 @@ Model buildNonlinearModel(ElementType type, bool declare, const NonlinearCoeffic
     (void)systems::installFormulation(*m.sys, "op", {m.u, m.z, m.p}, rates + u_rows + z_rows + p_rows,
                                       compiledInstall());
     m.sys->addSystemConstraint(std::make_unique<HeldDofs>(m.mesh, m.u, m.p));
-    m.sys->attachment<ts::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(m.p);
+    m.sys->attachment<svmp::FE::systems::EndpointAlgebraicFields>().algebraic_fields.insert(m.p);
     if (declare) {
         ts::declareOverlappingFields(*m.sys, "op", m.u, m.z, compiledInstall());
     }

@@ -37,7 +37,7 @@
 
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
 #include "FE/TimeStepping/ConstantStepRequirement.h"
-#include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/Systems/StageEndpointMap.h"
 #include "FE/TimeStepping/OverlappingFieldInitialization.h"
 
 #include "FE/Analysis/ConstitutiveLawMetadata.h"
@@ -609,7 +609,7 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     const auto P = fields.unknownSymbols(std::move(preflight.p_spec), "pressure", o.pressure_field_name, "q");
     const auto& [u_id, u, v] = U;
     const auto& [p_id, p, q] = P;
-    system.attachment<FE::timestepping::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(p_id);
+    system.attachment<FE::systems::EndpointAlgebraicFields>().algebraic_fields.insert(p_id);
     const auto body_force = preflight.body_force_spec
         ? fields.prescribedSymbol(std::move(*preflight.body_force_spec),
                                   o.auto_register_body_force_field, "momentum source", o.body_force_field_name)

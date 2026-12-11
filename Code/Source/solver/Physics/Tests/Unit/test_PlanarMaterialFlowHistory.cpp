@@ -18,9 +18,9 @@
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
+#include "FE/Systems/StageEndpointMap.h"
 #include "FE/Systems/TimeIntegrator.h"
 #include "FE/Systems/TransientSystem.h"
-#include "FE/TimeStepping/GeneralizedAlpha.h"
 #include "FE/TimeStepping/TimeLoop.h"
 #include "Mesh/Core/InterfaceMesh.h"
 #include "Mesh/Mesh.h"
@@ -153,7 +153,7 @@ struct Flow {
             multiplier = system.addField({.name = "multiplier",
                 .space = std::make_shared<spaces::GlobalSpace>(), .scope = systems::FieldScope::Global});
         system.addOperator("flow");
-        system.attachment<ts::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(p);
+        system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(p);
         const auto velocity = forms::StateField(u, *vector, "u");
         const auto pressure = forms::StateField(p, *scalar, "p");
         const auto v = forms::TestField(u, *vector, "v");
@@ -738,7 +738,7 @@ TEST(PlanarMaterialFlowHistory, PacketRejectsDamageWrongCutMeshAndFieldSchema)
     EXPECT_THROW((void)restorePlanarMaterialTimeHistory(renamed.system, *factory, renamed.u, renamed.p,
                                                         *same_layout, same_cut, words), std::exception);
     const auto same = flow.restrictTo(cut, comm);
-    flow.system.attachment<ts::GeneralizedAlphaEndpointFields>().algebraic_fields.insert(flow.background);
+    flow.system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(flow.background);
     EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *same, cut, words), std::exception);
 }
 
