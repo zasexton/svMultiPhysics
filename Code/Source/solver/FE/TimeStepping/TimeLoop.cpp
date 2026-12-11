@@ -291,7 +291,7 @@ void initializeBorderedRatesFromPde(systems::FESystem& system,
         }
     }
     const auto ct_sums = systems::collectiveExactSums(
-        ct_rate, systems::CollectiveCommunicator(system.activeMpiCommunicator()));
+        ct_rate, systems::activeCollectiveCommunicator(system));
 
     std::vector<std::size_t> rows;
     for (std::size_t i = 0; i < na; ++i) {

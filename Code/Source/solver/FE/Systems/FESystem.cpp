@@ -6795,11 +6795,7 @@ FESystem::refreshConstraintStateForCurrentRevisions(double time,
         closed_small_cut_aggregation_prolongations_.clear();
         value_failure = std::current_exception();
     }
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(activeMpiCommunicator());
-#else
-    const CollectiveCommunicator comm;
-#endif
+    const auto comm = activeCollectiveCommunicator(*this);
     requireCollectivePhasePreparation(value_failure, comm, "refresh dependent constraint values");
     ++constraint_time_epoch_;
     constraint_revision_snapshot_ = captureConstraintRevisionSnapshot(deps);
@@ -10739,11 +10735,7 @@ void FESystem::restoreMeshCoordinateSnapshot(MeshCoordinateSnapshot snapshot)
                  "FESystem::restoreMeshCoordinateSnapshot: snapshot belongs to another mesh");
     const bool has_geometry = snapshot.coordinates_.has_current || mesh_->has_current_coords() ||
                               !snapshot.fields_.empty() || meshCoordinateTransactionActive();
-#if FE_HAS_MPI
-    const bool restore = collectiveAnyTrue(has_geometry, CollectiveCommunicator(activeMpiCommunicator()));
-#else
-    const bool restore = has_geometry;
-#endif
+    const bool restore = collectiveAnyTrue(has_geometry, activeCollectiveCommunicator(*this));
     if (!restore) {
         return;
     }
@@ -11167,33 +11159,11 @@ void FESystem::runCutIntegrationContextUpdateCallbacks(
         "not reentrant");
     if (mesh_access_ != nullptr &&
         mesh_access_->parallelSize() > 1) {
-        bool collective_communicator_ready = false;
-#if FE_HAS_MPI
-        int mpi_initialized = 0;
-        int mpi_finalized = 0;
-        MPI_Initialized(&mpi_initialized);
-        if (mpi_initialized != 0) {
-            MPI_Finalized(&mpi_finalized);
-        }
-        if (mpi_initialized != 0 &&
-            mpi_finalized == 0) {
-            const auto communicator =
-                use_dof_handler_communicator
-                    ? dof_handler_.mpiComm()
-                    : activeMpiCommunicator();
-            if (communicator != MPI_COMM_NULL) {
-                int communicator_size = 1;
-                MPI_Comm_size(
-                    communicator,
-                    &communicator_size);
-                collective_communicator_ready =
-                    communicator_size > 1;
-            }
-        }
-#else
-        static_cast<void>(
-            use_dof_handler_communicator);
-#endif
+        const bool collective_communicator_ready =
+            (use_dof_handler_communicator
+                 ? activeCollectiveCommunicator(dof_handler_)
+                 : activeCollectiveCommunicator(*this))
+                .isParallel();
         FE_THROW_IF(
             !collective_communicator_ready,
             InvalidStateException,
@@ -12513,11 +12483,7 @@ FEAdaptedStateTransferResult FESystem::onMeshAdapted(
         }
     };
 
-#if FE_HAS_MPI
-    const CollectiveCommunicator transfer_comm(dof_handler_.mpiComm());
-#else
-    const CollectiveCommunicator transfer_comm;
-#endif
+    const auto transfer_comm = activeCollectiveCommunicator(dof_handler_);
     auto prepare_transfer = [&](const FieldRecord& rec,
                                 std::span<const Real> source,
                                 std::vector<Real>& target_values,
@@ -14446,7 +14412,7 @@ void FESystem::resolveCellLocalCondensationToMonolithic(const OperatorTag& op, s
     auto& logged = cell_local_condensation_fallbacks_logged_[op];
     if (logged != reason) {
         logged = reason;
-        if (CollectiveCommunicator(dof_handler_.mpiComm()).rank() == 0) {
+        if (activeCollectiveCommunicator(dof_handler_).rank() == 0) {
             FE_LOG_INFO("FESystem: the cell-local condensation of operator '" + op +
                         "' resolves to the monolithic Newton solve: " + reason);
         }
@@ -14911,31 +14877,13 @@ Real FESystem::evaluateBoundaryFunctional(const std::string& tag,
             "markers are ambiguous when generated-active provenance "
             "exists; use a typed boundary reduction");
     }
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator =
-            activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            int communicator_size = 1;
-            MPI_Comm_size(
-                communicator,
-                &communicator_size);
-            FE_THROW_IF(
-                communicator_size > 1,
-                NotImplementedException,
-                "FESystem::evaluateBoundaryFunctional: "
-                "legacy raw boundary evaluation is serial-only; "
-                "use BoundaryReductionService for distributed "
-                "boundary reductions");
-        }
-    }
-#endif
+    FE_THROW_IF(
+        activeCollectiveCommunicator(*this).isParallel(),
+        NotImplementedException,
+        "FESystem::evaluateBoundaryFunctional: "
+        "legacy raw boundary evaluation is serial-only; "
+        "use BoundaryReductionService for distributed "
+        "boundary reductions");
     return operator_backends_->evaluateBoundaryFunctional(*this, tag, boundary_marker, state);
 }
 
@@ -16076,31 +16024,11 @@ void logRankLocalAssemblyFailure(const FESystem& system,
                                  const OperatorTag& op,
                                  std::string_view reason)
 {
-    static_cast<void>(system);
-    static_cast<void>(op);
-    static_cast<void>(reason);
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
-        return;
-    }
-    const auto communicator = system.activeMpiCommunicator();
-    if (communicator == MPI_COMM_NULL) {
-        return;
-    }
-    int size = 1;
-    MPI_Comm_size(communicator, &size);
-    if (size <= 1) {
+    if (!activeCollectiveCommunicator(system).isParallel()) {
         return;
     }
     FE_LOG_ERROR("FESystem::assemble: diagnostic=rank_local_assembly_failure op='" +
                  std::string(op) + "' reason='" + std::string(reason) + "'");
-#endif
 }
 
 } // namespace
@@ -26373,11 +26301,7 @@ FESystem::AuxiliaryAnalysisSummary FESystem::auxiliaryAnalysisSummary() const
 bool FESystem::updateConstraintDefinitionValues(double time, double dt, bool time_dependent,
                                                std::span<const int> refresh_flags)
 {
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(activeMpiCommunicator());
-#else
-    const CollectiveCommunicator comm;
-#endif
+    const auto comm = activeCollectiveCommunicator(*this);
     bool any = false;
     std::size_t slot = 1; // entry zero records a structural change
     const auto update = [&](const auto& definition, const auto& apply) {
@@ -26469,11 +26393,7 @@ void FESystem::updateConstraints(double time, double dt)
     }
     // A boundary value may exist on just one owner. Agree on failure
     // before any rank enters the following publication or leaves for rollback.
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(activeMpiCommunicator());
-#else
-    const CollectiveCommunicator comm;
-#endif
+    const auto comm = activeCollectiveCommunicator(*this);
     requireCollectivePhasePreparation(value_failure, comm, "refresh time-dependent constraint values");
 
     if (any_updated) {
@@ -26519,11 +26439,7 @@ forms::InterfaceBetween interfaceBetween(const FESystem& system,
         plus_low = std::min(plus_low, plus);
         plus_high = std::max(plus_high, plus);
     }
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(system.activeMpiCommunicator());
-#else
-    const CollectiveCommunicator comm{};
-#endif
+    const auto comm = activeCollectiveCommunicator(system);
     minus_low = collectiveMinDouble(minus_low, comm);
     minus_high = collectiveMaxDouble(minus_high, comm);
     plus_low = collectiveMinDouble(plus_low, comm);

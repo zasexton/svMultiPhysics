@@ -507,16 +507,6 @@ backends::SolverReport solveOrThrow(backends::LinearSolver& linear, const backen
     return report;
 }
 
-systems::CollectiveCommunicator systemCommunicator(const systems::FESystem& system)
-{
-#if FE_HAS_MPI
-    return systems::CollectiveCommunicator(system.activeMpiCommunicator());
-#else
-    (void)system;
-    return systems::CollectiveCommunicator{};
-#endif
-}
-
 /// The locally owned DOFs of a set of rows.
 class OwnedRows {
 public:
@@ -835,7 +825,7 @@ OverlapInitializationReport initializeOverlappingFields(systems::FESystem& syste
     // Constraints at t0.
     const double clock_step = history.dt() > 0.0 ? history.dt() : 1.0;
     system.updateConstraints(options.time, clock_step);
-    const auto comm = systemCommunicator(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
     const Constraints constraints{system.constraints(), systems::collectiveAnyTrue(!system.constraints().empty(), comm)};
     std::vector<GlobalIndex> constrained;
     std::vector<GlobalIndex> dirichlet;

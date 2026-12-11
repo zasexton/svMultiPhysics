@@ -1427,20 +1427,8 @@ void requireGeneratedStateSchedule(
   }
   (void)systems::agreeOnLocalPhase(system, failure, /*local_available=*/true,
                                    "generated_state_declarations", "GeneratedState");
-  std::uint64_t minimum = fingerprint;
-  std::uint64_t maximum = fingerprint;
-#if FE_HAS_MPI
-  int mpi_initialized = 0;
-  int mpi_finalized = 0;
-  MPI_Initialized(&mpi_initialized);
-  if (mpi_initialized != 0) {
-    MPI_Finalized(&mpi_finalized);
-  }
-  if (mpi_initialized != 0 && mpi_finalized == 0 && system.activeMpiCommunicator() != MPI_COMM_NULL) {
-    std::tie(minimum, maximum) = systems::collectiveMinMaxUint64(
-        fingerprint, systems::CollectiveCommunicator(system.activeMpiCommunicator()));
-  }
-#endif
+  const auto [minimum, maximum] =
+      systems::collectiveMinMaxUint64(fingerprint, systems::activeCollectiveCommunicator(system));
   if (minimum != maximum) {
     throw std::runtime_error(std::string("GeneratedState: the generated-state schedule of the ") +
                              generatedStatePurposeName(inputs.purpose) +

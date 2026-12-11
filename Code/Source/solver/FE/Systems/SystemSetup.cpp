@@ -2741,11 +2741,7 @@ void validateGlobalFieldAssembly(const assembly::AssemblyOptions& options,
 
 void FESystem::validateGlobalMultiplierConstraints() const
 {
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(dof_handler_.mpiComm());
-#else
-    const CollectiveCommunicator comm;
-#endif
+    const auto comm = activeCollectiveCommunicator(dof_handler_);
     std::vector<std::pair<GlobalIndex, GlobalIndex>> global_ranges;
     for (const auto& rec : field_registry_.records()) {
         if (!isGlobalUnknown(rec)) {
@@ -2850,11 +2846,7 @@ void FESystem::refuseGaugeTypeMultipliersUnderBorderedLowering() const
 
 void FESystem::validateTraceMultiplierRows() const
 {
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(dof_handler_.mpiComm());
-#else
-    const CollectiveCommunicator comm;
-#endif
+    const auto comm = activeCollectiveCommunicator(dof_handler_);
     for (const auto& def : system_constraint_defs_) {
         const auto* restriction = dynamic_cast<const constraints::SupportRestrictionConstraint*>(def.get());
         if (restriction == nullptr) {
@@ -2975,11 +2967,7 @@ bool FESystem::rebindCutFieldLayout()
                 "FESystem::rebindCutFieldLayout requires an initial setup");
     const auto* maps = cut_integration_context_ ? cut_integration_context_->fieldDofMaps().get() : nullptr;
     const bool rebuild = !is_setup_ || !assembly::CutFieldDofMaps::sameFieldLayout(setup_cut_field_maps_.get(), maps);
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(activeMpiCommunicator());
-#else
-    const CollectiveCommunicator comm;
-#endif
+    const auto comm = activeCollectiveCommunicator(*this);
     if (!collectiveAnyTrue(rebuild, comm))
         return false;
     setup(last_setup_options_, last_setup_inputs_);
@@ -4053,7 +4041,7 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
         // orders a product space by component regardless of its global IDs.
         std::map<FieldId, std::vector<std::vector<GlobalIndex>>> rigid_dofs;
 #if FE_HAS_MPI
-        const CollectiveCommunicator gauge_comm(dof_handler_.mpiComm());
+        const auto gauge_comm = activeCollectiveCommunicator(dof_handler_);
         auto reduce_gauge_data = [&](auto& data, MPI_Datatype type, MPI_Op operation) {
             for (std::size_t first = 0; gauge_comm.isParallel() && first < data.size();) {
                 const int count = static_cast<int>(std::min<std::size_t>(data.size() - first,
@@ -9130,7 +9118,7 @@ void FESystem::buildCellLocalCondensations_()
 
         // The checks below read rank-local data: each is refused on every rank
         // when it fails on any (no rank is left alone in a later collective).
-        const CollectiveCommunicator collective(dof_handler_.mpiComm());
+        const auto collective = activeCollectiveCommunicator(dof_handler_);
         auto any_rank = [collective](bool local) { return collectiveAnyTrue(local, collective); };
         const auto refuseOnEveryRank = [&](const std::string& local_failure) {
             if (any_rank(!local_failure.empty())) {

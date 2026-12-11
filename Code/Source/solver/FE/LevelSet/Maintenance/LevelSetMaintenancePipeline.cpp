@@ -57,18 +57,6 @@ namespace {
 // same order as before the move.
 using svmp::FE::systems::requireCollectivePhasePreparation;
 
-svmp::FE::systems::CollectiveCommunicator activeFESystemCommunicator(
-    const svmp::FE::systems::FESystem& system)
-{
-#if FE_HAS_MPI
-  return svmp::FE::systems::CollectiveCommunicator(
-      system.activeMpiCommunicator());
-#else
-  (void)system;
-  return {};
-#endif
-}
-
 bool globalAnyBool(
     bool local, const svmp::FE::systems::CollectiveCommunicator& comm)
 {
@@ -285,7 +273,7 @@ std::vector<std::size_t> rootlessFeatureCoefficients(
   } catch (...) {
     failure = std::current_exception();
   }
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   requireCollectivePhasePreparation(failure, comm, "rootless_feature_coefficients");
   return systems::collectiveIndexUnion(std::move(local), level_set.size(), comm, "rootless feature coefficients");
 }
@@ -322,7 +310,7 @@ LevelSetKinematicReconciliationResult solveKinematicCandidate(
   } catch (...) {
     preparation_failure = std::current_exception();
   }
-  requireCollectivePhasePreparation(preparation_failure, activeFESystemCommunicator(system),
+  requireCollectivePhasePreparation(preparation_failure, systems::activeCollectiveCommunicator(system),
                                     "kinematic_candidate_inputs");
   // Under exact transport a node whose whole patch lies in one phase cannot
   // cross the isovalue. A Galerkin step can make it cross and create a
@@ -891,7 +879,7 @@ void publishMaintainedLevelSetChanges(
   // increments and the rate.  A redistanced field changes representation,
   // phi -> psi(phi): its increments and its rate are scaled by psi'(phi), so
   // the next stage continues the same motion in the new representation.
-  const auto comm = activeFESystemCommunicator(*host.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*host.fe_system);
   std::optional<StagedPostacceptMaintenanceHistoryPublication>
       staged_history_publication;
   std::size_t synchronized_dofs = 0u;
@@ -1089,7 +1077,7 @@ bool applyLevelSetMaintenance(
   std::vector<svmp::FE::LogRecord> staged_commit_logs;
   std::map<svmp::FE::FieldId, std::vector<svmp::FE::Real>> representation_slopes;
   bool changed = false;
-  const auto comm = activeFESystemCommunicator(*host.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*host.fe_system);
   auto fe_solution = gatherFeOrderedSolution(history.u(), comm);
   const auto accepted_solution_before_maintenance = fe_solution;
   std::set<svmp::FE::FieldId> modified_level_set_fields;
@@ -1122,7 +1110,7 @@ bool applyLevelSetMaintenance(
         host.fe_system->findFieldByName(request.configuration->transport.level_set.field_name);
     if (globalMinDouble(
             field != svmp::FE::INVALID_FIELD_ID ? 1.0 : 0.0,
-            activeFESystemCommunicator(*host.fe_system)) != 1.0) {
+            systems::activeCollectiveCommunicator(*host.fe_system)) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Level-set maintenance could not find field '" +
           request.configuration->transport.level_set.field_name + "'.");

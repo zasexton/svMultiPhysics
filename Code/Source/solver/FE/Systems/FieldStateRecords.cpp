@@ -279,19 +279,6 @@ Record getRecord(ByteReader& r, std::size_t n_levels)
 // Collectives
 // ---------------------------------------------------------------------------
 
-CollectiveCommunicator systemCommunicator(const FESystem& system)
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized) {
-        return CollectiveCommunicator(system.activeMpiCommunicator());
-    }
-#endif
-    (void)system;
-    return CollectiveCommunicator();
-}
-
 /// The message of an exception without the location wrapper of FEException.
 std::string plainMessage(const std::exception& e)
 {
@@ -1383,7 +1370,7 @@ void writeFieldStateRecords(const FESystem& system,
                             std::span<const FieldStateLevel> levels,
                             std::span<const std::pair<std::string, std::string>> metadata)
 {
-    const auto comm = systemCommunicator(system);
+    const auto comm = activeCollectiveCommunicator(system);
     std::string error;
     std::vector<const backends::GenericVector*> vectors;
     std::vector<std::string> names;
@@ -1410,7 +1397,7 @@ void writeFieldStateRecords(const FESystem& system,
                             std::span<const FieldStateValues> levels,
                             std::span<const std::pair<std::string, std::string>> metadata)
 {
-    const auto comm = systemCommunicator(system);
+    const auto comm = activeCollectiveCommunicator(system);
     std::vector<std::string> names;
     std::vector<std::vector<double>> values;
     for (const auto& level : levels) {
@@ -1427,7 +1414,7 @@ void writeFieldStateRecords(const FESystem& system,
 
 FieldStateManifest readFieldStateManifest(const FESystem& system, const std::filesystem::path& directory)
 {
-    const auto comm = systemCommunicator(system);
+    const auto comm = activeCollectiveCommunicator(system);
     FieldStateManifest m;
     std::string error;
     try {
@@ -1942,7 +1929,7 @@ void readFieldStateRecords(const FESystem& system,
                            const FieldStateManifest& manifest,
                            std::span<const FieldStateTarget> targets)
 {
-    const auto comm = systemCommunicator(system);
+    const auto comm = activeCollectiveCommunicator(system);
     std::string error;
     std::vector<const backends::GenericVector*> vectors;
     std::vector<std::string> names;
@@ -1971,7 +1958,7 @@ void readFieldStateRecords(const FESystem& system,
                            std::span<const GlobalIndex> owned_rows,
                            std::span<const FieldStateOutput> outputs)
 {
-    const auto comm = systemCommunicator(system);
+    const auto comm = activeCollectiveCommunicator(system);
     std::string error;
     std::vector<std::string> names;
     for (const auto& o : outputs) {

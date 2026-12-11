@@ -30,18 +30,6 @@ namespace {
 
 // The moved bodies keep the names of the callers' communicator helpers; each
 // forwards to the FE/Systems collective that those helpers call.
-svmp::FE::systems::CollectiveCommunicator activeFESystemCommunicator(
-    const svmp::FE::systems::FESystem& system)
-{
-#if FE_HAS_MPI
-  return svmp::FE::systems::CollectiveCommunicator(
-      system.activeMpiCommunicator());
-#else
-  (void)system;
-  return {};
-#endif
-}
-
 double globalMinDouble(
     double local, const svmp::FE::systems::CollectiveCommunicator& comm)
 {
@@ -171,7 +159,7 @@ resolveLevelSetWallContactConstraints(
     std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
         accepted_stage_constraints)
 {
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   const auto [minimum_input_signature, maximum_input_signature] =
       globalMinMaxUint64(wallAwareInputSignature(input), comm);
   if (minimum_input_signature != maximum_input_signature) {

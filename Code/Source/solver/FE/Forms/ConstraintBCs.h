@@ -166,10 +166,7 @@ struct BoundaryPointDofsWithCoords {
 inline std::array<BoundaryPointDofsWithCoords, 2> gatherPeriodicBoundaries(
     const systems::FESystem& system, FieldId field, const std::array<int, 2>& markers)
 {
-    systems::CollectiveCommunicator comm;
-#if FE_HAS_MPI
-    comm = systems::CollectiveCommunicator(system.activeMpiCommunicator());
-#endif
+    const auto comm = systems::activeCollectiveCommunicator(system);
     std::vector<std::uint64_t> local;
     std::size_t components = 0;
     std::exception_ptr failure;

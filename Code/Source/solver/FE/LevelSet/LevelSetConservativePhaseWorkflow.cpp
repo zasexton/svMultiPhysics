@@ -69,18 +69,6 @@ namespace {
 using svmp::FE::systems::requireCollectivePhasePreparation;
 using svmp::FE::systems::scatterFeOrderedSolution;
 
-svmp::FE::systems::CollectiveCommunicator activeFESystemCommunicator(
-    const svmp::FE::systems::FESystem& system)
-{
-#if FE_HAS_MPI
-  return svmp::FE::systems::CollectiveCommunicator(
-      system.activeMpiCommunicator());
-#else
-  (void)system;
-  return {};
-#endif
-}
-
 bool globalAnyBool(
     bool local, const svmp::FE::systems::CollectiveCommunicator& comm)
 {
@@ -194,7 +182,7 @@ requireCurrentConservativePhaseGraph(
            graph.nodes == static_cast<std::size_t>(dofs.getNumDofs());
   };
   const bool local_graph_is_current = graph_is_current();
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   const bool graph_rebuild_required =
       globalAnyBool(!local_graph_is_current, comm);
   if (graph_rebuild_required) {
@@ -283,7 +271,7 @@ void zeroConservativePhaseRateSlice(
     svmp::FE::backends::GenericVector& rate)
 {
   auto values = gatherFeOrderedSolution(
-      rate, activeFESystemCommunicator(system));
+      rate, systems::activeCollectiveCommunicator(system));
   const auto offset = static_cast<std::size_t>(
       system.fieldDofOffset(phase_field));
   const auto count = static_cast<std::size_t>(
@@ -309,7 +297,7 @@ void initializeConservativePhaseStates(
   }
   auto& system = *host.fe_system;
   auto& history = *host.time_history;
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   for (auto& request : requests) {
     if (!request.configuration->transport.conservative_phase.enabled ||
         request.runtime.conservative_phase_initialized) {
@@ -433,7 +421,7 @@ bool integrateHigherOrderPhaseVelocity(
     std::span<const WeightedVelocityField> fields,
     std::vector<std::array<Real, 3>>& nodal_velocity, std::vector<Real>* integrated_couplings)
 {
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   const auto& mesh = system.meshAccess();
   int order = 0;
   std::vector<std::uint64_t> source_words;
@@ -632,7 +620,7 @@ samplePhaseEndpointVelocity(
     if (host.fe_system) {
       requireCollectivePhasePreparation(
           local_preparation_failure,
-          activeFESystemCommunicator(*host.fe_system),
+          systems::activeCollectiveCommunicator(*host.fe_system),
           "conservative_phase_constant_velocity");
     } else if (local_preparation_failure) {
       std::rethrow_exception(local_preparation_failure);
@@ -643,7 +631,7 @@ samplePhaseEndpointVelocity(
     throw std::runtime_error("Conservative phase velocity sampling requires an FE system.");
   }
   auto& system = *host.fe_system;
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   std::exception_ptr local_preparation_failure;
   try {
     phase_field = system.findFieldByName(
@@ -803,7 +791,7 @@ conservativePhaseNodeCoordinates(
 {
   const svmp::FE::dofs::EntityDofMap* entity_map = nullptr;
   const auto& mesh = system.meshAccess();
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   std::vector<svmp::FE::Real> accumulated;
   std::exception_ptr local_coordinate_preparation_failure;
   try {
@@ -912,7 +900,7 @@ std::vector<std::uint8_t> conservativePhaseContactProtectedNodes(
     std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
         constraints)
 {
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   std::vector<std::uint8_t> protected_nodes;
   std::exception_ptr local_mask_storage_failure;
   try {
@@ -2351,7 +2339,7 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
   }
 
   auto& system = *host.fe_system;
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   requireConservativePhaseFixedGraphBindingsCurrent(
       system,
       requests,

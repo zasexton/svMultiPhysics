@@ -105,18 +105,6 @@ bool parseBoolEnv(const char* name, bool default_value)
 
 using svmp::FE::systems::requireCollectivePhasePreparation;
 
-svmp::FE::systems::CollectiveCommunicator activeFESystemCommunicator(
-    const svmp::FE::systems::FESystem& system)
-{
-#if FE_HAS_MPI
-  return svmp::FE::systems::CollectiveCommunicator(
-      system.activeMpiCommunicator());
-#else
-  (void)system;
-  return {};
-#endif
-}
-
 double globalSumDouble(
     double local, const svmp::FE::systems::CollectiveCommunicator& comm)
 {
@@ -827,7 +815,7 @@ std::uint64_t requireActiveCutRequestConsensus(
     throw std::runtime_error(
         "Active-cut request count exceeds the collective contract range.");
   }
-  const auto comm = activeFESystemCommunicator(system);
+  const auto comm = systems::activeCollectiveCommunicator(system);
   const auto local_count = static_cast<std::uint64_t>(requests.size());
   const auto local_policy_fingerprint =
       activeCutVolumeRequestPolicyKey(requests);
@@ -1534,7 +1522,7 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolution(
     return report;
   }
 
-  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim.fe_system);
   std::size_t synchronized_level_set_fields{0u};
   std::shared_ptr<svmp::FE::assembly::CutIntegrationContext> context;
   std::vector<ActiveCutTopologySnapshotBinding> topology_bindings;
@@ -3295,7 +3283,7 @@ void retainInstalledActiveCutContextForReinstall(
       !cache.evaluated_state_source_revisions.empty() &&
       cache.topology_key.has_value() && *cache.topology_key != 0u;
   if (globalAnyBool(!local_retainable,
-                    activeFESystemCommunicator(*sim.fe_system))) {
+                    systems::activeCollectiveCommunicator(*sim.fe_system))) {
     return;
   }
   ActiveCutContextRefreshCache::RetainedContext retained;
@@ -3331,7 +3319,7 @@ reinstallActiveCutContextCandidate(
   if (!sim.fe_system || requests.empty()) {
     return std::nullopt;
   }
-  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim.fe_system);
   const bool local_available =
       cache.reinstall_window_open &&
       cache.reinstall_candidate.has_value() &&
@@ -3480,7 +3468,7 @@ resyncInstalledActiveCutContext(
   if (!sim.fe_system || requests.empty()) {
     return std::nullopt;
   }
-  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim.fe_system);
   auto context = cache.last_context.lock();
   bool local_resyncable = false;
   if (context_matches_cache && signature.has_value() &&
@@ -3581,7 +3569,7 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextFromSolutionCach
   if (requests.empty()) {
     return skipped_report;
   }
-  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim.fe_system);
   const auto signature =
       activeCutContextRefreshSignature(sim, requests, fe_solution);
   const bool disable_refresh_cache =
@@ -3693,7 +3681,7 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextCachedFromVector
   if (requests.empty()) {
     return skipped_report;
   }
-  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim.fe_system);
   std::optional<ActiveCutContextRefreshSignature> vector_signature;
   std::exception_ptr local_vector_signature_failure;
   try {
@@ -3908,7 +3896,7 @@ ActiveCutContextRefreshReport refreshActiveCutIntegrationContextCached(
         solution_source);
   }
   const auto fe_solution = gatherFeOrderedSolution(
-      state, activeFESystemCommunicator(*sim.fe_system));
+      state, systems::activeCollectiveCommunicator(*sim.fe_system));
   return refreshActiveCutIntegrationContextFromSolutionCached(
       sim,
       active_cut_requests,
@@ -4011,7 +3999,7 @@ reinstallRetainedActiveCutContextForRestoredState(
   if (requests.empty()) {
     return std::nullopt;
   }
-  const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim.fe_system);
   const bool local_available =
       cache.retained_restore_context.has_value() &&
       cache.retained_restore_context->context != nullptr &&
@@ -4237,7 +4225,7 @@ LevelSetGeometryTransaction::LevelSetGeometryTransaction(
     throw std::runtime_error(
         "[svMultiPhysics::Application] Level-set maintenance geometry transaction requires an FE system.");
   }
-  const auto comm = activeFESystemCommunicator(*sim_.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim_.fe_system);
   std::exception_ptr local_checkpoint_failure;
   try {
     refresh_cache_backup_ = refresh_cache;
@@ -4413,7 +4401,7 @@ LevelSetGeometryTransaction::currentCandidateProducerLinkage(
     std::span<const svmp::FE::Real> candidate,
     const ActiveCutContextRefreshReport& refresh_report) const
 {
-  const auto comm = activeFESystemCommunicator(*sim_.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*sim_.fe_system);
   const auto unavailable = [](const char* diagnostic) {
     return CurrentCandidateProducerLinkageResult{
         .success = false,
@@ -4653,7 +4641,7 @@ void LevelSetGeometryService::setMaterialSource(const std::string& domain_id,
 {
   if (!host_.fe_system)
     throw std::invalid_argument("carried material requires a registered FE system");
-  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*host_.fe_system);
   std::shared_ptr<const interfaces::PlanarMaterialCut>* slot = nullptr;
   std::array<std::uint64_t, 3> selection{};
   std::exception_ptr failure;
@@ -4711,7 +4699,7 @@ LevelSetGeometryService::captureMaterialSource(const std::string& domain_id) con
 {
   if (!host_.fe_system)
     throw std::invalid_argument("capturing material requires a registered FE system");
-  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*host_.fe_system);
   const auto& mesh = host_.fe_system->meshAccess();
   const auto source = lifecycle_.materialSource(domain_id);
   const interfaces::LevelSetInterfaceDomain* installed = nullptr;
@@ -4759,7 +4747,7 @@ std::shared_ptr<const interfaces::PlanarMaterialCut> LevelSetGeometryService::st
 {
   if (!host_.fe_system)
     throw std::invalid_argument("staging material requires a registered FE system");
-  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*host_.fe_system);
   const auto& mesh = host_.fe_system->meshAccess();
   std::vector<interfaces::PlanarMaterialTriangle> moved;
   std::exception_ptr failure;
@@ -4777,7 +4765,7 @@ std::shared_ptr<const interfaces::PlanarMaterialCut> LevelSetGeometryService::st
 {
   if (!host_.fe_system)
     throw std::invalid_argument("staging material requires a registered FE system");
-  const auto comm = activeFESystemCommunicator(*host_.fe_system);
+  const auto comm = systems::activeCollectiveCommunicator(*host_.fe_system);
   const auto& mesh = host_.fe_system->meshAccess();
   interfaces::CutInterfaceDomainRequest request;
   std::exception_ptr failure;

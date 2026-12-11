@@ -12,6 +12,7 @@
 #include "Constraints/AffineConstraints.h"
 #include "Core/Logger.h"
 #include "Core/WordDigest.h"
+#include "Dofs/DofHandler.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemState.h"
@@ -376,26 +377,9 @@ bool agreeOnLocalPhase(
     std::string_view phase,
     std::string_view owner)
 {
-#if FE_HAS_MPI
-  int mpi_initialized = 0;
-  int mpi_finalized = 0;
-  MPI_Initialized(&mpi_initialized);
-  if (mpi_initialized != 0) {
-    MPI_Finalized(&mpi_finalized);
-  }
-  if (mpi_initialized != 0 && mpi_finalized == 0) {
-    const auto communicator = system.activeMpiCommunicator();
-    if (communicator != MPI_COMM_NULL) {
-      return agreeOnLocalPhase(
-          local_failure, local_available,
-          CollectiveCommunicator(communicator), phase, owner);
-    }
-  }
-#else
-  (void)system;
-#endif
   return agreeOnLocalPhase(
-      local_failure, local_available, CollectiveCommunicator{}, phase, owner);
+      local_failure, local_available, activeCollectiveCommunicator(system),
+      phase, owner);
 }
 
 #if FE_HAS_MPI
@@ -1080,6 +1064,52 @@ std::uint64_t collectiveConstraintSemanticsKey(
     key.append(word);
   }
   return key.nonzeroValue();
+}
+
+namespace {
+
+/// @p select()'s communicator when MPI is initialized and not finalized and
+/// it is not null; a single rank otherwise.
+template <class Select>
+CollectiveCommunicator activeCommunicatorOf([[maybe_unused]] Select&& select)
+{
+#if FE_HAS_MPI
+  int initialized = 0;
+  int finalized = 0;
+  MPI_Initialized(&initialized);
+  if (initialized != 0) {
+    MPI_Finalized(&finalized);
+  }
+  if (initialized != 0 && finalized == 0) {
+    const MPI_Comm communicator = select();
+    if (communicator != MPI_COMM_NULL) {
+      return CollectiveCommunicator(communicator);
+    }
+  }
+#endif
+  return {};
+}
+
+} // namespace
+
+CollectiveCommunicator activeCollectiveCommunicator(const FESystem& system)
+{
+#if FE_HAS_MPI
+  return activeCommunicatorOf([&system] { return system.activeMpiCommunicator(); });
+#else
+  (void)system;
+  return {};
+#endif
+}
+
+CollectiveCommunicator activeCollectiveCommunicator(const dofs::DofHandler& dofs)
+{
+#if FE_HAS_MPI
+  return activeCommunicatorOf([&dofs] { return dofs.mpiComm(); });
+#else
+  (void)dofs;
+  return {};
+#endif
 }
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH

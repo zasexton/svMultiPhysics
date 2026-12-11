@@ -709,11 +709,7 @@ std::vector<int> regionsWithFreeNormalFlux(
     const FESystem& system, FieldId field,
     const AffineConstraints& test_constraints, std::span<const int> cell_regions)
 {
-#if FE_HAS_MPI
-    const systems::CollectiveCommunicator comm(system.dofHandler().mpiComm());
-#else
-    const systems::CollectiveCommunicator comm;
-#endif
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
     // For a constant scalar multiplier the divergence row is the boundary
     // functional l. Its coefficient on an independent test DOF is (P^T l)_i.
     struct Coefficient { Real value{}, scale{}; };

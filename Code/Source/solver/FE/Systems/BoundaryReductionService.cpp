@@ -1512,12 +1512,7 @@ Real BoundaryReductionService::evaluateFunctionalEntryPreflighted(
                  ? std::string(" on at least one rank")
                  : std::string(": ") + local_result.error_message));
     if (exact_faces.has_value()) {
-#if FE_HAS_MPI
-        const auto comm = mpi_initialized ? CollectiveCommunicator(system_.dofHandler().mpiComm())
-                                          : CollectiveCommunicator();
-#else
-        const CollectiveCommunicator comm;
-#endif
+        const auto comm = activeCollectiveCommunicator(system_.dofHandler());
         raw = static_cast<Real>(collectiveExactSum(exact_faces->sum(), comm));
     }
 #if FE_HAS_MPI

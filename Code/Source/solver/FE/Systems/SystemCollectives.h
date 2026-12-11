@@ -43,6 +43,10 @@ namespace backends {
 class GenericVector;
 } // namespace backends
 
+namespace dofs {
+class DofHandler;
+} // namespace dofs
+
 namespace interfaces {
 struct LevelSetGeometryOwnershipCollective;
 } // namespace interfaces
@@ -230,8 +234,7 @@ void logRankLocalPhaseFailure(
     std::string_view owner);
 
 /**
- * @brief agreeOnLocalPhase on the system's active communicator, when MPI is
- * initialized and not finalized (otherwise on a single rank).
+ * @brief agreeOnLocalPhase on activeCollectiveCommunicator(system).
  */
 [[nodiscard]] bool agreeOnLocalPhase(
     const FESystem& system,
@@ -343,17 +346,28 @@ void scatterFeOrderedSolution(
 /**
  * @brief Communicator-wide key of the system's constraint semantics.
  *
- * FNV-1a-style 64-bit mixing (with the driver's cut-context constants) of
- * the rank count and every rank's constraint semantic fingerprint, in rank
- * order; never zero.
+ * The word digest (whole words from the short basis) of the rank count and
+ * every rank's constraint semantic fingerprint, in rank order; never zero.
  */
 [[nodiscard]] std::uint64_t collectiveConstraintSemanticsKey(
     const FESystem& system,
     const CollectiveCommunicator& comm);
 
+/**
+ * @brief The communicator to run collectives on now: the system's active
+ * MPI communicator (FESystem::activeMpiCommunicator) when MPI is
+ * initialized, not finalized and the communicator is not null; otherwise a
+ * single rank.
+ */
+[[nodiscard]] CollectiveCommunicator activeCollectiveCommunicator(const FESystem& system);
+
+/// The same selection on the DOF handler's communicator (DofHandler::mpiComm).
+[[nodiscard]] CollectiveCommunicator activeCollectiveCommunicator(const dofs::DofHandler& dofs);
+
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 /// The active communicator of @p system (FESystem::activeMpiCommunicator)
-/// as a Mesh communicator; MeshComm::self() without MPI.
+/// as a Mesh communicator; MeshComm::self() without MPI.  The same source as
+/// activeCollectiveCommunicator(system), for callers that hold a MeshComm.
 [[nodiscard]] svmp::MeshComm activeMeshCommunicator(const FESystem& system);
 #endif
 

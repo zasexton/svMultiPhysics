@@ -2595,12 +2595,7 @@ ConstraintRangeProbeEvidence ConstraintRangeCertificate::probeEvidence(
     FieldId distinct_field) const
 {
     using Defect = ConstraintRangeProbeEvidence::Defect;
-#if FE_HAS_MPI
-    const systems::CollectiveCommunicator comm(system.activeMpiCommunicator());
-#else
-    (void)system;
-    const systems::CollectiveCommunicator comm{};
-#endif
+    const auto comm = systems::activeCollectiveCommunicator(system);
     const auto any_rank = [&](bool local) { return systems::collectiveAnyTrue(local, comm); };
     const auto identical = [&](double local) {
         return systems::collectiveMinDouble(local, comm) ==

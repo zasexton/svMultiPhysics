@@ -31,26 +31,6 @@ using interfaces::CutInterfaceDomainRequest;
 using interfaces::LevelSetCellCutInput;
 using interfaces::LevelSetInterfaceSource;
 
-[[nodiscard]] systems::CollectiveCommunicator collectiveContext(
-    const dofs::DofHandler& dof_handler)
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0 &&
-        dof_handler.mpiComm() != MPI_COMM_NULL) {
-        return systems::CollectiveCommunicator(dof_handler.mpiComm());
-    }
-#else
-    (void)dof_handler;
-#endif
-    return {};
-}
-
 #if FE_HAS_MPI
 [[nodiscard]] MPI_Datatype mpiRealType() noexcept
 {
@@ -550,7 +530,7 @@ void populateGeneratedVolumeDiagnostics(
 {
     LevelSetVolumeResult result;
     const auto& field_dofs = system.fieldDofHandler(level_set_field);
-    const auto collective = collectiveContext(field_dofs);
+    const auto collective = systems::activeCollectiveCommunicator(field_dofs);
     const auto n_field_dofs = static_cast<std::size_t>(field_dofs.getNumDofs());
     const auto offset = static_cast<std::size_t>(system.fieldDofOffset(level_set_field));
     if (offset + n_field_dofs > solution.size()) {
@@ -690,7 +670,7 @@ LevelSetVolumeResult computeLevelSetCutCellVolume(
         throw std::invalid_argument(
             "level-set volume calculation requires field and mesh vertex counts to match");
     }
-    const auto collective = collectiveContext(level_set_dofs);
+    const auto collective = systems::activeCollectiveCommunicator(level_set_dofs);
 
     CutInterfaceDomainRequest request{};
     request.source = LevelSetInterfaceSource::fromField(FieldId{0});

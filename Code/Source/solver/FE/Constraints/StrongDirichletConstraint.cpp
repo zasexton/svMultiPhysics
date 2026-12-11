@@ -83,11 +83,7 @@ void prepareTrace(const FESystem& system, bool distributed_interpolation, std::s
     }
     std::exception_ptr failure;
     try { operation(); } catch (...) { failure = std::current_exception(); }
-#if FE_HAS_MPI
-    const systems::CollectiveCommunicator comm(system.dofHandler().mpiComm());
-#else
-    const systems::CollectiveCommunicator comm;
-#endif
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
     systems::requireCollectivePhasePreparation(failure, comm, phase);
 }
 

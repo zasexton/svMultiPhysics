@@ -98,16 +98,6 @@ void collectGlobalDataFields(const FormExprNode& node, std::vector<FieldId>& out
     }
 }
 
-[[nodiscard]] CollectiveCommunicator systemCommunicator(const FESystem& system)
-{
-#if FE_HAS_MPI
-    return CollectiveCommunicator(system.activeMpiCommunicator());
-#else
-    (void)system;
-    return CollectiveCommunicator{};
-#endif
-}
-
 /// The value of the monolithic DOF @p dof in @p state (a bordered global DOF from the system).
 [[nodiscard]] Real stateValue(const FESystem& system, const SystemStateView& state, GlobalIndex dof)
 {
@@ -571,7 +561,7 @@ assembly::AssemblyResult GlobalRowKernel::assemble(const FESystem& system,
                                                    assembly::GlobalSystemView* vector_out)
 {
     assembly::AssemblyResult result;
-    const auto comm = systemCommunicator(system);
+    const auto comm = activeCollectiveCommunicator(system);
     const auto row = system.fieldDofOffset(test_field_);
     // The lowest rank owns a global field's DOFs (its own handler says so
     // under either lowering).
