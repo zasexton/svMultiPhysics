@@ -28,6 +28,7 @@
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
+#include "FE/Systems/AcceptedStageRecords.h"
 #include "FE/Systems/FESystemHandle.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/FunctionalFormEvaluator.h"
@@ -60,6 +61,7 @@ using namespace svmp::FE::level_set;
 
 
 using svmp::FE::systems::FESystemHandle;
+using svmp::FE::systems::acceptedGroupCount;
 using svmp::FE::systems::activeMeshCommunicator;
 using svmp::FE::systems::collectiveFieldRevision;
 using svmp::FE::systems::collectiveMaxDouble;
@@ -2277,8 +2279,8 @@ recordAcceptedFunctionals(
 
   if (!existing_history.empty()) {
     bool local_latest_group_valid =
-        existing_history.size() >= declarations.size() &&
-        existing_history.size() % declarations.size() == 0u;
+        acceptedGroupCount(existing_history.size(), declarations.size())
+            .value_or(0u) != 0u;
     std::size_t previous_group_begin = 0u;
     if (local_latest_group_valid) {
       previous_group_begin =

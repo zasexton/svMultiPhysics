@@ -12,6 +12,7 @@
 #include "FE/Core/RankLog.h"
 #include "FE/LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
+#include "FE/Systems/AcceptedStageRecords.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/SystemState.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
@@ -39,6 +40,7 @@ using svmp::FE::LogRecord;
 using svmp::FE::logRecord;
 
 using svmp::FE::rank_log::oopCout;
+using svmp::FE::systems::acceptedGroupCount;
 using svmp::FE::systems::captureFeOrderedVectorCollectively;
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageMeshRevisionMatches;
 using svmp::FE::systems::collectiveAnyTrue;
@@ -1227,9 +1229,8 @@ void EnergyParticipant::publishAcceptedEnergy(
     const auto declaration_count =
         free_surface_declarations.size();
     const bool functional_history_aligned =
-        declaration_count != 0u &&
-        functional_history.size() % declaration_count == 0u &&
-        functional_history.size() / declaration_count >= 2u;
+        acceptedGroupCount(functional_history.size(), declaration_count)
+            .value_or(0u) >= 2u;
     if (!functional_history_aligned) {
       complete_energy_build.missing_requirements.push_back(
           "two_complete_accepted_functional_endpoints");
@@ -1471,9 +1472,9 @@ void EnergyParticipant::recordRejectedAttempt(
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).acceptedFunctionalHistory();
     const auto declaration_count =
         free_surface_declarations.size();
-    if (h.stepIndex() < 0 || declaration_count == 0u ||
-        functional_history.size() < declaration_count ||
-        functional_history.size() % declaration_count != 0u) {
+    if (h.stepIndex() < 0 ||
+        acceptedGroupCount(functional_history.size(), declaration_count)
+                .value_or(0u) == 0u) {
       throw std::logic_error(
           "[svMultiPhysics::Application] A rejected free-surface energy attempt requires one complete accepted functional endpoint.");
     }

@@ -791,7 +791,7 @@ void FunctionalRecords::declareFunctional(
     FreeSurfaceDiscreteFunctionalDeclaration declaration)
 {
     FE_THROW_IF(
-        !functional_history_.empty(),
+        !functionals_.declarationsOpen(),
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceDiscreteFunctional: declarations "
         "cannot change after accepted history has begun");
@@ -2284,18 +2284,11 @@ void FunctionalRecords::recordAcceptedFunctionals(
             "kinematics without a previous accepted stage");
     }
     if (!functional_history_.empty()) {
-        FE_THROW_IF(
-            functional_history_.size() <
-                    declaration_count ||
-                functional_history_.size() %
-                        declaration_count !=
-                    0u,
-            InvalidArgumentException,
+        const auto history_begin = latestAcceptedGroupBegin(
+            functional_history_.size(),
+            declaration_count,
             "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
             "accepted history is not a complete declaration-aligned group");
-        const auto history_begin =
-            functional_history_.size() -
-            declaration_count;
         const auto& latest =
             functional_history_[history_begin];
         for (std::size_t i = 0u; i < declaration_count; ++i) {
@@ -2318,13 +2311,19 @@ void FunctionalRecords::recordAcceptedFunctionals(
                 "latest accepted history rows do not share one provenance "
                 "and declaration ordering");
         }
-        FE_THROW_IF(
-            accepted_step < latest.accepted_step ||
-                accepted_time < latest.accepted_time,
-            InvalidArgumentException,
+        // One text for an earlier step and an earlier time.
+        constexpr const char* order_text =
             "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-            "accepted history must be monotone");
-        if (accepted_step > latest.accepted_step) {
+            "accepted history must be monotone";
+        const bool same_step = requireAcceptedGroupOrder(
+            AcceptedGroupStamp{.step = latest.accepted_step,
+                               .time = latest.accepted_time,
+                               .dt = latest.dt},
+            AcceptedGroupStamp{
+                .step = accepted_step, .time = accepted_time, .dt = dt},
+            order_text,
+            order_text);
+        if (!same_step) {
             for (std::size_t i = 0u; i < declaration_count; ++i) {
                 const auto& previous =
                     functional_history_[history_begin +
@@ -2345,7 +2344,7 @@ void FunctionalRecords::recordAcceptedFunctionals(
                     "accepted stage and contact-position history");
             }
         }
-        if (accepted_step == latest.accepted_step) {
+        if (same_step) {
             FE_THROW_IF(
                 accepted_time != latest.accepted_time || dt != latest.dt ||
                     pre_maintenance_endpoint_state_revision !=
@@ -2357,11 +2356,12 @@ void FunctionalRecords::recordAcceptedFunctionals(
                 "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                 "an accepted step cannot be recorded with conflicting "
                 "provenance");
-            for (std::size_t i = 0; i < declaration_count; ++i) {
+            // Every row is compared; the comparators do not throw.
+            const auto same_row = [&](std::size_t i) {
                 const auto& record =
                     functional_history_[history_begin +
                                                               i];
-                FE_THROW_IF(
+                return !(
                     record.extension_map_revision !=
                             latest.extension_map_revision ||
                         record.declaration.interface_marker !=
@@ -2493,12 +2493,14 @@ void FunctionalRecords::recordAcceptedFunctionals(
                              *states[i].contact_stage)) ||
                         !sameFreeSurfaceAcceptedContactLineKinematics(
                             record.contact_line_kinematics,
-                            states[i].contact_line_kinematics),
-                    InvalidArgumentException,
-                    "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
-                    "an accepted step cannot be replayed with different "
-                    "functional state");
-            }
+                            states[i].contact_line_kinematics));
+            };
+            requireIdenticalReplay(
+                declaration_count,
+                same_row,
+                "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                "an accepted step cannot be replayed with different "
+                "functional state");
             return;
         }
     }
