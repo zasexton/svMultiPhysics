@@ -434,15 +434,12 @@ void EnergyParticipant::onCandidateStage(
       collectiveLevelSetMaintenanceAlgebraicRevision(
           candidate_solution,
           active_comm);
-  const auto live_state_revision =
-      collectiveLevelSetMaintenanceAlgebraicRevision(
-          live_solution,
-          active_comm);
-  if (candidate_state_revision == 0u ||
-      candidate_state_revision != live_state_revision) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Free-surface residual work was not evaluated on the live converged candidate state.");
-  }
+  svmp::FE::systems::requireEndpointUnchanged(
+      candidate_state_revision,
+      live_solution,
+      active_comm,
+      svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
+      "[svMultiPhysics::Application] Free-surface residual work was not evaluated on the live converged candidate state.");
   auto channels = evaluateFreeSurfaceResidualWorkChannels(
           pairings, level.dt);
   pending_free_surface_residual_work_stage.emplace(
