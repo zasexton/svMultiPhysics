@@ -971,6 +971,26 @@ auto& valuesOfKind(Values& values, EnergyChannelKind kind)
         "Stored energy channels have values at three endpoints, not one.");
 }
 
+// Whether @p values and @p sources hold one value and one source for each
+// channel of @p kind that @p catalogue declares; a stored channel holds one
+// value at each of its three endpoints.
+bool holdsOneValueAndSourcePerChannel(const EnergyBalanceCatalogue& catalogue,
+                                      const EnergyBalanceValues& values,
+                                      const EnergyBalanceSources& sources,
+                                      EnergyChannelKind kind)
+{
+    const auto count = catalogue.count(kind);
+    if (sources[energyChannelKindIndex(kind)].size() != count) {
+        return false;
+    }
+    if (kind == EnergyChannelKind::Stored) {
+        return values.stored_before.size() == count &&
+               values.stored_physical_endpoint.size() == count &&
+               values.stored_after.size() == count;
+    }
+    return values.values(kind).size() == count;
+}
+
 } // namespace
 
 std::vector<double>& EnergyBalanceValues::values(EnergyChannelKind kind)
@@ -981,6 +1001,92 @@ std::vector<double>& EnergyBalanceValues::values(EnergyChannelKind kind)
 const std::vector<double>& EnergyBalanceValues::values(EnergyChannelKind kind) const
 {
     return valuesOfKind(*this, kind);
+}
+
+// ---------------------------------------------------------------------------
+// The values of one attempt by name
+// ---------------------------------------------------------------------------
+
+RecordValues energyBalanceRecordValues(const EnergyBalanceCatalogue& catalogue,
+                                       const EnergyBalanceAttempt& attempt)
+{
+    const auto& metadata = attempt.metadata;
+    RecordValues values;
+    values.set("transaction_id", metadata.transaction_id)
+        .set("step", metadata.step)
+        .set("attempt", metadata.attempt)
+        .set("time_before", metadata.time_before)
+        .set("time_after", metadata.time_after)
+        .set("dt", metadata.dt)
+        .set("physical_evaluation_time", metadata.physical_evaluation_time)
+        .set("physical_evaluation_stage_fraction", metadata.physical_evaluation_stage_fraction)
+        .set("algebraic_state_revision_before", metadata.algebraic_state_revision_before)
+        .set("physical_endpoint_algebraic_state_revision", metadata.physical_endpoint_algebraic_state_revision)
+        .set("algebraic_state_revision_after", metadata.algebraic_state_revision_after)
+        .set("snapshot_set_revision_before", metadata.snapshot_set_revision_before)
+        .set("physical_endpoint_snapshot_set_revision", metadata.physical_endpoint_snapshot_set_revision)
+        .set("snapshot_set_revision_after", metadata.snapshot_set_revision_after)
+        .set("mesh_topology_set_revision_before", metadata.mesh_topology_set_revision_before)
+        .set("physical_endpoint_mesh_topology_set_revision", metadata.physical_endpoint_mesh_topology_set_revision)
+        .set("mesh_topology_set_revision_after", metadata.mesh_topology_set_revision_after)
+        .set("cut_topology_set_revision_before", metadata.cut_topology_set_revision_before)
+        .set("physical_endpoint_cut_topology_set_revision", metadata.physical_endpoint_cut_topology_set_revision)
+        .set("cut_topology_set_revision_after", metadata.cut_topology_set_revision_after)
+        .set("extension_map_revision_before", metadata.extension_map_revision_before)
+        .set("physical_endpoint_extension_map_revision", metadata.physical_endpoint_extension_map_revision)
+        .set("extension_map_revision_after", metadata.extension_map_revision_after)
+        .set("rejection_reason", energyBalanceRejectionReasonName(attempt.rejection_reason))
+        .set("balance_staged", attempt.balance_staged)
+        .set("stored_energy_before", attempt.stored_energy_before)
+        .set("stored_energy_physical_endpoint_before_maintenance",
+             attempt.stored_energy_physical_endpoint_before_maintenance)
+        .set("stored_energy_after", attempt.stored_energy_after)
+        .set("physical_stored_energy_change", attempt.physical_stored_energy_change)
+        .set("maintenance_stored_energy_change", attempt.maintenance_stored_energy_change)
+        .set("stored_energy_change", attempt.stored_energy_change)
+        .set("integrated_physical_dissipation", attempt.integrated_physical_dissipation)
+        .set("total_external_work", attempt.total_external_work)
+        .set("total_numerical_work", attempt.total_numerical_work)
+        .set("trial_balance_residual", attempt.trial_balance_residual)
+        .set("accepted_stored_energy_change", attempt.accepted_stored_energy_change)
+        .set("accepted_physical_stored_energy_change", attempt.accepted_physical_stored_energy_change)
+        .set("accepted_maintenance_stored_energy_change", attempt.accepted_maintenance_stored_energy_change)
+        .set("accepted_integrated_physical_dissipation", attempt.accepted_integrated_physical_dissipation)
+        .set("accepted_external_work", attempt.accepted_external_work)
+        .set("accepted_numerical_work", attempt.accepted_numerical_work)
+        .set("accepted_balance_residual", attempt.accepted_balance_residual);
+
+    const auto& balance = attempt.values;
+    for (const auto kind : kEnergyChannelKinds) {
+        const auto channels = catalogue.channels(kind);
+        const auto count = channels.size();
+        const auto& sources = attempt.sources[energyChannelKindIndex(kind)];
+        const bool stored = kind == EnergyChannelKind::Stored;
+        if (!holdsOneValueAndSourcePerChannel(catalogue, balance, attempt.sources, kind)) {
+            throw std::invalid_argument(sentence(catalogue.subject()) +
+                                        " record values require one value and one source for each declared "
+                                        "channel of kind '" +
+                                        std::string(energyChannelKindPrefix(kind)) + "'.");
+        }
+        std::vector<std::string> names;
+        names.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto qualified = catalogue.qualifiedName(kind, i);
+            if (stored) {
+                values.set(qualified + ".before", balance.stored_before[i])
+                    .set(qualified + ".physical_endpoint", balance.stored_physical_endpoint[i])
+                    .set(qualified + ".after", balance.stored_after[i]);
+            } else {
+                values.set(qualified + (kind == EnergyChannelKind::DissipationRate ? ".rate" : ".work"),
+                           balance.values(kind)[i]);
+            }
+            values.set(qualified + ".applicability", energyChannelApplicabilityName(sources[i].applicability))
+                .set(qualified + ".owner", sources[i].owner);
+            names.push_back(channels[i].name);
+        }
+        values.setNames(energyChannelKindPrefix(kind), std::move(names));
+    }
+    return values;
 }
 
 // ---------------------------------------------------------------------------
@@ -1087,15 +1193,10 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
     requireStageableEndpointBalance(subject, *active_attempt_);
 
     const auto stored_count = catalogue_.count(EnergyChannelKind::Stored);
-    bool sizes_match = values.stored_before.size() == stored_count &&
-                       values.stored_physical_endpoint.size() == stored_count &&
-                       values.stored_after.size() == stored_count;
-    for (const auto kind : kEnergyChannelKinds) {
-        sizes_match = sizes_match &&
-                      sources[energyChannelKindIndex(kind)].size() == catalogue_.count(kind) &&
-                      (kind == EnergyChannelKind::Stored ||
-                       values.values(kind).size() == catalogue_.count(kind));
-    }
+    const bool sizes_match =
+        std::all_of(kEnergyChannelKinds.begin(), kEnergyChannelKinds.end(), [&](EnergyChannelKind kind) {
+            return holdsOneValueAndSourcePerChannel(catalogue_, values, sources, kind);
+        });
     if (!sizes_match) {
         throw std::invalid_argument("A " + subject +
                                     " balance requires one value and one source per declared channel.");

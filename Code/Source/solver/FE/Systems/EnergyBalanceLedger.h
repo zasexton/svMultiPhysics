@@ -37,9 +37,11 @@
  * derive, and firstChannelCheckFailure checks the flags of channels and the
  * rows of an identity vocabulary (linear combinations, moment bounds,
  * difference identities and presence conditions) and returns the text of the
- * first failure.
+ * first failure.  energyBalanceRecordValues names the values of one balance
+ * attempt in such a table, so that a record layout prints them.
  */
 
+#include "Core/LogRecord.h"
 #include "Systems/OperatorStageMetadata.h"
 
 #include <array>
@@ -55,9 +57,6 @@
 
 namespace svmp {
 namespace FE {
-
-class RecordValues;
-
 namespace systems {
 
 /// What a channel measures.  The ledger keeps one list of channels per kind.
@@ -465,6 +464,26 @@ struct EnergyBalanceAttempt {
     double accepted_numerical_work{0.0};
     double accepted_balance_residual{0.0};
 };
+
+/**
+ * @brief The values of @p attempt by name, for a record layout
+ *        (renderRecord).
+ *
+ * Every member of the attempt's metadata except its capability row, under
+ * the member's name (an absent extension revision as the absent value);
+ * rejection_reason, the name energyBalanceRejectionReasonName() gives;
+ * balance_staged; and every total of the balance, under the member's name.
+ * Per kind, the name list "<kind prefix>" holds the declared channel names
+ * in order, and each channel <q> = "<kind prefix>.<name>" (qualifiedName)
+ * has its values under "<q>.before", "<q>.physical_endpoint" and "<q>.after"
+ * (stored), "<q>.rate" (dissipation) or "<q>.work" (external and numerical
+ * works), its applicability (energyChannelApplicabilityName()) under
+ * "<q>.applicability" and its owner under "<q>.owner".  Throws
+ * std::invalid_argument when the attempt does not hold one value and one
+ * source for each declared channel.
+ */
+[[nodiscard]] RecordValues energyBalanceRecordValues(const EnergyBalanceCatalogue& catalogue,
+                                                     const EnergyBalanceAttempt& attempt);
 
 /**
  * @brief Transactional ledger of a fixed-topology endpoint energy balance

@@ -430,6 +430,179 @@ TEST(EnergyBalanceLedger, UnstagedRejectionKeepsOneUnavailableValuePerChannel)
     EXPECT_EQ(ledger.acceptedAttempts().front().metadata.attempt, 2u);
 }
 
+/// The value named @p name in @p values as the alternative T (a failure, and
+/// T{}, when there is no such value or it holds another alternative).
+template <class T>
+T namedValue(const svmp::FE::RecordValues& values, std::string_view name)
+{
+    const auto* value = values.find(name);
+    const T* held = value == nullptr ? nullptr : std::get_if<T>(value);
+    if (held == nullptr) {
+        ADD_FAILURE() << "no value of the expected alternative named '" << name << "'";
+        return T{};
+    }
+    return *held;
+}
+
+/// The real named @p name in @p values, or NaN with a failure.
+double namedReal(const svmp::FE::RecordValues& values, std::string_view name)
+{
+    const auto real = values.real(name);
+    if (!real.has_value()) {
+        ADD_FAILURE() << "the real named '" << name << "' is absent";
+        return kNaN;
+    }
+    return *real;
+}
+
+// The values of an attempt by name: each metadata member, the rejection
+// reason, the staged flag and each total under its member's name; per kind
+// the declared channel names; each channel's values, applicability and owner
+// under its qualified name.  Words and reals keep their bits.
+TEST(EnergyBalanceLedger, RecordValuesNameEveryValueOfAnAttempt)
+{
+    EnergyBalanceLedger ledger(catalogue());
+    auto row = metadata(1u);
+    row.extension_map_revision_before = 31u;
+    row.physical_endpoint_extension_map_revision = 32u;
+    row.extension_map_revision_after = 33u;
+    ledger.beginAttempt(row);
+    ledger.stageBalance(values({1.0, 2.0}, {1.5, 2.25}), produced(ledger.catalogue()), inputs());
+    ledger.commitAttempt();
+    const auto& attempt = ledger.acceptedAttempts().back();
+    const auto named = systems::energyBalanceRecordValues(ledger.catalogue(), attempt);
+
+    const std::vector<std::pair<std::string, std::uint64_t>> words{
+        {"transaction_id", row.transaction_id},
+        {"step", row.step},
+        {"attempt", row.attempt},
+        {"algebraic_state_revision_before", row.algebraic_state_revision_before},
+        {"physical_endpoint_algebraic_state_revision", row.physical_endpoint_algebraic_state_revision},
+        {"algebraic_state_revision_after", row.algebraic_state_revision_after},
+        {"snapshot_set_revision_before", row.snapshot_set_revision_before},
+        {"physical_endpoint_snapshot_set_revision", row.physical_endpoint_snapshot_set_revision},
+        {"snapshot_set_revision_after", row.snapshot_set_revision_after},
+        {"mesh_topology_set_revision_before", row.mesh_topology_set_revision_before},
+        {"physical_endpoint_mesh_topology_set_revision", row.physical_endpoint_mesh_topology_set_revision},
+        {"mesh_topology_set_revision_after", row.mesh_topology_set_revision_after},
+        {"cut_topology_set_revision_before", row.cut_topology_set_revision_before},
+        {"physical_endpoint_cut_topology_set_revision", row.physical_endpoint_cut_topology_set_revision},
+        {"cut_topology_set_revision_after", row.cut_topology_set_revision_after},
+        {"extension_map_revision_before", 31u},
+        {"physical_endpoint_extension_map_revision", 32u},
+        {"extension_map_revision_after", 33u},
+    };
+    for (const auto& [name, word] : words) {
+        EXPECT_EQ(namedValue<std::uint64_t>(named, name), word) << name;
+    }
+    const std::vector<std::pair<std::string, double>> reals{
+        {"time_before", row.time_before},
+        {"time_after", row.time_after},
+        {"dt", row.dt},
+        {"physical_evaluation_time", row.physical_evaluation_time},
+        {"physical_evaluation_stage_fraction", row.physical_evaluation_stage_fraction},
+        {"stored_energy_before", attempt.stored_energy_before},
+        {"stored_energy_physical_endpoint_before_maintenance",
+         attempt.stored_energy_physical_endpoint_before_maintenance},
+        {"stored_energy_after", attempt.stored_energy_after},
+        {"physical_stored_energy_change", attempt.physical_stored_energy_change},
+        {"maintenance_stored_energy_change", attempt.maintenance_stored_energy_change},
+        {"stored_energy_change", attempt.stored_energy_change},
+        {"integrated_physical_dissipation", attempt.integrated_physical_dissipation},
+        {"total_external_work", attempt.total_external_work},
+        {"total_numerical_work", attempt.total_numerical_work},
+        {"trial_balance_residual", attempt.trial_balance_residual},
+        {"accepted_stored_energy_change", attempt.accepted_stored_energy_change},
+        {"accepted_physical_stored_energy_change", attempt.accepted_physical_stored_energy_change},
+        {"accepted_maintenance_stored_energy_change", attempt.accepted_maintenance_stored_energy_change},
+        {"accepted_integrated_physical_dissipation", attempt.accepted_integrated_physical_dissipation},
+        {"accepted_external_work", attempt.accepted_external_work},
+        {"accepted_numerical_work", attempt.accepted_numerical_work},
+        {"accepted_balance_residual", attempt.accepted_balance_residual},
+    };
+    for (const auto& [name, real] : reals) {
+        EXPECT_TRUE(sameBits(namedReal(named, name), real)) << name;
+    }
+    EXPECT_NE(attempt.accepted_balance_residual, 0.0);
+    EXPECT_EQ(namedValue<std::string>(named, "rejection_reason"), "none");
+    EXPECT_TRUE(namedValue<bool>(named, "balance_staged"));
+
+    for (const auto kind : systems::kEnergyChannelKinds) {
+        const auto channels = ledger.catalogue().channels(kind);
+        const auto names = named.names(systems::energyChannelKindPrefix(kind));
+        ASSERT_EQ(names.size(), channels.size());
+        const auto& sources = attempt.sources[systems::energyChannelKindIndex(kind)];
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            EXPECT_EQ(names[i], channels[i].name);
+            const auto qualified = ledger.catalogue().qualifiedName(kind, i);
+            if (kind == EnergyChannelKind::Stored) {
+                EXPECT_TRUE(sameBits(namedReal(named, qualified + ".before"), attempt.values.stored_before[i]));
+                EXPECT_TRUE(sameBits(namedReal(named, qualified + ".physical_endpoint"),
+                                     attempt.values.stored_physical_endpoint[i]));
+                EXPECT_TRUE(sameBits(namedReal(named, qualified + ".after"), attempt.values.stored_after[i]));
+            } else {
+                const auto suffix = kind == EnergyChannelKind::DissipationRate ? ".rate" : ".work";
+                EXPECT_TRUE(sameBits(namedReal(named, qualified + suffix), attempt.values.values(kind)[i]))
+                    << qualified;
+            }
+            EXPECT_EQ(namedValue<std::string>(named, qualified + ".applicability"), "produced");
+            EXPECT_EQ(namedValue<std::string>(named, qualified + ".owner"), sources[i].owner);
+        }
+    }
+    // The names the layouts read, spelled out once.
+    EXPECT_TRUE(sameBits(namedReal(named, "stored.potential.after"), 2.25));
+    EXPECT_TRUE(sameBits(namedReal(named, "dissipation.viscous.rate"), 0.5));
+    EXPECT_TRUE(sameBits(namedReal(named, "external.body.work"), 0.125));
+    EXPECT_TRUE(sameBits(namedReal(named, "numerical.stabilization.work"), -0.0625));
+    EXPECT_EQ(namedValue<std::string>(named, "numerical.domain.owner"), "owner.domain");
+}
+
+// An unstaged rejection keeps its unavailable values by name: NaN channel
+// values and totals, unspecified applicability, an empty owner and absent
+// extension revisions.  An attempt without one value and one source for each
+// declared channel is refused.
+TEST(EnergyBalanceLedger, RecordValuesOfAnUnstagedRejectionKeepItsUnavailableValues)
+{
+    EnergyBalanceLedger ledger(catalogue());
+    auto partial = metadata(1u);
+    partial.physical_evaluation_time = kNaN;
+    partial.physical_evaluation_stage_fraction = kNaN;
+    partial.physical_endpoint_algebraic_state_revision = 0u;
+    partial.algebraic_state_revision_after = 0u;
+    ledger.beginAttempt(partial);
+    ledger.rejectUnstagedAttempt(EnergyBalanceRejectionReason::NonlinearSolveFailure);
+    const auto& rejected = ledger.rejectedAttempts().back();
+    const auto named = systems::energyBalanceRecordValues(ledger.catalogue(), rejected);
+
+    EXPECT_EQ(namedValue<std::string>(named, "rejection_reason"), "nonlinear_solve_failure");
+    EXPECT_FALSE(namedValue<bool>(named, "balance_staged"));
+    EXPECT_EQ(namedValue<std::uint64_t>(named, "algebraic_state_revision_after"), 0u);
+    EXPECT_TRUE(std::isnan(namedReal(named, "physical_evaluation_time")));
+    for (const auto* name : {"extension_map_revision_before", "physical_endpoint_extension_map_revision",
+                             "extension_map_revision_after"}) {
+        const auto* value = named.find(name);
+        ASSERT_NE(value, nullptr) << name;
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(*value)) << name;
+    }
+    EXPECT_TRUE(std::isnan(namedReal(named, "trial_balance_residual")));
+    EXPECT_TRUE(sameBits(namedReal(named, "accepted_balance_residual"), 0.0));
+    EXPECT_TRUE(std::isnan(namedReal(named, "stored.kinetic.physical_endpoint")));
+    EXPECT_TRUE(std::isnan(namedReal(named, "external.body.work")));
+    EXPECT_EQ(namedValue<std::string>(named, "numerical.transport.applicability"), "unspecified");
+    EXPECT_EQ(namedValue<std::string>(named, "numerical.transport.owner"), "");
+
+    EXPECT_THROW(static_cast<void>(systems::energyBalanceRecordValues(ledger.catalogue(), {})),
+                 std::invalid_argument);
+    auto missing_source = rejected;
+    missing_source.sources[systems::energyChannelKindIndex(EnergyChannelKind::NumericalWork)].pop_back();
+    EXPECT_THROW(static_cast<void>(systems::energyBalanceRecordValues(ledger.catalogue(), missing_source)),
+                 std::invalid_argument);
+    auto missing_value = rejected;
+    missing_value.values.stored_after.pop_back();
+    EXPECT_THROW(static_cast<void>(systems::energyBalanceRecordValues(ledger.catalogue(), missing_value)),
+                 std::invalid_argument);
+}
+
 TEST(EnergyBalanceLedger, SourceLogEntriesNameApplicabilityAndQuotedOwner)
 {
     std::ostringstream stream;
