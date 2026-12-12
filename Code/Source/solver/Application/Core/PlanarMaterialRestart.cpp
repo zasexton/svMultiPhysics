@@ -4,6 +4,7 @@
 #include "Application/Core/PlanarMaterialRestart.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "FE/Assembly/MeshAccess.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/Dofs/EntityDofMap.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
@@ -48,18 +49,6 @@ constexpr std::uint64_t physical_format = 0x53564d5046525333ull; // SVMPFRS3
 constexpr std::uint64_t policy_format = 0x53564d5046525334ull; // SVMPFRS4
 constexpr std::uint64_t budget_format = 0x53564d5046525335ull; // SVMPFRS5
 constexpr std::uint64_t scalar_endpoint_format = 0x53564d5046525336ull; // SVMPFRS6
-
-void append(Words& dst, View values)
-{
-    dst.push_back(values.size());
-    dst.insert(dst.end(), values.begin(), values.end());
-}
-
-void append(Words& dst, const std::string& text)
-{
-    dst.push_back(text.size());
-    for (unsigned char c : text) dst.push_back(c);
-}
 
 std::uint64_t take(View& words)
 {
@@ -187,7 +176,6 @@ AcceptedCsvPrefix acceptedCsvPrefix(std::string_view bytes, int accepted_step, d
     return {offset, rows, last_step, last_time};
 }
 
-std::uint64_t bits(double value) { return std::bit_cast<std::uint64_t>(value); }
 double number(std::uint64_t value) { return std::bit_cast<double>(value); }
 
 void validate(const PlanarMaterialRestart& s)
@@ -239,36 +227,40 @@ Words encode(const PlanarMaterialRestart& s, const fs::path& prefix)
     auto format = physical_format;
     if (s.policy) format = s.policy->budget_origin ? budget_format : policy_format;
     if (s.scalar_endpoint) format = scalar_endpoint_format;
-    Words w{format, s.scheme, bits(s.spectral_radius), bits(s.density), bits(s.map_elapsed), bits(s.next_dt),
+    Words w{format, s.scheme, canonicalRealWord(s.spectral_radius), canonicalRealWord(s.density),
+            canonicalRealWord(s.map_elapsed), canonicalRealWord(s.next_dt),
             static_cast<std::uint64_t>(s.accepted_step), s.maintenance_sequence, s.energy_sequence,
             s.energy_history_contiguous};
-    for (const auto* block : {&s.geometry, &s.history, &s.background}) append(w, *block);
+    for (const auto* block : {&s.geometry, &s.history, &s.background})
+        appendCanonicalSequence(w, *block, appendCanonicalWord);
     w.push_back(s.initial_wet_volume.size());
     for (const auto& [key, volume] : s.initial_wet_volume) {
-        append(w, key);
-        w.push_back(bits(volume));
+        appendCanonicalString(w, key);
+        w.push_back(canonicalRealWord(volume));
     }
-    append(w, s.output_directory ? relativeTo(fs::absolute(*s.output_directory), fs::absolute(prefix).parent_path()).generic_string()
-                                 : std::string{});
+    appendCanonicalString(
+        w, s.output_directory
+               ? relativeTo(fs::absolute(*s.output_directory), fs::absolute(prefix).parent_path()).generic_string()
+               : std::string{});
     w.push_back(s.outputs.size());
     for (const auto& output : s.outputs) {
-        w.push_back(bits(output.time));
+        w.push_back(canonicalRealWord(output.time));
         w.push_back(output.part);
-        append(w, output.file);
+        appendCanonicalString(w, output.file);
     }
     if (s.policy) {
-        w.push_back(bits(s.policy->nominal_dt));
-        w.push_back(bits(s.policy->accepted_time));
-        append(w, s.policy->controller);
+        w.push_back(canonicalRealWord(s.policy->nominal_dt));
+        w.push_back(canonicalRealWord(s.policy->accepted_time));
+        appendCanonicalString(w, s.policy->controller);
         w.push_back(s.scalar_history.has_value());
         if (s.scalar_history) appendBytes(w, *s.scalar_history);
         if (s.policy->budget_origin) {
             w.push_back(static_cast<std::uint64_t>(s.policy->budget_origin->step));
-            w.push_back(bits(s.policy->budget_origin->time));
+            w.push_back(canonicalRealWord(s.policy->budget_origin->time));
         }
         if (s.scalar_endpoint) {
             w.push_back(static_cast<std::uint64_t>(s.scalar_endpoint->step));
-            w.push_back(bits(s.scalar_endpoint->time));
+            w.push_back(canonicalRealWord(s.scalar_endpoint->time));
         }
     }
     w.push_back(systems::planarMaterialWordDigest(w));
@@ -709,8 +701,9 @@ std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponent
         for (std::size_t i = 0; i < vertices.local.size(); ++i) {
             const auto id = vertices.local[i];
             local.push_back(id);
-            local.push_back(bits(coefficients[vertices.rows.at(id)]));
-            for (std::size_t c = 0; c < vertices.components; ++c) local.push_back(bits(data[i * vertices.components + c]));
+            local.push_back(canonicalRealWord(coefficients[vertices.rows.at(id)]));
+            for (std::size_t c = 0; c < vertices.components; ++c)
+                local.push_back(canonicalRealWord(data[i * vertices.components + c]));
         }
     });
     const auto all = systems::collectiveGatherWords(local, comm, "material restart vertex values");
@@ -722,7 +715,7 @@ std::vector<std::uint64_t> packMaterialBackgroundField(const SimulationComponent
             if (!fresh && !std::ranges::equal(it->second, values))
                 throw std::invalid_argument("material restart background values differ on a shared vertex");
         }
-        append(result, system.fieldRecord(phi).name);
+        appendCanonicalString(result, system.fieldRecord(phi).name);
         result.push_back(vertices.components);
         for (const auto& [id, values] : ordered) result.insert(result.end(), values.begin(), values.end());
     });

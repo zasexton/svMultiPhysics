@@ -6,6 +6,7 @@
 #include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
 #include "FE/Basis/BasisFunction.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/Dofs/DofHandler.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FESystem.h"
@@ -286,13 +287,6 @@ struct PacketLayout {
     std::vector<GlobalIndex> rows;
 };
 
-void appendString(Words& words, std::string_view text)
-{
-    words.push_back(text.size());
-    for (const unsigned char character : text)
-        words.push_back(character);
-}
-
 std::map<FieldId, std::size_t> appendFieldSchema(Words& words, const systems::FESystem& system,
                                                  FieldId velocity, FieldId pressure)
 {
@@ -313,41 +307,40 @@ std::map<FieldId, std::size_t> appendFieldSchema(Words& words, const systems::FE
         const auto& map = system.fieldMap();
         const auto& descriptor = map.getField(map.getFieldIndex(field.name));
         const auto& space = *field.space;
-        appendString(words, field.name);
-        appendString(words, field.participant_name.value_or(""));
-        appendString(words, field.solver_block);
-        const auto add = [&](auto value) { words.push_back(static_cast<std::uint64_t>(value)); };
-        add(id == velocity);
-        add(id == pressure);
-        add(endpoints->algebraic_fields.contains(id));
-        add(field.source_kind);
-        add(field.scope);
-        add(field.interface_marker);
-        add(field.participant_domain_id.has_value());
-        add(field.participant_domain_id.value_or(0));
-        add(field.solver_role.value_or(systems::SolverRole::Primary));
-        add(field.components);
-        add(field.max_time_derivative_order);
-        add(descriptor.component_dof_layout);
-        add(descriptor.n_dofs);
-        add(space.space_type());
-        add(space.field_type());
-        add(space.continuity());
-        add(space.element_type());
-        add(space.polynomial_order());
-        add(space.value_dimension());
-        add(space.dofs_per_element());
-        add(space.is_variable_order());
+        appendCanonicalString(words, field.name);
+        appendCanonicalString(words, field.participant_name.value_or(""));
+        appendCanonicalString(words, field.solver_block);
+        appendCanonicalSignExtended(words, id == velocity);
+        appendCanonicalSignExtended(words, id == pressure);
+        appendCanonicalSignExtended(words, endpoints->algebraic_fields.contains(id));
+        appendCanonicalSignExtended(words, field.source_kind);
+        appendCanonicalSignExtended(words, field.scope);
+        appendCanonicalSignExtended(words, field.interface_marker);
+        appendCanonicalSignExtended(words, field.participant_domain_id.has_value());
+        appendCanonicalSignExtended(words, field.participant_domain_id.value_or(0));
+        appendCanonicalSignExtended(words, field.solver_role.value_or(systems::SolverRole::Primary));
+        appendCanonicalSignExtended(words, field.components);
+        appendCanonicalSignExtended(words, field.max_time_derivative_order);
+        appendCanonicalSignExtended(words, descriptor.component_dof_layout);
+        appendCanonicalSignExtended(words, descriptor.n_dofs);
+        appendCanonicalSignExtended(words, space.space_type());
+        appendCanonicalSignExtended(words, space.field_type());
+        appendCanonicalSignExtended(words, space.continuity());
+        appendCanonicalSignExtended(words, space.element_type());
+        appendCanonicalSignExtended(words, space.polynomial_order());
+        appendCanonicalSignExtended(words, space.value_dimension());
+        appendCanonicalSignExtended(words, space.dofs_per_element());
+        appendCanonicalSignExtended(words, space.is_variable_order());
         const auto& basis = space.element().basis();
-        add(basis.basis_type());
+        appendCanonicalSignExtended(words, basis.basis_type());
         Words basis_key;
         const bool structured = basis.cache_identity_words(basis_key);
-        add(structured);
+        appendCanonicalSignExtended(words, structured);
         if (structured) {
-            add(basis_key.size());
+            appendCanonicalSignExtended(words, basis_key.size());
             words.insert(words.end(), basis_key.begin(), basis_key.end());
         } else {
-            appendString(words, basis.cache_identity());
+            appendCanonicalString(words, basis.cache_identity());
         }
     }
     return ordinals;
@@ -504,18 +497,17 @@ struct PlanarMaterialFlowHistory::Data {
     {
         auto words = metadata;
         words.insert(words.end(), source_layout.begin(), source_layout.end());
-        const auto append = [&](Real value) { words.push_back(std::bit_cast<std::uint64_t>(value)); };
         words.push_back(coefficients.size());
         for (const auto value : coefficients)
-            append(value);
+            appendCanonicalReal(words, value);
         words.push_back(unchanged.size());
         for (const auto& [key, row] : unchanged) {
             words.insert(words.end(), key.begin(), key.end());
             for (const auto& slot : solutions)
-                append(slot.at(row));
+                appendCanonicalReal(words, slot.at(row));
             if (has_rate) {
-                append(rate.at(row));
-                append(acceleration.at(row));
+                appendCanonicalReal(words, rate.at(row));
+                appendCanonicalReal(words, acceleration.at(row));
             }
         }
         return words;
