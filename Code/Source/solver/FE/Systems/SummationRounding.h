@@ -11,7 +11,8 @@
 /**
  * @file SummationRounding.h
  * @brief Rounding bound for comparing two floating-point sums of the same terms,
- *        and a relative comparison of two finite reals (finiteValuesAgree).
+ *        a relative comparison of two finite reals (finiteValuesAgree), and a
+ *        relative check of a difference identity (differenceIdentityHolds).
  *
  * An integral can be summed in two
  * ways, for example the active volume summed per retained rule and summed over
@@ -163,6 +164,37 @@ inline constexpr Real kSummationUnitRoundoff =
     const Real scale =
         std::max({Real{1.0}, std::abs(lhs), std::abs(rhs)});
     return std::abs(lhs - rhs) <=
+           factor * std::numeric_limits<Real>::epsilon() * scale;
+}
+
+/**
+ * True when three reals are finite and @p observed equals the difference
+ * @p minuend - @p subtrahend within @p factor machine epsilons of the largest
+ * of the three magnitudes, taken as at least one:
+ *
+ *     |observed - (minuend - subtrahend)|
+ *         <= factor * epsilon * max(1, |observed|, |minuend|, |subtrahend|).
+ *
+ * A non-finite operand never holds, and neither does a difference that
+ * overflows.  The identity is not symmetric in the minuend and the
+ * subtrahend.  Each caller states the factor of the identity it checks; there
+ * is no default.
+ */
+[[nodiscard]] inline bool differenceIdentityHolds(
+    Real observed,
+    Real minuend,
+    Real subtrahend,
+    Real factor) noexcept
+{
+    if (!std::isfinite(observed) || !std::isfinite(minuend) ||
+        !std::isfinite(subtrahend)) {
+        return false;
+    }
+    const Real scale = std::max({Real{1.0},
+                                 std::abs(observed),
+                                 std::abs(minuend),
+                                 std::abs(subtrahend)});
+    return std::abs(observed - (minuend - subtrahend)) <=
            factor * std::numeric_limits<Real>::epsilon() * scale;
 }
 

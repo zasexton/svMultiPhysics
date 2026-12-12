@@ -326,3 +326,141 @@ TEST(SummationRounding, FiniteValuesAgreeOnlyWithinTheStatedFactor)
         EXPECT_EQ(finiteValuesAgree(row.rhs, row.lhs, 512.0), row.at_512);
     }
 }
+
+TEST(SummationRounding, DifferenceIdentityHoldsOnlyWithinTheStatedFactor)
+{
+    using svmp::FE::systems::differenceIdentityHolds;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    constexpr Real largest = std::numeric_limits<Real>::max();
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    // 4 - 1 = 3; the scale is the minuend's magnitude, 4.  Both edges of
+    // 3 +- factor * eps * 4 are representable, so the tolerance edge holds
+    // and the next representable value beyond it does not.
+    for (const Real factor : {Real{64.0}, Real{2048.0}}) {
+        SCOPED_TRACE(factor);
+        const Real tolerance = factor * eps * Real{4.0};
+        const Real above = Real{3.0} + tolerance;
+        const Real below = Real{3.0} - tolerance;
+        ASSERT_EQ(above - Real{3.0}, tolerance);
+        ASSERT_EQ(Real{3.0} - below, tolerance);
+        EXPECT_TRUE(differenceIdentityHolds(Real{3.0}, Real{4.0}, Real{1.0}, factor));
+        EXPECT_TRUE(differenceIdentityHolds(above, Real{4.0}, Real{1.0}, factor));
+        EXPECT_TRUE(differenceIdentityHolds(below, Real{4.0}, Real{1.0}, factor));
+        EXPECT_FALSE(differenceIdentityHolds(std::nextafter(above, inf), Real{4.0}, Real{1.0}, factor));
+        EXPECT_FALSE(differenceIdentityHolds(std::nextafter(below, -inf), Real{4.0}, Real{1.0}, factor));
+        // Not symmetric: the swapped operands describe -3.
+        EXPECT_FALSE(differenceIdentityHolds(Real{3.0}, Real{1.0}, Real{4.0}, factor));
+        EXPECT_TRUE(differenceIdentityHolds(Real{-3.0}, Real{1.0}, Real{4.0}, factor));
+    }
+    // Below one the scale is one, so small values agree absolutely.
+    EXPECT_TRUE(differenceIdentityHolds(Real{0.0}, Real{1.0e-20}, Real{2.0e-20}, Real{64.0}));
+    EXPECT_TRUE(differenceIdentityHolds(Real{0.0}, -Real{0.0}, Real{0.0}, Real{64.0}));
+    EXPECT_TRUE(differenceIdentityHolds(-Real{0.0}, Real{0.0}, Real{0.0}, Real{64.0}));
+    EXPECT_FALSE(differenceIdentityHolds(Real{0.0}, Real{1.0}, Real{0.0}, Real{64.0}));
+    // A non-finite operand never holds, in any position.
+    for (const Real bad : {inf, -inf, nan}) {
+        EXPECT_FALSE(differenceIdentityHolds(bad, Real{1.0}, Real{1.0}, Real{2048.0}));
+        EXPECT_FALSE(differenceIdentityHolds(Real{0.0}, bad, Real{1.0}, Real{2048.0}));
+        EXPECT_FALSE(differenceIdentityHolds(Real{0.0}, Real{1.0}, bad, Real{2048.0}));
+    }
+    EXPECT_FALSE(differenceIdentityHolds(inf, inf, Real{0.0}, Real{2048.0}));
+    // Finite operands whose difference overflows do not hold.
+    EXPECT_FALSE(differenceIdentityHolds(largest, largest, -largest, Real{2048.0}));
+    EXPECT_TRUE(differenceIdentityHolds(largest, largest, Real{0.0}, Real{2048.0}));
+}
+
+// differenceIdentityHolds decides as the three checks of its form written
+// before it, copied here as they read: a staging check with its own
+// finiteness test (factor 2048), a finalize check of operands proven finite
+// with the difference formed first (factor 2048), and an interval check of
+// finite times whose observed value is the duration (factor 64).
+TEST(SummationRounding, DifferenceIdentityHoldsAsTheReplacedChecksDecide)
+{
+    using svmp::FE::systems::differenceIdentityHolds;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    const auto staging = [](Real observed, Real negative, Real positive) {
+        if (!std::isfinite(observed) || !std::isfinite(negative) ||
+            !std::isfinite(positive)) {
+            return false;
+        }
+        const Real scale = std::max(
+            {Real{1.0},
+             std::abs(observed),
+             std::abs(negative),
+             std::abs(positive)});
+        return std::abs(observed - (negative - positive)) <=
+               Real{2048.0} * std::numeric_limits<Real>::epsilon() * scale;
+    };
+    const auto finalize_fails = [](Real observed, Real negative, Real positive) {
+        const Real expected = negative - positive;
+        return std::abs(observed - expected) >
+               Real{2048.0} * std::numeric_limits<Real>::epsilon() *
+                   std::max({Real{1.0},
+                             std::abs(observed),
+                             std::abs(negative),
+                             std::abs(positive)});
+    };
+    const auto interval_fails = [](double dt, double time_after, double time_before) {
+        const double time_span = time_after - time_before;
+        const double time_scale = std::max({1.0,
+                                            std::abs(time_before),
+                                            std::abs(time_after),
+                                            std::abs(dt)});
+        const double time_tolerance = 64.0 * std::numeric_limits<double>::epsilon() * time_scale;
+        return std::abs(time_span - dt) > time_tolerance;
+    };
+    const auto finite = [](Real a, Real b, Real c) {
+        return std::isfinite(a) && std::isfinite(b) && std::isfinite(c);
+    };
+    std::size_t holding = 0u;
+    std::size_t failing = 0u;
+    std::size_t mismatches = 0u;
+    std::string first_mismatch;
+    const auto check = [&](Real a, Real b, Real c) {
+        const bool holds_2048 = differenceIdentityHolds(a, b, c, Real{2048.0});
+        const bool holds_64 = differenceIdentityHolds(a, b, c, Real{64.0});
+        const bool agree = holds_2048 == staging(a, b, c) &&
+                           (!finite(a, b, c) || (holds_2048 == !finalize_fails(a, b, c) &&
+                                                 holds_64 == !interval_fails(a, b, c)));
+        if (!agree && mismatches++ == 0u) {
+            first_mismatch = std::to_string(a) + " " + std::to_string(b) + " " + std::to_string(c);
+        }
+        (holds_2048 ? holding : failing) += 1u;
+    };
+    const std::vector<Real> special{
+        Real{0.0}, -Real{0.0}, Real{1.0}, Real{-1.0}, Real{0.5}, Real{3.0}, Real{4.0}, Real{-2.5},
+        Real{1.0} + eps, Real{3.0} + Real{2048.0} * eps * Real{4.0},
+        std::nextafter(Real{3.0} + Real{2048.0} * eps * Real{4.0}, inf),
+        Real{3.0} + Real{64.0} * eps * Real{4.0},
+        std::nextafter(Real{3.0} + Real{64.0} * eps * Real{4.0}, inf),
+        Real{1.0e-300}, std::numeric_limits<Real>::denorm_min(), Real{1.0e16}, Real{1.0e16} + Real{2.0},
+        Real{1.0e300}, Real{-1.0e300}, std::numeric_limits<Real>::max(), -std::numeric_limits<Real>::max(),
+        inf, -inf, std::numeric_limits<Real>::quiet_NaN()};
+    for (const Real a : special) {
+        for (const Real b : special) {
+            for (const Real c : special) {
+                check(a, b, c);
+            }
+        }
+    }
+    // Operands near the tolerance edge on both sides, over many magnitudes.
+    std::mt19937_64 generator(20261212u);
+    std::uniform_real_distribution<Real> exponent(Real{-8.0}, Real{8.0});
+    std::uniform_real_distribution<Real> offset(Real{-1.5}, Real{1.5});
+    std::bernoulli_distribution negative(0.5);
+    for (int sample = 0; sample < 20000; ++sample) {
+        const Real b = (negative(generator) ? Real{-1.0} : Real{1.0}) * std::pow(Real{10.0}, exponent(generator));
+        const Real c = (negative(generator) ? Real{-1.0} : Real{1.0}) * std::pow(Real{10.0}, exponent(generator));
+        const Real difference = b - c;
+        const Real factor = (sample % 2 == 0) ? Real{2048.0} : Real{64.0};
+        const Real scale = std::max({Real{1.0}, std::abs(difference), std::abs(b), std::abs(c)});
+        const Real a = difference + offset(generator) * factor * eps * scale;
+        check(a, b, c);
+        check(a, c, b);
+    }
+    EXPECT_EQ(mismatches, 0u) << "first at " << first_mismatch;
+    EXPECT_GT(holding, 10000u);
+    EXPECT_GT(failing, 10000u);
+}
