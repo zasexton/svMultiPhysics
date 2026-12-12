@@ -41,6 +41,7 @@
 #include "FE/Analysis/ConstraintRangeCertificate.h"
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "FE/Core/EnvironmentNames.h"
+#include "FE/Core/LogRecord.h"
 #include "FE/Core/OptionSchema.h"
 #include "FE/Forms/BoundaryConditions.h"
 #include "FE/Forms/ConstitutiveModel.h"
@@ -1091,6 +1092,163 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
         return FE::forms::CutVolumeSide::Positive;
     }
     return FE::forms::CutVolumeSide::Negative;
+}
+
+// ---------------------------------------------------------------------------
+// Record layouts of the free-surface energy participant (map entries R2.131,
+// R2.132), printed from FE::systems::energyBalanceRecordValues and the
+// participant's own values
+// ---------------------------------------------------------------------------
+
+/// R2.132 of an accepted balance.
+[[nodiscard]] inline const FE::RecordLayout& energyBalanceAcceptedRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "complete energy record",
+        .diagnostic = "free_surface_complete_energy_record",
+        .entries = {
+            FE::recordLiteral("status", "accepted"), FE::recordField("transaction_id"), FE::recordField("step"),
+            FE::recordField("attempt"), FE::recordField("time_before"), FE::recordField("time_after"),
+            FE::recordField("dt"), FE::recordLiteral("temporal_scheme", "backward_euler"),
+            FE::recordField("physical_evaluation_time"), FE::recordField("physical_evaluation_stage_fraction"),
+            FE::recordField("algebraic_state_revision_before"),
+            FE::recordField("physical_endpoint_algebraic_state_revision"),
+            FE::recordField("algebraic_state_revision_after"), FE::recordField("snapshot_set_revision_before"),
+            FE::recordField("physical_endpoint_snapshot_set_revision"), FE::recordField("snapshot_set_revision_after"),
+            FE::recordField("mesh_topology_set_revision_before"),
+            FE::recordField("physical_endpoint_mesh_topology_set_revision"),
+            FE::recordField("mesh_topology_set_revision_after"), FE::recordField("cut_topology_set_revision_before"),
+            FE::recordField("physical_endpoint_cut_topology_set_revision"),
+            FE::recordField("cut_topology_set_revision_after"),
+            FE::recordLiteral("extension_map_revision_present", "false"),
+            FE::recordLiteral("geometry_pruning_occurred", "false"),
+            FE::recordListInstances(
+                "stored", {FE::recordField("{}_energy_before", FE::RecordFormat::ByType, "stored.{}.before"),
+                           FE::recordField("{}_energy_physical_endpoint", FE::RecordFormat::ByType,
+                                           "stored.{}.physical_endpoint"),
+                           FE::recordField("{}_energy_after", FE::RecordFormat::ByType, "stored.{}.after")}),
+            FE::recordLiteral("gas_energy_applicability", "not_applicable"),
+            FE::recordListInstances(
+                "dissipation",
+                {FE::recordField("{}_dissipation_rate", FE::RecordFormat::ByType, "dissipation.{}.rate")}),
+            FE::recordListInstances(
+                "external", {FE::recordField("external_{}_work", FE::RecordFormat::ByType, "external.{}.work")}),
+            FE::recordListInstances(
+                "numerical", {FE::recordField("numerical_{}_work", FE::RecordFormat::ByType, "numerical.{}.work")}),
+            FE::recordField("stored_energy_change", FE::RecordFormat::ByType, "accepted_stored_energy_change"),
+            FE::recordField("physical_stored_energy_change", FE::RecordFormat::ByType,
+                            "accepted_physical_stored_energy_change"),
+            FE::recordField("maintenance_stored_energy_change", FE::RecordFormat::ByType,
+                            "accepted_maintenance_stored_energy_change"),
+            FE::recordField("integrated_physical_dissipation", FE::RecordFormat::ByType,
+                            "accepted_integrated_physical_dissipation"),
+            FE::recordField("external_work", FE::RecordFormat::ByType, "accepted_external_work"),
+            FE::recordField("numerical_work", FE::RecordFormat::ByType, "accepted_numerical_work"),
+            FE::recordField("accepted_balance_residual"), FE::recordField("aggregation_present"),
+            FE::recordField("aggregation_neutral"), FE::recordField("aggregation_rooted_row_count"),
+            FE::recordField("aggregation_installed_pin_count"),
+            FE::recordField("aggregation_maximum_constraint_residual"),
+            FE::recordLiteral("accepted_history_contiguous", "true"),
+            FE::recordLiteral("complete_energy_record_connected", "true")}};
+    return layout;
+}
+
+/// R2.131: the channel sources of an accepted balance.
+[[nodiscard]] inline const FE::RecordLayout& energyBalanceChannelSourcesRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "complete energy channel sources",
+        .diagnostic = "free_surface_complete_energy_channel_sources",
+        .entries = {
+            FE::recordLiteral("status", "accepted"), FE::recordField("transaction_id"), FE::recordField("step"),
+            FE::recordField("attempt"),
+            FE::recordListInstances(
+                "stored",
+                {FE::recordField("stored_{}_applicability", FE::RecordFormat::Text, "stored.{}.applicability"),
+                 FE::recordField("stored_{}_owner", FE::RecordFormat::DoubleQuoted, "stored.{}.owner")}),
+            FE::recordListInstances(
+                "dissipation",
+                {FE::recordField("dissipation_{}_applicability", FE::RecordFormat::Text,
+                                 "dissipation.{}.applicability"),
+                 FE::recordField("dissipation_{}_owner", FE::RecordFormat::DoubleQuoted, "dissipation.{}.owner")}),
+            FE::recordListInstances(
+                "external",
+                {FE::recordField("external_{}_applicability", FE::RecordFormat::Text, "external.{}.applicability"),
+                 FE::recordField("external_{}_owner", FE::RecordFormat::DoubleQuoted, "external.{}.owner")}),
+            FE::recordListInstances(
+                "numerical",
+                {FE::recordField("numerical_{}_applicability", FE::RecordFormat::Text, "numerical.{}.applicability"),
+                 FE::recordField("numerical_{}_owner", FE::RecordFormat::DoubleQuoted, "numerical.{}.owner")}),
+            FE::recordLiteral("complete_energy_record_connected", "true")}};
+    return layout;
+}
+
+/// R2.132 of an attempt rejected before its balance was staged.
+[[nodiscard]] inline const FE::RecordLayout& energyBalanceRejectedRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "complete energy record",
+        .diagnostic = "free_surface_complete_energy_record",
+        .entries = {
+            FE::recordLiteral("status", "rejected"), FE::recordField("transaction_id"), FE::recordField("step"),
+            FE::recordField("attempt"), FE::recordField("time_before"), FE::recordField("time_after"),
+            FE::recordField("dt"), FE::recordLiteral("temporal_scheme", "backward_euler"),
+            FE::recordField("time_loop_rejection_reason"),
+            FE::recordField("ledger_rejection_reason", FE::RecordFormat::ByType, "rejection_reason"),
+            FE::recordField("algebraic_state_revision_before"), FE::recordField("snapshot_set_revision_before"),
+            FE::recordField("mesh_topology_set_revision_before"),
+            FE::recordField("cut_topology_set_revision_before"),
+            FE::recordPresence("extension_map_revision_before_available", "extension_map_revision_before"),
+            FE::recordFieldOr("extension_map_revision_before", std::uint64_t{0}),
+            FE::recordLiteral("physical_endpoint_metadata_available", "false"),
+            FE::recordLiteral("topology_event_endpoint_metadata_available", "false"),
+            FE::recordField("topology_change_mapped_to_preaccept"), FE::recordLiteral("balance_staged", "false"),
+            FE::recordLiteral("trial_balance_values_available", "false"),
+            FE::recordField("accepted_stored_energy_change"),
+            FE::recordField("accepted_physical_stored_energy_change"),
+            FE::recordField("accepted_maintenance_stored_energy_change"),
+            FE::recordField("accepted_integrated_physical_dissipation"), FE::recordField("accepted_external_work"),
+            FE::recordField("accepted_numerical_work"), FE::recordField("accepted_balance_residual"),
+            FE::recordLiteral("accepted_history_contiguous", "true"),
+            FE::recordLiteral("complete_energy_attempt_connected", "true")}};
+    return layout;
+}
+
+/// R2.132 of a step whose balance is not published: its missing requirements.
+[[nodiscard]] inline const FE::RecordLayout& energyBalanceUnpublishedRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "complete energy record",
+        .diagnostic = "free_surface_complete_energy_record",
+        .entries = {
+            FE::recordLiteral("status", "not_published"), FE::recordField("step"), FE::recordField("attempt"),
+            FE::recordField("preceding_history_complete"), FE::recordLiteral("accepted_history_contiguous", "false"),
+            FE::recordField("missing_requirement_count"), FE::recordField("missing_requirements"),
+            FE::recordField("aggregation_present"), FE::recordField("aggregation_neutral"),
+            FE::recordField("aggregation_rootless"), FE::recordField("aggregation_rooted_row_count"),
+            FE::recordField("aggregation_installed_pin_count"),
+            FE::recordField("aggregation_maximum_constraint_residual"),
+            FE::recordLiteral("complete_energy_record_connected", "false")}};
+    return layout;
+}
+
+/// R2.132 of a rejected attempt that follows no complete history.
+[[nodiscard]] inline const FE::RecordLayout& energyBalanceUnpublishedRejectionRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyParticipant",
+        .message = "complete energy record",
+        .diagnostic = "free_surface_complete_energy_record",
+        .entries = {
+            FE::recordLiteral("status", "not_published"), FE::recordField("step"), FE::recordField("attempt"),
+            FE::recordField("time_loop_rejection_reason"), FE::recordLiteral("accepted_history_contiguous", "false"),
+            FE::recordLiteral("missing_requirements", "preceding_complete_energy_history"),
+            FE::recordLiteral("complete_energy_attempt_connected", "false")}};
+    return layout;
 }
 
 // ---------------------------------------------------------------------------

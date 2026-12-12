@@ -603,17 +603,34 @@ TEST(EnergyBalanceLedger, RecordValuesOfAnUnstagedRejectionKeepItsUnavailableVal
                  std::invalid_argument);
 }
 
+// A channel's source prints through a layout of the attempt's values: the
+// applicability by its name and the owner in double quotes (std::quoted), the
+// text the ledger's own source writer printed before the layouts.
 TEST(EnergyBalanceLedger, SourceLogEntriesNameApplicabilityAndQuotedOwner)
 {
-    std::ostringstream stream;
-    systems::appendEnergyChannelSource(
-        stream,
-        "stored_kinetic",
+    namespace fe = svmp::FE;
+    EnergyBalanceLedger ledger(catalogue());
+    ledger.beginAttempt(metadata(1u));
+    ledger.stageBalance(values({1.0, 2.0}, {1.0, 2.0}), produced(ledger.catalogue()), inputs());
+    ledger.commitAttempt();
+    auto attempt = ledger.acceptedAttempts().back();
+    attempt.sources[systems::energyChannelKindIndex(EnergyChannelKind::Stored)].front() =
         EnergyChannelSource{.applicability = EnergyChannelApplicability::NotApplicable,
-                            .owner = "Owner.with \"quote\""});
-    EXPECT_EQ(stream.str(),
+                            .owner = "Owner.with \"quote\""};
+    const fe::RecordLayout layout{
+        .owner = "Owner",
+        .message = "channel sources",
+        .entries = {fe::recordListInstances(
+            "stored",
+            {fe::recordField("stored_{}_applicability", fe::RecordFormat::Text, "stored.{}.applicability"),
+             fe::recordField("stored_{}_owner", fe::RecordFormat::DoubleQuoted, "stored.{}.owner")})}};
+    const auto line =
+        fe::renderRecord(layout, systems::energyBalanceRecordValues(ledger.catalogue(), attempt));
+    EXPECT_EQ(line.str(),
+              "Owner: channel sources"
               " stored_kinetic_applicability=not_applicable"
-              " stored_kinetic_owner=\"Owner.with \\\"quote\\\"\"");
+              " stored_kinetic_owner=\"Owner.with \\\"quote\\\"\""
+              " stored_potential_applicability=produced stored_potential_owner=\"owner.potential\"");
 }
 
 TEST(EnergyBalanceLedger, ResidualStepWorkIsMinusDtTimesThePairingInDeclaredOrder)

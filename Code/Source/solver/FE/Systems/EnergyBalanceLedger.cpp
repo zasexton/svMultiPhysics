@@ -12,9 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iomanip>
 #include <optional>
-#include <ostream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -277,15 +275,6 @@ const char* energyChannelApplicabilityName(EnergyChannelApplicability applicabil
             return "unspecified";
     }
     return "invalid";
-}
-
-void appendEnergyChannelSource(std::ostream& stream,
-                               std::string_view label,
-                               const EnergyChannelSource& source)
-{
-    stream << ' ' << label << "_applicability="
-           << energyChannelApplicabilityName(source.applicability) << ' ' << label
-           << "_owner=" << std::quoted(source.owner);
 }
 
 const char* energyBalanceRejectionReasonName(EnergyBalanceRejectionReason reason) noexcept

@@ -47,7 +47,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <iosfwd>
 #include <limits>
 #include <optional>
 #include <span>
@@ -105,11 +104,6 @@ struct EnergyChannelSource {
 
     bool operator==(const EnergyChannelSource&) const = default;
 };
-
-/// Appends " <label>_applicability=<name> <label>_owner=<quoted owner>".
-void appendEnergyChannelSource(std::ostream& stream,
-                               std::string_view label,
-                               const EnergyChannelSource& source);
 
 /// Whether a channel's value may be absent: an absent value fails the flags
 /// of an Always channel and holds those of an Optional one.

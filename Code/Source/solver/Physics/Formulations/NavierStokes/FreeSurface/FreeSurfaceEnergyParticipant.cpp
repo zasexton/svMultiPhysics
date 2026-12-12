@@ -20,6 +20,7 @@
 #include "FE/TimeStepping/StepController.h"
 #include "FE/TimeStepping/StepIntegration.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,8 @@ namespace svmp::Physics::formulations::navier_stokes::free_surface {
 using namespace svmp::FE::level_set;
 using svmp::FE::LogRecord;
 using svmp::FE::logRecord;
+using svmp::FE::RecordValues;
+using svmp::FE::renderRecord;
 
 using svmp::FE::rank_log::oopCout;
 using svmp::FE::systems::acceptedGroupCount;
@@ -54,58 +57,18 @@ using svmp::FE::timestepping::stepRejectReasonName;
 
 namespace {
 
-// The channel words of the complete energy record, in catalogue order:
-// stored energies at the three endpoints, then the dissipation rates and the
-// external and numerical works.
-void appendCompleteEnergyChannelValues(
-    svmp::FE::LogRecord& log,
-    const svmp::FE::systems::EnergyBalanceCatalogue& catalogue,
-    const svmp::FE::systems::EnergyBalanceAttempt& record)
+// The aggregation classification under the names the complete energy
+// record layouts read.
+void setAggregationEnergy(RecordValues& values,
+                          const FreeSurfaceAggregationEnergyClassification& aggregation)
 {
-  using svmp::FE::systems::EnergyChannelKind;
-  const auto stored = catalogue.channels(EnergyChannelKind::Stored);
-  for (std::size_t i = 0u; i < stored.size(); ++i) {
-    log.value(stored[i].name + "_energy_before", record.values.stored_before[i])
-        .value(stored[i].name + "_energy_physical_endpoint", record.values.stored_physical_endpoint[i])
-        .value(stored[i].name + "_energy_after", record.values.stored_after[i]);
-  }
-  log.text("gas_energy_applicability", "not_applicable");
-  const auto rates = catalogue.channels(EnergyChannelKind::DissipationRate);
-  for (std::size_t i = 0u; i < rates.size(); ++i) {
-    log.value(rates[i].name + "_dissipation_rate", record.values.dissipation_rate[i]);
-  }
-  const auto external = catalogue.channels(EnergyChannelKind::ExternalWork);
-  for (std::size_t i = 0u; i < external.size(); ++i) {
-    log.value("external_" + external[i].name + "_work", record.values.external_work[i]);
-  }
-  const auto numerical = catalogue.channels(EnergyChannelKind::NumericalWork);
-  for (std::size_t i = 0u; i < numerical.size(); ++i) {
-    log.value("numerical_" + numerical[i].name + "_work", record.values.numerical_work[i]);
-  }
-}
-
-// "<kind>_<name>_applicability=... <kind>_<name>_owner=..." per channel, in
-// catalogue order; the owner in double quotes (std::quoted), as
-// systems::appendEnergyChannelSource writes it.
-void appendCompleteEnergyChannelSources(
-    svmp::FE::LogRecord& log,
-    const svmp::FE::systems::EnergyBalanceCatalogue& catalogue,
-    const svmp::FE::systems::EnergyBalanceAttempt& record)
-{
-  for (const auto kind : svmp::FE::systems::kEnergyChannelKinds) {
-    const auto channels = catalogue.channels(kind);
-    const auto& sources =
-        record.sources[svmp::FE::systems::energyChannelKindIndex(kind)];
-    for (std::size_t i = 0u; i < channels.size(); ++i) {
-      const std::string label =
-          std::string(svmp::FE::systems::energyChannelKindPrefix(kind)) + "_" + channels[i].name;
-      std::ostringstream owner;
-      owner << std::quoted(sources[i].owner);
-      log.text(label + "_applicability",
-               svmp::FE::systems::energyChannelApplicabilityName(sources[i].applicability))
-          .text(label + "_owner", owner.str());
-    }
-  }
+  values.set("aggregation_present", aggregation.present)
+      .set("aggregation_neutral", aggregation.neutral)
+      .set("aggregation_rootless", aggregation.rootless)
+      .set("aggregation_rooted_row_count", aggregation.rooted_row_count)
+      .set("aggregation_installed_pin_count", aggregation.installed_pin_count)
+      .set("aggregation_maximum_constraint_residual",
+           aggregation.maximum_constraint_residual);
 }
 
 // The records of this file were rank-0 console lines that set the console
@@ -1300,24 +1263,16 @@ void EnergyParticipant::publishAcceptedEnergy(
       }
       // Map entry R2.132; rank 0 prints it.
       keepConsolePrecision();
-      logRecord(LogRecord("LevelSetEnergyParticipant", "complete energy record")
-                    .diagnostic("free_surface_complete_energy_record")
-                    .rootOnly()
-                    .text("status", "not_published")
-                    .value("step", h.stepIndex())
-                    .value("attempt", free_surface_energy_attempt)
-                    .boolean("preceding_history_complete", preceding_history_complete)
-                    .boolean("accepted_history_contiguous", false)
-                    .value("missing_requirement_count", complete_energy_build.missing_requirements.size())
-                    .text("missing_requirements", missing_requirements.str())
-                    .boolean("aggregation_present", aggregation_energy.present)
-                    .boolean("aggregation_neutral", aggregation_energy.neutral)
-                    .boolean("aggregation_rootless", aggregation_energy.rootless)
-                    .value("aggregation_rooted_row_count", aggregation_energy.rooted_row_count)
-                    .value("aggregation_installed_pin_count", aggregation_energy.installed_pin_count)
-                    .value("aggregation_maximum_constraint_residual",
-                           aggregation_energy.maximum_constraint_residual)
-                    .boolean("complete_energy_record_connected", false));
+      RecordValues record_values;
+      record_values.set("step", h.stepIndex())
+          .set("attempt", free_surface_energy_attempt)
+          .set("preceding_history_complete", preceding_history_complete)
+          .set("missing_requirement_count",
+               complete_energy_build.missing_requirements.size())
+          .set("missing_requirements", missing_requirements.str());
+      setAggregationEnergy(record_values, aggregation_energy);
+      logRecord(renderRecord(energyBalanceUnpublishedRecordLayout(),
+                             record_values, true));
     } else {
       auto candidate =
           std::move(*complete_energy_build.candidate);
@@ -1335,63 +1290,14 @@ void EnergyParticipant::publishAcceptedEnergy(
           free_surface_energy_ledger.acceptedAttempts().back();
       // Map entries R2.132 and R2.131; rank 0 prints them.
       keepConsolePrecision();
-      LogRecord record_line("LevelSetEnergyParticipant", "complete energy record");
-      record_line.diagnostic("free_surface_complete_energy_record")
-          .rootOnly()
-          .text("status", "accepted")
-          .value("transaction_id", record.metadata.transaction_id)
-          .value("step", record.metadata.step)
-          .value("attempt", record.metadata.attempt)
-          .value("time_before", record.metadata.time_before)
-          .value("time_after", record.metadata.time_after)
-          .value("dt", record.metadata.dt)
-          .text("temporal_scheme", "backward_euler")
-          .value("physical_evaluation_time", record.metadata.physical_evaluation_time)
-          .value("physical_evaluation_stage_fraction", record.metadata.physical_evaluation_stage_fraction)
-          .value("algebraic_state_revision_before", record.metadata.algebraic_state_revision_before)
-          .value("physical_endpoint_algebraic_state_revision",
-                 record.metadata.physical_endpoint_algebraic_state_revision)
-          .value("algebraic_state_revision_after", record.metadata.algebraic_state_revision_after)
-          .value("snapshot_set_revision_before", record.metadata.snapshot_set_revision_before)
-          .value("physical_endpoint_snapshot_set_revision", record.metadata.physical_endpoint_snapshot_set_revision)
-          .value("snapshot_set_revision_after", record.metadata.snapshot_set_revision_after)
-          .value("mesh_topology_set_revision_before", record.metadata.mesh_topology_set_revision_before)
-          .value("physical_endpoint_mesh_topology_set_revision",
-                 record.metadata.physical_endpoint_mesh_topology_set_revision)
-          .value("mesh_topology_set_revision_after", record.metadata.mesh_topology_set_revision_after)
-          .value("cut_topology_set_revision_before", record.metadata.cut_topology_set_revision_before)
-          .value("physical_endpoint_cut_topology_set_revision",
-                 record.metadata.physical_endpoint_cut_topology_set_revision)
-          .value("cut_topology_set_revision_after", record.metadata.cut_topology_set_revision_after)
-          .boolean("extension_map_revision_present", false)
-          .boolean("geometry_pruning_occurred", false);
-      appendCompleteEnergyChannelValues(record_line, free_surface_energy_ledger.catalogue(), record);
-      record_line.value("stored_energy_change", record.accepted_stored_energy_change)
-          .value("physical_stored_energy_change", record.accepted_physical_stored_energy_change)
-          .value("maintenance_stored_energy_change", record.accepted_maintenance_stored_energy_change)
-          .value("integrated_physical_dissipation", record.accepted_integrated_physical_dissipation)
-          .value("external_work", record.accepted_external_work)
-          .value("numerical_work", record.accepted_numerical_work)
-          .value("accepted_balance_residual", record.accepted_balance_residual)
-          .boolean("aggregation_present", aggregation_energy.present)
-          .boolean("aggregation_neutral", aggregation_energy.neutral)
-          .value("aggregation_rooted_row_count", aggregation_energy.rooted_row_count)
-          .value("aggregation_installed_pin_count", aggregation_energy.installed_pin_count)
-          .value("aggregation_maximum_constraint_residual", aggregation_energy.maximum_constraint_residual)
-          .boolean("accepted_history_contiguous", true)
-          .boolean("complete_energy_record_connected", true);
-      logRecord(record_line);
-
-      LogRecord source_line("LevelSetEnergyParticipant", "complete energy channel sources");
-      source_line.diagnostic("free_surface_complete_energy_channel_sources")
-          .rootOnly()
-          .text("status", "accepted")
-          .value("transaction_id", record.metadata.transaction_id)
-          .value("step", record.metadata.step)
-          .value("attempt", record.metadata.attempt);
-      appendCompleteEnergyChannelSources(source_line, free_surface_energy_ledger.catalogue(), record);
-      source_line.boolean("complete_energy_record_connected", true);
-      logRecord(source_line);
+      auto record_values =
+          svmp::FE::systems::energyBalanceRecordValues(
+              free_surface_energy_ledger.catalogue(), record);
+      setAggregationEnergy(record_values, aggregation_energy);
+      logRecord(renderRecord(energyBalanceAcceptedRecordLayout(),
+                             record_values, true));
+      logRecord(renderRecord(energyBalanceChannelSourcesRecordLayout(),
+                             record_values, true));
     }
   }
   if (pending_free_surface_residual_work_stage.has_value()) {
@@ -1521,54 +1427,21 @@ void EnergyParticipant::recordRejectedAttempt(
         free_surface_energy_ledger.rejectedAttempts().back();
     // Map entry R2.132; rank 0 prints it.
     keepConsolePrecision();
-    logRecord(
-        LogRecord("LevelSetEnergyParticipant", "complete energy record")
-            .diagnostic("free_surface_complete_energy_record")
-            .rootOnly()
-            .text("status", "rejected")
-            .value("transaction_id", record.metadata.transaction_id)
-            .value("step", record.metadata.step)
-            .value("attempt", record.metadata.attempt)
-            .value("time_before", record.metadata.time_before)
-            .value("time_after", record.metadata.time_after)
-            .value("dt", record.metadata.dt)
-            .text("temporal_scheme", "backward_euler")
-            .text("time_loop_rejection_reason", stepRejectReasonName(reason))
-            .text("ledger_rejection_reason",
-                  svmp::FE::systems::energyBalanceRejectionReasonName(record.rejection_reason))
-            .value("algebraic_state_revision_before", record.metadata.algebraic_state_revision_before)
-            .value("snapshot_set_revision_before", record.metadata.snapshot_set_revision_before)
-            .value("mesh_topology_set_revision_before", record.metadata.mesh_topology_set_revision_before)
-            .value("cut_topology_set_revision_before", record.metadata.cut_topology_set_revision_before)
-            .boolean("extension_map_revision_before_available",
-                     record.metadata.extension_map_revision_before.has_value())
-            .value("extension_map_revision_before", record.metadata.extension_map_revision_before.value_or(0u))
-            .boolean("physical_endpoint_metadata_available", false)
-            .boolean("topology_event_endpoint_metadata_available", false)
-            .boolean("topology_change_mapped_to_preaccept",
-                     reason == svmp::FE::timestepping::StepRejectReason::CutTopologyChanged)
-            .boolean("balance_staged", false)
-            .boolean("trial_balance_values_available", false)
-            .value("accepted_stored_energy_change", record.accepted_stored_energy_change)
-            .value("accepted_physical_stored_energy_change", record.accepted_physical_stored_energy_change)
-            .value("accepted_maintenance_stored_energy_change", record.accepted_maintenance_stored_energy_change)
-            .value("accepted_integrated_physical_dissipation", record.accepted_integrated_physical_dissipation)
-            .value("accepted_external_work", record.accepted_external_work)
-            .value("accepted_numerical_work", record.accepted_numerical_work)
-            .value("accepted_balance_residual", record.accepted_balance_residual)
-            .boolean("accepted_history_contiguous", true)
-            .boolean("complete_energy_attempt_connected", true));
+    auto record_values =
+        svmp::FE::systems::energyBalanceRecordValues(
+            free_surface_energy_ledger.catalogue(), record);
+    record_values.set("time_loop_rejection_reason", stepRejectReasonName(reason))
+        .set("topology_change_mapped_to_preaccept",
+             reason == svmp::FE::timestepping::StepRejectReason::CutTopologyChanged);
+    logRecord(renderRecord(energyBalanceRejectedRecordLayout(),
+                           record_values, true));
   } else if (complete_free_surface_energy_connector_available) {
-    logRecord(LogRecord("LevelSetEnergyParticipant", "complete energy record")
-                  .diagnostic("free_surface_complete_energy_record")
-                  .rootOnly()
-                  .text("status", "not_published")
-                  .value("step", h.stepIndex() + 1)
-                  .value("attempt", free_surface_energy_attempt)
-                  .text("time_loop_rejection_reason", stepRejectReasonName(reason))
-                  .boolean("accepted_history_contiguous", false)
-                  .text("missing_requirements", "preceding_complete_energy_history")
-                  .boolean("complete_energy_attempt_connected", false));
+    RecordValues record_values;
+    record_values.set("step", h.stepIndex() + 1)
+        .set("attempt", free_surface_energy_attempt)
+        .set("time_loop_rejection_reason", stepRejectReasonName(reason));
+    logRecord(renderRecord(energyBalanceUnpublishedRejectionRecordLayout(),
+                           record_values, true));
   }
 }
 
