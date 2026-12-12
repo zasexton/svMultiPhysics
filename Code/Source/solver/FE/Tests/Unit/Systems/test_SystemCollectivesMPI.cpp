@@ -587,6 +587,60 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
     }
 }
 
+// The consensus of a whole word sequence throws the caller's texts on every
+// rank: a different word count, then a different word.  The overload that
+// takes a phase throws the texts of wordConsensusTexts, which keep their
+// bytes.
+TEST(SystemCollectivesMPI, MeshBoundaryTokenConsensusTakesItsTextsAsData)
+{
+    namespace record_support = systems::record_support;
+    constexpr record_support::WordConsensusTexts texts{.count_minimum_phase = "test/count_min",
+                                                       .count_maximum_phase = "test/count_max",
+                                                       .minimum_phase = "test/min",
+                                                       .maximum_phase = "test/max",
+                                                       .count_differs = "test: counts differ",
+                                                       .words_differ = "test: words differ"};
+    const auto consensus_message = [](const record_support::MeshBoundaryConsensusTokens& words, const auto& with) {
+        auto minimum = words;
+        auto maximum = words;
+        try {
+            record_support::requireMeshBoundaryTokenConsensus(world(), words, minimum, maximum, with);
+        } catch (const svmp::FE::InvalidArgumentException& error) {
+            return error.message();
+        }
+        return std::string("agreed");
+    };
+    const bool last = worldRank() == worldSize() - 1;
+    const record_support::MeshBoundaryConsensusTokens same{1u, 2u};
+    const record_support::MeshBoundaryConsensusTokens longer =
+        last ? record_support::MeshBoundaryConsensusTokens{1u, 2u, 3u} : same;
+    const record_support::MeshBoundaryConsensusTokens other =
+        last ? record_support::MeshBoundaryConsensusTokens{1u, 3u} : same;
+    EXPECT_EQ(consensus_message(same, texts), "agreed");
+    EXPECT_EQ(consensus_message(same, "test/phase"), "agreed");
+    EXPECT_EQ(consensus_message({}, texts), "agreed");
+
+    const auto phase_texts = record_support::wordConsensusTexts("test/phase");
+    for (const char* label : {phase_texts.count_minimum_phase, phase_texts.count_maximum_phase,
+                              phase_texts.minimum_phase, phase_texts.maximum_phase}) {
+        EXPECT_EQ(std::string(label), "test/phase");
+    }
+    const std::string todays_count_text =
+        "FESystem: fitted-ALE normal measurement consensus shape differs across active communicator ranks";
+    const std::string todays_words_text =
+        "FESystem: fitted-ALE normal declarations, stage metadata, or raw moments differ across active "
+        "communicator ranks";
+    EXPECT_EQ(std::string(phase_texts.count_differs), todays_count_text);
+    EXPECT_EQ(std::string(phase_texts.words_differ), todays_words_text);
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    EXPECT_EQ(consensus_message(longer, texts), texts.count_differs);
+    EXPECT_EQ(consensus_message(other, texts), texts.words_differ);
+    EXPECT_EQ(consensus_message(longer, "test/phase"), todays_count_text);
+    EXPECT_EQ(consensus_message(other, "test/phase"), todays_words_text);
+}
+
 // The active communicator of a DOF handler is its communicator while MPI
 // runs: the same handle, rank and size.
 TEST(SystemCollectivesMPI, ActiveCommunicatorOfADofHandlerIsItsCommunicator)

@@ -160,6 +160,54 @@ struct BoundaryIncidenceTexts {
     bool local_failed,
     const char* phase);
 
+/// The trace labels and texts of requireMeshBoundaryTokenConsensus (data of
+/// the caller).
+struct WordConsensusTexts {
+    const char* count_minimum_phase;  ///< trace label of the count minimum
+    const char* count_maximum_phase;  ///< trace label of the count maximum
+    const char* minimum_phase;        ///< trace label of the word minimum
+    const char* maximum_phase;        ///< trace label of the word maximum
+    const char* count_differs;        ///< thrown when the word counts differ
+    const char* words_differ;         ///< thrown when the words differ
+};
+
+/// The consensus texts with @p phase as every trace label, and the texts of
+/// the overload that takes a phase.
+[[nodiscard]] constexpr WordConsensusTexts wordConsensusTexts(
+    const char* phase) noexcept
+{
+    return WordConsensusTexts{
+        .count_minimum_phase = phase,
+        .count_maximum_phase = phase,
+        .minimum_phase = phase,
+        .maximum_phase = phase,
+        .count_differs =
+            "FESystem: fitted-ALE normal measurement consensus shape differs "
+            "across active communicator ranks",
+        .words_differ =
+            "FESystem: fitted-ALE normal declarations, stage metadata, or raw "
+            "moments differ across active communicator ranks"};
+}
+
+/**
+ * @brief Require @p local_tokens to be equal on every rank of @p comm.
+ *
+ * Agrees on the minimum and the maximum word count (labels
+ * texts.count_minimum_phase and texts.count_maximum_phase), then on the
+ * elementwise minimum and maximum of the words (texts.minimum_phase and
+ * texts.maximum_phase) into @p minimum_tokens and @p maximum_tokens, which
+ * hold copies of @p local_tokens.  Throws InvalidArgumentException with
+ * texts.count_differs or texts.words_differ on every rank.  Nothing is
+ * communicated on one rank, and no word reduction runs for zero words.
+ */
+void requireMeshBoundaryTokenConsensus(
+    const CollectiveCommunicator& comm,
+    const MeshBoundaryConsensusTokens& local_tokens,
+    MeshBoundaryConsensusTokens& minimum_tokens,
+    MeshBoundaryConsensusTokens& maximum_tokens,
+    const WordConsensusTexts& texts);
+
+/// requireMeshBoundaryTokenConsensus with wordConsensusTexts(@p phase).
 void requireMeshBoundaryTokenConsensus(
     const CollectiveCommunicator& comm,
     const MeshBoundaryConsensusTokens& local_tokens,

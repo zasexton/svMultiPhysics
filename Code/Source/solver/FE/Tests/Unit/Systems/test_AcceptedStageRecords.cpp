@@ -43,6 +43,7 @@ using svmp::FE::systems::runCollectiveRecordPhase;
 namespace record_support = svmp::FE::systems::record_support;
 namespace ts = svmp::FE::timestepping;
 using svmp::FE::systems::accepted_group_test::invalidArgument;
+using svmp::FE::systems::accepted_group_test::runtimeError;
 using svmp::FE::systems::accepted_group_test::thrownBy;
 
 struct TestDeclaration {
@@ -409,4 +410,57 @@ TEST(AcceptedStageRecords, IdenticalReplayEvaluatesEveryRowBeforeItsThrow)
 
     // No row: nothing to compare.
     EXPECT_NO_THROW(requireIdenticalReplay(0u, [](std::size_t) { return false; }, "test: rows differ"));
+}
+
+// ---- The agreed word preflight ----
+
+// On one rank the preflight runs the caller's work once and agrees with
+// itself: a word without cross-rank identity is admitted, the caller's own
+// failure is rethrown unchanged, and the remote kind overload of the record
+// phase rethrows the local failure after its failure action.
+TEST(AcceptedStageRecords, AgreedRecordWordsAcceptOpaqueWordsOnOneRank)
+{
+    using svmp::FE::systems::AgreedRecordWordsTexts;
+    using svmp::FE::systems::RemoteRankFailure;
+    using svmp::FE::systems::requireAgreedRecordWords;
+    const auto collective = serialCollective();
+    const AgreedRecordWordsTexts& texts = svmp::FE::systems::accepted_group_test::kPreflightTexts;
+
+    int calls = 0;
+    EXPECT_NO_THROW(requireAgreedRecordWords(
+        collective, texts, [&](record_support::MeshBoundaryConsensusTokens& words, bool& opaque) {
+            ++calls;
+            EXPECT_TRUE(words.empty());
+            EXPECT_FALSE(opaque);
+            record_support::appendMeshBoundaryToken(words, 3u);
+            opaque = true;
+        }));
+    EXPECT_EQ(calls, 1);
+
+    // No word at all is agreed too.
+    EXPECT_NO_THROW(requireAgreedRecordWords(
+        collective, texts, [](record_support::MeshBoundaryConsensusTokens&, bool&) {}));
+
+    EXPECT_EQ(thrownBy([&] {
+                  requireAgreedRecordWords(
+                      collective, texts, [](record_support::MeshBoundaryConsensusTokens&, bool&) {
+                          throw std::runtime_error("local failure");
+                      });
+              }),
+              runtimeError("local failure"));
+
+    for (const auto kind : {RemoteRankFailure::Kind::Runtime, RemoteRankFailure::Kind::InvalidArgument}) {
+        bool rolled_back = false;
+        EXPECT_EQ(thrownBy([&] {
+                      runCollectiveRecordPhase(
+                          collective, "test/phase", "remote failure", kind,
+                          [] { throw std::runtime_error("local failure"); }, [&] { rolled_back = true; });
+                  }),
+                  runtimeError("local failure"));
+        EXPECT_TRUE(rolled_back);
+        rolled_back = false;
+        EXPECT_NO_THROW(runCollectiveRecordPhase(
+            collective, "test/phase", "remote failure", kind, [] {}, [&] { rolled_back = true; }));
+        EXPECT_FALSE(rolled_back);
+    }
 }

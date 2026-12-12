@@ -59,6 +59,21 @@ inline std::pair<std::string, std::string> runtimeError(const char* text)
     return {"runtime", text};
 }
 
+// ---- The agreed word preflight ----
+
+/// Every text of an agreed word preflight, each one distinct.
+inline constexpr AgreedRecordWordsTexts kPreflightTexts{
+    .phase = "test/preflight",
+    .remote_failure = "test: another rank rejected the words",
+    .opaque_words = "test: opaque words",
+    .word_count = "test: word count",
+    .consensus = {.count_minimum_phase = "test/count_min",
+                  .count_maximum_phase = "test/count_max",
+                  .minimum_phase = "test/min",
+                  .maximum_phase = "test/max",
+                  .count_differs = "test: word counts differ",
+                  .words_differ = "test: words differ"}};
+
 } // namespace svmp::FE::systems::accepted_group_test
 
 #endif // SVMP_FE_TESTS_SYSTEMS_ACCEPTED_STAGE_RECORDS_TEST_SUPPORT_H

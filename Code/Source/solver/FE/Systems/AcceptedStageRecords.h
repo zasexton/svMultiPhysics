@@ -43,9 +43,11 @@
 #include "Systems/MeshBoundaryRecordSupport.h"
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -169,14 +171,16 @@ struct AcceptedStageRecordStore {
  * Runs @p local and agrees on its failure across the active communicator
  * (coordinateMeshBoundaryLocalFailure with @p phase).  When any rank
  * failed, @p on_failure runs on every rank, then the failing ranks rethrow
- * their exception and the others throw InvalidArgumentException with
+ * their exception and the others throw @p remote_kind with
  * @p remote_failure_message.
  */
 template <class Local, class OnFailure>
+    requires std::invocable<Local> && std::invocable<OnFailure>
 void runCollectiveRecordPhase(
     const CollectiveCommunicator& collective,
     const char* phase,
     const char* remote_failure_message,
+    RemoteRankFailure::Kind remote_kind,
     Local&& local,
     OnFailure&& on_failure)
 {
@@ -190,13 +194,32 @@ void runCollectiveRecordPhase(
             collective, local_exception != nullptr, phase)) {
         std::forward<OnFailure>(on_failure)();
         rethrowLocalOrThrowRemote(
-            local_exception,
-            {remote_failure_message, RemoteRankFailure::Kind::InvalidArgument});
+            local_exception, {remote_failure_message, remote_kind});
     }
+}
+
+/// runCollectiveRecordPhase whose other ranks throw InvalidArgumentException.
+template <class Local, class OnFailure>
+    requires std::invocable<Local> && std::invocable<OnFailure>
+void runCollectiveRecordPhase(
+    const CollectiveCommunicator& collective,
+    const char* phase,
+    const char* remote_failure_message,
+    Local&& local,
+    OnFailure&& on_failure)
+{
+    runCollectiveRecordPhase(
+        collective,
+        phase,
+        remote_failure_message,
+        RemoteRankFailure::Kind::InvalidArgument,
+        std::forward<Local>(local),
+        std::forward<OnFailure>(on_failure));
 }
 
 /// runCollectiveRecordPhase without a failure action.
 template <class Local>
+    requires std::invocable<Local>
 void runCollectiveRecordPhase(
     const CollectiveCommunicator& collective,
     const char* phase,
@@ -209,6 +232,78 @@ void runCollectiveRecordPhase(
         remote_failure_message,
         std::forward<Local>(local),
         [] {});
+}
+
+// ---- The agreed word preflight ----
+
+/// The texts of an agreed word preflight (data of the caller).
+struct AgreedRecordWordsTexts {
+    /// Label of the failure agreement.
+    const char* phase;
+    /// Thrown by a rank whose own work passed when another rank failed.
+    const char* remote_failure;
+    /// The exception type of remote_failure.
+    RemoteRankFailure::Kind remote_kind{
+        RemoteRankFailure::Kind::InvalidArgument};
+    /// A word holds a value without cross-rank identity, on several ranks.
+    const char* opaque_words;
+    /// More words than one MPI count can carry.
+    const char* word_count;
+    /// Labels and texts of the word consensus.
+    record_support::WordConsensusTexts consensus;
+};
+
+/**
+ * @brief Validate, append canonical words and agree on them, on every rank.
+ *
+ * Runs @p local(words, opaque) inside one agreed phase: the caller's
+ * validation and canonical word appends; @p opaque is set when a word holds
+ * a value without cross-rank identity.  In the same phase it refuses opaque
+ * words when the communicator has more than one rank, then a word count
+ * above the MPI count range, and copies the words into the two comparison
+ * buffers.  Every rank agrees on whether any rank failed
+ * (runCollectiveRecordPhase with texts.phase, texts.remote_failure and
+ * texts.remote_kind), then requires the words to be equal on every rank
+ * (record_support::requireMeshBoundaryTokenConsensus with
+ * texts.consensus).  Every allocation happens inside the agreed phase, so
+ * a rank that cannot allocate fails like any other local failure.
+ * Collective: every rank calls it in the same order.
+ */
+template <class Local>
+    requires std::invocable<Local&,
+                            record_support::MeshBoundaryConsensusTokens&,
+                            bool&>
+void requireAgreedRecordWords(
+    const CollectiveCommunicator& collective,
+    const AgreedRecordWordsTexts& texts,
+    Local&& local)
+{
+    record_support::MeshBoundaryConsensusTokens words;
+    record_support::MeshBoundaryConsensusTokens minimum_words;
+    record_support::MeshBoundaryConsensusTokens maximum_words;
+    bool opaque = false;
+    runCollectiveRecordPhase(
+        collective,
+        texts.phase,
+        texts.remote_failure,
+        texts.remote_kind,
+        [&] {
+            local(words, opaque);
+            FE_THROW_IF(
+                collective.size() > 1 && opaque,
+                InvalidArgumentException,
+                texts.opaque_words);
+            FE_THROW_IF(
+                words.size() >
+                    static_cast<std::size_t>(std::numeric_limits<int>::max()),
+                InvalidArgumentException,
+                texts.word_count);
+            minimum_words = words;
+            maximum_words = words;
+        },
+        [] {});
+    record_support::requireMeshBoundaryTokenConsensus(
+        collective, words, minimum_words, maximum_words, texts.consensus);
 }
 
 /**

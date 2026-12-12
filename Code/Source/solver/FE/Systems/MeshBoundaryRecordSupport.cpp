@@ -369,7 +369,7 @@ void requireMeshBoundaryTokenConsensus(
     const MeshBoundaryConsensusTokens& local_tokens,
     MeshBoundaryConsensusTokens& minimum_tokens,
     MeshBoundaryConsensusTokens& maximum_tokens,
-    const char* phase)
+    const WordConsensusTexts& texts)
 {
 #if FE_HAS_MPI
     if (comm.size() <= 1) {
@@ -383,7 +383,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "before",
         sequence,
-        phase,
+        texts.count_minimum_phase,
         1,
         MPI_UINT64_T,
         MPI_MIN,
@@ -398,7 +398,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "after",
         sequence,
-        phase,
+        texts.count_minimum_phase,
         1,
         MPI_UINT64_T,
         MPI_MIN,
@@ -407,7 +407,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "before",
         sequence,
-        phase,
+        texts.count_maximum_phase,
         1,
         MPI_UINT64_T,
         MPI_MAX,
@@ -422,7 +422,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "after",
         sequence,
-        phase,
+        texts.count_maximum_phase,
         1,
         MPI_UINT64_T,
         MPI_MAX,
@@ -430,8 +430,7 @@ void requireMeshBoundaryTokenConsensus(
     FE_THROW_IF(
         minimum_count != maximum_count,
         InvalidArgumentException,
-        "FESystem: fitted-ALE normal measurement consensus shape differs "
-        "across active communicator ranks");
+        texts.count_differs);
 
     const int token_count = static_cast<int>(local_tokens.size());
     if (token_count == 0) {
@@ -441,7 +440,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "before",
         sequence,
-        phase,
+        texts.minimum_phase,
         token_count,
         MPI_UINT64_T,
         MPI_MIN,
@@ -456,7 +455,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "after",
         sequence,
-        phase,
+        texts.minimum_phase,
         token_count,
         MPI_UINT64_T,
         MPI_MIN,
@@ -465,7 +464,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "before",
         sequence,
-        phase,
+        texts.maximum_phase,
         token_count,
         MPI_UINT64_T,
         MPI_MAX,
@@ -480,7 +479,7 @@ void requireMeshBoundaryTokenConsensus(
     debug::traceMpiCollective(
         "after",
         sequence,
-        phase,
+        texts.maximum_phase,
         token_count,
         MPI_UINT64_T,
         MPI_MAX,
@@ -488,15 +487,29 @@ void requireMeshBoundaryTokenConsensus(
     FE_THROW_IF(
         minimum_tokens != maximum_tokens,
         InvalidArgumentException,
-        "FESystem: fitted-ALE normal declarations, stage metadata, or raw "
-        "moments differ across active communicator ranks");
+        texts.words_differ);
 #else
     static_cast<void>(comm);
     static_cast<void>(local_tokens);
     static_cast<void>(minimum_tokens);
     static_cast<void>(maximum_tokens);
-    static_cast<void>(phase);
+    static_cast<void>(texts);
 #endif
+}
+
+void requireMeshBoundaryTokenConsensus(
+    const CollectiveCommunicator& comm,
+    const MeshBoundaryConsensusTokens& local_tokens,
+    MeshBoundaryConsensusTokens& minimum_tokens,
+    MeshBoundaryConsensusTokens& maximum_tokens,
+    const char* phase)
+{
+    requireMeshBoundaryTokenConsensus(
+        comm,
+        local_tokens,
+        minimum_tokens,
+        maximum_tokens,
+        wordConsensusTexts(phase));
 }
 
 } // namespace record_support
