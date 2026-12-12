@@ -65,6 +65,23 @@ std::uint64_t acceptedStageRevision(
     return revision.nonzeroValue();
 }
 
+void requireEndpointUnchanged(
+    std::uint64_t bound_endpoint_revision,
+    std::span<const Real> endpoint_state,
+    const CollectiveCommunicator& comm,
+    std::string_view revision_disagreement,
+    const char* changed)
+{
+    // The state revision is a collective: every rank computes it before any
+    // rank tests its bound revision.
+    const auto endpoint_revision =
+        collectiveStateRevision(endpoint_state, comm, revision_disagreement);
+    if (bound_endpoint_revision == 0u ||
+        endpoint_revision != bound_endpoint_revision) {
+        throw std::runtime_error(changed);
+    }
+}
+
 } // namespace systems
 } // namespace FE
 } // namespace svmp

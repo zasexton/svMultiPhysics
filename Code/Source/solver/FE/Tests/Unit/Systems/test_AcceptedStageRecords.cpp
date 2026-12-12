@@ -857,3 +857,88 @@ TEST(AcceptedStageRecords, StageRevisionKeepsItsWords)
     }
     EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, relabelled, state), base);
 }
+
+// Binding recomputes each stage's revision with the accepted endpoint
+// revision and sets both on every stage (the bound values the F0.3 goldens
+// pin); a zero endpoint revision is refused before any stage changes; the
+// stage's own payload, level, previous revision and geometry revision are
+// never touched.
+TEST(AcceptedStageRecords, EndpointBindingRecomputesEveryStageOrNone)
+{
+    using svmp::FE::systems::bindAcceptedStagesToEndpointRevision;
+    using group_test::kEndpointBindingTexts;
+    const std::vector<double> state{0.0, 1.5, -2.0, -0.0};
+    const std::vector<svmp::FE::systems::OperatorStageMeasurementMetadata> levels{
+        ts::endpointTimeLevel(fromBits(kEnd11)),
+        parameterStageLevel(kHalfRadius, fromBits(kTenth), fromBits(kStageTime))};
+    auto stages = group_test::provenanceStages(levels, state);
+    ASSERT_EQ(stages[0].stage_state_revision, 0x3d3a9521c2a9eca6u);
+    ASSERT_EQ(stages[1].stage_state_revision, 0xeb79e65cd4de0f84u);
+
+    EXPECT_EQ(thrownBy([&] {
+                  bindAcceptedStagesToEndpointRevision(
+                      std::span(stages), 0u, state, serialCollective(), kEndpointBindingTexts);
+              }),
+              runtimeError(kEndpointBindingTexts.endpoint_revision));
+    for (std::size_t index = 0u; index < stages.size(); ++index) {
+        EXPECT_EQ(stages[index].endpoint_state_revision, 5u);
+        EXPECT_EQ(stages[index].stage_state_revision,
+                  acceptedStageRevision(3u, 5u, 7u, levels[index], state));
+    }
+
+    bindAcceptedStagesToEndpointRevision(
+        std::span(stages), 11u, state, serialCollective(), kEndpointBindingTexts);
+    EXPECT_EQ(stages[0].stage_state_revision, 0xf60ced4c5189dce4u);
+    EXPECT_EQ(stages[1].stage_state_revision, 0x924372507709e4bau);
+    for (std::size_t index = 0u; index < stages.size(); ++index) {
+        const auto& stage = stages[index];
+        EXPECT_EQ(stage.endpoint_state_revision, 11u);
+        EXPECT_EQ(stage.stage_state_revision,
+                  acceptedStageRevision(3u, 11u, 7u, levels[index], state));
+        EXPECT_EQ(stage.previous_state_revision, 3u);
+        EXPECT_EQ(stage.geometry_revision.snapshot_revision_key, 7u);
+        EXPECT_EQ(stage.stage_level, levels[index]);
+        EXPECT_EQ(stage.payload, static_cast<int>(index));
+    }
+
+    // No stage: the endpoint revision is still checked, nothing is bound.
+    std::vector<group_test::ProvenanceStage> none;
+    EXPECT_NO_THROW(bindAcceptedStagesToEndpointRevision(
+        std::span(none), 11u, state, serialCollective(), kEndpointBindingTexts));
+    EXPECT_EQ(thrownBy([&] {
+                  bindAcceptedStagesToEndpointRevision(
+                      std::span(none), 0u, state, serialCollective(), kEndpointBindingTexts);
+              }),
+              runtimeError(kEndpointBindingTexts.endpoint_revision));
+}
+
+// The endpoint check requires the bound revision to be the state revision of
+// the finalized endpoint: a zero bound revision, another revision or another
+// state is refused with the caller's text.
+TEST(AcceptedStageRecords, EndpointUnchangedRequiresTheBoundRevision)
+{
+    using svmp::FE::systems::requireEndpointUnchanged;
+    using group_test::kEndpointChanged;
+    using group_test::kStateRevisionDisagreement;
+    const std::vector<double> endpoint{0.25, -1.0, 3.5};
+    const auto revision = svmp::FE::systems::stateRevision(endpoint);
+    ASSERT_NE(revision, 0u);
+    EXPECT_NO_THROW(requireEndpointUnchanged(
+        revision, endpoint, serialCollective(), kStateRevisionDisagreement, kEndpointChanged));
+    const auto check = [&](std::uint64_t bound, const std::vector<double>& state) {
+        return thrownBy([&] {
+            requireEndpointUnchanged(
+                bound, state, serialCollective(), kStateRevisionDisagreement, kEndpointChanged);
+        });
+    };
+    EXPECT_EQ(check(0u, endpoint), runtimeError(kEndpointChanged));
+    EXPECT_EQ(check(revision ^ 1u, endpoint), runtimeError(kEndpointChanged));
+    auto changed = endpoint;
+    changed.back() = std::nextafter(changed.back(), 4.0);
+    EXPECT_EQ(check(revision, changed), runtimeError(kEndpointChanged));
+    // The revision of the bits: -0 is not +0.
+    const std::vector<double> positive_zero{0.0};
+    const std::vector<double> negative_zero{-0.0};
+    EXPECT_EQ(check(svmp::FE::systems::stateRevision(positive_zero), negative_zero),
+              runtimeError(kEndpointChanged));
+}

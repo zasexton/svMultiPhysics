@@ -383,59 +383,6 @@ evaluateAcceptedFreeSurfaceContactStages(
   return stages;
 }
 
-void bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-    std::span<
-        FreeSurfaceAcceptedContactStageState> stages,
-    std::uint64_t endpoint_state_revision,
-    std::span<const svmp::FE::Real> stage_solution,
-    const svmp::FE::systems::CollectiveCommunicator& comm)
-{
-  const auto [minimum_revision, maximum_revision] =
-      collectiveMinMaxUint64(endpoint_state_revision, comm);
-  if (endpoint_state_revision == 0u ||
-      minimum_revision != maximum_revision) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] The pre-maintenance endpoint state revision must be nonzero and identical across the FE communicator.");
-  }
-  const auto local_stage_count =
-      static_cast<std::uint64_t>(stages.size());
-  const auto [minimum_stage_count, maximum_stage_count] =
-      collectiveMinMaxUint64(local_stage_count, comm);
-  if (minimum_stage_count != maximum_stage_count) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] Accepted contact-stage binding coverage differs across the FE communicator.");
-  }
-
-  std::vector<std::uint64_t> bound_stage_revisions;
-  std::exception_ptr local_revision_storage_failure;
-  try {
-    bound_stage_revisions.assign(stages.size(), 0u);
-  } catch (...) {
-    local_revision_storage_failure = std::current_exception();
-  }
-  requireCollectivePhasePreparation(
-      local_revision_storage_failure,
-      comm,
-      "accepted_contact_stage_bound_revision_storage");
-  for (std::size_t index = 0u; index < stages.size(); ++index) {
-    const auto& stage = stages[index];
-    bound_stage_revisions[index] = svmp::FE::systems::acceptedStageRevision(
-        stage.previous_state_revision,
-        endpoint_state_revision,
-        stage.geometry_revision.snapshot_revision_key,
-        stage.stage_level,
-        stage_solution);
-  }
-  svmp::FE::systems::requireWordConsensus(
-      bound_stage_revisions, comm,
-      "[svMultiPhysics::Application] Accepted contact-stage composite revision differs across the FE communicator.");
-
-  for (std::size_t index = 0u; index < stages.size(); ++index) {
-    stages[index].endpoint_state_revision = endpoint_state_revision;
-    stages[index].stage_state_revision = bound_stage_revisions[index];
-  }
-}
-
 std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
 captureAcceptedContactStageWallConstraints(
     const svmp::FE::systems::FESystem& system,

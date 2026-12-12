@@ -5384,12 +5384,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   EXPECT_EQ(minimum_pre_maintenance_revision,
             maximum_pre_maintenance_revision);
   ASSERT_NO_THROW(
-      bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-          contact_stages,
+      svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
+          std::span(contact_stages),
           pre_maintenance_endpoint_state_revision,
           std::span<const svmp::FE::Real>(
               solution.data(), solution.size()),
-          activeFESystemCommunicator(*sim.fe_system)));
+          activeFESystemCommunicator(*sim.fe_system),
+          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts));
   EXPECT_EQ(
       contact_stages.front().endpoint_state_revision,
       pre_maintenance_endpoint_state_revision);
@@ -7567,11 +7568,12 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   }
   bool local_stage_bind_rejected = false;
   try {
-    bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-        stages,
+    svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
+        std::span(stages),
         content_revision,
         rank_inconsistent_stage_solution,
-        svmp::MeshComm::world());
+        svmp::MeshComm::world(),
+        svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts);
   } catch (const std::runtime_error&) {
     local_stage_bind_rejected = true;
   }
@@ -7614,11 +7616,12 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   }
   bool local_provenance_bind_rejected = false;
   try {
-    bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-        rank_inconsistent_provenance_stages,
+    svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
+        std::span(rank_inconsistent_provenance_stages),
         content_revision,
         consistent_stage_solution,
-        svmp::MeshComm::world());
+        svmp::MeshComm::world(),
+        svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts);
   } catch (const std::runtime_error&) {
     local_provenance_bind_rejected = true;
   }
@@ -7640,11 +7643,12 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       stage_revision_before_rejected_bind);
 
   ASSERT_NO_THROW(
-      bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-          stages,
+      svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
+          std::span(stages),
           content_revision,
           consistent_stage_solution,
-          svmp::MeshComm::world()));
+          svmp::MeshComm::world(),
+          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts));
   EXPECT_EQ(stages.front().endpoint_state_revision, content_revision);
   EXPECT_EQ(
       stages.front().stage_state_revision,

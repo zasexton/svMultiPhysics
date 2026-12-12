@@ -15,8 +15,9 @@
  *        dissipations) of every declared interface with a dynamic contact
  *        law, evaluated on its authoritative geometry snapshot at the stage
  *        solution, reduced over the FE communicator, with the stage's
- *        temporal provenance and revision, and their binding to the accepted
- *        endpoint revision.
+ *        temporal provenance and revision (FE::systems::AcceptedStageProvenance;
+ *        the binding to the accepted endpoint revision is
+ *        FE::systems::bindAcceptedStagesToEndpointRevision).
  *
  * The functions were moved from Physics/Formulations/NavierStokes/
  * FreeSurface/FreeSurfaceContactStages with bodies, messages and collective
@@ -65,14 +66,6 @@ evaluateAcceptedFreeSurfaceContactStages(
     FE::Real step_length,
     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
     std::span<const FE::Real> stage_solution);
-
-/// Binds @p stages to the accepted endpoint @p endpoint_state_revision:
-/// recomputes their composite revisions with @p stage_solution.  Collective.
-void bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-    std::span<FreeSurfaceAcceptedContactStageState> stages,
-    std::uint64_t endpoint_state_revision,
-    std::span<const FE::Real> stage_solution,
-    const FE::systems::CollectiveCommunicator& comm);
 
 /**
  * @brief The accepted wall-contact cells of the accepted contact stages:

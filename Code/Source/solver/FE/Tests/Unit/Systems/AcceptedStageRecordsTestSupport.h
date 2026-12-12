@@ -18,7 +18,9 @@
 
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -203,6 +205,46 @@ inline constexpr AcceptedGroupTexts kGroupTexts{
     .preflight = kPreflightTexts,
     .publish_phase = "test/publish",
     .publish_remote = "test: another rank failed publication"};
+
+// ---- The provenance of an accepted stage ----
+
+/// A record of an accepted stage: its provenance and a payload of its own,
+/// which the endpoint binding leaves alone.
+struct ProvenanceStage : AcceptedStageProvenance {
+    int payload{0};
+};
+
+/// Every text of an endpoint binding, each one distinct.
+inline constexpr EndpointBindingTexts kEndpointBindingTexts{
+    .endpoint_revision = "test: endpoint revision",
+    .coverage = "test: stage count",
+    .storage_phase = "test/bound_revision_storage",
+    .stage_revision = "test: stage revision"};
+/// The texts of an endpoint check.
+inline constexpr const char* kStateRevisionDisagreement = "test: state revisions differ";
+inline constexpr const char* kEndpointChanged = "test: endpoint changed";
+
+/// One stage per level of @p levels, reconstructed from the previous
+/// revision 3 and the endpoint revision 5 on the snapshot 7 at @p state, its
+/// payload its index.
+inline std::vector<ProvenanceStage> provenanceStages(
+    std::span<const OperatorStageMeasurementMetadata> levels,
+    std::span<const Real> state)
+{
+    std::vector<ProvenanceStage> stages;
+    for (std::size_t index = 0u; index < levels.size(); ++index) {
+        ProvenanceStage stage;
+        stage.stage_level = levels[index];
+        stage.previous_state_revision = 3u;
+        stage.endpoint_state_revision = 5u;
+        stage.geometry_revision.snapshot_revision_key = 7u;
+        stage.stage_state_revision =
+            acceptedStageRevision(3u, 5u, 7u, stage.stage_level, state);
+        stage.payload = static_cast<int>(index);
+        stages.push_back(stage);
+    }
+    return stages;
+}
 
 } // namespace svmp::FE::systems::accepted_group_test
 

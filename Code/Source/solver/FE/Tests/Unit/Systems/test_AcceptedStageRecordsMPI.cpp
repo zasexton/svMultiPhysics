@@ -9,7 +9,8 @@
  * @file test_AcceptedStageRecordsMPI.cpp
  * @brief The accepted-stage record collectives on several ranks: every rank
  *        agrees on a failure of any rank, then on the words, and changes its
- *        records on every rank or none.
+ *        records on every rank or none; the endpoint binding and the endpoint
+ *        check of accepted stages agree before any rank changes or refuses.
  *
  * The failing rank is the last one, so each case runs at any rank count of
  * two or more.  The MPI collective trace (SVMP_MPI_COLLECTIVE_TRACE) shows
@@ -22,6 +23,7 @@
 #include "Core/FEException.h"
 #include "Systems/AcceptedStageRecords.h"
 #include "Tests/Unit/Systems/AcceptedStageRecordsTestSupport.h"
+#include "TimeStepping/StepIntegration.h"
 
 #include <mpi.h>
 
@@ -31,6 +33,7 @@
 #include <optional>
 #include <ostream>
 #include <regex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -460,4 +463,124 @@ TEST(AcceptedStageRecordsMPI, OneRankContextMakesNoCollectiveCall)
     EXPECT_EQ(records.history().size(), 4u);
     EXPECT_EQ(records.pending().size(), 2u);
     EXPECT_FALSE(records.transactionActive());
+}
+
+// ---- The provenance of an accepted stage ----
+
+namespace {
+
+/// The stages of the binding cases: an endpoint level at 1.1 and one at 0.9,
+/// reconstructed at kProvenanceState.
+const std::vector<double> kProvenanceState{0.0, 1.5, -2.0, -0.0};
+
+std::vector<systems::OperatorStageMeasurementMetadata> provenanceLevels()
+{
+    return {svmp::FE::timestepping::endpointTimeLevel(1.1),
+            svmp::FE::timestepping::endpointTimeLevel(0.9)};
+}
+
+} // namespace
+
+// The binding agrees on the endpoint revision, then on the stage count, then
+// on each recomputed stage revision, before it changes any stage: a
+// difference on the last rank alone throws the same text on every rank and
+// leaves every rank's stages as they were.  Agreed inputs bind every stage
+// on every rank.
+TEST(AcceptedStageRecordsMPI, EndpointBindingAgreesOnEveryRankBeforeItBinds)
+{
+    using group_test::kEndpointBindingTexts;
+    const auto levels = provenanceLevels();
+    const auto unbound = group_test::provenanceStages(levels, kProvenanceState);
+    const auto bind = [&](std::vector<group_test::ProvenanceStage>& stages,
+                          std::uint64_t endpoint_revision,
+                          const std::vector<double>& state) {
+        return thrownBy([&] {
+            systems::bindAcceptedStagesToEndpointRevision(
+                std::span(stages), endpoint_revision, state, world(), kEndpointBindingTexts);
+        });
+    };
+    const auto expect_unbound = [&](const std::vector<group_test::ProvenanceStage>& stages) {
+        ASSERT_EQ(stages.size(), unbound.size());
+        for (std::size_t index = 0u; index < stages.size(); ++index) {
+            EXPECT_EQ(stages[index].endpoint_state_revision, 5u);
+            EXPECT_EQ(stages[index].stage_state_revision, unbound[index].stage_state_revision);
+        }
+    };
+
+    // The endpoint revision: another value, or zero, on the last rank.
+    auto stages = unbound;
+    EXPECT_EQ(bind(stages, lastRank() ? 12u : 11u, kProvenanceState),
+              runtimeError(kEndpointBindingTexts.endpoint_revision));
+    expect_unbound(stages);
+    EXPECT_EQ(bind(stages, lastRank() ? 0u : 11u, kProvenanceState),
+              runtimeError(kEndpointBindingTexts.endpoint_revision));
+    expect_unbound(stages);
+
+    // The stage count: one stage fewer on the last rank.
+    auto fewer = unbound;
+    if (lastRank()) {
+        fewer.pop_back();
+    }
+    EXPECT_EQ(bind(fewer, 11u, kProvenanceState), runtimeError(kEndpointBindingTexts.coverage));
+    EXPECT_EQ(fewer.front().endpoint_state_revision, 5u);
+
+    // A recomputed revision: another stage state, or another stage time of the
+    // second stage, on the last rank.
+    auto changed_state = kProvenanceState;
+    if (lastRank()) {
+        changed_state[1] = 2.5;
+    }
+    EXPECT_EQ(bind(stages, 11u, changed_state), runtimeError(kEndpointBindingTexts.stage_revision));
+    expect_unbound(stages);
+    auto moved = unbound;
+    if (lastRank()) {
+        moved.back().stage_level = svmp::FE::timestepping::endpointTimeLevel(0.8);
+    }
+    EXPECT_EQ(bind(moved, 11u, kProvenanceState), runtimeError(kEndpointBindingTexts.stage_revision));
+    expect_unbound(moved);
+
+    // Agreed: every stage binds on every rank.
+    EXPECT_EQ(bind(stages, 11u, kProvenanceState), Thrown("none", ""));
+    for (std::size_t index = 0u; index < stages.size(); ++index) {
+        EXPECT_EQ(stages[index].endpoint_state_revision, 11u);
+        EXPECT_EQ(stages[index].stage_state_revision,
+                  systems::acceptedStageRevision(3u, 11u, 7u, levels[index], kProvenanceState));
+        EXPECT_EQ(stages[index].payload, static_cast<int>(index));
+    }
+    const auto [minimum, maximum] = systems::collectiveMinMaxUint64(stages.back().stage_state_revision, world());
+    EXPECT_EQ(minimum, maximum);
+}
+
+// The endpoint check enters the state-revision collective on every rank
+// before any rank tests its bound revision: with every bound revision zero
+// and a state that differs on the last rank, every rank throws the
+// disagreement text, not the change text.  A zero bound revision on the last
+// rank alone fails there after the collective, and the ranks stay in step.
+TEST(AcceptedStageRecordsMPI, EndpointUnchangedComputesTheRevisionOnEveryRankFirst)
+{
+    using group_test::kEndpointChanged;
+    using group_test::kStateRevisionDisagreement;
+    const std::vector<double> endpoint{0.25, -1.0, 3.5};
+    const auto revision = systems::stateRevision(endpoint);
+    const auto check = [&](std::uint64_t bound, const std::vector<double>& state) {
+        return thrownBy([&] {
+            systems::requireEndpointUnchanged(bound, state, world(), kStateRevisionDisagreement, kEndpointChanged);
+        });
+    };
+
+    auto differing = endpoint;
+    if (lastRank()) {
+        differing.back() = 4.5;
+    }
+    ASSERT_EQ(check(0u, differing), runtimeError(kStateRevisionDisagreement));
+    EXPECT_EQ(check(revision, differing), runtimeError(kStateRevisionDisagreement));
+
+    EXPECT_EQ(check(lastRank() ? 0u : revision, endpoint),
+              lastRank() ? runtimeError(kEndpointChanged) : Thrown("none", ""));
+    const std::uint64_t marker = 0x5a5au;
+    const auto [minimum, maximum] = systems::collectiveMinMaxUint64(marker, world());
+    EXPECT_EQ(minimum, marker);
+    EXPECT_EQ(maximum, marker);
+
+    EXPECT_EQ(check(revision, endpoint), Thrown("none", ""));
 }

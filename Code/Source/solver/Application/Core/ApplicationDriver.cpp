@@ -2726,8 +2726,6 @@ using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAccepted
 using svmp::FE::level_set::makeAcceptedSnapshotWallConstraint;
 using svmp::FE::level_set::canonicalizeAcceptedWallConstraints;
 using svmp::Physics::formulations::navier_stokes::free_surface::captureAcceptedContactStageWallConstraints;
-using svmp::Physics::formulations::navier_stokes::free_surface::bindAcceptedFreeSurfaceContactStagesToEndpointRevision;
-using svmp::Physics::formulations::navier_stokes::free_surface::assertAcceptedFreeSurfaceContactStageEndpointUnchanged;
 
 std::shared_ptr<svmp::FE::geometry::GeometryMapping>
 createCellGeometryMapping(
@@ -3115,15 +3113,13 @@ svmp::FE::level_set::LevelSetMaintenanceHost levelSetMaintenanceHost(
 }
 
 // The accepted wall-contact cells of one maintained level-set field (the
-// conservative-phase reconciliation leaves them unchanged), and the accepted
-// dynamic contact stage they were taken from, if any.
+// conservative-phase reconciliation leaves them unchanged), and the
+// provenance of the accepted dynamic contact stage they were taken from, if
+// any.
 struct LevelSetWallAwareMaintenanceContext {
   std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
       local_constraints{};
-  svmp::FE::systems::OperatorStageMeasurementMetadata stage_level{};
-  std::uint64_t previous_state_revision{0u};
-  std::uint64_t endpoint_state_revision{0u};
-  std::uint64_t stage_state_revision{0u};
+  svmp::FE::systems::AcceptedStageProvenance stage{};
 };
 
 LevelSetWallAwareMaintenanceContext
@@ -3332,26 +3328,22 @@ resolveLevelSetWallAwareMaintenanceContext(
       svmp::FE::systems::requireCoefficientWordConsensus(
           stage_parameters, stage_comm, parameter_text);
       if (!dynamic_stage_initialized) {
-        resolved.stage_level = stage_level;
-        resolved.previous_state_revision =
-            accepted_dynamic_stage->previous_state_revision;
-        resolved.endpoint_state_revision =
-            accepted_dynamic_stage->endpoint_state_revision;
-        resolved.stage_state_revision =
-            accepted_dynamic_stage->stage_state_revision;
+        resolved.stage =
+            static_cast<const svmp::FE::systems::AcceptedStageProvenance&>(
+                *accepted_dynamic_stage);
         dynamic_stage_initialized = true;
       } else {
         // One stage: the same stage time, stage fraction and integrator
         // parameters (names and values in list order), whatever the attempt.
         const bool local_same_stage_provenance =
-            resolved.stage_level.state_time == stage_level.state_time &&
-            resolved.stage_level.stage_fraction ==
+            resolved.stage.stage_level.state_time == stage_level.state_time &&
+            resolved.stage.stage_level.stage_fraction ==
                 stage_level.stage_fraction &&
-            resolved.stage_level.integrator_parameters ==
+            resolved.stage.stage_level.integrator_parameters ==
                 stage_level.integrator_parameters &&
-            resolved.previous_state_revision ==
+            resolved.stage.previous_state_revision ==
                 accepted_dynamic_stage->previous_state_revision &&
-            resolved.endpoint_state_revision ==
+            resolved.stage.endpoint_state_revision ==
                 accepted_dynamic_stage->endpoint_state_revision;
         if (globalMinDouble(local_same_stage_provenance ? 1.0 : 0.0, comm) !=
             1.0) {

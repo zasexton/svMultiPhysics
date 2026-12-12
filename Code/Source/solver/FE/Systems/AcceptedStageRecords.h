@@ -49,6 +49,7 @@
 #include "Systems/FESystem.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/OperatorStageMetadata.h"
+#include "Systems/SystemCollectives.h"
 
 #include <algorithm>
 #include <concepts>
@@ -58,6 +59,8 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -841,6 +844,94 @@ struct AcceptedStageProvenance {
     std::uint64_t snapshot_revision,
     const OperatorStageMeasurementMetadata& stage_level,
     std::span<const Real> stage_state) noexcept;
+
+/// The texts of an endpoint binding (data of the caller); every check
+/// throws std::runtime_error.
+struct EndpointBindingTexts {
+    /// The endpoint revision is zero on a rank, or differs across ranks.
+    const char* endpoint_revision;
+    /// The number of stages differs across ranks.
+    const char* coverage;
+    /// The phase of the agreement on the storage of the recomputed
+    /// revisions (runCollectivePreparation).
+    std::string_view storage_phase;
+    /// A recomputed stage revision differs across ranks.
+    const char* stage_revision;
+};
+
+/**
+ * @brief Bind the accepted stages @p stages to the accepted endpoint
+ *        revision @p endpoint_state_revision, on every rank of @p comm or
+ *        on none.
+ *
+ * Every rank agrees, in order: that the endpoint revision is nonzero and the
+ * same on every rank (texts.endpoint_revision); on the number of stages
+ * (requireWordConsensus with texts.coverage); on the storage of the
+ * recomputed revisions (runCollectivePreparation with texts.storage_phase);
+ * and on each stage's revision recomputed with acceptedStageRevision from
+ * the stage's previous revision, @p endpoint_state_revision, its snapshot
+ * revision, its level and @p stage_state (requireWordConsensus with
+ * texts.stage_revision).  Only then are the endpoint and stage revisions of
+ * every stage set, which cannot fail; when a check fails no stage changes.
+ * Collective over @p comm.
+ */
+template <class Stage>
+    requires std::derived_from<Stage, AcceptedStageProvenance>
+void bindAcceptedStagesToEndpointRevision(
+    std::span<Stage> stages,
+    std::uint64_t endpoint_state_revision,
+    std::span<const Real> stage_state,
+    const CollectiveCommunicator& comm,
+    const EndpointBindingTexts& texts)
+{
+    const auto [minimum_revision, maximum_revision] =
+        collectiveMinMaxUint64(endpoint_state_revision, comm);
+    if (endpoint_state_revision == 0u ||
+        minimum_revision != maximum_revision) {
+        throw std::runtime_error(texts.endpoint_revision);
+    }
+    const auto stage_count = static_cast<std::uint64_t>(stages.size());
+    requireWordConsensus(
+        std::span<const std::uint64_t>(&stage_count, 1u), comm, texts.coverage);
+
+    std::vector<std::uint64_t> bound_stage_revisions;
+    runCollectivePreparation(comm, texts.storage_phase, [&] {
+        bound_stage_revisions.assign(stages.size(), 0u);
+    });
+    for (std::size_t index = 0u; index < stages.size(); ++index) {
+        const AcceptedStageProvenance& stage = stages[index];
+        bound_stage_revisions[index] = acceptedStageRevision(
+            stage.previous_state_revision,
+            endpoint_state_revision,
+            stage.geometry_revision.snapshot_revision_key,
+            stage.stage_level,
+            stage_state);
+    }
+    requireWordConsensus(bound_stage_revisions, comm, texts.stage_revision);
+
+    for (std::size_t index = 0u; index < stages.size(); ++index) {
+        AcceptedStageProvenance& stage = stages[index];
+        stage.endpoint_state_revision = endpoint_state_revision;
+        stage.stage_state_revision = bound_stage_revisions[index];
+    }
+}
+
+/**
+ * @brief Require the finalized endpoint state @p endpoint_state to be the
+ *        one the stages were reconstructed from.
+ *
+ * Computes collectiveStateRevision(@p endpoint_state, @p comm,
+ * @p revision_disagreement) first, on every rank and whatever
+ * @p bound_endpoint_revision is (it is a collective); then throws
+ * std::runtime_error(@p changed) when @p bound_endpoint_revision is zero or
+ * differs from it.  Collective over @p comm.
+ */
+void requireEndpointUnchanged(
+    std::uint64_t bound_endpoint_revision,
+    std::span<const Real> endpoint_state,
+    const CollectiveCommunicator& comm,
+    std::string_view revision_disagreement,
+    const char* changed);
 
 } // namespace systems
 } // namespace FE

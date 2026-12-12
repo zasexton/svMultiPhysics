@@ -33,23 +33,6 @@ using svmp::FE::systems::requireCollectivePhasePreparation;
 
 } // namespace
 
-
-void assertAcceptedFreeSurfaceContactStageEndpointUnchanged(
-    std::uint64_t expected_endpoint_algebraic_revision,
-    std::span<const svmp::FE::Real> endpoint_solution,
-    const svmp::FE::systems::CollectiveCommunicator& comm)
-{
-  const auto endpoint_algebraic_revision =
-      collectiveLevelSetMaintenanceAlgebraicRevision(
-          endpoint_solution, comm);
-  if (expected_endpoint_algebraic_revision == 0u ||
-      endpoint_algebraic_revision !=
-          expected_endpoint_algebraic_revision) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] The finalized endpoint state differs from the endpoint used to reconstruct accepted contact-stage provenance.");
-  }
-}
-
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 
 ContactStageParticipant::ContactStageParticipant(
@@ -254,15 +237,18 @@ void ContactStageParticipant::bindAcceptedStagesToEndpoint(
     std::uint64_t pending_pre_maintenance_endpoint_state_revision)
 {
   if (has_dynamic_contact_stage) {
-    assertAcceptedFreeSurfaceContactStageEndpointUnchanged(
+    svmp::FE::systems::requireEndpointUnchanged(
         pending_contact_stage_endpoint_algebraic_revision,
         endpoint_solution,
-        active_comm);
-    bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-        pending_contact_stages,
+        active_comm,
+        svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
+        kAcceptedContactStageEndpointChangedText);
+    svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
+        std::span(pending_contact_stages),
         pending_pre_maintenance_endpoint_state_revision,
         pending_contact_stage_solution,
-        active_comm);
+        active_comm,
+        kAcceptedContactStageBindingTexts);
   }
 }
 

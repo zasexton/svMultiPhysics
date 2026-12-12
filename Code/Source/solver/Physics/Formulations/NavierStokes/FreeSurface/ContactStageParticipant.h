@@ -25,6 +25,7 @@
 #include "FE/Core/Types.h"
 #include "FE/LevelSet/LevelSetWallContactConstraint.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
+#include "FE/Systems/AcceptedStageRecords.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
@@ -41,13 +42,24 @@
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
-/// Requires @p endpoint_solution to have the algebraic revision
-/// @p expected_endpoint_algebraic_revision (nonzero) used to reconstruct the
-/// accepted contact stages.  Collective.
-void assertAcceptedFreeSurfaceContactStageEndpointUnchanged(
-    std::uint64_t expected_endpoint_algebraic_revision,
-    std::span<const FE::Real> endpoint_solution,
-    const FE::systems::CollectiveCommunicator& comm);
+/// Thrown when the finalized endpoint state is not the one the accepted
+/// contact stages were reconstructed from
+/// (FE::systems::requireEndpointUnchanged).
+inline constexpr const char* kAcceptedContactStageEndpointChangedText =
+    "[svMultiPhysics::Application] The finalized endpoint state differs from the endpoint used to reconstruct accepted contact-stage provenance.";
+
+/// The texts of the binding of the accepted contact stages to the accepted
+/// endpoint revision (FE::systems::bindAcceptedStagesToEndpointRevision).
+inline constexpr FE::systems::EndpointBindingTexts
+    kAcceptedContactStageBindingTexts{
+        .endpoint_revision =
+            "[svMultiPhysics::Application] The pre-maintenance endpoint state revision must be nonzero and identical across the FE communicator.",
+        .coverage =
+            "[svMultiPhysics::Application] Accepted contact-stage binding coverage differs across the FE communicator.",
+        .storage_phase = "accepted_contact_stage_bound_revision_storage",
+        .stage_revision =
+            "[svMultiPhysics::Application] Accepted contact-stage composite revision differs across the FE communicator.",
+    };
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 class ContactStageParticipant final

@@ -7,6 +7,7 @@
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 
 #include "FE/Backends/Interfaces/BackendFactory.h"
 #include "FE/Backends/Interfaces/GenericVector.h"
@@ -478,8 +479,9 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
     }
     EXPECT_EQ(stages[0].stage_state_revision, 0x3d3a9521c2a9eca6u);
     EXPECT_EQ(stages[1].stage_state_revision, 0xeb79e65cd4de0f84u);
-    free_surface::bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-        stages, 11u, solution, svmp::FE::systems::CollectiveCommunicator{});
+    svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
+        std::span(stages), 11u, solution, svmp::FE::systems::CollectiveCommunicator{},
+        free_surface::kAcceptedContactStageBindingTexts);
     EXPECT_EQ(stages[0].endpoint_state_revision, 11u);
     EXPECT_EQ(stages[1].endpoint_state_revision, 11u);
     EXPECT_EQ(stages[0].previous_state_revision, 3u);

@@ -9424,16 +9424,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // then bind the preserved endpoint content and recompute the composite
   // stage hash after acceptStep has changed backend mutation counters.
   ASSERT_NO_THROW(
-      assertAcceptedFreeSurfaceContactStageEndpointUnchanged(
+      svmp::FE::systems::requireEndpointUnchanged(
           endpoint_state_revision,
           accepted_callback_endpoint,
-          activeFESystemCommunicator(*sim.fe_system)));
+          activeFESystemCommunicator(*sim.fe_system),
+          svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
+          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageEndpointChangedText));
   ASSERT_NO_THROW(
-      bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
-          contact_stages,
+      svmp::FE::systems::bindAcceptedStagesToEndpointRevision(
+          std::span(contact_stages),
           pre_maintenance_endpoint_state_revision,
           contact_stage_candidate.stage_solution,
-          activeFESystemCommunicator(*sim.fe_system)));
+          activeFESystemCommunicator(*sim.fe_system),
+          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageBindingTexts));
   EXPECT_EQ(
       contact_stages.front().endpoint_state_revision,
       pre_maintenance_endpoint_state_revision);
@@ -9454,18 +9457,22 @@ TEST(ApplicationDriverLevelSetWorkflows,
           bound_stage_level,
           contact_stage_candidate.stage_solution));
   ASSERT_NO_THROW(
-      assertAcceptedFreeSurfaceContactStageEndpointUnchanged(
+      svmp::FE::systems::requireEndpointUnchanged(
           pre_maintenance_endpoint_state_revision,
           accepted_callback_endpoint,
-          activeFESystemCommunicator(*sim.fe_system)));
+          activeFESystemCommunicator(*sim.fe_system),
+          svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
+          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageEndpointChangedText));
   auto stale_endpoint_solution = endpoint_solution;
   ASSERT_FALSE(stale_endpoint_solution.empty());
   stale_endpoint_solution.back() += svmp::FE::Real{0.125};
   EXPECT_THROW(
-      assertAcceptedFreeSurfaceContactStageEndpointUnchanged(
+      svmp::FE::systems::requireEndpointUnchanged(
           pre_maintenance_endpoint_state_revision,
           stale_endpoint_solution,
-          activeFESystemCommunicator(*sim.fe_system)),
+          activeFESystemCommunicator(*sim.fe_system),
+          svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
+          svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedContactStageEndpointChangedText),
       std::runtime_error);
   const auto endpoint_contact_stages =
       evaluateAcceptedFreeSurfaceContactStages(
