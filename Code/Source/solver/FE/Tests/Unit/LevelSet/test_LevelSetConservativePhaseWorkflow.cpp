@@ -83,11 +83,11 @@ TEST(LevelSetConservativePhaseWorkflow, ArtifactFingerprintMixesStringsByContent
 TEST(LevelSetConservativePhaseWorkflow, MaintenanceScheduleWordsAreCanonical)
 {
     std::vector<std::uint64_t> words;
-    ls::appendMaintenanceScheduleBool(words, true);
-    ls::appendMaintenanceScheduleSigned(words, -1);
-    ls::appendMaintenanceScheduleReal(words, 1.0);
-    ls::appendMaintenanceScheduleString(words, "ab");
-    ls::appendMaintenanceScheduleEnum(words, ls::MaintenanceSubstage::Limiting);
+    svmp::FE::appendCanonicalBool(words, true);
+    svmp::FE::appendCanonicalSignExtended(words, -1);
+    svmp::FE::appendCanonicalReal(words, 1.0);
+    svmp::FE::appendCanonicalString(words, "ab");
+    svmp::FE::appendCanonicalSignExtended(words, ls::MaintenanceSubstage::Limiting);
     const std::vector<std::uint64_t> expected{
         1u, ~std::uint64_t{0}, 0x3ff0000000000000ull, 2u, 97u, 98u, 1u};
     EXPECT_EQ(words, expected);

@@ -21,12 +21,11 @@
  */
 
 #include "Core/Types.h"
+#include "Core/WordDigest.h"
 
-#include <bit>
 #include <cstdint>
 #include <span>
 #include <string_view>
-#include <type_traits>
 #include <vector>
 
 namespace svmp {
@@ -46,67 +45,6 @@ struct CanonicalLevelSetMaintenanceSchedule {
   std::vector<std::uint64_t> words{};
   bool supported{true};
 };
-
-// Appending canonical words.
-// Moved from Application/Core/ApplicationDriver.cpp (lines 3625-3681 at 7d9ddc8a)
-// with bodies, messages and collective order unchanged.
-inline void appendMaintenanceScheduleWord(
-    std::vector<std::uint64_t>& words,
-    std::uint64_t value)
-{
-  words.push_back(value);
-}
-
-inline void appendMaintenanceScheduleBool(
-    std::vector<std::uint64_t>& words,
-    bool value)
-{
-  appendMaintenanceScheduleWord(words, value ? 1u : 0u);
-}
-
-inline void appendMaintenanceScheduleSigned(
-    std::vector<std::uint64_t>& words,
-    std::int64_t value)
-{
-  appendMaintenanceScheduleWord(
-      words, static_cast<std::uint64_t>(value));
-}
-
-template <typename Enum>
-inline void appendMaintenanceScheduleEnum(
-    std::vector<std::uint64_t>& words,
-    Enum value)
-{
-  static_assert(std::is_enum_v<Enum>);
-  using Underlying = std::underlying_type_t<Enum>;
-  if constexpr (std::is_signed_v<Underlying>) {
-    appendMaintenanceScheduleSigned(
-        words, static_cast<std::int64_t>(value));
-  } else {
-    appendMaintenanceScheduleWord(
-        words, static_cast<std::uint64_t>(value));
-  }
-}
-
-inline void appendMaintenanceScheduleReal(
-    std::vector<std::uint64_t>& words,
-    double value)
-{
-  appendMaintenanceScheduleWord(
-      words, std::bit_cast<std::uint64_t>(value));
-}
-
-inline void appendMaintenanceScheduleString(
-    std::vector<std::uint64_t>& words,
-    std::string_view value)
-{
-  appendMaintenanceScheduleWord(
-      words, static_cast<std::uint64_t>(value.size()));
-  for (const unsigned char byte : value) {
-    appendMaintenanceScheduleWord(
-        words, static_cast<std::uint64_t>(byte));
-  }
-}
 
 /**
  * @brief Exact all-rank agreement of canonical maintenance words.

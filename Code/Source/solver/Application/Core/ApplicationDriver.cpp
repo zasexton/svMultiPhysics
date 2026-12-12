@@ -1109,15 +1109,14 @@ bool hasExplicitUnsupportedConservativePhasePointwiseWallContract(
 // adds the static capillary equilibrium: action bit 11 and its words.
 using svmp::FE::level_set::LevelSetMaintenanceScheduleStage;
 
-// The schedule words and their append helpers are in
-// FE/LevelSet/LevelSetMaintenanceSchedule.h.
+// The schedule words are in FE/LevelSet/LevelSetMaintenanceSchedule.h and
+// their append entries in FE/Core/WordDigest.h.
 using svmp::FE::level_set::CanonicalLevelSetMaintenanceSchedule;
-using svmp::FE::level_set::appendMaintenanceScheduleBool;
-using svmp::FE::level_set::appendMaintenanceScheduleEnum;
-using svmp::FE::level_set::appendMaintenanceScheduleReal;
-using svmp::FE::level_set::appendMaintenanceScheduleSigned;
-using svmp::FE::level_set::appendMaintenanceScheduleString;
-using svmp::FE::level_set::appendMaintenanceScheduleWord;
+using svmp::FE::appendCanonicalBool;
+using svmp::FE::appendCanonicalReal;
+using svmp::FE::appendCanonicalSignExtended;
+using svmp::FE::appendCanonicalString;
+using svmp::FE::appendCanonicalWord;
 
 using svmp::FE::level_set::CanonicalLevelSetMaintenanceGeometryState;
 using svmp::FE::level_set::appendCanonicalLevelSetMaintenanceGeometrySection;
@@ -1161,7 +1160,7 @@ canonicalLevelSetMaintenanceRequestSchedule(
 
   for (const auto& request : requests) {
     const auto capillary_options = effectiveStaticCapillaryEquilibriumOptions(request);
-    appendMaintenanceScheduleWord(
+    appendCanonicalWord(
         words,
         levelSetMaintenanceRequestActionBits(
             request, completed_step));
@@ -1170,98 +1169,98 @@ canonicalLevelSetMaintenanceRequestSchedule(
             words, *request.configuration) &&
         schedule.supported;
 
-    appendMaintenanceScheduleBool(
+    appendCanonicalBool(
         words, request.configuration->static_capillary_equilibrium_enabled);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options.target_active_measure);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options.volume_tolerance);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .projected_gradient_tolerance);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .pressure_representability_max_residual_norm);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .pressure_representability_max_relative_distance);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .physical_equilibrium_max_residual_norm);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .constant_pressure_kkt_max_residual_norm);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .constant_pressure_kkt_max_relative_distance);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .finite_difference_reference_coefficient_scale);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .finite_difference_relative_step);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .minimum_finite_difference_step);
-    appendMaintenanceScheduleSigned(
+    appendCanonicalSignExtended(
         words,
         capillary_options
             .finite_difference_max_shrinks);
-    appendMaintenanceScheduleSigned(
+    appendCanonicalSignExtended(
         words,
         capillary_options.max_iterations);
-    appendMaintenanceScheduleSigned(
+    appendCanonicalSignExtended(
         words,
         capillary_options
             .max_line_search_iterations);
-    appendMaintenanceScheduleSigned(
+    appendCanonicalSignExtended(
         words,
         capillary_options
             .max_topology_epoch_transitions);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .projected_gradient_inverse_stiffness);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options.tangent_trust_radius);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .maximum_coefficient_update_linf);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options.line_search_shrink);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options.armijo_fraction);
-    appendMaintenanceScheduleSigned(
+    appendCanonicalSignExtended(
         words,
         capillary_options
             .limited_memory_history_size);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .limited_memory_curvature_tolerance);
-    appendMaintenanceScheduleReal(
+    appendCanonicalReal(
         words,
         capillary_options
             .minimum_volume_merit_penalty);
-    appendMaintenanceScheduleBool(
+    appendCanonicalBool(
         words, request.runtime.static_capillary_equilibrium_initialized);
 
-    appendMaintenanceScheduleBool(
+    appendCanonicalBool(
         words, request.runtime.conservative_phase_initialized);
     appendMaintenanceScheduleGraphMetadata(
         words, request.runtime.conservative_phase_graph);
@@ -8774,20 +8773,20 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             commit_state_words.reserve(
                 16u + 3u * static_cast<std::size_t>(
                                 std::max(0, h.historyDepth())));
-            appendMaintenanceScheduleWord(commit_state_words, 1u);
-          appendMaintenanceScheduleBool(
+            appendCanonicalWord(commit_state_words, 1u);
+          appendCanonicalBool(
               commit_state_words,
               static_cast<bool>(
                   pending_phase_candidate.geometry_transaction));
-          appendMaintenanceScheduleBool(
+          appendCanonicalBool(
               commit_state_words,
               pending_phase_candidate.geometry_transaction &&
                   pending_phase_candidate.geometry_transaction
                       ->active());
-          appendMaintenanceScheduleBool(
+          appendCanonicalBool(
               commit_state_words,
               pending_phase_candidate.accept_step);
-          appendMaintenanceScheduleBool(
+          appendCanonicalBool(
               commit_state_words,
               pending_phase_candidate.changed);
           const auto endpoint_solution =
@@ -8797,26 +8796,26 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           // vector.  GenericVector::valueRevision() counts rank-local
           // modifications and differs between ranks, so it must not enter
           // the cross-rank commit words.
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               levelSetMaintenanceAlgebraicRevision(
                   endpoint_solution));
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               static_cast<std::uint64_t>(
                   endpoint_solution.size()));
-          appendMaintenanceScheduleSigned(
+          appendCanonicalSignExtended(
               commit_state_words, h.historyDepth());
           for (int level = 1; level <= h.historyDepth(); ++level) {
             const auto history_solution =
                 gatherFeOrderedSolution(
                     h.uPrevK(level),
                     velocity_extension_artifact_comm);
-            appendMaintenanceScheduleWord(
+            appendCanonicalWord(
                 commit_state_words,
                 levelSetMaintenanceAlgebraicRevision(
                     history_solution));
-            appendMaintenanceScheduleWord(
+            appendCanonicalWord(
                 commit_state_words,
                 static_cast<std::uint64_t>(
                     history_solution.size()));
@@ -8834,7 +8833,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                   sim, level_set_maintenance);
           appendCanonicalLevelSetMaintenanceGeometrySection(
               commit_state_words, geometry_state);
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               static_cast<std::uint64_t>(
                   pending_phase_candidate.maintenance_ledgers.size()));
@@ -8850,7 +8849,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               const auto& request = level_set_maintenance[index];
               const auto& ledger =
                   pending_phase_candidate.maintenance_ledgers[index];
-              appendMaintenanceScheduleBool(
+              appendCanonicalBool(
                   commit_state_words,
                   request.configuration->transport.conservative_phase.enabled);
               appendConservativePhaseSplitStageProvenanceWords(
@@ -8867,20 +8866,20 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                       levelSetP1PhaseVelocityContentRevision(
                           ledger.transport_stage
                               .sampled_nodal_velocity);
-              appendMaintenanceScheduleWord(
+              appendCanonicalWord(
                   commit_state_words, live_flux_ledger_digest);
-              appendMaintenanceScheduleWord(
+              appendCanonicalWord(
                   commit_state_words, live_velocity_revision);
-              appendMaintenanceScheduleReal(
+              appendCanonicalReal(
                   commit_state_words,
                   ledger.transport_stage.time_step);
-              appendMaintenanceScheduleReal(
+              appendCanonicalReal(
                   commit_state_words,
                   ledger.maximum_nodal_boundary_mass_transfer);
-              appendMaintenanceScheduleReal(
+              appendCanonicalReal(
                   commit_state_words,
                   ledger.boundary_mass_tolerance);
-              appendMaintenanceScheduleEnum(
+              appendCanonicalSignExtended(
                   commit_state_words,
                   ledger.boundary_flux_policy);
               const auto* provenance =
@@ -9847,18 +9846,18 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             27u + 3u * static_cast<std::size_t>(
                             std::max(0, h.historyDepth())));
         for (const auto word : local_topology_evidence_words) {
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words, word);
         }
-        appendMaintenanceScheduleWord(commit_state_words, 1u);
-        appendMaintenanceScheduleBool(
+        appendCanonicalWord(commit_state_words, 1u);
+        appendCanonicalBool(
             commit_state_words,
             static_cast<bool>(maintenance_geometry_transaction));
-        appendMaintenanceScheduleBool(
+        appendCanonicalBool(
             commit_state_words,
             maintenance_geometry_transaction &&
                 maintenance_geometry_transaction->active());
-        appendMaintenanceScheduleBool(
+        appendCanonicalBool(
             commit_state_words, level_set_maintenance_changed);
         const auto current_after_maintenance =
             gatherFeOrderedSolution(
@@ -9867,11 +9866,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         // vectors.  GenericVector::valueRevision() counts rank-local
         // modifications and differs between ranks, so it must not enter
         // the cross-rank commit words.
-        appendMaintenanceScheduleWord(
+        appendCanonicalWord(
             commit_state_words,
             levelSetMaintenanceAlgebraicRevision(
                 current_after_maintenance));
-        appendMaintenanceScheduleSigned(
+        appendCanonicalSignExtended(
             commit_state_words, h.historyDepth());
         bool local_transaction_invariants_satisfied =
             maintenance_history_before_transaction.size() ==
@@ -9893,11 +9892,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
               gatherFeOrderedSolution(
                   h.uPrevK(level),
                   velocity_extension_artifact_comm);
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               levelSetMaintenanceAlgebraicRevision(
                   history_after_maintenance));
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               static_cast<std::uint64_t>(
                   history_after_maintenance.size()));
@@ -9922,22 +9921,22 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
             minimum_u_dot_present == maximum_u_dot_present;
         const bool u_ddot_presence_agrees =
             minimum_u_ddot_present == maximum_u_ddot_present;
-        appendMaintenanceScheduleBool(
+        appendCanonicalBool(
             commit_state_words, h.hasUDotState());
-        appendMaintenanceScheduleBool(
+        appendCanonicalBool(
             commit_state_words, h.hasUDDotState());
-        appendMaintenanceScheduleBool(
+        appendCanonicalBool(
             commit_state_words,
             maintenance_rate_publication_started);
         if (u_dot_presence_agrees && maximum_u_dot_present != 0u) {
           const auto u_dot_after_maintenance =
               gatherFeOrderedSolution(
                   h.uDot(), velocity_extension_artifact_comm);
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               levelSetMaintenanceAlgebraicRevision(
                   u_dot_after_maintenance));
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               static_cast<std::uint64_t>(
                   u_dot_after_maintenance.size()));
@@ -9946,18 +9945,18 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                   current_after_maintenance.size() &&
               local_transaction_invariants_satisfied;
         } else {
-          appendMaintenanceScheduleWord(commit_state_words, 0u);
-          appendMaintenanceScheduleWord(commit_state_words, 0u);
+          appendCanonicalWord(commit_state_words, 0u);
+          appendCanonicalWord(commit_state_words, 0u);
         }
         if (u_ddot_presence_agrees && maximum_u_ddot_present != 0u) {
           const auto u_ddot_after_maintenance =
               gatherFeOrderedSolution(
                   h.uDDot(), velocity_extension_artifact_comm);
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               levelSetMaintenanceAlgebraicRevision(
                   u_ddot_after_maintenance));
-          appendMaintenanceScheduleWord(
+          appendCanonicalWord(
               commit_state_words,
               static_cast<std::uint64_t>(
                   u_ddot_after_maintenance.size()));
@@ -9966,8 +9965,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                   current_after_maintenance.size() &&
               local_transaction_invariants_satisfied;
         } else {
-          appendMaintenanceScheduleWord(commit_state_words, 0u);
-          appendMaintenanceScheduleWord(commit_state_words, 0u);
+          appendCanonicalWord(commit_state_words, 0u);
+          appendCanonicalWord(commit_state_words, 0u);
         }
         local_transaction_invariants_satisfied =
             u_dot_presence_agrees &&

@@ -429,7 +429,7 @@ bool integrateHigherOrderPhaseVelocity(
   try {
     for (const auto& field : fields) {
       source_words.push_back(static_cast<std::uint64_t>(field.field));
-      appendMaintenanceScheduleReal(source_words, field.weight);
+      appendCanonicalReal(source_words, field.weight);
       const auto& space = *system.fieldRecord(field.field).space;
       order = std::max(order, space.polynomial_order());
       if (space.is_variable_order()) {
@@ -1019,58 +1019,58 @@ void appendConservativePhaseReplicatedGraphIdentityWords(
     std::vector<std::uint64_t>& words,
     const svmp::FE::level_set::LevelSetP1PhaseGraphIdentity& identity)
 {
-  appendMaintenanceScheduleSigned(words, identity.dimension);
-  appendMaintenanceScheduleWord(
+  appendCanonicalSignExtended(words, identity.dimension);
+  appendCanonicalWord(
       words, static_cast<std::uint64_t>(identity.nodes));
-  appendMaintenanceScheduleWord(
+  appendCanonicalWord(
       words, static_cast<std::uint64_t>(identity.edges));
   // Mesh event counters are rank-local cache stamps.  The fixed-background
   // guard compares them locally against the accepted q^n graph; only the
   // replicated layout and graph-content identities enter rank consensus.
-  appendMaintenanceScheduleWord(words, identity.dof_layout_revision);
-  appendMaintenanceScheduleWord(words, identity.content_revision);
+  appendCanonicalWord(words, identity.dof_layout_revision);
+  appendCanonicalWord(words, identity.content_revision);
 }
 
 void appendConservativePhaseCandidateStageWords(
     std::vector<std::uint64_t>& words,
     const ConservativePhaseCandidateStageSnapshot& stage)
 {
-  appendMaintenanceScheduleWord(words, 0x4350535441474531ull);
-  appendMaintenanceScheduleEnum(words, stage.scheme);
-  appendMaintenanceScheduleSigned(words, stage.temporal_order);
-  appendMaintenanceScheduleWord(words, stage.prospective_step);
-  appendMaintenanceScheduleWord(words, stage.attempt);
-  appendMaintenanceScheduleReal(words, stage.step_start_time);
-  appendMaintenanceScheduleReal(words, stage.step_end_time);
-  appendMaintenanceScheduleReal(words, stage.q_input_time);
-  appendMaintenanceScheduleReal(words, stage.stage_state_time);
-  appendMaintenanceScheduleReal(words, stage.time_step);
-  appendMaintenanceScheduleWord(words, stage.operator_state_revision);
-  appendMaintenanceScheduleWord(
+  appendCanonicalWord(words, 0x4350535441474531ull);
+  appendCanonicalSignExtended(words, stage.scheme);
+  appendCanonicalSignExtended(words, stage.temporal_order);
+  appendCanonicalWord(words, stage.prospective_step);
+  appendCanonicalWord(words, stage.attempt);
+  appendCanonicalReal(words, stage.step_start_time);
+  appendCanonicalReal(words, stage.step_end_time);
+  appendCanonicalReal(words, stage.q_input_time);
+  appendCanonicalReal(words, stage.stage_state_time);
+  appendCanonicalReal(words, stage.time_step);
+  appendCanonicalWord(words, stage.operator_state_revision);
+  appendCanonicalWord(
       words,
       static_cast<std::uint64_t>(stage.request_schedule_words.size()));
   for (const auto word : stage.request_schedule_words) {
-    appendMaintenanceScheduleWord(words, word);
+    appendCanonicalWord(words, word);
   }
-  appendMaintenanceScheduleWord(
+  appendCanonicalWord(
       words, static_cast<std::uint64_t>(stage.requests.size()));
   for (const auto& request : stage.requests) {
-    appendMaintenanceScheduleBool(words, request.enabled);
-    appendMaintenanceScheduleString(words, request.phase_field_name);
-    appendMaintenanceScheduleString(words, request.advection_field_name);
-    appendMaintenanceScheduleEnum(words, request.advection_source);
-    appendMaintenanceScheduleSigned(
+    appendCanonicalBool(words, request.enabled);
+    appendCanonicalString(words, request.phase_field_name);
+    appendCanonicalString(words, request.advection_field_name);
+    appendCanonicalSignExtended(words, request.advection_source);
+    appendCanonicalSignExtended(
         words, request.material_interface_marker);
     if (!request.enabled) {
       continue;
     }
     appendConservativePhaseReplicatedGraphIdentityWords(
         words, request.graph_identity);
-    appendMaintenanceScheduleWord(
+    appendCanonicalWord(
         words,
         static_cast<std::uint64_t>(
             request.sampled_nodal_velocity.size()));
-    appendMaintenanceScheduleWord(
+    appendCanonicalWord(
         words,
         svmp::FE::level_set::levelSetP1PhaseVelocityContentRevision(
             request.sampled_nodal_velocity, request.integrated_velocity_couplings));
@@ -1177,38 +1177,38 @@ void appendConservativePhaseSplitStageProvenanceWords(
         svmp::FE::level_set::LevelSetP1PhaseSplitStageProvenance>&
         provenance)
 {
-  appendMaintenanceScheduleBool(words, provenance.has_value());
+  appendCanonicalBool(words, provenance.has_value());
   if (!provenance.has_value()) {
     return;
   }
-  appendMaintenanceScheduleEnum(words, provenance->scheme);
-  appendMaintenanceScheduleEnum(words, provenance->transport_mesh_policy);
-  appendMaintenanceScheduleSigned(words, provenance->temporal_order);
-  appendMaintenanceScheduleWord(words, provenance->prospective_step);
-  appendMaintenanceScheduleWord(words, provenance->attempt);
-  appendMaintenanceScheduleReal(words, provenance->step_start_time);
-  appendMaintenanceScheduleReal(words, provenance->step_end_time);
-  appendMaintenanceScheduleReal(words, provenance->q_input_time);
-  appendMaintenanceScheduleReal(words, provenance->stage_state_time);
-  appendMaintenanceScheduleReal(words, provenance->time_step);
-  appendMaintenanceScheduleWord(words, provenance->operator_state_revision);
-  appendMaintenanceScheduleWord(words, provenance->previous_q_revision);
-  appendMaintenanceScheduleWord(words, provenance->nodal_advection_revision);
+  appendCanonicalSignExtended(words, provenance->scheme);
+  appendCanonicalSignExtended(words, provenance->transport_mesh_policy);
+  appendCanonicalSignExtended(words, provenance->temporal_order);
+  appendCanonicalWord(words, provenance->prospective_step);
+  appendCanonicalWord(words, provenance->attempt);
+  appendCanonicalReal(words, provenance->step_start_time);
+  appendCanonicalReal(words, provenance->step_end_time);
+  appendCanonicalReal(words, provenance->q_input_time);
+  appendCanonicalReal(words, provenance->stage_state_time);
+  appendCanonicalReal(words, provenance->time_step);
+  appendCanonicalWord(words, provenance->operator_state_revision);
+  appendCanonicalWord(words, provenance->previous_q_revision);
+  appendCanonicalWord(words, provenance->nodal_advection_revision);
   appendConservativePhaseReplicatedGraphIdentityWords(
       words, provenance->previous_graph_identity);
   appendConservativePhaseReplicatedGraphIdentityWords(
       words, provenance->operator_graph_identity);
-  appendMaintenanceScheduleWord(
+  appendCanonicalWord(
       words, provenance->final_flux_ledger_digest);
-  appendMaintenanceScheduleReal(
+  appendCanonicalReal(
       words, provenance->stage_options.invariant_tolerance);
-  appendMaintenanceScheduleReal(
+  appendCanonicalReal(
       words, provenance->stage_options.component_activity_tolerance);
-  appendMaintenanceScheduleReal(
+  appendCanonicalReal(
       words, provenance->stage_options.maximum_courant);
-  appendMaintenanceScheduleBool(
+  appendCanonicalBool(
       words, provenance->stage_options.enforce_courant_limit);
-  appendMaintenanceScheduleBool(
+  appendCanonicalBool(
       words, provenance->stage_options.require_constant_preservation);
 }
 
@@ -1256,11 +1256,11 @@ captureConservativePhaseFixedGraphBindings(
   std::vector<std::uint64_t> words;
   std::exception_ptr local_word_failure;
   try {
-    appendMaintenanceScheduleWord(
+    appendCanonicalWord(
         words, static_cast<std::uint64_t>(bindings.size()));
     for (const auto& binding : bindings) {
-      appendMaintenanceScheduleBool(words, binding.enabled);
-      appendMaintenanceScheduleString(words, binding.phase_field_name);
+      appendCanonicalBool(words, binding.enabled);
+      appendCanonicalString(words, binding.phase_field_name);
       if (binding.enabled) {
         appendConservativePhaseReplicatedGraphIdentityWords(
             words, binding.identity);
@@ -1874,7 +1874,7 @@ void writeAcceptedConservativePhaseArtifacts(
     const auto output_directory_key = output_directory.generic_string();
     output_policy_words.reserve(2u + output_directory_key.size());
     output_policy_words.push_back(1u);
-    appendMaintenanceScheduleString(
+    appendCanonicalString(
         output_policy_words, output_directory_key);
     artifact_due.assign(requests.size(), false);
   } catch (...) {
