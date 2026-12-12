@@ -2021,6 +2021,99 @@ requireCommunicatorConsistentAcceptedFunctionalCoverage(
   };
 }
 
+std::string kineticWorkBindingFailure(
+    std::uint64_t accepted_step,
+    svmp::FE::Real dt,
+    std::span<const AcceptedFreeSurfaceDiscreteFunctionalState>
+        accepted_states,
+    std::span<const FreeSurfaceDiscreteFunctionalHistoryRecord>
+        existing_history,
+    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+        declarations)
+{
+  const bool has_backward_euler_work = std::any_of(
+      accepted_states.begin(),
+      accepted_states.end(),
+      [](const auto& state) {
+        return state.backward_euler_kinetic_work.has_value();
+      });
+  std::string local_binding_failure;
+  if (has_backward_euler_work) {
+    if (dt == svmp::FE::Real{0.0}) {
+      for (const auto& state : accepted_states) {
+        if (!state.backward_euler_kinetic_work.has_value()) {
+          continue;
+        }
+        const auto& work =
+            *state.backward_euler_kinetic_work;
+        if (work.previous_velocity_revision !=
+            work.endpoint_velocity_revision) {
+          local_binding_failure =
+              "zero_duration_baseline_with_distinct_velocity_endpoints";
+        }
+      }
+    } else if (existing_history.empty()) {
+      local_binding_failure = "no_previously_accepted_endpoint";
+    } else if (accepted_step >
+               existing_history.back().accepted_step) {
+      if (existing_history.size() < declarations.size()) {
+        local_binding_failure = "incomplete_accepted_functional_history";
+      } else {
+        const auto previous_group_begin =
+            existing_history.size() - declarations.size();
+        const auto previous_group_step =
+            existing_history[previous_group_begin].accepted_step;
+        const auto previous_group_time =
+            existing_history[previous_group_begin].accepted_time;
+        for (std::size_t index = 0u;
+             index < accepted_states.size();
+             ++index) {
+          const auto& current =
+              accepted_states[index].backward_euler_kinetic_work;
+          if (!current.has_value()) {
+            continue;
+          }
+          const auto& previous =
+              existing_history[previous_group_begin + index];
+          if (previous.accepted_step != previous_group_step ||
+              previous.accepted_time != previous_group_time ||
+              acceptedFunctionalDeclarationContentKey(
+                  previous.declaration) !=
+                  acceptedFunctionalDeclarationContentKey(
+                      declarations[index])) {
+            local_binding_failure =
+                "latest_accepted_group_not_declaration_aligned";
+          } else if (!previous.backward_euler_kinetic_work.has_value()) {
+            local_binding_failure =
+                "previous_endpoint_without_kinetic_work";
+          } else if (current->previous_velocity_revision !=
+                     previous.backward_euler_kinetic_work
+                         ->endpoint_velocity_revision) {
+            local_binding_failure =
+                "previous_velocity_differs_from_recorded_endpoint";
+          }
+        }
+      }
+    }
+  }
+  return local_binding_failure;
+}
+
+svmp::FE::LogRecord kineticWorkBindingRecord(
+    std::uint64_t accepted_step,
+    const std::string& local_binding_failure)
+{
+  svmp::FE::LogRecord record("AcceptedFunctionalRecorder", "backward-Euler kinetic work binding");
+  record.diagnostic("backward_euler_kinetic_work_binding")
+      .rootOnly()
+      .text("status", "unavailable")
+      .value("accepted_step", accepted_step)
+      .text("reason", local_binding_failure.empty() ? std::string("failure_on_another_rank")
+                                                    : local_binding_failure)
+      .text("action", "record_unbound_and_continue");
+  return record;
+}
+
 std::vector<
     AcceptedFreeSurfaceDiscreteFunctionalState>
 recordAcceptedFunctionals(
@@ -2125,12 +2218,6 @@ recordAcceptedFunctionals(
   const auto declared_masses = applyDeclaredFunctionalForms(
       sim, accepted_solution, backward_euler_previous_solution, accepted_states,
       accepted_time, dt);
-  const bool has_backward_euler_work = std::any_of(
-      accepted_states.begin(),
-      accepted_states.end(),
-      [](const auto& state) {
-        return state.backward_euler_kinetic_work.has_value();
-      });
   // The backward-Euler kinetic work of this step is computed from the actual
   // previous and endpoint solutions.  Binding it to the previously recorded
   // endpoint is energy-ledger bookkeeping (diagnostic under D1/D6): when the
@@ -2138,65 +2225,8 @@ recordAcceptedFunctionals(
   // whose new constraints re-project the previous state), the binding is
   // reported unavailable and the run continues; the caller then treats the
   // complete energy history as non-contiguous.
-  std::string local_binding_failure;
-  if (has_backward_euler_work) {
-    if (dt == svmp::FE::Real{0.0}) {
-      for (const auto& state : accepted_states) {
-        if (!state.backward_euler_kinetic_work.has_value()) {
-          continue;
-        }
-        const auto& work =
-            *state.backward_euler_kinetic_work;
-        if (work.previous_velocity_revision !=
-            work.endpoint_velocity_revision) {
-          local_binding_failure =
-              "zero_duration_baseline_with_distinct_velocity_endpoints";
-        }
-      }
-    } else if (existing_history.empty()) {
-      local_binding_failure = "no_previously_accepted_endpoint";
-    } else if (accepted_step >
-               existing_history.back().accepted_step) {
-      if (existing_history.size() < declarations.size()) {
-        local_binding_failure = "incomplete_accepted_functional_history";
-      } else {
-        const auto previous_group_begin =
-            existing_history.size() - declarations.size();
-        const auto previous_group_step =
-            existing_history[previous_group_begin].accepted_step;
-        const auto previous_group_time =
-            existing_history[previous_group_begin].accepted_time;
-        for (std::size_t index = 0u;
-             index < accepted_states.size();
-             ++index) {
-          const auto& current =
-              accepted_states[index].backward_euler_kinetic_work;
-          if (!current.has_value()) {
-            continue;
-          }
-          const auto& previous =
-              existing_history[previous_group_begin + index];
-          if (previous.accepted_step != previous_group_step ||
-              previous.accepted_time != previous_group_time ||
-              acceptedFunctionalDeclarationContentKey(
-                  previous.declaration) !=
-                  acceptedFunctionalDeclarationContentKey(
-                      declarations[index])) {
-            local_binding_failure =
-                "latest_accepted_group_not_declaration_aligned";
-          } else if (!previous.backward_euler_kinetic_work.has_value()) {
-            local_binding_failure =
-                "previous_endpoint_without_kinetic_work";
-          } else if (current->previous_velocity_revision !=
-                     previous.backward_euler_kinetic_work
-                         ->endpoint_velocity_revision) {
-            local_binding_failure =
-                "previous_velocity_differs_from_recorded_endpoint";
-          }
-        }
-      }
-    }
-  }
+  const auto local_binding_failure = kineticWorkBindingFailure(
+      accepted_step, dt, accepted_states, existing_history, declarations);
   const bool binding_available =
       collectiveMinDouble(local_binding_failure.empty() ? 1.0 : 0.0, comm) ==
       1.0;
@@ -2206,14 +2236,7 @@ recordAcceptedFunctionals(
   if (!binding_available) {
     // Map entry R2.113; rank 0 prints it.
     svmp::FE::logRecord(
-        svmp::FE::LogRecord("AcceptedFunctionalRecorder", "backward-Euler kinetic work binding")
-            .diagnostic("backward_euler_kinetic_work_binding")
-            .rootOnly()
-            .text("status", "unavailable")
-            .value("accepted_step", accepted_step)
-            .text("reason", local_binding_failure.empty() ? std::string("failure_on_another_rank")
-                                                          : local_binding_failure)
-            .text("action", "record_unbound_and_continue"));
+        kineticWorkBindingRecord(accepted_step, local_binding_failure));
   }
   const auto* accepted_cut_context =
       sim.fe_system->cutIntegrationContext();

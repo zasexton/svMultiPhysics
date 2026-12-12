@@ -27,6 +27,7 @@
  * active communicator and must be called on every rank in the same order.
  */
 
+#include "FE/Core/LogRecord.h"
 #include "FE/Core/Types.h"
 #include "FE/Forms/FormExpr.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
@@ -38,6 +39,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -138,6 +140,43 @@ requireCommunicatorConsistentAcceptedFunctionalCoverage(
     std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
         declarations,
     const svmp::MeshComm& comm);
+
+/**
+ * @brief Map entry R2.113, without collectives: the reason this rank cannot
+ *        bind the kinetic work of the accepted group to the latest accepted
+ *        group, or empty when it binds or no state carries kinetic work.
+ *
+ * The rule, for each state with kinetic work: with a zero step length its
+ * previous and endpoint revisions are equal.  Otherwise a step after the
+ * latest accepted one needs a history of at least one record per
+ * declaration, whose last records share one step and time and hold the
+ * declarations in order (content keys), and the state's record among them
+ * carries kinetic work whose endpoint revision is the state's previous
+ * revision.  A step that is not after the latest accepted one has no reason;
+ * when several states fail, the last one names it.  Reads the accepted step
+ * and dt; each state's kinetic work (previous and endpoint revisions); the
+ * latest records' step, time, declaration and kinetic work (endpoint
+ * revision); each declaration's content key.  Requires
+ * accepted_states.size() == declarations.size().
+ */
+[[nodiscard]] std::string kineticWorkBindingFailure(
+    std::uint64_t accepted_step,
+    FE::Real dt,
+    std::span<const AcceptedFreeSurfaceDiscreteFunctionalState>
+        accepted_states,
+    std::span<const FreeSurfaceDiscreteFunctionalHistoryRecord>
+        existing_history,
+    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+        declarations);
+
+/**
+ * @brief Map entry R2.113 (printed by the root), without collectives: the
+ *        record of a kinetic-work binding that some rank could not establish,
+ *        with this rank's reason, or failure_on_another_rank when it has none.
+ */
+[[nodiscard]] FE::LogRecord kineticWorkBindingRecord(
+    std::uint64_t accepted_step,
+    const std::string& local_binding_failure);
 
 /**
  * @brief Evaluate the declared functionals at an accepted endpoint and
