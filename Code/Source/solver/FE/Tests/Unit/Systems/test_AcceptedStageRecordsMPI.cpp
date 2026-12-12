@@ -242,14 +242,15 @@ using group_test::GroupStore;
 using group_test::stampOfStep;
 using systems::AcceptedStageRecords;
 
-/// Stage group_test::groupFor(@p stamp) on every rank.
+/// Stage group_test::groupFor(@p stamp) on every rank of @p collective.
 void stageGroup(AcceptedStageRecords<GroupStore>& records,
                 const systems::AcceptedGroupStamp& stamp,
                 double value = 1.0,
-                std::uint64_t local_provenance = 0u)
+                std::uint64_t local_provenance = 0u,
+                const systems::CollectiveCommunicator& collective = world())
 {
     records.stagePendingCollectively(
-        world(),
+        collective,
         [&] { return group_test::groupFor(stamp, value, local_provenance); },
         group_test::kStagePhase,
         group_test::kStageRemote,
@@ -269,7 +270,7 @@ void expectSettled(const AcceptedStageRecords<GroupStore>& records, std::size_t 
 
 // A staging that fails on one rank stages nothing on any rank: no pending
 // group, no transaction, the declarations still open.  A full retry stages
-// on every rank.
+// and commits on every rank.
 TEST(AcceptedStageRecordsMPI, OneRankStagingFailureLeavesNoPendingGroup)
 {
     if (worldSize() < 2) {
@@ -299,4 +300,164 @@ TEST(AcceptedStageRecordsMPI, OneRankStagingFailureLeavesNoPendingGroup)
     EXPECT_EQ(reductions, (std::vector<TracedReduction>{{group_test::kStagePhase, 1}}));
     EXPECT_EQ(records.pending().size(), 2u);
     EXPECT_TRUE(records.declarationsFrozen());
+    EXPECT_EQ(records.commitAcceptedGroup(world(), stampOfStep(1u), group_test::GroupFamily{},
+                                          group_test::kGroupTexts),
+              std::optional<std::size_t>(0u));
+    expectSettled(records, 2u);
+}
+
+// ---- The collective commit ----
+
+namespace {
+
+using group_test::GroupFamily;
+using group_test::kGroupTexts;
+
+/// The reductions of a commit that agrees on @p words words and publishes.
+std::vector<TracedReduction> publishingCommit(int words)
+{
+    const auto& consensus = kGroupTexts.preflight.consensus;
+    return {{kGroupTexts.preflight.phase, 1},
+            {consensus.count_minimum_phase, 1},
+            {consensus.count_maximum_phase, 1},
+            {consensus.minimum_phase, words},
+            {consensus.maximum_phase, words},
+            {kGroupTexts.publish_phase, 1}};
+}
+
+} // namespace
+
+// A full commit publishes on every rank.  A family check that fails on one
+// rank, or words that differ on one rank, publish nowhere and leave every
+// rank's pending group and history as they were.
+TEST(AcceptedStageRecordsMPI, CommitPublishesOnEveryRankOrNone)
+{
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    const auto commit = [&](const systems::AcceptedGroupStamp& accepted, const GroupFamily& family) {
+        return records.commitAcceptedGroup(world(), accepted, family, kGroupTexts);
+    };
+
+    // Words: 1 declaration count, 2 declaration words, 1 pending count,
+    // 4 record words, 3 stamp words, 1 empty-history word, 1 replay flag.
+    stageGroup(records, stampOfStep(1u));
+    std::optional<std::size_t> first;
+    auto reductions = tracedReductions([&] { first = commit(stampOfStep(1u), GroupFamily{}); });
+    EXPECT_EQ(first, std::optional<std::size_t>(0u));
+    EXPECT_EQ(reductions, publishingCommit(13));
+    expectSettled(records, 2u);
+
+    stageGroup(records, stampOfStep(2u), 2.0, static_cast<std::uint64_t>(worldRank()));
+    const GroupFamily refusing{.refuses_consistency = lastRank()};
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commit(stampOfStep(2u), refusing)); }),
+              lastRank() ? invalidArgument(group_test::kInconsistent)
+                         : invalidArgument(kGroupTexts.preflight.remote_failure));
+    const GroupFamily longer{.appends_extra_word = lastRank()};
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commit(stampOfStep(2u), longer)); }),
+              invalidArgument(kGroupTexts.preflight.consensus.count_differs));
+    const GroupFamily flipped{.flips_value_word = lastRank()};
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commit(stampOfStep(2u), flipped)); }),
+              invalidArgument(kGroupTexts.preflight.consensus.words_differ));
+    EXPECT_EQ(records.history().size(), 2u);
+    EXPECT_EQ(records.pending().size(), 2u);
+    EXPECT_FALSE(records.transactionActive());
+
+    // The same group commits once every rank agrees.  Words: as above, with
+    // the history size and the latest group's 4 record words in place of
+    // the empty-history word.
+    reductions = tracedReductions([&] { first = commit(stampOfStep(2u), GroupFamily{}); });
+    EXPECT_EQ(first, std::optional<std::size_t>(2u));
+    EXPECT_EQ(reductions, publishingCommit(17));
+    expectSettled(records, 4u);
+
+    // A replay whose rank-local provenance differs on the last rank only is
+    // refused there and agreed as a failure everywhere.
+    stageGroup(records, stampOfStep(2u), 2.0,
+               static_cast<std::uint64_t>(worldRank()) + (lastRank() ? 1u : 0u));
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commit(stampOfStep(2u), GroupFamily{})); }),
+              lastRank() ? invalidArgument(kGroupTexts.replay_differs)
+                         : invalidArgument(kGroupTexts.preflight.remote_failure));
+    // An identical replay publishes nothing on any rank and makes no
+    // publication reduction.
+    stageGroup(records, stampOfStep(2u), 2.0, static_cast<std::uint64_t>(worldRank()));
+    reductions = tracedReductions([&] { first = commit(stampOfStep(2u), GroupFamily{}); });
+    EXPECT_EQ(first, std::nullopt);
+    auto replay = publishingCommit(17);
+    replay.pop_back();
+    EXPECT_EQ(reductions, replay);
+    expectSettled(records, 4u);
+}
+
+// ---- A one-rank context ----
+
+// On a one-rank communicator (MPI_COMM_SELF on every rank, so the case runs
+// at any rank count) the agreed words, the staging, the commit and the
+// replays make no collective call: the trace shows no reduction.  A
+// refusal throws the rank's own text, never the remote one.
+TEST(AcceptedStageRecordsMPI, OneRankContextMakesNoCollectiveCall)
+{
+    const systems::CollectiveCommunicator self(MPI_COMM_SELF);
+    ASSERT_EQ(self.size(), 1);
+    const std::vector<TracedReduction> none;
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    const auto commit = [&](const systems::AcceptedGroupStamp& accepted) {
+        return records.commitAcceptedGroup(self, accepted, GroupFamily{}, kGroupTexts);
+    };
+
+    const auto opaque_words = [](Words& words, bool& opaque) {
+        record_support::appendMeshBoundaryToken(words, 11u);
+        opaque = true;
+    };
+    EXPECT_EQ(tracedReductions([&] {
+                  systems::requireAgreedRecordWords(self, group_test::kPreflightTexts, opaque_words);
+              }),
+              none);
+
+    Thrown thrown;
+    EXPECT_EQ(tracedReductions([&] {
+                  thrown = thrownBy([&] {
+                      records.stagePendingCollectively(
+                          self,
+                          []() -> std::vector<group_test::GroupRecord> {
+                              throw std::runtime_error("build failed");
+                          },
+                          group_test::kStagePhase,
+                          group_test::kStageRemote,
+                          group_test::kStageOverflow);
+                  });
+              }),
+              none);
+    EXPECT_EQ(thrown, runtimeError("build failed"));
+    expectSettled(records, 0u);
+    EXPECT_TRUE(records.declarationsOpen());
+
+    std::optional<std::size_t> first;
+    for (const std::uint64_t step : {1u, 2u}) {
+        EXPECT_EQ(tracedReductions([&] { stageGroup(records, stampOfStep(step), 1.0, 0u, self); }), none);
+        EXPECT_EQ(tracedReductions([&] { first = commit(stampOfStep(step)); }), none);
+        EXPECT_EQ(first, std::optional<std::size_t>(2u * (step - 1u)));
+    }
+    expectSettled(records, 4u);
+
+    // An identical replay publishes nothing; a replay with another rank-local
+    // provenance is refused with the commit's own text.
+    stageGroup(records, stampOfStep(2u), 1.0, 0u, self);
+    EXPECT_EQ(tracedReductions([&] { first = commit(stampOfStep(2u)); }), none);
+    EXPECT_EQ(first, std::nullopt);
+    expectSettled(records, 4u);
+    stageGroup(records, stampOfStep(2u), 1.0, 1u, self);
+    EXPECT_EQ(tracedReductions([&] {
+                  thrown = thrownBy([&] { static_cast<void>(commit(stampOfStep(2u))); });
+              }),
+              none);
+    EXPECT_EQ(thrown, invalidArgument(kGroupTexts.replay_differs));
+    EXPECT_EQ(records.history().size(), 4u);
+    EXPECT_EQ(records.pending().size(), 2u);
+    EXPECT_FALSE(records.transactionActive());
 }

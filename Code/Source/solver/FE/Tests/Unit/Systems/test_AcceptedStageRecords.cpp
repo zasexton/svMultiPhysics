@@ -551,3 +551,205 @@ TEST(AcceptedStageRecords, StagingFailureEndsTheTransactionAndStagesNothing)
     EXPECT_EQ(records.pending().size(), 2u);
     EXPECT_GE(store.history.capacity(), 2u);
 }
+
+// ---- The collective commit ----
+
+namespace {
+
+using group_test::GroupFamily;
+using group_test::kGroupTexts;
+
+std::optional<std::size_t> commitGroup(AcceptedStageRecords<GroupStore>& records,
+                                       const AcceptedGroupStamp& accepted,
+                                       const GroupFamily& family = {})
+{
+    return records.commitAcceptedGroup(serialCollective(), accepted, family, kGroupTexts);
+}
+
+// A family type missing one member function, or with one of the wrong
+// shape, is not a family.
+struct WithoutStamp {
+    bool declarationWords(record_support::MeshBoundaryConsensusTokens&, const group_test::GroupDeclaration&) const;
+    bool recordWords(record_support::MeshBoundaryConsensusTokens&, const GroupRecord&) const;
+    void requireAdmissible(const AcceptedGroupStamp&) const;
+    void requireConsistent(const GroupRecord&, const group_test::GroupDeclaration&, const GroupRecord&) const;
+    bool sameLocalProvenance(const GroupRecord&, const GroupRecord&) const;
+};
+struct WithVoidRecordWords {
+    bool declarationWords(record_support::MeshBoundaryConsensusTokens&, const group_test::GroupDeclaration&) const;
+    void recordWords(record_support::MeshBoundaryConsensusTokens&, const GroupRecord&) const;
+    void requireAdmissible(const AcceptedGroupStamp&) const;
+    AcceptedGroupStamp stampOf(const GroupRecord&) const;
+    void requireConsistent(const GroupRecord&, const group_test::GroupDeclaration&, const GroupRecord&) const;
+    bool sameLocalProvenance(const GroupRecord&, const GroupRecord&) const;
+};
+static_assert(svmp::FE::systems::AcceptedGroupFamily<GroupFamily, group_test::GroupDeclaration, GroupRecord>);
+static_assert(!svmp::FE::systems::AcceptedGroupFamily<WithoutStamp, group_test::GroupDeclaration, GroupRecord>);
+static_assert(
+    !svmp::FE::systems::AcceptedGroupFamily<WithVoidRecordWords, group_test::GroupDeclaration, GroupRecord>);
+
+} // namespace
+
+// Publication needs the room staging reserves: a group staged without it is
+// refused, and a group staged collectively is published in place.
+TEST(AcceptedStageRecords, CommitRequiresTheRoomReservedAtStaging)
+{
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    records.stagePending(group_test::groupFor(stampOfStep(1u)));
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(1u))); }),
+              invalidArgument(kGroupTexts.unreserved));
+    EXPECT_TRUE(store.history.empty());
+    EXPECT_EQ(records.pending().size(), 2u);
+    EXPECT_FALSE(records.transactionActive());
+
+    stageGroup(records, stampOfStep(1u));
+    const auto capacity = store.history.capacity();
+    const auto* data = store.history.data();
+    EXPECT_EQ(commitGroup(records, stampOfStep(1u)), std::optional<std::size_t>(0u));
+    EXPECT_EQ(store.history.capacity(), capacity);
+    EXPECT_EQ(store.history.data(), data);
+    ASSERT_EQ(store.history.size(), 2u);
+    EXPECT_EQ(store.history[1].key, 2);
+    EXPECT_TRUE(records.pending().empty());
+    EXPECT_FALSE(records.transactionActive());
+
+    stageGroup(records, stampOfStep(2u), 2.0);
+    EXPECT_EQ(commitGroup(records, stampOfStep(2u)), std::optional<std::size_t>(2u));
+    ASSERT_EQ(store.history.size(), 4u);
+    EXPECT_EQ(store.history[2].value, 2.0);
+}
+
+// The commit refuses a busy store and a group that does not cover the
+// declarations; an empty table with an empty group is a no-op.
+TEST(AcceptedStageRecords, BusyAndIncompleteGroupsAreRefused)
+{
+    GroupStore empty_store;
+    AcceptedStageRecords<GroupStore> empty_records(empty_store);
+    EXPECT_EQ(commitGroup(empty_records, stampOfStep(1u)), std::nullopt);
+    empty_records.stagePending(group_test::groupFor(stampOfStep(1u)));
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(empty_records, stampOfStep(1u))); }),
+              invalidArgument(kGroupTexts.incomplete_group));
+
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    // No pending group for a nonempty table.
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(1u))); }),
+              invalidArgument(kGroupTexts.incomplete_group));
+    stageGroup(records, stampOfStep(1u));
+    // Busy before anything else.
+    records.beginTransaction();
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(1u))); }),
+              invalidArgument(kGroupTexts.busy));
+    records.endTransaction();
+    // A partial group.
+    store.pending.pop_back();
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(1u))); }),
+              invalidArgument(kGroupTexts.incomplete_group));
+    // A record that no longer matches its declaration.
+    stageGroup(records, stampOfStep(1u));
+    store.pending[1].key = 5;
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(1u))); }),
+              invalidArgument(group_test::kInconsistent));
+    EXPECT_TRUE(store.history.empty());
+}
+
+// The accepted stamp must be the one the group was staged for.
+TEST(AcceptedStageRecords, StampMustBeTheStagedOne)
+{
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    stageGroup(records, stampOfStep(1u));
+    auto accepted = stampOfStep(1u);
+    accepted.step = 2u;
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, accepted)); }),
+              invalidArgument(kGroupTexts.stamp_mismatch));
+    accepted = stampOfStep(1u);
+    accepted.time = std::nextafter(accepted.time, 1.0);
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, accepted)); }),
+              invalidArgument(kGroupTexts.stamp_mismatch));
+    accepted = stampOfStep(1u);
+    accepted.dt = 0.25;
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, accepted)); }),
+              invalidArgument(kGroupTexts.stamp_mismatch));
+    EXPECT_TRUE(store.history.empty());
+    EXPECT_EQ(commitGroup(records, stampOfStep(1u)), std::optional<std::size_t>(0u));
+}
+
+// The step-length rule is the family's: one family admits a zero step, the
+// other refuses it with its own text.
+TEST(AcceptedStageRecords, StepLengthRuleIsTheFamilys)
+{
+    for (const bool admits_zero : {true, false}) {
+        SCOPED_TRACE(admits_zero ? "admits a zero step" : "refuses a zero step");
+        GroupStore store;
+        AcceptedStageRecords<GroupStore> records(store);
+        group_test::declareTwo(records);
+        const AcceptedGroupStamp zero{.step = 1u, .time = 0.0, .dt = 0.0};
+        stageGroup(records, zero);
+        const GroupFamily family{.admits_zero_step_length = admits_zero};
+        if (admits_zero) {
+            EXPECT_EQ(commitGroup(records, zero, family), std::optional<std::size_t>(0u));
+            EXPECT_EQ(store.history.size(), 2u);
+        } else {
+            EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, zero, family)); }),
+                      invalidArgument(group_test::kAdmissible));
+            EXPECT_TRUE(store.history.empty());
+        }
+    }
+}
+
+// A repeated step publishes nothing when every row repeats the latest group
+// under the family's equality (its words and its rank-local provenance);
+// any difference, or a repeated step at an earlier time, is refused.
+TEST(AcceptedStageRecords, CommitReplaysOnlyUnderTheFamilyEquality)
+{
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    stageGroup(records, stampOfStep(1u), 1.0, 7u);
+    ASSERT_EQ(commitGroup(records, stampOfStep(1u)), std::optional<std::size_t>(0u));
+    stageGroup(records, stampOfStep(2u), 2.0, 7u);
+    ASSERT_EQ(commitGroup(records, stampOfStep(2u)), std::optional<std::size_t>(2u));
+
+    // An identical replay: nothing published, the pending group cleared.
+    stageGroup(records, stampOfStep(2u), 2.0, 7u);
+    EXPECT_EQ(commitGroup(records, stampOfStep(2u)), std::nullopt);
+    EXPECT_EQ(store.history.size(), 4u);
+    EXPECT_TRUE(records.pending().empty());
+    EXPECT_FALSE(records.transactionActive());
+
+    // Different words.
+    stageGroup(records, stampOfStep(2u), 3.0, 7u);
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(2u))); }),
+              invalidArgument(kGroupTexts.replay_differs));
+    // Equal words, different rank-local provenance.
+    stageGroup(records, stampOfStep(2u), 2.0, 8u);
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(2u))); }),
+              invalidArgument(kGroupTexts.replay_differs));
+    // The same step at an earlier time is a time-order failure.
+    auto earlier = stampOfStep(2u);
+    earlier.time = 0.75;
+    stageGroup(records, earlier, 2.0, 7u);
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, earlier)); }),
+              invalidArgument(kGroupTexts.time_order));
+    // An earlier step, and a later step at an earlier time.
+    stageGroup(records, stampOfStep(1u), 1.0, 7u);
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(1u))); }),
+              invalidArgument(kGroupTexts.step_order));
+    auto late_step = stampOfStep(3u);
+    late_step.time = 0.75;
+    stageGroup(records, late_step, 3.0, 7u);
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, late_step)); }),
+              invalidArgument(kGroupTexts.time_order));
+    EXPECT_EQ(store.history.size(), 4u);
+
+    // A history that is not whole groups.
+    store.history.pop_back();
+    stageGroup(records, stampOfStep(3u), 3.0, 7u);
+    EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(3u))); }),
+              invalidArgument(kGroupTexts.incomplete_history));
+}

@@ -124,6 +124,86 @@ inline std::vector<GroupRecord> groupFor(const AcceptedGroupStamp& stamp,
                         .local_provenance = local_provenance}};
 }
 
+// ---- The family of the commit ----
+
+inline constexpr const char* kAdmissible = "test: accepted stamp is not admissible";
+inline constexpr const char* kInconsistent = "test: pending record is inconsistent";
+
+/// The family of GroupStore.  Words: a declaration appends its key, a record
+/// its key and the bits of its value.  The test switches its checks rank by
+/// rank, so that each one can fail on one rank only.
+struct GroupFamily {
+    /// A zero step length is admissible (a positive one always is).
+    bool admits_zero_step_length{false};
+    /// requireConsistent throws kInconsistent.
+    bool refuses_consistency{false};
+    /// recordWords appends one more word.
+    bool appends_extra_word{false};
+    /// recordWords appends the value's bits with the lowest bit flipped.
+    bool flips_value_word{false};
+
+    bool declarationWords(record_support::MeshBoundaryConsensusTokens& words,
+                          const GroupDeclaration& declaration) const
+    {
+        record_support::appendMeshBoundaryIntegral(words, declaration.key);
+        return declaration.opaque;
+    }
+    bool recordWords(record_support::MeshBoundaryConsensusTokens& words,
+                     const GroupRecord& record) const
+    {
+        record_support::appendMeshBoundaryIntegral(words, record.key);
+        const auto value_word = std::bit_cast<std::uint64_t>(record.value);
+        record_support::appendMeshBoundaryToken(
+            words, flips_value_word ? value_word ^ 1u : value_word);
+        if (appends_extra_word) {
+            record_support::appendMeshBoundaryToken(words, 0u);
+        }
+        return false;
+    }
+    void requireAdmissible(const AcceptedGroupStamp& stamp) const
+    {
+        FE_THROW_IF(
+            !std::isfinite(stamp.time) || !std::isfinite(stamp.dt) ||
+                stamp.dt < 0.0 ||
+                (stamp.dt == 0.0 && !admits_zero_step_length),
+            InvalidArgumentException,
+            kAdmissible);
+    }
+    AcceptedGroupStamp stampOf(const GroupRecord& record) const
+    {
+        return record.stamp;
+    }
+    void requireConsistent(const GroupRecord& pending,
+                           const GroupDeclaration& declaration,
+                           const GroupRecord& first) const
+    {
+        FE_THROW_IF(
+            refuses_consistency || pending.key != declaration.key ||
+                pending.stamp != first.stamp,
+            InvalidArgumentException,
+            kInconsistent);
+    }
+    bool sameLocalProvenance(const GroupRecord& pending,
+                             const GroupRecord& accepted) const
+    {
+        return pending.local_provenance == accepted.local_provenance;
+    }
+};
+
+/// Every text of the commit, each one distinct.
+inline constexpr AcceptedGroupTexts kGroupTexts{
+    .busy = "test: busy",
+    .incomplete_group = "test: incomplete group",
+    .stamp_mismatch = "test: stamp mismatch",
+    .incomplete_history = "test: incomplete history",
+    .step_order = "test: step order",
+    .time_order = "test: time order",
+    .replay_differs = "test: replay differs",
+    .unreserved = "test: unreserved",
+    .preflight = kPreflightTexts,
+    .publish_phase = "test/publish",
+    .publish_remote = "test: another rank failed publication"};
+
 } // namespace svmp::FE::systems::accepted_group_test
 
 #endif // SVMP_FE_TESTS_SYSTEMS_ACCEPTED_STAGE_RECORDS_TEST_SUPPORT_H

@@ -306,6 +306,59 @@ void requireAgreedRecordWords(
         collective, words, minimum_words, maximum_words, texts.consensus);
 }
 
+// ---- The collective commit of an accepted group ----
+
+/**
+ * @brief What a record family supplies to a collective commit.
+ *
+ * A family is a small type of references that the owner defines next to
+ * its commit; it is passed by type, so nothing is type-erased and building
+ * it allocates nothing.  Each member function throws the family's own text,
+ * or returns a word, a stamp or a verdict:
+ * - declarationWords(words, declaration): appends the canonical words of a
+ *   declaration; true when they hold a value without cross-rank identity;
+ * - recordWords(words, record): the same for a record, pending or accepted;
+ * - requireAdmissible(stamp): throws when the accepted stamp is not
+ *   admissible for the family (readiness, finite values, its step-length
+ *   rule);
+ * - stampOf(record): the stamp a record was staged for;
+ * - requireConsistent(pending, declaration, first): throws when a pending
+ *   record no longer matches its declaration or the group's first record,
+ *   or lacks evidence its declaration requires;
+ * - sameLocalProvenance(pending, accepted): replay equality beyond the
+ *   words, on the rank-local provenance the words exclude.
+ */
+template <class F, class Declaration, class Record>
+concept AcceptedGroupFamily = requires(
+    const F& family,
+    record_support::MeshBoundaryConsensusTokens& words,
+    const Declaration& declaration,
+    const Record& record,
+    const AcceptedGroupStamp& stamp) {
+    { family.declarationWords(words, declaration) } -> std::same_as<bool>;
+    { family.recordWords(words, record) } -> std::same_as<bool>;
+    { family.requireAdmissible(stamp) } -> std::same_as<void>;
+    { family.stampOf(record) } -> std::same_as<AcceptedGroupStamp>;
+    { family.requireConsistent(record, declaration, record) } -> std::same_as<void>;
+    { family.sameLocalProvenance(record, record) } -> std::same_as<bool>;
+};
+
+/// The texts of a collective commit (data of the family); every check
+/// throws InvalidArgumentException.
+struct AcceptedGroupTexts {
+    const char* busy;                  ///< a transaction is active
+    const char* incomplete_group;      ///< the pending group does not cover the declarations
+    const char* stamp_mismatch;        ///< the accepted stamp differs from the staged one
+    const char* incomplete_history;    ///< the history is not whole groups
+    const char* step_order;            ///< the accepted step is below the latest group's
+    const char* time_order;            ///< the accepted time is below the latest group's
+    const char* replay_differs;        ///< the same step, and a row differs
+    const char* unreserved;            ///< staging did not reserve the history room
+    AgreedRecordWordsTexts preflight;  ///< agreement, opaque words, word count, consensus
+    const char* publish_phase;         ///< label of the publication agreement
+    const char* publish_remote;        ///< thrown by a rank whose publication passed
+};
+
 /**
  * @brief The transaction protocol on an accepted-stage record store.
  *
@@ -474,6 +527,171 @@ public:
         pending_records.clear();
         store_->transaction_active = false;
         return history_size;
+    }
+
+    /**
+     * @brief Commit the pending group under the accepted stamp @p accepted,
+     *        on every rank of @p collective or on none.
+     *
+     * One agreed word preflight (requireAgreedRecordWords with
+     * texts.preflight) checks, in order: no transaction is active
+     * (texts.busy); the pending group covers the declarations exactly, an
+     * empty table an empty group (texts.incomplete_group); and, for a
+     * nonempty group, the family's admissibility of @p accepted, that
+     * @p accepted is the stamp the group was staged for
+     * (texts.stamp_mismatch), each record against its declaration and the
+     * group's first record, the history is whole groups
+     * (texts.incomplete_history), the order against the latest group
+     * (requireAcceptedGroupOrder with texts.step_order and texts.time_order),
+     * a replayed step against the latest group row by row
+     * (requireIdenticalReplay with texts.replay_differs: equal record words,
+     * equal opaque flags and the family's sameLocalProvenance), and, for a
+     * new step, the history room reserved at staging (texts.unreserved).
+     * The words agreed on are the declaration count and declaration words,
+     * the pending count, then for a nonempty group the record words, the
+     * accepted step, time and step length, the history size and the latest
+     * group's record words (or the word 0 for an empty history), and last
+     * the replay flag.  Then the group is published with
+     * publishPendingCollectively (texts.publish_phase,
+     * texts.publish_remote).
+     *
+     * @return the history index of the first published record; nothing when
+     *         the group is empty or the step is an identical replay (the
+     *         pending group is then cleared)
+     */
+    template <class Family>
+        requires AcceptedGroupFamily<Family, Declaration, Record>
+    std::optional<std::size_t> commitAcceptedGroup(
+        const CollectiveCommunicator& collective,
+        const AcceptedGroupStamp& accepted,
+        const Family& family,
+        const AcceptedGroupTexts& texts)
+    {
+        bool identical_replay = false;
+        requireAgreedRecordWords(
+            collective,
+            texts.preflight,
+            [&](record_support::MeshBoundaryConsensusTokens& words,
+                bool& opaque) {
+                const auto& declaration_list = store_->declarations;
+                const auto& pending_records = store_->pending;
+                const auto& history_records = store_->history;
+                const auto declaration_count = declaration_list.size();
+                FE_THROW_IF(
+                    store_->transaction_active,
+                    InvalidArgumentException,
+                    texts.busy);
+                record_support::appendMeshBoundaryToken(
+                    words, static_cast<std::uint64_t>(declaration_count));
+                for (const auto& declaration : declaration_list) {
+                    if (family.declarationWords(words, declaration)) {
+                        opaque = true;
+                    }
+                }
+                record_support::appendMeshBoundaryToken(
+                    words,
+                    static_cast<std::uint64_t>(pending_records.size()));
+                FE_THROW_IF(
+                    pending_records.size() != declaration_count,
+                    InvalidArgumentException,
+                    texts.incomplete_group);
+                if (!pending_records.empty()) {
+                    family.requireAdmissible(accepted);
+                    FE_THROW_IF(
+                        accepted != family.stampOf(pending_records.front()),
+                        InvalidArgumentException,
+                        texts.stamp_mismatch);
+                    for (std::size_t index = 0u; index < declaration_count;
+                         ++index) {
+                        family.requireConsistent(
+                            pending_records[index],
+                            declaration_list[index],
+                            pending_records.front());
+                        if (family.recordWords(words, pending_records[index])) {
+                            opaque = true;
+                        }
+                    }
+                    record_support::appendMeshBoundaryToken(
+                        words, accepted.step);
+                    record_support::appendMeshBoundaryToken(
+                        words,
+                        record_support::generatedBoundaryTraceRealBits(
+                            accepted.time));
+                    record_support::appendMeshBoundaryToken(
+                        words,
+                        record_support::generatedBoundaryTraceRealBits(
+                            accepted.dt));
+                    if (!history_records.empty()) {
+                        const auto latest_begin = latestAcceptedGroupBegin(
+                            history_records.size(),
+                            declaration_count,
+                            texts.incomplete_history);
+                        identical_replay = requireAcceptedGroupOrder(
+                            family.stampOf(history_records[latest_begin]),
+                            accepted,
+                            texts.step_order,
+                            texts.time_order);
+                        if (identical_replay) {
+                            requireIdenticalReplay(
+                                declaration_count,
+                                [&](std::size_t row) {
+                                    const auto& pending_row =
+                                        pending_records[row];
+                                    const auto& latest_row =
+                                        history_records[latest_begin + row];
+                                    record_support::MeshBoundaryConsensusTokens
+                                        pending_words;
+                                    record_support::MeshBoundaryConsensusTokens
+                                        latest_words;
+                                    const bool pending_opaque =
+                                        family.recordWords(
+                                            pending_words, pending_row);
+                                    const bool latest_opaque =
+                                        family.recordWords(
+                                            latest_words, latest_row);
+                                    return pending_words == latest_words &&
+                                           pending_opaque == latest_opaque &&
+                                           family.sameLocalProvenance(
+                                               pending_row, latest_row);
+                                },
+                                texts.replay_differs);
+                        }
+                        record_support::appendMeshBoundaryToken(
+                            words,
+                            static_cast<std::uint64_t>(
+                                history_records.size()));
+                        for (std::size_t index = 0u;
+                             index < declaration_count;
+                             ++index) {
+                            if (family.recordWords(
+                                    words,
+                                    history_records[latest_begin + index])) {
+                                opaque = true;
+                            }
+                        }
+                    } else {
+                        record_support::appendMeshBoundaryToken(words, 0u);
+                    }
+                    FE_THROW_IF(
+                        !identical_replay &&
+                            history_records.capacity() <
+                                history_records.size() + declaration_count,
+                        InvalidArgumentException,
+                        texts.unreserved);
+                }
+                record_support::appendMeshBoundaryToken(
+                    words, identical_replay ? 1u : 0u);
+            });
+
+        if (store_->pending.empty()) {
+            return std::nullopt;
+        }
+        if (identical_replay) {
+            clearPending();
+            return std::nullopt;
+        }
+        return publishPendingCollectively(
+            collective, texts.publish_phase, texts.publish_remote);
     }
 
     // ---- The accepted history ----
