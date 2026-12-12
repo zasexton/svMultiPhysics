@@ -14,6 +14,7 @@
 #include "Physics/Core/TemporalValues.h"
 
 #include "FE/Forms/JIT/LLVMJITBuildInfo.h"
+#include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/TimeSeries.h"
 
@@ -169,13 +170,14 @@ TEST(FreeSurfaceGeometryEnvironment, PreservesFullCellPointRetentionFlag)
     EXPECT_EQ(FE::environment::EnvironmentNameRegistry::solver().find(legacy), nullptr);
     EXPECT_NE(fs::environmentRegistry().find(legacy), nullptr);
     EXPECT_NE(FE::environment::EnvironmentNameRegistry::solver().find("SVMP_KEEP_FULL_CELL_POINTS"), nullptr);
+    EXPECT_STREQ(fs::keepDryCellPointsControl, legacy);
     for (const auto* value : {"", "0", "01"}) {
         ScopedEnvVar flag(legacy, value);
-        EXPECT_FALSE(fs::keepFullCellPointsFromEnvironment());
+        EXPECT_FALSE(FE::level_set::fullCellPointsRequested(fs::environmentRegistry(), legacy));
     }
     for (const auto* value : {"1", "yes", "false"}) {
         ScopedEnvVar flag(legacy, value);
-        EXPECT_TRUE(fs::keepFullCellPointsFromEnvironment());
+        EXPECT_TRUE(FE::level_set::fullCellPointsRequested(fs::environmentRegistry(), legacy));
     }
 }
 

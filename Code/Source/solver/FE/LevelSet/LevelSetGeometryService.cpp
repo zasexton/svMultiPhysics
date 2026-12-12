@@ -1199,16 +1199,21 @@ std::size_t syncActiveLevelSetVertexFieldsFromSolution(
   return changed_fields;
 }
 
+bool fullCellPointsRequested(const environment::EnvironmentNameRegistry& names,
+                             std::string_view name)
+{
+  const char* value = names.value(name);
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
 namespace {
 
 // A classified full cell can rematerialize its quadrature from the parent mesh.
 bool snapshotMayStoreFullCellsClassificationOnly(
     const LevelSetGeometryHost& sim)
 {
-  static const bool keep_points = [] {
-    const char* value = environment::value("SVMP_KEEP_FULL_CELL_POINTS");
-    return value != nullptr && value[0] != '\0' && value[0] != '0';
-  }();
+  static const bool keep_points = fullCellPointsRequested(
+      environment::EnvironmentNameRegistry::solver(), "SVMP_KEEP_FULL_CELL_POINTS");
   return !keep_points &&
          !sim.consumer_requires_full_cell_volume_points;
 }

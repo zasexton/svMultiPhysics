@@ -11,10 +11,11 @@
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
 inline constexpr char wetVolumeDriftWarningControl[] = "SVMP_WET_VOLUME_DRIFT_WARNING";
+/// Second spelling of SVMP_KEEP_FULL_CELL_POINTS (FE::level_set::fullCellPointsRequested).
+inline constexpr char keepDryCellPointsControl[] = "SVMP_KEEP_DRY_CELL_POINTS";
 
 /// The solver catalogue extended by the free-surface formulation.
 [[nodiscard]] const FE::environment::EnvironmentNameRegistry& environmentRegistry();
-[[nodiscard]] bool keepFullCellPointsFromEnvironment();
 [[nodiscard]] const std::vector<std::string>& rowContributionDiagnosticSwitches();
 [[nodiscard]] const std::vector<std::string>& conservativeBalanceDiagnosticSwitches();
 [[nodiscard]] FE::analysis::NewtonAnalysisMethod newtonAnalysisMethodFromEnvironment();

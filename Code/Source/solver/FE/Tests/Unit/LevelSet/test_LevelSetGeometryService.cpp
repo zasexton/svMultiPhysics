@@ -12,6 +12,7 @@
 #if SVMP_FE_WITH_MESH
 
 #include "Backends/Interfaces/BackendFactory.h"
+#include "Core/EnvironmentNames.h"
 #include "Backends/Interfaces/BackendKind.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "LevelSet/LevelSetGeometryService.h"
@@ -21,6 +22,7 @@
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
 
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <memory>
@@ -133,6 +135,36 @@ TEST(LevelSetGeometryService, NamesTheSupportAndFactorizationByTheirGeometry)
     EXPECT_STREQ(records.support_refresh_diagnostic, "active_support_constraint_refresh");
     EXPECT_STREQ(records.support_refresh_heading, "active support constraint refresh");
     EXPECT_STREQ(records.extension_factorization_source, "InactiveRegionMumps");
+}
+
+// The full-cell point retention switch is on for a value that does not
+// start with '0' (not the flag words of EnvironmentNameRegistry::enabled),
+// under the canonical spelling and under a further spelling a catalogue
+// extension declares.
+TEST(LevelSetGeometryService, FullCellPointsAreRequestedByAValueThatDoesNotStartWithZero)
+{
+    namespace environment = svmp::FE::environment;
+    constexpr environment::NameDeclaration further[] = {
+        {"SVMP_TEST_KEEP_CELL_POINTS_ALIAS", environment::NameKind::Performance, "test",
+         environment::ValueType::Flag, "off", environment::RunStatus::Reference,
+         "second spelling of SVMP_KEEP_FULL_CELL_POINTS"}};
+    const environment::EnvironmentNameRegistry names(environment::EnvironmentNameRegistry::solver(), further);
+    const char* name = further[0].name;
+    ::unsetenv(name);
+    EXPECT_FALSE(ls::fullCellPointsRequested(names, name));
+    for (const char* off : {"", "0", "01"}) {
+        ::setenv(name, off, 1);
+        EXPECT_FALSE(ls::fullCellPointsRequested(names, name)) << "value '" << off << "'";
+    }
+    for (const char* on : {"1", "yes", "false", " 0"}) {
+        ::setenv(name, on, 1);
+        EXPECT_TRUE(ls::fullCellPointsRequested(names, name)) << "value '" << on << "'";
+    }
+    ::unsetenv(name);
+    const auto& solver = environment::EnvironmentNameRegistry::solver();
+    EXPECT_THROW((void)ls::fullCellPointsRequested(solver, name), std::logic_error);
+    EXPECT_EQ(ls::fullCellPointsRequested(solver, "SVMP_KEEP_FULL_CELL_POINTS"),
+              ls::fullCellPointsRequested(names, "SVMP_KEEP_FULL_CELL_POINTS"));
 }
 
 TEST(LevelSetGeometryService, ActiveSideNames)

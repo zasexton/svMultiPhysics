@@ -85,6 +85,10 @@ class FESystem;
 struct SystemStateView;
 } // namespace systems
 
+namespace environment {
+class EnvironmentNameRegistry;
+} // namespace environment
+
 namespace level_set {
 
 /**
@@ -134,6 +138,15 @@ struct LevelSetGeometryHost {
 
   const LevelSetRecordLabels& record_labels{defaultLevelSetRecordLabels};
 };
+
+/// Whether the switch @p name, read through @p names, asks the cut snapshot
+/// to keep every quadrature point of full cells: set to a nonempty value that
+/// does not start with '0'.  The geometry service reads
+/// SVMP_KEEP_FULL_CELL_POINTS through the solver catalogue; a host reads a
+/// further spelling its catalogue declares and passes the result as
+/// LevelSetGeometryHost::consumer_requires_full_cell_volume_points.
+[[nodiscard]] bool fullCellPointsRequested(const environment::EnvironmentNameRegistry& names,
+                                           std::string_view name);
 
 // ---------------------------------------------------------------------------
 // State of the refresh cache, the checkpoints and the transaction

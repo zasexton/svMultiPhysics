@@ -3783,7 +3783,8 @@ svmp::FE::level_set::LevelSetGeometryHost levelSetGeometryHost(
     application::core::SimulationComponents& sim)
 {
   namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
-  static const bool keep_full_cell_points = free_surface::keepFullCellPointsFromEnvironment();
+  static const bool keep_full_cell_points = svmp::FE::level_set::fullCellPointsRequested(
+      free_surface::environmentRegistry(), free_surface::keepDryCellPointsControl);
   return svmp::FE::level_set::LevelSetGeometryHost{
       .fe_system = sim.fe_system.get(),
       .primary_mesh = sim.primary_mesh.get(),

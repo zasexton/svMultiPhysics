@@ -119,7 +119,7 @@ const EnvironmentNameRegistry& environmentRegistry()
         {"SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS", Diagnostic, kRowObserver, List, "none", Reference,
          "second spelling of SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS; setting it also adds the matrix "
          "support log"},
-        {"SVMP_KEEP_DRY_CELL_POINTS", Performance, "FE/LevelSet/LevelSetGeometryService", Flag, "off", Reference,
+        {keepDryCellPointsControl, Performance, "FE/LevelSet/LevelSetGeometryService", Flag, "off", Reference,
          "keeps every quadrature point of full cells in the cut snapshot"},
         {"SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC", Diagnostic, kCertificate, Flag, "off", Reference,
          "second spelling of SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC"},
@@ -156,12 +156,6 @@ const EnvironmentNameRegistry& environmentRegistry()
     };
     static const EnvironmentNameRegistry registry(EnvironmentNameRegistry::solver(), aliases);
     return registry;
-}
-
-bool keepFullCellPointsFromEnvironment()
-{
-    const char* value = environmentRegistry().value("SVMP_KEEP_DRY_CELL_POINTS");
-    return value && value[0] != '\0' && value[0] != '0';
 }
 
 const std::vector<std::string>& rowContributionDiagnosticSwitches()
