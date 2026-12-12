@@ -152,18 +152,18 @@ TEST(OperatorStageCapture, NonuniformGeneralizedAlphaStagesRequireOneConsistentS
 
 TEST(OperatorStageCapture, AcceptedStageRevisionCoversItsInputsAndNotTheSignOfZero)
 {
-    using svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision;
+    using svmp::FE::systems::acceptedStageRevision;
     const std::vector<Real> solution{0.0, 1.5, -2.0};
     const std::vector<Real> negative_zero{-0.0, 1.5, -2.0};
     // A parameter level at stage fraction 1, unlike its alpha_f entry.
     auto with_parameters = parameterLevel(rhoInfinityHalf(0.1), 0.15, 0.25);
     with_parameters.stage_fraction = 1.0;
-    const auto base = acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.25), solution);
+    const auto base = acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.25), solution);
     EXPECT_NE(base, 0u);
-    EXPECT_EQ(base, acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.25), negative_zero));
-    EXPECT_NE(base, acceptedContactStageRevision(3u, 6u, 7u, ts::endpointTimeLevel(0.25), solution));
-    EXPECT_NE(base, acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.5), solution));
-    EXPECT_NE(base, acceptedContactStageRevision(3u, 5u, 7u, with_parameters, solution));
+    EXPECT_EQ(base, acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.25), negative_zero));
+    EXPECT_NE(base, acceptedStageRevision(3u, 6u, 7u, ts::endpointTimeLevel(0.25), solution));
+    EXPECT_NE(base, acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.5), solution));
+    EXPECT_NE(base, acceptedStageRevision(3u, 5u, 7u, with_parameters, solution));
 }
 
 TEST(OperatorStageCapture, ObservesACompleteFirstOrderGeneralizedAlphaStage)
@@ -405,7 +405,7 @@ TEST(OperatorStageCapture, GeneralizedAlphaContactStageKeepsTheObservedBits)
 // the accepted endpoint recomputes each revision with the endpoint revision.
 TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
 {
-    using free_surface::acceptedContactStageRevision;
+    using svmp::FE::systems::acceptedStageRevision;
     const std::vector<Real> solution{0.0, 1.5, -2.0, -0.0};
     const std::vector<Real> flipped_zeros{-0.0, 1.5, -2.0, 0.0};
     const Provenance half{
@@ -418,36 +418,36 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
     const auto half_level = parameterLevel(half, 1.0, half_stage_time);
 
     // Endpoint stage at the end 1.1 of a step from t = 1.
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT11)), solution),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT11)), solution),
               0x3d3a9521c2a9eca6u);
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT11)), flipped_zeros),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT11)), flipped_zeros),
               0x3d3a9521c2a9eca6u);
     // Generalized-alpha stage of the same step.
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, half_level, solution), 0xeb79e65cd4de0f84u);
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, half_level, solution), 0xeb79e65cd4de0f84u);
     auto swapped = half;
     swapped.alpha_m = half.alpha_f;
     swapped.alpha_f = half.alpha_m;
     auto swapped_level = parameterLevel(swapped, 1.0, half_stage_time);
     swapped_level.stage_fraction = half.alpha_f;
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, swapped_level, solution), 0x099ba52f54b1e240u);
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, swapped_level, solution), 0x099ba52f54b1e240u);
     // alpha_f = 1 with its coordinates is not the endpoint stage of the
     // same clock.
     const Provenance unit{.alpha_m = 1.5, .alpha_f = 1.0, .gamma = 1.0, .dt = fromBits(kT07)};
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(unit, 1.0, fromBits(kT09)), solution),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, parameterLevel(unit, 1.0, fromBits(kT09)), solution),
               0xa0af5c3f1719fceeu);
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT09)), solution),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kT09)), solution),
               0xe84e32a196cc53b9u);
     // -0 is written as +0 in the stage time and in the coordinates.
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.0), solution),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.0), solution),
               0x59e11fc5fb37c0f4u);
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(-0.0), solution),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(-0.0), solution),
               0x59e11fc5fb37c0f4u);
     auto zero_step = half;
     zero_step.dt = 0.0;
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time), solution),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time), solution),
               0x91d1bfba855c1606u);
     zero_step.dt = -0.0;
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time), solution),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time), solution),
               0x91d1bfba855c1606u);
     // One -0 at a time.  The words are mixed by xor and then a multiply by an
     // odd constant, so a sign flip changes only the top bit of the revision
@@ -455,10 +455,10 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
     // -0 of `solution` would match without the normalization.  Each row below
     // has exactly one -0 (`solution` alone has one, in its last entry).
     const std::vector<Real> positive_zeros{0.0, 1.5, -2.0, 0.0};
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(-0.0), positive_zeros),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(-0.0), positive_zeros),
               0x59e11fc5fb37c0f4u);
-    EXPECT_EQ(acceptedContactStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time),
-                                           positive_zeros),
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, parameterLevel(zero_step, 1.0, half_stage_time),
+                                    positive_zeros),
               0x91d1bfba855c1606u);
 
     // Before and after binding to the accepted endpoint revision 11.
@@ -469,7 +469,7 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
         stage.previous_state_revision = 3u;
         stage.endpoint_state_revision = 5u;
         stage.geometry_revision.snapshot_revision_key = 7u;
-        stage.stage_state_revision = acceptedContactStageRevision(
+        stage.stage_state_revision = acceptedStageRevision(
             stage.previous_state_revision,
             stage.endpoint_state_revision,
             stage.geometry_revision.snapshot_revision_key,

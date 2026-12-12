@@ -5700,12 +5700,14 @@ TEST(MovingDomainPhysics,
                 .state = functional_state,
                 .contact_stage =
                     svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState{
-                        .stage_level = stage_level_of_step(FE::Real{0.05}),
-                        .previous_state_revision = 12u,
-                        .endpoint_state_revision = 13u,
-                        .stage_state_revision = 201u,
-                        .geometry_revision = geometry_revision,
-                        .state = contact_state,
+                        {
+                            .stage_level = stage_level_of_step(FE::Real{0.05}),
+                            .previous_state_revision = 12u,
+                            .endpoint_state_revision = 13u,
+                            .stage_state_revision = 201u,
+                            .geometry_revision = geometry_revision,
+                        },
+                        contact_state,
                     },
             }};
     ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(

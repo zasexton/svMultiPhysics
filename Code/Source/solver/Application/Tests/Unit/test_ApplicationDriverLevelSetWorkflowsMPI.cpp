@@ -7648,7 +7648,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   EXPECT_EQ(stages.front().endpoint_state_revision, content_revision);
   EXPECT_EQ(
       stages.front().stage_state_revision,
-      acceptedContactStageRevision(
+      svmp::FE::systems::acceptedStageRevision(
           stages.front().previous_state_revision,
           content_revision,
           stages.front().geometry_revision.snapshot_revision_key,

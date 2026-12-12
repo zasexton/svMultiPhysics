@@ -628,11 +628,13 @@ std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> goldenStates(
         .external_pressure_power = -2.5 * 0.1,
     };
     fs::FreeSurfaceAcceptedContactStageState stage{
-        .previous_state_revision = second_step ? 13u : 12u,
-        .endpoint_state_revision = second_step ? 14u : 13u,
-        .stage_state_revision = second_step ? 202u : 201u,
-        .geometry_revision = owner.geometry_revision,
-        .state = contactState(snapshot, second_step),
+        {
+            .previous_state_revision = second_step ? 13u : 12u,
+            .endpoint_state_revision = second_step ? 14u : 13u,
+            .stage_state_revision = second_step ? 202u : 201u,
+            .geometry_revision = owner.geometry_revision,
+        },
+        contactState(snapshot, second_step),
     };
     if (second_step) {
         fs::FreeSurfaceBackwardEulerKineticWorkState work{

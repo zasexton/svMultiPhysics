@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -752,4 +753,107 @@ TEST(AcceptedStageRecords, CommitReplaysOnlyUnderTheFamilyEquality)
     stageGroup(records, stampOfStep(3u), 3.0, 7u);
     EXPECT_EQ(thrownBy([&] { static_cast<void>(commitGroup(records, stampOfStep(3u))); }),
               invalidArgument(kGroupTexts.incomplete_history));
+}
+
+// ---- The provenance of an accepted stage ----
+
+namespace {
+
+using svmp::FE::systems::acceptedStageRevision;
+using ts::test::fromBits;
+
+/// The level the integrator issues with the parameters @p p for the attempt
+/// [1, 1 + dt] of step 1, with the stage and rate time @p state_time.
+svmp::FE::systems::OperatorStageMeasurementMetadata parameterStageLevel(
+    const ts::utils::GeneralizedAlphaFirstOrderParams& p, double dt, double state_time)
+{
+    return ts::test::issuedParameterLevel(
+        p, {.step = 1u, .attempt = 0u, .start = 1.0, .end = 1.0 + dt, .dt = dt}, state_time, state_time);
+}
+
+// The clocks of the revision goldens: a step from t = 1 to 1.1 of length 0.1
+// with its parameter stage time, and the end 0.9 of a step of length 0.7.
+constexpr std::uint64_t kEnd11 = 0x3ff199999999999au;
+constexpr std::uint64_t kTenth = 0x3fb999999999999au;
+constexpr std::uint64_t kStageTime = 0x3ff1111111111111u;
+constexpr std::uint64_t kLength07 = 0x3fe6666666666666u;
+constexpr std::uint64_t kEnd09 = 0x3feccccccccccccdu;
+/// The first-order parameters of the spectral radius 0.5, in issue order.
+const ts::utils::GeneralizedAlphaFirstOrderParams kHalfRadius{
+    .alpha_m = fromBits(0x3feaaaaaaaaaaaabu),
+    .alpha_f = fromBits(0x3fe5555555555555u),
+    .gamma = fromBits(0x3fe5555555555557u)};
+
+} // namespace
+
+// The revision of an accepted stage, bit for bit: the values the operator
+// stage capture goldens pin (F0.3), taken on levels the integrator's two
+// bodies issue.  The words are the three revisions, the stage time and stage
+// fraction, the parameter presence word, each parameter value, the state
+// size and the state values, every real equal to zero written as +0; no
+// other member of the level enters.
+TEST(AcceptedStageRecords, StageRevisionKeepsItsWords)
+{
+    const std::vector<double> state{0.0, 1.5, -2.0, -0.0};
+    const std::vector<double> flipped_zeros{-0.0, 1.5, -2.0, 0.0};
+    const std::vector<double> positive_zeros{0.0, 1.5, -2.0, 0.0};
+    const auto endpoint = ts::endpointTimeLevel(fromBits(kEnd11));
+    const auto parameter = parameterStageLevel(kHalfRadius, fromBits(kTenth), fromBits(kStageTime));
+
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, endpoint, state), 0x3d3a9521c2a9eca6u);
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, endpoint, flipped_zeros), 0x3d3a9521c2a9eca6u);
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, parameter, state), 0xeb79e65cd4de0f84u);
+    // The parameter values in issue order, and the stage fraction.
+    auto swapped = kHalfRadius;
+    std::swap(swapped.alpha_m, swapped.alpha_f);
+    auto swapped_level = parameterStageLevel(swapped, fromBits(kTenth), fromBits(kStageTime));
+    swapped_level.stage_fraction = kHalfRadius.alpha_f;
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, swapped_level, state), 0x099ba52f54b1e240u);
+    // A parameter level at stage fraction 1 is not the endpoint level of the
+    // same clock.
+    const ts::utils::GeneralizedAlphaFirstOrderParams unit{.alpha_m = 1.5, .alpha_f = 1.0, .gamma = 1.0};
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, parameterStageLevel(unit, fromBits(kLength07), fromBits(kEnd09)),
+                                    state),
+              0xa0af5c3f1719fceeu);
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(fromBits(kEnd09)), state),
+              0xe84e32a196cc53b9u);
+    // One -0 at a time, in the stage time, in a parameter and in the state.
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(0.0), state), 0x59e11fc5fb37c0f4u);
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, ts::endpointTimeLevel(-0.0), positive_zeros),
+              0x59e11fc5fb37c0f4u);
+    const auto zero_step = parameterStageLevel(kHalfRadius, 0.0, fromBits(kStageTime));
+    const auto negative_zero_step = parameterStageLevel(kHalfRadius, -0.0, fromBits(kStageTime));
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, zero_step, state), 0x91d1bfba855c1606u);
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, negative_zero_step, positive_zeros), 0x91d1bfba855c1606u);
+
+    // Each revision word and each state value enters.
+    const auto base = acceptedStageRevision(3u, 5u, 7u, parameter, state);
+    EXPECT_NE(acceptedStageRevision(4u, 5u, 7u, parameter, state), base);
+    EXPECT_NE(acceptedStageRevision(3u, 6u, 7u, parameter, state), base);
+    EXPECT_NE(acceptedStageRevision(3u, 5u, 8u, parameter, state), base);
+    auto changed_state = state;
+    changed_state[1] = std::nextafter(changed_state[1], 2.0);
+    EXPECT_NE(acceptedStageRevision(3u, 5u, 7u, parameter, changed_state), base);
+    EXPECT_NE(acceptedStageRevision(3u, 5u, 7u, parameter, std::span<const double>(state).first(3u)), base);
+
+    // The other members of the level do not enter: its record name, step,
+    // attempt, interval, rate time and fraction, revisions, capability row
+    // and parameter names.
+    auto relabelled = parameter;
+    relabelled.scheme_name = "other";
+    relabelled.prospective_accepted_step = 9u;
+    relabelled.prospective_attempt = 4u;
+    relabelled.step_start_time = 0.5;
+    relabelled.step_end_time = 2.5;
+    relabelled.dt = 2.0;
+    relabelled.rate_time = 0.25;
+    relabelled.rate_fraction = 0.75;
+    relabelled.rate_stencil_time = 0.125;
+    relabelled.state_revision = 11u;
+    relabelled.rate_revision = 13u;
+    relabelled.capabilities = {};
+    for (auto& entry : relabelled.integrator_parameters) {
+        entry.first = "renamed";
+    }
+    EXPECT_EQ(acceptedStageRevision(3u, 5u, 7u, relabelled, state), base);
 }

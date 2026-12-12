@@ -21,6 +21,7 @@
 
 #include "FE/Core/Types.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
+#include "FE/Systems/AcceptedStageRecords.h"
 #include "FE/Systems/OperatorRegistry.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 
@@ -159,19 +160,11 @@ struct FreeSurfaceDiscreteFunctionalDeclaration {
     std::string owner_component{};
 };
 
-struct FreeSurfaceAcceptedContactStageState {
-    // The time level of the stage: the level the integrator issued for the
-    // accepted attempt, or FE::timestepping::endpointTimeLevel(t) for a state
-    // that no attempt produced (an initial or steady state).  The record
-    // keeps its stage time, stage fraction and integrator parameters.
-    FE::systems::OperatorStageMeasurementMetadata stage_level{};
-    // Communicator-consistent fingerprints of FE-ordered algebraic content.
-    std::uint64_t previous_state_revision{0};
-    std::uint64_t endpoint_state_revision{0};
-    // Composite fingerprint over the previous/endpoint content, accepted
-    // snapshot, stage time/parameters, and stage solution.
-    std::uint64_t stage_state_revision{0};
-    FE::interfaces::LevelSetGeometryRevision geometry_revision{};
+// An accepted contact stage: its provenance (the issued time level, the
+// previous, endpoint and stage revisions and the snapshot's geometry
+// revision; FE::systems::AcceptedStageProvenance) and its contact state.
+struct FreeSurfaceAcceptedContactStageState
+    : FE::systems::AcceptedStageProvenance {
     FreeSurfaceDynamicContactState state{};
     // The absolute mass sums |w f| of the declared wall functionals evaluated
     // on the stage (name, mass), for the record's absolute-mass line.

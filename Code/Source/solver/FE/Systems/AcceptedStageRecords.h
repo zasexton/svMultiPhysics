@@ -36,11 +36,19 @@
  * latestAcceptedGroupBegin, requireAcceptedGroupOrder,
  * requireIdenticalReplay) is shared by every family, whether it records
  * locally or commits collectively.
+ *
+ * A record of an accepted stage evaluated on a cut-geometry snapshot carries
+ * its provenance (AcceptedStageProvenance): the time level the integrator
+ * issued for the stage, the revisions of the states it was reconstructed
+ * from, its own revision (acceptedStageRevision) and the snapshot's geometry
+ * revision.
  */
 
 #include "Core/FEException.h"
+#include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Systems/FESystem.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
+#include "Systems/OperatorStageMetadata.h"
 
 #include <algorithm>
 #include <concepts>
@@ -791,6 +799,48 @@ template <class Store>
     return ConstAcceptedStageRecords<Store>(
         system.template findAttachment<Store>());
 }
+
+// ---- The provenance of an accepted stage ----
+
+/**
+ * @brief The provenance of an accepted stage evaluated on a cut-geometry
+ *        snapshot.
+ *
+ * A record of such a stage derives from this block.  It holds the time
+ * level the integrator issued and adds no time of its own.
+ */
+struct AcceptedStageProvenance {
+    /// The time level the integrator issued for the stage's attempt, or the
+    /// endpoint level of a state that no attempt produced (an initial or
+    /// steady state).  The stage keeps its stage time, stage fraction and
+    /// integrator parameters.
+    OperatorStageMeasurementMetadata stage_level{};
+    /// Rank-consistent revisions of the FE-ordered states the stage was
+    /// reconstructed from: the previous state and the endpoint state.
+    std::uint64_t previous_state_revision{0};
+    std::uint64_t endpoint_state_revision{0};
+    /// acceptedStageRevision of the revisions, the level and the stage state.
+    std::uint64_t stage_state_revision{0};
+    /// The revision of the geometry snapshot the stage was evaluated on.
+    interfaces::LevelSetGeometryRevision geometry_revision{};
+};
+
+/**
+ * @brief The revision of an accepted stage.
+ *
+ * One word digest (kWordsShortBasisCanonicalZero) of, in order: the
+ * previous, endpoint and snapshot revisions; the stage time and the stage
+ * fraction of @p stage_level; the word 1 when the level has integrator
+ * parameters, else 0; each parameter value in issue order; the size of
+ * @p stage_state and each of its values.  Every real equal to zero is
+ * written as +0; the digest is read with 0 as 1.
+ */
+[[nodiscard]] std::uint64_t acceptedStageRevision(
+    std::uint64_t previous_state_revision,
+    std::uint64_t endpoint_state_revision,
+    std::uint64_t snapshot_revision,
+    const OperatorStageMeasurementMetadata& stage_level,
+    std::span<const Real> stage_state) noexcept;
 
 } // namespace systems
 } // namespace FE

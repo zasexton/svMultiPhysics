@@ -13,7 +13,6 @@
 #include <set>
 
 #include "FE/Assembly/CutIntegrationContext.h"
-#include "FE/Core/WordDigest.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/Interfaces/SnapshotFieldEvaluator.h"
 #include "FE/Systems/FESystem.h"
@@ -121,31 +120,6 @@ void applyDeclaredStageWallSlipDissipation(
 }
 
 } // namespace
-
-std::uint64_t acceptedContactStageRevision(
-    std::uint64_t previous_state_revision,
-    std::uint64_t endpoint_state_revision,
-    std::uint64_t snapshot_revision,
-    const svmp::FE::systems::OperatorStageMeasurementMetadata& stage_level,
-    std::span<const svmp::FE::Real> stage_solution)
-{
-  svmp::FE::WordDigest revision(svmp::FE::kWordsShortBasisCanonicalZero);
-  revision.append(previous_state_revision);
-  revision.append(endpoint_state_revision);
-  revision.append(snapshot_revision);
-  revision.append(stage_level.state_time);
-  revision.append(stage_level.stage_fraction);
-  const auto& parameters = stage_level.integrator_parameters;
-  revision.append(std::uint64_t{parameters.empty() ? 0u : 1u});
-  for (const auto& parameter : parameters) {
-    revision.append(parameter.second);
-  }
-  revision.append(static_cast<std::uint64_t>(stage_solution.size()));
-  for (const auto value : stage_solution) {
-    revision.append(value);
-  }
-  return revision.nonzeroValue();
-}
 
 std::vector<FreeSurfaceAcceptedContactStageState>
 evaluateAcceptedFreeSurfaceContactStages(
@@ -381,17 +355,20 @@ evaluateAcceptedFreeSurfaceContactStages(
       finalizeFreeSurfaceDynamicContactState(state);
       stages.push_back(
           FreeSurfaceAcceptedContactStageState{
-              .stage_level = stage_level,
-              .previous_state_revision = previous_state_revision,
-              .endpoint_state_revision = endpoint_state_revision,
-              .stage_state_revision = acceptedContactStageRevision(
-                  previous_state_revision,
-                  endpoint_state_revision,
-                  snapshot_revision,
-                  stage_level,
-                  stage_solution),
-              .geometry_revision = snapshot.revision(),
-              .state = std::move(state),
+              {
+                  .stage_level = stage_level,
+                  .previous_state_revision = previous_state_revision,
+                  .endpoint_state_revision = endpoint_state_revision,
+                  .stage_state_revision =
+                      svmp::FE::systems::acceptedStageRevision(
+                          previous_state_revision,
+                          endpoint_state_revision,
+                          snapshot_revision,
+                          stage_level,
+                          stage_solution),
+                  .geometry_revision = snapshot.revision(),
+              },
+              std::move(state),
           });
     } catch (...) {
       local_completion_failure = std::current_exception();
@@ -442,7 +419,7 @@ void bindAcceptedFreeSurfaceContactStagesToEndpointRevision(
       "accepted_contact_stage_bound_revision_storage");
   for (std::size_t index = 0u; index < stages.size(); ++index) {
     const auto& stage = stages[index];
-    bound_stage_revisions[index] = acceptedContactStageRevision(
+    bound_stage_revisions[index] = svmp::FE::systems::acceptedStageRevision(
         stage.previous_state_revision,
         endpoint_state_revision,
         stage.geometry_revision.snapshot_revision_key,

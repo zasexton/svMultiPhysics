@@ -9376,7 +9376,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   }
   EXPECT_EQ(
       contact_stages.front().stage_state_revision,
-      acceptedContactStageRevision(
+      svmp::FE::systems::acceptedStageRevision(
           previous_state_revision,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
@@ -9387,7 +9387,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   changed_stage_solution.back() += svmp::FE::Real{0.125};
   EXPECT_NE(
       contact_stages.front().stage_state_revision,
-      acceptedContactStageRevision(
+      svmp::FE::systems::acceptedStageRevision(
           previous_state_revision,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
@@ -9398,7 +9398,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::Real{0.10};
   EXPECT_NE(
       contact_stages.front().stage_state_revision,
-      acceptedContactStageRevision(
+      svmp::FE::systems::acceptedStageRevision(
           previous_state_revision,
           endpoint_state_revision,
           contact_stages.front().geometry_revision.snapshot_revision_key,
@@ -9446,7 +9446,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       contact_stages.front().stage_level.stage_fraction;
   EXPECT_EQ(
       contact_stages.front().stage_state_revision,
-      acceptedContactStageRevision(
+      svmp::FE::systems::acceptedStageRevision(
           contact_stages.front().previous_state_revision,
           pre_maintenance_endpoint_state_revision,
           contact_stages.front()

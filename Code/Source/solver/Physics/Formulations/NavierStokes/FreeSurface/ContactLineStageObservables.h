@@ -49,25 +49,14 @@ class FESystem;
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
-/// The composite revision of an accepted contact stage: the previous and
-/// endpoint state revisions, the snapshot revision, the stage time and stage
-/// fraction of the stage's time level @p stage_level, a word for whether the
-/// level has integrator parameters, each parameter value in list order, and
-/// the stage solution; every real with -0 written as +0.
-[[nodiscard]] std::uint64_t acceptedContactStageRevision(
-    std::uint64_t previous_state_revision,
-    std::uint64_t endpoint_state_revision,
-    std::uint64_t snapshot_revision,
-    const FE::systems::OperatorStageMeasurementMetadata& stage_level,
-    std::span<const FE::Real> stage_solution);
-
 /// The accepted contact stages of the @p declarations with a dynamic contact
 /// law, on the current authoritative geometry snapshots of @p system at
 /// @p stage_solution, at the stage of the time level @p stage_level (an
 /// attempt's level, or FE::timestepping::endpointTimeLevel(t) for an initial
 /// or steady state).  The declared wall forms are evaluated at the level's
-/// stage time and the step length @p step_length.  Collective over the
-/// system communicator.
+/// stage time and the step length @p step_length.  Each stage's revision is
+/// FE::systems::acceptedStageRevision.  Collective over the system
+/// communicator.
 [[nodiscard]] std::vector<FreeSurfaceAcceptedContactStageState>
 evaluateAcceptedFreeSurfaceContactStages(
     const FE::systems::FESystem& system,

@@ -2722,7 +2722,6 @@ using svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicConta
 using svmp::Physics::formulations::navier_stokes::free_surface::captureDynamicContactOperatorStageState;
 using svmp::Physics::formulations::navier_stokes::free_surface::overlayDynamicContactOperatorStageState;
 using svmp::Physics::formulations::navier_stokes::free_surface::requireDynamicContactOperatorStageObservationConsensus;
-using svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageRevision;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAcceptedFreeSurfaceContactStages;
 using svmp::FE::level_set::makeAcceptedSnapshotWallConstraint;
 using svmp::FE::level_set::canonicalizeAcceptedWallConstraints;
