@@ -2510,6 +2510,132 @@ TEST(IncompressibleTwoFluidModule,
   });
 }
 
+// The text a refused stage throws, and which text wins when several checks
+// fail.  The interface checks (coverage, then the values; one text) run
+// before the phase and prescribed-error checks (one text), and those before
+// the two traction differences, which are checked component by component,
+// each with a text of its own; the three prescribed-target residues run
+// last, in their own order.
+TEST(IncompressibleTwoFluidModule, StagingRefusalsKeepTheirTextsAndOrder) {
+  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+  const std::string prefix =
+      "FESystem::stageTwoFluidAcceptedStageDiagnostics: ";
+  const std::string interface_text =
+      prefix +
+      "supplied interface state violates its declaration, snapshot, raw "
+      "identity, or applicability contract";
+  const std::string phase_text =
+      prefix + "supplied phase state or prescribed-target error is invalid";
+  const std::string traction_text =
+      prefix +
+      "traction-jump integral does not equal the phase traction difference";
+  const std::string viscous_text =
+      prefix +
+      "viscous-traction-jump integral does not equal the phase "
+      "viscous-traction difference";
+  const std::string pressure_target_text =
+      prefix +
+      "prescribed-pressure-jump error does not match its raw moments";
+  const std::string viscous_target_text =
+      prefix +
+      "prescribed-viscous-traction-jump error does not match its raw "
+      "moments";
+  const std::string stress_target_text =
+      prefix +
+      "composed stress-jump residual does not match its raw moments";
+
+  // The message staging refuses the edited state with, on a system with both
+  // prescribed jumps (the targets of the record goldens); empty when it is
+  // accepted.  A refused stage leaves nothing pending.
+  const auto refusal = [](const auto& edit) {
+    ns::IncompressibleTwoFluidOptions options;
+    options.prescribed_pressure_jump = FE::Real{3.0};
+    options.prescribed_viscous_traction_jump =
+        std::array<FE::Real, 3>{{0.0, 2.0, 0.0}};
+    TwoFluidRegistrationFixture fixture;
+    auto module = fixture.makeModule(std::move(options));
+    module.registerOn(fixture.system);
+    fixture.system.setup({});
+    auto records = tf::twoFluidStageRecords(fixture.system);
+    auto state = makeAcceptedTwoFluidDiagnosticState(
+        records.twoFluidAcceptedStageDiagnosticDeclarations().front());
+    edit(state.diagnostics, state.geometry_revision);
+    const std::array states{state};
+    try {
+      records.stageTwoFluidAcceptedStageDiagnostics(
+          makeTwoFluidStageMetadata(), states);
+    } catch (const FE::InvalidArgumentException& error) {
+      EXPECT_TRUE(records.pendingTwoFluidAcceptedStageDiagnostics().empty());
+      return error.message();
+    }
+    return std::string{};
+  };
+
+  EXPECT_EQ(refusal([](auto&, auto&) {}), "");
+  // A value identity of the interface and one of a phase: the interface text.
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.velocity_jump_squared = FE::Real{1.0};
+              s.negative_phase.mean_pressure = FE::Real{5.0};
+            }),
+            interface_text);
+  // A coverage failure (the source) with a value identity: one text.
+  EXPECT_EQ(refusal([](auto& s, auto& revision) {
+              revision.source_id = "another_source";
+              s.mean_pressure_jump = FE::Real{7.0};
+            }),
+            interface_text);
+  // A phase identity alone, on either phase, and the side of a phase.
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.negative_phase.mean_pressure = FE::Real{5.0};
+            }),
+            phase_text);
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.positive_phase.mass = FE::Real{1.0};
+            }),
+            phase_text);
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.negative_phase.side = FE::geometry::CutIntegrationSide::Positive;
+            }),
+            phase_text);
+  // A negative prescribed error: the phase text, before its residue.
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.prescribed_pressure_jump_error_squared = FE::Real{-1.0};
+            }),
+            phase_text);
+  // The traction difference fails at component 1 and the viscous one at
+  // component 0: the component decides, so the viscous text.
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.negative_traction_integral[1] += FE::Real{1.0};
+              s.negative_viscous_traction_integral[0] += FE::Real{1.0};
+            }),
+            viscous_text);
+  // Both fail at component 0: the traction text.
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.negative_traction_integral[0] += FE::Real{1.0};
+              s.negative_viscous_traction_integral[0] += FE::Real{1.0};
+            }),
+            traction_text);
+  // Each prescribed-target residue alone, then all three.
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.prescribed_pressure_jump_error_squared = FE::Real{0.25};
+            }),
+            pressure_target_text);
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.prescribed_viscous_traction_jump_error_squared = FE::Real{0.25};
+            }),
+            viscous_target_text);
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.prescribed_stress_jump_residual_squared = FE::Real{0.25};
+            }),
+            stress_target_text);
+  EXPECT_EQ(refusal([](auto& s, auto&) {
+              s.prescribed_pressure_jump_error_squared = FE::Real{0.25};
+              s.prescribed_viscous_traction_jump_error_squared = FE::Real{0.25};
+              s.prescribed_stress_jump_residual_squared = FE::Real{0.25};
+            }),
+            pressure_target_text);
+}
+
 TEST(IncompressibleTwoFluidModule,
      AcceptedStageHistoryDiscardsRejectsAndReplaysExactly) {
   TwoFluidRegistrationFixture fixture;
