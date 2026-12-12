@@ -8904,7 +8904,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                   provenance->attempt == step_acceptance_attempt &&
                   provenance->operator_state_revision != 0u &&
                   provenance->previous_q_revision != 0u &&
-                  provenance->nodal_velocity_revision ==
+                  provenance->nodal_advection_revision ==
                       live_velocity_revision &&
                   provenance->final_flux_ledger_digest ==
                       live_flux_ledger_digest &&
@@ -8916,7 +8916,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                   sameConservativePhaseStageRealBits(
                       provenance->q_input_time, h.time()) &&
                   sameConservativePhaseStageRealBits(
-                      provenance->velocity_state_time,
+                      provenance->stage_state_time,
                       h.attemptEndTime()) &&
                   sameConservativePhaseStageRealBits(
                       provenance->time_step, h.dt()) &&

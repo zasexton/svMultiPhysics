@@ -125,12 +125,12 @@ TEST(LevelSetConservativePhaseArtifact,
             .step_start_time = 0.25,
             .step_end_time = context.accepted_time,
             .q_input_time = 0.25,
-            .velocity_state_time = context.accepted_time,
+            .stage_state_time = context.accepted_time,
             .time_step = context.time_step,
             .operator_state_revision = 31u,
             .previous_q_revision =
                 level_set::levelSetP1PhaseScalarContentRevision(previous),
-            .nodal_velocity_revision =
+            .nodal_advection_revision =
                 level_set::levelSetP1PhaseVelocityContentRevision(
                     stage.sampled_nodal_velocity),
             .previous_graph_identity = graph_identity,
@@ -314,7 +314,7 @@ TEST(LevelSetConservativePhaseArtifact,
     auto clipped_stage = stage;
     auto& clock = *clipped.split_stage_provenance;
     clipped.accepted_step = clock.prospective_step = 20u;
-    clipped.accepted_time = clock.velocity_state_time = clock.step_end_time = end;
+    clipped.accepted_time = clock.stage_state_time = clock.step_end_time = end;
     clock.q_input_time = clock.step_start_time = start;
     clipped.time_step = clipped_stage.time_step = clock.time_step = dt;
     clock.final_flux_ledger_digest = level_set::levelSetP1PhaseFluxLedgerDigest(clipped_stage);
@@ -326,7 +326,7 @@ TEST(LevelSetConservativePhaseArtifact,
     clipped.accepted_step = clock.prospective_step = 21u;
     clipped.accepted_time = start + dt;
     EXPECT_FALSE(write().success);
-    clipped.accepted_time = clock.velocity_state_time = clock.step_end_time = std::nextafter(end, start);
+    clipped.accepted_time = clock.stage_state_time = clock.step_end_time = std::nextafter(end, start);
     EXPECT_FALSE(write().success);
 
     const auto replacement =

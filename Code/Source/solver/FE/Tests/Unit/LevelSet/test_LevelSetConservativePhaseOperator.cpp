@@ -203,12 +203,12 @@ makeBackwardEulerSplitStageProvenance(
         .step_start_time = step_start_time,
         .step_end_time = step_start_time + stage.time_step,
         .q_input_time = step_start_time,
-        .velocity_state_time = step_start_time + stage.time_step,
+        .stage_state_time = step_start_time + stage.time_step,
         .time_step = stage.time_step,
         .operator_state_revision = 0xa501u,
         .previous_q_revision =
             level_set::levelSetP1PhaseScalarContentRevision(previous_q),
-        .nodal_velocity_revision =
+        .nodal_advection_revision =
             level_set::levelSetP1PhaseVelocityContentRevision(
                 stage.sampled_nodal_velocity, stage.integrated_velocity_couplings),
         .previous_graph_identity = graph_identity,
@@ -646,7 +646,7 @@ TEST(LevelSetConservativePhaseOperator,
     EXPECT_EQ(validation.computed_previous_q_revision,
               provenance.previous_q_revision);
     EXPECT_EQ(validation.computed_nodal_velocity_revision,
-              provenance.nodal_velocity_revision);
+              provenance.nodal_advection_revision);
     EXPECT_EQ(validation.computed_flux_ledger_digest,
               provenance.final_flux_ledger_digest);
     EXPECT_NE(validation.computed_flux_ledger_digest, 0u);
@@ -670,23 +670,23 @@ TEST(LevelSetConservativePhaseOperator,
         graph, q, lower, upper, velocity, dt);
     ASSERT_TRUE(stage.success) << stage.diagnostic;
     auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage, start);
-    provenance.step_end_time = provenance.velocity_state_time = end;
+    provenance.step_end_time = provenance.stage_state_time = end;
     const auto validate = [&] {
         return level_set::validateLevelSetP1PhaseSplitStage(graph, q, stage, provenance);
     };
     const auto valid = validate();
     EXPECT_TRUE(valid.valid) << valid.diagnostic;
-    provenance.velocity_state_time = start + dt;
+    provenance.stage_state_time = start + dt;
     EXPECT_FALSE(validate().valid);
-    provenance.step_end_time = provenance.velocity_state_time = std::nextafter(end, start);
+    provenance.step_end_time = provenance.stage_state_time = std::nextafter(end, start);
     EXPECT_FALSE(validate().valid);
-    provenance.step_end_time = provenance.velocity_state_time = end;
+    provenance.step_end_time = provenance.stage_state_time = end;
     provenance.q_input_time = std::nextafter(start, end);
     EXPECT_FALSE(validate().valid);
 
     // An ordinary increment selected first has the opposite rounding direction.
     provenance.step_start_time = provenance.q_input_time = 1.;
-    provenance.step_end_time = provenance.velocity_state_time = 1. + dt;
+    provenance.step_end_time = provenance.stage_state_time = 1. + dt;
     ASSERT_NE(provenance.step_end_time - 1., dt);
     EXPECT_TRUE(validate().valid);
 }
@@ -754,8 +754,8 @@ TEST(LevelSetConservativePhaseOperator,
         "exact q^n/start");
     expect_invalid(
         [](auto& provenance) {
-            provenance.velocity_state_time = std::nextafter(
-                provenance.velocity_state_time,
+            provenance.stage_state_time = std::nextafter(
+                provenance.stage_state_time,
                 std::numeric_limits<FE::Real>::infinity());
         },
         "exact q^n/start");
@@ -779,7 +779,7 @@ TEST(LevelSetConservativePhaseOperator,
         [](auto& provenance) { provenance.previous_q_revision = 0u; },
         "nonzero operator");
     expect_invalid(
-        [](auto& provenance) { provenance.nodal_velocity_revision = 0u; },
+        [](auto& provenance) { provenance.nodal_advection_revision = 0u; },
         "nonzero operator");
     expect_invalid(
         [](auto& provenance) {
@@ -911,7 +911,7 @@ TEST(LevelSetConservativePhaseOperator,
             std::numeric_limits<FE::Real>::infinity());
     EXPECT_NE(level_set::levelSetP1PhaseVelocityContentRevision(
                   changed_velocity_stage.sampled_nodal_velocity),
-              provenance.nodal_velocity_revision);
+              provenance.nodal_advection_revision);
     EXPECT_FALSE(level_set::validateLevelSetP1PhaseSplitStage(
                      graph, previous_q, changed_velocity_stage, provenance)
                      .valid);

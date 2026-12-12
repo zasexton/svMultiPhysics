@@ -1043,7 +1043,7 @@ void appendConservativePhaseCandidateStageWords(
   appendMaintenanceScheduleReal(words, stage.step_start_time);
   appendMaintenanceScheduleReal(words, stage.step_end_time);
   appendMaintenanceScheduleReal(words, stage.q_input_time);
-  appendMaintenanceScheduleReal(words, stage.velocity_state_time);
+  appendMaintenanceScheduleReal(words, stage.stage_state_time);
   appendMaintenanceScheduleReal(words, stage.time_step);
   appendMaintenanceScheduleWord(words, stage.operator_state_revision);
   appendMaintenanceScheduleWord(
@@ -1189,11 +1189,11 @@ void appendConservativePhaseSplitStageProvenanceWords(
   appendMaintenanceScheduleReal(words, provenance->step_start_time);
   appendMaintenanceScheduleReal(words, provenance->step_end_time);
   appendMaintenanceScheduleReal(words, provenance->q_input_time);
-  appendMaintenanceScheduleReal(words, provenance->velocity_state_time);
+  appendMaintenanceScheduleReal(words, provenance->stage_state_time);
   appendMaintenanceScheduleReal(words, provenance->time_step);
   appendMaintenanceScheduleWord(words, provenance->operator_state_revision);
   appendMaintenanceScheduleWord(words, provenance->previous_q_revision);
-  appendMaintenanceScheduleWord(words, provenance->nodal_velocity_revision);
+  appendMaintenanceScheduleWord(words, provenance->nodal_advection_revision);
   appendConservativePhaseReplicatedGraphIdentityWords(
       words, provenance->previous_graph_identity);
   appendConservativePhaseReplicatedGraphIdentityWords(
@@ -1428,7 +1428,7 @@ buildConservativePhaseCandidateStageSnapshot(
     snapshot.step_start_time = level.step_start_time;
     snapshot.step_end_time = level.step_end_time;
     snapshot.q_input_time = level.step_start_time;
-    snapshot.velocity_state_time = level.state_time;
+    snapshot.stage_state_time = level.state_time;
     snapshot.time_step = level.dt;
     auto request_schedule =
         host.prospective_request_schedule(
@@ -1634,7 +1634,7 @@ std::uint64_t conservativePhaseArtifactFingerprint(
     mixConservativePhaseArtifactFingerprint(
         fingerprint, provenance.q_input_time);
     mixConservativePhaseArtifactFingerprint(
-        fingerprint, provenance.velocity_state_time);
+        fingerprint, provenance.stage_state_time);
     mixConservativePhaseArtifactFingerprint(
         fingerprint, provenance.time_step);
     mixConservativePhaseArtifactFingerprint(
@@ -1642,7 +1642,7 @@ std::uint64_t conservativePhaseArtifactFingerprint(
     mixConservativePhaseArtifactFingerprint(
         fingerprint, provenance.previous_q_revision);
     mixConservativePhaseArtifactFingerprint(
-        fingerprint, provenance.nodal_velocity_revision);
+        fingerprint, provenance.nodal_advection_revision);
     mix_replicated_graph(provenance.previous_graph_identity);
     mix_replicated_graph(provenance.operator_graph_identity);
     mixConservativePhaseArtifactFingerprint(
@@ -2010,7 +2010,7 @@ void writeAcceptedConservativePhaseArtifacts(
             live_flux_ledger_digest != 0u &&
             live_velocity_revision != 0u &&
             candidate.maintenance_ledgers[index]
-                    .split_stage_provenance->nodal_velocity_revision ==
+                    .split_stage_provenance->nodal_advection_revision ==
                 live_velocity_revision &&
             candidate.maintenance_ledgers[index]
                     .split_stage_provenance->final_flux_ledger_digest ==
@@ -2352,7 +2352,7 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       sameConservativePhaseStageRealBits(
           temporal_stage.q_input_time, history.time()) &&
       sameConservativePhaseStageRealBits(
-          temporal_stage.velocity_state_time,
+          temporal_stage.stage_state_time,
           history.attemptEndTime()) &&
       sameConservativePhaseStageRealBits(
           temporal_stage.time_step, history.dt());
@@ -2649,14 +2649,14 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
             .step_start_time = temporal_stage.step_start_time,
             .step_end_time = temporal_stage.step_end_time,
             .q_input_time = temporal_stage.q_input_time,
-            .velocity_state_time = temporal_stage.velocity_state_time,
+            .stage_state_time = temporal_stage.stage_state_time,
             .time_step = temporal_stage.time_step,
             .operator_state_revision =
                 temporal_stage.operator_state_revision,
             .previous_q_revision =
                 svmp::FE::level_set::
                     levelSetP1PhaseScalarContentRevision(previous_phase),
-            .nodal_velocity_revision =
+            .nodal_advection_revision =
                 svmp::FE::level_set::
                     levelSetP1PhaseVelocityContentRevision(
                         stage.sampled_nodal_velocity, stage.integrated_velocity_couplings),
@@ -2817,10 +2817,10 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
               .value("temporal_order", split_stage_validation.provenance.temporal_order)
               .value("attempt", split_stage_validation.provenance.attempt)
               .value("q_input_time", split_stage_validation.provenance.q_input_time)
-              .value("velocity_state_time", split_stage_validation.provenance.velocity_state_time)
+              .value("velocity_state_time", split_stage_validation.provenance.stage_state_time)
               .value("operator_state_revision", split_stage_validation.provenance.operator_state_revision)
               .value("previous_q_revision", split_stage_validation.provenance.previous_q_revision)
-              .value("nodal_velocity_revision", split_stage_validation.provenance.nodal_velocity_revision)
+              .value("nodal_velocity_revision", split_stage_validation.provenance.nodal_advection_revision)
               .value("final_flux_ledger_digest", split_stage_validation.provenance.final_flux_ledger_digest)
               .value("stage_invariant_tolerance", split_stage_validation.provenance.stage_options.invariant_tolerance)
               .value("stage_component_activity_tolerance", split_stage_validation.provenance.stage_options.component_activity_tolerance)
@@ -3230,10 +3230,10 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
               .value("step_start_time", split_stage.step_start_time)
               .value("step_end_time", split_stage.step_end_time)
               .value("q_input_time", split_stage.q_input_time)
-              .value("velocity_state_time", split_stage.velocity_state_time)
+              .value("velocity_state_time", split_stage.stage_state_time)
               .value("operator_state_revision", split_stage.operator_state_revision)
               .value("previous_q_revision", split_stage.previous_q_revision)
-              .value("nodal_velocity_revision", split_stage.nodal_velocity_revision)
+              .value("nodal_velocity_revision", split_stage.nodal_advection_revision)
               .value("transport_graph_content_revision", split_stage.operator_graph_identity.content_revision)
               .value("final_flux_ledger_digest", split_stage.final_flux_ledger_digest)
               .value("stage_invariant_tolerance", split_stage.stage_options.invariant_tolerance)

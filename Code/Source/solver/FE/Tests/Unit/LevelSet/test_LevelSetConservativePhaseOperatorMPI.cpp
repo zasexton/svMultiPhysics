@@ -609,12 +609,12 @@ TEST(LevelSetConservativePhaseOperatorMPI,
             .step_start_time = split_start_time,
             .step_end_time = split_start_time + stage.time_step,
             .q_input_time = split_start_time,
-            .velocity_state_time = split_start_time + stage.time_step,
+            .stage_state_time = split_start_time + stage.time_step,
             .time_step = stage.time_step,
             .operator_state_revision = 0xb701u,
             .previous_q_revision =
                 level_set::levelSetP1PhaseScalarContentRevision(indicator),
-            .nodal_velocity_revision =
+            .nodal_advection_revision =
                 level_set::levelSetP1PhaseVelocityContentRevision(
                     stage.sampled_nodal_velocity),
             .previous_graph_identity = graph_identity,
@@ -717,7 +717,7 @@ TEST(LevelSetConservativePhaseOperatorMPI,
                 std::nextafter(
                     drifted_stage.sampled_nodal_velocity.front()[2],
                     std::numeric_limits<FE::Real>::infinity());
-            drifted.nodal_velocity_revision =
+            drifted.nodal_advection_revision =
                 level_set::levelSetP1PhaseVelocityContentRevision(
                     drifted_stage.sampled_nodal_velocity);
         }

@@ -469,7 +469,7 @@ template <typename... Values>
         provenance.operator_state_revision == 0u ||
         context.state_revision == 0u ||
         provenance.previous_q_revision == 0u ||
-        provenance.nodal_velocity_revision == 0u ||
+        provenance.nodal_advection_revision == 0u ||
         provenance.final_flux_ledger_digest == 0u ||
         context.graph_nodes == 0u ||
         context.graph_dof_layout_revision == 0u ||
@@ -540,7 +540,7 @@ template <typename... Values>
                provenance.previous_q_revision &&
            levelSetP1PhaseVelocityContentRevision(
                stage.sampled_nodal_velocity, stage.integrated_velocity_couplings) ==
-               provenance.nodal_velocity_revision &&
+               provenance.nodal_advection_revision &&
            levelSetP1PhaseFluxLedgerDigest(stage) ==
                provenance.final_flux_ledger_digest;
 }
@@ -797,7 +797,7 @@ void writeArtifact(
            << ",\"step_end_time\":" << split_stage.step_end_time
            << ",\"q_input_time\":" << split_stage.q_input_time
            << ",\"velocity_state_time\":"
-           << split_stage.velocity_state_time
+           << split_stage.stage_state_time
            << ",\"time_step\":" << split_stage.time_step
            << ",\"stage_options\":{\"invariant_tolerance\":"
            << split_stage.stage_options.invariant_tolerance
@@ -818,7 +818,7 @@ void writeArtifact(
            << ",\"previous_q_revision\":"
            << split_stage.previous_q_revision
            << ",\"nodal_velocity_revision\":"
-           << split_stage.nodal_velocity_revision
+           << split_stage.nodal_advection_revision
            << ",\"final_flux_ledger_digest\":"
            << split_stage.final_flux_ledger_digest
            << ",\"previous_graph_identity\":";

@@ -261,7 +261,7 @@ struct ConservativePhaseCandidateStageSnapshot {
   svmp::FE::Real step_start_time{0.0};
   svmp::FE::Real step_end_time{0.0};
   svmp::FE::Real q_input_time{0.0};
-  svmp::FE::Real velocity_state_time{0.0};
+  svmp::FE::Real stage_state_time{0.0};
   svmp::FE::Real time_step{0.0};
   std::uint64_t operator_state_revision{0u};
   std::vector<std::uint64_t> request_schedule_words{};

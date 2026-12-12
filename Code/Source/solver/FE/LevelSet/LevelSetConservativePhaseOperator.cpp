@@ -1279,11 +1279,11 @@ void mixPhaseFluxEdgeLedger(
         {"step start time", real_bits(provenance.step_start_time)},
         {"step end time", real_bits(provenance.step_end_time)},
         {"q input time", real_bits(provenance.q_input_time)},
-        {"velocity state time", real_bits(provenance.velocity_state_time)},
+        {"velocity state time", real_bits(provenance.stage_state_time)},
         {"time step", real_bits(provenance.time_step)},
         {"operator state revision", provenance.operator_state_revision},
         {"previous q revision", provenance.previous_q_revision},
-        {"nodal velocity revision", provenance.nodal_velocity_revision},
+        {"nodal velocity revision", provenance.nodal_advection_revision},
         {"previous graph dimension",
          static_cast<std::uint64_t>(
              provenance.previous_graph_identity.dimension)},
@@ -2627,7 +2627,7 @@ bool LevelSetP1PhaseSplitStageProvenance::hasConsistentStepTimes() const noexcep
     return std::isfinite(step_start_time) && std::isfinite(step_end_time) &&
            std::isfinite(time_step) && time_step > 0 && step_end_time > step_start_time &&
            exactPhaseStageRealEqual(q_input_time, step_start_time) &&
-           exactPhaseStageRealEqual(velocity_state_time, step_end_time) &&
+           exactPhaseStageRealEqual(stage_state_time, step_end_time) &&
            (exactPhaseStageRealEqual(step_start_time + time_step, step_end_time) ||
             exactPhaseStageRealEqual(step_end_time - step_start_time, time_step));
 }
@@ -4092,7 +4092,7 @@ validateLevelSetP1PhaseSplitStage(
             provenance.step_start_time,
             provenance.step_end_time,
             provenance.q_input_time,
-            provenance.velocity_state_time,
+            provenance.stage_state_time,
             provenance.time_step,
         }};
         if (!std::all_of(times.begin(), times.end(), [](Real value) {
@@ -4113,7 +4113,7 @@ validateLevelSetP1PhaseSplitStage(
         }
         if (provenance.operator_state_revision == 0u ||
             provenance.previous_q_revision == 0u ||
-            provenance.nodal_velocity_revision == 0u ||
+            provenance.nodal_advection_revision == 0u ||
             provenance.final_flux_ledger_digest == 0u) {
             reject("P1 conservative phase split-stage requires nonzero operator, q, velocity, and flux-ledger revisions");
         }
@@ -4140,7 +4140,7 @@ validateLevelSetP1PhaseSplitStage(
             result.computed_previous_q_revision) {
             reject("P1 conservative phase split-stage previous-q content revision mismatch");
         }
-        if (provenance.nodal_velocity_revision !=
+        if (provenance.nodal_advection_revision !=
             result.computed_nodal_velocity_revision) {
             reject("P1 conservative phase split-stage sampled endpoint-velocity content revision mismatch");
         }

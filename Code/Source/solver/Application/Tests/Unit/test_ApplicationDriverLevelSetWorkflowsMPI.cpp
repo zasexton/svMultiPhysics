@@ -6647,13 +6647,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           .step_start_time = step_start_time,
           .step_end_time = accepted_time,
           .q_input_time = step_start_time,
-          .velocity_state_time = accepted_time,
+          .stage_state_time = accepted_time,
           .time_step = time_step,
           .operator_state_revision = 0x71u,
           .previous_q_revision =
               svmp::FE::level_set::levelSetP1PhaseScalarContentRevision(
                   previous),
-          .nodal_velocity_revision =
+          .nodal_advection_revision =
               svmp::FE::level_set::levelSetP1PhaseVelocityContentRevision(
                   stage.sampled_nodal_velocity),
           .previous_graph_identity = graph_identity,
@@ -8236,7 +8236,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   baseline.step_start_time = 0.5;
   baseline.step_end_time = 0.6;
   baseline.q_input_time = 0.5;
-  baseline.velocity_state_time = 0.6;
+  baseline.stage_state_time = 0.6;
   baseline.time_step = 0.1;
   baseline.operator_state_revision = 0x8412u;
   baseline.request_schedule_words = {0x11u, 0x22u};

@@ -17089,7 +17089,7 @@ TEST_F(ApplicationDriverConservativeP2VelocityTest, IntegratesEdgeModesForFluxAn
     ASSERT_FALSE(forged.integrated_velocity_couplings.empty());
     forged.integrated_velocity_couplings.back() += 0.125;
     auto claimed = *ledger.split_stage_provenance;
-    claimed.nodal_velocity_revision =
+    claimed.nodal_advection_revision =
         svmp::FE::level_set::levelSetP1PhaseVelocityContentRevision(
             forged.sampled_nodal_velocity, forged.integrated_velocity_couplings);
     claimed.final_flux_ledger_digest = svmp::FE::level_set::levelSetP1PhaseFluxLedgerDigest(forged);
@@ -18243,7 +18243,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   ASSERT_TRUE(ledger.split_stage_provenance.has_value());
   EXPECT_NE(ledger.split_stage_provenance->operator_state_revision, 0u);
   EXPECT_EQ(
-      ledger.split_stage_provenance->nodal_velocity_revision,
+      ledger.split_stage_provenance->nodal_advection_revision,
       sampled_velocity_revision);
   EXPECT_EQ(
       svmp::FE::level_set::levelSetP1PhaseVelocityContentRevision(
@@ -18438,7 +18438,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   EXPECT_EQ(bits(accepted.step_start_time), bits(history().time()));
   EXPECT_EQ(bits(accepted.step_end_time), bits(history().attemptEndTime()));
   EXPECT_EQ(bits(accepted.q_input_time), bits(history().time()));
-  EXPECT_EQ(bits(accepted.velocity_state_time),
+  EXPECT_EQ(bits(accepted.stage_state_time),
             bits(history().attemptEndTime()));
   EXPECT_EQ(bits(accepted.time_step), bits(history().dt()));
   auto retry = attempt;
@@ -18831,7 +18831,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   second_step_provenance.step_start_time = svmp::FE::Real{0.05};
   second_step_provenance.step_end_time = svmp::FE::Real{0.10};
   second_step_provenance.q_input_time = svmp::FE::Real{0.05};
-  second_step_provenance.velocity_state_time = svmp::FE::Real{0.10};
+  second_step_provenance.stage_state_time = svmp::FE::Real{0.10};
   second_step_provenance.time_step = svmp::FE::Real{0.05};
   const auto duplicate_ledger = result.maintenance_ledgers.front();
   requests_.push_back(duplicate_request);
