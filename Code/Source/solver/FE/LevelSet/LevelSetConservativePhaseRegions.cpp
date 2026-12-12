@@ -1,5 +1,7 @@
 #include "LevelSet/LevelSetConservativePhaseRegions.h"
 
+#include "Core/OptionSchema.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -130,7 +132,7 @@ bool isPhaseRegionIdentifier(std::string_view value) noexcept
 
 std::vector<LevelSetPhaseRegionBox> parseLevelSetPhaseRegionBoxes(
     std::string_view value,
-    std::string (*normalize_kind)(std::string_view))
+    const options::EnumCodec<std::string>* kinds)
 {
     std::vector<LevelSetPhaseRegionBox> boxes;
     std::set<std::string> names;
@@ -150,7 +152,15 @@ std::vector<LevelSetPhaseRegionBox> parseLevelSetPhaseRegionBoxes(
         }
         LevelSetPhaseRegionBox box;
         box.name = fields[0];
-        box.kind = normalize_kind ? normalize_kind(fields[1]) : fields[1];
+        box.kind = fields[1];
+        if (kinds != nullptr) {
+            std::string error;
+            box.kind = kinds->parse(fields[1], error);
+            if (!error.empty()) {
+                throw std::invalid_argument(
+                    "unknown conservative phase region kind '" + fields[1] + "'");
+            }
+        }
         if (!isPhaseRegionIdentifier(box.kind)) {
             throw std::invalid_argument("phase region box requires a valid kind identifier");
         }

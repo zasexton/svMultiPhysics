@@ -1,4 +1,4 @@
-#include "Physics/Formulations/NavierStokes/FreeSurface/PhaseRegionBoxes.h"
+#include "Application/Tests/Support/ConservativePhaseRegionKinds.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
 #include <gtest/gtest.h>
@@ -6694,8 +6694,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         inconsistent_region_requests.front(), [&](auto& configured) {
           configured.transport.conservative_phase
               .fixed_flux_regions =
-              svmp::Physics::formulations::navier_stokes::free_surface::parsePhaseRegionBoxes(
-              "rank_one_only|observer|*|*|*|*|*|*");
+              svmp::FE::level_set::parseLevelSetPhaseRegionBoxes(
+              "rank_one_only|observer|*|*|*|*|*|*",
+              &application_test::conservativePhaseRegionKinds);
         });
   }
   EXPECT_THROW(

@@ -1,9 +1,12 @@
 #include "LevelSet/LevelSetConservativePhaseRegions.h"
 
+#include "Core/OptionSchema.h"
+
 #include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -268,6 +271,40 @@ TEST(LevelSetConservativePhaseRegions,
                 1.0e-14);
     EXPECT_TRUE(result.regions.front().crossing_edges.empty());
     EXPECT_TRUE(result.regions.front().balance_satisfied);
+}
+
+TEST(LevelSetConservativePhaseRegions, ReadsRegionKindsThroughACallerKindTable)
+{
+    const FE::options::EnumCodec<std::string> kinds{
+        .tokens = {{.value = "material_patch", .canonical = "material_patch", .synonyms = {"patch"}},
+                   {.value = "observer", .canonical = "observer"}}};
+    // Each spelling is compared without letter case, '_', '-' or white
+    // space, and the entry takes the kind the table names.
+    const auto boxes = level_set::parseLevelSetPhaseRegionBoxes(
+        "a|Material-Patch|*|*|*|*|*|*;b|PATCH|*|*|*|*|*|*;c|material patch|*|*|*|*|*|*;"
+        "d|Observer|0|1|*|*|*|*",
+        &kinds);
+    ASSERT_EQ(boxes.size(), 4u);
+    EXPECT_EQ(boxes[0].kind, "material_patch");
+    EXPECT_EQ(boxes[1].kind, "material_patch");
+    EXPECT_EQ(boxes[2].kind, "material_patch");
+    EXPECT_EQ(boxes[3].kind, "observer");
+    EXPECT_EQ(boxes[3].name, "d");
+    EXPECT_EQ(boxes[3].maximum[0], FE::Real{1});
+
+    // A kind the table does not list is rejected, with its text as written.
+    try {
+        static_cast<void>(level_set::parseLevelSetPhaseRegionBoxes("a|sheet|*|*|*|*|*|*", &kinds));
+        FAIL() << "an unlisted kind was accepted";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_STREQ(error.what(), "unknown conservative phase region kind 'sheet'");
+    }
+    EXPECT_THROW(static_cast<void>(level_set::parseLevelSetPhaseRegionBoxes("a||*|*|*|*|*|*", &kinds)),
+                 std::invalid_argument);
+    // Without a table the kind is taken as written, and an empty list has no
+    // entry in either case.
+    EXPECT_EQ(level_set::parseLevelSetPhaseRegionBoxes("a|PATCH|*|*|*|*|*|*").front().kind, "PATCH");
+    EXPECT_TRUE(level_set::parseLevelSetPhaseRegionBoxes(" ", &kinds).empty());
 }
 
 TEST(LevelSetConservativePhaseRegions, AcceptsCallerDefinedRegionKinds)

@@ -1,4 +1,4 @@
-#include "Physics/Formulations/NavierStokes/FreeSurface/PhaseRegionBoxes.h"
+#include "Application/Tests/Support/ConservativePhaseRegionKinds.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
 #include <gtest/gtest.h>
@@ -18747,8 +18747,9 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
         configured.transport.conservative_phase.write_flux_artifacts = true;
         configured.transport.conservative_phase.flux_artifact_cadence_steps = 2;
         configured.transport.conservative_phase.fixed_flux_regions =
-            svmp::Physics::formulations::navier_stokes::free_surface::parsePhaseRegionBoxes(
-            "test_film|wall_film|*|*|*|*|*|*");
+            svmp::FE::level_set::parseLevelSetPhaseRegionBoxes(
+            "test_film|wall_film|*|*|*|*|*|*",
+            &application_test::conservativePhaseRegionKinds);
       });
 
   auto result = applyPreparedConservativePhaseCandidate();

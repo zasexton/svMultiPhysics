@@ -1,9 +1,9 @@
 #include <gtest/gtest.h>
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetRecords.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PhaseRegionBoxes.h"
 
 #include "Application/Core/LevelSetEquationInputSnapshot.h"
+#include "Application/Tests/Support/ConservativePhaseRegionKinds.h"
 #include "Application/Core/LevelSetMaintenanceConfiguration.h"
 #include "Application/Translators/EquationTranslator.h"
 #include "Application/Translators/LevelSetEquationTranslator.h"
@@ -314,10 +314,11 @@ std::shared_ptr<svmp::Mesh> makeRegistryBiquadraticQuadMesh()
 
 TEST(FreeSurfacePhaseRegionBoxes, CanonicalizesMorphologyAndRejectsUnknownKinds) {
   namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
-  const auto boxes = fs::parsePhaseRegionBoxes(
+  const auto boxes = svmp::FE::level_set::parseLevelSetPhaseRegionBoxes(
       "a|Wall Film|*|*|*|*|*|*;b|satellite|*|*|*|*|*|*;"
       "c|Resolved-Satellite|*|*|*|*|*|*;d|SHEET|*|*|*|*|*|*;"
-      "e|Rim|*|*|*|*|*|*;f|Observer|*|*|*|*|*|*");
+      "e|Rim|*|*|*|*|*|*;f|Observer|*|*|*|*|*|*",
+      &application_test::conservativePhaseRegionKinds);
   ASSERT_EQ(boxes.size(), 6u);
   EXPECT_EQ(boxes[1].kind, fs::conservativePhaseRecordSchema.nonprimary_component);
   EXPECT_EQ(boxes[0].kind, "wall_film");
@@ -326,7 +327,9 @@ TEST(FreeSurfacePhaseRegionBoxes, CanonicalizesMorphologyAndRejectsUnknownKinds)
   EXPECT_EQ(boxes[3].kind, "sheet");
   EXPECT_EQ(boxes[4].kind, "rim");
   EXPECT_EQ(boxes[5].kind, "observer");
-  EXPECT_THROW(fs::parsePhaseRegionBoxes("a|not_a_kind|*|*|*|*|*|*"), std::invalid_argument);
+  EXPECT_THROW(svmp::FE::level_set::parseLevelSetPhaseRegionBoxes(
+                   "a|not_a_kind|*|*|*|*|*|*", &application_test::conservativePhaseRegionKinds),
+               std::invalid_argument);
 }
 
 TEST(LevelSetEquationTranslator, RecognizesLegacyEquationTypes)
@@ -1555,8 +1558,9 @@ TEST(LevelSetEquationTranslator, TranslatesConservativePhaseControls)
   phase_options.require_constant_preservation = false;
   phase_options.track_nonprimary_components = true;
   phase_options.fixed_flux_regions =
-      svmp::Physics::formulations::navier_stokes::free_surface::parsePhaseRegionBoxes(
-          "film|wall_film|0|1|0|0.1|*|*;rim|rim|0.8|1|0.5|1|*|*");
+      svmp::FE::level_set::parseLevelSetPhaseRegionBoxes(
+          "film|wall_film|0|1|0|0.1|*|*;rim|rim|0.8|1|0.5|1|*|*",
+          &application_test::conservativePhaseRegionKinds);
   phase_options.geometry_measure_tolerance = 2.0e-9;
   phase_options.geometry_correction_max_iterations = 19;
   phase_options.maximum_geometry_displacement_fraction = 0.075;

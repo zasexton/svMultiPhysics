@@ -17,6 +17,11 @@
 #include <string_view>
 #include <vector>
 
+namespace svmp::FE::options {
+template <class E>
+struct EnumCodec;
+} // namespace svmp::FE::options
+
 namespace svmp::FE::level_set {
 
 /// Names and caller-supplied region kinds use ASCII letters, digits, `_`, `-`, or `.`.
@@ -32,13 +37,16 @@ struct LevelSetPhaseRegionBox {
 /**
  * Parse semicolon-separated fixed Eulerian box observers. Each entry is
  * `name|kind|xmin|xmax|ymin|ymax|zmin|zmax`; `*` selects an unbounded lower
- * or upper coordinate. A formulation can normalize or validate its kind names
- * before the common identifier check.
+ * or upper coordinate. A caller's table of region kinds (options::EnumCodec:
+ * each kind with its synonyms, compared without letter case, `_`, `-` or white
+ * space) gives each entry its kind and rejects a kind it does not list; without
+ * one the kind is taken as written. Either way the common identifier check
+ * follows.
  */
 [[nodiscard]] std::vector<LevelSetPhaseRegionBox>
 parseLevelSetPhaseRegionBoxes(
     std::string_view value,
-    std::string (*normalize_kind)(std::string_view) = nullptr);
+    const options::EnumCodec<std::string>* kinds = nullptr);
 
 /**
  * @brief One fixed control-volume region for a complete transport stage.
