@@ -1501,6 +1501,90 @@ TEST(IncompressibleTwoFluidDiagnostics,
       *state.prescribed_stress_jump_residual_squared, FE::Real{0.0});
 }
 
+// The finalize checks each jump integral, per component, as the difference
+// of the two sides' integrals within 2048 epsilons of the largest of the
+// three magnitudes (one at least).  The moment bounds have slack here, so each
+// case reaches the difference check.
+TEST(IncompressibleTwoFluidDiagnostics,
+     FinalizeChecksEachJumpIntegralAsTheDifferenceOfTheSides) {
+  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+  const tf::IncompressibleTwoFluidDiagnosticParameters parameters{
+      .dimension = 2,
+      .interface_marker = 71,
+      .negative_density = FE::Real{4.0},
+      .positive_density = FE::Real{2.0},
+      .negative_viscosity = FE::Real{2.0},
+      .positive_viscosity = FE::Real{1.0},
+      .nitsche_gamma = FE::Real{6.0},
+      .surface_tension = FE::Real{0.0},
+      .include_transient_penalty = false,
+  };
+  tf::IncompressibleTwoFluidDiagnosticAccumulator base;
+  base.snapshot_revision_key = 91u;
+  base.owned_interface_quadrature_point_count = 1u;
+  base.interface_measure = FE::Real{0.5};
+  base.interface_normal_integral = {{FE::Real{0.5}, FE::Real{0.0}, FE::Real{0.0}}};
+  base.negative_traction_integral = {{FE::Real{-0.5}, FE::Real{5.0}, FE::Real{0.0}}};
+  base.positive_traction_integral = {{FE::Real{-2.0}, FE::Real{1.5}, FE::Real{0.0}}};
+  base.traction_jump_integral = {{FE::Real{1.5}, FE::Real{3.5}, FE::Real{0.0}}};
+  base.traction_jump_squared = FE::Real{64.0};
+  base.negative_viscous_traction_integral = {{FE::Real{2.0}, FE::Real{5.0}, FE::Real{0.0}}};
+  base.positive_viscous_traction_integral = {{FE::Real{-1.0}, FE::Real{1.5}, FE::Real{0.0}}};
+  base.viscous_traction_jump_integral = {{FE::Real{3.0}, FE::Real{3.5}, FE::Real{0.0}}};
+  base.viscous_traction_jump_squared = FE::Real{64.0};
+  base.negative_phase.owned_quadrature_point_count = 1u;
+  base.negative_phase.volume = FE::Real{0.25};
+  base.positive_phase.owned_quadrature_point_count = 1u;
+  base.positive_phase.volume = FE::Real{0.25};
+  const auto finalize = [&](const tf::IncompressibleTwoFluidDiagnosticAccumulator& accumulator) {
+    try {
+      (void)tf::finalizeIncompressibleTwoFluidDiagnostics(accumulator, parameters);
+    } catch (const std::invalid_argument& error) {
+      return std::string(error.what());
+    }
+    return std::string("finalized");
+  };
+  constexpr FE::Real eps = std::numeric_limits<FE::Real>::epsilon();
+  constexpr FE::Real inf = std::numeric_limits<FE::Real>::infinity();
+  const std::string traction_refused =
+      "incompressible two-fluid diagnostics traction-jump integral identity failed";
+  const std::string viscous_refused =
+      "incompressible two-fluid diagnostics viscous-traction-jump integral identity failed";
+  EXPECT_EQ(finalize(base), "finalized");
+
+  // Traction, component 0: 1.5 = -0.5 - (-2.0); the scale is |-2.0|.
+  const FE::Real traction_tolerance = FE::Real{2048.0} * eps * FE::Real{2.0};
+  for (const FE::Real edge : {FE::Real{1.5} + traction_tolerance, FE::Real{1.5} - traction_tolerance}) {
+    auto accumulator = base;
+    accumulator.traction_jump_integral[0] = edge;
+    EXPECT_EQ(finalize(accumulator), "finalized") << edge;
+    accumulator.traction_jump_integral[0] =
+        std::nextafter(edge, edge > FE::Real{1.5} ? inf : -inf);
+    EXPECT_EQ(finalize(accumulator), traction_refused) << edge;
+  }
+  {
+    auto reversed = base;
+    reversed.traction_jump_integral[0] = FE::Real{-1.5};
+    EXPECT_EQ(finalize(reversed), traction_refused);
+  }
+
+  // Viscous traction, component 1: 3.5 = 5.0 - 1.5; the scale is |5.0|.
+  const FE::Real viscous_tolerance = FE::Real{2048.0} * eps * FE::Real{5.0};
+  for (const FE::Real edge : {FE::Real{3.5} + viscous_tolerance, FE::Real{3.5} - viscous_tolerance}) {
+    auto accumulator = base;
+    accumulator.viscous_traction_jump_integral[1] = edge;
+    EXPECT_EQ(finalize(accumulator), "finalized") << edge;
+    accumulator.viscous_traction_jump_integral[1] =
+        std::nextafter(edge, edge > FE::Real{3.5} ? inf : -inf);
+    EXPECT_EQ(finalize(accumulator), viscous_refused) << edge;
+  }
+  {
+    auto reversed = base;
+    reversed.viscous_traction_jump_integral[1] = FE::Real{-3.5};
+    EXPECT_EQ(finalize(reversed), viscous_refused);
+  }
+}
+
 TEST(IncompressibleTwoFluidDiagnostics,
      AcceptsHighContrastHydrostaticIdentityWithinOperandScaledRoundoff) {
   svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidDiagnosticParameters parameters{

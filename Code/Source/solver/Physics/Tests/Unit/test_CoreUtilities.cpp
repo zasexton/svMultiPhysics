@@ -26,6 +26,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace svmp {
@@ -186,6 +188,47 @@ TEST_F(FreeSurfaceCertificateEnvironment, SuppliesThePhysicalRecordVocabulary)
     EXPECT_EQ(records.work_norms[2], "gravitational_potential_virtual_work_norm");
     EXPECT_EQ(records.reason("constant_field_action_nonfinite"), "constant_pressure_action_nonfinite");
     EXPECT_EQ(FE::analysis::ConstraintRangeMethod{}.vocabulary().range, "constraint_range");
+}
+
+TEST_F(FreeSurfaceCertificateEnvironment, NamesEveryNumericalReasonAsBefore)
+{
+    namespace fs = formulations::navier_stokes::free_surface;
+    const auto method = fs::newtonAnalysisMethodFromEnvironment();
+    const auto& records = method.constraint_range.vocabulary();
+    const std::vector<std::pair<std::string_view, std::string_view>> names{
+        {"constant_field_action_nonfinite", "constant_pressure_action_nonfinite"},
+        {"constant_field_action_outside_primary_trace", "constant_pressure_action_outside_velocity_trace"},
+        {"constant_field_direction_zero_or_nonfinite", "constant_pressure_direction_zero_or_nonfinite"},
+        {"constant_field_kkt_unavailable", "constant_pressure_kkt_unavailable"},
+        {"constant_field_metrics_nonfinite", "constant_pressure_metrics_nonfinite"},
+        {"constant_field_multiplier_nonfinite", "constant_pressure_multiplier_nonfinite"},
+        {"constant_field_projection_nonfinite", "constant_pressure_projection_nonfinite"},
+        {"constant_field_residual_nonfinite", "constant_pressure_residual_nonfinite"},
+        {"invalid_primary_or_constraint_range", "invalid_velocity_or_pressure_range"},
+        {"mixed_primary_constraint_fields_not_identifiable", "mixed_velocity_pressure_fields_not_identifiable"},
+        {"nonzero_constraint_field_inhomogeneity", "nonzero_pressure_constraint_inhomogeneity"},
+        {"field_constraints_do_not_preserve_constants", "pressure_constraints_do_not_preserve_constants"},
+        {"constraint_correction_breakdown", "pressure_correction_breakdown"},
+        {"constraint_correction_increased_residual", "pressure_correction_increased_residual"},
+        {"constraint_correction_nonfinite", "pressure_correction_nonfinite"},
+        {"constraint_correction_not_stationary", "pressure_correction_not_stationary"},
+        {"constraint_pair_or_load_unavailable", "pressure_pair_or_load_unavailable"},
+        {"constraint_solution_storage_unavailable", "pressure_solution_storage_unavailable"},
+        {"constraint_space_unit_coefficients_do_not_represent_constant",
+         "pressure_space_unit_coefficients_do_not_represent_constant"},
+        {"solution_outside_constraint_subspace", "solution_outside_pressure_subspace"},
+        {"unit_constraint_field_nonfinite", "unit_pressure_field_nonfinite"},
+    };
+    for (const auto& [numerical, name] : names) {
+        EXPECT_EQ(records.reason(numerical), name);
+    }
+    // A reason without a name keeps its numerical name, as does every reason
+    // under the FE default vocabulary.
+    for (const std::string_view other : {"relative_distance_exceeds_threshold", "available", ""}) {
+        EXPECT_EQ(records.reason(other), other);
+    }
+    EXPECT_EQ(FE::analysis::ConstraintRangeMethod{}.vocabulary().reason("constant_field_kkt_unavailable"),
+              "constant_field_kkt_unavailable");
 }
 
 TEST_F(FreeSurfaceCertificateEnvironment, PreservesThresholdValidationAndEffectiveConfiguration)

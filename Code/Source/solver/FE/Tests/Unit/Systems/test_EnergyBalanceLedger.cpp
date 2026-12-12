@@ -218,6 +218,41 @@ TEST(EnergyBalanceLedger, StagingRequiresTheEndpointEvaluationOfTheAttempt)
     }
 }
 
+// The attempt's duration equals the difference of its endpoint times within
+// 64 epsilons of the largest of the three magnitudes (one at least).
+TEST(EnergyBalanceLedger, AttemptDurationIsTheDifferenceOfItsTimesWithinItsTolerance)
+{
+    const std::string refused =
+        "Test energy-attempt envelope is incomplete or is not one positive endpoint interval.";
+    const auto begin = [](double time_before, double dt) {
+        EnergyBalanceLedger ledger(catalogue());
+        auto attempt = metadata(1u, 4u, time_before);
+        attempt.dt = dt;
+        try {
+            ledger.beginAttempt(attempt);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("begun");
+    };
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    // Times 0.75 -> 1.0 (scale one) and 3.0 -> 3.25 (scale 3.25); both
+    // edges of 0.25 +- tolerance are representable.
+    for (const auto& [time_before, scale] : {std::pair{0.75, 1.0}, std::pair{3.0, 3.25}}) {
+        SCOPED_TRACE(time_before);
+        const double tolerance = 64.0 * eps * scale;
+        ASSERT_EQ((0.25 + tolerance) - 0.25, tolerance);
+        EXPECT_EQ(begin(time_before, 0.25), "begun");
+        EXPECT_EQ(begin(time_before, 0.25 + tolerance), "begun");
+        EXPECT_EQ(begin(time_before, 0.25 - tolerance), "begun");
+        EXPECT_EQ(begin(time_before, std::nextafter(0.25 + tolerance, inf)), refused);
+        EXPECT_EQ(begin(time_before, std::nextafter(0.25 - tolerance, -inf)), refused);
+    }
+    EXPECT_EQ(begin(0.75, kNaN), refused);
+    EXPECT_EQ(begin(0.75, inf), refused);
+}
+
 TEST(EnergyBalanceLedger, SumsAndIdentityHelpersFoldLeftToRight)
 {
     const std::vector<double> terms{1.0e16, 1.0, -1.0e16, 1.0};
