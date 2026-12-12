@@ -57,23 +57,16 @@ void appendTwoFluidDiagnosticParameters(
         tokens, parameters.surface_tension);
     appendCanonicalWord(
         tokens, parameters.include_transient_penalty ? 1u : 0u);
-    appendCanonicalWord(
-        tokens, parameters.prescribed_pressure_jump.has_value() ? 1u : 0u);
-    if (parameters.prescribed_pressure_jump.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *parameters.prescribed_pressure_jump);
-    }
-    appendCanonicalWord(
+    appendCanonicalOptional(
+        tokens, parameters.prescribed_pressure_jump, appendCanonicalReal);
+    appendCanonicalOptional(
         tokens,
-        parameters.prescribed_viscous_traction_jump.has_value() ? 1u : 0u);
-    if (parameters.prescribed_viscous_traction_jump.has_value()) {
-        for (const auto value :
-             *parameters.prescribed_viscous_traction_jump) {
-            appendCanonicalReal(
-                tokens, value);
-        }
-    }
+        parameters.prescribed_viscous_traction_jump,
+        [](CanonicalWords& out, const auto& values) {
+            for (const auto value : values) {
+                appendCanonicalReal(out, value);
+            }
+        });
     for (const auto value : parameters.body_force) {
         appendCanonicalReal(
             tokens, value);
@@ -180,14 +173,8 @@ void appendTwoFluidDiagnosticState(
     const IncompressibleTwoFluidDiagnosticState& state)
 {
     appendCanonicalWord(tokens, state.snapshot_revision_key);
-    appendCanonicalWord(
-        tokens,
-        state.transient_penalty_effective_dt.has_value() ? 1u : 0u);
-    if (state.transient_penalty_effective_dt.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *state.transient_penalty_effective_dt);
-    }
+    appendCanonicalOptional(
+        tokens, state.transient_penalty_effective_dt, appendCanonicalReal);
     appendCanonicalWord(
         tokens,
         static_cast<std::uint64_t>(state.interface_quadrature_point_count));
@@ -229,32 +216,18 @@ void appendTwoFluidDiagnosticState(
                 tokens, value);
         }
     }
-    appendCanonicalWord(
+    appendCanonicalOptional(
         tokens,
-        state.prescribed_stress_jump_residual_squared.has_value() ? 1u : 0u);
-    if (state.prescribed_stress_jump_residual_squared.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *state.prescribed_stress_jump_residual_squared);
-    }
-    appendCanonicalWord(
+        state.prescribed_stress_jump_residual_squared,
+        appendCanonicalReal);
+    appendCanonicalOptional(
         tokens,
-        state.prescribed_pressure_jump_error_squared.has_value() ? 1u : 0u);
-    if (state.prescribed_pressure_jump_error_squared.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *state.prescribed_pressure_jump_error_squared);
-    }
-    appendCanonicalWord(
+        state.prescribed_pressure_jump_error_squared,
+        appendCanonicalReal);
+    appendCanonicalOptional(
         tokens,
-        state.prescribed_viscous_traction_jump_error_squared.has_value()
-            ? 1u
-            : 0u);
-    if (state.prescribed_viscous_traction_jump_error_squared.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *state.prescribed_viscous_traction_jump_error_squared);
-    }
+        state.prescribed_viscous_traction_jump_error_squared,
+        appendCanonicalReal);
     appendTwoFluidPhaseDiagnosticState(tokens, state.negative_phase);
     appendTwoFluidPhaseDiagnosticState(tokens, state.positive_phase);
 }
@@ -423,13 +396,10 @@ void appendTwoFluidAcceptedStageAggregation(
         appendCanonicalReal(
             tokens, value);
     }
-    appendCanonicalWord(
+    appendCanonicalOptional(
         tokens,
-        aggregation.canonical_topology_transition.has_value() ? 1u : 0u);
-    if (aggregation.canonical_topology_transition.has_value()) {
-        appendTwoFluidAcceptedStageAggregationTransition(
-            tokens, *aggregation.canonical_topology_transition);
-    }
+        aggregation.canonical_topology_transition,
+        appendTwoFluidAcceptedStageAggregationTransition);
 }
 
 void appendTwoFluidAcceptedStageSolveTelemetry(
@@ -457,13 +427,8 @@ void appendTwoFluidAcceptedStageSolveTelemetry(
     appendCanonicalReal(
         tokens,
         nonlinear.outer_relaxed_state_change_norm);
-    appendCanonicalWord(
-        tokens, nonlinear.outer_raw_contraction_ratio.has_value() ? 1u : 0u);
-    if (nonlinear.outer_raw_contraction_ratio.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *nonlinear.outer_raw_contraction_ratio);
-    }
+    appendCanonicalOptional(
+        tokens, nonlinear.outer_raw_contraction_ratio, appendCanonicalReal);
     const std::array<Real, 6> nonlinear_residuals{
         nonlinear.initial_residual_norm,
         nonlinear.final_residual_norm,
@@ -530,27 +495,16 @@ void appendTwoFluidAcceptedStagePhaseNumerics(
     const auto& stabilization = phase.pressure_stabilization;
     appendCanonicalReal(
         tokens, stabilization.coefficient);
-    appendCanonicalWord(
-        tokens, stabilization.accepted_stage_work.has_value() ? 1u : 0u);
-    if (stabilization.accepted_stage_work.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *stabilization.accepted_stage_work);
-    }
+    appendCanonicalOptional(
+        tokens, stabilization.accepted_stage_work, appendCanonicalReal);
     appendCanonicalString(tokens, stabilization.work_reason);
     appendCanonicalZeroExtended(tokens, phase.linear_iteration_scope);
-    appendCanonicalWord(
-        tokens, phase.linear_iterations.has_value() ? 1u : 0u);
-    if (phase.linear_iterations.has_value()) {
-        appendCanonicalZeroExtended(tokens, *phase.linear_iterations);
-    }
+    appendCanonicalOptional(
+        tokens, phase.linear_iterations, appendCanonicalZeroExtended<int>);
     appendCanonicalString(tokens, phase.linear_reason);
     appendCanonicalZeroExtended(tokens, phase.nonlinear_iteration_scope);
-    appendCanonicalWord(
-        tokens, phase.nonlinear_iterations.has_value() ? 1u : 0u);
-    if (phase.nonlinear_iterations.has_value()) {
-        appendCanonicalZeroExtended(tokens, *phase.nonlinear_iterations);
-    }
+    appendCanonicalOptional(
+        tokens, phase.nonlinear_iterations, appendCanonicalZeroExtended<int>);
     appendCanonicalString(tokens, phase.nonlinear_reason);
 }
 
@@ -576,16 +530,12 @@ void appendTwoFluidAcceptedStageRecord(
     // local_mesh_revision is rank-local staleness provenance. It is checked
     // against the live operator-stage stamp but excluded from MPI consensus.
     appendTwoFluidDiagnosticState(tokens, record.state.diagnostics);
-    appendCanonicalWord(
-        tokens, record.momentum_reconciliation.has_value() ? 1u : 0u);
-    if (record.momentum_reconciliation.has_value()) {
-        appendTwoFluidMomentumReconciliation(
-            tokens, *record.momentum_reconciliation);
-    }
-    appendCanonicalWord(tokens, record.numerics.has_value() ? 1u : 0u);
-    if (record.numerics.has_value()) {
-        appendTwoFluidAcceptedStageNumerics(tokens, *record.numerics);
-    }
+    appendCanonicalOptional(
+        tokens,
+        record.momentum_reconciliation,
+        appendTwoFluidMomentumReconciliation);
+    appendCanonicalOptional(
+        tokens, record.numerics, appendTwoFluidAcceptedStageNumerics);
 }
 
 [[nodiscard]] bool twoFluidTelemetryStringPresent(
