@@ -5717,29 +5717,28 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       svmp::FE::InvalidArgumentException);
 }
 
-// Byte golden of the rank scope of the accepted-functional recorder's
-// records at two ranks (F0.4).  The serial goldens of test_application cannot
-// pin it: that binary never initializes MPI.  A first accepted step with
-// kinetic work and no previously accepted endpoint prints, in order:
-// - the kinetic-work binding record (map entry R2.113, scope root): on the
-//   printing rank only, the bytes of the serial golden;
-// - the history record (R2.6) and the absolute-mass record (R2.12), each with
-//   a wall child line, both of scope every: the same bytes on every rank.
-// The console line after the records keeps the precision set before them.
-TEST(ApplicationDriverLevelSetWorkflowsMPI,
-     RecorderPrintsTheBindingRecordOnTheRootAndTheMassRecordOnEveryRank)
-{
-  int rank = 0;
-  int size = 1;
-  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-  MPI_Comm_size(MPI_COMM_WORLD, &size);
-  if (size != 2) {
-    GTEST_SKIP() << "This record-scope fixture requires two ranks.";
-  }
-  if (svmp::FE::rank_log::oopTraceEnabled()) {
-    GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
-  }
+namespace {
 
+/// The partitioned strip of the accepted-functional recorder's rank-scope
+/// goldens: one interface (marker 731) declared as in the serial recorder
+/// golden, with the active-volume energy as the only optional channel, so a
+/// step with a previous solution carries kinetic work; phi = y - 1/2 on every
+/// vertex (the interface crosses both partitions), the velocity 1/2 at the
+/// accepted state and 1/4 at the previous one, and the cut context refreshed
+/// at the accepted state.
+struct RecorderScopeRun {
+  application::core::SimulationComponents sim;
+  std::unique_ptr<Parameters> params;
+  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  std::vector<svmp::FE::Real> accepted;
+  std::vector<svmp::FE::Real> previous;
+  std::uint64_t state_revision{0};
+};
+
+/// Builds @p run on MPI_COMM_WORLD (collective: every rank calls it).  A
+/// failed setup check is fatal; call it under ASSERT_NO_FATAL_FAILURE.
+void buildRecorderScopeRun(RecorderScopeRun& run, int rank, int size)
+{
   constexpr int interface_marker = 731;
   auto mesh = makePartitionedQuadStrip();
   ASSERT_GT(mesh->n_ghost_vertices(), 0u);
@@ -5817,14 +5816,16 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         static_cast<svmp::FE::Real>(coordinates[2u * vertex + 1u]) -
         svmp::FE::Real{0.5};
   }
-  std::vector<svmp::FE::Real> accepted(solution_size, 0.0);
+  auto& accepted = run.accepted;
+  accepted.assign(solution_size, 0.0);
   MPI_Allreduce(owned_phi.data(),
                 accepted.data(),
                 static_cast<int>(accepted.size()),
                 MPI_DOUBLE,
                 MPI_SUM,
                 MPI_COMM_WORLD);
-  auto previous = accepted;
+  auto& previous = run.previous;
+  previous = accepted;
   const auto velocity_offset = system->fieldDofOffset(velocity);
   ASSERT_GE(velocity_offset, 0);
   const auto velocity_count =
@@ -5835,10 +5836,11 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     previous[index] = svmp::FE::Real{0.25};
   }
 
-  application::core::SimulationComponents sim;
+  auto& sim = run.sim;
   sim.primary_mesh = mesh;
   sim.fe_system = std::move(system);
-  auto params = parseMpiWorkflowParametersXml(R"xml(
+  auto& params = run.params;
+  params = parseMpiWorkflowParametersXml(R"xml(
 <svMultiPhysicsFile>
   <Add_equation type="fluid">
     <Add_BC name="free_surface">
@@ -5855,18 +5857,49 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 )xml");
   const std::span<const svmp::FE::Real> accepted_solution(
       accepted.data(), accepted.size());
-  const std::span<const svmp::FE::Real> previous_solution(
-      previous.data(), previous.size());
-  svmp::FE::level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+  auto& lifecycle = run.lifecycle;
   ASSERT_NO_THROW((void)refreshActiveCutIntegrationContextFromSolution(
       sim,
       *params,
       accepted_solution,
       lifecycle,
       "application-driver-mpi-recorder-scope"));
-  const auto state_revision =
+  run.state_revision =
       collectiveLevelSetMaintenanceAlgebraicRevision(
           accepted_solution, activeFESystemCommunicator(*sim.fe_system));
+}
+
+} // namespace
+
+// Byte golden of the rank scope of the accepted-functional recorder's
+// records at two ranks (F0.4).  The serial goldens of test_application cannot
+// pin it: that binary never initializes MPI.  A first accepted step with
+// kinetic work and no previously accepted endpoint prints, in order:
+// - the kinetic-work binding record (map entry R2.113, scope root): on the
+//   printing rank only, the bytes of the serial golden;
+// - the history record (R2.6) and the absolute-mass record (R2.12), each with
+//   a wall child line, both of scope every: the same bytes on every rank.
+// The console line after the records keeps the precision set before them.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     RecorderPrintsTheBindingRecordOnTheRootAndTheMassRecordOnEveryRank)
+{
+  int rank = 0;
+  int size = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    GTEST_SKIP() << "This record-scope fixture requires two ranks.";
+  }
+  if (svmp::FE::rank_log::oopTraceEnabled()) {
+    GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
+  }
+
+  RecorderScopeRun run;
+  ASSERT_NO_FATAL_FAILURE(buildRecorderScopeRun(run, rank, size));
+  auto& sim = run.sim;
+  const auto state_revision = run.state_revision;
+  const std::span<const svmp::FE::Real> accepted_solution(run.accepted);
+  const std::span<const svmp::FE::Real> previous_solution(run.previous);
 
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange(
       [&] {
@@ -5944,6 +5977,128 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       lines != expected,
       feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
       << "a rank printed lines other than its golden";
+}
+
+// Byte golden of every kinetic-work binding reason the accepted-functional
+// recorder prints at two ranks (map entry R2.113, scope root; F2.5), on the
+// strip of the test above.  One capture holds eight accepted steps:
+// - step 0 is a zero-duration baseline whose velocity endpoints differ (the
+//   history then refuses it), step 1 has no previously accepted endpoint and
+//   step 2 a previous velocity that is not the recorded endpoint;
+// - step 3 binds and step 4 has no kinetic work, so step 5's previous endpoint
+//   has none;
+// - before step 6 the rank that does not print drops the kinetic work of its
+//   latest record: the printing rank binds, the other cannot, so the root
+//   prints that another rank failed;
+// - before step 7 every rank changes the owner of its latest record's
+//   declaration: the root prints the misaligned group, then every rank refuses
+//   the latest group.
+// The history (R2.6) and absolute-mass (R2.12) records are pinned by the test
+// above and left out.  The other rank prints no binding record.  The history
+// size is checked on every rank after each step, and a mismatch on any rank
+// fails the test on every rank.
+TEST(ApplicationDriverLevelSetWorkflowsMPI,
+     RecorderPrintsEachBindingReasonOnTheRoot)
+{
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  int rank = 0;
+  int size = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  if (size != 2) {
+    GTEST_SKIP() << "This record-scope fixture requires two ranks.";
+  }
+  if (svmp::FE::rank_log::oopTraceEnabled()) {
+    GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
+  }
+
+  RecorderScopeRun run;
+  ASSERT_NO_FATAL_FAILURE(buildRecorderScopeRun(run, rank, size));
+  const std::span<const svmp::FE::Real> accepted(run.accepted);
+  const std::span<const svmp::FE::Real> previous(run.previous);
+  const auto record = [&](std::uint64_t step, svmp::FE::Real time,
+                          svmp::FE::Real dt,
+                          std::span<const svmp::FE::Real> kinetic_previous) {
+    (void)recordAcceptedFunctionals(run.sim, step, time, dt,
+                                    run.state_revision, run.state_revision,
+                                    {}, accepted, kinetic_previous);
+  };
+  // The functional history, written here as no production call writes it.
+  auto& history = run.sim.fe_system->attachment<fs::FunctionalRecordStore>()
+                      .functionals.history;
+  const bool printing_rank = svmp::FE::rank_log::oopShouldLog();
+  std::vector<std::size_t> history_sizes;
+  std::string refusal;
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+    EXPECT_ANY_THROW(record(0u, 0.0, 0.0, previous));
+    history_sizes.push_back(history.size());
+    EXPECT_NO_THROW(record(1u, 0.05, 0.05, previous));
+    history_sizes.push_back(history.size());
+    EXPECT_NO_THROW(record(2u, 0.1, 0.05, previous));
+    history_sizes.push_back(history.size());
+    EXPECT_NO_THROW(record(3u, 0.15, 0.05, accepted));
+    history_sizes.push_back(history.size());
+    EXPECT_NO_THROW(record(4u, 0.2, 0.05, {}));
+    history_sizes.push_back(history.size());
+    EXPECT_NO_THROW(record(5u, 0.25, 0.05, accepted));
+    history_sizes.push_back(history.size());
+    if (!printing_rank) {
+      history.back().backward_euler_kinetic_work.reset();
+    }
+    EXPECT_NO_THROW(record(6u, 0.3, 0.05, accepted));
+    history_sizes.push_back(history.size());
+    history.back().declaration.owner_component =
+        "ApplicationDriverLevelSetWorkflowsMPI.RecorderScope.Changed";
+    try {
+      record(7u, 0.35, 0.05, accepted);
+      ADD_FAILURE() << "the misaligned latest group was accepted";
+    } catch (const std::runtime_error& error) {
+      refusal = error.what();
+    }
+    history_sizes.push_back(history.size());
+  });
+  const auto binding_lines = svmp::FE::test::withoutDiagnostics(
+      lines,
+      {"free_surface_discrete_functional_history", "free_surface_wall_history",
+       "functional_absolute_mass", "functional_absolute_mass_wall"});
+
+  const std::string expected_refusal =
+      "[svMultiPhysics::Application] Latest accepted free-surface history is "
+      "not one complete declaration-aligned provenance group on every rank.";
+  const std::vector<std::size_t> expected_sizes{0u, 1u, 2u, 3u, 4u, 5u, 6u, 6u};
+  std::vector<std::string> expected;
+  if (printing_rank) {
+    expected = {
+        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=0 "
+            "reason=zero_duration_baseline_with_distinct_velocity_endpoints action=record_unbound_and_continue",
+        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=1 "
+            "reason=no_previously_accepted_endpoint action=record_unbound_and_continue",
+        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=2 "
+            "reason=previous_velocity_differs_from_recorded_endpoint action=record_unbound_and_continue",
+        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=5 "
+            "reason=previous_endpoint_without_kinetic_work action=record_unbound_and_continue",
+        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=6 "
+            "reason=failure_on_another_rank action=record_unbound_and_continue",
+        "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+            "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=7 "
+            "reason=latest_accepted_group_not_declaration_aligned action=record_unbound_and_continue",
+        svmp::FE::test::kConsoleLineAfterPrecisionChange,
+    };
+  }
+  EXPECT_EQ(binding_lines, expected) << "rank " << rank;
+  EXPECT_EQ(refusal, expected_refusal) << "rank " << rank;
+  EXPECT_EQ(history_sizes, expected_sizes) << "rank " << rank;
+  // A mismatch on any rank fails the test on every rank, so rank 0 reports it.
+  EXPECT_FALSE(svmp::FE::systems::collectiveAnyTrue(
+      binding_lines != expected || refusal != expected_refusal ||
+          history_sizes != expected_sizes,
+      feCollectiveCommunicator(svmp::MeshComm(MPI_COMM_WORLD))))
+      << "a rank printed lines or kept a history other than its golden";
 }
 
 // The energy participant prints its records on the communicator root only

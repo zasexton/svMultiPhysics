@@ -10461,6 +10461,59 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// Byte golden of map entry R2.113 for a latest accepted group that is not
+// aligned with the declarations (F2.5).  After one accepted step the test
+// changes the owner of the recorded declaration in the system's functional
+// record store, which no production call does.  The next step's kinetic work
+// then cannot bind to the latest group: the root prints the binding record
+// with that reason, then the recorder refuses the latest group, before any
+// history or absolute-mass record prints, and the history keeps its one
+// group.  The console line after the record keeps the precision set before
+// it.
+TEST(ApplicationDriverLevelSetWorkflows,
+     AcceptedFunctionalRecorderPrintsTheMisalignedGroupBindingRecord)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  RecorderGoldenFixture fixture;
+  const std::span<const svmp::FE::Real> accepted(fixture.solution.data(),
+                                                 fixture.solution.size());
+  const auto record = [&](std::uint64_t step, svmp::FE::Real time) {
+    (void)recordAcceptedFunctionals(
+        fixture.sim, step, time, svmp::FE::Real{0.05}, fixture.state_revision,
+        fixture.state_revision, {}, accepted, accepted);
+  };
+  ASSERT_NO_THROW(record(1u, 0.05));
+  auto& history = fixture.sim.fe_system->attachment<fs::FunctionalRecordStore>()
+                      .functionals.history;
+  ASSERT_EQ(history.size(), 1u);
+  history.back().declaration.owner_component =
+      "ApplicationDriverLevelSetWorkflows.RecorderGolden.Changed";
+  std::string refusal;
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+    try {
+      record(2u, 0.1);
+      ADD_FAILURE() << "the misaligned latest group was accepted";
+    } catch (const std::runtime_error& error) {
+      refusal = error.what();
+    }
+  });
+  EXPECT_EQ(refusal,
+            "[svMultiPhysics::Application] Latest accepted free-surface history is "
+            "not one complete declaration-aligned provenance group on every rank.");
+  EXPECT_EQ(history.size(), 1u);
+  const std::vector<std::string> expected{
+      "[INFO] AcceptedFunctionalRecorder: backward-Euler kinetic work binding "
+          "diagnostic=backward_euler_kinetic_work_binding status=unavailable accepted_step=2 "
+          "reason=latest_accepted_group_not_declaration_aligned action=record_unbound_and_continue",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(lines, expected);
+#endif
+}
+
 // Byte golden of map entry R2.12 with walls (F0.4): an interface with one
 // Young wall that is also a Ren-E contact wall, recorded with its endpoint
 // contact stage.  The interface quantities print on the record line, the
