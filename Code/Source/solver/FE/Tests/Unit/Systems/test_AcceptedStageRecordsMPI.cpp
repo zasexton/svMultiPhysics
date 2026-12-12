@@ -233,3 +233,70 @@ TEST(AcceptedStageRecordsMPI, OpaqueWordsAreRefusedOnSeveralRanks)
     EXPECT_EQ(thrownBy([&] { systems::requireAgreedRecordWords(world(), texts, opaque_words); }),
               invalidArgument(texts.opaque_words));
 }
+
+// ---- Staging on every rank or none ----
+
+namespace {
+
+using group_test::GroupStore;
+using group_test::stampOfStep;
+using systems::AcceptedStageRecords;
+
+/// Stage group_test::groupFor(@p stamp) on every rank.
+void stageGroup(AcceptedStageRecords<GroupStore>& records,
+                const systems::AcceptedGroupStamp& stamp,
+                double value = 1.0,
+                std::uint64_t local_provenance = 0u)
+{
+    records.stagePendingCollectively(
+        world(),
+        [&] { return group_test::groupFor(stamp, value, local_provenance); },
+        group_test::kStagePhase,
+        group_test::kStageRemote,
+        group_test::kStageOverflow);
+}
+
+/// Every rank holds a history of @p size records, no pending group and no
+/// transaction.
+void expectSettled(const AcceptedStageRecords<GroupStore>& records, std::size_t size)
+{
+    EXPECT_EQ(records.history().size(), size);
+    EXPECT_TRUE(records.pending().empty());
+    EXPECT_FALSE(records.transactionActive());
+}
+
+} // namespace
+
+// A staging that fails on one rank stages nothing on any rank: no pending
+// group, no transaction, the declarations still open.  A full retry stages
+// on every rank.
+TEST(AcceptedStageRecordsMPI, OneRankStagingFailureLeavesNoPendingGroup)
+{
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    const auto thrown = thrownBy([&] {
+        records.stagePendingCollectively(
+            world(),
+            [] {
+                if (lastRank()) {
+                    throw std::runtime_error("build failed");
+                }
+                return group_test::groupFor(stampOfStep(1u));
+            },
+            group_test::kStagePhase,
+            group_test::kStageRemote,
+            group_test::kStageOverflow);
+    });
+    EXPECT_EQ(thrown, lastRank() ? runtimeError("build failed") : invalidArgument(group_test::kStageRemote));
+    expectSettled(records, 0u);
+    EXPECT_TRUE(records.declarationsOpen());
+
+    const auto reductions = tracedReductions([&] { stageGroup(records, stampOfStep(1u)); });
+    EXPECT_EQ(reductions, (std::vector<TracedReduction>{{group_test::kStagePhase, 1}}));
+    EXPECT_EQ(records.pending().size(), 2u);
+    EXPECT_TRUE(records.declarationsFrozen());
+}

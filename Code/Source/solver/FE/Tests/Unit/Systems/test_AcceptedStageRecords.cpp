@@ -464,3 +464,90 @@ TEST(AcceptedStageRecords, AgreedRecordWordsAcceptOpaqueWordsOnOneRank)
         EXPECT_FALSE(rolled_back);
     }
 }
+
+// ---- Staging on every rank or none ----
+
+namespace {
+
+namespace group_test = svmp::FE::systems::accepted_group_test;
+using group_test::GroupRecord;
+using group_test::GroupStore;
+using group_test::stampOfStep;
+
+/// Stage groupFor(@p stamp) through the collective staging on one rank.
+void stageGroup(AcceptedStageRecords<GroupStore>& records,
+                const AcceptedGroupStamp& stamp,
+                double value = 1.0,
+                std::uint64_t local_provenance = 0u)
+{
+    records.stagePendingCollectively(
+        serialCollective(),
+        [&] { return group_test::groupFor(stamp, value, local_provenance); },
+        group_test::kStagePhase,
+        group_test::kStageRemote,
+        group_test::kStageOverflow);
+}
+
+} // namespace
+
+// Declarations are open until the first stage, and closed by any
+// transaction, pending group or accepted history.
+TEST(AcceptedStageRecords, DeclarationsCloseAtTheFirstStage)
+{
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    EXPECT_TRUE(records.declarationsOpen());
+    group_test::declareTwo(records);
+    EXPECT_TRUE(records.declarationsOpen());
+
+    records.beginTransaction();
+    EXPECT_FALSE(records.declarationsOpen());
+    records.endTransaction();
+    records.stagePending(group_test::groupFor(stampOfStep(1u)));
+    EXPECT_FALSE(records.declarationsOpen());
+    records.discardPending();
+    EXPECT_TRUE(records.declarationsOpen());
+    store.history.push_back(GroupRecord{});
+    EXPECT_FALSE(records.declarationsOpen());
+    store.history.clear();
+    EXPECT_TRUE(records.declarationsOpen());
+
+    stageGroup(records, stampOfStep(1u));
+    EXPECT_FALSE(records.declarationsOpen());
+    EXPECT_TRUE(records.declarationsFrozen());
+    EXPECT_FALSE(records.transactionActive());
+    ASSERT_EQ(records.pending().size(), 2u);
+    // A rejected attempt leaves the declarations frozen.
+    records.discardPending();
+    EXPECT_FALSE(records.declarationsOpen());
+}
+
+// A staging whose build fails stages nothing, ends the transaction and
+// leaves the declarations open; the next staging succeeds.
+TEST(AcceptedStageRecords, StagingFailureEndsTheTransactionAndStagesNothing)
+{
+    GroupStore store;
+    AcceptedStageRecords<GroupStore> records(store);
+    group_test::declareTwo(records);
+    bool transaction_seen = false;
+    EXPECT_EQ(thrownBy([&] {
+                  records.stagePendingCollectively(
+                      serialCollective(),
+                      [&]() -> std::vector<GroupRecord> {
+                          transaction_seen = records.transactionActive();
+                          throw std::runtime_error("build failed");
+                      },
+                      group_test::kStagePhase,
+                      group_test::kStageRemote,
+                      group_test::kStageOverflow);
+              }),
+              runtimeError("build failed"));
+    EXPECT_TRUE(transaction_seen);
+    EXPECT_FALSE(records.transactionActive());
+    EXPECT_TRUE(records.pending().empty());
+    EXPECT_TRUE(records.declarationsOpen());
+
+    stageGroup(records, stampOfStep(1u));
+    EXPECT_EQ(records.pending().size(), 2u);
+    EXPECT_GE(store.history.capacity(), 2u);
+}

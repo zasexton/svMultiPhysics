@@ -338,6 +338,13 @@ public:
         store_->declarations.push_back(std::move(declaration));
     }
     void freezeDeclarations() noexcept { store_->declarations_frozen = true; }
+    /// Declarations are open: not frozen, no transaction, no pending group
+    /// and no accepted history.
+    [[nodiscard]] bool declarationsOpen() const noexcept
+    {
+        return !store_->declarations_frozen && !store_->transaction_active &&
+               store_->pending.empty() && store_->history.empty();
+    }
 
     // ---- The attempt transaction ----
 
@@ -372,6 +379,50 @@ public:
     /// Drop the pending group without ending a transaction (an identical
     /// replay of a published step).
     void clearPending() noexcept { store_->pending.clear(); }
+
+    /**
+     * @brief Stage the group @p build() returns as the pending group of the
+     *        attempt, on every rank of @p collective or on none.
+     *
+     * Begins the transaction.  Inside one agreed phase
+     * (runCollectiveRecordPhase with @p phase and @p remote_failure_message)
+     * builds the group, refuses a history that would overflow
+     * (InvalidArgumentException with @p overflow_message) and reserves the
+     * history room for the group, so that its publication never allocates.
+     * When any rank failed, every rank ends the transaction and nothing is
+     * staged.  Otherwise the group becomes the pending group, the
+     * declarations freeze and the transaction ends.
+     */
+    template <class Build>
+        requires std::invocable<Build>
+    void stagePendingCollectively(
+        const CollectiveCommunicator& collective,
+        Build&& build,
+        const char* phase,
+        const char* remote_failure_message,
+        const char* overflow_message)
+    {
+        std::vector<Record> group;
+        beginTransaction();
+        runCollectiveRecordPhase(
+            collective,
+            phase,
+            remote_failure_message,
+            [&] {
+                group = std::forward<Build>(build)();
+                const auto& history_records = store_->history;
+                FE_THROW_IF(
+                    group.size() >
+                        history_records.max_size() - history_records.size(),
+                    InvalidArgumentException,
+                    overflow_message);
+                reserveHistory(group.size());
+            },
+            [this] { endTransaction(); });
+        stagePending(std::move(group));
+        freezeDeclarations();
+        endTransaction();
+    }
 
     /**
      * @brief Publish the pending group to the history on every rank, or on

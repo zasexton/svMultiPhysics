@@ -74,6 +74,56 @@ inline constexpr AgreedRecordWordsTexts kPreflightTexts{
                   .count_differs = "test: word counts differ",
                   .words_differ = "test: words differ"}};
 
+// ---- A record store and its staging ----
+
+// Each declaration has a key; each record carries its key, the stamp it was
+// staged for, one value and one rank-local provenance word that its
+// canonical words exclude.
+
+struct GroupDeclaration {
+    int key{0};
+    /// The declaration holds a value without cross-rank identity.
+    bool opaque{false};
+};
+
+struct GroupRecord {
+    int key{0};
+    AcceptedGroupStamp stamp{};
+    double value{0.0};
+    /// Rank-local provenance: not a canonical word.
+    std::uint64_t local_provenance{0};
+};
+
+using GroupStore = AcceptedStageRecordStore<GroupDeclaration, GroupRecord>;
+
+inline constexpr const char* kStagePhase = "test/stage";
+inline constexpr const char* kStageRemote = "test: another rank failed staging";
+inline constexpr const char* kStageOverflow = "test: history would overflow";
+
+/// The two declarations of the tests, keys 1 and 2.
+inline void declareTwo(AcceptedStageRecords<GroupStore>& records)
+{
+    records.declare(GroupDeclaration{.key = 1});
+    records.declare(GroupDeclaration{.key = 2});
+}
+
+/// The stamp of step @p step: time 0.5 step, step length 0.5.
+inline AcceptedGroupStamp stampOfStep(std::uint64_t step)
+{
+    return {.step = step, .time = 0.5 * static_cast<double>(step), .dt = 0.5};
+}
+
+/// A group for the two declarations, staged for @p stamp.
+inline std::vector<GroupRecord> groupFor(const AcceptedGroupStamp& stamp,
+                                         double value = 1.0,
+                                         std::uint64_t local_provenance = 0u)
+{
+    return {GroupRecord{.key = 1, .stamp = stamp, .value = value,
+                        .local_provenance = local_provenance},
+            GroupRecord{.key = 2, .stamp = stamp, .value = -value,
+                        .local_provenance = local_provenance}};
+}
+
 } // namespace svmp::FE::systems::accepted_group_test
 
 #endif // SVMP_FE_TESTS_SYSTEMS_ACCEPTED_STAGE_RECORDS_TEST_SUPPORT_H
