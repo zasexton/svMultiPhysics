@@ -16,7 +16,7 @@
  * A formulation declares its channels as data (EnergyBalanceCatalogue): the
  * stored energies, the dissipation rates, the external works and the
  * numerical works, each with a name, in the order in which they are summed.
- * A derived channel may declare its identity (EnergyChannelIdentity), and the
+ * A derived channel may declare its identity (ChannelIdentity), and the
  * ledger evaluates it from the staged stored energies and named inputs.  The
  * ledger checks every staged record, sums each kind in declaration order and
  * keeps the accepted and rejected history:
@@ -26,6 +26,11 @@
  *
  * It does not assemble any channel and does not establish a discrete energy
  * theorem.
+ *
+ * The channel model is generic; the energy ledger is one catalogue of it.
+ * ChannelDeclaration is the one channel model.  EnergyBalanceCatalogue holds
+ * the energy ledger's channels grouped by its four kinds.  Add no other
+ * container of ChannelDeclaration.
  */
 
 #include "Systems/OperatorStageMetadata.h"
@@ -104,27 +109,28 @@ void appendEnergyChannelSource(std::ostream& stream,
  * endpoint x and P the named input:
  * - Supplied: the caller stages the value;
  * - StoredTransport: (sum_c E_c(physical endpoint) - sum_c E_c(before))
- *   - dt * P, over the listed stored channels in their listed order;
- * - DomainTransport: P - E_c(before) for the one listed stored channel;
+ *   - dt * P, over the stored channels listed in operands, in their order;
+ * - DomainTransport: P - E_c(before) for the one stored channel in operands;
  * - StepWork: dt * P.
  */
-struct EnergyChannelIdentity {
+struct ChannelIdentity {
     enum class Rule : std::uint8_t { Supplied, StoredTransport, DomainTransport, StepWork };
 
     Rule rule{Rule::Supplied};
-    std::vector<std::string> stored{};
+    /// The declared channels the rule reads, in evaluation order.
+    std::vector<std::string> operands{};
     std::string input{};
 
-    bool operator==(const EnergyChannelIdentity&) const = default;
+    bool operator==(const ChannelIdentity&) const = default;
 };
 
-struct EnergyChannelDeclaration {
+struct ChannelDeclaration {
     std::string name{};
     /// The staged value must not be negative (dissipation rates always).
     bool nonnegative{false};
-    EnergyChannelIdentity identity{};
+    ChannelIdentity identity{};
 
-    bool operator==(const EnergyChannelDeclaration&) const = default;
+    bool operator==(const ChannelDeclaration&) const = default;
 };
 
 /**
@@ -138,10 +144,10 @@ class EnergyBalanceCatalogue {
 public:
     EnergyBalanceCatalogue() = default;
     EnergyBalanceCatalogue(std::string subject,
-                           std::array<std::vector<EnergyChannelDeclaration>, 4> channels);
+                           std::array<std::vector<ChannelDeclaration>, 4> channels);
 
     [[nodiscard]] const std::string& subject() const noexcept { return subject_; }
-    [[nodiscard]] std::span<const EnergyChannelDeclaration> channels(
+    [[nodiscard]] std::span<const ChannelDeclaration> channels(
         EnergyChannelKind kind) const noexcept;
     [[nodiscard]] std::size_t count(EnergyChannelKind kind) const noexcept;
     /// Position of channel @p name within @p kind, if declared.
@@ -156,7 +162,7 @@ public:
 
 private:
     std::string subject_{};
-    std::array<std::vector<EnergyChannelDeclaration>, 4> channels_{};
+    std::array<std::vector<ChannelDeclaration>, 4> channels_{};
 };
 
 /// Sum of @p values in their order (the first value, then each added).

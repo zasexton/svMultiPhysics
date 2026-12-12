@@ -403,7 +403,7 @@ std::vector<double> evaluateResidualStepWork(std::span<const ResidualWorkPairing
 
 EnergyBalanceCatalogue::EnergyBalanceCatalogue(
     std::string subject,
-    std::array<std::vector<EnergyChannelDeclaration>, 4> channels)
+    std::array<std::vector<ChannelDeclaration>, 4> channels)
     : subject_(std::move(subject)), channels_(std::move(channels))
 {
     if (subject_.find_first_not_of(" \t\r\n") == std::string::npos) {
@@ -426,18 +426,18 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 }
             }
             const auto& identity = channel.identity;
-            using Rule = EnergyChannelIdentity::Rule;
+            using Rule = ChannelIdentity::Rule;
             if (identity.rule == Rule::Supplied) {
-                if (!identity.stored.empty() || !identity.input.empty()) {
+                if (!identity.operands.empty() || !identity.input.empty()) {
                     throw std::invalid_argument(sentence(subject_) + " channel '" + qualified +
                                                 "' is supplied and declares no identity terms.");
                 }
                 continue;
             }
             const bool stored_count_valid =
-                (identity.rule == Rule::StoredTransport && !identity.stored.empty()) ||
-                (identity.rule == Rule::DomainTransport && identity.stored.size() == 1u) ||
-                (identity.rule == Rule::StepWork && identity.stored.empty());
+                (identity.rule == Rule::StoredTransport && !identity.operands.empty()) ||
+                (identity.rule == Rule::DomainTransport && identity.operands.size() == 1u) ||
+                (identity.rule == Rule::StepWork && identity.operands.empty());
             if (kind == EnergyChannelKind::Stored || identity.input.empty() ||
                 !stored_count_valid) {
                 throw std::invalid_argument(sentence(subject_) + " channel '" + qualified +
@@ -449,7 +449,7 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
     const auto& stored = channels_[energyChannelKindIndex(EnergyChannelKind::Stored)];
     for (const auto kind : kEnergyChannelKinds) {
         for (const auto& channel : channels_[energyChannelKindIndex(kind)]) {
-            for (const auto& name : channel.identity.stored) {
+            for (const auto& name : channel.identity.operands) {
                 const bool declared =
                     std::any_of(stored.begin(), stored.end(), [&](const auto& candidate) {
                         return candidate.name == name;
@@ -465,7 +465,7 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
     }
 }
 
-std::span<const EnergyChannelDeclaration> EnergyBalanceCatalogue::channels(
+std::span<const ChannelDeclaration> EnergyBalanceCatalogue::channels(
     EnergyChannelKind kind) const noexcept
 {
     return channels_[energyChannelKindIndex(kind)];
@@ -680,7 +680,7 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
         auto& slots = values.values(kind);
         for (std::size_t i = 0; i < declared.size(); ++i) {
             const auto& identity = declared[i].identity;
-            using Rule = EnergyChannelIdentity::Rule;
+            using Rule = ChannelIdentity::Rule;
             if (identity.rule == Rule::Supplied) {
                 continue;
             }
@@ -697,9 +697,9 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
             }
             std::vector<double> after;
             std::vector<double> before;
-            after.reserve(identity.stored.size());
-            before.reserve(identity.stored.size());
-            for (const auto& name : identity.stored) {
+            after.reserve(identity.operands.size());
+            before.reserve(identity.operands.size());
+            for (const auto& name : identity.operands) {
                 const auto position = catalogue_.position(EnergyChannelKind::Stored, name);
                 after.push_back(values.stored_physical_endpoint[position]);
                 before.push_back(values.stored_before[position]);

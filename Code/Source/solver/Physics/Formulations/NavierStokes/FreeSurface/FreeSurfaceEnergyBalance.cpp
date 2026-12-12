@@ -35,8 +35,8 @@ using svmp::FE::systems::EnergyBalanceCatalogue;
 using svmp::FE::systems::EnergyBalanceInput;
 using svmp::FE::systems::EnergyBalanceRejectionReason;
 using svmp::FE::systems::EnergyChannelApplicability;
-using svmp::FE::systems::EnergyChannelDeclaration;
-using svmp::FE::systems::EnergyChannelIdentity;
+using svmp::FE::systems::ChannelDeclaration;
+using svmp::FE::systems::ChannelIdentity;
 using svmp::FE::systems::EnergyChannelKind;
 using svmp::FE::systems::EnergyChannelSource;
 using svmp::FE::systems::OperatorStageMeasurementMetadata;
@@ -44,9 +44,9 @@ using svmp::FE::systems::OperatorStageMeasurementMetadata;
 const EnergyBalanceCatalogue& freeSurfaceEnergyBalanceCatalogue()
 {
   static const EnergyBalanceCatalogue catalogue = [] {
-    using Rule = EnergyChannelIdentity::Rule;
+    using Rule = ChannelIdentity::Rule;
     const auto supplied = [](const char* name, bool nonnegative = false) {
-      return EnergyChannelDeclaration{
+      return ChannelDeclaration{
           .name = name,
           .nonnegative = nonnegative,
           .identity = {},
@@ -57,13 +57,13 @@ const EnergyBalanceCatalogue& freeSurfaceEnergyBalanceCatalogue()
            Rule rule,
            std::vector<std::string> stored,
            const char* input) {
-          return EnergyChannelDeclaration{
+          return ChannelDeclaration{
               .name = name,
               .nonnegative = false,
               .identity =
-                  EnergyChannelIdentity{
+                  ChannelIdentity{
                       .rule = rule,
-                      .stored = std::move(stored),
+                      .operands = std::move(stored),
                       .input = input,
                   },
           };

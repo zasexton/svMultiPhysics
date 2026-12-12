@@ -32,11 +32,11 @@ using systems::EnergyBalanceRejectionReason;
 using systems::EnergyBalanceSources;
 using systems::EnergyBalanceValues;
 using systems::EnergyChannelApplicability;
-using systems::EnergyChannelDeclaration;
-using systems::EnergyChannelIdentity;
+using systems::ChannelDeclaration;
+using systems::ChannelIdentity;
 using systems::EnergyChannelKind;
 using systems::EnergyChannelSource;
-using Rule = systems::EnergyChannelIdentity::Rule;
+using Rule = systems::ChannelIdentity::Rule;
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -56,14 +56,14 @@ EnergyBalanceCatalogue catalogue()
             {{.name = "viscous"}},
             {{.name = "body"},
              {.name = "pressure",
-              .identity = {.rule = Rule::StepWork, .stored = {}, .input = "pressure_power"}}},
+              .identity = {.rule = Rule::StepWork, .operands = {}, .input = "pressure_power"}}},
             {{.name = "transport",
               .identity = {.rule = Rule::StoredTransport,
-                           .stored = {"kinetic", "potential"},
+                           .operands = {"kinetic", "potential"},
                            .input = "transport_power"}},
              {.name = "domain",
               .identity = {.rule = Rule::DomainTransport,
-                           .stored = {"kinetic"},
+                           .operands = {"kinetic"},
                            .input = "kinetic_on_endpoint_domain"}},
              {.name = "stabilization"}},
         }});
@@ -253,7 +253,7 @@ TEST(EnergyBalanceLedger, IdentityChannelsAreEvaluatedOnlyByTheLedger)
 
 TEST(EnergyBalanceLedger, CatalogueRejectsDuplicateNamesAndIncompleteIdentities)
 {
-    using Channels = std::array<std::vector<EnergyChannelDeclaration>, 4>;
+    using Channels = std::array<std::vector<ChannelDeclaration>, 4>;
     EXPECT_THROW(EnergyBalanceCatalogue("e", Channels{{{{.name = "a"}, {.name = "a"}}, {}, {}, {}}}),
                  std::invalid_argument);
     EXPECT_THROW(EnergyBalanceCatalogue("", Channels{}), std::invalid_argument);
@@ -261,7 +261,7 @@ TEST(EnergyBalanceLedger, CatalogueRejectsDuplicateNamesAndIncompleteIdentities)
         EnergyBalanceCatalogue(
             "e",
             Channels{{{{.name = "a",
-                        .identity = {.rule = Rule::StepWork, .stored = {}, .input = "p"}}},
+                        .identity = {.rule = Rule::StepWork, .operands = {}, .input = "p"}}},
                       {},
                       {},
                       {}}}),
@@ -273,7 +273,7 @@ TEST(EnergyBalanceLedger, CatalogueRejectsDuplicateNamesAndIncompleteIdentities)
                       {},
                       {},
                       {{.name = "t",
-                        .identity = {.rule = Rule::StoredTransport, .stored = {"b"}, .input = "p"}}}}}),
+                        .identity = {.rule = Rule::StoredTransport, .operands = {"b"}, .input = "p"}}}}}),
         std::invalid_argument);
     EXPECT_THROW(
         EnergyBalanceCatalogue(
@@ -283,7 +283,7 @@ TEST(EnergyBalanceLedger, CatalogueRejectsDuplicateNamesAndIncompleteIdentities)
                       {},
                       {{.name = "t",
                         .identity = {.rule = Rule::DomainTransport,
-                                     .stored = {"a", "b"},
+                                     .operands = {"a", "b"},
                                      .input = "p"}}}}}),
         std::invalid_argument);
     const auto declared = catalogue();
