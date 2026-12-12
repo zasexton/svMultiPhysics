@@ -2,13 +2,13 @@
 
 #include "Application/Core/ApplicationDriver.h"
 #include "FE/Core/LogRecord.h"
+#include "FE/Core/WordDigest.h"
 #include "FE/LevelSet/LevelSetMaintenanceSchedule.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "Mesh/Core/MeshComm.h"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -24,121 +24,87 @@
 namespace application::core {
 namespace {
 
-using CanonicalWords = std::vector<std::uint64_t>;
-
-void appendWord(CanonicalWords& words, std::uint64_t value)
-{
-  words.push_back(value);
-}
-
-void appendDouble(CanonicalWords& words, double value)
-{
-  appendWord(words, std::bit_cast<std::uint64_t>(value));
-}
-
-void appendOptionalRevision(
-    CanonicalWords& words,
-    const std::optional<std::uint64_t>& revision)
-{
-  appendWord(words, revision.has_value() ? 1u : 0u);
-  appendWord(words, revision.value_or(0u));
-}
-
-void appendOptionalDouble(
-    CanonicalWords& words,
-    const std::optional<double>& value)
-{
-  appendWord(words, value.has_value() ? 1u : 0u);
-  appendDouble(words, value.value_or(0.0));
-}
+using svmp::FE::CanonicalWords;
+using svmp::FE::appendCanonicalFixedOptional;
+using svmp::FE::appendCanonicalOptional;
+using svmp::FE::appendCanonicalReal;
+using svmp::FE::appendCanonicalSequence;
+using svmp::FE::appendCanonicalSignExtended;
+using svmp::FE::appendCanonicalWord;
 
 void appendFunctional(
     CanonicalWords& words,
     const LevelSetAuthoritativeFunctionalValue& value)
 {
-  appendWord(
-      words,
-      static_cast<std::uint64_t>(
-          static_cast<std::int64_t>(value.interface_marker)));
-  appendWord(words, value.snapshot_revision);
-  appendWord(words, value.mesh_topology_revision);
-  appendWord(words, value.cut_topology_revision);
-  appendDouble(words, value.active_measure);
-  appendDouble(words, value.liquid_gas_area);
-  appendDouble(words, value.wetted_wall_area);
-  appendDouble(words, value.contact_measure);
-  appendDouble(words, value.surface_energy);
-  appendDouble(words, value.young_wall_energy);
-  appendDouble(words, value.volume_constraint_potential);
-  appendDouble(words, value.total_potential);
-  appendOptionalDouble(words, value.kinetic_energy);
-  appendOptionalDouble(words, value.gravitational_energy);
-  appendOptionalDouble(
-      words, value.gravitational_potential_power);
-  appendOptionalDouble(
-      words, value.surface_wall_potential_power);
-  appendOptionalDouble(
-      words, value.volume_constraint_potential_power);
-  appendOptionalDouble(
-      words, value.bulk_viscous_dissipation_rate);
-  appendOptionalDouble(words, value.external_pressure_power);
-  appendOptionalDouble(words, value.modeled_stored_energy);
-}
-
-void appendFunctionals(
-    CanonicalWords& words,
-    const std::vector<LevelSetAuthoritativeFunctionalValue>& values)
-{
-  appendWord(words, static_cast<std::uint64_t>(values.size()));
-  for (const auto& value : values) {
-    appendFunctional(words, value);
-  }
+  appendCanonicalSignExtended(words, value.interface_marker);
+  appendCanonicalWord(words, value.snapshot_revision);
+  appendCanonicalWord(words, value.mesh_topology_revision);
+  appendCanonicalWord(words, value.cut_topology_revision);
+  appendCanonicalReal(words, value.active_measure);
+  appendCanonicalReal(words, value.liquid_gas_area);
+  appendCanonicalReal(words, value.wetted_wall_area);
+  appendCanonicalReal(words, value.contact_measure);
+  appendCanonicalReal(words, value.surface_energy);
+  appendCanonicalReal(words, value.young_wall_energy);
+  appendCanonicalReal(words, value.volume_constraint_potential);
+  appendCanonicalReal(words, value.total_potential);
+  appendCanonicalFixedOptional(words, value.kinetic_energy, 0.0);
+  appendCanonicalFixedOptional(words, value.gravitational_energy, 0.0);
+  appendCanonicalFixedOptional(
+      words, value.gravitational_potential_power, 0.0);
+  appendCanonicalFixedOptional(
+      words, value.surface_wall_potential_power, 0.0);
+  appendCanonicalFixedOptional(
+      words, value.volume_constraint_potential_power, 0.0);
+  appendCanonicalFixedOptional(
+      words, value.bulk_viscous_dissipation_rate, 0.0);
+  appendCanonicalFixedOptional(words, value.external_pressure_power, 0.0);
+  appendCanonicalFixedOptional(words, value.modeled_stored_energy, 0.0);
 }
 
 void appendTransaction(
     CanonicalWords& words,
     const LevelSetMaintenanceWorkTransaction& transaction)
 {
-  appendWord(words, transaction.transaction_id);
-  appendWord(words, transaction.step);
-  appendWord(words, transaction.attempt);
-  appendDouble(words, transaction.time);
-  appendDouble(words, transaction.dt);
-  appendWord(
-      words, static_cast<std::uint64_t>(transaction.declared_stage));
-  appendOptionalRevision(words, transaction.extension_map_revision);
+  appendCanonicalWord(words, transaction.transaction_id);
+  appendCanonicalWord(words, transaction.step);
+  appendCanonicalWord(words, transaction.attempt);
+  appendCanonicalReal(words, transaction.time);
+  appendCanonicalReal(words, transaction.dt);
+  appendCanonicalSignExtended(words, transaction.declared_stage);
+  appendCanonicalFixedOptional(words, transaction.extension_map_revision, 0);
 }
 
 void appendRow(
     CanonicalWords& words,
     const LevelSetMaintenanceWorkRow& row)
 {
-  appendWord(words, row.transaction_id);
-  appendWord(words, static_cast<std::uint64_t>(row.status));
-  appendWord(words, static_cast<std::uint64_t>(row.substage));
-  appendWord(words, row.step);
-  appendWord(words, row.attempt);
-  appendDouble(words, row.time);
-  appendDouble(words, row.dt);
-  appendWord(words, row.algebraic_state_revision_before);
-  appendWord(words, row.algebraic_state_revision_after);
-  appendWord(words, row.snapshot_set_revision_before);
-  appendWord(words, row.snapshot_set_revision_after);
-  appendWord(words, row.mesh_topology_set_revision_before);
-  appendWord(words, row.mesh_topology_set_revision_after);
-  appendWord(words, row.cut_topology_set_revision_before);
-  appendWord(words, row.cut_topology_set_revision_after);
-  appendOptionalRevision(words, row.extension_map_revision_before);
-  appendOptionalRevision(words, row.extension_map_revision_after);
-  appendWord(words, static_cast<std::uint64_t>(row.declared_stage));
-  appendFunctionals(words, row.before);
-  appendFunctionals(words, row.after);
-  appendDouble(words, row.numerical_work);
-  appendDouble(words, row.accepted_numerical_work);
-  appendOptionalDouble(
-      words, row.modeled_energy_numerical_work);
-  appendOptionalDouble(
-      words, row.accepted_modeled_energy_numerical_work);
+  appendCanonicalWord(words, row.transaction_id);
+  appendCanonicalSignExtended(words, row.status);
+  appendCanonicalSignExtended(words, row.substage);
+  appendCanonicalWord(words, row.step);
+  appendCanonicalWord(words, row.attempt);
+  appendCanonicalReal(words, row.time);
+  appendCanonicalReal(words, row.dt);
+  appendCanonicalWord(words, row.algebraic_state_revision_before);
+  appendCanonicalWord(words, row.algebraic_state_revision_after);
+  appendCanonicalWord(words, row.snapshot_set_revision_before);
+  appendCanonicalWord(words, row.snapshot_set_revision_after);
+  appendCanonicalWord(words, row.mesh_topology_set_revision_before);
+  appendCanonicalWord(words, row.mesh_topology_set_revision_after);
+  appendCanonicalWord(words, row.cut_topology_set_revision_before);
+  appendCanonicalWord(words, row.cut_topology_set_revision_after);
+  appendCanonicalFixedOptional(words, row.extension_map_revision_before, 0);
+  appendCanonicalFixedOptional(words, row.extension_map_revision_after, 0);
+  appendCanonicalSignExtended(words, row.declared_stage);
+  appendCanonicalSequence(words, row.before, appendFunctional);
+  appendCanonicalSequence(words, row.after, appendFunctional);
+  appendCanonicalReal(words, row.numerical_work);
+  appendCanonicalReal(words, row.accepted_numerical_work);
+  appendCanonicalFixedOptional(
+      words, row.modeled_energy_numerical_work, 0.0);
+  appendCanonicalFixedOptional(
+      words, row.accepted_modeled_energy_numerical_work, 0.0);
 }
 
 CanonicalWords canonicalActiveTransaction(
@@ -149,24 +115,11 @@ CanonicalWords canonicalActiveTransaction(
   words.reserve(
       32u + 80u * ledger.trialRows().size() +
       commit_state_words.size());
-  appendWord(words, 1u);
-  const auto* transaction = ledger.activeTransaction();
-  appendWord(words, transaction != nullptr ? 1u : 0u);
-  if (transaction != nullptr) {
-    appendTransaction(words, *transaction);
-  }
-  appendWord(
-      words, static_cast<std::uint64_t>(ledger.trialRows().size()));
-  for (const auto& row : ledger.trialRows()) {
-    appendRow(words, row);
-  }
-  appendWord(
-      words,
-      static_cast<std::uint64_t>(commit_state_words.size()));
-  words.insert(
-      words.end(),
-      commit_state_words.begin(),
-      commit_state_words.end());
+  appendCanonicalWord(words, 1u);
+  appendCanonicalOptional(
+      words, ledger.activeTransaction(), appendTransaction);
+  appendCanonicalSequence(words, ledger.trialRows(), appendRow);
+  appendCanonicalSequence(words, commit_state_words, appendCanonicalWord);
   return words;
 }
 
