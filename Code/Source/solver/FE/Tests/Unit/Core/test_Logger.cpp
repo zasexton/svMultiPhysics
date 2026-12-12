@@ -235,6 +235,44 @@ TEST(LogRecord, WritesATupleOfShortestRealsAsTheInlineConcatenation)
     EXPECT_EQ(LogRecord::shortestRealTuple(std::span<const Real>{}), "()");
 }
 
+// A list of reals is the shortest texts joined by ",": the characters of the
+// loop FESystem's trace lines joined them with, for one to four values with
+// each special value in each position, and empty for no values; a tuple is
+// that list in parentheses.
+TEST(LogRecord, JoinsAListOfShortestRealsAsTheLoopItReplaces)
+{
+    const auto loop_text = [](std::span<const Real> x) {
+        std::string out;
+        for (std::size_t i = 0; i < x.size(); ++i) {
+            if (i > 0) {
+                out += ',';
+            }
+            out += LogRecord::shortestReal(static_cast<Real>(x[i]));
+        }
+        return out;
+    };
+    const std::array<Real, 6> specials{-0.0,
+                                       std::numeric_limits<Real>::quiet_NaN(),
+                                       std::numeric_limits<Real>::infinity(),
+                                       -std::numeric_limits<Real>::infinity(),
+                                       0.1,
+                                       1.0e300};
+    for (std::size_t size = 1; size <= 4u; ++size) {
+        for (std::size_t position = 0; position < size; ++position) {
+            for (const Real special : specials) {
+                std::vector<Real> x{0.26, -9.81, 2.0, 5.5e-04};
+                x.resize(size);
+                x[position] = special;
+                EXPECT_EQ(LogRecord::shortestRealList(x), loop_text(x));
+                EXPECT_EQ(LogRecord::shortestRealTuple(x), "(" + loop_text(x) + ")");
+            }
+        }
+    }
+    EXPECT_EQ(LogRecord::shortestRealList(std::span<const Real>{}), "");
+    EXPECT_EQ(LogRecord::shortestRealList(std::vector<Real>{0.5}), "0.5");
+    EXPECT_EQ(LogRecord::shortestRealList(std::vector<Real>{-0.0, 0.1, 1.0e300}), "-0,0.1,1e+300");
+}
+
 TEST(LogRecord, PutsTheDiagnosticFirstAndPrintsChildLines)
 {
     LogRecord record("Owner", "accepted record");

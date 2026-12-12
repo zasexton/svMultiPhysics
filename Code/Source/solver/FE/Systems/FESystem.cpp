@@ -5261,20 +5261,10 @@ constexpr Real kDirectCouplingEntryTol = static_cast<Real>(1e-30);
     return enabled;
 }
 
-template <class SpanLike>
-[[nodiscard]] std::string formatTraceVector(const SpanLike& values)
+/// The values' shortest-real list, or "none" for no values.
+[[nodiscard]] std::string formatTraceVector(std::span<const Real> values)
 {
-    if (values.size() == 0u) {
-        return "none";
-    }
-    std::string out;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (i > 0) {
-            out += ',';
-        }
-        out += LogRecord::shortestReal(static_cast<Real>(values[i]));
-    }
-    return out;
+    return values.empty() ? "none" : LogRecord::shortestRealList(values);
 }
 
 struct AuxiliaryTemporalEvaluation {
