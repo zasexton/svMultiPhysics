@@ -1046,35 +1046,30 @@ void appendConservativePhaseCandidateStageWords(
   appendCanonicalReal(words, stage.stage_state_time);
   appendCanonicalReal(words, stage.time_step);
   appendCanonicalWord(words, stage.operator_state_revision);
-  appendCanonicalWord(
-      words,
-      static_cast<std::uint64_t>(stage.request_schedule_words.size()));
-  for (const auto word : stage.request_schedule_words) {
-    appendCanonicalWord(words, word);
-  }
-  appendCanonicalWord(
-      words, static_cast<std::uint64_t>(stage.requests.size()));
-  for (const auto& request : stage.requests) {
-    appendCanonicalBool(words, request.enabled);
-    appendCanonicalString(words, request.phase_field_name);
-    appendCanonicalString(words, request.advection_field_name);
-    appendCanonicalSignExtended(words, request.advection_source);
+  appendCanonicalSequence(
+      words, stage.request_schedule_words, appendCanonicalWord);
+  const auto append_request = [](CanonicalWords& out, const auto& request) {
+    appendCanonicalBool(out, request.enabled);
+    appendCanonicalString(out, request.phase_field_name);
+    appendCanonicalString(out, request.advection_field_name);
+    appendCanonicalSignExtended(out, request.advection_source);
     appendCanonicalSignExtended(
-        words, request.material_interface_marker);
+        out, request.material_interface_marker);
     if (!request.enabled) {
-      continue;
+      return;
     }
     appendConservativePhaseReplicatedGraphIdentityWords(
-        words, request.graph_identity);
+        out, request.graph_identity);
     appendCanonicalWord(
-        words,
+        out,
         static_cast<std::uint64_t>(
             request.sampled_nodal_velocity.size()));
     appendCanonicalWord(
-        words,
+        out,
         svmp::FE::level_set::levelSetP1PhaseVelocityContentRevision(
             request.sampled_nodal_velocity, request.integrated_velocity_couplings));
-  }
+  };
+  appendCanonicalSequence(words, stage.requests, append_request);
 }
 
 } // namespace
@@ -1171,45 +1166,54 @@ bool collectiveConservativePhaseCandidateStageSnapshotAgrees(
   return true;
 }
 
+namespace {
+
+void appendPresentSplitStageProvenanceWords(
+    std::vector<std::uint64_t>& words,
+    const svmp::FE::level_set::LevelSetP1PhaseSplitStageProvenance&
+        provenance)
+{
+  appendCanonicalSignExtended(words, provenance.scheme);
+  appendCanonicalSignExtended(words, provenance.transport_mesh_policy);
+  appendCanonicalSignExtended(words, provenance.temporal_order);
+  appendCanonicalWord(words, provenance.prospective_step);
+  appendCanonicalWord(words, provenance.attempt);
+  appendCanonicalReal(words, provenance.step_start_time);
+  appendCanonicalReal(words, provenance.step_end_time);
+  appendCanonicalReal(words, provenance.q_input_time);
+  appendCanonicalReal(words, provenance.stage_state_time);
+  appendCanonicalReal(words, provenance.time_step);
+  appendCanonicalWord(words, provenance.operator_state_revision);
+  appendCanonicalWord(words, provenance.previous_q_revision);
+  appendCanonicalWord(words, provenance.nodal_advection_revision);
+  appendConservativePhaseReplicatedGraphIdentityWords(
+      words, provenance.previous_graph_identity);
+  appendConservativePhaseReplicatedGraphIdentityWords(
+      words, provenance.operator_graph_identity);
+  appendCanonicalWord(
+      words, provenance.final_flux_ledger_digest);
+  appendCanonicalReal(
+      words, provenance.stage_options.invariant_tolerance);
+  appendCanonicalReal(
+      words, provenance.stage_options.component_activity_tolerance);
+  appendCanonicalReal(
+      words, provenance.stage_options.maximum_courant);
+  appendCanonicalBool(
+      words, provenance.stage_options.enforce_courant_limit);
+  appendCanonicalBool(
+      words, provenance.stage_options.require_constant_preservation);
+}
+
+} // namespace
+
 void appendConservativePhaseSplitStageProvenanceWords(
     std::vector<std::uint64_t>& words,
     const std::optional<
         svmp::FE::level_set::LevelSetP1PhaseSplitStageProvenance>&
         provenance)
 {
-  appendCanonicalBool(words, provenance.has_value());
-  if (!provenance.has_value()) {
-    return;
-  }
-  appendCanonicalSignExtended(words, provenance->scheme);
-  appendCanonicalSignExtended(words, provenance->transport_mesh_policy);
-  appendCanonicalSignExtended(words, provenance->temporal_order);
-  appendCanonicalWord(words, provenance->prospective_step);
-  appendCanonicalWord(words, provenance->attempt);
-  appendCanonicalReal(words, provenance->step_start_time);
-  appendCanonicalReal(words, provenance->step_end_time);
-  appendCanonicalReal(words, provenance->q_input_time);
-  appendCanonicalReal(words, provenance->stage_state_time);
-  appendCanonicalReal(words, provenance->time_step);
-  appendCanonicalWord(words, provenance->operator_state_revision);
-  appendCanonicalWord(words, provenance->previous_q_revision);
-  appendCanonicalWord(words, provenance->nodal_advection_revision);
-  appendConservativePhaseReplicatedGraphIdentityWords(
-      words, provenance->previous_graph_identity);
-  appendConservativePhaseReplicatedGraphIdentityWords(
-      words, provenance->operator_graph_identity);
-  appendCanonicalWord(
-      words, provenance->final_flux_ledger_digest);
-  appendCanonicalReal(
-      words, provenance->stage_options.invariant_tolerance);
-  appendCanonicalReal(
-      words, provenance->stage_options.component_activity_tolerance);
-  appendCanonicalReal(
-      words, provenance->stage_options.maximum_courant);
-  appendCanonicalBool(
-      words, provenance->stage_options.enforce_courant_limit);
-  appendCanonicalBool(
-      words, provenance->stage_options.require_constant_preservation);
+  appendCanonicalOptional(
+      words, provenance, appendPresentSplitStageProvenanceWords);
 }
 
 std::vector<ConservativePhaseFixedGraphBinding>
@@ -1256,16 +1260,17 @@ captureConservativePhaseFixedGraphBindings(
   std::vector<std::uint64_t> words;
   std::exception_ptr local_word_failure;
   try {
-    appendCanonicalWord(
-        words, static_cast<std::uint64_t>(bindings.size()));
-    for (const auto& binding : bindings) {
-      appendCanonicalBool(words, binding.enabled);
-      appendCanonicalString(words, binding.phase_field_name);
-      if (binding.enabled) {
-        appendConservativePhaseReplicatedGraphIdentityWords(
-            words, binding.identity);
-      }
-    }
+    appendCanonicalSequence(
+        words,
+        bindings,
+        [](CanonicalWords& out, const auto& binding) {
+          appendCanonicalBool(out, binding.enabled);
+          appendCanonicalString(out, binding.phase_field_name);
+          if (binding.enabled) {
+            appendConservativePhaseReplicatedGraphIdentityWords(
+                out, binding.identity);
+          }
+        });
   } catch (...) {
     local_word_failure = std::current_exception();
   }

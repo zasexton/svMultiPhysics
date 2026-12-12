@@ -33,52 +33,48 @@ namespace {
 
 void appendMaintenanceScheduleActiveCutRequest(
     std::vector<std::uint64_t>& words,
-    const std::optional<ActiveCutVolumeRequest>& request)
+    const ActiveCutVolumeRequest& request)
 {
-  appendCanonicalBool(words, request.has_value());
-  if (!request.has_value()) {
-    return;
-  }
   appendCanonicalString(
-      words, request->level_set_field_name);
-  appendCanonicalString(words, request->domain_id);
-  appendCanonicalString(words, request->equation_type);
-  appendCanonicalSignExtended(words, request->origin);
+      words, request.level_set_field_name);
+  appendCanonicalString(words, request.domain_id);
+  appendCanonicalString(words, request.equation_type);
+  appendCanonicalSignExtended(words, request.origin);
   appendCanonicalSignExtended(
-      words, request->requested_interface_marker);
-  appendCanonicalReal(words, request->isovalue);
+      words, request.requested_interface_marker);
+  appendCanonicalReal(words, request.isovalue);
   appendCanonicalFixedOptional(
-      words, request->quadrature_order, 0);
+      words, request.quadrature_order, 0);
   appendCanonicalFixedOptional(
-      words, request->interface_quadrature_order, 0);
+      words, request.interface_quadrature_order, 0);
   appendCanonicalFixedOptional(
-      words, request->volume_quadrature_order, 0);
-  appendCanonicalSignExtended(words, request->geometry_mode);
+      words, request.volume_quadrature_order, 0);
+  appendCanonicalSignExtended(words, request.geometry_mode);
   appendCanonicalSignExtended(
-      words, request->implicit_cut_backend);
+      words, request.implicit_cut_backend);
   appendCanonicalSignExtended(
-      words, request->implicit_cut_fallback_policy);
+      words, request.implicit_cut_fallback_policy);
   appendCanonicalSignExtended(
-      words, request->geometry_tangent_policy);
+      words, request.geometry_tangent_policy);
   appendCanonicalBool(
-      words, request->geometry_tangent_policy_explicit);
+      words, request.geometry_tangent_policy_explicit);
   appendCanonicalReal(
-      words, request->implicit_cut_root_tolerance);
+      words, request.implicit_cut_root_tolerance);
   appendCanonicalReal(
-      words, request->implicit_cut_root_coordinate_tolerance);
+      words, request.implicit_cut_root_coordinate_tolerance);
   appendCanonicalSignExtended(
-      words, request->implicit_cut_root_max_iterations);
+      words, request.implicit_cut_root_max_iterations);
   appendCanonicalSignExtended(
-      words, request->implicit_cut_max_subdivision_depth);
+      words, request.implicit_cut_max_subdivision_depth);
   appendCanonicalSignExtended(
-      words, request->affected_cell_neighborhood_layers);
-  appendCanonicalSignExtended(words, request->active_side);
-  appendCanonicalSignExtended(words, request->volume_retention);
+      words, request.affected_cell_neighborhood_layers);
+  appendCanonicalSignExtended(words, request.active_side);
+  appendCanonicalSignExtended(words, request.volume_retention);
   appendCanonicalBool(
-      words, request->allow_corner_linearized_geometry);
+      words, request.allow_corner_linearized_geometry);
   appendCanonicalBool(
       words,
-      request->require_production_qualified_implicit_cut_backend);
+      request.require_production_qualified_implicit_cut_backend);
 }
 
 void appendCanonicalLevelSetGeometryRevision(
@@ -107,6 +103,59 @@ void appendCanonicalLevelSetGeometryRevision(
       words, revision.snapshot_revision_key);
 }
 
+void appendMaintenanceScheduleGraphWords(
+    std::vector<std::uint64_t>& words,
+    const svmp::FE::level_set::LevelSetP1PhaseTransportGraph& graph)
+{
+  appendCanonicalBool(
+      words, static_cast<bool>(graph.collective_state));
+  appendCanonicalBool(words, graph.success);
+  appendCanonicalBool(
+      words, graph.partition_of_unity_satisfied);
+  appendCanonicalBool(
+      words, graph.gradient_partition_satisfied);
+  appendCanonicalBool(
+      words, graph.positive_control_volumes_satisfied);
+  appendCanonicalBool(
+      words, graph.gradient_row_sum_satisfied);
+  appendCanonicalBool(
+      words, graph.measure_closure_satisfied);
+  appendCanonicalBool(
+      words, graph.edge_ownership_satisfied);
+  appendCanonicalBool(words, graph.distributed);
+  appendCanonicalBool(
+      words, graph.replicated_sparse_graph);
+  appendCanonicalSignExtended(words, graph.dimension);
+  appendCanonicalSignExtended(words, graph.parallel_size);
+  appendCanonicalSignExtended(
+      words, graph.maximum_quadrature_order);
+  appendCanonicalWord(
+      words, static_cast<std::uint64_t>(graph.cells));
+  appendCanonicalWord(
+      words, static_cast<std::uint64_t>(graph.nodes));
+  appendCanonicalWord(
+      words,
+      static_cast<std::uint64_t>(
+          graph.lumped_control_volume.size()));
+  appendCanonicalWord(
+      words,
+      static_cast<std::uint64_t>(
+          graph.diagonal_gradient.size()));
+  appendCanonicalWord(
+      words,
+      static_cast<std::uint64_t>(
+          graph.boundary_column_sum.size()));
+  appendCanonicalWord(
+      words, static_cast<std::uint64_t>(graph.edges.size()));
+  // The graph caches rank-local mesh event counters so each partition can
+  // decide when its own graph is stale.  Equally valid partitions can advance
+  // those counters a different number of times, so they are not replicated
+  // request semantics and must not participate in exact schedule consensus.
+  // The graph's replicated shape, invariant flags, and FE DOF-layout identity
+  // above/below remain part of the collective preflight.
+  appendCanonicalWord(words, graph.dof_layout_revision);
+}
+
 } // namespace
 
 void appendMaintenanceScheduleGraphMetadata(
@@ -114,57 +163,7 @@ void appendMaintenanceScheduleGraphMetadata(
     const std::optional<
         svmp::FE::level_set::LevelSetP1PhaseTransportGraph>& graph)
 {
-  appendCanonicalBool(words, graph.has_value());
-  if (!graph.has_value()) {
-    return;
-  }
-  appendCanonicalBool(
-      words, static_cast<bool>(graph->collective_state));
-  appendCanonicalBool(words, graph->success);
-  appendCanonicalBool(
-      words, graph->partition_of_unity_satisfied);
-  appendCanonicalBool(
-      words, graph->gradient_partition_satisfied);
-  appendCanonicalBool(
-      words, graph->positive_control_volumes_satisfied);
-  appendCanonicalBool(
-      words, graph->gradient_row_sum_satisfied);
-  appendCanonicalBool(
-      words, graph->measure_closure_satisfied);
-  appendCanonicalBool(
-      words, graph->edge_ownership_satisfied);
-  appendCanonicalBool(words, graph->distributed);
-  appendCanonicalBool(
-      words, graph->replicated_sparse_graph);
-  appendCanonicalSignExtended(words, graph->dimension);
-  appendCanonicalSignExtended(words, graph->parallel_size);
-  appendCanonicalSignExtended(
-      words, graph->maximum_quadrature_order);
-  appendCanonicalWord(
-      words, static_cast<std::uint64_t>(graph->cells));
-  appendCanonicalWord(
-      words, static_cast<std::uint64_t>(graph->nodes));
-  appendCanonicalWord(
-      words,
-      static_cast<std::uint64_t>(
-          graph->lumped_control_volume.size()));
-  appendCanonicalWord(
-      words,
-      static_cast<std::uint64_t>(
-          graph->diagonal_gradient.size()));
-  appendCanonicalWord(
-      words,
-      static_cast<std::uint64_t>(
-          graph->boundary_column_sum.size()));
-  appendCanonicalWord(
-      words, static_cast<std::uint64_t>(graph->edges.size()));
-  // The graph caches rank-local mesh event counters so each partition can
-  // decide when its own graph is stale.  Equally valid partitions can advance
-  // those counters a different number of times, so they are not replicated
-  // request semantics and must not participate in exact schedule consensus.
-  // The graph's replicated shape, invariant flags, and FE DOF-layout identity
-  // above/below remain part of the collective preflight.
-  appendCanonicalWord(words, graph->dof_layout_revision);
+  appendCanonicalOptional(words, graph, appendMaintenanceScheduleGraphWords);
 }
 
 std::uint64_t levelSetMaintenanceRequestActionBits(
@@ -311,21 +310,19 @@ bool appendLevelSetMaintenanceConfigurationScheduleWords(
   appendCanonicalSignExtended(
       words,
       configuration.transport.conservative_phase.boundary_flux_policy);
-  appendCanonicalWord(
+  appendCanonicalSequence(
       words,
-      static_cast<std::uint64_t>(
-          configuration.transport.conservative_phase.fixed_flux_regions.size()));
-  for (const auto& region :
-       configuration.transport.conservative_phase.fixed_flux_regions) {
-    appendCanonicalString(words, region.name);
-    appendCanonicalString(words, region.kind);
-    for (const auto value : region.minimum) {
-      appendCanonicalReal(words, value);
-    }
-    for (const auto value : region.maximum) {
-      appendCanonicalReal(words, value);
-    }
-  }
+      configuration.transport.conservative_phase.fixed_flux_regions,
+      [](CanonicalWords& out, const auto& region) {
+        appendCanonicalString(out, region.name);
+        appendCanonicalString(out, region.kind);
+        for (const auto value : region.minimum) {
+          appendCanonicalReal(out, value);
+        }
+        for (const auto value : region.maximum) {
+          appendCanonicalReal(out, value);
+        }
+      });
   appendCanonicalReal(
       words,
       configuration.transport.conservative_phase
@@ -348,17 +345,15 @@ bool appendLevelSetMaintenanceConfigurationScheduleWords(
       configuration.transport.conservative_phase
           .maximum_geometry_displacement_fraction);
 
-  appendCanonicalWord(
+  appendCanonicalSequence(
       words,
-      static_cast<std::uint64_t>(
-          configuration.open_boundaries.size()));
-  for (const auto& boundary : configuration.open_boundaries) {
-    appendCanonicalString(
-        words, boundary.face_name);
-    appendCanonicalBool(words, boundary.incoming);
-    appendCanonicalFixedOptional(
-        words, boundary.literal_incoming_value, Real{0.0});
-  }
+      configuration.open_boundaries,
+      [](CanonicalWords& out, const auto& boundary) {
+        appendCanonicalString(out, boundary.face_name);
+        appendCanonicalBool(out, boundary.incoming);
+        appendCanonicalFixedOptional(
+            out, boundary.literal_incoming_value, Real{0.0});
+      });
 
   appendCanonicalBool(
       words,
@@ -378,8 +373,10 @@ bool appendLevelSetMaintenanceConfigurationScheduleWords(
     // Appended only when enabled so that existing schedules keep their words.
     appendCanonicalBool(words, true);
   }
-  appendMaintenanceScheduleActiveCutRequest(
-      words, configuration.volume_cut_request);
+  appendCanonicalOptional(
+      words,
+      configuration.volume_cut_request,
+      appendMaintenanceScheduleActiveCutRequest);
   return supported;
 }
 
@@ -392,13 +389,7 @@ void appendCanonicalLevelSetMaintenanceScheduleSection(
   appendCanonicalWord(
       words, 0x4c534d5343484544ull);
   appendCanonicalBool(words, schedule.supported);
-  appendCanonicalWord(
-      words,
-      static_cast<std::uint64_t>(schedule.words.size()));
-  words.insert(
-      words.end(),
-      schedule.words.begin(),
-      schedule.words.end());
+  appendCanonicalSequence(words, schedule.words, appendCanonicalWord);
 }
 
 CanonicalLevelSetMaintenanceGeometryState
@@ -454,9 +445,7 @@ canonicalLevelSetMaintenanceGeometryState(
     const auto marker =
         resolvedActiveCutVolumeInterfaceMarker(
             *system, *request.configuration->volume_cut_request);
-    appendCanonicalBool(words, marker.has_value());
-    appendCanonicalSignExtended(
-        words, marker.value_or(-1));
+    appendCanonicalFixedOptional(words, marker, -1);
     if (!marker.has_value() || context == nullptr) {
       state.supported = false;
       appendCanonicalBool(words, false);
@@ -553,14 +542,15 @@ canonicalLevelSetMaintenanceGeometryState(
       static_cast<std::uint64_t>(
           ordered_snapshots.size()));
   for (const auto* snapshot : ordered_snapshots) {
-    appendCanonicalBool(
-        words, snapshot != nullptr);
-    if (snapshot == nullptr) {
+    const bool present = appendCanonicalOptional(
+        words,
+        snapshot,
+        [](CanonicalWords& out, const GeometrySnapshot& value) {
+          appendCanonicalLevelSetGeometryRevision(out, value.revision());
+        });
+    if (!present) {
       state.supported = false;
-      continue;
     }
-    appendCanonicalLevelSetGeometryRevision(
-        words, snapshot->revision());
   }
   return state;
 }
@@ -572,13 +562,7 @@ void appendCanonicalLevelSetMaintenanceGeometrySection(
   appendCanonicalWord(
       words, 0x4c534d47454f4d31ull);
   appendCanonicalBool(words, geometry.supported);
-  appendCanonicalWord(
-      words,
-      static_cast<std::uint64_t>(geometry.words.size()));
-  words.insert(
-      words.end(),
-      geometry.words.begin(),
-      geometry.words.end());
+  appendCanonicalSequence(words, geometry.words, appendCanonicalWord);
 }
 
 void requireCollectiveLevelSetMaintenanceRequestSchedule(
