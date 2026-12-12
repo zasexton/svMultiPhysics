@@ -10,6 +10,7 @@
 
 #include "FE/Core/LogRecord.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include "FE/Core/FEException.h"
 #include "FE/Core/Logger.h"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1093,13 +1095,27 @@ constexpr AcceptedGroupTexts kCommitTexts{
         "active communicator rank failed publication",
 };
 
+/// The staging refusal texts of a supplied interface state and of its phases
+/// and prescribed-target errors (the coverage, side and row checks share them).
+constexpr std::string_view kSuppliedInterfaceStateText =
+    "FESystem::stageTwoFluidAcceptedStageDiagnostics: supplied "
+    "interface state violates its declaration, snapshot, raw "
+    "identity, or applicability contract";
+constexpr std::string_view kSuppliedPhaseStateText =
+    "FESystem::stageTwoFluidAcceptedStageDiagnostics: supplied "
+    "phase state or prescribed-target error is invalid";
+
 /// The values of one interface state by name, which the accepted interface
-/// record (R1.9) prints: each interface value under its printed key (a real
-/// array for a 3-vector), each phase member under "<phase>.<member>", and
-/// the prescribed targets of @p parameters under their printed keys.
+/// record (R1.9) prints and the staging rows check: each interface value
+/// under its printed key (a real array for a 3-vector), each phase member
+/// under "<phase>.<member>", the prescribed targets of @p parameters under
+/// their printed keys, and, for the rows only, its declared coefficients
+/// under "declared.<member>" and the rate stencil time of @p level under
+/// "level.rate_stencil_time".
 RecordValues twoFluidInterfaceStateValues(
     const IncompressibleTwoFluidDiagnosticState& state,
-    const IncompressibleTwoFluidDiagnosticParameters& parameters)
+    const IncompressibleTwoFluidDiagnosticParameters& parameters,
+    const OperatorStageMeasurementMetadata& level)
 {
     RecordValues values;
     values.set("snapshot_revision", state.snapshot_revision_key)
@@ -1135,7 +1151,12 @@ RecordValues twoFluidInterfaceStateValues(
         .set("prescribed_viscous_traction_jump_error_sq", state.prescribed_viscous_traction_jump_error_squared)
         .set("prescribed_stress_jump_residual_sq", state.prescribed_stress_jump_residual_squared)
         .set("prescribed_pressure_jump_target", parameters.prescribed_pressure_jump)
-        .set("prescribed_viscous_traction_jump_target", parameters.prescribed_viscous_traction_jump);
+        .set("prescribed_viscous_traction_jump_target", parameters.prescribed_viscous_traction_jump)
+        .set("declared.negative_density", parameters.negative_density)
+        .set("declared.positive_density", parameters.positive_density)
+        .set("declared.body_force", parameters.body_force)
+        .set("declared.include_transient_penalty", parameters.include_transient_penalty)
+        .set("level.rate_stencil_time", level.rate_stencil_time);
     const std::array<const IncompressibleTwoFluidPhaseDiagnosticState*, 2> phases{
         &state.negative_phase, &state.positive_phase};
     for (std::size_t index = 0u; index < phases.size(); ++index) {
@@ -1169,7 +1190,7 @@ RecordValues twoFluidInterfaceRecordValues(
     std::uint64_t accepted_step)
 {
     auto values = twoFluidInterfaceStateValues(
-        record.state.diagnostics, record.declaration.parameters);
+        record.state.diagnostics, record.declaration.parameters, record.stage);
     values.set("scheme", record.stage.scheme_name)
         .set("accepted_step", accepted_step)
         .set("attempt", record.stage.prospective_attempt)
@@ -1439,43 +1460,6 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                 "geometry does not match the operator-stage observation");
         }
 
-        const auto finite_vector = [](const std::array<Real, 3>& values) {
-            return std::all_of(values.begin(), values.end(), [](Real value) {
-                return std::isfinite(value);
-            });
-        };
-        const auto near = [](Real lhs, Real rhs) {
-            if (!std::isfinite(lhs) || !std::isfinite(rhs)) {
-                return false;
-            }
-            const Real scale = std::max(
-                {Real{1.0}, std::abs(lhs), std::abs(rhs)});
-            return std::abs(lhs - rhs) <=
-                   Real{1024.0} * std::numeric_limits<Real>::epsilon() * scale;
-        };
-        const auto near_difference = [](Real observed,
-                                        Real negative,
-                                        Real positive) {
-            if (!std::isfinite(observed) || !std::isfinite(negative) ||
-                !std::isfinite(positive)) {
-                return false;
-            }
-            const Real scale = std::max(
-                {Real{1.0},
-                 std::abs(observed),
-                 std::abs(negative),
-                 std::abs(positive)});
-            return std::abs(observed - (negative - positive)) <=
-                   Real{2048.0} * std::numeric_limits<Real>::epsilon() * scale;
-        };
-        const auto bounded_moment = [](Real moment_squared, Real bound) {
-            const Real scale = std::max(
-                {Real{1.0}, std::abs(moment_squared), std::abs(bound)});
-            return std::isfinite(moment_squared) && std::isfinite(bound) &&
-                   moment_squared <=
-                       bound + Real{2048.0} *
-                                   std::numeric_limits<Real>::epsilon() * scale;
-        };
         const auto squared_norm = [](const std::array<Real, 3>& values) {
             Real result{0.0};
             for (const auto value : values) {
@@ -1491,6 +1475,20 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
             }
             return result;
         };
+        // Throws the text of the first failure among the flags of a table's
+        // channels and its rows (a row's own text, else @p text); "{}" in
+        // their names takes each name of @p instances in turn.
+        const auto require_rows =
+            [](std::span<const ChannelDeclaration> channels,
+               std::span<const ChannelIdentity> checks,
+               const RecordValues& values,
+               std::string_view text,
+               std::span<const std::string_view> instances = {}) {
+                if (const auto failure = firstChannelCheckFailure(
+                        channels, checks, values, text, instances)) {
+                    FE_THROW(InvalidArgumentException, std::string(*failure));
+                }
+            };
         for (std::size_t index = 0u; index < states.size(); ++index) {
             const auto& declaration =
                 two_fluid_accepted_stage_declarations_[index];
@@ -1504,26 +1502,6 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                 interfaces::LevelSetInterfaceSource::fromField(
                     declaration.level_set_field)
                     .identifier();
-            const std::array<Real, 19> scalars{
-                state.interface_measure,
-                state.velocity_jump_squared,
-                state.normal_velocity_jump_squared,
-                state.tangential_velocity_jump_squared,
-                state.negative_normal_flux,
-                state.positive_normal_flux,
-                state.normal_flux_jump,
-                state.negative_mass_flux,
-                state.positive_mass_flux,
-                state.traction_jump_normal_integral,
-                state.traction_jump_squared,
-                state.viscous_traction_jump_squared,
-                state.pressure_jump_integral,
-                state.mean_pressure_jump,
-                state.pressure_jump_squared,
-                state.surface_energy_work,
-                state.nitsche_consistency_work,
-                state.nitsche_adjoint_work,
-                state.nitsche_penalty_work};
             FE_THROW_IF(
                 (index != 0u &&
                  declaration.interface_marker <=
@@ -1544,214 +1522,35 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                     local_revision.ownership_revision !=
                         expected.ownership_revision ||
                     local_revision.numbering_revision !=
-                        expected.numbering_revision ||
-                    state.interface_quadrature_point_count == 0u ||
-                    !(state.interface_measure > Real{0.0}) ||
-                    !std::all_of(
-                        scalars.begin(), scalars.end(), [](Real value) {
-                            return std::isfinite(value);
-                        }) ||
-                    !finite_vector(state.interface_normal_integral) ||
-                    !finite_vector(state.negative_traction_integral) ||
-                    !finite_vector(state.positive_traction_integral) ||
-                    !finite_vector(state.traction_jump_integral) ||
-                    !finite_vector(
-                        state.negative_viscous_traction_integral) ||
-                    !finite_vector(
-                        state.positive_viscous_traction_integral) ||
-                    !finite_vector(state.viscous_traction_jump_integral) ||
-                    state.velocity_jump_squared < Real{0.0} ||
-                    state.normal_velocity_jump_squared < Real{0.0} ||
-                    state.tangential_velocity_jump_squared < Real{0.0} ||
-                    state.traction_jump_squared < Real{0.0} ||
-                    state.viscous_traction_jump_squared < Real{0.0} ||
-                    state.pressure_jump_squared < Real{0.0} ||
-                    state.nitsche_penalty_work < Real{0.0} ||
-                    !near(
-                        state.velocity_jump_squared,
-                        state.normal_velocity_jump_squared +
-                            state.tangential_velocity_jump_squared) ||
-                    !near(
-                        state.normal_flux_jump,
-                        state.negative_normal_flux -
-                            state.positive_normal_flux) ||
-                    !near(
-                        state.negative_mass_flux,
-                        parameters.negative_density *
-                            state.negative_normal_flux) ||
-                    !near(
-                        state.positive_mass_flux,
-                        parameters.positive_density *
-                            state.positive_normal_flux) ||
-                    !near(
-                        state.mean_pressure_jump,
-                        state.pressure_jump_integral /
-                            state.interface_measure) ||
-                    state.transient_penalty_effective_dt.has_value() !=
-                        parameters.include_transient_penalty ||
-                    (state.transient_penalty_effective_dt.has_value() &&
-                     (!std::isfinite(
-                          *state.transient_penalty_effective_dt) ||
-                      !(*state.transient_penalty_effective_dt > Real{0.0}) ||
-                      !near(
-                          *state.transient_penalty_effective_dt,
-                          metadata.rate_stencil_time))) ||
-                    !bounded_moment(
-                        state.normal_flux_jump * state.normal_flux_jump,
-                        state.interface_measure *
-                            state.normal_velocity_jump_squared) ||
-                    !bounded_moment(
-                        state.pressure_jump_integral *
-                            state.pressure_jump_integral,
-                        state.interface_measure *
-                            state.pressure_jump_squared) ||
-                    !bounded_moment(
-                        squared_norm(state.traction_jump_integral),
-                        state.interface_measure *
-                            state.traction_jump_squared) ||
-                    !bounded_moment(
-                        squared_norm(state.interface_normal_integral),
-                        state.interface_measure *
-                            state.interface_measure) ||
-                    !bounded_moment(
-                        squared_norm(state.viscous_traction_jump_integral),
-                        state.interface_measure *
-                            state.viscous_traction_jump_squared) ||
-                    state.prescribed_pressure_jump_error_squared.has_value() !=
-                        parameters.prescribed_pressure_jump.has_value() ||
-                    state.prescribed_viscous_traction_jump_error_squared
-                            .has_value() !=
-                        parameters.prescribed_viscous_traction_jump
-                            .has_value() ||
-                    state.prescribed_stress_jump_residual_squared.has_value() !=
-                        (parameters.prescribed_pressure_jump.has_value() ||
-                         parameters.prescribed_viscous_traction_jump
-                             .has_value()),
+                        expected.numbering_revision,
                 InvalidArgumentException,
-                "FESystem::stageTwoFluidAcceptedStageDiagnostics: supplied "
-                "interface state violates its declaration, snapshot, raw "
-                "identity, or applicability contract");
-            const auto validate_phase = [&](const auto& phase,
-                                            geometry::CutIntegrationSide side,
-                                            Real density) {
-                if (phase.side != side ||
-                    phase.quadrature_point_count == 0u ||
-                    phase.density != density ||
-                    !std::isfinite(phase.volume) ||
-                    !(phase.volume > Real{0.0}) ||
-                    !std::isfinite(phase.mass) ||
-                    !near(phase.mass, density * phase.volume) ||
-                    !finite_vector(phase.momentum) ||
-                    !finite_vector(phase.mean_velocity) ||
-                    !std::isfinite(phase.maximum_quadrature_speed) ||
-                    phase.maximum_quadrature_speed < Real{0.0} ||
-                    !std::isfinite(phase.kinetic_energy) ||
-                    phase.kinetic_energy < Real{0.0} ||
-                    !std::isfinite(phase.pressure_integral) ||
-                    !std::isfinite(phase.mean_pressure) ||
-                    !std::isfinite(phase.pressure_squared_integral) ||
-                    phase.pressure_squared_integral < Real{0.0} ||
-                    !finite_vector(phase.pressure_gradient_integral) ||
-                    !finite_vector(phase.body_force_density_integral) ||
-                    !finite_vector(phase.hydrostatic_residual_integral) ||
-                    !std::isfinite(phase.hydrostatic_residual_squared) ||
-                    phase.hydrostatic_residual_squared < Real{0.0} ||
-                    !near(
-                        phase.mean_pressure,
-                        phase.pressure_integral / phase.volume) ||
-                    !bounded_moment(
-                        squared_norm(phase.mean_velocity),
-                        phase.maximum_quadrature_speed *
-                            phase.maximum_quadrature_speed) ||
-                    !bounded_moment(
-                        Real{2.0} * phase.kinetic_energy / density,
-                        phase.volume * phase.maximum_quadrature_speed *
-                            phase.maximum_quadrature_speed) ||
-                    !bounded_moment(
-                        squared_norm(phase.momentum),
-                        Real{2.0} * phase.mass * phase.kinetic_energy) ||
-                    !bounded_moment(
-                        phase.pressure_integral * phase.pressure_integral,
-                        phase.volume * phase.pressure_squared_integral) ||
-                    !bounded_moment(
-                        squared_norm(
-                            phase.hydrostatic_residual_integral),
-                        phase.volume *
-                            phase.hydrostatic_residual_squared)) {
-                    return false;
-                }
-                for (std::size_t component = 0u; component < 3u;
-                     ++component) {
-                    if (!near(
-                            phase.momentum[component],
-                            density * phase.volume *
-                                phase.mean_velocity[component])) {
-                        return false;
-                    }
-                    const Real expected_body_force =
-                        density * parameters.body_force[component] *
-                        phase.volume;
-                    if (!near(
-                            phase.body_force_density_integral[component],
-                            expected_body_force) ||
-                        !near_difference(
-                            phase.hydrostatic_residual_integral[component],
-                            phase.pressure_gradient_integral[component],
-                            phase.body_force_density_integral[component])) {
-                        return false;
-                    }
-                }
-                return true;
-            };
+                std::string(kSuppliedInterfaceStateText));
+            const auto values =
+                twoFluidInterfaceStateValues(state, parameters, metadata);
+            require_rows(post::twoFluidInterfaceStagingChannels(),
+                         post::twoFluidInterfaceStagingChecks(),
+                         values,
+                         kSuppliedInterfaceStateText);
             FE_THROW_IF(
-                !validate_phase(
-                    state.negative_phase,
-                    geometry::CutIntegrationSide::Negative,
-                    parameters.negative_density) ||
-                    !validate_phase(
-                        state.positive_phase,
+                state.negative_phase.side !=
+                        geometry::CutIntegrationSide::Negative ||
+                    state.positive_phase.side !=
                         geometry::CutIntegrationSide::Positive,
-                        parameters.positive_density) ||
-                    (state.prescribed_pressure_jump_error_squared.has_value() &&
-                     (!std::isfinite(
-                          *state.prescribed_pressure_jump_error_squared) ||
-                      *state.prescribed_pressure_jump_error_squared <
-                          Real{0.0})) ||
-                    (state.prescribed_stress_jump_residual_squared.has_value() &&
-                     (!std::isfinite(
-                          *state.prescribed_stress_jump_residual_squared) ||
-                      *state.prescribed_stress_jump_residual_squared <
-                          Real{0.0})) ||
-                    (state.prescribed_viscous_traction_jump_error_squared
-                         .has_value() &&
-                     (!std::isfinite(
-                          *state
-                               .prescribed_viscous_traction_jump_error_squared) ||
-                      *state.prescribed_viscous_traction_jump_error_squared <
-                          Real{0.0})),
                 InvalidArgumentException,
-                "FESystem::stageTwoFluidAcceptedStageDiagnostics: supplied "
-                "phase state or prescribed-target error is invalid");
-            for (std::size_t component = 0u; component < 3u; ++component) {
-                FE_THROW_IF(
-                    !near_difference(
-                        state.traction_jump_integral[component],
-                        state.negative_traction_integral[component],
-                        state.positive_traction_integral[component]),
-                    InvalidArgumentException,
-                    "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
-                    "traction-jump integral does not equal the phase "
-                    "traction difference");
-                FE_THROW_IF(
-                    !near_difference(
-                        state.viscous_traction_jump_integral[component],
-                        state.negative_viscous_traction_integral[component],
-                        state.positive_viscous_traction_integral[component]),
-                    InvalidArgumentException,
-                    "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
-                    "viscous-traction-jump integral does not equal the phase "
-                    "viscous-traction difference");
-            }
+                std::string(kSuppliedPhaseStateText));
+            require_rows(post::twoFluidPhaseStagingChannels(),
+                         post::twoFluidPhaseStagingChecks(),
+                         values,
+                         kSuppliedPhaseStateText,
+                         kTwoFluidPhaseNames);
+            require_rows(post::twoFluidPrescribedErrorStagingChannels(),
+                         {},
+                         values,
+                         kSuppliedPhaseStateText);
+            require_rows({},
+                         post::twoFluidTractionDifferenceStagingChecks(),
+                         values,
+                         kSuppliedPhaseStateText);
             if (parameters.prescribed_pressure_jump.has_value()) {
                 const Real target = *parameters.prescribed_pressure_jump;
                 const Real expected_pressure_error =
@@ -1759,9 +1558,10 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                     Real{2.0} * target * state.pressure_jump_integral +
                     target * target * state.interface_measure;
                 FE_THROW_IF(
-                    !near(
+                    !finiteValuesAgree(
                         *state.prescribed_pressure_jump_error_squared,
-                        expected_pressure_error),
+                        expected_pressure_error,
+                        Real{1024.0}),
                     InvalidArgumentException,
                     "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
                     "prescribed-pressure-jump error does not match its raw "
@@ -1776,10 +1576,11 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                         dot(target, state.viscous_traction_jump_integral) +
                     squared_norm(target) * state.interface_measure;
                 FE_THROW_IF(
-                    !near(
+                    !finiteValuesAgree(
                         *state
                              .prescribed_viscous_traction_jump_error_squared,
-                        expected_viscous_error),
+                        expected_viscous_error,
+                        Real{1024.0}),
                     InvalidArgumentException,
                     "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
                     "prescribed-viscous-traction-jump error does not match "
@@ -1803,9 +1604,10 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                     Real{2.0} * pressure_target *
                         dot(viscous_target, state.interface_normal_integral);
                 FE_THROW_IF(
-                    !near(
+                    !finiteValuesAgree(
                         *state.prescribed_stress_jump_residual_squared,
-                        expected_stress_error),
+                        expected_stress_error,
+                        Real{1024.0}),
                     InvalidArgumentException,
                     "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
                     "composed stress-jump residual does not match its raw "

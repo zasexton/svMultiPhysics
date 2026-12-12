@@ -35,6 +35,7 @@
 #include "FE/Forms/Vocabulary.h"
 #include "FE/Geometry/CutQuadrature.h"
 #include "FE/Systems/DiagnosticRegistry.h"
+#include "FE/Systems/EnergyBalanceLedger.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/FormulationBuilder.h"
@@ -1098,6 +1099,214 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
             F.wallFunctional(std::move(declaration));
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The two-fluid staging checks (the interface state of map entry R1.9): the
+// flags of the values the two-fluid stage records enter by name and the
+// identities between them, with the declared coefficients ("declared.<name>")
+// and the stage's rate stencil time ("level.rate_stencil_time")
+// ---------------------------------------------------------------------------
+
+/// The interface values, checked under the call's text.
+[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> twoFluidInterfaceStagingChannels()
+{
+    static const std::array<FE::systems::ChannelDeclaration, 28> channels{{
+        {.name = "interface_quadrature_points", .positive = true},
+        {.name = "interface_measure", .positive = true},
+        {.name = "velocity_jump_sq", .nonnegative = true},
+        {.name = "velocity_jump_normal_sq", .nonnegative = true},
+        {.name = "velocity_jump_tangential_sq", .nonnegative = true},
+        {.name = "traction_jump_sq", .nonnegative = true},
+        {.name = "viscous_traction_jump_sq", .nonnegative = true},
+        {.name = "pressure_jump_sq", .nonnegative = true},
+        {.name = "nitsche_penalty_work", .nonnegative = true},
+        {.name = "negative_normal_flux"},
+        {.name = "positive_normal_flux"},
+        {.name = "normal_flux_jump"},
+        {.name = "negative_mass_flux"},
+        {.name = "positive_mass_flux"},
+        {.name = "traction_jump_normal_integral"},
+        {.name = "pressure_jump_integral"},
+        {.name = "mean_pressure_jump"},
+        {.name = "surface_energy_work"},
+        {.name = "nitsche_consistency_work"},
+        {.name = "nitsche_adjoint_work"},
+        {.name = "interface_normal_integral", .components = 3},
+        {.name = "negative_traction_integral", .components = 3},
+        {.name = "positive_traction_integral", .components = 3},
+        {.name = "traction_jump_integral", .components = 3},
+        {.name = "negative_viscous_traction_integral", .components = 3},
+        {.name = "positive_viscous_traction_integral", .components = 3},
+        {.name = "viscous_traction_jump_integral", .components = 3},
+        {.name = "transient_penalty_effective_dt", .positive = true,
+         .presence = FE::systems::ChannelPresence::Optional},
+    }};
+    return channels;
+}
+
+/// The identities between the interface values, checked under the call's text.
+[[nodiscard]] inline std::span<const FE::systems::ChannelIdentity> twoFluidInterfaceStagingChecks()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    using Tolerance = FE::systems::ChannelTolerance::Kind;
+    using Read = FE::systems::ChannelFactor::Read;
+    static const std::array<FE::systems::ChannelIdentity, 15> checks{{
+        {.rule = Rule::LinearCombination, .operands = {"velocity_jump_sq"},
+         .terms = {{.factors = {{"velocity_jump_normal_sq"}}}, {.factors = {{"velocity_jump_tangential_sq"}}}},
+         .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::LinearCombination, .operands = {"normal_flux_jump"},
+         .terms = {{.factors = {{"negative_normal_flux"}}}, {.factors = {{"positive_normal_flux"}}}},
+         .signs = {1, -1}, .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::LinearCombination, .operands = {"negative_mass_flux"},
+         .terms = {{.factors = {{"declared.negative_density"}, {"negative_normal_flux"}}}},
+         .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::LinearCombination, .operands = {"positive_mass_flux"},
+         .terms = {{.factors = {{"declared.positive_density"}, {"positive_normal_flux"}}}},
+         .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::LinearCombination, .operands = {"mean_pressure_jump"},
+         .terms = {{.factors = {{"pressure_jump_integral"}}, .divisors = {{"interface_measure"}}}},
+         .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::PresentIff,
+         .operands = {"transient_penalty_effective_dt", "declared.include_transient_penalty"}},
+        {.rule = Rule::LinearCombination, .operands = {"transient_penalty_effective_dt"},
+         .terms = {{.factors = {{"level.rate_stencil_time"}}}}, .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"normal_flux_jump"}, {"normal_flux_jump"}}},
+                   {.factors = {{"interface_measure"}, {"velocity_jump_normal_sq"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"pressure_jump_integral"}, {"pressure_jump_integral"}}},
+                   {.factors = {{"interface_measure"}, {"pressure_jump_sq"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"traction_jump_integral", Read::SquaredNorm}}},
+                   {.factors = {{"interface_measure"}, {"traction_jump_sq"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"interface_normal_integral", Read::SquaredNorm}}},
+                   {.factors = {{"interface_measure"}, {"interface_measure"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"viscous_traction_jump_integral", Read::SquaredNorm}}},
+                   {.factors = {{"interface_measure"}, {"viscous_traction_jump_sq"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::PresentIff,
+         .operands = {"prescribed_pressure_jump_error_sq", "prescribed_pressure_jump_target"}},
+        {.rule = Rule::PresentIff,
+         .operands = {"prescribed_viscous_traction_jump_error_sq", "prescribed_viscous_traction_jump_target"}},
+        {.rule = Rule::PresentIff,
+         .operands = {"prescribed_stress_jump_residual_sq", "prescribed_pressure_jump_target",
+                      "prescribed_viscous_traction_jump_target"}},
+    }};
+    return checks;
+}
+
+/// The values of a phase ("{}" takes the phase name), checked under the call's text.
+[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> twoFluidPhaseStagingChannels()
+{
+    static const std::array<FE::systems::ChannelDeclaration, 14> channels{{
+        {.name = "{}.quadrature_point_count", .positive = true},
+        {.name = "{}.volume", .positive = true},
+        {.name = "{}.mass"},
+        {.name = "{}.pressure_integral"},
+        {.name = "{}.mean_pressure"},
+        {.name = "{}.maximum_quadrature_speed", .nonnegative = true},
+        {.name = "{}.kinetic_energy", .nonnegative = true},
+        {.name = "{}.pressure_squared_integral", .nonnegative = true},
+        {.name = "{}.hydrostatic_residual_squared", .nonnegative = true},
+        {.name = "{}.momentum", .components = 3},
+        {.name = "{}.mean_velocity", .components = 3},
+        {.name = "{}.pressure_gradient_integral", .components = 3},
+        {.name = "{}.body_force_density_integral", .components = 3},
+        {.name = "{}.hydrostatic_residual_integral", .components = 3},
+    }};
+    return channels;
+}
+
+/// The identities of a phase's values ("{}" takes the phase name), checked under the call's text.
+[[nodiscard]] inline std::span<const FE::systems::ChannelIdentity> twoFluidPhaseStagingChecks()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    using Tolerance = FE::systems::ChannelTolerance::Kind;
+    using Read = FE::systems::ChannelFactor::Read;
+    static const std::array<FE::systems::ChannelIdentity, 11> checks{{
+        {.rule = Rule::LinearCombination, .operands = {"{}.density"},
+         .terms = {{.factors = {{"declared.{}_density"}}}}, .tolerance = {Tolerance::Exact}},
+        {.rule = Rule::LinearCombination, .operands = {"{}.mass"},
+         .terms = {{.factors = {{"declared.{}_density"}, {"{}.volume"}}}}, .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::LinearCombination, .operands = {"{}.mean_pressure"},
+         .terms = {{.factors = {{"{}.pressure_integral"}}, .divisors = {{"{}.volume"}}}},
+         .tolerance = {Tolerance::Agree, 1024.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"{}.mean_velocity", Read::SquaredNorm}}},
+                   {.factors = {{"{}.maximum_quadrature_speed"}, {"{}.maximum_quadrature_speed"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.scale = 2.0, .factors = {{"{}.kinetic_energy"}}, .divisors = {{"declared.{}_density"}}},
+                   {.factors = {{"{}.volume"}, {"{}.maximum_quadrature_speed"}, {"{}.maximum_quadrature_speed"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"{}.momentum", Read::SquaredNorm}}},
+                   {.scale = 2.0, .factors = {{"{}.mass"}, {"{}.kinetic_energy"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"{}.pressure_integral"}, {"{}.pressure_integral"}}},
+                   {.factors = {{"{}.volume"}, {"{}.pressure_squared_integral"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::MomentBound,
+         .terms = {{.factors = {{"{}.hydrostatic_residual_integral", Read::SquaredNorm}}},
+                   {.factors = {{"{}.volume"}, {"{}.hydrostatic_residual_squared"}}}},
+         .tolerance = {Tolerance::MomentBound, 2048.0}},
+        {.rule = Rule::LinearCombination, .operands = {"{}.momentum"},
+         .terms = {{.factors = {{"declared.{}_density"}, {"{}.volume"}, {"{}.mean_velocity", Read::Component}}}},
+         .tolerance = {Tolerance::Agree, 1024.0}, .components = 3},
+        {.rule = Rule::LinearCombination, .operands = {"{}.body_force_density_integral"},
+         .terms = {{.factors = {{"declared.{}_density"}, {"declared.body_force", Read::Component}, {"{}.volume"}}}},
+         .tolerance = {Tolerance::Agree, 1024.0}, .components = 3},
+        {.rule = Rule::DifferenceIdentity,
+         .operands = {"{}.hydrostatic_residual_integral", "{}.pressure_gradient_integral",
+                      "{}.body_force_density_integral"},
+         .tolerance = {Tolerance::DifferenceIdentity, 2048.0}, .components = 3},
+    }};
+    return checks;
+}
+
+/// The prescribed-target errors, checked under the call's text.
+[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> twoFluidPrescribedErrorStagingChannels()
+{
+    static const std::array<FE::systems::ChannelDeclaration, 3> channels{{
+        {.name = "prescribed_pressure_jump_error_sq", .nonnegative = true,
+         .presence = FE::systems::ChannelPresence::Optional},
+        {.name = "prescribed_stress_jump_residual_sq", .nonnegative = true,
+         .presence = FE::systems::ChannelPresence::Optional},
+        {.name = "prescribed_viscous_traction_jump_error_sq", .nonnegative = true,
+         .presence = FE::systems::ChannelPresence::Optional},
+    }};
+    return channels;
+}
+
+/// The two jump integrals against their phase differences, each with its own text.
+[[nodiscard]] inline std::span<const FE::systems::ChannelIdentity> twoFluidTractionDifferenceStagingChecks()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    using Tolerance = FE::systems::ChannelTolerance::Kind;
+    static const std::array<FE::systems::ChannelIdentity, 2> checks{{
+        {.rule = Rule::DifferenceIdentity,
+         .operands = {"traction_jump_integral", "negative_traction_integral", "positive_traction_integral"},
+         .tolerance = {Tolerance::DifferenceIdentity, 2048.0}, .components = 3,
+         .failure = "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
+                    "traction-jump integral does not equal the phase "
+                    "traction difference"},
+        {.rule = Rule::DifferenceIdentity,
+         .operands = {"viscous_traction_jump_integral", "negative_viscous_traction_integral",
+                      "positive_viscous_traction_integral"},
+         .tolerance = {Tolerance::DifferenceIdentity, 2048.0}, .components = 3,
+         .failure = "FESystem::stageTwoFluidAcceptedStageDiagnostics: "
+                    "viscous-traction-jump integral does not equal the phase "
+                    "viscous-traction difference"},
+    }};
+    return checks;
 }
 
 } // namespace post
