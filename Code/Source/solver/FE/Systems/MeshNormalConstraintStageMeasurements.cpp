@@ -54,18 +54,14 @@ void appendFittedALENormalMeasurementDeclaration(
         declaration.normal_constraint,
         contains_opaque_callable);
     appendCanonicalZeroExtended(tokens, declaration.tangential_policy);
-    appendCanonicalWord(
+    appendCanonicalOptional(
         tokens,
-        declaration.prescribed_tangential_mesh_rate.has_value()
-            ? 1u
-            : 0u);
-    if (declaration.prescribed_tangential_mesh_rate.has_value()) {
-        for (const auto value :
-             *declaration.prescribed_tangential_mesh_rate) {
-            appendCanonicalReal(
-                tokens, value);
-        }
-    }
+        declaration.prescribed_tangential_mesh_rate,
+        [](CanonicalWords& out, const auto& values) {
+            for (const auto value : values) {
+                appendCanonicalReal(out, value);
+            }
+        });
     appendCanonicalString(
         tokens, declaration.mesh_normal_integral_functional);
     appendCanonicalString(
@@ -104,13 +100,8 @@ void appendFittedALENormalOperatorStageRawValue(
         tokens, raw.mesh_normal_sq);
     appendCanonicalReal(
         tokens, raw.mesh_tangential_sq);
-    appendCanonicalWord(
-        tokens, raw.tangential_target_gap_sq.has_value() ? 1u : 0u);
-    if (raw.tangential_target_gap_sq.has_value()) {
-        appendCanonicalReal(
-            tokens,
-            *raw.tangential_target_gap_sq);
-    }
+    appendCanonicalOptional(
+        tokens, raw.tangential_target_gap_sq, appendCanonicalReal);
     // Both geometry stamps are rank-local provenance and must never
     // participate in a cross-rank equality claim.
 }
