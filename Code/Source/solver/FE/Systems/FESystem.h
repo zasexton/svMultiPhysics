@@ -368,7 +368,7 @@ struct FittedALENormalOperatorStageRawValue {
     Real Wn{0.0};
     Real Un{0.0};
     Real gap_sq{0.0};
-    Real mesh_velocity_sq{0.0};
+    Real mesh_rate_sq{0.0};
     Real mesh_normal_sq{0.0};
     Real mesh_tangential_sq{0.0};
     std::optional<Real> tangential_target_gap_sq{};

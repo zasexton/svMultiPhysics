@@ -99,7 +99,7 @@ void appendFittedALENormalOperatorStageRawValue(
     appendMeshBoundaryToken(
         tokens, generatedBoundaryTraceRealBits(raw.gap_sq));
     appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.mesh_velocity_sq));
+        tokens, generatedBoundaryTraceRealBits(raw.mesh_rate_sq));
     appendMeshBoundaryToken(
         tokens, generatedBoundaryTraceRealBits(raw.mesh_normal_sq));
     appendMeshBoundaryToken(
@@ -985,7 +985,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                 route.related_normal_name, *measurement_state);
             raw.gap_sq = route.service->evaluateFunctional(
                 route.gap_squared_name, *measurement_state);
-            raw.mesh_velocity_sq = route.service->evaluateFunctional(
+            raw.mesh_rate_sq = route.service->evaluateFunctional(
                 route.mesh_velocity_squared_name, *measurement_state);
             raw.mesh_normal_sq = route.service->evaluateFunctional(
                 route.mesh_normal_squared_name, *measurement_state);
@@ -1004,7 +1004,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                 !std::isfinite(raw.A) || raw.A <= Real{0.0} ||
                     !std::isfinite(raw.Wn) || !std::isfinite(raw.Un) ||
                     !std::isfinite(raw.gap_sq) ||
-                    !std::isfinite(raw.mesh_velocity_sq) ||
+                    !std::isfinite(raw.mesh_rate_sq) ||
                     !std::isfinite(raw.mesh_normal_sq) ||
                     !std::isfinite(raw.mesh_tangential_sq) ||
                     (raw.tangential_target_gap_sq.has_value() &&
@@ -1021,7 +1021,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                      std::abs(raw.Wn),
                      std::abs(raw.Un),
                      std::abs(raw.gap_sq),
-                     std::abs(raw.mesh_velocity_sq),
+                     std::abs(raw.mesh_rate_sq),
                      std::abs(raw.mesh_normal_sq),
                      std::abs(raw.mesh_tangential_sq),
                      std::abs(
@@ -1029,7 +1029,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                              Real{0.0}))});
             FE_THROW_IF(
                 raw.gap_sq < -squared_moment_roundoff ||
-                    raw.mesh_velocity_sq < -squared_moment_roundoff ||
+                    raw.mesh_rate_sq < -squared_moment_roundoff ||
                     raw.mesh_normal_sq < -squared_moment_roundoff ||
                     raw.mesh_tangential_sq < -squared_moment_roundoff ||
                     (raw.tangential_target_gap_sq.has_value() &&
@@ -1042,8 +1042,8 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             if (raw.gap_sq < Real{0.0}) {
                 raw.gap_sq = Real{0.0};
             }
-            if (raw.mesh_velocity_sq < Real{0.0}) {
-                raw.mesh_velocity_sq = Real{0.0};
+            if (raw.mesh_rate_sq < Real{0.0}) {
+                raw.mesh_rate_sq = Real{0.0};
             }
             if (raw.mesh_normal_sq < Real{0.0}) {
                 raw.mesh_normal_sq = Real{0.0};
@@ -1056,13 +1056,13 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                 raw.tangential_target_gap_sq = Real{0.0};
             }
             const Real projection_identity_residual =
-                raw.mesh_velocity_sq - raw.mesh_normal_sq -
+                raw.mesh_rate_sq - raw.mesh_normal_sq -
                 raw.mesh_tangential_sq;
             const Real projection_identity_tolerance =
                 Real{1024.0} * std::numeric_limits<Real>::epsilon() *
                 std::max(
                     {Real{1.0},
-                     raw.mesh_velocity_sq,
+                     raw.mesh_rate_sq,
                      raw.mesh_normal_sq,
                      raw.mesh_tangential_sq});
             FE_THROW_IF(
@@ -1146,7 +1146,7 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
                 .value("mesh_normal_velocity_integral", record.raw.Wn)
                 .value("fluid_normal_velocity_integral", record.raw.Un)
                 .value("gap_sq", record.raw.gap_sq)
-                .value("mesh_velocity_sq", record.raw.mesh_velocity_sq)
+                .value("mesh_velocity_sq", record.raw.mesh_rate_sq)
                 .value("mesh_normal_sq", record.raw.mesh_normal_sq)
                 .value("mesh_tangential_sq", record.raw.mesh_tangential_sq)
                 .value("tangential_target_gap_applicable", (record.raw.tangential_target_gap_sq.has_value() ? "true" : "false"));
@@ -1157,11 +1157,11 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
                            std::sqrt(*record.raw.tangential_target_gap_sq /
                                      record.raw.A));
             }
-            line.value("mesh_velocity_rms", std::sqrt(record.raw.mesh_velocity_sq / record.raw.A))
+            line.value("mesh_velocity_rms", std::sqrt(record.raw.mesh_rate_sq / record.raw.A))
                 .value("mesh_normal_rms", std::sqrt(record.raw.mesh_normal_sq / record.raw.A))
                 .value("mesh_tangential_rms", std::sqrt(record.raw.mesh_tangential_sq / record.raw.A))
                 .value("normal_gap_rms", std::sqrt(record.raw.gap_sq / record.raw.A))
-                .value("projection_identity_residual", record.raw.mesh_velocity_sq - record.raw.mesh_normal_sq - record.raw.mesh_tangential_sq)
+                .value("projection_identity_residual", record.raw.mesh_rate_sq - record.raw.mesh_normal_sq - record.raw.mesh_tangential_sq)
                 .value("stage_mesh_geometry_revision", record.raw.stage_mesh_revision.geometry_revision)
                 .value("stage_mesh_topology_revision", record.raw.stage_mesh_revision.topology_revision)
                 .value("stage_mesh_ownership_revision", record.raw.stage_mesh_revision.ownership_revision)

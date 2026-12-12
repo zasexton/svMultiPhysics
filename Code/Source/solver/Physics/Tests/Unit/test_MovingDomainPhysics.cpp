@@ -13904,7 +13904,7 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
     EXPECT_GE(pending_measurements.front().raw.gap_sq,
               FE::Real{0.0});
     EXPECT_NEAR(
-        pending_measurements.front().raw.mesh_velocity_sq,
+        pending_measurements.front().raw.mesh_rate_sq,
         pending_measurements.front().raw.A * FE::Real{0.1025},
         FE::Real{1.0e-12});
     EXPECT_GE(
@@ -13922,7 +13922,7 @@ TEST(MovingDomainPhysics, CoupledFittedFreeSurfaceALEAndHarmonicMeshMotionSetup)
     const auto tangential_target_gap_sq =
         *pending_measurements.front().raw.tangential_target_gap_sq;
     EXPECT_NEAR(
-        pending_measurements.front().raw.mesh_velocity_sq,
+        pending_measurements.front().raw.mesh_rate_sq,
         pending_measurements.front().raw.mesh_normal_sq +
             pending_measurements.front().raw.mesh_tangential_sq,
         FE::Real{1.0e-12});
