@@ -6,6 +6,7 @@
  */
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include "FE/Core/LogRecord.h"
 #include "FE/Core/WordDigest.h"
@@ -363,6 +364,171 @@ const char* levelSetMaintenanceDeclaredStageName(
       return "accepted_endpoint_post_step";
   }
   return "unknown";
+}
+
+// The values of the work records by member name, which the record layouts of
+// IncompressibleNavierStokesVMSModule.h print (map entries R2.143, R2.144,
+// R2.135).
+
+/// The values of one interface as <side>.<member> (side "before" or "after").
+void setInterfaceValues(
+    FE::RecordValues& values,
+    std::string_view side,
+    const LevelSetAuthoritativeFunctionalValue& value)
+{
+  const std::string prefix = std::string(side) + ".";
+  values.set(prefix + "interface_marker", value.interface_marker)
+      .set(prefix + "snapshot_revision", value.snapshot_revision)
+      .set(prefix + "mesh_topology_revision", value.mesh_topology_revision)
+      .set(prefix + "cut_topology_revision", value.cut_topology_revision)
+      .set(prefix + "active_measure", value.active_measure)
+      .set(prefix + "liquid_gas_area", value.liquid_gas_area)
+      .set(prefix + "wetted_wall_area", value.wetted_wall_area)
+      .set(prefix + "contact_measure", value.contact_measure)
+      .set(prefix + "surface_energy", value.surface_energy)
+      .set(prefix + "young_wall_energy", value.young_wall_energy)
+      .set(prefix + "volume_constraint_potential", value.volume_constraint_potential)
+      .set(prefix + "total_potential", value.total_potential)
+      .set(prefix + "kinetic_energy", value.kinetic_energy)
+      .set(prefix + "gravitational_energy", value.gravitational_energy)
+      .set(prefix + "gravitational_potential_power", value.gravitational_potential_power)
+      .set(prefix + "surface_wall_potential_power", value.surface_wall_potential_power)
+      .set(prefix + "volume_constraint_potential_power", value.volume_constraint_potential_power)
+      .set(prefix + "bulk_viscous_dissipation_rate", value.bulk_viscous_dissipation_rate)
+      .set(prefix + "external_pressure_power", value.external_pressure_power)
+      .set(prefix + "modeled_stored_energy", value.modeled_stored_energy);
+}
+
+/// A work row's values, with its status, substage and declared-stage names,
+/// and one row of the group "interfaces" per interface (its values before
+/// and after the substage).
+FE::RecordValues workRowRecordValues(const LevelSetMaintenanceWorkRow& row)
+{
+  FE::RecordValues values;
+  values.set("transaction_id", row.transaction_id)
+      .set("status", levelSetMaintenanceWorkStatusName(row.status))
+      .set("substage", levelSetMaintenanceWorkSubstageName(row.substage))
+      .set("step", row.step)
+      .set("attempt", row.attempt)
+      .set("time", row.time)
+      .set("dt", row.dt)
+      .set("declared_stage", levelSetMaintenanceDeclaredStageName(row.declared_stage))
+      .set("algebraic_state_revision_before", row.algebraic_state_revision_before)
+      .set("algebraic_state_revision_after", row.algebraic_state_revision_after)
+      .set("snapshot_set_revision_before", row.snapshot_set_revision_before)
+      .set("snapshot_set_revision_after", row.snapshot_set_revision_after)
+      .set("mesh_topology_set_revision_before", row.mesh_topology_set_revision_before)
+      .set("mesh_topology_set_revision_after", row.mesh_topology_set_revision_after)
+      .set("cut_topology_set_revision_before", row.cut_topology_set_revision_before)
+      .set("cut_topology_set_revision_after", row.cut_topology_set_revision_after)
+      .set("extension_map_revision_before", row.extension_map_revision_before)
+      .set("extension_map_revision_after", row.extension_map_revision_after)
+      .set("numerical_work", row.numerical_work)
+      .set("accepted_numerical_work", row.accepted_numerical_work)
+      .set("modeled_energy_numerical_work", row.modeled_energy_numerical_work)
+      .set("accepted_modeled_energy_numerical_work", row.accepted_modeled_energy_numerical_work);
+  for (std::size_t index = 0u; index < row.before.size(); ++index) {
+    auto& interface_values = values.addRow("interfaces");
+    setInterfaceValues(interface_values, "before", row.before[index]);
+    setInterfaceValues(interface_values, "after", row.after[index]);
+  }
+  return values;
+}
+
+/// The substages of a modeled-energy breakdown as <member>.row_count,
+/// <member>.modeled_energy_change and <member>.accepted_modeled_energy_change.
+void setModeledEnergyBreakdown(
+    FE::RecordValues& values,
+    const LevelSetMaintenanceModeledEnergyBreakdown& breakdown)
+{
+  const auto set_substage =
+      [&values](
+          std::string_view member,
+          const LevelSetMaintenanceModeledEnergySubstage& substage) {
+        const std::string prefix = std::string(member) + ".";
+        values.set(prefix + "row_count", substage.row_count)
+            .set(prefix + "modeled_energy_change", substage.modeled_energy_change)
+            .set(prefix + "accepted_modeled_energy_change", substage.accepted_modeled_energy_change);
+      };
+  set_substage("transport", breakdown.transport);
+  set_substage("limiting", breakdown.limiting);
+  set_substage("reinitialization", breakdown.reinitialization);
+  set_substage("geometry_reconciliation", breakdown.geometry_reconciliation);
+  set_substage("global_correction", breakdown.global_correction);
+  set_substage("numerical_maintenance_total", breakdown.numerical_maintenance_total);
+}
+
+/// A work attempt's values, with its status and declared-stage names and its
+/// modeled-energy breakdown.
+FE::RecordValues workAttemptRecordValues(const LevelSetMaintenanceWorkAttempt& attempt)
+{
+  FE::RecordValues values;
+  values.set("transaction_id", attempt.transaction_id)
+      .set("status", levelSetMaintenanceWorkStatusName(attempt.status))
+      .set("step", attempt.step)
+      .set("attempt", attempt.attempt)
+      .set("time", attempt.time)
+      .set("dt", attempt.dt)
+      .set("declared_stage", levelSetMaintenanceDeclaredStageName(attempt.declared_stage))
+      .set("extension_map_revision", attempt.extension_map_revision)
+      .set("row_count", attempt.row_count)
+      .set("numerical_work", attempt.numerical_work)
+      .set("accepted_numerical_work", attempt.accepted_numerical_work)
+      .set("modeled_energy_numerical_work", attempt.modeled_energy_numerical_work)
+      .set("accepted_modeled_energy_numerical_work", attempt.accepted_modeled_energy_numerical_work);
+  setModeledEnergyBreakdown(values, attempt.modeled_energy_breakdown);
+  return values;
+}
+
+/// An account endpoint as <member>.<endpoint member>.  An absent endpoint
+/// enters only its algebraic state revision, as the absent value: the layout
+/// prints an endpoint's values only when that revision is present.
+void setAccountEndpoint(
+    FE::RecordValues& values,
+    std::string_view member,
+    const std::optional<LevelSetMaintenanceAcceptedStepEnergyAccount::Endpoint>& endpoint)
+{
+  const std::string prefix = std::string(member) + ".";
+  if (!endpoint.has_value()) {
+    values.setAbsent(prefix + "algebraic_state_revision");
+    return;
+  }
+  values.set(prefix + "algebraic_state_revision", endpoint->algebraic_state_revision)
+      .set(prefix + "snapshot_set_revision", endpoint->snapshot_set_revision)
+      .set(prefix + "mesh_topology_set_revision", endpoint->mesh_topology_set_revision)
+      .set(prefix + "cut_topology_set_revision", endpoint->cut_topology_set_revision)
+      .set(prefix + "extension_map_revision", endpoint->extension_map_revision)
+      .set(prefix + "kinetic_energy", endpoint->kinetic_energy)
+      .set(prefix + "gravitational_energy", endpoint->gravitational_energy)
+      .set(prefix + "gravitational_potential_power", endpoint->gravitational_potential_power)
+      .set(prefix + "liquid_gas_surface_energy", endpoint->liquid_gas_surface_energy)
+      .set(prefix + "solid_liquid_wall_energy", endpoint->solid_liquid_wall_energy)
+      .set(prefix + "surface_wall_potential_power", endpoint->surface_wall_potential_power)
+      .set(prefix + "volume_constraint_potential_power", endpoint->volume_constraint_potential_power)
+      .set(prefix + "bulk_viscous_dissipation_rate", endpoint->bulk_viscous_dissipation_rate)
+      .set(prefix + "external_pressure_power", endpoint->external_pressure_power)
+      .set(prefix + "modeled_stored_energy", endpoint->modeled_stored_energy);
+}
+
+/// An accepted-step account's values, with its modeled-energy breakdown and
+/// its three endpoints.
+FE::RecordValues accountRecordValues(
+    const LevelSetMaintenanceAcceptedStepEnergyAccount& account)
+{
+  FE::RecordValues values;
+  values.set("step", account.step)
+      .set("attempt", account.attempt)
+      .set("time", account.time)
+      .set("dt", account.dt)
+      .set("transaction_count", account.transaction_count)
+      .set("row_count", account.row_count)
+      .set("physical_transport_endpoint_residual", account.physical_transport_endpoint_residual)
+      .set("numerical_maintenance_endpoint_residual", account.numerical_maintenance_endpoint_residual);
+  setModeledEnergyBreakdown(values, account.modeled_energy_breakdown);
+  setAccountEndpoint(values, "maintenance_start", account.maintenance_start);
+  setAccountEndpoint(values, "post_transport", account.post_transport);
+  setAccountEndpoint(values, "maintenance_end", account.maintenance_end);
+  return values;
 }
 
 } // namespace
@@ -1288,95 +1454,7 @@ LevelSetMaintenanceWorkLedger::mark() const noexcept
 
 LogRecord levelSetMaintenanceWorkRowRecord(const LevelSetMaintenanceWorkRow& row)
 {
-  LogRecord log("LevelSetMaintenanceWorkLedger", "work row");
-  log.diagnostic("level_set_maintenance_work")
-      .rootOnly()
-      .value("transaction_id", row.transaction_id)
-      .text("status", levelSetMaintenanceWorkStatusName(row.status))
-      .text("substage", levelSetMaintenanceWorkSubstageName(row.substage))
-      .value("step", row.step)
-      .value("attempt", row.attempt)
-      .value("time", row.time)
-      .value("dt", row.dt)
-      .text("declared_stage", levelSetMaintenanceDeclaredStageName(row.declared_stage))
-      .value("algebraic_state_revision_before", row.algebraic_state_revision_before)
-      .value("algebraic_state_revision_after", row.algebraic_state_revision_after)
-      .value("snapshot_set_revision_before", row.snapshot_set_revision_before)
-      .value("snapshot_set_revision_after", row.snapshot_set_revision_after)
-      .value("mesh_topology_set_revision_before", row.mesh_topology_set_revision_before)
-      .value("mesh_topology_set_revision_after", row.mesh_topology_set_revision_after)
-      .value("cut_topology_set_revision_before", row.cut_topology_set_revision_before)
-      .value("cut_topology_set_revision_after", row.cut_topology_set_revision_after)
-      .value("extension_map_revision_before", row.extension_map_revision_before.value_or(0u))
-      .value("extension_map_revision_after", row.extension_map_revision_after.value_or(0u))
-      .value("authoritative_functional_count", row.before.size())
-      .text("numerical_work_sign", "potential_after_minus_before")
-      .value("numerical_work", row.numerical_work)
-      .value("accepted_numerical_work", row.accepted_numerical_work)
-      .boolean("modeled_energy_work_available", row.modeled_energy_numerical_work.has_value())
-      .value("modeled_energy_numerical_work", row.modeled_energy_numerical_work.value_or(0.0))
-      .value("accepted_modeled_energy_numerical_work", row.accepted_modeled_energy_numerical_work.value_or(0.0))
-      .text("modeled_energy_classification",
-            row.substage == LevelSetMaintenanceWorkSubstage::Transport ? "physical_transport_change"
-                                                                       : "numerical_maintenance_change")
-      .text("legacy_account_scope", "maintenance_surface_wall_volume_potential")
-      .text("modeled_account_scope", "kinetic_gravitational_surface_young_wall")
-      .boolean("complete_time_discrete_energy_identity", false);
-  // One child line per interface, with the keys that identify the row.
-  for (std::size_t index = 0u; index < row.before.size(); ++index) {
-    const auto& before = row.before[index];
-    const auto& after = row.after[index];
-    auto& interface_line =
-        log.child("level_set_maintenance_work_interface", {"transaction_id", "substage", "step", "attempt"});
-    interface_line.value("interface_marker", before.interface_marker)
-        .value("before_snapshot_revision", before.snapshot_revision)
-        .value("after_snapshot_revision", after.snapshot_revision)
-        .value("before_mesh_topology_revision", before.mesh_topology_revision)
-        .value("after_mesh_topology_revision", after.mesh_topology_revision)
-        .value("before_cut_topology_revision", before.cut_topology_revision)
-        .value("after_cut_topology_revision", after.cut_topology_revision)
-        .value("before_liquid_volume", before.active_measure)
-        .value("after_liquid_volume", after.active_measure)
-        .value("before_liquid_gas_area", before.liquid_gas_area)
-        .value("after_liquid_gas_area", after.liquid_gas_area)
-        .value("before_wetted_wall_area", before.wetted_wall_area)
-        .value("after_wetted_wall_area", after.wetted_wall_area)
-        .value("before_contact_measure", before.contact_measure)
-        .value("after_contact_measure", after.contact_measure)
-        .value("before_surface_energy", before.surface_energy)
-        .value("after_surface_energy", after.surface_energy)
-        .value("before_young_wall_energy", before.young_wall_energy)
-        .value("after_young_wall_energy", after.young_wall_energy)
-        .value("before_volume_constraint_potential", before.volume_constraint_potential)
-        .value("after_volume_constraint_potential", after.volume_constraint_potential)
-        .value("before_total_potential", before.total_potential)
-        .value("after_total_potential", after.total_potential);
-    if (before.modeled_stored_energy.has_value() && after.modeled_stored_energy.has_value()) {
-      interface_line.value("before_kinetic_energy", *before.kinetic_energy)
-          .value("after_kinetic_energy", *after.kinetic_energy)
-          .value("before_gravitational_energy", *before.gravitational_energy)
-          .value("after_gravitational_energy", *after.gravitational_energy)
-          .value("before_gravitational_potential_power", *before.gravitational_potential_power)
-          .value("after_gravitational_potential_power", *after.gravitational_potential_power)
-          .value("before_modeled_stored_energy", *before.modeled_stored_energy)
-          .value("after_modeled_stored_energy", *after.modeled_stored_energy);
-    }
-    if (before.surface_wall_potential_power.has_value() && after.surface_wall_potential_power.has_value()) {
-      interface_line.value("before_surface_wall_potential_power", *before.surface_wall_potential_power)
-          .value("after_surface_wall_potential_power", *after.surface_wall_potential_power)
-          .value("before_volume_constraint_potential_power", *before.volume_constraint_potential_power)
-          .value("after_volume_constraint_potential_power", *after.volume_constraint_potential_power);
-    }
-    if (before.bulk_viscous_dissipation_rate.has_value() && after.bulk_viscous_dissipation_rate.has_value()) {
-      interface_line.value("before_bulk_viscous_dissipation_rate", *before.bulk_viscous_dissipation_rate)
-          .value("after_bulk_viscous_dissipation_rate", *after.bulk_viscous_dissipation_rate);
-    }
-    if (before.external_pressure_power.has_value() && after.external_pressure_power.has_value()) {
-      interface_line.value("before_external_pressure_power", *before.external_pressure_power)
-          .value("after_external_pressure_power", *after.external_pressure_power);
-    }
-  }
-  return log;
+  return FE::renderRecord(levelSetMaintenanceWorkRowRecordLayout(), workRowRecordValues(row), true);
 }
 
 void logLevelSetMaintenanceWorkRows(
@@ -1394,52 +1472,7 @@ void logLevelSetMaintenanceWorkAttempts(
 {
   // Map entry R2.143; rank 0 prints it.
   for (const auto& attempt : attempts) {
-    LogRecord log("LevelSetMaintenanceWorkLedger", "work attempt");
-    const auto append_substage =
-        [&log](
-            std::string_view name,
-            const LevelSetMaintenanceModeledEnergySubstage& substage) {
-          const std::string prefix(name);
-          log.value(prefix + "_row_count", substage.row_count)
-              .boolean(prefix + "_modeled_energy_available", substage.modeled_energy_change.has_value())
-              .value(prefix + "_modeled_energy_change", substage.modeled_energy_change.value_or(0.0))
-              .value("accepted_" + prefix + "_modeled_energy_change",
-                     substage.accepted_modeled_energy_change.value_or(0.0));
-        };
-    log.diagnostic("level_set_maintenance_work_attempt")
-        .rootOnly()
-        .value("transaction_id", attempt.transaction_id)
-        .text("status", levelSetMaintenanceWorkStatusName(attempt.status))
-        .value("step", attempt.step)
-        .value("attempt", attempt.attempt)
-        .value("time", attempt.time)
-        .value("dt", attempt.dt)
-        .text("declared_stage", levelSetMaintenanceDeclaredStageName(attempt.declared_stage))
-        .value("extension_map_revision", attempt.extension_map_revision.value_or(0u))
-        .value("row_count", attempt.row_count)
-        .value("numerical_work", attempt.numerical_work)
-        .value("accepted_numerical_work", attempt.accepted_numerical_work)
-        .boolean("modeled_energy_work_available", attempt.modeled_energy_numerical_work.has_value())
-        .value("modeled_energy_numerical_work", attempt.modeled_energy_numerical_work.value_or(0.0))
-        .value("accepted_modeled_energy_numerical_work", attempt.accepted_modeled_energy_numerical_work.value_or(0.0))
-        .text("accepted_account_publication",
-              attempt.status == LevelSetMaintenanceWorkStatus::Accepted ? "accepted_rows" : "zero_for_rejection")
-        .boolean("physical_transport_excluded_from_numerical_maintenance", true);
-    const auto& breakdown = attempt.modeled_energy_breakdown;
-    append_substage("transport", breakdown.transport);
-    append_substage("limiting", breakdown.limiting);
-    append_substage(
-        "reinitialization", breakdown.reinitialization);
-    append_substage(
-        "geometry_reconciliation",
-        breakdown.geometry_reconciliation);
-    append_substage(
-        "global_correction", breakdown.global_correction);
-    append_substage(
-        "numerical_maintenance_total",
-        breakdown.numerical_maintenance_total);
-    log.boolean("complete_time_discrete_energy_identity", false);
-    logRecord(log);
+    logRecord(FE::renderRecord(levelSetMaintenanceWorkAttemptRecordLayout(), workAttemptRecordValues(attempt), true));
   }
 }
 
@@ -1447,86 +1480,7 @@ void logLevelSetMaintenanceAcceptedStepEnergyAccount(
     const LevelSetMaintenanceAcceptedStepEnergyAccount& account)
 {
   // Map entry R2.135; rank 0 prints it.
-  LogRecord log("LevelSetMaintenanceWorkLedger", "accepted-step energy account");
-  const auto append_substage =
-      [&log](
-          std::string_view name,
-          const LevelSetMaintenanceModeledEnergySubstage& substage) {
-        const std::string prefix(name);
-        log.value(prefix + "_row_count", substage.row_count)
-            .boolean(prefix + "_modeled_energy_available", substage.accepted_modeled_energy_change.has_value())
-            .value("accepted_" + prefix + "_modeled_energy_change",
-                   substage.accepted_modeled_energy_change.value_or(0.0));
-      };
-  const auto append_endpoint =
-      [&log](
-          std::string_view name,
-          const std::optional<LevelSetMaintenanceAcceptedStepEnergyAccount::
-                  Endpoint>& endpoint) {
-        const std::string prefix(name);
-        log.boolean(prefix + "_available", endpoint.has_value());
-        if (!endpoint.has_value()) {
-          return;
-        }
-        log.value(prefix + "_algebraic_state_revision", endpoint->algebraic_state_revision)
-            .value(prefix + "_snapshot_set_revision", endpoint->snapshot_set_revision)
-            .value(prefix + "_mesh_topology_set_revision", endpoint->mesh_topology_set_revision)
-            .value(prefix + "_cut_topology_set_revision", endpoint->cut_topology_set_revision)
-            .value(prefix + "_extension_map_revision", endpoint->extension_map_revision.value_or(0u))
-            .boolean(prefix + "_modeled_energy_available", endpoint->modeled_stored_energy.has_value())
-            .boolean(prefix + "_gravitational_potential_power_available",
-                     endpoint->gravitational_potential_power.has_value())
-            .boolean(prefix + "_surface_wall_potential_power_available",
-                     endpoint->surface_wall_potential_power.has_value())
-            .boolean(prefix + "_bulk_viscous_dissipation_available",
-                     endpoint->bulk_viscous_dissipation_rate.has_value())
-            .boolean(prefix + "_external_pressure_power_available", endpoint->external_pressure_power.has_value())
-            .value(prefix + "_kinetic_energy", endpoint->kinetic_energy.value_or(0.0))
-            .value(prefix + "_gravitational_energy", endpoint->gravitational_energy.value_or(0.0))
-            .value(prefix + "_gravitational_potential_power", endpoint->gravitational_potential_power.value_or(0.0))
-            .value(prefix + "_liquid_gas_surface_energy", endpoint->liquid_gas_surface_energy)
-            .value(prefix + "_solid_liquid_wall_energy", endpoint->solid_liquid_wall_energy)
-            .value(prefix + "_surface_wall_potential_power", endpoint->surface_wall_potential_power.value_or(0.0))
-            .value(prefix + "_volume_constraint_potential_power",
-                   endpoint->volume_constraint_potential_power.value_or(0.0))
-            .value(prefix + "_bulk_viscous_dissipation_rate", endpoint->bulk_viscous_dissipation_rate.value_or(0.0))
-            .value(prefix + "_external_pressure_power", endpoint->external_pressure_power.value_or(0.0))
-            .value(prefix + "_modeled_stored_energy", endpoint->modeled_stored_energy.value_or(0.0));
-      };
-  log.diagnostic("level_set_maintenance_accepted_step_energy")
-      .rootOnly()
-      .value("step", account.step)
-      .value("attempt", account.attempt)
-      .value("time", account.time)
-      .value("dt", account.dt)
-      .value("transaction_count", account.transaction_count)
-      .value("row_count", account.row_count)
-      .boolean("physical_transport_excluded_from_numerical_maintenance", true);
-  const auto& breakdown = account.modeled_energy_breakdown;
-  append_substage("transport", breakdown.transport);
-  append_substage("limiting", breakdown.limiting);
-  append_substage(
-      "reinitialization", breakdown.reinitialization);
-  append_substage(
-      "geometry_reconciliation",
-      breakdown.geometry_reconciliation);
-  append_substage(
-      "global_correction", breakdown.global_correction);
-  append_substage(
-      "numerical_maintenance_total",
-      breakdown.numerical_maintenance_total);
-  append_endpoint(
-      "maintenance_start", account.maintenance_start);
-  append_endpoint("post_transport", account.post_transport);
-  append_endpoint("maintenance_end", account.maintenance_end);
-  log.boolean("physical_transport_endpoint_residual_available",
-              account.physical_transport_endpoint_residual.has_value())
-      .value("physical_transport_endpoint_residual", account.physical_transport_endpoint_residual.value_or(0.0))
-      .boolean("numerical_maintenance_endpoint_residual_available",
-               account.numerical_maintenance_endpoint_residual.has_value())
-      .value("numerical_maintenance_endpoint_residual", account.numerical_maintenance_endpoint_residual.value_or(0.0))
-      .boolean("complete_time_discrete_energy_identity", false);
-  logRecord(log);
+  logRecord(FE::renderRecord(levelSetMaintenanceAcceptedStepEnergyRecordLayout(), accountRecordValues(account), true));
 }
 
 void logLevelSetMaintenanceWorkPublishedSince(

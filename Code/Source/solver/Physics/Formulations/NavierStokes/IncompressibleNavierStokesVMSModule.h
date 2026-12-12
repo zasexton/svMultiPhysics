@@ -1252,6 +1252,214 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
 }
 
 // ---------------------------------------------------------------------------
+// Record layouts of the level-set maintenance work ledger (map entries R2.143,
+// R2.144, R2.135), printed from the ledger's values by member name
+// ---------------------------------------------------------------------------
+
+/// R2.144: a maintenance work row, then one child line per interface with its values before and after the substage.
+[[nodiscard]] inline const FE::RecordLayout& levelSetMaintenanceWorkRowRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetMaintenanceWorkLedger",
+        .message = "work row",
+        .diagnostic = "level_set_maintenance_work",
+        .entries = {
+            FE::recordField("transaction_id"), FE::recordField("status"), FE::recordField("substage"),
+            FE::recordField("step"), FE::recordField("attempt"), FE::recordField("time"), FE::recordField("dt"),
+            FE::recordField("declared_stage"), FE::recordField("algebraic_state_revision_before"),
+            FE::recordField("algebraic_state_revision_after"), FE::recordField("snapshot_set_revision_before"),
+            FE::recordField("snapshot_set_revision_after"), FE::recordField("mesh_topology_set_revision_before"),
+            FE::recordField("mesh_topology_set_revision_after"), FE::recordField("cut_topology_set_revision_before"),
+            FE::recordField("cut_topology_set_revision_after"),
+            FE::recordFieldOr("extension_map_revision_before", std::uint64_t{0}),
+            FE::recordFieldOr("extension_map_revision_after", std::uint64_t{0}),
+            FE::recordCount("authoritative_functional_count", "interfaces"),
+            FE::recordLiteral("numerical_work_sign", "potential_after_minus_before"),
+            FE::recordField("numerical_work"), FE::recordField("accepted_numerical_work"),
+            FE::recordPresence("modeled_energy_work_available", "modeled_energy_numerical_work"),
+            FE::recordFieldOr("modeled_energy_numerical_work", FE::Real{0.0}),
+            FE::recordFieldOr("accepted_modeled_energy_numerical_work", FE::Real{0.0}),
+            FE::recordLabel("modeled_energy_classification", {{"transport", "physical_transport_change"}},
+                            "numerical_maintenance_change", "substage"),
+            FE::recordLiteral("legacy_account_scope", "maintenance_surface_wall_volume_potential"),
+            FE::recordLiteral("modeled_account_scope", "kinetic_gravitational_surface_young_wall"),
+            FE::recordLiteral("complete_time_discrete_energy_identity", "false"),
+            FE::recordChildren(
+                "interfaces", "level_set_maintenance_work_interface", {"transaction_id", "substage", "step", "attempt"},
+                {FE::recordField("interface_marker", FE::RecordFormat::ByType, "before.interface_marker"),
+                 FE::recordField("before_snapshot_revision", FE::RecordFormat::ByType, "before.snapshot_revision"),
+                 FE::recordField("after_snapshot_revision", FE::RecordFormat::ByType, "after.snapshot_revision"),
+                 FE::recordField("before_mesh_topology_revision", FE::RecordFormat::ByType,
+                                 "before.mesh_topology_revision"),
+                 FE::recordField("after_mesh_topology_revision", FE::RecordFormat::ByType,
+                                 "after.mesh_topology_revision"),
+                 FE::recordField("before_cut_topology_revision", FE::RecordFormat::ByType,
+                                 "before.cut_topology_revision"),
+                 FE::recordField("after_cut_topology_revision", FE::RecordFormat::ByType,
+                                 "after.cut_topology_revision"),
+                 FE::recordField("before_liquid_volume", FE::RecordFormat::ByType, "before.active_measure"),
+                 FE::recordField("after_liquid_volume", FE::RecordFormat::ByType, "after.active_measure"),
+                 FE::recordField("before_liquid_gas_area", FE::RecordFormat::ByType, "before.liquid_gas_area"),
+                 FE::recordField("after_liquid_gas_area", FE::RecordFormat::ByType, "after.liquid_gas_area"),
+                 FE::recordField("before_wetted_wall_area", FE::RecordFormat::ByType, "before.wetted_wall_area"),
+                 FE::recordField("after_wetted_wall_area", FE::RecordFormat::ByType, "after.wetted_wall_area"),
+                 FE::recordField("before_contact_measure", FE::RecordFormat::ByType, "before.contact_measure"),
+                 FE::recordField("after_contact_measure", FE::RecordFormat::ByType, "after.contact_measure"),
+                 FE::recordField("before_surface_energy", FE::RecordFormat::ByType, "before.surface_energy"),
+                 FE::recordField("after_surface_energy", FE::RecordFormat::ByType, "after.surface_energy"),
+                 FE::recordField("before_young_wall_energy", FE::RecordFormat::ByType, "before.young_wall_energy"),
+                 FE::recordField("after_young_wall_energy", FE::RecordFormat::ByType, "after.young_wall_energy"),
+                 FE::recordField("before_volume_constraint_potential", FE::RecordFormat::ByType,
+                                 "before.volume_constraint_potential"),
+                 FE::recordField("after_volume_constraint_potential", FE::RecordFormat::ByType,
+                                 "after.volume_constraint_potential"),
+                 FE::recordField("before_total_potential", FE::RecordFormat::ByType, "before.total_potential"),
+                 FE::recordField("after_total_potential", FE::RecordFormat::ByType, "after.total_potential"),
+                 FE::recordGroup(
+                     FE::recordAllPresent({"before.modeled_stored_energy", "after.modeled_stored_energy"}),
+                     {FE::recordField("before_kinetic_energy", FE::RecordFormat::ByType, "before.kinetic_energy"),
+                      FE::recordField("after_kinetic_energy", FE::RecordFormat::ByType, "after.kinetic_energy"),
+                      FE::recordField("before_gravitational_energy", FE::RecordFormat::ByType,
+                                      "before.gravitational_energy"),
+                      FE::recordField("after_gravitational_energy", FE::RecordFormat::ByType,
+                                      "after.gravitational_energy"),
+                      FE::recordField("before_gravitational_potential_power", FE::RecordFormat::ByType,
+                                      "before.gravitational_potential_power"),
+                      FE::recordField("after_gravitational_potential_power", FE::RecordFormat::ByType,
+                                      "after.gravitational_potential_power"),
+                      FE::recordField("before_modeled_stored_energy", FE::RecordFormat::ByType,
+                                      "before.modeled_stored_energy"),
+                      FE::recordField("after_modeled_stored_energy", FE::RecordFormat::ByType,
+                                      "after.modeled_stored_energy")}),
+                 FE::recordGroup(
+                     FE::recordAllPresent(
+                         {"before.surface_wall_potential_power", "after.surface_wall_potential_power"}),
+                     {FE::recordField("before_surface_wall_potential_power", FE::RecordFormat::ByType,
+                                      "before.surface_wall_potential_power"),
+                      FE::recordField("after_surface_wall_potential_power", FE::RecordFormat::ByType,
+                                      "after.surface_wall_potential_power"),
+                      FE::recordField("before_volume_constraint_potential_power", FE::RecordFormat::ByType,
+                                      "before.volume_constraint_potential_power"),
+                      FE::recordField("after_volume_constraint_potential_power", FE::RecordFormat::ByType,
+                                      "after.volume_constraint_potential_power")}),
+                 FE::recordGroup(
+                     FE::recordAllPresent(
+                         {"before.bulk_viscous_dissipation_rate", "after.bulk_viscous_dissipation_rate"}),
+                     {FE::recordField("before_bulk_viscous_dissipation_rate", FE::RecordFormat::ByType,
+                                      "before.bulk_viscous_dissipation_rate"),
+                      FE::recordField("after_bulk_viscous_dissipation_rate", FE::RecordFormat::ByType,
+                                      "after.bulk_viscous_dissipation_rate")}),
+                 FE::recordGroup(
+                     FE::recordAllPresent({"before.external_pressure_power", "after.external_pressure_power"}),
+                     {FE::recordField("before_external_pressure_power", FE::RecordFormat::ByType,
+                                      "before.external_pressure_power"),
+                      FE::recordField("after_external_pressure_power", FE::RecordFormat::ByType,
+                                      "after.external_pressure_power")})})}};
+    return layout;
+}
+
+/// R2.143: a maintenance work attempt, with its modeled-energy change per substage.
+[[nodiscard]] inline const FE::RecordLayout& levelSetMaintenanceWorkAttemptRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetMaintenanceWorkLedger",
+        .message = "work attempt",
+        .diagnostic = "level_set_maintenance_work_attempt",
+        .entries = {
+            FE::recordField("transaction_id"), FE::recordField("status"), FE::recordField("step"),
+            FE::recordField("attempt"), FE::recordField("time"), FE::recordField("dt"),
+            FE::recordField("declared_stage"), FE::recordFieldOr("extension_map_revision", std::uint64_t{0}),
+            FE::recordField("row_count"), FE::recordField("numerical_work"), FE::recordField("accepted_numerical_work"),
+            FE::recordPresence("modeled_energy_work_available", "modeled_energy_numerical_work"),
+            FE::recordFieldOr("modeled_energy_numerical_work", FE::Real{0.0}),
+            FE::recordFieldOr("accepted_modeled_energy_numerical_work", FE::Real{0.0}),
+            FE::recordLabel("accepted_account_publication", {{"accepted", "accepted_rows"}}, "zero_for_rejection",
+                            "status"),
+            FE::recordLiteral("physical_transport_excluded_from_numerical_maintenance", "true"),
+            FE::recordInstances(
+                {"transport", "limiting", "reinitialization", "geometry_reconciliation", "global_correction",
+                 "numerical_maintenance_total"},
+                {FE::recordField("{}_row_count", FE::RecordFormat::ByType, "{}.row_count"),
+                 FE::recordPresence("{}_modeled_energy_available", "{}.modeled_energy_change"),
+                 FE::recordFieldOr("{}_modeled_energy_change", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                   "{}.modeled_energy_change"),
+                 FE::recordFieldOr("accepted_{}_modeled_energy_change", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                   "{}.accepted_modeled_energy_change")}),
+            FE::recordLiteral("complete_time_discrete_energy_identity", "false")}};
+    return layout;
+}
+
+/// R2.135: the accepted-step maintenance energy account, with its substages, its three endpoints (each printed in
+/// full only when present) and its two endpoint residuals.
+[[nodiscard]] inline const FE::RecordLayout& levelSetMaintenanceAcceptedStepEnergyRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetMaintenanceWorkLedger",
+        .message = "accepted-step energy account",
+        .diagnostic = "level_set_maintenance_accepted_step_energy",
+        .entries = {
+            FE::recordField("step"), FE::recordField("attempt"), FE::recordField("time"), FE::recordField("dt"),
+            FE::recordField("transaction_count"), FE::recordField("row_count"),
+            FE::recordLiteral("physical_transport_excluded_from_numerical_maintenance", "true"),
+            FE::recordInstances(
+                {"transport", "limiting", "reinitialization", "geometry_reconciliation", "global_correction",
+                 "numerical_maintenance_total"},
+                {FE::recordField("{}_row_count", FE::RecordFormat::ByType, "{}.row_count"),
+                 FE::recordPresence("{}_modeled_energy_available", "{}.accepted_modeled_energy_change"),
+                 FE::recordFieldOr("accepted_{}_modeled_energy_change", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                   "{}.accepted_modeled_energy_change")}),
+            FE::recordInstances(
+                {"maintenance_start", "post_transport", "maintenance_end"},
+                {FE::recordPresence("{}_available", "{}.algebraic_state_revision"),
+                 FE::recordGroup(
+                     FE::recordPresent("{}.algebraic_state_revision"),
+                     {FE::recordField("{}_algebraic_state_revision", FE::RecordFormat::ByType,
+                                      "{}.algebraic_state_revision"),
+                      FE::recordField("{}_snapshot_set_revision", FE::RecordFormat::ByType, "{}.snapshot_set_revision"),
+                      FE::recordField("{}_mesh_topology_set_revision", FE::RecordFormat::ByType,
+                                      "{}.mesh_topology_set_revision"),
+                      FE::recordField("{}_cut_topology_set_revision", FE::RecordFormat::ByType,
+                                      "{}.cut_topology_set_revision"),
+                      FE::recordFieldOr("{}_extension_map_revision", std::uint64_t{0}, FE::RecordFormat::ByType,
+                                        "{}.extension_map_revision"),
+                      FE::recordPresence("{}_modeled_energy_available", "{}.modeled_stored_energy"),
+                      FE::recordPresence("{}_gravitational_potential_power_available",
+                                         "{}.gravitational_potential_power"),
+                      FE::recordPresence("{}_surface_wall_potential_power_available",
+                                         "{}.surface_wall_potential_power"),
+                      FE::recordPresence("{}_bulk_viscous_dissipation_available", "{}.bulk_viscous_dissipation_rate"),
+                      FE::recordPresence("{}_external_pressure_power_available", "{}.external_pressure_power"),
+                      FE::recordFieldOr("{}_kinetic_energy", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                        "{}.kinetic_energy"),
+                      FE::recordFieldOr("{}_gravitational_energy", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                        "{}.gravitational_energy"),
+                      FE::recordFieldOr("{}_gravitational_potential_power", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                        "{}.gravitational_potential_power"),
+                      FE::recordField("{}_liquid_gas_surface_energy", FE::RecordFormat::ByType,
+                                      "{}.liquid_gas_surface_energy"),
+                      FE::recordField("{}_solid_liquid_wall_energy", FE::RecordFormat::ByType,
+                                      "{}.solid_liquid_wall_energy"),
+                      FE::recordFieldOr("{}_surface_wall_potential_power", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                        "{}.surface_wall_potential_power"),
+                      FE::recordFieldOr("{}_volume_constraint_potential_power", FE::Real{0.0},
+                                        FE::RecordFormat::ByType, "{}.volume_constraint_potential_power"),
+                      FE::recordFieldOr("{}_bulk_viscous_dissipation_rate", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                        "{}.bulk_viscous_dissipation_rate"),
+                      FE::recordFieldOr("{}_external_pressure_power", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                        "{}.external_pressure_power"),
+                      FE::recordFieldOr("{}_modeled_stored_energy", FE::Real{0.0}, FE::RecordFormat::ByType,
+                                        "{}.modeled_stored_energy")})}),
+            FE::recordPresence("physical_transport_endpoint_residual_available",
+                               "physical_transport_endpoint_residual"),
+            FE::recordFieldOr("physical_transport_endpoint_residual", FE::Real{0.0}),
+            FE::recordPresence("numerical_maintenance_endpoint_residual_available",
+                               "numerical_maintenance_endpoint_residual"),
+            FE::recordFieldOr("numerical_maintenance_endpoint_residual", FE::Real{0.0}),
+            FE::recordLiteral("complete_time_discrete_energy_identity", "false")}};
+    return layout;
+}
+
+// ---------------------------------------------------------------------------
 // Two-fluid options (the two-fluid mode of IncompressibleNavierStokesVMSModule)
 // ---------------------------------------------------------------------------
 
