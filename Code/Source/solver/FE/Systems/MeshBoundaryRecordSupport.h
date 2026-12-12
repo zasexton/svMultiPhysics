@@ -21,17 +21,16 @@
  */
 
 #include "Core/Types.h"
+#include "Core/WordDigest.h"
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
 
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <vector>
 
 #if FE_HAS_MPI
@@ -43,53 +42,6 @@ namespace FE {
 namespace systems {
 namespace record_support {
 
-using MeshBoundaryConsensusTokens = std::vector<std::uint64_t>;
-
-[[nodiscard]] inline std::uint64_t
-generatedBoundaryTraceRealBits(Real value) noexcept
-{
-    static_assert(sizeof(Real) == sizeof(std::uint64_t));
-    return std::bit_cast<std::uint64_t>(value);
-}
-
-inline void appendMeshBoundaryToken(
-    MeshBoundaryConsensusTokens& tokens,
-    std::uint64_t value)
-{
-    tokens.push_back(value);
-}
-
-inline void appendMeshBoundaryString(
-    MeshBoundaryConsensusTokens& tokens,
-    std::string_view value)
-{
-    appendMeshBoundaryToken(
-        tokens, static_cast<std::uint64_t>(value.size()));
-    for (const unsigned char byte : value) {
-        appendMeshBoundaryToken(
-            tokens, static_cast<std::uint64_t>(byte));
-    }
-}
-
-template <typename T>
-void appendMeshBoundaryIntegral(
-    MeshBoundaryConsensusTokens& tokens,
-    T value)
-{
-    if constexpr (std::is_enum_v<T>) {
-        using Underlying = std::underlying_type_t<T>;
-        appendMeshBoundaryToken(
-            tokens,
-            static_cast<std::uint64_t>(
-                static_cast<std::make_unsigned_t<Underlying>>(value)));
-    } else {
-        using Unsigned = std::make_unsigned_t<T>;
-        appendMeshBoundaryToken(
-            tokens,
-            static_cast<std::uint64_t>(static_cast<Unsigned>(value)));
-    }
-}
-
 /**
  * @brief Append the canonical tokens of an operator-stage time level: its
  * record name, temporal order, step, attempt, times and dt, the count of its
@@ -99,7 +51,7 @@ void appendMeshBoundaryIntegral(
  * The rank-local stage geometry stamp is excluded.
  */
 void appendOperatorStageMeasurementMetadata(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const OperatorStageMeasurementMetadata& metadata);
 
 /**
@@ -111,7 +63,7 @@ void appendOperatorStageMeasurementMetadata(
  * coefficient or model callable, which has no cross-rank identity.
  */
 void appendMeshNormalDeclaration(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const MeshNormalBoundaryConstraintDeclaration& declaration,
     bool& contains_opaque_callable);
 
@@ -130,8 +82,8 @@ template <class Value, class Append>
     const Value& rhs,
     Append&& append)
 {
-    MeshBoundaryConsensusTokens lhs_tokens;
-    MeshBoundaryConsensusTokens rhs_tokens;
+    CanonicalWords lhs_tokens;
+    CanonicalWords rhs_tokens;
     bool lhs_contains_opaque_callable = false;
     bool rhs_contains_opaque_callable = false;
     append(lhs_tokens, lhs, lhs_contains_opaque_callable);
@@ -227,17 +179,17 @@ struct WordConsensusTexts {
  */
 void requireMeshBoundaryTokenConsensus(
     const CollectiveCommunicator& comm,
-    const MeshBoundaryConsensusTokens& local_tokens,
-    MeshBoundaryConsensusTokens& minimum_tokens,
-    MeshBoundaryConsensusTokens& maximum_tokens,
+    const CanonicalWords& local_tokens,
+    CanonicalWords& minimum_tokens,
+    CanonicalWords& maximum_tokens,
     const WordConsensusTexts& texts);
 
 /// requireMeshBoundaryTokenConsensus with wordConsensusTexts(@p phase).
 void requireMeshBoundaryTokenConsensus(
     const CollectiveCommunicator& comm,
-    const MeshBoundaryConsensusTokens& local_tokens,
-    MeshBoundaryConsensusTokens& minimum_tokens,
-    MeshBoundaryConsensusTokens& maximum_tokens,
+    const CanonicalWords& local_tokens,
+    CanonicalWords& minimum_tokens,
+    CanonicalWords& maximum_tokens,
     const char* phase);
 
 /**

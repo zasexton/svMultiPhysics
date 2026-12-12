@@ -531,7 +531,7 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
 
     const systems::CollectiveCommunicator context(MPI_COMM_WORLD);
     const auto agreed = [&](const Stage& local) {
-        systems::record_support::MeshBoundaryConsensusTokens tokens;
+        svmp::FE::CanonicalWords tokens;
         systems::record_support::appendOperatorStageMeasurementMetadata(tokens, local);
         auto minimum = tokens;
         auto maximum = tokens;
@@ -615,7 +615,7 @@ TEST(SystemCollectivesMPI, OperatorStageRecordWordsKeepTheirOrderAndForms)
     endpoint.temporal_order = -1;
     endpoint.state_revision = 0xffffffffffffffffull;
     const auto words = [](const Stage& level) {
-        systems::record_support::MeshBoundaryConsensusTokens tokens;
+        svmp::FE::CanonicalWords tokens;
         systems::record_support::appendOperatorStageMeasurementMetadata(tokens, level);
         return std::vector<std::uint64_t>(tokens.begin(), tokens.end());
     };
@@ -659,7 +659,7 @@ TEST(SystemCollectivesMPI, MeshBoundaryTokenConsensusTakesItsTextsAsData)
                                                        .maximum_phase = "test/max",
                                                        .count_differs = "test: counts differ",
                                                        .words_differ = "test: words differ"};
-    const auto consensus_message = [](const record_support::MeshBoundaryConsensusTokens& words, const auto& with) {
+    const auto consensus_message = [](const svmp::FE::CanonicalWords& words, const auto& with) {
         auto minimum = words;
         auto maximum = words;
         try {
@@ -670,11 +670,11 @@ TEST(SystemCollectivesMPI, MeshBoundaryTokenConsensusTakesItsTextsAsData)
         return std::string("agreed");
     };
     const bool last = worldRank() == worldSize() - 1;
-    const record_support::MeshBoundaryConsensusTokens same{1u, 2u};
-    const record_support::MeshBoundaryConsensusTokens longer =
-        last ? record_support::MeshBoundaryConsensusTokens{1u, 2u, 3u} : same;
-    const record_support::MeshBoundaryConsensusTokens other =
-        last ? record_support::MeshBoundaryConsensusTokens{1u, 3u} : same;
+    const svmp::FE::CanonicalWords same{1u, 2u};
+    const svmp::FE::CanonicalWords longer =
+        last ? svmp::FE::CanonicalWords{1u, 2u, 3u} : same;
+    const svmp::FE::CanonicalWords other =
+        last ? svmp::FE::CanonicalWords{1u, 3u} : same;
     EXPECT_EQ(consensus_message(same, texts), "agreed");
     EXPECT_EQ(consensus_message(same, "test/phase"), "agreed");
     EXPECT_EQ(consensus_message({}, texts), "agreed");

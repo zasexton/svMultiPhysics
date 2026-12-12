@@ -43,12 +43,11 @@
 namespace {
 
 namespace systems = svmp::FE::systems;
-namespace record_support = systems::record_support;
 namespace group_test = systems::accepted_group_test;
 using group_test::invalidArgument;
 using group_test::runtimeError;
 using group_test::thrownBy;
-using Words = record_support::MeshBoundaryConsensusTokens;
+using Words = svmp::FE::CanonicalWords;
 using Thrown = std::pair<std::string, std::string>;
 
 int worldRank()
@@ -135,13 +134,13 @@ TEST(AcceptedStageRecordsMPI, AgreedRecordWordsAgreeOnFailureThenOnWords)
     };
 
     const auto same_words = [](Words& words, bool&) {
-        record_support::appendMeshBoundaryToken(words, 11u);
-        record_support::appendMeshBoundaryToken(words, 12u);
+        svmp::FE::appendCanonicalWord(words, 11u);
+        svmp::FE::appendCanonicalWord(words, 12u);
     };
     EXPECT_EQ(agree(texts, same_words), (Thrown{"none", ""}));
 
     const auto fails_on_last_rank = [](Words& words, bool&) {
-        record_support::appendMeshBoundaryToken(words, 11u);
+        svmp::FE::appendCanonicalWord(words, 11u);
         if (lastRank()) {
             throw std::runtime_error("local failure");
         }
@@ -154,16 +153,16 @@ TEST(AcceptedStageRecordsMPI, AgreedRecordWordsAgreeOnFailureThenOnWords)
               lastRank() ? runtimeError("local failure") : runtimeError(texts.remote_failure));
 
     const auto opaque_on_last_rank = [](Words& words, bool& opaque) {
-        record_support::appendMeshBoundaryToken(words, 11u);
+        svmp::FE::appendCanonicalWord(words, 11u);
         opaque = lastRank();
     };
     EXPECT_EQ(agree(texts, opaque_on_last_rank),
               lastRank() ? invalidArgument(texts.opaque_words) : invalidArgument(texts.remote_failure));
 
     const auto longer_on_last_rank = [](Words& words, bool&) {
-        record_support::appendMeshBoundaryToken(words, 11u);
+        svmp::FE::appendCanonicalWord(words, 11u);
         if (lastRank()) {
-            record_support::appendMeshBoundaryToken(words, 12u);
+            svmp::FE::appendCanonicalWord(words, 12u);
         }
     };
     EXPECT_EQ(agree(texts, longer_on_last_rank), invalidArgument(texts.consensus.count_differs));
@@ -173,8 +172,8 @@ TEST(AcceptedStageRecordsMPI, AgreedRecordWordsAgreeOnFailureThenOnWords)
                                                         {texts.consensus.count_maximum_phase, 1}}));
 
     const auto differs_on_last_rank = [](Words& words, bool&) {
-        record_support::appendMeshBoundaryToken(words, 11u);
-        record_support::appendMeshBoundaryToken(words, lastRank() ? 13u : 12u);
+        svmp::FE::appendCanonicalWord(words, 11u);
+        svmp::FE::appendCanonicalWord(words, lastRank() ? 13u : 12u);
     };
     EXPECT_EQ(agree(texts, differs_on_last_rank), invalidArgument(texts.consensus.words_differ));
     reductions = tracedReductions([&] { static_cast<void>(agree(texts, differs_on_last_rank)); });
@@ -222,7 +221,7 @@ TEST(AcceptedStageRecordsMPI, OpaqueWordsAreRefusedOnSeveralRanks)
 {
     const auto& texts = group_test::kPreflightTexts;
     const auto opaque_words = [](Words& words, bool& opaque) {
-        record_support::appendMeshBoundaryToken(words, 11u);
+        svmp::FE::appendCanonicalWord(words, 11u);
         opaque = true;
     };
     EXPECT_EQ(thrownBy([&] {
@@ -414,7 +413,7 @@ TEST(AcceptedStageRecordsMPI, OneRankContextMakesNoCollectiveCall)
     };
 
     const auto opaque_words = [](Words& words, bool& opaque) {
-        record_support::appendMeshBoundaryToken(words, 11u);
+        svmp::FE::appendCanonicalWord(words, 11u);
         opaque = true;
     };
     EXPECT_EQ(tracedReductions([&] {

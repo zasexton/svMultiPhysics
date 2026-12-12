@@ -14,6 +14,7 @@
 #include "Constraints/NormalComponentConstraint.h"
 #include "Constraints/SmallCutAggregationConstraint.h"
 #include "Constraints/StrongDirichletConstraint.h"
+#include "Core/WordDigest.h"
 #include "Forms/FormIR.h"
 #include "Forms/FormKernels.h"
 #include "Forms/JIT/JITCacheKey.h"
@@ -29,7 +30,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <cxxabi.h>
 #include <exception>
 #include <iomanip>
@@ -77,14 +77,6 @@ constexpr std::uint64_t kOffset = forms::jit::kCacheKeyFNVOffset;
     return out;
 }
 
-[[nodiscard]] std::uint64_t realBits(Real value) noexcept
-{
-    std::uint64_t bits = 0u;
-    static_assert(sizeof(bits) == sizeof(value));
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
-}
-
 using TreeHashMemo = std::unordered_map<const forms::FormExprNode*, std::uint64_t>;
 
 /// Ordered structural hash: node type, the generic payload accessors and, for
@@ -100,7 +92,7 @@ using TreeHashMemo = std::unordered_map<const forms::FormExprNode*, std::uint64_
     forms::jit::mixCacheKey(h, static_cast<std::uint64_t>(node.type()));
     if (const auto value = node.constantValue(); value.has_value()) {
         forms::jit::mixCacheKey(h, 1u);
-        forms::jit::mixCacheKey(h, realBits(*value));
+        forms::jit::mixCacheKey(h, canonicalRealWord(*value));
     }
     if (const auto i = node.componentIndex0(); i.has_value()) {
         forms::jit::mixCacheKey(h, 2u);

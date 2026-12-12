@@ -25,144 +25,132 @@ namespace record_support {
 
 namespace {
 
-template <typename T, typename Append>
-void appendMeshBoundaryOptional(
-    MeshBoundaryConsensusTokens& tokens,
-    const std::optional<T>& value,
-    Append&& append)
-{
-    appendMeshBoundaryToken(tokens, value.has_value() ? 1u : 0u);
-    if (value.has_value()) {
-        append(tokens, *value);
-    }
-}
-
 void appendMeshBoundarySpaceSignature(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const forms::SpaceSignature* signature)
 {
-    appendMeshBoundaryToken(tokens, signature == nullptr ? 0u : 1u);
+    appendCanonicalWord(tokens, signature == nullptr ? 0u : 1u);
     if (signature == nullptr) {
         return;
     }
-    appendMeshBoundaryIntegral(tokens, signature->space_type);
-    appendMeshBoundaryIntegral(tokens, signature->field_type);
-    appendMeshBoundaryIntegral(tokens, signature->continuity);
-    appendMeshBoundaryIntegral(tokens, signature->value_dimension);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(tokens, signature->space_type);
+    appendCanonicalZeroExtended(tokens, signature->field_type);
+    appendCanonicalZeroExtended(tokens, signature->continuity);
+    appendCanonicalZeroExtended(tokens, signature->value_dimension);
+    appendCanonicalZeroExtended(
         tokens, signature->topological_dimension);
-    appendMeshBoundaryIntegral(tokens, signature->polynomial_order);
-    appendMeshBoundaryIntegral(tokens, signature->element_type);
+    appendCanonicalZeroExtended(tokens, signature->polynomial_order);
+    appendCanonicalZeroExtended(tokens, signature->element_type);
 }
 
 void appendMeshBoundaryExpression(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const forms::FormExprNode* node,
     bool& contains_opaque_callable)
 {
-    appendMeshBoundaryToken(tokens, node == nullptr ? 0u : 1u);
+    appendCanonicalWord(tokens, node == nullptr ? 0u : 1u);
     if (node == nullptr) {
         return;
     }
-    appendMeshBoundaryIntegral(tokens, node->type());
-    appendMeshBoundaryOptional(
+    appendCanonicalZeroExtended(tokens, node->type());
+    appendCanonicalOptional(
         tokens,
         node->constantValue(),
         [](auto& out, Real value) {
-            appendMeshBoundaryToken(
-                out, generatedBoundaryTraceRealBits(value));
+            appendCanonicalReal(
+                out, value);
         });
     const auto append_int = [](auto& out, int value) {
-        appendMeshBoundaryIntegral(out, value);
+        appendCanonicalZeroExtended(out, value);
     };
-    appendMeshBoundaryOptional(tokens, node->identityDim(), append_int);
-    appendMeshBoundaryOptional(tokens, node->boundaryMarker(), append_int);
-    appendMeshBoundaryOptional(tokens, node->interfaceMarker(), append_int);
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(tokens, node->identityDim(), append_int);
+    appendCanonicalOptional(tokens, node->boundaryMarker(), append_int);
+    appendCanonicalOptional(tokens, node->interfaceMarker(), append_int);
+    appendCanonicalOptional(
         tokens,
         node->cutVolumeSide(),
         [](auto& out, forms::CutVolumeSide value) {
-            appendMeshBoundaryIntegral(out, value);
+            appendCanonicalZeroExtended(out, value);
         });
-    appendMeshBoundaryOptional(tokens, node->componentIndex0(), append_int);
-    appendMeshBoundaryOptional(tokens, node->componentIndex1(), append_int);
-    appendMeshBoundaryOptional(tokens, node->tensorRows(), append_int);
-    appendMeshBoundaryOptional(tokens, node->tensorCols(), append_int);
-    appendMeshBoundaryOptional(tokens, node->indexRank(), append_int);
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(tokens, node->componentIndex0(), append_int);
+    appendCanonicalOptional(tokens, node->componentIndex1(), append_int);
+    appendCanonicalOptional(tokens, node->tensorRows(), append_int);
+    appendCanonicalOptional(tokens, node->tensorCols(), append_int);
+    appendCanonicalOptional(tokens, node->indexRank(), append_int);
+    appendCanonicalOptional(
         tokens,
         node->indexIds(),
         [](auto& out, const auto& values) {
             for (const auto value : values) {
-                appendMeshBoundaryIntegral(out, value);
+                appendCanonicalZeroExtended(out, value);
             }
         });
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens,
         node->indexExtents(),
         [](auto& out, const auto& values) {
             for (const auto value : values) {
-                appendMeshBoundaryIntegral(out, value);
+                appendCanonicalZeroExtended(out, value);
             }
         });
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens,
         node->indexNames(),
         [](auto& out, const auto& values) {
             for (const auto value : values) {
-                appendMeshBoundaryString(out, value);
+                appendCanonicalString(out, value);
             }
         });
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens,
         node->indexVariances(),
         [](auto& out, const auto& values) {
             for (const auto value : values) {
-                appendMeshBoundaryIntegral(out, value);
+                appendCanonicalZeroExtended(out, value);
             }
         });
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens, node->constitutiveOutputIndex(), append_int);
     appendMeshBoundarySpaceSignature(tokens, node->spaceSignature());
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens, node->timeDerivativeOrder(), append_int);
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens,
         node->fieldId(),
         [](auto& out, FieldId value) {
-            appendMeshBoundaryIntegral(out, value);
+            appendCanonicalZeroExtended(out, value);
         });
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens,
         node->symbolName(),
         [](auto& out, std::string_view value) {
-            appendMeshBoundaryString(out, value);
+            appendCanonicalString(out, value);
         });
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens,
         node->slotIndex(),
         [](auto& out, std::uint32_t value) {
-            appendMeshBoundaryIntegral(out, value);
+            appendCanonicalZeroExtended(out, value);
         });
-    appendMeshBoundaryOptional(tokens, node->historyIndex(), append_int);
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(tokens, node->historyIndex(), append_int);
+    appendCanonicalOptional(
         tokens,
         node->stateOffsetBytes(),
         [](auto& out, std::uint32_t value) {
-            appendMeshBoundaryIntegral(out, value);
+            appendCanonicalZeroExtended(out, value);
         });
-    appendMeshBoundaryOptional(tokens, node->eigenIndex(), append_int);
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(tokens, node->eigenIndex(), append_int);
+    appendCanonicalOptional(
         tokens,
         node->fromConfiguration(),
         [](auto& out, forms::GeometryConfiguration value) {
-            appendMeshBoundaryIntegral(out, value);
+            appendCanonicalZeroExtended(out, value);
         });
-    appendMeshBoundaryOptional(
+    appendCanonicalOptional(
         tokens,
         node->toConfiguration(),
         [](auto& out, forms::GeometryConfiguration value) {
-            appendMeshBoundaryIntegral(out, value);
+            appendCanonicalZeroExtended(out, value);
         });
 
     const std::array<bool, 7> opaque_payloads{
@@ -175,20 +163,20 @@ void appendMeshBoundaryExpression(
         node->constitutiveModel() != nullptr,
     };
     for (const bool present : opaque_payloads) {
-        appendMeshBoundaryToken(tokens, present ? 1u : 0u);
+        appendCanonicalWord(tokens, present ? 1u : 0u);
         contains_opaque_callable = contains_opaque_callable || present;
     }
     const auto* measure = node->exteriorBoundaryMeasure();
-    appendMeshBoundaryToken(tokens, measure == nullptr ? 0u : 1u);
+    appendCanonicalWord(tokens, measure == nullptr ? 0u : 1u);
     if (measure != nullptr) {
-        appendMeshBoundaryIntegral(tokens, measure->scope());
-        appendMeshBoundaryIntegral(
+        appendCanonicalZeroExtended(tokens, measure->scope());
+        appendCanonicalZeroExtended(
             tokens, measure->physicalBoundaryMarker());
-        appendMeshBoundaryIntegral(
+        appendCanonicalZeroExtended(
             tokens, measure->generatedActiveBoundaryMarker());
     }
     const auto children = node->childrenShared();
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, static_cast<std::uint64_t>(children.size()));
     for (const auto& child : children) {
         appendMeshBoundaryExpression(
@@ -199,83 +187,83 @@ void appendMeshBoundaryExpression(
 } // namespace
 
 void appendMeshNormalDeclaration(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const MeshNormalBoundaryConstraintDeclaration& declaration,
     bool& contains_opaque_callable)
 {
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, declaration.mesh_displacement_field);
-    appendMeshBoundaryIntegral(tokens, declaration.boundary_marker);
-    appendMeshBoundaryIntegral(tokens, declaration.quantity);
-    appendMeshBoundaryIntegral(tokens, declaration.target_kind);
+    appendCanonicalZeroExtended(tokens, declaration.boundary_marker);
+    appendCanonicalZeroExtended(tokens, declaration.quantity);
+    appendCanonicalZeroExtended(tokens, declaration.target_kind);
     appendMeshBoundaryExpression(
         tokens,
         declaration.target_expression.node(),
         contains_opaque_callable);
-    appendMeshBoundaryIntegral(tokens, declaration.enforcement_kind);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(tokens, declaration.enforcement_kind);
+    appendCanonicalZeroExtended(
         tokens, declaration.related_velocity_field);
-    appendMeshBoundaryString(tokens, declaration.owner_component);
-    appendMeshBoundaryToken(
+    appendCanonicalString(tokens, declaration.owner_component);
+    appendCanonicalWord(
         tokens, declaration.consumer_binding.has_value() ? 1u : 0u);
     if (!declaration.consumer_binding.has_value()) {
         return;
     }
     const auto& binding = *declaration.consumer_binding;
-    appendMeshBoundaryString(tokens, binding.operator_tag);
-    appendMeshBoundaryString(tokens, binding.mesh_descriptor_source);
-    appendMeshBoundaryToken(
+    appendCanonicalString(tokens, binding.operator_tag);
+    appendCanonicalString(tokens, binding.mesh_descriptor_source);
+    appendCanonicalWord(
         tokens, binding.related_field.has_value() ? 1u : 0u);
     if (binding.related_field.has_value()) {
-        appendMeshBoundaryIntegral(
+        appendCanonicalZeroExtended(
             tokens, binding.related_field->enforcement_kind);
-        appendMeshBoundaryString(
+        appendCanonicalString(
             tokens, binding.related_field->descriptor_source);
     }
 }
 
 void appendOperatorStageMeasurementMetadata(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const OperatorStageMeasurementMetadata& metadata)
 {
-    appendMeshBoundaryString(tokens, metadata.scheme_name);
-    appendMeshBoundaryIntegral(tokens, metadata.temporal_order);
-    appendMeshBoundaryToken(
+    appendCanonicalString(tokens, metadata.scheme_name);
+    appendCanonicalZeroExtended(tokens, metadata.temporal_order);
+    appendCanonicalWord(
         tokens, metadata.prospective_accepted_step);
-    appendMeshBoundaryToken(tokens, metadata.prospective_attempt);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(tokens, metadata.prospective_attempt);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(metadata.step_start_time));
-    appendMeshBoundaryToken(
+        metadata.step_start_time);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(metadata.step_end_time));
-    appendMeshBoundaryToken(
+        metadata.step_end_time);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(metadata.state_time));
-    appendMeshBoundaryToken(
+        metadata.state_time);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(metadata.rate_time));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(metadata.dt));
+        metadata.rate_time);
+    appendCanonicalReal(
+        tokens, metadata.dt);
     // The integrator's parameters as it issued them: their count (the
     // presence word), then each value in the integrator's record order.
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens,
         static_cast<std::uint64_t>(metadata.integrator_parameters.size()));
     for (const auto& parameter : metadata.integrator_parameters) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(parameter.second));
+        appendCanonicalReal(
+            tokens, parameter.second);
     }
     // expected_stage_geometry is a rank-local observation-vector stamp.  It
     // is validated against the live adapter but excluded from MPI consensus.
-    appendMeshBoundaryToken(tokens, metadata.state_revision);
-    appendMeshBoundaryToken(tokens, metadata.rate_revision);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(tokens, metadata.state_revision);
+    appendCanonicalWord(tokens, metadata.rate_revision);
+    appendCanonicalWord(
         tokens,
         static_cast<std::uint64_t>(
             metadata.derivative_fields.size()));
     for (const auto field : metadata.derivative_fields) {
-        appendMeshBoundaryIntegral(tokens, field);
+        appendCanonicalZeroExtended(tokens, field);
     }
 }
 
@@ -366,9 +354,9 @@ std::uint64_t boundaryFaceIncidenceFingerprint(
 
 void requireMeshBoundaryTokenConsensus(
     const CollectiveCommunicator& comm,
-    const MeshBoundaryConsensusTokens& local_tokens,
-    MeshBoundaryConsensusTokens& minimum_tokens,
-    MeshBoundaryConsensusTokens& maximum_tokens,
+    const CanonicalWords& local_tokens,
+    CanonicalWords& minimum_tokens,
+    CanonicalWords& maximum_tokens,
     const WordConsensusTexts& texts)
 {
 #if FE_HAS_MPI
@@ -499,9 +487,9 @@ void requireMeshBoundaryTokenConsensus(
 
 void requireMeshBoundaryTokenConsensus(
     const CollectiveCommunicator& comm,
-    const MeshBoundaryConsensusTokens& local_tokens,
-    MeshBoundaryConsensusTokens& minimum_tokens,
-    MeshBoundaryConsensusTokens& maximum_tokens,
+    const CanonicalWords& local_tokens,
+    CanonicalWords& minimum_tokens,
+    CanonicalWords& maximum_tokens,
     const char* phase)
 {
     requireMeshBoundaryTokenConsensus(

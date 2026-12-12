@@ -3978,7 +3978,7 @@ TEST(IncompressibleTwoFluidModule,
   ASSERT_NE(run.backend, nullptr);
   const auto words =
       [](const FE::systems::OperatorStageMeasurementMetadata& level) {
-        FE::systems::record_support::MeshBoundaryConsensusTokens tokens;
+        FE::CanonicalWords tokens;
         FE::systems::record_support::appendOperatorStageMeasurementMetadata(
             tokens, level);
         return tokens;

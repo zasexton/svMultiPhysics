@@ -1275,11 +1275,6 @@ void mixGeneratedBoundaryTraceString(
 }
 
 // Accepted-step record consensus (Systems/MeshBoundaryRecordSupport.h).
-using record_support::MeshBoundaryConsensusTokens;
-using record_support::generatedBoundaryTraceRealBits;
-using record_support::appendMeshBoundaryToken;
-using record_support::appendMeshBoundaryIntegral;
-using record_support::appendMeshBoundaryString;
 using record_support::appendOperatorStageMeasurementMetadata;
 using record_support::captureOperatorStageGeometry;
 using record_support::countOperatorBoundBoundaryDescriptors;
@@ -1381,19 +1376,19 @@ using record_support::appendMeshNormalDeclaration;
 }
 
 void appendMeshTangentialDeclaration(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const MeshTangentialBoundaryPolicyDeclaration& declaration)
 {
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, declaration.mesh_displacement_field);
-    appendMeshBoundaryIntegral(tokens, declaration.boundary_marker);
-    appendMeshBoundaryIntegral(tokens, declaration.policy);
-    appendMeshBoundaryString(tokens, declaration.owner_component);
-    appendMeshBoundaryToken(
+    appendCanonicalZeroExtended(tokens, declaration.boundary_marker);
+    appendCanonicalZeroExtended(tokens, declaration.policy);
+    appendCanonicalString(tokens, declaration.owner_component);
+    appendCanonicalWord(
         tokens, declaration.consumer_bound ? 1u : 0u);
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens, declaration.consumer_operator_tag);
-    appendMeshBoundaryString(tokens, declaration.consumer_source);
+    appendCanonicalString(tokens, declaration.consumer_source);
 }
 
 void mixGeneratedBoundaryNitscheTracePolicy(
@@ -1458,11 +1453,11 @@ void mixGeneratedBoundaryNitscheTracePolicy(
     // digest carries its coefficient in the word the route always had.
     mixGeneratedBoundaryTraceHash(
         digest,
-        generatedBoundaryTraceRealBits(
+        canonicalRealWord(
             policy.form_coefficient));
     mixGeneratedBoundaryTraceHash(
         digest,
-        generatedBoundaryTraceRealBits(policy.penalty_gamma));
+        canonicalRealWord(policy.penalty_gamma));
     mixGeneratedBoundaryTraceHash(
         digest,
         policy.scale_with_polynomial_order ? 1u : 0u);
@@ -1473,13 +1468,13 @@ void mixGeneratedBoundaryNitscheTracePolicy(
                 policy.penalty_polynomial_order)));
     mixGeneratedBoundaryTraceHash(
         digest,
-        generatedBoundaryTraceRealBits(
+        canonicalRealWord(
             policy.effective_penalty_multiplier));
     mixGeneratedBoundaryTraceHash(
         digest, policy.symmetric ? 1u : 0u);
     mixGeneratedBoundaryTraceHash(
         digest,
-        generatedBoundaryTraceRealBits(
+        canonicalRealWord(
             policy.minimum_symmetric_energy_ratio));
     mixGeneratedBoundaryTraceHash(
         digest,
@@ -1510,14 +1505,14 @@ void mixGeneratedBoundaryNitscheTracePolicy(
         policy.volume_interface_marker,
         policy.generated_active_boundary_marker,
         policy.bilinear_form,
-        generatedBoundaryTraceRealBits(policy.form_coefficient),
-        generatedBoundaryTraceRealBits(policy.penalty_gamma),
+        canonicalRealWord(policy.form_coefficient),
+        canonicalRealWord(policy.penalty_gamma),
         policy.scale_with_polynomial_order,
         policy.penalty_polynomial_order,
-        generatedBoundaryTraceRealBits(
+        canonicalRealWord(
             policy.effective_penalty_multiplier),
         policy.symmetric,
-        generatedBoundaryTraceRealBits(
+        canonicalRealWord(
             policy.minimum_symmetric_energy_ratio),
         policy.maximum_reduced_dimension,
         policy.source_formulation_record_index,
@@ -9888,7 +9883,7 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
         mesh_tangential_boundary_policy_history_.size();
     const auto collective = activeCollectiveCommunicator(*this);
 
-    const auto provenance_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+    const auto provenance_words = [&](CanonicalWords& local_tokens,
                                       bool& contains_opaque_callable) {
         FE_THROW_IF(
             !is_setup_ || !dof_handler_.isFinalized(),
@@ -9910,16 +9905,16 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
             "history must begin before either individual history is "
             "published");
 
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens, mesh_boundary_history_transaction_active_ ? 1u : 0u);
-        appendMeshBoundaryToken(local_tokens, accepted_step);
-        appendMeshBoundaryToken(
-            local_tokens, generatedBoundaryTraceRealBits(accepted_time));
-        appendMeshBoundaryToken(
-            local_tokens, generatedBoundaryTraceRealBits(dt));
-        appendMeshBoundaryToken(local_tokens, state_revision);
+        appendCanonicalWord(local_tokens, accepted_step);
+        appendCanonicalReal(
+            local_tokens, accepted_time);
+        appendCanonicalReal(
+            local_tokens, dt);
+        appendCanonicalWord(local_tokens, state_revision);
 
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(
                 mesh_normal_boundary_constraints_.size()));
@@ -9930,7 +9925,7 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
                 declaration,
                 contains_opaque_callable);
         }
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(
                 mesh_tangential_boundary_policies_.size()));
@@ -9939,7 +9934,7 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
             appendMeshTangentialDeclaration(local_tokens, declaration);
         }
 
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(normal_history_size));
         if (normal_history_size != 0u) {
@@ -9955,15 +9950,15 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
                 const auto& record =
                     mesh_normal_boundary_constraint_history_[
                         group_begin + index];
-                appendMeshBoundaryToken(
+                appendCanonicalWord(
                     local_tokens, record.accepted_step);
-                appendMeshBoundaryToken(
+                appendCanonicalReal(
                     local_tokens,
-                    generatedBoundaryTraceRealBits(record.accepted_time));
-                appendMeshBoundaryToken(
+                    record.accepted_time);
+                appendCanonicalReal(
                     local_tokens,
-                    generatedBoundaryTraceRealBits(record.dt));
-                appendMeshBoundaryToken(
+                    record.dt);
+                appendCanonicalWord(
                     local_tokens, record.state_revision);
                 appendMeshNormalDeclaration(
                     local_tokens,
@@ -9971,7 +9966,7 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
                     contains_opaque_callable);
             }
         }
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(tangential_history_size));
         if (tangential_history_size != 0u) {
@@ -9987,28 +9982,28 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
                 const auto& record =
                     mesh_tangential_boundary_policy_history_[
                         group_begin + index];
-                appendMeshBoundaryToken(
+                appendCanonicalWord(
                     local_tokens, record.accepted_step);
-                appendMeshBoundaryToken(
+                appendCanonicalReal(
                     local_tokens,
-                    generatedBoundaryTraceRealBits(record.accepted_time));
-                appendMeshBoundaryToken(
+                    record.accepted_time);
+                appendCanonicalReal(
                     local_tokens,
-                    generatedBoundaryTraceRealBits(record.dt));
-                appendMeshBoundaryToken(
+                    record.dt);
+                appendCanonicalWord(
                     local_tokens, record.state_revision);
-                appendMeshBoundaryIntegral(
+                appendCanonicalZeroExtended(
                     local_tokens, record.mesh_displacement_field);
-                appendMeshBoundaryIntegral(
+                appendCanonicalZeroExtended(
                     local_tokens, record.boundary_marker);
-                appendMeshBoundaryIntegral(local_tokens, record.policy);
-                appendMeshBoundaryString(
+                appendCanonicalZeroExtended(local_tokens, record.policy);
+                appendCanonicalString(
                     local_tokens, record.owner_component);
-                appendMeshBoundaryToken(
+                appendCanonicalWord(
                     local_tokens, record.consumer_bound ? 1u : 0u);
-                appendMeshBoundaryString(
+                appendCanonicalString(
                     local_tokens, record.consumer_operator_tag);
-                appendMeshBoundaryString(
+                appendCanonicalString(
                     local_tokens, record.consumer_source);
             }
         }
@@ -13695,9 +13690,9 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
                         .generated_active_boundary_marker ||
                 record->certificate.bilinear_form !=
                     record->policy.bilinear_form ||
-                generatedBoundaryTraceRealBits(
+                canonicalRealWord(
                     record->certificate.form_coefficient) !=
-                    generatedBoundaryTraceRealBits(
+                    canonicalRealWord(
                         record->policy.form_coefficient) ||
                 record->certificate.aggregation_content_digest !=
                     record->aggregation_report
@@ -13732,9 +13727,9 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
                     record->certificate
                         .global_conservative_upper_bound,
                     record->effective_penalty_multiplier);
-            if (generatedBoundaryTraceRealBits(
+            if (canonicalRealWord(
                     record->trace_to_penalty_ratio) !=
-                generatedBoundaryTraceRealBits(
+                canonicalRealWord(
                     recomputed_trace_to_penalty_ratio)) {
                 throw std::runtime_error(
                     "FESystem: generated-boundary Nitsche cached trace "
@@ -13767,9 +13762,9 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
                     record->certificate.source_value_revision ||
                 record->polynomial_order !=
                     record->policy.penalty_polynomial_order ||
-                generatedBoundaryTraceRealBits(
+                canonicalRealWord(
                     record->effective_penalty_multiplier) !=
-                    generatedBoundaryTraceRealBits(
+                    canonicalRealWord(
                         record->policy
                             .effective_penalty_multiplier) ||
                 !(record->effective_penalty_multiplier >
@@ -13799,10 +13794,10 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
                   !record
                        ->symmetric_energy_ratio_lower_bound
                        .has_value() ||
-                  generatedBoundaryTraceRealBits(
+                  canonicalRealWord(
                       *record
                            ->symmetric_energy_ratio_lower_bound) !=
-                      generatedBoundaryTraceRealBits(
+                      canonicalRealWord(
                           record->policy
                               .minimum_symmetric_energy_ratio))) ||
                 (!record->policy.symmetric &&
@@ -13819,10 +13814,10 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
             }
         }
         for (const auto* record : records) {
-            if (generatedBoundaryTraceRealBits(
+            if (canonicalRealWord(
                     record
                         ->grouped_symmetric_trace_to_penalty_ratio) !=
-                generatedBoundaryTraceRealBits(
+                canonicalRealWord(
                     recomputed_symmetric_group_ratio)) {
                 throw std::runtime_error(
                     "FESystem: generated-boundary Nitsche cached "
@@ -13853,15 +13848,15 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
                     .aggregation_content_digest);
             mixGeneratedBoundaryTraceHash(
                 local_digest,
-                generatedBoundaryTraceRealBits(
+                canonicalRealWord(
                     record->effective_penalty_multiplier));
             mixGeneratedBoundaryTraceHash(
                 local_digest,
-                generatedBoundaryTraceRealBits(
+                canonicalRealWord(
                     record->trace_to_penalty_ratio));
             mixGeneratedBoundaryTraceHash(
                 local_digest,
-                generatedBoundaryTraceRealBits(
+                canonicalRealWord(
                     record
                         ->grouped_symmetric_trace_to_penalty_ratio));
             mixGeneratedBoundaryTraceHash(
@@ -13876,7 +13871,7 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
                     .has_value()) {
                 mixGeneratedBoundaryTraceHash(
                     local_digest,
-                    generatedBoundaryTraceRealBits(
+                    canonicalRealWord(
                         *record
                              ->symmetric_energy_ratio_lower_bound));
             }

@@ -144,21 +144,21 @@ struct GroupFamily {
     /// recordWords appends the value's bits with the lowest bit flipped.
     bool flips_value_word{false};
 
-    bool declarationWords(record_support::MeshBoundaryConsensusTokens& words,
+    bool declarationWords(CanonicalWords& words,
                           const GroupDeclaration& declaration) const
     {
-        record_support::appendMeshBoundaryIntegral(words, declaration.key);
+        appendCanonicalZeroExtended(words, declaration.key);
         return declaration.opaque;
     }
-    bool recordWords(record_support::MeshBoundaryConsensusTokens& words,
+    bool recordWords(CanonicalWords& words,
                      const GroupRecord& record) const
     {
-        record_support::appendMeshBoundaryIntegral(words, record.key);
+        appendCanonicalZeroExtended(words, record.key);
         const auto value_word = std::bit_cast<std::uint64_t>(record.value);
-        record_support::appendMeshBoundaryToken(
+        appendCanonicalWord(
             words, flips_value_word ? value_word ^ 1u : value_word);
         if (appends_extra_word) {
-            record_support::appendMeshBoundaryToken(words, 0u);
+            appendCanonicalWord(words, 0u);
         }
         return false;
     }

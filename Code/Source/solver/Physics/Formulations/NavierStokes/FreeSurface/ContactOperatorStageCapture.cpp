@@ -547,20 +547,17 @@ void requireDynamicContactOperatorStageObservationConsensus(
     const auto [minimum, maximum] = collectiveMinMaxUint64(word, comm);
     exact_metadata_agrees = minimum == maximum && exact_metadata_agrees;
   };
-  const auto real_word = [](svmp::FE::Real value) {
-    return std::bit_cast<std::uint64_t>(value);
-  };
   const auto& level = observation.time_level;
   compare_word(level.prospective_accepted_step);
   compare_word(level.prospective_attempt);
-  compare_word(real_word(level.step_start_time));
-  compare_word(real_word(level.step_end_time));
-  compare_word(real_word(level.state_time));
-  compare_word(real_word(level.rate_time));
+  compare_word(canonicalRealWord(level.step_start_time));
+  compare_word(canonicalRealWord(level.step_end_time));
+  compare_word(canonicalRealWord(level.state_time));
+  compare_word(canonicalRealWord(level.rate_time));
   // Every rank holds the same number of parameters: the capture validated
   // them in a coordinated phase before this consensus.
   for (const auto& [name, value] : level.integrator_parameters) {
-    compare_word(real_word(value));
+    compare_word(canonicalRealWord(value));
   }
   compare_word(static_cast<std::uint64_t>(
       observation.operator_stage_state.full_state_size));
@@ -600,7 +597,7 @@ void requireDynamicContactOperatorStageObservationConsensus(
       const auto count =
           std::min(chunk_capacity, field.values.size() - offset);
       for (std::size_t index = 0u; index < count; ++index) {
-        local_bits[index] = real_word(field.values[offset + index]);
+        local_bits[index] = canonicalRealWord(field.values[offset + index]);
       }
 #if FE_HAS_MPI
       if (comm.isParallel()) {

@@ -23,6 +23,7 @@
 
 #include "Core/Types.h"
 #include "Core/FEException.h"
+#include "Core/WordDigest.h"
 #include "Math/Vector.h"
 #include <algorithm>
 #include <cmath>
@@ -215,13 +216,6 @@ inline std::string QuadratureRule::build_cache_identity() const {
 }
 
 inline QuadraturePointFingerprint QuadratureRule::build_point_fingerprint() const noexcept {
-    auto real_bits = [](Real value) noexcept {
-        static_assert(sizeof(Real) <= sizeof(std::uint64_t),
-                      "Quadrature point fingerprints assume Real fits in 64 bits");
-        std::uint64_t bits = 0;
-        std::memcpy(&bits, &value, sizeof(Real));
-        return bits;
-    };
     auto mix_hash = [](std::uint64_t& seed, std::uint64_t value) noexcept {
         seed ^= value + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u);
     };
@@ -238,7 +232,7 @@ inline QuadraturePointFingerprint QuadratureRule::build_point_fingerprint() cons
     mix_hash(fingerprint.points_hash_b, static_cast<std::uint64_t>(fingerprint.dimension));
     for (const auto& point : points_) {
         for (std::size_t component = 0; component < 3u; ++component) {
-            const std::uint64_t bits = real_bits(point[component]);
+            const std::uint64_t bits = canonicalRealWord(point[component]);
             mix_hash(fingerprint.points_hash_a, bits);
             mix_hash(fingerprint.points_hash_b, bits ^ (0xbf58476d1ce4e5b9ULL + component));
         }

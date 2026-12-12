@@ -40,21 +40,21 @@ using namespace record_support;
 namespace {
 
 void appendFittedALENormalMeasurementDeclaration(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const FittedALENormalMeasurementDeclaration& declaration,
     bool& contains_opaque_callable)
 {
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, declaration.key.mesh_displacement_field);
-    appendMeshBoundaryIntegral(tokens, declaration.key.boundary_marker);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(tokens, declaration.key.boundary_marker);
+    appendCanonicalZeroExtended(
         tokens, declaration.related_velocity_field);
     appendMeshNormalDeclaration(
         tokens,
         declaration.normal_constraint,
         contains_opaque_callable);
-    appendMeshBoundaryIntegral(tokens, declaration.tangential_policy);
-    appendMeshBoundaryToken(
+    appendCanonicalZeroExtended(tokens, declaration.tangential_policy);
+    appendCanonicalWord(
         tokens,
         declaration.prescribed_tangential_mesh_velocity.has_value()
             ? 1u
@@ -62,62 +62,61 @@ void appendFittedALENormalMeasurementDeclaration(
     if (declaration.prescribed_tangential_mesh_velocity.has_value()) {
         for (const auto value :
              *declaration.prescribed_tangential_mesh_velocity) {
-            appendMeshBoundaryToken(
-                tokens, generatedBoundaryTraceRealBits(value));
+            appendCanonicalReal(
+                tokens, value);
         }
     }
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens, declaration.mesh_normal_integral_functional);
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens, declaration.related_normal_integral_functional);
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens, declaration.normal_gap_squared_integral_functional);
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens, declaration.mesh_velocity_squared_integral_functional);
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens, declaration.mesh_normal_squared_integral_functional);
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens, declaration.mesh_tangential_squared_integral_functional);
-    appendMeshBoundaryString(
+    appendCanonicalString(
         tokens,
         declaration.tangential_target_gap_squared_integral_functional);
 }
 
 void appendFittedALENormalOperatorStageRawValue(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const FittedALENormalOperatorStageRawValue& raw)
 {
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, raw.key.mesh_displacement_field);
-    appendMeshBoundaryIntegral(tokens, raw.key.boundary_marker);
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.A));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.Wn));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.Un));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.gap_sq));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.mesh_rate_sq));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.mesh_normal_sq));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(raw.mesh_tangential_sq));
-    appendMeshBoundaryToken(
+    appendCanonicalZeroExtended(tokens, raw.key.boundary_marker);
+    appendCanonicalReal(
+        tokens, raw.A);
+    appendCanonicalReal(
+        tokens, raw.Wn);
+    appendCanonicalReal(
+        tokens, raw.Un);
+    appendCanonicalReal(
+        tokens, raw.gap_sq);
+    appendCanonicalReal(
+        tokens, raw.mesh_rate_sq);
+    appendCanonicalReal(
+        tokens, raw.mesh_normal_sq);
+    appendCanonicalReal(
+        tokens, raw.mesh_tangential_sq);
+    appendCanonicalWord(
         tokens, raw.tangential_target_gap_sq.has_value() ? 1u : 0u);
     if (raw.tangential_target_gap_sq.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *raw.tangential_target_gap_sq));
+            *raw.tangential_target_gap_sq);
     }
     // Both geometry stamps are rank-local provenance and must never
     // participate in a cross-rank equality claim.
 }
 
 void appendFittedALENormalOperatorStageRecord(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const FittedALENormalOperatorStageHistoryRecord& record,
     bool& contains_opaque_callable)
 {
@@ -159,7 +158,7 @@ struct MeasurementGroupFamily {
     const FESystem& system;
 
     [[nodiscard]] bool declarationWords(
-        MeshBoundaryConsensusTokens& words,
+        CanonicalWords& words,
         const FittedALENormalMeasurementDeclaration& declaration) const
     {
         bool contains_opaque_callable = false;
@@ -168,7 +167,7 @@ struct MeasurementGroupFamily {
         return contains_opaque_callable;
     }
     [[nodiscard]] bool recordWords(
-        MeshBoundaryConsensusTokens& words,
+        CanonicalWords& words,
         const FittedALENormalOperatorStageHistoryRecord& record) const
     {
         bool contains_opaque_callable = false;
@@ -607,7 +606,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
     OperatorStageMeasurementMetadata metadata)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    const auto stage_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+    const auto stage_words = [&](CanonicalWords& local_tokens,
                                  bool& contains_opaque_callable) {
         std::sort(
             metadata.derivative_fields.begin(),
@@ -821,11 +820,11 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                 "observation");
         }
 
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(
                 fitted_ale_normal_measurement_declarations_.size()));
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             records_.declarationsFrozen() ? 1u : 0u);
         for (const auto& declaration :
@@ -836,7 +835,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                 contains_opaque_callable);
         }
         appendOperatorStageMeasurementMetadata(local_tokens, metadata);
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(
                 fitted_ale_normal_measurement_history_.size()));

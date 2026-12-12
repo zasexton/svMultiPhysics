@@ -5,6 +5,7 @@
 #include "Systems/detail/PlanarMaterialProducerEpoch.h"
 
 #include "Assembly/Assembler.h"
+#include "Core/WordDigest.h"
 #include "Interfaces/detail/PlanarMaterialCutBuilder.h"
 
 #include <algorithm>
@@ -72,8 +73,7 @@ void checkCoefficients(std::span<const Real> field, const CollectiveCommunicator
     std::array<std::uint64_t, 4096> bits;
     while (!field.empty()) {
         const auto count = std::min(field.size(), bits.size());
-        std::ranges::transform(field.first(count), bits.begin(),
-                       [](Real x) { return std::bit_cast<std::uint64_t>(x); });
+        std::ranges::transform(field.first(count), bits.begin(), canonicalRealWord);
         if (!collectiveCanonicalWordsAgree(std::span(bits).first(count), comm, "receiving material field"))
             throw std::invalid_argument("replicated material vertex coefficients differ between ranks");
         field = field.subspan(count);

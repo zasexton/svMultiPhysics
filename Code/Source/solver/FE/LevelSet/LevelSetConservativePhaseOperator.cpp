@@ -1,6 +1,7 @@
 #include "LevelSet/LevelSetConservativePhaseOperator.h"
 
 #include "Basis/BasisFunction.h"
+#include "Core/WordDigest.h"
 #include "Geometry/MappingFactory.h"
 #include "Quadrature/QuadratureFactory.h"
 #include "Spaces/FunctionSpace.h"
@@ -1265,9 +1266,6 @@ void mixPhaseFluxEdgeLedger(
     const LevelSetP1PhaseSplitStageProvenance& provenance,
     std::string& diagnostic)
 {
-    const auto real_bits = [](Real value) {
-        return std::bit_cast<std::uint64_t>(value);
-    };
     const std::array<std::pair<std::string_view, std::uint64_t>, 39> words{{
         {"scheme", static_cast<std::uint64_t>(provenance.scheme)},
         {"transport mesh policy",
@@ -1276,11 +1274,11 @@ void mixPhaseFluxEdgeLedger(
          static_cast<std::uint64_t>(provenance.temporal_order)},
         {"prospective step", provenance.prospective_step},
         {"attempt", provenance.attempt},
-        {"step start time", real_bits(provenance.step_start_time)},
-        {"step end time", real_bits(provenance.step_end_time)},
-        {"q input time", real_bits(provenance.q_input_time)},
-        {"velocity state time", real_bits(provenance.stage_state_time)},
-        {"time step", real_bits(provenance.time_step)},
+        {"step start time", canonicalRealWord(provenance.step_start_time)},
+        {"step end time", canonicalRealWord(provenance.step_end_time)},
+        {"q input time", canonicalRealWord(provenance.q_input_time)},
+        {"velocity state time", canonicalRealWord(provenance.stage_state_time)},
+        {"time step", canonicalRealWord(provenance.time_step)},
         {"operator state revision", provenance.operator_state_revision},
         {"previous q revision", provenance.previous_q_revision},
         {"nodal velocity revision", provenance.nodal_advection_revision},
@@ -1311,11 +1309,11 @@ void mixPhaseFluxEdgeLedger(
         {"operator graph content revision",
          provenance.operator_graph_identity.content_revision},
         {"invariant tolerance",
-         real_bits(provenance.stage_options.invariant_tolerance)},
+         canonicalRealWord(provenance.stage_options.invariant_tolerance)},
         {"component activity tolerance",
-         real_bits(provenance.stage_options.component_activity_tolerance)},
+         canonicalRealWord(provenance.stage_options.component_activity_tolerance)},
         {"maximum Courant option",
-         real_bits(provenance.stage_options.maximum_courant)},
+         canonicalRealWord(provenance.stage_options.maximum_courant)},
         {"Courant-limit enforcement",
          provenance.stage_options.enforce_courant_limit ? 1u : 0u},
         {"constant-preservation requirement",

@@ -38,161 +38,157 @@ using namespace svmp::FE::systems::record_support;
 namespace {
 
 void appendTwoFluidDiagnosticParameters(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const IncompressibleTwoFluidDiagnosticParameters& parameters)
 {
-    appendMeshBoundaryIntegral(tokens, parameters.dimension);
-    appendMeshBoundaryIntegral(tokens, parameters.interface_marker);
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(parameters.negative_density));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(parameters.positive_density));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(parameters.negative_viscosity));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(parameters.positive_viscosity));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(parameters.nitsche_gamma));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(parameters.surface_tension));
-    appendMeshBoundaryToken(
+    appendCanonicalZeroExtended(tokens, parameters.dimension);
+    appendCanonicalZeroExtended(tokens, parameters.interface_marker);
+    appendCanonicalReal(
+        tokens, parameters.negative_density);
+    appendCanonicalReal(
+        tokens, parameters.positive_density);
+    appendCanonicalReal(
+        tokens, parameters.negative_viscosity);
+    appendCanonicalReal(
+        tokens, parameters.positive_viscosity);
+    appendCanonicalReal(
+        tokens, parameters.nitsche_gamma);
+    appendCanonicalReal(
+        tokens, parameters.surface_tension);
+    appendCanonicalWord(
         tokens, parameters.include_transient_penalty ? 1u : 0u);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, parameters.prescribed_pressure_jump.has_value() ? 1u : 0u);
     if (parameters.prescribed_pressure_jump.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *parameters.prescribed_pressure_jump));
+            *parameters.prescribed_pressure_jump);
     }
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens,
         parameters.prescribed_viscous_traction_jump.has_value() ? 1u : 0u);
     if (parameters.prescribed_viscous_traction_jump.has_value()) {
         for (const auto value :
              *parameters.prescribed_viscous_traction_jump) {
-            appendMeshBoundaryToken(
-                tokens, generatedBoundaryTraceRealBits(value));
+            appendCanonicalReal(
+                tokens, value);
         }
     }
     for (const auto value : parameters.body_force) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
 }
 
 void appendTwoFluidDiagnosticDeclaration(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStageDiagnosticDeclaration& declaration)
 {
-    appendMeshBoundaryIntegral(tokens, declaration.interface_marker);
-    appendMeshBoundaryIntegral(tokens, declaration.level_set_field);
-    appendMeshBoundaryIntegral(tokens, declaration.negative_velocity_field);
-    appendMeshBoundaryIntegral(tokens, declaration.negative_pressure_field);
-    appendMeshBoundaryIntegral(tokens, declaration.positive_velocity_field);
-    appendMeshBoundaryIntegral(tokens, declaration.positive_pressure_field);
-    appendMeshBoundaryString(tokens, declaration.operator_tag);
-    appendMeshBoundaryString(tokens, declaration.geometry_domain_id);
-    appendMeshBoundaryToken(
+    appendCanonicalZeroExtended(tokens, declaration.interface_marker);
+    appendCanonicalZeroExtended(tokens, declaration.level_set_field);
+    appendCanonicalZeroExtended(tokens, declaration.negative_velocity_field);
+    appendCanonicalZeroExtended(tokens, declaration.negative_pressure_field);
+    appendCanonicalZeroExtended(tokens, declaration.positive_velocity_field);
+    appendCanonicalZeroExtended(tokens, declaration.positive_pressure_field);
+    appendCanonicalString(tokens, declaration.operator_tag);
+    appendCanonicalString(tokens, declaration.geometry_domain_id);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(declaration.level_set_isovalue));
-    appendMeshBoundaryToken(
+        declaration.level_set_isovalue);
+    appendCanonicalWord(
         tokens,
         declaration.require_conservative_phase_momentum_reconciliation
             ? 1u
             : 0u);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, declaration.require_accepted_stage_numerics ? 1u : 0u);
-    appendMeshBoundaryToken(
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(
-            declaration.pressure_stabilization_coefficient));
+        declaration.pressure_stabilization_coefficient);
     appendTwoFluidDiagnosticParameters(tokens, declaration.parameters);
-    appendMeshBoundaryString(tokens, declaration.owner_component);
+    appendCanonicalString(tokens, declaration.owner_component);
 }
 
 void appendTwoFluidGeometryRevision(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const interfaces::LevelSetGeometryRevision& revision)
 {
-    appendMeshBoundaryString(tokens, revision.source_id);
-    appendMeshBoundaryString(tokens, revision.domain_id);
-    appendMeshBoundaryIntegral(tokens, revision.interface_marker);
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(revision.isovalue));
-    appendMeshBoundaryToken(tokens, revision.source_layout_revision);
-    appendMeshBoundaryToken(tokens, revision.source_value_revision);
-    appendMeshBoundaryToken(tokens, revision.mesh_geometry_revision);
-    appendMeshBoundaryToken(tokens, revision.mesh_topology_revision);
-    appendMeshBoundaryToken(tokens, revision.ownership_revision);
-    appendMeshBoundaryToken(tokens, revision.numbering_revision);
-    appendMeshBoundaryToken(tokens, revision.quadrature_policy_key);
-    appendMeshBoundaryToken(tokens, revision.snapshot_revision_key);
+    appendCanonicalString(tokens, revision.source_id);
+    appendCanonicalString(tokens, revision.domain_id);
+    appendCanonicalZeroExtended(tokens, revision.interface_marker);
+    appendCanonicalReal(
+        tokens, revision.isovalue);
+    appendCanonicalWord(tokens, revision.source_layout_revision);
+    appendCanonicalWord(tokens, revision.source_value_revision);
+    appendCanonicalWord(tokens, revision.mesh_geometry_revision);
+    appendCanonicalWord(tokens, revision.mesh_topology_revision);
+    appendCanonicalWord(tokens, revision.ownership_revision);
+    appendCanonicalWord(tokens, revision.numbering_revision);
+    appendCanonicalWord(tokens, revision.quadrature_policy_key);
+    appendCanonicalWord(tokens, revision.snapshot_revision_key);
 }
 
 void appendTwoFluidPhaseDiagnosticState(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const IncompressibleTwoFluidPhaseDiagnosticState& state)
 {
-    appendMeshBoundaryIntegral(tokens, state.side);
-    appendMeshBoundaryToken(
+    appendCanonicalZeroExtended(tokens, state.side);
+    appendCanonicalWord(
         tokens, static_cast<std::uint64_t>(state.quadrature_point_count));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(state.density));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(state.volume));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(state.mass));
+    appendCanonicalReal(
+        tokens, state.density);
+    appendCanonicalReal(
+        tokens, state.volume);
+    appendCanonicalReal(
+        tokens, state.mass);
     for (const auto value : state.momentum) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
     for (const auto value : state.mean_velocity) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
-    appendMeshBoundaryToken(
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(state.maximum_quadrature_speed));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(state.kinetic_energy));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(state.pressure_integral));
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(state.mean_pressure));
-    appendMeshBoundaryToken(
+        state.maximum_quadrature_speed);
+    appendCanonicalReal(
+        tokens, state.kinetic_energy);
+    appendCanonicalReal(
+        tokens, state.pressure_integral);
+    appendCanonicalReal(
+        tokens, state.mean_pressure);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(state.pressure_squared_integral));
+        state.pressure_squared_integral);
     for (const auto& vector :
          {state.pressure_gradient_integral,
           state.body_force_density_integral,
           state.hydrostatic_residual_integral}) {
         for (const auto value : vector) {
-            appendMeshBoundaryToken(
-                tokens, generatedBoundaryTraceRealBits(value));
+            appendCanonicalReal(
+                tokens, value);
         }
     }
-    appendMeshBoundaryToken(
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(
-            state.hydrostatic_residual_squared));
+        state.hydrostatic_residual_squared);
 }
 
 void appendTwoFluidDiagnosticState(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const IncompressibleTwoFluidDiagnosticState& state)
 {
-    appendMeshBoundaryToken(tokens, state.snapshot_revision_key);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(tokens, state.snapshot_revision_key);
+    appendCanonicalWord(
         tokens,
         state.transient_penalty_effective_dt.has_value() ? 1u : 0u);
     if (state.transient_penalty_effective_dt.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *state.transient_penalty_effective_dt));
+            *state.transient_penalty_effective_dt);
     }
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens,
         static_cast<std::uint64_t>(state.interface_quadrature_point_count));
     const std::array<Real, 21> scalars{
@@ -218,8 +214,8 @@ void appendTwoFluidDiagnosticState(
         state.negative_phase.volume,
         state.positive_phase.volume};
     for (const auto value : scalars) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
     for (const auto& vector : {state.interface_normal_integral,
                                state.negative_traction_integral,
@@ -229,48 +225,45 @@ void appendTwoFluidDiagnosticState(
                                state.positive_viscous_traction_integral,
                                state.viscous_traction_jump_integral}) {
         for (const auto value : vector) {
-            appendMeshBoundaryToken(
-                tokens, generatedBoundaryTraceRealBits(value));
+            appendCanonicalReal(
+                tokens, value);
         }
     }
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens,
         state.prescribed_stress_jump_residual_squared.has_value() ? 1u : 0u);
     if (state.prescribed_stress_jump_residual_squared.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *state.prescribed_stress_jump_residual_squared));
+            *state.prescribed_stress_jump_residual_squared);
     }
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens,
         state.prescribed_pressure_jump_error_squared.has_value() ? 1u : 0u);
     if (state.prescribed_pressure_jump_error_squared.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *state.prescribed_pressure_jump_error_squared));
+            *state.prescribed_pressure_jump_error_squared);
     }
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens,
         state.prescribed_viscous_traction_jump_error_squared.has_value()
             ? 1u
             : 0u);
     if (state.prescribed_viscous_traction_jump_error_squared.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *state.prescribed_viscous_traction_jump_error_squared));
+            *state.prescribed_viscous_traction_jump_error_squared);
     }
     appendTwoFluidPhaseDiagnosticState(tokens, state.negative_phase);
     appendTwoFluidPhaseDiagnosticState(tokens, state.positive_phase);
 }
 
 void appendTwoFluidPhaseMomentumReconciliation(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const IncompressibleTwoFluidPhaseMomentumReconciliation& phase)
 {
-    appendMeshBoundaryIntegral(tokens, phase.side);
+    appendCanonicalZeroExtended(tokens, phase.side);
     const std::array<Real, 9> scalars{
         phase.density,
         phase.raw_volume,
@@ -282,35 +275,35 @@ void appendTwoFluidPhaseMomentumReconciliation(
         phase.momentum_scale,
         phase.momentum_reference_norm};
     for (const auto value : scalars) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(phase.allowed_momentum_delta));
+    appendCanonicalReal(
+        tokens, phase.allowed_momentum_delta);
     for (const auto& vector : {phase.raw_momentum,
                                phase.corrected_momentum,
                                phase.momentum_delta}) {
         for (const auto value : vector) {
-            appendMeshBoundaryToken(
-                tokens, generatedBoundaryTraceRealBits(value));
+            appendCanonicalReal(
+                tokens, value);
         }
     }
-    appendMeshBoundaryToken(tokens, phase.satisfied ? 1u : 0u);
+    appendCanonicalWord(tokens, phase.satisfied ? 1u : 0u);
 }
 
 void appendTwoFluidMomentumReconciliation(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const IncompressibleTwoFluidMomentumReconciliation& record)
 {
-    appendMeshBoundaryIntegral(tokens, record.interface_marker);
+    appendCanonicalZeroExtended(tokens, record.interface_marker);
     appendTwoFluidGeometryRevision(tokens, record.raw_geometry_revision);
     appendTwoFluidGeometryRevision(tokens, record.corrected_geometry_revision);
-    appendMeshBoundaryToken(tokens, record.raw_algebraic_revision);
-    appendMeshBoundaryToken(tokens, record.corrected_algebraic_revision);
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(record.relative_tolerance));
-    appendMeshBoundaryToken(tokens, record.velocity_update_applied ? 1u : 0u);
-    appendMeshBoundaryToken(tokens, record.satisfied ? 1u : 0u);
+    appendCanonicalWord(tokens, record.raw_algebraic_revision);
+    appendCanonicalWord(tokens, record.corrected_algebraic_revision);
+    appendCanonicalReal(
+        tokens, record.relative_tolerance);
+    appendCanonicalWord(tokens, record.velocity_update_applied ? 1u : 0u);
+    appendCanonicalWord(tokens, record.satisfied ? 1u : 0u);
     appendTwoFluidPhaseMomentumReconciliation(
         tokens, record.negative_phase);
     appendTwoFluidPhaseMomentumReconciliation(
@@ -318,34 +311,34 @@ void appendTwoFluidMomentumReconciliation(
 }
 
 void appendTwoFluidAcceptedStageAggregationGeometry(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStageAggregationGeometryTelemetry& geometry)
 {
-    appendMeshBoundaryIntegral(tokens, geometry.kind);
-    appendMeshBoundaryToken(tokens, geometry.available ? 1u : 0u);
-    appendMeshBoundaryToken(
+    appendCanonicalZeroExtended(tokens, geometry.kind);
+    appendCanonicalWord(tokens, geometry.available ? 1u : 0u);
+    appendCanonicalWord(
         tokens,
         geometry.communicator_fingerprint_consensus_validated ? 1u : 0u);
-    appendMeshBoundaryString(tokens, geometry.source_id);
-    appendMeshBoundaryString(tokens, geometry.domain_id);
-    appendMeshBoundaryIntegral(tokens, geometry.interface_marker);
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(geometry.isovalue));
-    appendMeshBoundaryToken(tokens, geometry.source_layout_revision);
-    appendMeshBoundaryToken(tokens, geometry.source_value_revision);
-    appendMeshBoundaryToken(tokens, geometry.quadrature_policy_key);
-    appendMeshBoundaryToken(tokens, geometry.snapshot_revision_key);
-    appendMeshBoundaryToken(
+    appendCanonicalString(tokens, geometry.source_id);
+    appendCanonicalString(tokens, geometry.domain_id);
+    appendCanonicalZeroExtended(tokens, geometry.interface_marker);
+    appendCanonicalReal(
+        tokens, geometry.isovalue);
+    appendCanonicalWord(tokens, geometry.source_layout_revision);
+    appendCanonicalWord(tokens, geometry.source_value_revision);
+    appendCanonicalWord(tokens, geometry.quadrature_policy_key);
+    appendCanonicalWord(tokens, geometry.snapshot_revision_key);
+    appendCanonicalWord(
         tokens, geometry.distributed_mesh_geometry_revision);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, geometry.distributed_mesh_topology_revision);
-    appendMeshBoundaryToken(tokens, geometry.distributed_ownership_revision);
-    appendMeshBoundaryToken(tokens, geometry.distributed_numbering_revision);
-    appendMeshBoundaryToken(tokens, geometry.canonical_fingerprint);
+    appendCanonicalWord(tokens, geometry.distributed_ownership_revision);
+    appendCanonicalWord(tokens, geometry.distributed_numbering_revision);
+    appendCanonicalWord(tokens, geometry.canonical_fingerprint);
 }
 
 void appendTwoFluidAcceptedStageAggregationTransition(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStageAggregationTransitionTelemetry& transition)
 {
     appendTwoFluidAcceptedStageAggregationGeometry(
@@ -358,7 +351,7 @@ void appendTwoFluidAcceptedStageAggregationTransition(
         transition.canonical_slave_set_fingerprint_before,
         transition.canonical_slave_set_fingerprint_after};
     for (const auto value : fingerprints) {
-        appendMeshBoundaryToken(tokens, value);
+        appendCanonicalWord(tokens, value);
     }
     const std::array<std::size_t, 12> counts{
         transition.canonical_active_feature_count_before,
@@ -374,34 +367,31 @@ void appendTwoFluidAcceptedStageAggregationTransition(
         transition.canonical_aggregate_slaves_entered,
         transition.canonical_aggregate_slaves_left};
     for (const auto value : counts) {
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             tokens, static_cast<std::uint64_t>(value));
     }
-    appendMeshBoundaryToken(
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(
-            transition.canonical_rootless_active_physical_volume_before));
-    appendMeshBoundaryToken(
+        transition.canonical_rootless_active_physical_volume_before);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(
-            transition.canonical_rootless_active_physical_volume_after));
-    appendMeshBoundaryToken(
+        transition.canonical_rootless_active_physical_volume_after);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(
-            transition.canonical_rootless_active_physical_volume_delta));
-    appendMeshBoundaryToken(
+        transition.canonical_rootless_active_physical_volume_delta);
+    appendCanonicalWord(
         tokens, transition.canonical_topology_changed ? 1u : 0u);
 }
 
 void appendTwoFluidAcceptedStageAggregation(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStageAggregationTelemetry& aggregation)
 {
     appendTwoFluidAcceptedStageAggregationGeometry(
         tokens, aggregation.geometry_identity);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, aggregation.canonical_feature_class_fingerprint);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, aggregation.canonical_slave_set_fingerprint);
     const std::array<std::size_t, 14> counts{
         aggregation.maximum_root_path_length,
@@ -419,7 +409,7 @@ void appendTwoFluidAcceptedStageAggregation(
         aggregation.canonical_rooted_active_feature_count,
         aggregation.canonical_rootless_active_feature_count};
     for (const auto value : counts) {
-        appendMeshBoundaryToken(tokens, static_cast<std::uint64_t>(value));
+        appendCanonicalWord(tokens, static_cast<std::uint64_t>(value));
     }
     const std::array<Real, 7> scalars{
         aggregation.maximum_reference_extrapolation_distance,
@@ -430,10 +420,10 @@ void appendTwoFluidAcceptedStageAggregation(
         aggregation.maximum_observed_row_l1_norm,
         aggregation.canonical_rootless_active_physical_volume};
     for (const auto value : scalars) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens,
         aggregation.canonical_topology_transition.has_value() ? 1u : 0u);
     if (aggregation.canonical_topology_transition.has_value()) {
@@ -443,39 +433,36 @@ void appendTwoFluidAcceptedStageAggregation(
 }
 
 void appendTwoFluidAcceptedStageSolveTelemetry(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStageSolveTelemetry& solve)
 {
     const auto& nonlinear = solve.nonlinear;
-    appendMeshBoundaryToken(tokens, nonlinear.converged ? 1u : 0u);
-    appendMeshBoundaryIntegral(tokens, nonlinear.iterations);
-    appendMeshBoundaryIntegral(tokens, nonlinear.outer_iterations);
-    appendMeshBoundaryIntegral(tokens, nonlinear.inner_iterations_total);
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(nonlinear.outer_state_change_norm));
-    appendMeshBoundaryToken(
+    appendCanonicalWord(tokens, nonlinear.converged ? 1u : 0u);
+    appendCanonicalZeroExtended(tokens, nonlinear.iterations);
+    appendCanonicalZeroExtended(tokens, nonlinear.outer_iterations);
+    appendCanonicalZeroExtended(tokens, nonlinear.inner_iterations_total);
+    appendCanonicalReal(
+        tokens, nonlinear.outer_state_change_norm);
+    appendCanonicalWord(
         tokens, nonlinear.outer_dynamic_relaxation_enabled ? 1u : 0u);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, nonlinear.outer_dynamic_relaxation_updates);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, nonlinear.outer_dynamic_relaxation_safeguards);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, nonlinear.outer_dynamic_relaxation_resets);
-    appendMeshBoundaryToken(
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(
-            nonlinear.outer_dynamic_relaxation_factor));
-    appendMeshBoundaryToken(
+        nonlinear.outer_dynamic_relaxation_factor);
+    appendCanonicalReal(
         tokens,
-        generatedBoundaryTraceRealBits(
-            nonlinear.outer_relaxed_state_change_norm));
-    appendMeshBoundaryToken(
+        nonlinear.outer_relaxed_state_change_norm);
+    appendCanonicalWord(
         tokens, nonlinear.outer_raw_contraction_ratio.has_value() ? 1u : 0u);
     if (nonlinear.outer_raw_contraction_ratio.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *nonlinear.outer_raw_contraction_ratio));
+            *nonlinear.outer_raw_contraction_ratio);
     }
     const std::array<Real, 6> nonlinear_residuals{
         nonlinear.initial_residual_norm,
@@ -485,91 +472,90 @@ void appendTwoFluidAcceptedStageSolveTelemetry(
         nonlinear.initial_auxiliary_residual_norm,
         nonlinear.final_auxiliary_residual_norm};
     for (const auto value : nonlinear_residuals) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, nonlinear.component_residual_convergence ? 1u : 0u);
-    appendMeshBoundaryString(tokens, nonlinear.reason);
+    appendCanonicalString(tokens, nonlinear.reason);
 
     const auto& linear = solve.linear;
-    appendMeshBoundaryToken(tokens, linear.attempted ? 1u : 0u);
-    appendMeshBoundaryToken(tokens, linear.converged ? 1u : 0u);
-    appendMeshBoundaryToken(tokens, linear.numerical_breakdown ? 1u : 0u);
-    appendMeshBoundaryIntegral(tokens, linear.iterations);
+    appendCanonicalWord(tokens, linear.attempted ? 1u : 0u);
+    appendCanonicalWord(tokens, linear.converged ? 1u : 0u);
+    appendCanonicalWord(tokens, linear.numerical_breakdown ? 1u : 0u);
+    appendCanonicalZeroExtended(tokens, linear.iterations);
     for (const auto value : {linear.initial_residual_norm,
                              linear.final_residual_norm,
                              linear.relative_residual}) {
-        appendMeshBoundaryToken(
-            tokens, generatedBoundaryTraceRealBits(value));
+        appendCanonicalReal(
+            tokens, value);
     }
-    appendMeshBoundaryToken(tokens, linear.collective_calls);
-    appendMeshBoundaryToken(tokens, linear.collective_words);
-    appendMeshBoundaryIntegral(tokens, linear.blockschur_outer_iterations);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(tokens, linear.collective_calls);
+    appendCanonicalWord(tokens, linear.collective_words);
+    appendCanonicalZeroExtended(tokens, linear.blockschur_outer_iterations);
+    appendCanonicalWord(
         tokens, linear.blockschur_collective_calls_max_per_outer);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, linear.blockschur_momentum_solve_calls);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, linear.blockschur_momentum_iterations);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, linear.blockschur_momentum_restart_cycles);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, linear.blockschur_momentum_collective_calls);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, linear.blockschur_momentum_collective_words);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, linear.blockschur_schur_solve_calls);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, linear.blockschur_schur_iterations);
-    appendMeshBoundaryIntegral(
+    appendCanonicalZeroExtended(
         tokens, linear.blockschur_true_residual_retries);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, linear.blockschur_schur_collective_calls);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, linear.blockschur_schur_collective_words);
-    appendMeshBoundaryString(tokens, linear.reason);
+    appendCanonicalString(tokens, linear.reason);
 }
 
 void appendTwoFluidAcceptedStagePhaseNumerics(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStagePhaseNumerics& phase)
 {
-    appendMeshBoundaryIntegral(tokens, phase.side);
+    appendCanonicalZeroExtended(tokens, phase.side);
     appendTwoFluidAcceptedStageAggregation(
         tokens, phase.velocity_aggregation);
     appendTwoFluidAcceptedStageAggregation(
         tokens, phase.pressure_aggregation);
     const auto& stabilization = phase.pressure_stabilization;
-    appendMeshBoundaryToken(
-        tokens, generatedBoundaryTraceRealBits(stabilization.coefficient));
-    appendMeshBoundaryToken(
+    appendCanonicalReal(
+        tokens, stabilization.coefficient);
+    appendCanonicalWord(
         tokens, stabilization.accepted_stage_work.has_value() ? 1u : 0u);
     if (stabilization.accepted_stage_work.has_value()) {
-        appendMeshBoundaryToken(
+        appendCanonicalReal(
             tokens,
-            generatedBoundaryTraceRealBits(
-                *stabilization.accepted_stage_work));
+            *stabilization.accepted_stage_work);
     }
-    appendMeshBoundaryString(tokens, stabilization.work_reason);
-    appendMeshBoundaryIntegral(tokens, phase.linear_iteration_scope);
-    appendMeshBoundaryToken(
+    appendCanonicalString(tokens, stabilization.work_reason);
+    appendCanonicalZeroExtended(tokens, phase.linear_iteration_scope);
+    appendCanonicalWord(
         tokens, phase.linear_iterations.has_value() ? 1u : 0u);
     if (phase.linear_iterations.has_value()) {
-        appendMeshBoundaryIntegral(tokens, *phase.linear_iterations);
+        appendCanonicalZeroExtended(tokens, *phase.linear_iterations);
     }
-    appendMeshBoundaryString(tokens, phase.linear_reason);
-    appendMeshBoundaryIntegral(tokens, phase.nonlinear_iteration_scope);
-    appendMeshBoundaryToken(
+    appendCanonicalString(tokens, phase.linear_reason);
+    appendCanonicalZeroExtended(tokens, phase.nonlinear_iteration_scope);
+    appendCanonicalWord(
         tokens, phase.nonlinear_iterations.has_value() ? 1u : 0u);
     if (phase.nonlinear_iterations.has_value()) {
-        appendMeshBoundaryIntegral(tokens, *phase.nonlinear_iterations);
+        appendCanonicalZeroExtended(tokens, *phase.nonlinear_iterations);
     }
-    appendMeshBoundaryString(tokens, phase.nonlinear_reason);
+    appendCanonicalString(tokens, phase.nonlinear_reason);
 }
 
 void appendTwoFluidAcceptedStageNumerics(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStageNumerics& numerics)
 {
     appendTwoFluidAcceptedStageSolveTelemetry(tokens, numerics.solve);
@@ -580,23 +566,23 @@ void appendTwoFluidAcceptedStageNumerics(
 }
 
 void appendTwoFluidAcceptedStageRecord(
-    MeshBoundaryConsensusTokens& tokens,
+    CanonicalWords& tokens,
     const TwoFluidAcceptedStageDiagnosticHistoryRecord& record)
 {
     appendTwoFluidDiagnosticDeclaration(tokens, record.declaration);
     appendOperatorStageMeasurementMetadata(tokens, record.stage);
-    appendMeshBoundaryIntegral(tokens, record.state.interface_marker);
+    appendCanonicalZeroExtended(tokens, record.state.interface_marker);
     appendTwoFluidGeometryRevision(tokens, record.state.geometry_revision);
     // local_mesh_revision is rank-local staleness provenance. It is checked
     // against the live operator-stage stamp but excluded from MPI consensus.
     appendTwoFluidDiagnosticState(tokens, record.state.diagnostics);
-    appendMeshBoundaryToken(
+    appendCanonicalWord(
         tokens, record.momentum_reconciliation.has_value() ? 1u : 0u);
     if (record.momentum_reconciliation.has_value()) {
         appendTwoFluidMomentumReconciliation(
             tokens, *record.momentum_reconciliation);
     }
-    appendMeshBoundaryToken(tokens, record.numerics.has_value() ? 1u : 0u);
+    appendCanonicalWord(tokens, record.numerics.has_value() ? 1u : 0u);
     if (record.numerics.has_value()) {
         appendTwoFluidAcceptedStageNumerics(tokens, *record.numerics);
     }
@@ -997,14 +983,14 @@ struct TwoFluidDiagnosticGroupFamily {
     const FESystem& system;
 
     [[nodiscard]] bool declarationWords(
-        MeshBoundaryConsensusTokens& words,
+        CanonicalWords& words,
         const TwoFluidAcceptedStageDiagnosticDeclaration& declaration) const
     {
         appendTwoFluidDiagnosticDeclaration(words, declaration);
         return false;
     }
     [[nodiscard]] bool recordWords(
-        MeshBoundaryConsensusTokens& words,
+        CanonicalWords& words,
         const TwoFluidAcceptedStageDiagnosticHistoryRecord& record) const
     {
         appendTwoFluidAcceptedStageRecord(words, record);
@@ -1316,7 +1302,7 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
     const auto collective = activeCollectiveCommunicator(*system_);
     // The two-fluid words hold no value without cross-rank identity, so the
     // opaque flag of the agreed word preflight stays clear.
-    const auto stage_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+    const auto stage_words = [&](CanonicalWords& local_tokens,
                                  bool& /*contains_opaque_callable*/) {
         std::sort(
             metadata.derivative_fields.begin(),
@@ -1756,11 +1742,11 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
             }
         }
 
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(
                 two_fluid_accepted_stage_declarations_.size()));
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             records_.declarationsFrozen() ? 1u : 0u);
         for (const auto& declaration :
@@ -1768,14 +1754,14 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
             appendTwoFluidDiagnosticDeclaration(local_tokens, declaration);
         }
         appendOperatorStageMeasurementMetadata(local_tokens, metadata);
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(
                 two_fluid_accepted_stage_diagnostic_history_.size()));
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens, static_cast<std::uint64_t>(states.size()));
         for (const auto& state : states) {
-            appendMeshBoundaryIntegral(local_tokens, state.interface_marker);
+            appendCanonicalZeroExtended(local_tokens, state.interface_marker);
             appendTwoFluidGeometryRevision(
                 local_tokens, state.geometry_revision);
             appendTwoFluidDiagnosticState(local_tokens, state.diagnostics);
@@ -1821,7 +1807,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
         staged;
 
     // The reconciliation words hold no value without cross-rank identity.
-    const auto binding_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+    const auto binding_words = [&](CanonicalWords& local_tokens,
                                    bool& /*contains_opaque_callable*/) {
         const auto required_count = static_cast<std::size_t>(std::count_if(
             two_fluid_accepted_stage_declarations_.begin(),
@@ -1898,7 +1884,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
                 "FESystem::bindPendingTwoFluidMomentumReconciliations: reconciliation does not match the pending raw stage or failed its phasewise gate");
         }
 
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens,
             static_cast<std::uint64_t>(reconciliations.size()));
         for (const auto& reconciliation : staged) {
@@ -1930,7 +1916,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
         staged;
 
     // The numerical-evidence words hold no value without cross-rank identity.
-    const auto binding_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+    const auto binding_words = [&](CanonicalWords& local_tokens,
                                    bool& /*contains_opaque_callable*/) {
         const auto required_count = static_cast<std::size_t>(std::count_if(
             two_fluid_accepted_stage_declarations_.begin(),
@@ -2063,10 +2049,10 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
                 });
         }
 
-        appendMeshBoundaryToken(
+        appendCanonicalWord(
             local_tokens, static_cast<std::uint64_t>(staged.size()));
         for (const auto& [record_index, numerics] : staged) {
-            appendMeshBoundaryToken(
+            appendCanonicalWord(
                 local_tokens, static_cast<std::uint64_t>(record_index));
             appendTwoFluidAcceptedStageNumerics(local_tokens, numerics);
         }

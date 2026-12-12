@@ -115,7 +115,7 @@ TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGa
     namespace systems = svmp::FE::systems;
     namespace ts = svmp::FE::timestepping;
     const auto tokens = [](const auto& stage) {
-        systems::record_support::MeshBoundaryConsensusTokens result;
+        svmp::FE::CanonicalWords result;
         systems::record_support::appendOperatorStageMeasurementMetadata(result, stage);
         return result;
     };
@@ -271,8 +271,8 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusOutcomes)
     namespace systems = svmp::FE::systems;
     using Stage = systems::OperatorStageMeasurementMetadata;
     const auto agree = [](const Stage& lhs, const Stage& rhs) {
-        systems::record_support::MeshBoundaryConsensusTokens left;
-        systems::record_support::MeshBoundaryConsensusTokens right;
+        svmp::FE::CanonicalWords left;
+        svmp::FE::CanonicalWords right;
         systems::record_support::appendOperatorStageMeasurementMetadata(left, lhs);
         systems::record_support::appendOperatorStageMeasurementMetadata(right, rhs);
         return left == right;
@@ -367,7 +367,7 @@ TEST(OperatorStageMetadata, MeshBoundaryConsensusCoversEveryIssuedParameter)
 {
     namespace systems = svmp::FE::systems;
     const auto tokens = [](const systems::OperatorStageMeasurementMetadata& level) {
-        systems::record_support::MeshBoundaryConsensusTokens result;
+        svmp::FE::CanonicalWords result;
         systems::record_support::appendOperatorStageMeasurementMetadata(result, level);
         return result;
     };

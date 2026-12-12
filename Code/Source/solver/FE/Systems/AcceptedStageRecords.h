@@ -282,16 +282,16 @@ struct AgreedRecordWordsTexts {
  */
 template <class Local>
     requires std::invocable<Local&,
-                            record_support::MeshBoundaryConsensusTokens&,
+                            CanonicalWords&,
                             bool&>
 void requireAgreedRecordWords(
     const CollectiveCommunicator& collective,
     const AgreedRecordWordsTexts& texts,
     Local&& local)
 {
-    record_support::MeshBoundaryConsensusTokens words;
-    record_support::MeshBoundaryConsensusTokens minimum_words;
-    record_support::MeshBoundaryConsensusTokens maximum_words;
+    CanonicalWords words;
+    CanonicalWords minimum_words;
+    CanonicalWords maximum_words;
     bool opaque = false;
     runCollectiveRecordPhase(
         collective,
@@ -342,7 +342,7 @@ void requireAgreedRecordWords(
 template <class F, class Declaration, class Record>
 concept AcceptedGroupFamily = requires(
     const F& family,
-    record_support::MeshBoundaryConsensusTokens& words,
+    CanonicalWords& words,
     const Declaration& declaration,
     const Record& record,
     const AcceptedGroupStamp& stamp) {
@@ -583,7 +583,7 @@ public:
         requireAgreedRecordWords(
             collective,
             texts.preflight,
-            [&](record_support::MeshBoundaryConsensusTokens& words,
+            [&](CanonicalWords& words,
                 bool& opaque) {
                 const auto& declaration_list = store_->declarations;
                 const auto& pending_records = store_->pending;
@@ -593,14 +593,14 @@ public:
                     store_->transaction_active,
                     InvalidArgumentException,
                     texts.busy);
-                record_support::appendMeshBoundaryToken(
+                appendCanonicalWord(
                     words, static_cast<std::uint64_t>(declaration_count));
                 for (const auto& declaration : declaration_list) {
                     if (family.declarationWords(words, declaration)) {
                         opaque = true;
                     }
                 }
-                record_support::appendMeshBoundaryToken(
+                appendCanonicalWord(
                     words,
                     static_cast<std::uint64_t>(pending_records.size()));
                 FE_THROW_IF(
@@ -623,16 +623,14 @@ public:
                             opaque = true;
                         }
                     }
-                    record_support::appendMeshBoundaryToken(
+                    appendCanonicalWord(
                         words, accepted.step);
-                    record_support::appendMeshBoundaryToken(
+                    appendCanonicalReal(
                         words,
-                        record_support::generatedBoundaryTraceRealBits(
-                            accepted.time));
-                    record_support::appendMeshBoundaryToken(
+                        accepted.time);
+                    appendCanonicalReal(
                         words,
-                        record_support::generatedBoundaryTraceRealBits(
-                            accepted.dt));
+                        accepted.dt);
                     if (!history_records.empty()) {
                         const auto latest_begin = latestAcceptedGroupBegin(
                             history_records.size(),
@@ -646,7 +644,7 @@ public:
                         if (identical_replay) {
                             const auto row_words =
                                 [&family](
-                                    record_support::MeshBoundaryConsensusTokens&
+                                    CanonicalWords&
                                         row_tokens,
                                     const Record& row_record,
                                     bool& row_opaque) {
@@ -671,7 +669,7 @@ public:
                                 },
                                 texts.replay_differs);
                         }
-                        record_support::appendMeshBoundaryToken(
+                        appendCanonicalWord(
                             words,
                             static_cast<std::uint64_t>(
                                 history_records.size()));
@@ -685,7 +683,7 @@ public:
                             }
                         }
                     } else {
-                        record_support::appendMeshBoundaryToken(words, 0u);
+                        appendCanonicalWord(words, 0u);
                     }
                     FE_THROW_IF(
                         !identical_replay &&
@@ -694,7 +692,7 @@ public:
                         InvalidArgumentException,
                         texts.unreserved);
                 }
-                record_support::appendMeshBoundaryToken(
+                appendCanonicalWord(
                     words, identical_replay ? 1u : 0u);
             });
 

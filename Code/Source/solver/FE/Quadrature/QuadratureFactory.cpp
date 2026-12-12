@@ -7,6 +7,7 @@
 
 #include "QuadratureFactory.h"
 #include "CompositeQuadrature.h"
+#include "Core/WordDigest.h"
 #include "Elements/Element.h"
 #include "SymmetricTetrahedronQuadrature.h"
 #include "SymmetricTriangleQuadrature.h"
@@ -14,7 +15,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace svmp {
@@ -351,13 +351,6 @@ struct PinnedRuleEntry {
     std::shared_ptr<const QuadratureRule> rule{};
 };
 
-[[nodiscard]] std::uint64_t realBits(Real value) noexcept {
-    std::uint64_t bits = 0;
-    static_assert(sizeof(bits) == sizeof(value));
-    std::memcpy(&bits, &value, sizeof(bits));
-    return bits;
-}
-
 template <typename Make>
 std::shared_ptr<const QuadratureRule> pinnedRule(const PinnedRuleEntry& key, Make&& make) {
     thread_local std::vector<PinnedRuleEntry> table;
@@ -396,7 +389,7 @@ std::shared_ptr<const QuadratureRule> QuadratureFactory::create_legacy_compatibl
     PinnedRuleEntry key;
     key.element_type = element_type;
     key.legacy_compatible = true;
-    key.legacy_modifier_bits = realBits(legacy_modifier);
+    key.legacy_modifier_bits = canonicalRealWord(legacy_modifier);
     return pinnedRule(key, [&] {
         return create_legacy_compatible(element_type, legacy_modifier, /*use_cache=*/true);
     });

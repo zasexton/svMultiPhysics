@@ -41,7 +41,6 @@ using svmp::FE::systems::latestAcceptedGroupBegin;
 using svmp::FE::systems::requireAcceptedGroupOrder;
 using svmp::FE::systems::requireIdenticalReplay;
 using svmp::FE::systems::runCollectiveRecordPhase;
-namespace record_support = svmp::FE::systems::record_support;
 namespace ts = svmp::FE::timestepping;
 using svmp::FE::systems::accepted_group_test::invalidArgument;
 using svmp::FE::systems::accepted_group_test::runtimeError;
@@ -429,22 +428,22 @@ TEST(AcceptedStageRecords, AgreedRecordWordsAcceptOpaqueWordsOnOneRank)
 
     int calls = 0;
     EXPECT_NO_THROW(requireAgreedRecordWords(
-        collective, texts, [&](record_support::MeshBoundaryConsensusTokens& words, bool& opaque) {
+        collective, texts, [&](svmp::FE::CanonicalWords& words, bool& opaque) {
             ++calls;
             EXPECT_TRUE(words.empty());
             EXPECT_FALSE(opaque);
-            record_support::appendMeshBoundaryToken(words, 3u);
+            svmp::FE::appendCanonicalWord(words, 3u);
             opaque = true;
         }));
     EXPECT_EQ(calls, 1);
 
     // No word at all is agreed too.
     EXPECT_NO_THROW(requireAgreedRecordWords(
-        collective, texts, [](record_support::MeshBoundaryConsensusTokens&, bool&) {}));
+        collective, texts, [](svmp::FE::CanonicalWords&, bool&) {}));
 
     EXPECT_EQ(thrownBy([&] {
                   requireAgreedRecordWords(
-                      collective, texts, [](record_support::MeshBoundaryConsensusTokens&, bool&) {
+                      collective, texts, [](svmp::FE::CanonicalWords&, bool&) {
                           throw std::runtime_error("local failure");
                       });
               }),
@@ -570,15 +569,15 @@ std::optional<std::size_t> commitGroup(AcceptedStageRecords<GroupStore>& records
 // A family type missing one member function, or with one of the wrong
 // shape, is not a family.
 struct WithoutStamp {
-    bool declarationWords(record_support::MeshBoundaryConsensusTokens&, const group_test::GroupDeclaration&) const;
-    bool recordWords(record_support::MeshBoundaryConsensusTokens&, const GroupRecord&) const;
+    bool declarationWords(svmp::FE::CanonicalWords&, const group_test::GroupDeclaration&) const;
+    bool recordWords(svmp::FE::CanonicalWords&, const GroupRecord&) const;
     void requireAdmissible(const AcceptedGroupStamp&) const;
     void requireConsistent(const GroupRecord&, const group_test::GroupDeclaration&, const GroupRecord&) const;
     bool sameLocalProvenance(const GroupRecord&, const GroupRecord&) const;
 };
 struct WithVoidRecordWords {
-    bool declarationWords(record_support::MeshBoundaryConsensusTokens&, const group_test::GroupDeclaration&) const;
-    void recordWords(record_support::MeshBoundaryConsensusTokens&, const GroupRecord&) const;
+    bool declarationWords(svmp::FE::CanonicalWords&, const group_test::GroupDeclaration&) const;
+    void recordWords(svmp::FE::CanonicalWords&, const GroupRecord&) const;
     void requireAdmissible(const AcceptedGroupStamp&) const;
     AcceptedGroupStamp stampOf(const GroupRecord&) const;
     void requireConsistent(const GroupRecord&, const group_test::GroupDeclaration&, const GroupRecord&) const;
