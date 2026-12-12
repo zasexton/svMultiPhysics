@@ -27,20 +27,16 @@ namespace {
 
 void appendMeshBoundarySpaceSignature(
     CanonicalWords& tokens,
-    const forms::SpaceSignature* signature)
+    const forms::SpaceSignature& signature)
 {
-    appendCanonicalWord(tokens, signature == nullptr ? 0u : 1u);
-    if (signature == nullptr) {
-        return;
-    }
-    appendCanonicalZeroExtended(tokens, signature->space_type);
-    appendCanonicalZeroExtended(tokens, signature->field_type);
-    appendCanonicalZeroExtended(tokens, signature->continuity);
-    appendCanonicalZeroExtended(tokens, signature->value_dimension);
+    appendCanonicalZeroExtended(tokens, signature.space_type);
+    appendCanonicalZeroExtended(tokens, signature.field_type);
+    appendCanonicalZeroExtended(tokens, signature.continuity);
+    appendCanonicalZeroExtended(tokens, signature.value_dimension);
     appendCanonicalZeroExtended(
-        tokens, signature->topological_dimension);
-    appendCanonicalZeroExtended(tokens, signature->polynomial_order);
-    appendCanonicalZeroExtended(tokens, signature->element_type);
+        tokens, signature.topological_dimension);
+    appendCanonicalZeroExtended(tokens, signature.polynomial_order);
+    appendCanonicalZeroExtended(tokens, signature.element_type);
 }
 
 void appendMeshBoundaryExpression(
@@ -111,7 +107,8 @@ void appendMeshBoundaryExpression(
         });
     appendCanonicalOptional(
         tokens, node->constitutiveOutputIndex(), append_int);
-    appendMeshBoundarySpaceSignature(tokens, node->spaceSignature());
+    appendCanonicalOptional(
+        tokens, node->spaceSignature(), appendMeshBoundarySpaceSignature);
     appendCanonicalOptional(
         tokens, node->timeDerivativeOrder(), append_int);
     appendCanonicalOptional(
@@ -166,15 +163,16 @@ void appendMeshBoundaryExpression(
         appendCanonicalWord(tokens, present ? 1u : 0u);
         contains_opaque_callable = contains_opaque_callable || present;
     }
-    const auto* measure = node->exteriorBoundaryMeasure();
-    appendCanonicalWord(tokens, measure == nullptr ? 0u : 1u);
-    if (measure != nullptr) {
-        appendCanonicalZeroExtended(tokens, measure->scope());
-        appendCanonicalZeroExtended(
-            tokens, measure->physicalBoundaryMarker());
-        appendCanonicalZeroExtended(
-            tokens, measure->generatedActiveBoundaryMarker());
-    }
+    appendCanonicalOptional(
+        tokens,
+        node->exteriorBoundaryMeasure(),
+        [](CanonicalWords& out, const auto& measure) {
+            appendCanonicalZeroExtended(out, measure.scope());
+            appendCanonicalZeroExtended(
+                out, measure.physicalBoundaryMarker());
+            appendCanonicalZeroExtended(
+                out, measure.generatedActiveBoundaryMarker());
+        });
     const auto children = node->childrenShared();
     appendCanonicalWord(
         tokens, static_cast<std::uint64_t>(children.size()));
@@ -204,22 +202,22 @@ void appendMeshNormalDeclaration(
     appendCanonicalZeroExtended(
         tokens, declaration.related_velocity_field);
     appendCanonicalString(tokens, declaration.owner_component);
-    appendCanonicalWord(
-        tokens, declaration.consumer_binding.has_value() ? 1u : 0u);
-    if (!declaration.consumer_binding.has_value()) {
-        return;
-    }
-    const auto& binding = *declaration.consumer_binding;
-    appendCanonicalString(tokens, binding.operator_tag);
-    appendCanonicalString(tokens, binding.mesh_descriptor_source);
-    appendCanonicalWord(
-        tokens, binding.related_field.has_value() ? 1u : 0u);
-    if (binding.related_field.has_value()) {
-        appendCanonicalZeroExtended(
-            tokens, binding.related_field->enforcement_kind);
-        appendCanonicalString(
-            tokens, binding.related_field->descriptor_source);
-    }
+    appendCanonicalOptional(
+        tokens,
+        declaration.consumer_binding,
+        [](CanonicalWords& out, const auto& binding) {
+            appendCanonicalString(out, binding.operator_tag);
+            appendCanonicalString(out, binding.mesh_descriptor_source);
+            appendCanonicalOptional(
+                out,
+                binding.related_field,
+                [](CanonicalWords& field_words, const auto& field) {
+                    appendCanonicalZeroExtended(
+                        field_words, field.enforcement_kind);
+                    appendCanonicalString(
+                        field_words, field.descriptor_source);
+                });
+        });
 }
 
 void appendOperatorStageMeasurementMetadata(

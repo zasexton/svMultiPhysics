@@ -9925,14 +9925,10 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
                 declaration,
                 contains_opaque_callable);
         }
-        appendCanonicalWord(
+        appendCanonicalSequence(
             local_tokens,
-            static_cast<std::uint64_t>(
-                mesh_tangential_boundary_policies_.size()));
-        for (const auto& declaration :
-             mesh_tangential_boundary_policies_) {
-            appendMeshTangentialDeclaration(local_tokens, declaration);
-        }
+            mesh_tangential_boundary_policies_,
+            appendMeshTangentialDeclaration);
 
         appendCanonicalWord(
             local_tokens,
