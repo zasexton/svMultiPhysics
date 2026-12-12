@@ -38,13 +38,17 @@
 #include "Physics/Core/PhysicsJITPolicy.h"
 #include "Physics/Core/PhysicsModule.h"
 
+#include "FE/Analysis/ConstraintRangeCertificate.h"
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
+#include "FE/Core/EnvironmentNames.h"
 #include "FE/Core/OptionSchema.h"
 #include "FE/Forms/BoundaryConditions.h"
 #include "FE/Forms/ConstitutiveModel.h"
 #include "FE/Forms/DynamicSubscale.h"
 #include "FE/Forms/FormExpr.h"
 #include "FE/Interfaces/ContactLineGeometryCertificate.h"
+#include "FE/LevelSet/ConservativePhaseRecordSchema.h"
+#include "FE/LevelSet/LevelSetRecordLabels.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/TimeSeries.h"
 
@@ -62,6 +66,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -1293,6 +1298,225 @@ private:
     mutable std::optional<EffectiveConfigurationArtifact>
         effective_configuration_artifact_{};
 };
+
+/**
+ * The free-surface formulation's data for FE services: the level-set record
+ * labels, the names it adds to the environment catalogue, the further
+ * spellings of the FE analysis switches (FE::analysis::NewtonAnalysisEnvironmentAliases)
+ * and the certificate's record vocabulary.
+ */
+namespace free_surface {
+
+inline constexpr char activeBoundarySubsetLabel[] = "wetted";
+
+inline constexpr FE::level_set::LevelSetRecordLabels levelSetRecordLabels{
+    .snapshot_heading = "authoritative free-surface geometry",
+    .snapshot_diagnostic = "free_surface_geometry_snapshot",
+    .nonempty_active_cells = "active_wet_cells",
+    .full_active_cells = "active_full_wet_cells",
+    .inactive_cells = "active_full_dry_cells",
+    .active_side = "liquid_side",
+    .inactive_vertices = "dry_vertices",
+    .inactive_trace_support_vertices = "dry_trace_support_vertices",
+    .max_inactive_extended_speed = "max_dry_extended_speed",
+    .active_to_inactive_amplification = "wet_to_dry_amplification",
+    .active_to_inactive_amplification_guard = "wet_to_dry_amplification_guard",
+    .snapshot_revision = "free_surface_snapshot_revision",
+    .active_volume = "active_wet_volume",
+    .cut_cell_active_volume = "cut_cell_active_wet_volume",
+    .full_cell_active_volume = "full_cell_active_wet_volume",
+    .support_refresh_heading = "active pressure support constraint refresh",
+    .support_refresh_diagnostic = "active_pressure_constraint_refresh",
+    .extension_factorization_source = "DryRegionMumps",
+    .snapshot = "free-surface snapshot",
+    .snapshot_validation = "free_surface_snapshot_validation",
+    .aggregation_rootless_hint =
+        "setting "
+        "<Small_cut_aggregation_rootless_fallback>true</Small_cut_aggregation_rootless_fallback> "
+        "on the free-surface boundary condition enables the rootless-island policy. "
+        "It pins velocity and pressure at the affected candidates, which degrades the "
+        "solution in connected liquid. The run summary records accepted pins"};
+
+inline constexpr FE::level_set::LevelSetMinimizerRecordLabels staticCapillaryMinimizerRecords{
+    .method = "static capillary equilibrium minimization",
+    .equilibrium = "static_capillary_equilibrium",
+    .merit = "capillary_merit",
+    .converged = "fixed_volume_discrete_capillary_equilibrium_converged"};
+
+inline constexpr FE::level_set::ConservativePhaseRecordSchema conservativePhaseRecordSchema{
+    .version = 3,
+    .active_side = "liquid_side",
+    .measure = "liquid_measure",
+    .indicator = "liquid_indicator",
+    .nonprimary_component = "resolved_satellite"};
+
+inline constexpr char wetVolumeDriftWarningControl[] = "SVMP_WET_VOLUME_DRIFT_WARNING";
+/// Second spelling of SVMP_KEEP_FULL_CELL_POINTS (FE::level_set::fullCellPointsRequested).
+inline constexpr char keepDryCellPointsControl[] = "SVMP_KEEP_DRY_CELL_POINTS";
+
+/// The owners are stored in existing effective_configuration.json records as
+/// the numerical service to which the formulation sends the resolved method.
+struct FreeSurfaceEnvironmentNames {
+    using enum FE::environment::NameKind;
+    using enum FE::environment::ValueType;
+    using enum FE::environment::RunStatus;
+    static constexpr char kCertificate[] = "FE/Analysis/ConstraintRangeCertificate";
+    static constexpr char kRowObserver[] = "FE/Analysis/RowContributionObserver";
+    static constexpr FE::environment::NameDeclaration declarations[] = {
+        {wetVolumeDriftWarningControl, Diagnostic, "Application/Core/ApplicationDriver", Real, "1e-3", Reference,
+         "relative wet-volume drift above which a warning is logged"},
+        {"SVMP_NS_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC", Diagnostic, kRowObserver, Flag, "off", Reference,
+         "logs the declared row-contribution operators per assembly, and the field-residual log"},
+        {"SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC", Diagnostic, kRowObserver, Flag, "off",
+         Reference, "adds the matrix support of the sampled rows to the row-contribution log"},
+        {"SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC", Diagnostic, kRowObserver, Flag, "off",
+         Reference, "adds matrix summaries of the row-contribution operators"},
+        {"SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", Diagnostic, kRowObserver, List,
+         "every operator", Reference, "operators of the matrix summaries"},
+        {"SVMP_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC", Diagnostic, kRowObserver, Flag, "off", Reference,
+         "second spelling of SVMP_NS_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC"},
+        {"SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC", Diagnostic, kRowObserver, Flag, "off", Reference,
+         "second spelling of SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC"},
+        {"SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC", Diagnostic, kRowObserver, Flag, "off",
+         Reference, "second spelling of SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC"},
+        {"SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", Diagnostic, kRowObserver, List,
+         "every operator", Reference, "second spelling of SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS"},
+        {"SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS", Diagnostic, kRowObserver, List, "none", Reference,
+         "second spelling of SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS; setting it also adds the matrix "
+         "support log"},
+        {keepDryCellPointsControl, Performance, "FE/LevelSet/LevelSetGeometryService", Flag, "off", Reference,
+         "keeps every quadrature point of full cells in the cut snapshot"},
+        {"SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC", Diagnostic, kCertificate, Flag, "off", Reference,
+         "second spelling of SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC"},
+        {"SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY", Performance, kCertificate, Flag,
+         "off", Reference,
+         "second spelling of SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY"},
+        {"SVMP_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE", NumericalOverride, kCertificate, Real,
+         "no gate", NonReference,
+         "second spelling of SVMP_NS_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE"},
+        {"SVMP_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC", Diagnostic, kCertificate, Flag, "off", Reference,
+         "fourth spelling of SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC"},
+        {"SVMP_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE", NumericalOverride, kCertificate,
+         Real, "no gate", NonReference,
+         "second spelling of SVMP_NS_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE"},
+        {"SVMP_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER", NumericalOverride, kCertificate, Flag,
+         "off", NonReference,
+         "second spelling of SVMP_NS_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER"},
+        {"SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC", Diagnostic, kCertificate, Flag, "off",
+         Reference,
+         "logs the constraint-range certificate (representability and constant-field KKT distances); "
+         "the first set spelling of the four decides"},
+        {"SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY", Performance, kCertificate, Flag,
+         "off", Reference, "recomputes the certificate's pair matrix and least-squares solve for every sample"},
+        {"SVMP_NS_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE", NumericalOverride, kCertificate,
+         Real, "no gate", NonReference,
+         "accepts a converged step only if the constant-field KKT distance is at most this value"},
+        {"SVMP_NS_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC", Diagnostic, kCertificate, Flag, "off", Reference,
+         "third spelling of SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC"},
+        {"SVMP_NS_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE", NumericalOverride, kCertificate,
+         Real, "no gate", NonReference,
+         "accepts a converged step only if the representability distance is at most this value"},
+        {"SVMP_NS_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER", NumericalOverride, kCertificate, Flag,
+         "off", NonReference, "replaces the initial guess by the static-compatible least-squares correction"},
+    };
+};
+
+/// The solver catalogue extended by the free-surface formulation.
+inline const FE::environment::EnvironmentNameRegistry environmentRegistry{
+    FE::environment::EnvironmentNameRegistry::solver(), FreeSurfaceEnvironmentNames::declarations};
+
+inline constexpr std::pair<std::string_view, std::string_view> certificateReasonNames[] = {
+    {"constant_field_action_nonfinite", "constant_pressure_action_nonfinite"},
+    {"constant_field_action_outside_primary_trace", "constant_pressure_action_outside_velocity_trace"},
+    {"constant_field_direction_zero_or_nonfinite", "constant_pressure_direction_zero_or_nonfinite"},
+    {"constant_field_kkt_unavailable", "constant_pressure_kkt_unavailable"},
+    {"constant_field_metrics_nonfinite", "constant_pressure_metrics_nonfinite"},
+    {"constant_field_multiplier_nonfinite", "constant_pressure_multiplier_nonfinite"},
+    {"constant_field_projection_nonfinite", "constant_pressure_projection_nonfinite"},
+    {"constant_field_residual_nonfinite", "constant_pressure_residual_nonfinite"},
+    {"invalid_primary_or_constraint_range", "invalid_velocity_or_pressure_range"},
+    {"mixed_primary_constraint_fields_not_identifiable", "mixed_velocity_pressure_fields_not_identifiable"},
+    {"nonzero_constraint_field_inhomogeneity", "nonzero_pressure_constraint_inhomogeneity"},
+    {"field_constraints_do_not_preserve_constants", "pressure_constraints_do_not_preserve_constants"},
+    {"constraint_correction_breakdown", "pressure_correction_breakdown"},
+    {"constraint_correction_increased_residual", "pressure_correction_increased_residual"},
+    {"constraint_correction_nonfinite", "pressure_correction_nonfinite"},
+    {"constraint_correction_not_stationary", "pressure_correction_not_stationary"},
+    {"constraint_pair_or_load_unavailable", "pressure_pair_or_load_unavailable"},
+    {"constraint_solution_storage_unavailable", "pressure_solution_storage_unavailable"},
+    {"constraint_space_unit_coefficients_do_not_represent_constant", "pressure_space_unit_coefficients_do_not_represent_constant"},
+    {"solution_outside_constraint_subspace", "solution_outside_pressure_subspace"},
+    {"unit_constraint_field_nonfinite", "unit_pressure_field_nonfinite"},
+};
+
+inline constexpr FE::analysis::ConstraintRangeRecordVocabulary certificateRecords{
+    .sample_heading = "NewtonSolver: free-surface conservative balance diagnostic=free_surface_conservative_balance",
+    .range_gate_heading = "NewtonSolver: accepted static pressure-representability distance gate diagnostic=free_surface_pressure_representability_distance_gate",
+    .constant_gate_heading = "NewtonSolver: accepted static constant-pressure KKT distance gate diagnostic=free_surface_constant_pressure_kkt_distance_gate",
+    .initializer_heading = "NewtonSolver: static compatible free-surface pressure initializer diagnostic=free_surface_static_compatible_pressure_initializer",
+    .assembly_source = "free_surface_conservative_balance",
+    .initializer_phase = "static_compatible_pressure_initializer",
+    .range = "pressure_representability",
+    .constant = "constant_pressure",
+    .field = "pressure",
+    .multiplier = "volume_multiplier",
+    .normalization = "pressure_plus_physical_potential_norms",
+    .constant_fit = "closed_form_one_dimensional_pressure_trace",
+    .load = "prescribed_external_pressure_plus_surface_area_variation_plus_young_wall_energy_plus_gravitational_potential",
+    .scope = " scope=pressure_and_physical_potential_first_variations_only contract=instantaneous_constrained_velocity_test_virtual_work",
+    .exclusions = " excludes=line_friction_and_wetted_wall_navier_dissipation",
+    .sample_claims = " total_momentum_equilibrium_claimed=0 discrete_energy_theorem_claimed=0",
+    .initializer_scope = " force_projection_applied=0 balanced_force_evidence=0 total_momentum_equilibrium_claimed=0 production_capillary_operator_changed=0",
+    .work_norms = {"pressure_virtual_work_norm", "surface_energy_virtual_work_norm",
+                   "gravitational_potential_virtual_work_norm", "physical_potential_virtual_work_norm",
+                   "pressure_representability_load_virtual_work_norm", "conservative_balance_norm"},
+    .reason_names = certificateReasonNames};
+
+inline constexpr std::string_view rowContributionAliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC", "SVMP_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC"};
+inline constexpr std::string_view matrixSupportAliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC", "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC",
+    "SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS"};
+inline constexpr std::string_view matrixSummaryAliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC",
+    "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC"};
+inline constexpr std::string_view summaryOperatorAliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS"};
+inline constexpr std::string_view residualSampleAliases[] = {"SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS"};
+inline constexpr std::string_view conservativeBalanceAliases[] = {
+    "SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC", "SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC",
+    "SVMP_NS_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC", "SVMP_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC"};
+inline constexpr std::string_view reassembleAliases[] = {
+    "SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY",
+    "SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY"};
+inline constexpr std::string_view rangeDistanceAliases[] = {
+    "SVMP_NS_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE",
+    "SVMP_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE"};
+inline constexpr std::string_view constantKktDistanceAliases[] = {
+    "SVMP_NS_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE",
+    "SVMP_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE"};
+inline constexpr std::string_view initializeAliases[] = {
+    "SVMP_NS_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER",
+    "SVMP_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER"};
+
+inline constexpr FE::analysis::NewtonAnalysisEnvironmentAliases newtonAnalysisAliases{
+    .names = &environmentRegistry,
+    .rows = {.observe = rowContributionAliases,
+             .matrix_support = matrixSupportAliases,
+             .matrix_summary = matrixSummaryAliases,
+             .summary_operators = summaryOperatorAliases,
+             .residual_samples = residualSampleAliases,
+             .residual_field = "Pressure",
+             .subject = "pressure",
+             .phase_prefix = "pressure_row_contribution"},
+    .constraint_range = {.observe = conservativeBalanceAliases,
+                         .reassemble = reassembleAliases,
+                         .range_distance = rangeDistanceAliases,
+                         .constant_kkt_distance = constantKktDistanceAliases,
+                         .initialize = initializeAliases,
+                         .record_vocabulary = &certificateRecords}};
+
+} // namespace free_surface
 
 } // namespace navier_stokes
 } // namespace formulations

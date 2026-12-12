@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetRecords.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include "Application/Core/LevelSetEquationInputSnapshot.h"
 #include "Application/Tests/Support/ConservativePhaseRegionKinds.h"

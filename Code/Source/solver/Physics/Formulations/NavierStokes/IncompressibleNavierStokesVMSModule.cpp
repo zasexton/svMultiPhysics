@@ -23,7 +23,6 @@
  * The physical laws and the Forms consuming those declarations stay here.
  */
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetRecords.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"

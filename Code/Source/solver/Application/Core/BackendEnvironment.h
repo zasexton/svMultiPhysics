@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/CertificateEnvironment.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 namespace application::core {
 
@@ -19,7 +19,7 @@ inline const svmp::FE::environment::EnvironmentNameRegistry& applicationEnvironm
          "replaces the BlockSchur momentum approximation (diag-k, blockdiag-k, ilu-k, asm-k)"},
     };
     static const env::EnvironmentNameRegistry registry(
-        svmp::Physics::formulations::navier_stokes::free_surface::environmentRegistry(), legacy);
+        svmp::Physics::formulations::navier_stokes::free_surface::environmentRegistry, legacy);
     return registry;
 }
 

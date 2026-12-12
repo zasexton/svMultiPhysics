@@ -64,8 +64,6 @@
 #include "FE/Geometry/CutQuadratureMapping.h"
 #include "FE/Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "FE/Core/DeterministicParallel.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/CertificateEnvironment.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetRecords.h"
 #include "FE/Core/AggregationGuardDiagnostics.h"
 #include "FE/Core/HaloDiagnostics.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
@@ -2383,7 +2381,7 @@ void logWetVolumeDiagnostics(
           requests, cut_context, mesh, n_cells, comm);
   namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
   const double drift_warning_threshold = parseDoubleEnv(
-      free_surface::wetVolumeDriftWarningControl, 1.0e-3, free_surface::environmentRegistry());
+      free_surface::wetVolumeDriftWarningControl, 1.0e-3, free_surface::environmentRegistry);
   for (const auto& diagnostic : diagnostics) {
     const std::string key = diagnostic.level_set_field_name + "|" +
                             diagnostic.domain_id + "|" +
@@ -3784,7 +3782,7 @@ svmp::FE::level_set::LevelSetGeometryHost levelSetGeometryHost(
 {
   namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
   static const bool keep_full_cell_points = svmp::FE::level_set::fullCellPointsRequested(
-      free_surface::environmentRegistry(), free_surface::keepDryCellPointsControl);
+      free_surface::environmentRegistry, free_surface::keepDryCellPointsControl);
   return svmp::FE::level_set::LevelSetGeometryHost{
       .fe_system = sim.fe_system.get(),
       .primary_mesh = sim.primary_mesh.get(),
@@ -4882,8 +4880,8 @@ evaluateStaticCapillaryPressureCertificate(
     // The residual observers the environment switches on, and the probe's
     // own certificate: the deck's range threshold, no environment gates,
     // the initializer on request.
-    auto analysis_method =
-        svmp::Physics::formulations::navier_stokes::free_surface::newtonAnalysisMethodFromEnvironment();
+    auto analysis_method = svmp::FE::analysis::newtonAnalysisMethodFromEnvironment(
+        svmp::Physics::formulations::navier_stokes::free_surface::newtonAnalysisAliases);
     analysis_method.constraint_range =
         svmp::FE::analysis::ConstraintRangeMethod{
             .max_range_distance = static_cast<double>(
@@ -7121,7 +7119,8 @@ void ApplicationDriver::runSteadyState(SimulationComponents& sim, const Paramete
   newton_opts.extensions =
       svmp::FE::analysis::buildNewtonAnalysisExtensions(
           *sim.fe_system,
-          svmp::Physics::formulations::navier_stokes::free_surface::newtonAnalysisMethodFromEnvironment())
+          svmp::FE::analysis::newtonAnalysisMethodFromEnvironment(
+              svmp::Physics::formulations::navier_stokes::free_surface::newtonAnalysisAliases))
           .extensions;
   svmp::FE::timestepping::NewtonSolver newton(newton_opts);
   svmp::FE::timestepping::NewtonWorkspace workspace;
@@ -7337,7 +7336,8 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   opts.newton.extensions =
       svmp::FE::analysis::buildNewtonAnalysisExtensions(
           *sim.fe_system,
-          svmp::Physics::formulations::navier_stokes::free_surface::newtonAnalysisMethodFromEnvironment())
+          svmp::FE::analysis::newtonAnalysisMethodFromEnvironment(
+              svmp::Physics::formulations::navier_stokes::free_surface::newtonAnalysisAliases))
           .extensions;
 
   const auto transient_cut_topology_preflight_comm =

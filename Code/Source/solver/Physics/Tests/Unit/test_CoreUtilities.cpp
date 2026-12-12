@@ -8,7 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "Physics/Core/Domain.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/CertificateEnvironment.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Core/JITRuntimePolicy.h"
 #include "Physics/Core/PhysicsModule.h"
 #include "Physics/Core/TemporalValues.h"
@@ -80,7 +80,7 @@ protected:
     void SetUp() override
     {
         namespace fs = formulations::navier_stokes::free_surface;
-        for (const auto* setting : fs::environmentRegistry().declarations()) {
+        for (const auto* setting : fs::environmentRegistry.declarations()) {
             if (std::string_view(setting->owner) == "FE/Analysis/ConstraintRangeCertificate") {
                 clean_.push_back(std::make_unique<ScopedEnvVar>(setting->name, std::nullopt));
             }
@@ -98,7 +98,7 @@ TEST_F(FreeSurfaceCertificateEnvironment, KeepsAliasPrecedenceAndReadsCachePolic
     ScopedEnvVar fallback("SVMP_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC", "1");
     ScopedEnvVar canonical("SVMP_FE_CONSTRAINT_RANGE_DIAGNOSTIC", std::nullopt);
     ScopedEnvVar repeat("SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY", "0");
-    const auto method = fs::newtonAnalysisMethodFromEnvironment().constraint_range;
+    const auto method = FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).constraint_range;
     EXPECT_FALSE(method.observe);
     ASSERT_NE(method.reassemble_each_sample, nullptr);
     EXPECT_FALSE(method.reassemble_each_sample());
@@ -109,10 +109,10 @@ TEST_F(FreeSurfaceCertificateEnvironment, KeepsAliasPrecedenceAndReadsCachePolic
         EXPECT_FALSE(method.reassemble_each_sample());
     }
     ScopedEnvVar empty_primary("SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC", "");
-    EXPECT_TRUE(fs::newtonAnalysisMethodFromEnvironment().constraint_range.observe);
+    EXPECT_TRUE(FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).constraint_range.observe);
     EXPECT_FALSE(FE::analysis::constraintRangeMethodFromEnvironment().observe);
     ScopedEnvVar override("SVMP_FE_CONSTRAINT_RANGE_DIAGNOSTIC", "0");
-    EXPECT_FALSE(fs::newtonAnalysisMethodFromEnvironment().constraint_range.observe);
+    EXPECT_FALSE(FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).constraint_range.observe);
 }
 
 TEST(RowObservationEnvironment, BindsCanonicalAndLegacyControlsAtTheirOwners)
@@ -126,11 +126,11 @@ TEST(RowObservationEnvironment, BindsCanonicalAndLegacyControlsAtTheirOwners)
     ScopedEnvVar alias_row(alias, "true");
     EXPECT_TRUE(FE::analysis::newtonAnalysisMethodFromEnvironment().observe_row_contributions);
     EXPECT_EQ(FE::environment::EnvironmentNameRegistry::solver().find(alias), nullptr);
-    EXPECT_TRUE(fs::newtonAnalysisMethodFromEnvironment().observe_row_contributions);
+    EXPECT_TRUE(FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).observe_row_contributions);
     ScopedEnvVar canonical_off(canonical, "0");
     EXPECT_FALSE(FE::analysis::newtonAnalysisMethodFromEnvironment().observe_row_contributions);
     // These legacy flags have always combined by logical OR.
-    EXPECT_TRUE(fs::newtonAnalysisMethodFromEnvironment().observe_row_contributions);
+    EXPECT_TRUE(FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).observe_row_contributions);
 
     ScopedEnvVar field("SVMP_NEWTON_FIELD_RESIDUAL_FIELD", std::nullopt);
     ScopedEnvVar samples("SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS", "");
@@ -138,7 +138,7 @@ TEST(RowObservationEnvironment, BindsCanonicalAndLegacyControlsAtTheirOwners)
     ScopedEnvVar primary_ops("SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", "");
     ScopedEnvVar alias_ops("SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", "continuity");
     ScopedEnvVar generic_ops("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", std::nullopt);
-    const auto rows = fs::newtonAnalysisMethodFromEnvironment().row_options;
+    const auto rows = FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).row_options;
     EXPECT_EQ(rows.residual_field, "Pressure");
     EXPECT_EQ(rows.residual_samples, (std::vector<FE::GlobalIndex>{7, 8, 9}));
     EXPECT_TRUE(rows.matrix_support);
@@ -147,7 +147,7 @@ TEST(RowObservationEnvironment, BindsCanonicalAndLegacyControlsAtTheirOwners)
     ScopedEnvVar preferred_ops("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", "other");
     EXPECT_STREQ(rows.summary_operators(), "other");
     ScopedEnvVar explicit_samples("SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS", "3");
-    EXPECT_EQ(fs::newtonAnalysisMethodFromEnvironment().row_options.residual_samples,
+    EXPECT_EQ(FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).row_options.residual_samples,
               (std::vector<FE::GlobalIndex>{3}));
 }
 
@@ -156,11 +156,11 @@ TEST(FreeSurfaceGeometryEnvironment, OwnsTheWetVolumeDriftWarningControl)
     namespace fs = formulations::navier_stokes::free_surface;
     constexpr auto name = "SVMP_WET_VOLUME_DRIFT_WARNING";
     EXPECT_EQ(FE::environment::EnvironmentNameRegistry::solver().find(name), nullptr);
-    const auto* control = fs::environmentRegistry().find(name);
+    const auto* control = fs::environmentRegistry.find(name);
     ASSERT_NE(control, nullptr);
     EXPECT_EQ(control->type, FE::environment::ValueType::Real);
     ScopedEnvVar value(name, "0.25");
-    EXPECT_STREQ(fs::environmentRegistry().value(name), "0.25");
+    EXPECT_STREQ(fs::environmentRegistry.value(name), "0.25");
 }
 
 TEST(FreeSurfaceGeometryEnvironment, PreservesFullCellPointRetentionFlag)
@@ -168,23 +168,23 @@ TEST(FreeSurfaceGeometryEnvironment, PreservesFullCellPointRetentionFlag)
     namespace fs = formulations::navier_stokes::free_surface;
     constexpr auto legacy = "SVMP_KEEP_DRY_CELL_POINTS";
     EXPECT_EQ(FE::environment::EnvironmentNameRegistry::solver().find(legacy), nullptr);
-    EXPECT_NE(fs::environmentRegistry().find(legacy), nullptr);
+    EXPECT_NE(fs::environmentRegistry.find(legacy), nullptr);
     EXPECT_NE(FE::environment::EnvironmentNameRegistry::solver().find("SVMP_KEEP_FULL_CELL_POINTS"), nullptr);
     EXPECT_STREQ(fs::keepDryCellPointsControl, legacy);
     for (const auto* value : {"", "0", "01"}) {
         ScopedEnvVar flag(legacy, value);
-        EXPECT_FALSE(FE::level_set::fullCellPointsRequested(fs::environmentRegistry(), legacy));
+        EXPECT_FALSE(FE::level_set::fullCellPointsRequested(fs::environmentRegistry, legacy));
     }
     for (const auto* value : {"1", "yes", "false"}) {
         ScopedEnvVar flag(legacy, value);
-        EXPECT_TRUE(FE::level_set::fullCellPointsRequested(fs::environmentRegistry(), legacy));
+        EXPECT_TRUE(FE::level_set::fullCellPointsRequested(fs::environmentRegistry, legacy));
     }
 }
 
 TEST_F(FreeSurfaceCertificateEnvironment, SuppliesThePhysicalRecordVocabulary)
 {
     namespace fs = formulations::navier_stokes::free_surface;
-    const auto method = fs::newtonAnalysisMethodFromEnvironment();
+    const auto method = FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases);
     const auto& records = method.constraint_range.vocabulary();
     EXPECT_EQ(records.range, "pressure_representability");
     EXPECT_EQ(records.work_norms[2], "gravitational_potential_virtual_work_norm");
@@ -195,7 +195,7 @@ TEST_F(FreeSurfaceCertificateEnvironment, SuppliesThePhysicalRecordVocabulary)
 TEST_F(FreeSurfaceCertificateEnvironment, NamesEveryNumericalReasonAsBefore)
 {
     namespace fs = formulations::navier_stokes::free_surface;
-    const auto method = fs::newtonAnalysisMethodFromEnvironment();
+    const auto method = FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases);
     const auto& records = method.constraint_range.vocabulary();
     const std::vector<std::pair<std::string_view, std::string_view>> names{
         {"constant_field_action_nonfinite", "constant_pressure_action_nonfinite"},
@@ -242,11 +242,11 @@ TEST_F(FreeSurfaceCertificateEnvironment, PreservesThresholdValidationAndEffecti
     ScopedEnvVar threshold(range, "0.25");
     ScopedEnvVar constant(kkt, "1e-4");
     ScopedEnvVar initializer(initialize, "yes");
-    auto method = fs::newtonAnalysisMethodFromEnvironment().constraint_range;
+    auto method = FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).constraint_range;
     EXPECT_EQ(method.max_range_distance, 0.25);
     EXPECT_EQ(method.max_constant_field_kkt_distance, 1e-4);
     EXPECT_TRUE(method.initialize_constraint_field);
-    const auto& names = fs::environmentRegistry();
+    const auto& names = fs::environmentRegistry;
     const auto& base = FE::environment::EnvironmentNameRegistry::solver();
     std::size_t certificate_aliases = 0;
     for (const auto* declaration : names.declarations()) {
@@ -265,7 +265,7 @@ TEST_F(FreeSurfaceCertificateEnvironment, PreservesThresholdValidationAndEffecti
     EXPECT_NE(record.find(kkt), std::string::npos);
     EXPECT_NE(record.find(initialize), std::string::npos);
     ScopedEnvVar malformed("SVMP_FE_CONSTRAINT_RANGE_MAX_RELATIVE_DISTANCE", "0.01bad");
-    const auto failed = fs::newtonAnalysisMethodFromEnvironment().constraint_range.max_range_distance;
+    const auto failed = FE::analysis::newtonAnalysisMethodFromEnvironment(fs::newtonAnalysisAliases).constraint_range.max_range_distance;
     ASSERT_TRUE(failed.has_value());
     EXPECT_TRUE(std::isnan(*failed));
 }

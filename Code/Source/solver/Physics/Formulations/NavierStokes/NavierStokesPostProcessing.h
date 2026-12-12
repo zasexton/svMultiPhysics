@@ -19,7 +19,6 @@
  * factories collect the groups while they state the terms and pass them in.
  */
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/CertificateEnvironment.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
@@ -524,12 +523,13 @@ inline void declareDiagnosticSets(FE::systems::DiagnosticRegistry& registry, FE:
 {
     registry.declareSet(
         std::string(kPressureRowContributionDiagnostics),
-        free_surface::rowContributionDiagnosticSwitches(), free_surface::environmentRegistry());
+        FE::analysis::rowContributionSwitches(free_surface::rowContributionAliases), free_surface::environmentRegistry);
     // The equilibrium spellings remain explicit compatibility aliases for
     // qualification scripts written while the diagnostic was being designed.
     registry.declareSet(
         std::string(kConservativeBalanceDiagnostics),
-        free_surface::conservativeBalanceDiagnosticSwitches(), free_surface::environmentRegistry());
+        FE::analysis::constraintRangeObserveSwitches(free_surface::conservativeBalanceAliases),
+        free_surface::environmentRegistry);
 
     using Balance = FreeSurfaceConservativeBalanceDiagnosticOperators;
     const auto balance = [&](std::string_view tag) {

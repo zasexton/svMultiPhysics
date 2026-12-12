@@ -14,7 +14,6 @@
  * `IncompressibleNavierStokesVMSModule.cpp` the statement of the weak form.
  */
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetRecords.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "Physics/Options/NavierStokesOptionRules.h"

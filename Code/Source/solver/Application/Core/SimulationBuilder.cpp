@@ -23,7 +23,7 @@
 #include "FE/Systems/SystemManifest.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "Mesh/Mesh.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetRecords.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Core/PhysicsModule.h"
 #include "Physics/Core/EquationModuleInput.h"
 #include "Physics/Options/NavierStokesOptionSchema.h"
