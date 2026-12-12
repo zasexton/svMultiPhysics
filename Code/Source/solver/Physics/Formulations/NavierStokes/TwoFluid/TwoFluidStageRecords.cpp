@@ -1708,14 +1708,14 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
             local_tokens,
             static_cast<std::uint64_t>(
                 two_fluid_accepted_stage_diagnostic_history_.size()));
-        appendCanonicalWord(
-            local_tokens, static_cast<std::uint64_t>(states.size()));
-        for (const auto& state : states) {
-            appendCanonicalZeroExtended(local_tokens, state.interface_marker);
-            appendTwoFluidGeometryRevision(
-                local_tokens, state.geometry_revision);
-            appendTwoFluidDiagnosticState(local_tokens, state.diagnostics);
-        }
+        appendCanonicalSequence(
+            local_tokens,
+            states,
+            [](CanonicalWords& out, const auto& state) {
+                appendCanonicalZeroExtended(out, state.interface_marker);
+                appendTwoFluidGeometryRevision(out, state.geometry_revision);
+                appendTwoFluidDiagnosticState(out, state.diagnostics);
+            });
     };
     requireAgreedRecordWords(collective, kStageWordsTexts, stage_words);
     if (two_fluid_accepted_stage_declarations_.empty()) {
@@ -1834,13 +1834,9 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
                 "FESystem::bindPendingTwoFluidMomentumReconciliations: reconciliation does not match the pending raw stage or failed its phasewise gate");
         }
 
-        appendCanonicalWord(
-            local_tokens,
-            static_cast<std::uint64_t>(reconciliations.size()));
-        for (const auto& reconciliation : staged) {
-            appendTwoFluidMomentumReconciliation(
-                local_tokens, reconciliation);
-        }
+        // staged holds a copy of every reconciliation (assigned above).
+        appendCanonicalSequence(
+            local_tokens, staged, appendTwoFluidMomentumReconciliation);
     };
     requireAgreedRecordWords(collective, kReconciliationWordsTexts, binding_words);
 
@@ -1999,13 +1995,15 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
                 });
         }
 
-        appendCanonicalWord(
-            local_tokens, static_cast<std::uint64_t>(staged.size()));
-        for (const auto& [record_index, numerics] : staged) {
-            appendCanonicalWord(
-                local_tokens, static_cast<std::uint64_t>(record_index));
-            appendTwoFluidAcceptedStageNumerics(local_tokens, numerics);
-        }
+        appendCanonicalSequence(
+            local_tokens,
+            staged,
+            [](CanonicalWords& out, const auto& entry) {
+                const auto& [record_index, numerics] = entry;
+                appendCanonicalWord(
+                    out, static_cast<std::uint64_t>(record_index));
+                appendTwoFluidAcceptedStageNumerics(out, numerics);
+            });
     };
     requireAgreedRecordWords(collective, kNumericsWordsTexts, binding_words);
 
