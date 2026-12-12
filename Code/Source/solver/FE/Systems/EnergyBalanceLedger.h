@@ -165,8 +165,16 @@ private:
     std::array<std::vector<ChannelDeclaration>, 4> channels_{};
 };
 
-/// Sum of @p values in their order (the first value, then each added).
-[[nodiscard]] double sumInOrder(std::span<const double> values) noexcept;
+/**
+ * @brief Sum of @p values in their order: the first value, negated when its
+ *        sign is -1, then each later value added, or subtracted when its
+ *        sign is -1.
+ *
+ * With empty @p signs every value is added; with no values the sum is +0.0.
+ * @p signs is empty or holds one entry per value, each +1 or -1.
+ */
+[[nodiscard]] double sumInOrder(std::span<const double> values,
+                                std::span<const int> signs = {}) noexcept;
 
 /// sum(after) - before[0] - before[1] - ..., evaluated left to right.
 [[nodiscard]] double energyChange(std::span<const double> after,

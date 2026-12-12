@@ -260,6 +260,19 @@ TEST(EnergyBalanceLedger, SumsAndIdentityHelpersFoldLeftToRight)
     EXPECT_TRUE(sameBits(systems::sumInOrder({}), 0.0));
     const std::vector<double> negative_zero{-0.0};
     EXPECT_TRUE(std::signbit(systems::sumInOrder(negative_zero)));
+    // Signs: the first value negated at -1, each later value subtracted at -1.
+    const std::vector<double> cancelling{1.0e16, 1.0, 1.0e16};
+    const std::vector<int> add_add_subtract{1, 1, -1};
+    EXPECT_TRUE(sameBits(systems::sumInOrder(cancelling, add_add_subtract), (1.0e16 + 1.0) - 1.0e16));
+    EXPECT_TRUE(sameBits(systems::sumInOrder(cancelling, add_add_subtract), 0.0));
+    const std::vector<double> positive_zero{+0.0};
+    const std::vector<int> subtract{-1};
+    EXPECT_TRUE(std::signbit(systems::sumInOrder(positive_zero, subtract)));
+    const std::vector<double> difference{0.7, 0.25 * 0.9};
+    const std::vector<int> add_subtract{1, -1};
+    EXPECT_TRUE(sameBits(systems::sumInOrder(difference, add_subtract), 0.7 - 0.25 * 0.9));
+    const std::vector<int> all_added{1, 1, 1, 1};
+    EXPECT_TRUE(sameBits(systems::sumInOrder(terms, all_added), systems::sumInOrder(terms)));
     const std::vector<double> after{0.1, 0.2};
     const std::vector<double> before{0.3};
     EXPECT_TRUE(sameBits(systems::energyChange(after, before), (0.1 + 0.2) - 0.3));

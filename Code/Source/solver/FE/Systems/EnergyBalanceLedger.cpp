@@ -306,14 +306,21 @@ const char* energyBalanceRejectionReasonName(EnergyBalanceRejectionReason reason
     return "invalid";
 }
 
-double sumInOrder(std::span<const double> values) noexcept
+double sumInOrder(std::span<const double> values, std::span<const int> signs) noexcept
 {
     if (values.empty()) {
         return 0.0;
     }
-    double sum = values.front();
+    const auto subtracted = [signs](std::size_t i) noexcept {
+        return i < signs.size() && signs[i] == -1;
+    };
+    double sum = subtracted(0u) ? -values.front() : values.front();
     for (std::size_t i = 1; i < values.size(); ++i) {
-        sum += values[i];
+        if (subtracted(i)) {
+            sum -= values[i];
+        } else {
+            sum += values[i];
+        }
     }
     return sum;
 }
@@ -691,28 +698,40 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
                 throw std::invalid_argument(sentence(subject) + " channel '" + qualified +
                                             "' requires the input '" + identity.input + "'.");
             }
-            std::vector<double> after;
-            std::vector<double> before;
-            after.reserve(identity.operands.size());
-            before.reserve(identity.operands.size());
-            for (const auto& name : identity.operands) {
-                const auto position = catalogue_.position(EnergyChannelKind::Stored, name);
-                after.push_back(values.stored_physical_endpoint[position]);
-                before.push_back(values.stored_before[position]);
-            }
+            // Each rule is one signed sum of its terms in order: StoredTransport
+            // adds the physical-endpoint values of its stored channels, then
+            // subtracts their values before and dt * P; DomainTransport is P
+            // less the one stored value before; StepWork is dt * P.
+            std::vector<double> terms;
+            std::vector<int> signs;
+            const auto add = [&terms, &signs](double term, int sign) {
+                terms.push_back(term);
+                signs.push_back(sign);
+            };
+            const auto stored_position = [this](const std::string& name) {
+                return catalogue_.position(EnergyChannelKind::Stored, name);
+            };
             switch (identity.rule) {
                 case Rule::StoredTransport:
-                    slots[i] = transportCouplingWork(energyChange(after, before), dt, input->value);
+                    for (const auto& name : identity.operands) {
+                        add(values.stored_physical_endpoint[stored_position(name)], 1);
+                    }
+                    for (const auto& name : identity.operands) {
+                        add(values.stored_before[stored_position(name)], -1);
+                    }
+                    add(dt * input->value, -1);
                     break;
                 case Rule::DomainTransport:
-                    slots[i] = input->value - before.front();
+                    add(input->value, 1);
+                    add(values.stored_before[stored_position(identity.operands.front())], -1);
                     break;
                 case Rule::StepWork:
-                    slots[i] = dt * input->value;
+                    add(dt * input->value, 1);
                     break;
                 case Rule::Supplied:
-                    break;
+                    continue;
             }
+            slots[i] = sumInOrder(terms, signs);
         }
     }
 
