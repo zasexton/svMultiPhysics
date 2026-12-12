@@ -7994,8 +7994,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration first_configuration;
   first_configuration.transport.level_set.field_name = "phi_first";
-  first_configuration.transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::ConstantVector;
+  first_configuration.transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector;
   first_configuration.static_capillary_equilibrium_enabled = true;
   first_configuration.static_capillary_equilibrium.target_active_measure = 1.25;
   auto first = freezeMaintenanceConfiguration(
@@ -8013,8 +8013,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration second_configuration;
   second_configuration.transport.level_set.field_name = "phi_second";
-  second_configuration.transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::ConstantVector;
+  second_configuration.transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector;
   second_configuration.transport.kinematic_reconciliation.enabled = true;
   auto second = freezeMaintenanceConfiguration(
       std::move(second_configuration));
@@ -8041,8 +8041,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
        [](auto& requests) {
          requests[0] = withMaintenanceConfiguration(
              requests[0], [&](auto& configured) {
-               configured.transport.velocity.source =
-                   svmp::FE::level_set::LevelSetVelocitySource::
+               configured.transport.advection.source =
+                   svmp::FE::level_set::LevelSetAdvectionSource::
                    CoupledField;
              });
        }},
@@ -8190,8 +8190,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI, IntegratesOwnedQuadraticVelocityOnce
   state.u = solution;
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration configuration;
   configuration.transport.conservative_phase.phase_indicator.field_name = "q";
-  configuration.transport.velocity.field_name = "u";
-  configuration.transport.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
+  configuration.transport.advection.field_name = "u";
+  configuration.transport.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
   auto request = freezeMaintenanceConfiguration(std::move(configuration));
   ConservativePhaseRequestViews views(std::span<const LevelSetMaintenanceRequest>(&request, 1u));
   std::vector<Real> couplings;
@@ -8246,7 +8246,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   baseline_request.phase_field_name = "phase";
   baseline_request.velocity_field_name = "velocity";
   baseline_request.velocity_source =
-      svmp::FE::level_set::LevelSetVelocitySource::ConstantVector;
+      svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector;
   baseline_request.graph_identity.dimension = 2;
   baseline_request.graph_identity.nodes = 2u;
   baseline_request.graph_identity.edges = 1u;

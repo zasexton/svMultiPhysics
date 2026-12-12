@@ -1200,7 +1200,7 @@ TEST(LevelSetTransport, ValidatesFieldOptions)
         std::invalid_argument);
 
     options.level_set.field_name = "phi";
-    options.velocity.field_name.clear();
+    options.advection.field_name.clear();
     FE::systems::FESystem empty_velocity_name_system(mesh);
     EXPECT_THROW(
         (void)level_set::installLevelSetTransport(
@@ -1221,10 +1221,10 @@ TEST(LevelSetTransport, AutoRegistersConfiguredFields)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.source = level_set::LevelSetFieldSource::PrescribedData;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = velocity_space;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
+    options.advection.auto_register_field = true;
+    options.advection.space = velocity_space;
 
     const auto kernels = level_set::installLevelSetTransport(system, phi_space, options);
 
@@ -1247,10 +1247,10 @@ TEST(LevelSetTransport, DeclaresTheConvergenceCriterionOfItsField)
     FE::systems::FESystem system(mesh);
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = vectorSpace(mesh);
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
+    options.advection.auto_register_field = true;
+    options.advection.space = vectorSpace(mesh);
     options.residual_criterion = {.declared = true, .abs_tolerance = 1e-9, .rel_tolerance = 1e-4};
     (void)level_set::installLevelSetTransport(system, scalarSpace(mesh), options);
     const auto& criteria = system.fieldConvergenceCriteria();
@@ -1269,8 +1269,8 @@ TEST(LevelSetTransport,
     FE::systems::FESystem system(mesh);
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
-    options.velocity.source =
-        level_set::LevelSetVelocitySource::ConstantVector;
+    options.advection.source =
+        level_set::LevelSetAdvectionSource::ConstantVector;
     options.conservative_phase.enabled = true;
     options.conservative_phase.phase_indicator.field_name = "phase";
 
@@ -1372,9 +1372,9 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.source =
-        level_set::LevelSetVelocitySource::MaterialInterfacePhasePair;
-    options.velocity.material_interface_marker = 17;
+    options.advection.source =
+        level_set::LevelSetAdvectionSource::MaterialInterfacePhasePair;
+    options.advection.material_interface_marker = 17;
     options.conservative_phase.enabled = true;
     options.conservative_phase.phase_indicator.field_name = "phase";
     options.interface_kinematic.enabled = true;
@@ -1416,9 +1416,9 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.source =
-        level_set::LevelSetVelocitySource::MaterialInterfacePhasePair;
-    options.velocity.material_interface_marker = 17;
+    options.advection.source =
+        level_set::LevelSetAdvectionSource::MaterialInterfacePhasePair;
+    options.advection.material_interface_marker = 17;
     options.conservative_phase.enabled = true;
     options.conservative_phase.phase_indicator.field_name = "phase";
     options.interface_kinematic.enabled = true;
@@ -1448,9 +1448,9 @@ TEST(LevelSetTransport,
         level_set::LevelSetTransportOptions options{};
         options.level_set.field_name = "phi";
         options.level_set.auto_register_field = false;
-        options.velocity.source =
-            level_set::LevelSetVelocitySource::MaterialInterfacePhasePair;
-        options.velocity.material_interface_marker = 17;
+        options.advection.source =
+            level_set::LevelSetAdvectionSource::MaterialInterfacePhasePair;
+        options.advection.material_interface_marker = 17;
         options.conservative_phase.enabled = true;
         options.conservative_phase.phase_indicator.field_name = "phase";
         options.interface_kinematic.enabled = true;
@@ -1492,8 +1492,8 @@ TEST(LevelSetTransport,
     FE::systems::FESystem system(mesh);
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
-    options.velocity.source =
-        level_set::LevelSetVelocitySource::ConstantVector;
+    options.advection.source =
+        level_set::LevelSetAdvectionSource::ConstantVector;
     options.conservative_phase.enabled = true;
     options.conservative_phase.phase_indicator.field_name = "phase";
     (void)level_set::installLevelSetTransport(system, phi_space, options);
@@ -1551,8 +1551,8 @@ TEST(LevelSetTransport,
         FE::systems::FESystem system(mesh);
         level_set::LevelSetTransportOptions options{};
         options.level_set.field_name = "phi";
-        options.velocity.source =
-            level_set::LevelSetVelocitySource::ConstantVector;
+        options.advection.source =
+            level_set::LevelSetAdvectionSource::ConstantVector;
         options.conservative_phase.enabled = true;
         configure(options);
         try {
@@ -1617,10 +1617,10 @@ TEST(LevelSetTransport, InstallsOnConfiguredOperatorTag)
     options.operator_tag = "equations";
     options.level_set.field_name = "phi";
     options.level_set.source = level_set::LevelSetFieldSource::PrescribedData;
-    options.velocity.field_name = "Velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = velocity_space;
+    options.advection.field_name = "Velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
+    options.advection.auto_register_field = true;
+    options.advection.space = velocity_space;
 
     const auto kernels = level_set::installLevelSetTransport(system, phi_space, options);
 
@@ -1640,10 +1640,10 @@ TEST(LevelSetTransport, AutoRegistersCoupledVelocityAsUnknownWhenRequested)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.source = level_set::LevelSetFieldSource::PrescribedData;
-    options.velocity.field_name = "Velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = velocity_space;
+    options.advection.field_name = "Velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
+    options.advection.auto_register_field = true;
+    options.advection.space = velocity_space;
 
     const auto kernels = level_set::installLevelSetTransport(system, phi_space, options);
 
@@ -1670,8 +1670,8 @@ TEST(LevelSetTransport, InstallsResidualFormStructure)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
 
     (void)level_set::installLevelSetTransport(system, phi_space, options);
 
@@ -1696,8 +1696,8 @@ TEST(LevelSetTransport, ConservativeDivergenceTransportUsesDivergenceResidual)
     options.transport_form = level_set::LevelSetTransportForm::ConservativeDivergence;
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
 
     (void)level_set::installLevelSetTransport(system, phi_space, options);
 
@@ -1719,8 +1719,8 @@ TEST(LevelSetTransport, SUPGUsesTransientDirectionalMetric)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
     options.supg.enabled = true;
 
     (void)level_set::installLevelSetTransport(system, phi_space, options);
@@ -1755,8 +1755,8 @@ void expectSimplexSUPGResidual(int dim, const std::vector<svmp::real_t>& coordin
         level_set::LevelSetTransportOptions options;
         options.level_set.field_name = "phi";
         options.level_set.auto_register_field = false;
-        options.velocity.source = level_set::LevelSetVelocitySource::ConstantVector;
-        options.velocity.constant_value = {2.0, 1.0, 0.5};
+        options.advection.source = level_set::LevelSetAdvectionSource::ConstantVector;
+        options.advection.constant_value = {2.0, 1.0, 0.5};
         options.supg.enabled = true;
         (void)level_set::installLevelSetTransport(system, scalar, options);
         system.setup();
@@ -1819,8 +1819,8 @@ TEST(LevelSetTransport, SUPGJitRequestUsesCompiledPath)
     options.operator_tag = "equations";
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
     options.supg.enabled = true;
 
     FE::systems::FormInstallOptions install_options{};
@@ -1865,8 +1865,8 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
     options.supg.enabled = true;
 
     FE::systems::FormInstallOptions install_options{};
@@ -1980,9 +1980,9 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source =
-        level_set::LevelSetVelocitySource::CoupledField;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source =
+        level_set::LevelSetAdvectionSource::CoupledField;
     options.supg.enabled = true;
 
     FE::systems::FormInstallOptions install_options{};
@@ -2151,9 +2151,9 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source =
-        level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source =
+        level_set::LevelSetAdvectionSource::PrescribedData;
     options.supg.enabled = true;
     options.supg.tau_scale = 0.5;
     options.supg.transient_scale = 2.0;
@@ -2322,11 +2322,11 @@ TEST(LevelSetTransport,
     options.operator_tag = "equations";
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "extension_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = velocity_space;
-    options.velocity.algebraic_extension_source_field_name =
+    options.advection.field_name = "extension_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
+    options.advection.auto_register_field = true;
+    options.advection.space = velocity_space;
+    options.advection.algebraic_extension_source_field_name =
         "physical_velocity";
 
     FE::systems::FormInstallOptions install_options{};
@@ -2363,11 +2363,11 @@ TEST(LevelSetTransport,
     options.operator_tag = "equations";
     options.level_set.field_name = "phi_pending";
     options.level_set.auto_register_field = true;
-    options.velocity.field_name = "extension_pending";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = velocity_space;
-    options.velocity.algebraic_extension_source_field_name =
+    options.advection.field_name = "extension_pending";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
+    options.advection.auto_register_field = true;
+    options.advection.space = velocity_space;
+    options.advection.algebraic_extension_source_field_name =
         "missing_physical_velocity";
 
     EXPECT_THROW(
@@ -2818,11 +2818,11 @@ TEST(LevelSetTransport,
     options.operator_tag = "equations";
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "extension_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = velocity_space;
-    options.velocity.algebraic_extension_source_field_name =
+    options.advection.field_name = "extension_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
+    options.advection.auto_register_field = true;
+    options.advection.space = velocity_space;
+    options.advection.algebraic_extension_source_field_name =
         "physical_velocity";
 
     ASSERT_NO_THROW((void)level_set::installLevelSetTransport(
@@ -2847,8 +2847,8 @@ TEST(LevelSetTransport, SUPGRejectsInvalidTransientControls)
         level_set::LevelSetTransportOptions options{};
         options.level_set.field_name = "phi";
         options.level_set.auto_register_field = false;
-        options.velocity.field_name = "advecting_velocity";
-        options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+        options.advection.field_name = "advecting_velocity";
+        options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
         options.supg.enabled = true;
         return options;
     };
@@ -2882,8 +2882,8 @@ TEST(LevelSetTransport, Quad9FlatHorizontalNullModeHasZeroSpatialResidual)
             level_set::LevelSetTransportOptions options{};
             options.level_set.field_name = "phi";
             options.level_set.auto_register_field = false;
-            options.velocity.source = level_set::LevelSetVelocitySource::ConstantVector;
-            options.velocity.constant_value = {0.1, 0.0, 0.0};
+            options.advection.source = level_set::LevelSetAdvectionSource::ConstantVector;
+            options.advection.constant_value = {0.1, 0.0, 0.0};
             options.supg.enabled = stabilized;
 
             (void)level_set::installLevelSetTransport(system, phi_space, options);
@@ -2949,8 +2949,8 @@ TEST(LevelSetTransport, Quad9TravelingLinearModeHasZeroStabilizedResidual)
           level_set::LevelSetTransportOptions options{};
           options.level_set.field_name = "phi";
           options.level_set.auto_register_field = false;
-          options.velocity.source = level_set::LevelSetVelocitySource::ConstantVector;
-          options.velocity.constant_value = {speed, 0.0, 0.0};
+          options.advection.source = level_set::LevelSetAdvectionSource::ConstantVector;
+          options.advection.constant_value = {speed, 0.0, 0.0};
           options.supg.enabled = true;
 
           (void)level_set::installLevelSetTransport(system, phi_space, options);
@@ -3017,8 +3017,8 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.source = level_set::LevelSetVelocitySource::ConstantVector;
-    options.velocity.constant_value = {speed_x, speed_y, 0.0};
+    options.advection.source = level_set::LevelSetAdvectionSource::ConstantVector;
+    options.advection.constant_value = {speed_x, speed_y, 0.0};
     options.supg.enabled = true;
 
     (void)level_set::installLevelSetTransport(system, phi_space, options);
@@ -3098,8 +3098,8 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.source = level_set::LevelSetVelocitySource::ConstantVector;
-    options.velocity.constant_value = {0.1, 0.0, 0.0};
+    options.advection.source = level_set::LevelSetAdvectionSource::ConstantVector;
+    options.advection.constant_value = {0.1, 0.0, 0.0};
     options.supg.enabled = false;
 
     (void)level_set::installLevelSetTransport(system, phi_space, options);
@@ -3168,9 +3168,9 @@ TEST(LevelSetTransport,
         level_set::LevelSetTransportOptions options{};
         options.level_set.field_name = "phi";
         options.level_set.auto_register_field = false;
-        options.velocity.source =
-            level_set::LevelSetVelocitySource::ConstantVector;
-        options.velocity.constant_value = {speed, 0.0, 0.0};
+        options.advection.source =
+            level_set::LevelSetAdvectionSource::ConstantVector;
+        options.advection.constant_value = {speed, 0.0, 0.0};
         options.supg.enabled = true;
         options.boundaries.inflow.push_back(
             level_set::LevelSetInflowBoundary{
@@ -3229,8 +3229,8 @@ TEST(LevelSetTransport, AdvectsAndReconcilesBothSlipCornerEndpoints)
     addScalarAndVelocityFields(system, scalar, vector);
     level_set::LevelSetTransportOptions options;
     options.level_set.field_name = "phi";
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
     options.supg.enabled = true;
     (void)level_set::installLevelSetTransport(system, scalar, options);
     system.setup({}, makeSingleTriangleSetupInputs());
@@ -3292,8 +3292,8 @@ TEST(LevelSetTransport, InterfaceKinematicAddsInterfaceResidual)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
     options.interface_kinematic.enabled = true;
     options.interface_kinematic.interface_marker = 77;
     options.interface_kinematic.weight_scale = 2.0;
@@ -3323,8 +3323,8 @@ TEST(LevelSetTransport, MaterialInterfaceResidualIsIndependentOfIsovalue)
         level_set::LevelSetTransportOptions options;
         options.level_set.field_name = "phi";
         options.level_set.auto_register_field = false;
-        options.velocity.field_name = "velocity";
-        options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
+        options.advection.field_name = "velocity";
+        options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
         options.transport_form = form;
         options.interface_kinematic.enabled = penalize;
         options.interface_kinematic.interface_marker = marker;
@@ -3414,8 +3414,8 @@ TEST(LevelSetTransport, ValidatesInterfaceKinematicOptions)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
     options.interface_kinematic.enabled = true;
 
     FE::systems::FESystem marker_system(mesh);
@@ -3452,8 +3452,8 @@ TEST(LevelSetTransport, InflowBoundaryAddsUpwindPenalty)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
     options.boundaries.inflow.push_back(level_set::LevelSetInflowBoundary{
         .boundary_marker = 4,
         .value = FE::Real{1.25},
@@ -3485,8 +3485,8 @@ TEST(LevelSetTransport, OutflowBoundaryIsNatural)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
     options.boundaries.outflow.push_back(
         level_set::LevelSetOutflowBoundary{.boundary_marker = 5});
 
@@ -3546,8 +3546,8 @@ TEST(LevelSetTransport, PrescribedVelocityJacobianMatchesFiniteDifference)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::PrescribedData;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::PrescribedData;
 
     (void)level_set::installLevelSetTransport(system, phi_space, options);
     ASSERT_NO_THROW(system.setup({}, makeSingleTetraSetupInputs()));
@@ -3613,8 +3613,8 @@ TEST(LevelSetTransport, CoupledVelocityJacobianMatchesFiniteDifference)
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "advecting_velocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
+    options.advection.field_name = "advecting_velocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
 
     (void)level_set::installLevelSetTransport(system, phi_space, options);
     ASSERT_NO_THROW(system.setup({}, makeSingleTetraSetupInputs()));
@@ -3701,11 +3701,11 @@ TEST(LevelSetTransport,
     level_set::LevelSetTransportOptions options{};
     options.level_set.field_name = "phi";
     options.level_set.auto_register_field = false;
-    options.velocity.field_name = "LevelSetAdvectionVelocity";
-    options.velocity.source = level_set::LevelSetVelocitySource::CoupledField;
-    options.velocity.auto_register_field = true;
-    options.velocity.space = velocity_space;
-    options.velocity.algebraic_extension_source_field_name = "Velocity";
+    options.advection.field_name = "LevelSetAdvectionVelocity";
+    options.advection.source = level_set::LevelSetAdvectionSource::CoupledField;
+    options.advection.auto_register_field = true;
+    options.advection.space = velocity_space;
+    options.advection.algebraic_extension_source_field_name = "Velocity";
 
     FE::systems::FormInstallOptions install_options{};
     install_options.compiler_options.jit.enable = true;

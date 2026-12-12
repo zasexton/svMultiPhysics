@@ -1431,7 +1431,7 @@ std::optional<LevelSetAdvectionVelocityRequest> levelSetAdvectionVelocityRequest
     request.source_velocity_field_name = keys.source_velocity_field_name;
   }
   if (resolved.isExplicit("Velocity_field_name")) {
-    request.target_velocity_field_name = keys.transport.velocity.field_name;
+    request.target_velocity_field_name = keys.transport.advection.field_name;
   }
   request.operator_tag = keys.transport.operator_tag;
   if (request.operator_tag.empty()) {
@@ -1444,8 +1444,8 @@ std::optional<LevelSetAdvectionVelocityRequest> levelSetAdvectionVelocityRequest
         "Velocity_field_name to be distinct from the physical source velocity field.");
   }
 
-  if (keys.transport.velocity.source !=
-      svmp::FE::level_set::LevelSetVelocitySource::PrescribedData) {
+  if (keys.transport.advection.source !=
+      svmp::FE::level_set::LevelSetAdvectionSource::PrescribedData) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Wet-extension level-set advection requires "
         "<Velocity_source>prescribed_data</Velocity_source> so the transport equation uses "
@@ -6563,8 +6563,8 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
 // requirements of lagged copies (ShadowField::schedule_requirement).
 struct LevelSetTransportFacts {
   std::string level_set_field_name{};
-  svmp::FE::level_set::LevelSetVelocitySource velocity_source{
-      svmp::FE::level_set::LevelSetVelocitySource::CoupledField};
+  svmp::FE::level_set::LevelSetAdvectionSource velocity_source{
+      svmp::FE::level_set::LevelSetAdvectionSource::CoupledField};
   // Field that advects the level set (the fluid velocity for coupled_field,
   // the extension target for prescribed_data).
   std::string advection_velocity_field_name{};
@@ -6614,20 +6614,20 @@ std::string levelSetTransportMismatch(
     return {};
   }
   switch (transport.velocity_source) {
-  case ls::LevelSetVelocitySource::CoupledField:
+  case ls::LevelSetAdvectionSource::CoupledField:
     if (transport.advection_velocity_field_name == velocity_name) {
       return {};
     }
     return "advects the level set with coupled field '" +
            transport.advection_velocity_field_name +
            "', not the free-surface velocity '" + velocity_name + "'";
-  case ls::LevelSetVelocitySource::PrescribedData:
+  case ls::LevelSetAdvectionSource::PrescribedData:
     return "advects the level set with prescribed data '" +
            transport.advection_velocity_field_name +
            "' that is not an extension of the fluid velocity";
-  case ls::LevelSetVelocitySource::ConstantVector:
+  case ls::LevelSetAdvectionSource::ConstantVector:
     return "advects the level set with a constant vector";
-  case ls::LevelSetVelocitySource::MaterialInterfacePhasePair:
+  case ls::LevelSetAdvectionSource::MaterialInterfacePhasePair:
     return "advects the level set with a material-interface phase pair";
   }
   return "uses an unsupported level-set velocity source";
@@ -7592,11 +7592,11 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     }
     LevelSetTransportFacts transport;
     transport.level_set_field_name = equation->options.level_set.field_name;
-    transport.velocity_source = equation->options.velocity.source;
+    transport.velocity_source = equation->options.advection.source;
     transport.advection_velocity_field_name =
-        equation->options.velocity.field_name;
+        equation->options.advection.field_name;
     transport.extension_source_velocity_field_name =
-        equation->options.velocity.algebraic_extension_source_field_name;
+        equation->options.advection.algebraic_extension_source_field_name;
     for (const auto& request : level_set_advection_velocity) {
       if (request.level_set_field_name == transport.level_set_field_name &&
           request.target_velocity_field_name ==

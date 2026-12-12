@@ -1608,7 +1608,7 @@ TEST(OpenVesselExamples,
     EXPECT_EQ(
         components
             .resolved_level_set_equations_by_input_index[level_set_index]
-            ->options.velocity.algebraic_extension_source_field_name,
+            ->options.advection.algebraic_extension_source_field_name,
         "Velocity");
 
     ASSERT_TRUE(components.linear_solver);

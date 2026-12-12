@@ -918,7 +918,7 @@ TEST(LevelSetKinematicReconciliation, RedistancingIsJudgedByItsOwnVolumeAndDispl
     history.setDt(0.001);
     auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
     config->transport.level_set.field_name = "phi";
-    config->transport.velocity.field_name = "w";
+    config->transport.advection.field_name = "w";
     config->transport.kinematic_reconciliation.enabled = true;
     config->transport.interface_preserving_redistancing.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
@@ -1007,7 +1007,7 @@ TEST(LevelSetKinematicReconciliation, ReconcilesACandidateWithoutTheCrossingThat
         SCOPED_TRACE(bounds);
         auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
         config->transport.level_set.field_name = "phi";
-        config->transport.velocity.field_name = "w";
+        config->transport.advection.field_name = "w";
         config->transport.kinematic_reconciliation.enabled = true;
         config->transport.sign_definite_patch_bounds.enabled = bounds;
         const auto rejection = level_set::levelSetKinematicCandidateRejection(
@@ -1056,7 +1056,7 @@ TEST(LevelSetKinematicReconciliation, InadmissibleRedistancingKeepsTheReconciled
     history.setDt(0.001);
     auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
     config->transport.level_set.field_name = "phi";
-    config->transport.velocity.field_name = "w";
+    config->transport.advection.field_name = "w";
     config->transport.kinematic_reconciliation.enabled = true;
     config->transport.interface_preserving_redistancing.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
@@ -1131,7 +1131,7 @@ TEST(LevelSetKinematicReconciliation, RedistancingKeepsTheAcceptedFieldWhenItsRe
     history.setDt(0.0);
     auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
     config->transport.level_set.field_name = "phi";
-    config->transport.velocity.field_name = "w";
+    config->transport.advection.field_name = "w";
     config->transport.interface_preserving_redistancing.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
     requests.front().runtime.redistancing_accumulated_displacement = 1.;
@@ -1203,7 +1203,7 @@ TEST(LevelSetKinematicReconciliation, RedistancingCarriesTheRateIntoItsRepresent
     history.setDt(dt);
     auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
     config->transport.level_set.field_name = "phi";
-    config->transport.velocity.field_name = "w";
+    config->transport.advection.field_name = "w";
     config->transport.interface_preserving_redistancing.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
     requests.front().runtime.redistancing_accumulated_displacement = 1.;
@@ -1265,7 +1265,7 @@ TEST(LevelSetKinematicReconciliation, RedistancingTriggerSeesHigherOrderVelocity
     history.setDt(dt);
     auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
     config->transport.level_set.field_name = "phi";
-    config->transport.velocity.field_name = "w";
+    config->transport.advection.field_name = "w";
     config->transport.interface_preserving_redistancing.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
     (void)level_set::applyLevelSetMaintenance({.fe_system = &s.system}, history, requests);
@@ -1302,7 +1302,7 @@ TEST(LevelSetKinematicReconciliation, PatchBoundsKeepAnIslandCarriedBeyondItsPat
     history.setDt(dt);
     auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
     config->transport.level_set.field_name = "phi";
-    config->transport.velocity.field_name = "w";
+    config->transport.advection.field_name = "w";
     config->transport.sign_definite_patch_bounds.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
     const auto baseline = level_set::LevelSetKinematicBaseline{

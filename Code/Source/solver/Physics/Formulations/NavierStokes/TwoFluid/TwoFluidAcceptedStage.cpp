@@ -313,10 +313,10 @@ buildCurrentTwoFluidMomentumReconciliations(
                request.configuration->transport.conservative_phase.reconcile_geometry &&
                request.configuration->transport.level_set.field_name == level_set_name &&
                request.configuration->isovalue == declaration.level_set_isovalue &&
-               request.configuration->transport.velocity.source ==
-                   svmp::FE::level_set::LevelSetVelocitySource::
+               request.configuration->transport.advection.source ==
+                   svmp::FE::level_set::LevelSetAdvectionSource::
                        MaterialInterfacePhasePair &&
-               request.configuration->transport.velocity.material_interface_marker ==
+               request.configuration->transport.advection.material_interface_marker ==
                    declaration.interface_marker;
       };
       const auto count = static_cast<std::size_t>(std::count_if(

@@ -601,19 +601,19 @@ samplePhaseEndpointVelocity(
   std::vector<std::array<svmp::FE::Real, 3>> velocity;
   std::vector<WeightedVelocityField> fields;
   FieldId phase_field = INVALID_FIELD_ID;
-  if (request.configuration->transport.velocity.source ==
-      svmp::FE::level_set::LevelSetVelocitySource::ConstantVector) {
+  if (request.configuration->transport.advection.source ==
+      svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector) {
     std::exception_ptr local_preparation_failure;
     try {
       velocity.resize(graph.nodes);
-      for (const auto value : request.configuration->transport.velocity.constant_value) {
+      for (const auto value : request.configuration->transport.advection.constant_value) {
         if (!std::isfinite(value)) {
           throw std::runtime_error(
               "[svMultiPhysics::Application] Conservative phase constant velocity contains a non-finite component.");
         }
       }
       std::fill(velocity.begin(), velocity.end(),
-                request.configuration->transport.velocity.constant_value);
+                request.configuration->transport.advection.constant_value);
     } catch (...) {
       local_preparation_failure = std::current_exception();
     }
@@ -639,12 +639,12 @@ samplePhaseEndpointVelocity(
     if (phase_field == INVALID_FIELD_ID) {
       throw std::runtime_error("Conservative phase velocity sampling could not resolve its phase field.");
     }
-    if (request.configuration->transport.velocity.source == LevelSetVelocitySource::MaterialInterfacePhasePair) {
+    if (request.configuration->transport.advection.source == LevelSetAdvectionSource::MaterialInterfacePhasePair) {
       const interfaces::MaterialInterfaceTransportVelocityDeclaration* material_declaration = nullptr;
       const auto level_set_field = system.findFieldByName(
           request.configuration->transport.level_set.field_name);
       if (level_set_field == svmp::FE::INVALID_FIELD_ID ||
-          request.configuration->transport.velocity.material_interface_marker < 0) {
+          request.configuration->transport.advection.material_interface_marker < 0) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Conservative phase material-interface velocity sampling requires a level-set field and interface marker.");
       }
@@ -652,7 +652,7 @@ samplePhaseEndpointVelocity(
            system.materialInterfaceTransportVelocityDeclarations()) {
         if (declaration.level_set_field != level_set_field ||
             declaration.interface_marker !=
-                request.configuration->transport.velocity.material_interface_marker) {
+                request.configuration->transport.advection.material_interface_marker) {
           continue;
         }
         if (material_declaration != nullptr) {
@@ -670,7 +670,7 @@ samplePhaseEndpointVelocity(
                 {material_declaration->positive_velocity_field, material_declaration->positive_trace_weight}};
     } else {
       const auto velocity_field = system.findFieldByName(
-          request.configuration->transport.velocity.field_name);
+          request.configuration->transport.advection.field_name);
       if (velocity_field == svmp::FE::INVALID_FIELD_ID) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Conservative phase velocity sampling could not resolve its velocity field.");
@@ -1477,10 +1477,10 @@ buildConservativePhaseCandidateStageSnapshot(
       staged_request.enabled = request.configuration->transport.conservative_phase.enabled;
       staged_request.phase_field_name =
           request.configuration->transport.conservative_phase.phase_indicator.field_name;
-      staged_request.velocity_field_name = request.configuration->transport.velocity.field_name;
-      staged_request.velocity_source = request.configuration->transport.velocity.source;
+      staged_request.velocity_field_name = request.configuration->transport.advection.field_name;
+      staged_request.velocity_source = request.configuration->transport.advection.source;
       staged_request.material_interface_marker =
-          request.configuration->transport.velocity.material_interface_marker;
+          request.configuration->transport.advection.material_interface_marker;
       if (staged_request.enabled) {
         if (!request.runtime.conservative_phase_graph.has_value()) {
           throw std::runtime_error(
@@ -2381,10 +2381,10 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       if (staged_request.enabled != request.configuration->transport.conservative_phase.enabled ||
           staged_request.phase_field_name !=
               request.configuration->transport.conservative_phase.phase_indicator.field_name ||
-          staged_request.velocity_field_name != request.configuration->transport.velocity.field_name ||
-          staged_request.velocity_source != request.configuration->transport.velocity.source ||
+          staged_request.velocity_field_name != request.configuration->transport.advection.field_name ||
+          staged_request.velocity_source != request.configuration->transport.advection.source ||
           staged_request.material_interface_marker !=
-              request.configuration->transport.velocity.material_interface_marker) {
+              request.configuration->transport.advection.material_interface_marker) {
         local_stage_matches = false;
         break;
       }

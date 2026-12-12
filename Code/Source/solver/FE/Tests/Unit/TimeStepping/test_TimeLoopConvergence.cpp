@@ -2712,8 +2712,8 @@ TEST(TimeLoopCallbacks, KinematicBudgetRejectsBeforeCommitAndTheSmallerRetryPres
     ls::LevelSetMaintenanceConfiguration config;
     config.transport.level_set.field_name = "u";
     config.transport.kinematic_reconciliation.enabled = true;
-    config.transport.velocity.field_name = "w";
-    config.transport.velocity.source = ls::LevelSetVelocitySource::PrescribedData;
+    config.transport.advection.field_name = "w";
+    config.transport.advection.source = ls::LevelSetAdvectionSource::PrescribedData;
     fe::systems::FESystem* system = nullptr;
     fe::FieldId w = fe::INVALID_FIELD_ID;
     ls::LevelSetKinematicBaseline baseline;

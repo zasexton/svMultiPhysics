@@ -76,15 +76,15 @@ requireMaterialInterfaceVelocityDeclaration(
     return systems::FieldSourceKind::Unknown;
 }
 
-[[nodiscard]] systems::FieldSourceKind sourceKind(LevelSetVelocitySource source) noexcept
+[[nodiscard]] systems::FieldSourceKind sourceKind(LevelSetAdvectionSource source) noexcept
 {
     switch (source) {
-    case LevelSetVelocitySource::CoupledField:
+    case LevelSetAdvectionSource::CoupledField:
         return systems::FieldSourceKind::Unknown;
-    case LevelSetVelocitySource::PrescribedData:
-    case LevelSetVelocitySource::ConstantVector:
+    case LevelSetAdvectionSource::PrescribedData:
+    case LevelSetAdvectionSource::ConstantVector:
         return systems::FieldSourceKind::PrescribedData;
-    case LevelSetVelocitySource::MaterialInterfacePhasePair:
+    case LevelSetAdvectionSource::MaterialInterfacePhasePair:
         return systems::FieldSourceKind::Unknown;
     }
     return systems::FieldSourceKind::Unknown;
@@ -148,7 +148,7 @@ struct PendingTransportField {
 
 [[nodiscard]] PendingTransportField preflightVelocityField(
     const systems::FESystem& system,
-    const LevelSetVelocityOptions& options,
+    const LevelSetAdvectionOptions& options,
     int expected_dimension)
 {
     const auto existing = system.findFieldByName(options.field_name);
@@ -188,12 +188,12 @@ struct PendingTransportField {
     if (existing != INVALID_FIELD_ID) {
         const bool is_unknown =
             system.fieldParticipatesInUnknownVector(existing);
-        if (options.source == LevelSetVelocitySource::CoupledField &&
+        if (options.source == LevelSetAdvectionSource::CoupledField &&
             !is_unknown) {
             throw std::invalid_argument(
                 "installLevelSetTransport: coupled velocity source must be an unknown field");
         }
-        if (options.source == LevelSetVelocitySource::PrescribedData &&
+        if (options.source == LevelSetAdvectionSource::PrescribedData &&
             is_unknown) {
             throw std::invalid_argument(
                 "installLevelSetTransport: prescribed velocity source must not be an unknown field");
@@ -226,9 +226,9 @@ struct PendingTransportField {
     });
 }
 
-[[nodiscard]] FieldId ensureVelocityField(
+[[nodiscard]] FieldId ensureAdvectionField(
     systems::FESystem& system,
-    const LevelSetVelocityOptions& options)
+    const LevelSetAdvectionOptions& options)
 {
     const auto existing = system.findFieldByName(options.field_name);
     if (existing != INVALID_FIELD_ID) {
@@ -472,16 +472,16 @@ systems::CoupledResidualKernels installLevelSetTransport(
     const LevelSetTransportOptions& options,
     const systems::FormInstallOptions& install_options)
 {
-    const bool material_interface_velocity =
-        options.velocity.source ==
-        LevelSetVelocitySource::MaterialInterfacePhasePair;
+    const bool material_interface_advection =
+        options.advection.source ==
+        LevelSetAdvectionSource::MaterialInterfacePhasePair;
     if (options.level_set.field_name.empty()) {
         throw std::invalid_argument(
             "installLevelSetTransport: level-set field name must be non-empty");
     }
-    if (options.velocity.source != LevelSetVelocitySource::ConstantVector &&
-        !material_interface_velocity &&
-        options.velocity.field_name.empty()) {
+    if (options.advection.source != LevelSetAdvectionSource::ConstantVector &&
+        !material_interface_advection &&
+        options.advection.field_name.empty()) {
         throw std::invalid_argument(
             "installLevelSetTransport: velocity field name must be non-empty");
     }
@@ -515,9 +515,9 @@ systems::CoupledResidualKernels installLevelSetTransport(
             "installLevelSetTransport: operator_tag must be non-empty");
     }
 
-    if (options.velocity.source != LevelSetVelocitySource::ConstantVector &&
-        !material_interface_velocity &&
-        options.level_set.field_name == options.velocity.field_name) {
+    if (options.advection.source != LevelSetAdvectionSource::ConstantVector &&
+        !material_interface_advection &&
+        options.level_set.field_name == options.advection.field_name) {
         throw std::invalid_argument(
             "installLevelSetTransport: level-set and velocity fields must be distinct");
     }
@@ -528,10 +528,10 @@ systems::CoupledResidualKernels installLevelSetTransport(
             "installLevelSetTransport: level-set and conservative phase fields must be distinct");
     }
     if (options.conservative_phase.enabled &&
-        options.velocity.source != LevelSetVelocitySource::ConstantVector &&
-        !material_interface_velocity &&
+        options.advection.source != LevelSetAdvectionSource::ConstantVector &&
+        !material_interface_advection &&
         options.conservative_phase.phase_indicator.field_name ==
-            options.velocity.field_name) {
+            options.advection.field_name) {
         throw std::invalid_argument(
             "installLevelSetTransport: conservative phase and velocity fields must be distinct");
     }
@@ -549,17 +549,17 @@ systems::CoupledResidualKernels installLevelSetTransport(
             "installLevelSetTransport: level-set space dimension must be in [1, 3]");
     }
 
-    if (material_interface_velocity &&
+    if (material_interface_advection &&
         (pending_phi.existing_id == INVALID_FIELD_ID ||
-         options.velocity.material_interface_marker < 0 ||
-         options.velocity.auto_register_field || options.velocity.space ||
-         !options.velocity.algebraic_extension_source_field_name.empty() ||
+         options.advection.material_interface_marker < 0 ||
+         options.advection.auto_register_field || options.advection.space ||
+         !options.advection.algebraic_extension_source_field_name.empty() ||
          options.transport_form != LevelSetTransportForm::Advective ||
          !options.conservative_phase.enabled ||
          !options.conservative_phase.reconcile_geometry ||
          !options.interface_kinematic.enabled ||
          options.interface_kinematic.interface_marker !=
-             options.velocity.material_interface_marker ||
+             options.advection.material_interface_marker ||
          !options.boundaries.inflow.empty() ||
          !options.boundaries.outflow.empty())) {
         throw std::invalid_argument(
@@ -581,20 +581,20 @@ systems::CoupledResidualKernels installLevelSetTransport(
     }
 
     std::optional<PendingTransportField> pending_velocity;
-    if (options.velocity.source != LevelSetVelocitySource::ConstantVector &&
-        !material_interface_velocity) {
+    if (options.advection.source != LevelSetAdvectionSource::ConstantVector &&
+        !material_interface_advection) {
         pending_velocity = preflightVelocityField(
-            system, options.velocity, dimension);
+            system, options.advection, dimension);
     }
 
     const interfaces::MaterialInterfaceTransportVelocityDeclaration*
         material_velocity_declaration = nullptr;
-    if (material_interface_velocity) {
+    if (material_interface_advection) {
         material_velocity_declaration =
             &requireMaterialInterfaceVelocityDeclaration(
                 system,
                 pending_phi.existing_id,
-                options.velocity.material_interface_marker);
+                options.advection.material_interface_marker);
         if (material_velocity_declaration->dimension != dimension) {
             throw std::invalid_argument(
                 "installLevelSetTransport: material-interface phase-pair velocity dimension differs from the level-set space");
@@ -602,35 +602,35 @@ systems::CoupledResidualKernels installLevelSetTransport(
     }
 
     FieldId algebraic_extension_source_id = INVALID_FIELD_ID;
-    if (!options.velocity.algebraic_extension_source_field_name.empty()) {
-        if (options.velocity.source != LevelSetVelocitySource::CoupledField) {
+    if (!options.advection.algebraic_extension_source_field_name.empty()) {
+        if (options.advection.source != LevelSetAdvectionSource::CoupledField) {
             throw std::invalid_argument(
                 "installLevelSetTransport: a state-dependent algebraic velocity extension must be a CoupledField unknown");
         }
-        if (options.velocity.algebraic_extension_source_field_name ==
-            options.velocity.field_name) {
+        if (options.advection.algebraic_extension_source_field_name ==
+            options.advection.field_name) {
             throw std::invalid_argument(
                 "installLevelSetTransport: algebraic extension and physical velocity fields must be distinct");
         }
         if (options.conservative_phase.enabled &&
-            options.velocity.algebraic_extension_source_field_name ==
+            options.advection.algebraic_extension_source_field_name ==
                 options.conservative_phase.phase_indicator.field_name) {
             throw std::invalid_argument(
                 "installLevelSetTransport: conservative phase and physical velocity fields must be distinct");
         }
         algebraic_extension_source_id = system.findFieldByName(
-            options.velocity.algebraic_extension_source_field_name);
+            options.advection.algebraic_extension_source_field_name);
         if (algebraic_extension_source_id == INVALID_FIELD_ID ||
             !system.hasField(
-                options.velocity.algebraic_extension_source_field_name)) {
+                options.advection.algebraic_extension_source_field_name)) {
             throw std::invalid_argument(
                 "installLevelSetTransport: algebraic extension references unknown physical velocity field '" +
-                options.velocity.algebraic_extension_source_field_name + "'");
+                options.advection.algebraic_extension_source_field_name + "'");
         }
         validateVelocityField(
             system,
             algebraic_extension_source_id,
-            options.velocity.algebraic_extension_source_field_name);
+            options.advection.algebraic_extension_source_field_name);
         if (!system.fieldParticipatesInUnknownVector(
                 algebraic_extension_source_id)) {
             throw std::invalid_argument(
@@ -652,7 +652,7 @@ systems::CoupledResidualKernels installLevelSetTransport(
                 pending_velocity->existing_id)) {
             throw std::invalid_argument(
                 "installLevelSetTransport: duplicate algebraic velocity extension constraint for field '" +
-                options.velocity.field_name + "'");
+                options.advection.field_name + "'");
         }
     }
 
@@ -667,10 +667,10 @@ systems::CoupledResidualKernels installLevelSetTransport(
             pending_phase->space);
     }
 
-    FieldId velocity_id = INVALID_FIELD_ID;
-    if (options.velocity.source != LevelSetVelocitySource::ConstantVector &&
-        !material_interface_velocity) {
-        velocity_id = ensureVelocityField(system, options.velocity);
+    FieldId advection_id = INVALID_FIELD_ID;
+    if (options.advection.source != LevelSetAdvectionSource::ConstantVector &&
+        !material_interface_advection) {
+        advection_id = ensureAdvectionField(system, options.advection);
     }
 
     const auto& phi_rec = system.fieldRecord(phi_id);
@@ -678,11 +678,11 @@ systems::CoupledResidualKernels installLevelSetTransport(
     using namespace forms;
     const auto phi = StateField(phi_id, *phi_rec.space, options.level_set.field_name);
     const auto eta = TestField(phi_id, *phi_rec.space, "eta");
-    FormExpr velocity;
+    FormExpr advection;
     FormExpr negative_material_velocity;
     FormExpr positive_material_velocity;
-    FormExpr material_interface_trace_velocity;
-    if (material_interface_velocity) {
+    FormExpr material_interface_trace_advection;
+    if (material_interface_advection) {
         const auto& negative_record = system.fieldRecord(
             material_velocity_declaration->negative_velocity_field);
         const auto& positive_record = system.fieldRecord(
@@ -695,30 +695,30 @@ systems::CoupledResidualKernels installLevelSetTransport(
             material_velocity_declaration->positive_velocity_field,
             *positive_record.space,
             positive_record.name);
-        material_interface_trace_velocity =
+        material_interface_trace_advection =
             FormExpr::constant(
                 material_velocity_declaration->negative_trace_weight) *
                 negative_material_velocity +
             FormExpr::constant(
                 material_velocity_declaration->positive_trace_weight) *
                 positive_material_velocity;
-    } else if (options.velocity.source ==
-               LevelSetVelocitySource::ConstantVector) {
+    } else if (options.advection.source ==
+               LevelSetAdvectionSource::ConstantVector) {
         std::vector<FormExpr> components;
         components.reserve(static_cast<std::size_t>(dimension));
         for (int d = 0; d < dimension; ++d) {
             components.push_back(
-                FormExpr::constant(options.velocity.constant_value[static_cast<std::size_t>(d)]));
+                FormExpr::constant(options.advection.constant_value[static_cast<std::size_t>(d)]));
         }
-        velocity = FormExpr::asVector(std::move(components));
+        advection = FormExpr::asVector(std::move(components));
     } else {
-        const auto& velocity_rec = system.fieldRecord(velocity_id);
-        velocity = options.velocity.source == LevelSetVelocitySource::CoupledField
-                       ? StateField(velocity_id, *velocity_rec.space, options.velocity.field_name)
+        const auto& advection_rec = system.fieldRecord(advection_id);
+        advection = options.advection.source == LevelSetAdvectionSource::CoupledField
+                       ? StateField(advection_id, *advection_rec.space, options.advection.field_name)
                        : FormExpr::discreteField(
-                             velocity_id,
-                             *velocity_rec.space,
-                             options.velocity.field_name);
+                             advection_id,
+                             *advection_rec.space,
+                             options.advection.field_name);
     }
 
     const auto time_residual = dt(phi);
@@ -730,7 +730,7 @@ systems::CoupledResidualKernels installLevelSetTransport(
     };
     auto residual = (time_residual * eta).dx();
     FormExpr bulk_spatial_residual;
-    if (material_interface_velocity) {
+    if (material_interface_advection) {
         const auto negative_spatial_residual =
             spatialResidual(negative_material_velocity);
         const auto positive_spatial_residual =
@@ -745,7 +745,7 @@ systems::CoupledResidualKernels installLevelSetTransport(
                            material_velocity_declaration->interface_marker,
                            CutVolumeSide::Positive);
     } else {
-        bulk_spatial_residual = spatialResidual(velocity);
+        bulk_spatial_residual = spatialResidual(advection);
         residual = residual + (bulk_spatial_residual * eta).dx();
     }
 
@@ -783,7 +783,7 @@ systems::CoupledResidualKernels installLevelSetTransport(
         residual = residual + integrate(streamline_test * time_residual) +
                    integrate(streamline_test * spatial_residual);
     };
-    if (material_interface_velocity) {
+    if (material_interface_advection) {
         appendSupg(
             negative_material_velocity,
             spatialResidual(negative_material_velocity),
@@ -793,12 +793,12 @@ systems::CoupledResidualKernels installLevelSetTransport(
             spatialResidual(positive_material_velocity),
             CutVolumeSide::Positive);
     } else {
-        appendSupg(velocity, bulk_spatial_residual, std::nullopt);
+        appendSupg(advection, bulk_spatial_residual, std::nullopt);
     }
     if (options.interface_kinematic.enabled) {
         // The motion of phi = c satisfies the material derivative at every isovalue.
         const auto& interface_velocity =
-            material_interface_velocity ? material_interface_trace_velocity : velocity;
+            material_interface_advection ? material_interface_trace_advection : advection;
         const auto interface_advection = dot(interface_velocity, grad(phi));
         residual = residual +
                    (FormExpr::constant(options.interface_kinematic.weight_scale) *
@@ -828,9 +828,9 @@ systems::CoupledResidualKernels installLevelSetTransport(
         const int marker = forms::bc::boundaryMarkerOrThrow(
             bc,
             "installLevelSetTransport: inflow boundary");
-        const auto normal_velocity = dot(velocity, FormExpr::normal());
+        const auto normal_advection = dot(advection, FormExpr::normal());
         const auto inflow_speed =
-            FormExpr::constant(0.5) * (abs(normal_velocity) - normal_velocity);
+            FormExpr::constant(0.5) * (abs(normal_advection) - normal_advection);
         const auto target = bc.vertex_value
             ? systems::meshVertexDataField(system,
                                            options.level_set.field_name + "_inflow_" + std::to_string(marker),
@@ -853,9 +853,9 @@ systems::CoupledResidualKernels installLevelSetTransport(
 
     auto install = install_options;
     install.compiler_options.use_symbolic_tangent = true;
-    if (options.velocity.source == LevelSetVelocitySource::CoupledField) {
-        install.extra_trial_fields.push_back(velocity_id);
-    } else if (material_interface_velocity) {
+    if (options.advection.source == LevelSetAdvectionSource::CoupledField) {
+        install.extra_trial_fields.push_back(advection_id);
+    } else if (material_interface_advection) {
         install.extra_trial_fields.push_back(
             material_velocity_declaration->negative_velocity_field);
         install.extra_trial_fields.push_back(
@@ -876,11 +876,11 @@ systems::CoupledResidualKernels installLevelSetTransport(
             options.operator_tag,
             std::make_shared<LevelSetVelocityExtensionConstraintKernel>(
                 LevelSetVelocityExtensionConstraintConfig{
-                    .extension_field = velocity_id,
+                    .extension_field = advection_id,
                     .source_velocity_field =
                         algebraic_extension_source_id,
                     .components =
-                        system.fieldRecord(velocity_id).components,
+                        system.fieldRecord(advection_id).components,
                     .operator_tag = options.operator_tag,
                 }));
     }

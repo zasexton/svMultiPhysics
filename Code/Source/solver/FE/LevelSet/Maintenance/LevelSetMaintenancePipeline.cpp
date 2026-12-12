@@ -164,13 +164,13 @@ LevelSetKinematicBaseline makeLevelSetKinematicBaseline(
     int step)
 {
   const auto& transport = configuration.transport;
-  const bool with_velocity = transport.kinematic_reconciliation.enabled;
+  const bool with_advection = transport.kinematic_reconciliation.enabled;
   if (transport.conservative_phase.enabled ||
-      (with_velocity &&
-       (transport.velocity.source ==
-            svmp::FE::level_set::LevelSetVelocitySource::ConstantVector ||
-        transport.velocity.source ==
-            svmp::FE::level_set::LevelSetVelocitySource::
+      (with_advection &&
+       (transport.advection.source ==
+            svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector ||
+        transport.advection.source ==
+            svmp::FE::level_set::LevelSetAdvectionSource::
                 MaterialInterfacePhasePair))) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Level-set kinematic reconciliation "
@@ -182,15 +182,15 @@ LevelSetKinematicBaseline makeLevelSetKinematicBaseline(
   baseline.level_set_field =
       system.findFieldByName(transport.level_set.field_name);
   baseline.velocity_field =
-      with_velocity ? system.findFieldByName(transport.velocity.field_name)
+      with_advection ? system.findFieldByName(transport.advection.field_name)
                     : svmp::FE::INVALID_FIELD_ID;
   if (baseline.level_set_field == svmp::FE::INVALID_FIELD_ID ||
-      (with_velocity &&
+      (with_advection &&
        baseline.velocity_field == svmp::FE::INVALID_FIELD_ID)) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Level-set kinematic reconciliation "
         "could not find field '" + transport.level_set.field_name +
-        "' or its transport velocity '" + transport.velocity.field_name +
+        "' or its transport velocity '" + transport.advection.field_name +
         "'.");
   }
   const auto offset = static_cast<std::size_t>(
@@ -204,7 +204,7 @@ LevelSetKinematicBaseline makeLevelSetKinematicBaseline(
   }
   const auto begin = fe_solution.begin() + static_cast<std::ptrdiff_t>(offset);
   baseline.level_set.assign(begin, begin + static_cast<std::ptrdiff_t>(count));
-  if (with_velocity) {
+  if (with_advection) {
     baseline.velocity = levelSetTransportVelocityCoefficients(
         system, baseline.velocity_field, fe_solution);
   }
@@ -338,7 +338,7 @@ LevelSetKinematicReconciliationResult solveKinematicCandidate(
     const auto bounds = boundLevelSetOnSignDefinitePatches(
         system.meshAccess(), system.fieldDofHandler(field), volume_options.isovalue, volume_options.tolerance,
         baseline->level_set, transported, bounded,
-        configuration.transport.velocity.source == LevelSetVelocitySource::ConstantVector ? nullptr
+        configuration.transport.advection.source == LevelSetAdvectionSource::ConstantVector ? nullptr
                                                                                             : &bound_transport);
     if (bounds.success && bounds.sign_changes_prevented > 0u) {
       const auto side = [&](Real value) {
@@ -515,12 +515,12 @@ void boundMaintainedLevelSetPatches(
   // The bound holds only where the characteristic foot stays in the patch;
   // a nodal transport velocity of the step tells where.
   const auto velocity_field = host.fe_system->findFieldByName(
-      request.configuration->transport.velocity.field_name);
+      request.configuration->transport.advection.field_name);
   std::optional<svmp::FE::level_set::LevelSetPatchBoundTransport> transport;
   std::vector<svmp::FE::Real> transported_velocity;
   if (velocity_field != svmp::FE::INVALID_FIELD_ID &&
-      request.configuration->transport.velocity.source !=
-          svmp::FE::level_set::LevelSetVelocitySource::ConstantVector) {
+      request.configuration->transport.advection.source !=
+          svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector) {
     transported_velocity = levelSetTransportVelocityCoefficients(
         *host.fe_system, velocity_field, fe_solution);
     transport = svmp::FE::level_set::LevelSetPatchBoundTransport{
@@ -612,9 +612,9 @@ void redistanceMaintainedLevelSet(
         "redistancing field slice exceeds the solution vector.");
   }
   const auto velocity_field = host.fe_system->findFieldByName(
-      request.configuration->transport.velocity.field_name);
-  if (request.configuration->transport.velocity.source ==
-          svmp::FE::level_set::LevelSetVelocitySource::ConstantVector ||
+      request.configuration->transport.advection.field_name);
+  if (request.configuration->transport.advection.source ==
+          svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector ||
       velocity_field == svmp::FE::INVALID_FIELD_ID) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Level-set interface-preserving "
@@ -1135,7 +1135,7 @@ bool applyLevelSetMaintenance(
             return true;
           }
           const auto& system = *host.fe_system;
-          const auto velocity_field = system.findFieldByName(request.configuration->transport.velocity.field_name);
+          const auto velocity_field = system.findFieldByName(request.configuration->transport.advection.field_name);
           const auto velocity = levelSetTransportVelocityCoefficients(system, velocity_field, fe_solution);
           const auto options = levelSetVolumeOptionsForMaintenance(*request.configuration);
           const auto measured = measureLevelSetKinematicEndpoint(

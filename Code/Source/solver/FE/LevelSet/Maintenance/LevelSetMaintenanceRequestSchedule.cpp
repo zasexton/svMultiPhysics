@@ -224,8 +224,8 @@ std::uint64_t levelSetMaintenanceRequestActionBits(
   // Bit 1 described the retired bound-preserving limiter and bit 2 the
   // retired conservative-phase reinitialization.
   bits |=
-      configuration.transport.velocity.source ==
-              svmp::FE::level_set::LevelSetVelocitySource::
+      configuration.transport.advection.source ==
+              svmp::FE::level_set::LevelSetAdvectionSource::
                   ConstantVector
           ? (1ull << 3u)
           : (1ull << 4u);
@@ -268,23 +268,23 @@ bool appendLevelSetMaintenanceConfigurationScheduleWords(
   appendMaintenanceScheduleEnum(words, configuration.transport.transport_form);
 
   appendMaintenanceScheduleString(
-      words, configuration.transport.velocity.field_name);
-  appendMaintenanceScheduleEnum(words, configuration.transport.velocity.source);
+      words, configuration.transport.advection.field_name);
+  appendMaintenanceScheduleEnum(words, configuration.transport.advection.source);
   appendMaintenanceScheduleBool(
-      words, configuration.transport.velocity.auto_register_field);
+      words, configuration.transport.advection.auto_register_field);
   appendMaintenanceScheduleBool(
-      words, static_cast<bool>(configuration.transport.velocity.space));
-  const bool supported = !configuration.transport.velocity.space;
-  for (const auto value : configuration.transport.velocity.constant_value) {
+      words, static_cast<bool>(configuration.transport.advection.space));
+  const bool supported = !configuration.transport.advection.space;
+  for (const auto value : configuration.transport.advection.constant_value) {
     appendMaintenanceScheduleReal(
         words, static_cast<double>(value));
   }
   appendMaintenanceScheduleString(
       words,
-      configuration.transport.velocity
+      configuration.transport.advection
           .algebraic_extension_source_field_name);
   appendMaintenanceScheduleSigned(
-      words, configuration.transport.velocity.material_interface_marker);
+      words, configuration.transport.advection.material_interface_marker);
 
   appendMaintenanceScheduleBool(
       words, configuration.transport.conservative_phase.enabled);

@@ -239,8 +239,8 @@ struct ConservativePhaseCandidateStageRequest {
   bool enabled{false};
   std::string phase_field_name{};
   std::string velocity_field_name{};
-  svmp::FE::level_set::LevelSetVelocitySource velocity_source{
-      svmp::FE::level_set::LevelSetVelocitySource::ConstantVector};
+  svmp::FE::level_set::LevelSetAdvectionSource velocity_source{
+      svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector};
   int material_interface_marker{-1};
   svmp::FE::level_set::LevelSetP1PhaseGraphIdentity graph_identity{};
   std::uint64_t graph_geometry_revision{0u};

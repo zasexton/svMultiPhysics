@@ -28,7 +28,7 @@ enum class LevelSetFieldSource {
     PrescribedData
 };
 
-enum class LevelSetVelocitySource {
+enum class LevelSetAdvectionSource {
     CoupledField,
     PrescribedData,
     ConstantVector,
@@ -51,9 +51,9 @@ struct LevelSetFieldOptions {
     bool auto_register_field{true};
 };
 
-struct LevelSetVelocityOptions {
+struct LevelSetAdvectionOptions {
     std::string field_name{"Velocity"};
-    LevelSetVelocitySource source{LevelSetVelocitySource::CoupledField};
+    LevelSetAdvectionSource source{LevelSetAdvectionSource::CoupledField};
     bool auto_register_field{false};
     std::shared_ptr<const spaces::FunctionSpace> space{};
     std::array<Real, 3> constant_value{0.0, 0.0, 0.0};
@@ -297,7 +297,7 @@ struct LevelSetTransportOptions {
     std::string operator_tag{"level_set"};
     LevelSetTransportForm transport_form{LevelSetTransportForm::Advective};
     LevelSetFieldOptions level_set{};
-    LevelSetVelocityOptions velocity{};
+    LevelSetAdvectionOptions advection{};
     LevelSetSUPGOptions supg{};
     LevelSetInterfaceKinematicOptions interface_kinematic{};
     LevelSetBoundaryOptions boundaries{};

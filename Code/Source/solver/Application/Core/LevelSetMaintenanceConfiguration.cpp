@@ -68,11 +68,11 @@ resolveLegacyLevelSetMaintenanceConfiguration(
   auto &transport = result->transport;
   transport.level_set.field_name = keys.transport.level_set.field_name;
   transport.transport_form = keys.transport.transport_form;
-  transport.velocity.field_name = keys.transport.velocity.field_name;
-  transport.velocity.source = keys.transport.velocity.source;
-  transport.velocity.material_interface_marker =
-      keys.transport.velocity.material_interface_marker;
-  transport.velocity.constant_value = keys.transport.velocity.constant_value;
+  transport.advection.field_name = keys.transport.advection.field_name;
+  transport.advection.source = keys.transport.advection.source;
+  transport.advection.material_interface_marker =
+      keys.transport.advection.material_interface_marker;
+  transport.advection.constant_value = keys.transport.advection.constant_value;
   transport.kinematic_reconciliation = keys.transport.kinematic_reconciliation;
   transport.sign_definite_patch_bounds =
       keys.transport.sign_definite_patch_bounds;
@@ -89,8 +89,8 @@ resolveLegacyLevelSetMaintenanceConfiguration(
   // directly.
   if (!keys.source_velocity_field_name.empty() &&
       keys.advection_velocity_extension_method.has_value() &&
-      transport.velocity.source != ls::LevelSetVelocitySource::ConstantVector) {
-    transport.velocity.source = ls::LevelSetVelocitySource::CoupledField;
+      transport.advection.source != ls::LevelSetAdvectionSource::ConstantVector) {
+    transport.advection.source = ls::LevelSetAdvectionSource::CoupledField;
   }
 
   for (const auto &boundary : input.boundaries) {

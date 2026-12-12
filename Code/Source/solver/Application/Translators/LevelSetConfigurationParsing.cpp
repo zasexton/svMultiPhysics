@@ -91,7 +91,7 @@ const std::initializer_list<std::string_view> kEquationElementKeys{
 opt::OptionSchema<Keys> makeLevelSetEquationSchema() {
   using Form = ls::LevelSetTransportForm;
   using FieldSource = ls::LevelSetFieldSource;
-  using VelocitySource = ls::LevelSetVelocitySource;
+  using VelocitySource = ls::LevelSetAdvectionSource;
   using FluxPolicy = ls::LevelSetConservativePhaseBoundaryFluxPolicy;
   using Extension = ls::PdeVelocityExtensionOperator;
   using Coupling = application::core::LevelSetVelocityExtensionCoupling;
@@ -180,10 +180,10 @@ opt::OptionSchema<Keys> makeLevelSetEquationSchema() {
            relaxedBool(),
            setting("reconcile the level set with the indicator measure"))
       .key("Velocity_field_name",
-           [](Keys &keys) -> auto & { return keys.transport.velocity.field_name; },
+           [](Keys &keys) -> auto & { return keys.transport.advection.field_name; },
            opt::StringCodec{}, setting("name of the advection velocity field"))
       .key("Velocity_source",
-           [](Keys &keys) -> auto & { return keys.transport.velocity.source; },
+           [](Keys &keys) -> auto & { return keys.transport.advection.source; },
            opt::EnumCodec<VelocitySource>{{
                token(VelocitySource::CoupledField, "coupled_field",
                      {"coupled", "unknown"}),
@@ -197,17 +197,17 @@ opt::OptionSchema<Keys> makeLevelSetEquationSchema() {
            setting("where the advection velocity comes from"))
       .key("Material_interface_marker",
            [](Keys &keys) -> auto & {
-             return keys.transport.velocity.material_interface_marker;
+             return keys.transport.advection.material_interface_marker;
            },
            opt::IntCodec{},
            setting("interface of the material-interface phase-pair velocity"))
       .key("Auto_register_velocity_field",
            [](Keys &keys) -> auto & {
-             return keys.transport.velocity.auto_register_field;
+             return keys.transport.advection.auto_register_field;
            },
            relaxedBool(), setting("register the velocity field if missing"))
       .key("Constant_velocity",
-           [](Keys &keys) -> auto & { return keys.transport.velocity.constant_value; },
+           [](Keys &keys) -> auto & { return keys.transport.advection.constant_value; },
            opt::Vector3Codec{},
            setting("a constant advection velocity (selects constant_vector)"))
       .key("Enable_SUPG",
@@ -347,8 +347,8 @@ opt::OptionSchema<Keys> makeLevelSetEquationSchema() {
                                                  &resolved) {
         return !resolved.value.source_velocity_field_name.empty() &&
                        !resolved.value.advection_velocity_extension_method &&
-                       resolved.value.transport.velocity.source !=
-                           ls::LevelSetVelocitySource::PrescribedData
+                       resolved.value.transport.advection.source !=
+                           ls::LevelSetAdvectionSource::PrescribedData
                    ? std::string(
                          "requires Advection_velocity_extension_method")
                    : std::string{};
@@ -409,8 +409,8 @@ opt::ResolvedOptions<Keys> resolveLevelSetEquationKeys(const opt::OptionInput &i
     transport.operator_tag = "equations";
   }
   if (resolved.isExplicit("Constant_velocity")) {
-    transport.velocity.source = ls::LevelSetVelocitySource::ConstantVector;
-    transport.velocity.auto_register_field = false;
+    transport.advection.source = ls::LevelSetAdvectionSource::ConstantVector;
+    transport.advection.auto_register_field = false;
   }
   if (resolved.isExplicit("Interface_kinematic_marker")) {
     transport.interface_kinematic.enabled = true;

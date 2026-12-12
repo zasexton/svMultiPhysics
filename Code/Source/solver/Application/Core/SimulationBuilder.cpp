@@ -365,7 +365,7 @@ void preRegisterFutureWetExtensionVelocity(
       continue;
     }
     const auto& source =
-        configuration->options.velocity
+        configuration->options.advection
             .algebraic_extension_source_field_name;
     if (source.empty()) {
       continue;

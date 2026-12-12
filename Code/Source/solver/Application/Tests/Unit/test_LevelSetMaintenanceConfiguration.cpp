@@ -229,9 +229,9 @@ TEST(LevelSetMaintenanceConfiguration,
     ASSERT_TRUE(resolved.has_value());
     ASSERT_TRUE(*resolved);
     const auto &transport = (*resolved)->transport;
-    EXPECT_EQ(transport.velocity.source,
-              svmp::FE::level_set::LevelSetVelocitySource::ConstantVector);
-    EXPECT_EQ(transport.velocity.constant_value, test_case.expected_vector);
+    EXPECT_EQ(transport.advection.source,
+              svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector);
+    EXPECT_EQ(transport.advection.constant_value, test_case.expected_vector);
     EXPECT_EQ(transport.conservative_phase.flux_artifact_cadence_steps,
               test_case.expected_cadence);
     EXPECT_EQ((*resolved)->static_capillary_equilibrium.max_iterations, 2);
@@ -248,8 +248,8 @@ TEST(LevelSetMaintenanceConfiguration, TakesTheVelocityFromTheEquationKeys) {
   put(unpromoted.equation_parameters, "Enable_kinematic_reconciliation", "true");
   auto resolved = resolveInstalled(unpromoted);
   ASSERT_TRUE(resolved.has_value());
-  EXPECT_EQ((*resolved)->transport.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::CoupledField);
+  EXPECT_EQ((*resolved)->transport.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::CoupledField);
 
   // A source velocity field selects the extension, whose field is a coupled
   // unknown; the installation's registration and extension source stay out
@@ -268,22 +268,22 @@ TEST(LevelSetMaintenanceConfiguration, TakesTheVelocityFromTheEquationKeys) {
   resolved = resolveInstalled(input);
   ASSERT_TRUE(resolved.has_value());
   EXPECT_EQ((*resolved)->transport.level_set.field_name, "phi");
-  EXPECT_EQ((*resolved)->transport.velocity.field_name, "extended_velocity");
-  EXPECT_EQ((*resolved)->transport.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::CoupledField);
-  EXPECT_FALSE((*resolved)->transport.velocity.auto_register_field);
+  EXPECT_EQ((*resolved)->transport.advection.field_name, "extended_velocity");
+  EXPECT_EQ((*resolved)->transport.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::CoupledField);
+  EXPECT_FALSE((*resolved)->transport.advection.auto_register_field);
   EXPECT_TRUE(
       (*resolved)
-          ->transport.velocity.algebraic_extension_source_field_name.empty());
-  EXPECT_EQ((*resolved)->transport.velocity.space, nullptr);
+          ->transport.advection.algebraic_extension_source_field_name.empty());
+  EXPECT_EQ((*resolved)->transport.advection.space, nullptr);
 
   // A constant velocity stays constant.
   put(input.equation_parameters, "Constant_velocity", "7.0, 8.0, 9.0");
   resolved = resolveInstalled(input);
   ASSERT_TRUE(resolved.has_value());
-  EXPECT_EQ((*resolved)->transport.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::ConstantVector);
-  EXPECT_EQ((*resolved)->transport.velocity.constant_value,
+  EXPECT_EQ((*resolved)->transport.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector);
+  EXPECT_EQ((*resolved)->transport.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{7.0, 8.0, 9.0}));
 }
 
@@ -517,8 +517,8 @@ TEST(LevelSetMaintenanceConfiguration,
   auto mutable_installation =
       std::const_pointer_cast<ResolvedLevelSetEquationConfiguration>(
           installation);
-  mutable_installation->options.velocity.auto_register_field = true;
-  mutable_installation->options.velocity.algebraic_extension_source_field_name =
+  mutable_installation->options.advection.auto_register_field = true;
+  mutable_installation->options.advection.algebraic_extension_source_field_name =
       "physical_velocity";
 
   const auto resolved =
@@ -526,10 +526,10 @@ TEST(LevelSetMaintenanceConfiguration,
           legacy, std::span<const ActiveCutVolumeRequest>{}, installation);
   ASSERT_TRUE(resolved.has_value());
   ASSERT_TRUE(*resolved);
-  EXPECT_TRUE((*resolved)->installation->options.velocity.auto_register_field);
+  EXPECT_TRUE((*resolved)->installation->options.advection.auto_register_field);
   EXPECT_EQ((*resolved)
-                ->installation->options.velocity
+                ->installation->options.advection
                 .algebraic_extension_source_field_name,
             "physical_velocity");
-  EXPECT_EQ((*resolved)->installation->options.velocity.space, nullptr);
+  EXPECT_EQ((*resolved)->installation->options.advection.space, nullptr);
 }

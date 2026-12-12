@@ -34,8 +34,8 @@ TEST(LevelSetMaintenanceRequestSchedule, ActionBitsNameTheConfiguredAndDueAction
     EXPECT_EQ(level_set::levelSetMaintenanceRequestActionBits(configuration, 3),
               bit(4u) | bit(10u));
 
-    configuration.transport.velocity.source =
-        level_set::LevelSetVelocitySource::ConstantVector;
+    configuration.transport.advection.source =
+        level_set::LevelSetAdvectionSource::ConstantVector;
     configuration.transport.conservative_phase.reconcile_geometry = false;
     EXPECT_EQ(level_set::levelSetMaintenanceRequestActionBits(configuration, 3),
               bit(3u));

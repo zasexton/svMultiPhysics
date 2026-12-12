@@ -327,13 +327,13 @@ const char* level_set_field_source_name(ls::LevelSetFieldSource source) noexcept
 }
 
 const char* level_set_velocity_source_name(
-    ls::LevelSetVelocitySource source) noexcept
+    ls::LevelSetAdvectionSource source) noexcept
 {
   switch (source) {
-    case ls::LevelSetVelocitySource::CoupledField: return "CoupledField";
-    case ls::LevelSetVelocitySource::PrescribedData: return "PrescribedData";
-    case ls::LevelSetVelocitySource::ConstantVector: return "ConstantVector";
-    case ls::LevelSetVelocitySource::MaterialInterfacePhasePair:
+    case ls::LevelSetAdvectionSource::CoupledField: return "CoupledField";
+    case ls::LevelSetAdvectionSource::PrescribedData: return "PrescribedData";
+    case ls::LevelSetAdvectionSource::ConstantVector: return "ConstantVector";
+    case ls::LevelSetAdvectionSource::MaterialInterfacePhasePair:
       return "MaterialInterfacePhasePair";
   }
   return "Unknown";
@@ -370,8 +370,8 @@ make_level_set_effective_configuration(const ls::LevelSetTransportOptions& optio
       << ",\"component\":\"level_set_transport\""
       << ",\"capability_label\":"
       << json_string(
-             options.velocity.source ==
-                     ls::LevelSetVelocitySource::MaterialInterfacePhasePair
+             options.advection.source ==
+                     ls::LevelSetAdvectionSource::MaterialInterfacePhasePair
                  ? "two_phase_material_interface_transport"
              : options.conservative_phase.enabled
                  ? "one_phase_locally_conservative_p1_indicator_transport"
@@ -451,19 +451,19 @@ make_level_set_effective_configuration(const ls::LevelSetTransportOptions& optio
       << ",\"boundary_flux_blind_where_q_zero\":true"
       << ",\"newton_policy\":\"held_at_previous_accepted_endpoint\"}"
       << ",\"advection_velocity\":{\"field\":"
-      << json_string(options.velocity.field_name)
+      << json_string(options.advection.field_name)
       << ",\"source\":"
-      << json_string(level_set_velocity_source_name(options.velocity.source))
+      << json_string(level_set_velocity_source_name(options.advection.source))
       << ",\"material_interface_marker\":"
-      << options.velocity.material_interface_marker
+      << options.advection.material_interface_marker
       << ",\"auto_register\":"
-      << json_bool(options.velocity.auto_register_field)
+      << json_bool(options.advection.auto_register_field)
       << ",\"constant_value\":["
-      << json_real(options.velocity.constant_value[0]) << ','
-      << json_real(options.velocity.constant_value[1]) << ','
-      << json_real(options.velocity.constant_value[2]) << ']'
+      << json_real(options.advection.constant_value[0]) << ','
+      << json_real(options.advection.constant_value[1]) << ','
+      << json_real(options.advection.constant_value[2]) << ']'
       << ",\"algebraic_extension_source_field\":"
-      << json_string(options.velocity.algebraic_extension_source_field_name)
+      << json_string(options.advection.algebraic_extension_source_field_name)
       << ",\"dependency_direction\":\"physical_velocity_to_extension_to_level_set\""
       << ",\"physical_momentum_coupling_allowed\":false"
       << ",\"map_guard_policy\":\"fixed_bounded_application_policy\"}"
@@ -586,8 +586,8 @@ public:
   {
     const bool initialize_from_mesh =
         options_.level_set.source == ls::LevelSetFieldSource::PrescribedData ||
-        options_.velocity.source ==
-            ls::LevelSetVelocitySource::MaterialInterfacePhasePair;
+        options_.advection.source ==
+            ls::LevelSetAdvectionSource::MaterialInterfacePhasePair;
     if (!initialize_from_mesh) {
       return;
     }
@@ -975,10 +975,10 @@ translate_level_set_transport_input(
   apply_level_set_bcs(input, options);
 
   const bool material_interface_velocity =
-      options.velocity.source ==
-      ls::LevelSetVelocitySource::MaterialInterfacePhasePair;
+      options.advection.source ==
+      ls::LevelSetAdvectionSource::MaterialInterfacePhasePair;
   if (material_interface_velocity) {
-    if (options.velocity.material_interface_marker < 0) {
+    if (options.advection.material_interface_marker < 0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Material_interface_marker is required for material-interface phase-pair velocity.");
     }
@@ -994,18 +994,18 @@ translate_level_set_transport_input(
     }
     if (options.interface_kinematic.interface_marker >= 0 &&
         options.interface_kinematic.interface_marker !=
-            options.velocity.material_interface_marker) {
+            options.advection.material_interface_marker) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Material-interface velocity and kinematic markers must match.");
     }
     options.interface_kinematic.enabled = true;
     options.interface_kinematic.interface_marker =
-        options.velocity.material_interface_marker;
+        options.advection.material_interface_marker;
     if (!options.conservative_phase.enabled ||
         !options.conservative_phase.reconcile_geometry ||
         options.transport_form != ls::LevelSetTransportForm::Advective ||
-        options.velocity.auto_register_field ||
-        !options.velocity.algebraic_extension_source_field_name.empty() ||
+        options.advection.auto_register_field ||
+        !options.advection.algebraic_extension_source_field_name.empty() ||
         !options.boundaries.inflow.empty() ||
         !options.boundaries.outflow.empty()) {
       throw std::runtime_error(
@@ -1017,8 +1017,8 @@ translate_level_set_transport_input(
   // recomputed from the physical velocity at every geometry refresh; its
   // coupling is explicit (LevelSetVelocityExtensionCoupling).
   if (const auto& method = equation_keys.advection_velocity_extension_method) {
-    if (options.velocity.source !=
-        ls::LevelSetVelocitySource::PrescribedData) {
+    if (options.advection.source !=
+        ls::LevelSetAdvectionSource::PrescribedData) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] The PDE velocity extension requires "
           "Velocity_source=prescribed_data.");
@@ -1026,17 +1026,17 @@ translate_level_set_transport_input(
     const auto coupling = equation_keys.advection_velocity_extension_coupling;
     if (coupling == application::core::LevelSetVelocityExtensionCoupling::
                         Monolithic) {
-      options.velocity.algebraic_extension_source_field_name =
+      options.advection.algebraic_extension_source_field_name =
           equation_keys.source_velocity_field_name.empty()
               ? std::string{"Velocity"}
               : equation_keys.source_velocity_field_name;
-      if (options.velocity.algebraic_extension_source_field_name ==
-          options.velocity.field_name) {
+      if (options.advection.algebraic_extension_source_field_name ==
+          options.advection.field_name) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] The PDE velocity extension source "
             "must name a distinct physical velocity field.");
       }
-      options.velocity.source = ls::LevelSetVelocitySource::CoupledField;
+      options.advection.source = ls::LevelSetAdvectionSource::CoupledField;
     } else if (!coupling.has_value()) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Advection_velocity_extension_method=" +
@@ -1045,7 +1045,7 @@ translate_level_set_transport_input(
           " requires Advection_velocity_extension_coupling=monolithic or "
           "prescribed.");
     }
-    options.velocity.auto_register_field = true;
+    options.advection.auto_register_field = true;
   }
 
   // The keys as read, the later element first, describe the resolved
@@ -1061,7 +1061,7 @@ translate_level_set_transport_input(
       parsing::resolvedLevelSetEquationJson(read_input, keys);
 
   if (!material_interface_velocity) {
-    options.velocity.space = velocity_space;
+    options.advection.space = velocity_space;
   }
   return application::core::ResolvedLevelSetEquationConfiguration{
       .source_mesh = input.mesh,
@@ -1225,8 +1225,8 @@ materialInterfaceTransportDependency(
         configuration)
 {
   const auto& options = configuration.options;
-  if (options.velocity.source !=
-      ls::LevelSetVelocitySource::MaterialInterfacePhasePair) {
+  if (options.advection.source !=
+      ls::LevelSetAdvectionSource::MaterialInterfacePhasePair) {
     return std::nullopt;
   }
   if (!configuration.source_mesh || options.operator_tag.empty() ||
@@ -1239,7 +1239,7 @@ materialInterfaceTransportDependency(
       .mesh = configuration.source_mesh.get(),
       .mesh_name = configuration.source_mesh_name,
       .dimension = configuration.source_mesh->dim(),
-      .interface_marker = options.velocity.material_interface_marker,
+      .interface_marker = options.advection.material_interface_marker,
       .level_set_field_name = options.level_set.field_name,
       .conservative_phase_field_name =
           options.conservative_phase.phase_indicator.field_name,
@@ -1253,8 +1253,8 @@ void preRegisterMaterialInterfaceTransportFields(
     svmp::FE::systems::FESystem& system)
 {
   const auto& options = configuration.options;
-  if (options.velocity.source !=
-      ls::LevelSetVelocitySource::MaterialInterfacePhasePair) {
+  if (options.advection.source !=
+      ls::LevelSetAdvectionSource::MaterialInterfacePhasePair) {
     throw std::invalid_argument(
         "preRegisterMaterialInterfaceTransportFields requires material-interface phase-pair velocity");
   }

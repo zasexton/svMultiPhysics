@@ -158,15 +158,15 @@ void expectMaintenanceCompatibilityFieldsEqual(
   EXPECT_EQ(actual_transport.level_set.field_name,
             expected_transport.level_set.field_name);
   EXPECT_EQ(actual_transport.transport_form, expected_transport.transport_form);
-  EXPECT_EQ(actual_transport.velocity.source, expected_transport.velocity.source);
-  EXPECT_EQ(actual_transport.velocity.auto_register_field,
-            expected_transport.velocity.auto_register_field);
-  EXPECT_EQ(actual_transport.velocity.algebraic_extension_source_field_name,
-            expected_transport.velocity.algebraic_extension_source_field_name);
-  EXPECT_EQ(actual_transport.velocity.space.get(),
-            expected_transport.velocity.space.get());
-  EXPECT_EQ(actual_transport.velocity.constant_value,
-            expected_transport.velocity.constant_value);
+  EXPECT_EQ(actual_transport.advection.source, expected_transport.advection.source);
+  EXPECT_EQ(actual_transport.advection.auto_register_field,
+            expected_transport.advection.auto_register_field);
+  EXPECT_EQ(actual_transport.advection.algebraic_extension_source_field_name,
+            expected_transport.advection.algebraic_extension_source_field_name);
+  EXPECT_EQ(actual_transport.advection.space.get(),
+            expected_transport.advection.space.get());
+  EXPECT_EQ(actual_transport.advection.constant_value,
+            expected_transport.advection.constant_value);
   EXPECT_EQ(actual_transport.conservative_phase.enabled,
             expected_transport.conservative_phase.enabled);
   EXPECT_EQ(actual_transport.conservative_phase.active_side,
@@ -3867,7 +3867,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto requests = legacyMaintenanceRequestsForTest(*params);
 
   ASSERT_EQ(requests.size(), 2u);
-  EXPECT_EQ(requests[0].configuration->transport.velocity.constant_value,
+  EXPECT_EQ(requests[0].configuration->transport.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{1.25, -0.5, 3.0}));
   const auto& first_phase =
       requests[0].configuration->transport.conservative_phase;
@@ -3879,7 +3879,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       requests[0].configuration->transport.sign_definite_patch_bounds.enabled);
   EXPECT_TRUE(std::isnan(
       requests[0].configuration->static_capillary_equilibrium.volume_tolerance));
-  EXPECT_EQ(requests[1].configuration->transport.velocity.constant_value,
+  EXPECT_EQ(requests[1].configuration->transport.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{4.0, 5.0, 6.0}));
   EXPECT_EQ(requests[1].configuration->transport.conservative_phase
                 .flux_artifact_cadence_steps,
@@ -3957,20 +3957,20 @@ TEST(ApplicationDriverLevelSetWorkflows,
 )xml");
   auto requests = legacyMaintenanceRequestsForTest(*wet_extension);
   ASSERT_EQ(requests.size(), 1u);
-  EXPECT_EQ(requests.front().configuration->transport.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::CoupledField);
-  EXPECT_FALSE(requests.front().configuration->transport.velocity.auto_register_field);
+  EXPECT_EQ(requests.front().configuration->transport.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::CoupledField);
+  EXPECT_FALSE(requests.front().configuration->transport.advection.auto_register_field);
   EXPECT_TRUE(
-      requests.front().configuration->transport.velocity.algebraic_extension_source_field_name.empty());
-  EXPECT_EQ(requests.front().configuration->transport.velocity.space, nullptr);
+      requests.front().configuration->transport.advection.algebraic_extension_source_field_name.empty());
+  EXPECT_EQ(requests.front().configuration->transport.advection.space, nullptr);
 
   wet_extension->equation_parameters.front()->set_extra_parameter_value(
       "Constant_velocity", "7.0, 8.0, 9.0");
   requests = legacyMaintenanceRequestsForTest(*wet_extension);
   ASSERT_EQ(requests.size(), 1u);
-  EXPECT_EQ(requests.front().configuration->transport.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::ConstantVector);
-  EXPECT_EQ(requests.front().configuration->transport.velocity.constant_value,
+  EXPECT_EQ(requests.front().configuration->transport.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector);
+  EXPECT_EQ(requests.front().configuration->transport.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{7.0, 8.0, 9.0}));
 }
 
@@ -11654,12 +11654,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   transport.operator_tag = "level_set";
   transport.level_set.field_name = "phi";
   transport.level_set.auto_register_field = false;
-  transport.velocity.field_name = "LevelSetAdvectionVelocity";
-  transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::CoupledField;
-  transport.velocity.auto_register_field = true;
-  transport.velocity.space = vector_space;
-  transport.velocity.algebraic_extension_source_field_name = "Velocity";
+  transport.advection.field_name = "LevelSetAdvectionVelocity";
+  transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::CoupledField;
+  transport.advection.auto_register_field = true;
+  transport.advection.space = vector_space;
+  transport.advection.algebraic_extension_source_field_name = "Velocity";
   transport.supg.enabled = false;
   (void)svmp::FE::level_set::installLevelSetTransport(
       *system, scalar_space, transport);
@@ -11892,12 +11892,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   transport.operator_tag = "level_set";
   transport.level_set.field_name = "phi";
   transport.level_set.auto_register_field = false;
-  transport.velocity.field_name = "LevelSetAdvectionVelocity";
-  transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::CoupledField;
-  transport.velocity.auto_register_field = true;
-  transport.velocity.space = vector_space;
-  transport.velocity.algebraic_extension_source_field_name = "Velocity";
+  transport.advection.field_name = "LevelSetAdvectionVelocity";
+  transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::CoupledField;
+  transport.advection.auto_register_field = true;
+  transport.advection.space = vector_space;
+  transport.advection.algebraic_extension_source_field_name = "Velocity";
   transport.supg.enabled = false;
   (void)svmp::FE::level_set::installLevelSetTransport(
       *system, scalar_space, transport);
@@ -12041,12 +12041,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   transport.operator_tag = "level_set";
   transport.level_set.field_name = "phi";
   transport.level_set.auto_register_field = false;
-  transport.velocity.field_name = "LevelSetAdvectionVelocity";
-  transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::CoupledField;
-  transport.velocity.auto_register_field = true;
-  transport.velocity.space = vector_space;
-  transport.velocity.algebraic_extension_source_field_name = "Velocity";
+  transport.advection.field_name = "LevelSetAdvectionVelocity";
+  transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::CoupledField;
+  transport.advection.auto_register_field = true;
+  transport.advection.space = vector_space;
+  transport.advection.algebraic_extension_source_field_name = "Velocity";
   transport.supg.enabled = false;
   (void)svmp::FE::level_set::installLevelSetTransport(
       *system, scalar_space, transport);
@@ -12202,12 +12202,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
         transport.operator_tag = "level_set";
         transport.level_set.field_name = "phi";
         transport.level_set.auto_register_field = false;
-        transport.velocity.field_name = "LevelSetAdvectionVelocity";
-        transport.velocity.source =
-            svmp::FE::level_set::LevelSetVelocitySource::CoupledField;
-        transport.velocity.auto_register_field = true;
-        transport.velocity.space = vector_space;
-        transport.velocity.algebraic_extension_source_field_name = "Velocity";
+        transport.advection.field_name = "LevelSetAdvectionVelocity";
+        transport.advection.source =
+            svmp::FE::level_set::LevelSetAdvectionSource::CoupledField;
+        transport.advection.auto_register_field = true;
+        transport.advection.space = vector_space;
+        transport.advection.algebraic_extension_source_field_name = "Velocity";
         transport.supg.enabled = false;
         (void)svmp::FE::level_set::installLevelSetTransport(
             *system, scalar_space, transport);
@@ -16502,17 +16502,17 @@ TEST(ApplicationDriverLevelSetMaintenance,
 
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration first_configuration;
   first_configuration.transport.level_set.field_name = "phi_alpha";
-  first_configuration.transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::ConstantVector;
-  first_configuration.transport.velocity.constant_value = {{0.25, -0.5, 0.75}};
+  first_configuration.transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector;
+  first_configuration.transport.advection.constant_value = {{0.25, -0.5, 0.75}};
   auto first = freezeMaintenanceConfiguration(
       std::move(first_configuration));
 
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration second_configuration;
   second_configuration.transport.level_set.field_name = "phi_beta";
-  second_configuration.transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::CoupledField;
-  second_configuration.transport.velocity.field_name = "velocity_beta";
+  second_configuration.transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::CoupledField;
+  second_configuration.transport.advection.field_name = "velocity_beta";
   second_configuration.transport.conservative_phase.enabled = true;
   second_configuration.transport.conservative_phase.phase_indicator.field_name = "phase_beta";
   second_configuration.transport.conservative_phase.write_flux_artifacts = true;
@@ -16613,7 +16613,7 @@ TEST(ApplicationDriverLevelSetMaintenance,
   auto unsupported = ordered;
   unsupported.front() = withMaintenanceConfiguration(
       unsupported.front(), [&](auto& configured) {
-        configured.transport.velocity.space =
+        configured.transport.advection.space =
             svmp::FE::spaces::SpaceFactory::create_h1(
             svmp::FE::ElementType::Triangle3,
             /*order=*/1);
@@ -16730,10 +16730,10 @@ TEST(ApplicationDriverConservativePhaseVelocity,
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration request_configuration;
   request_configuration.transport.level_set.field_name = "phi";
   request_configuration.transport.conservative_phase.phase_indicator.field_name = "phase";
-  request_configuration.transport.velocity.source =
-      svmp::FE::level_set::LevelSetVelocitySource::
+  request_configuration.transport.advection.source =
+      svmp::FE::level_set::LevelSetAdvectionSource::
           MaterialInterfacePhasePair;
-  request_configuration.transport.velocity.material_interface_marker = interface_marker;
+  request_configuration.transport.advection.material_interface_marker = interface_marker;
   auto request = freezeMaintenanceConfiguration(
       std::move(request_configuration));
   svmp::FE::systems::SystemStateView state;
@@ -17049,7 +17049,7 @@ protected:
 
 TEST_F(ApplicationDriverConservativeP2VelocityTest, IntegratesEdgeModesForFluxAndCourant)
 {
-  using Source = svmp::FE::level_set::LevelSetVelocitySource;
+  using Source = svmp::FE::level_set::LevelSetAdvectionSource;
   auto& system = *sim_.fe_system;
   interpolateVelocity([](const Value& x) {
     return Value{0.0, 4.0 * x[0] * (1.0 - x[0]), 0.0};
@@ -17057,9 +17057,9 @@ TEST_F(ApplicationDriverConservativeP2VelocityTest, IntegratesEdgeModesForFluxAn
   for (const auto source : {Source::CoupledField, Source::MaterialInterfacePhasePair}) {
     SCOPED_TRACE(static_cast<int>(source));
     requests_.front() = withMaintenanceConfiguration(requests_.front(), [&](auto& c) {
-      c.transport.velocity.source = source;
-      c.transport.velocity.field_name = "u";
-      c.transport.velocity.material_interface_marker = 911;
+      c.transport.advection.source = source;
+      c.transport.advection.field_name = "u";
+      c.transport.advection.material_interface_marker = 911;
       c.transport.conservative_phase.write_flux_artifacts = true;
       c.transport.conservative_phase.boundary_flux_policy = svmp::FE::level_set::
           LevelSetConservativePhaseBoundaryFluxPolicy::GloballyBalancedDiscreteQFlux;
@@ -17135,8 +17135,8 @@ TEST_F(ApplicationDriverConservativeP2VelocityTest, RejectsUnresolvedNormalEdgeF
   const auto u = field.value(0, {cut, (1.0 - cut) / 2, 0.0}, {});
   EXPECT_NEAR((1.0 - cut) * cut * 0.25 * u[0], 9.0 / 512.0, 1.e-14);
   requests_.front() = withMaintenanceConfiguration(requests_.front(), [](auto& c) {
-    c.transport.velocity.source = svmp::FE::level_set::LevelSetVelocitySource::MaterialInterfacePhasePair;
-    c.transport.velocity.material_interface_marker = 911;
+    c.transport.advection.source = svmp::FE::level_set::LevelSetAdvectionSource::MaterialInterfacePhasePair;
+    c.transport.advection.material_interface_marker = 911;
     c.transport.conservative_phase.maximum_courant = 0.01;
     c.transport.conservative_phase.enforce_courant_limit = true;
   });
@@ -18299,7 +18299,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   auto prepared = prepareConservativePhaseCandidateStage();
   requests_.front() = withMaintenanceConfiguration(
       requests_.front(), [&](auto& configured) {
-        configured.transport.velocity.constant_value[0] = svmp::FE::Real{0.25};
+        configured.transport.advection.constant_value[0] = svmp::FE::Real{0.25};
       });
   const auto before = gatherFeOrderedSolution(history().u());
 
@@ -18319,7 +18319,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
       requests_.front(), [&](auto& configured) {
         configured.transport.conservative_phase.reconcile_geometry = false;
         configured.transport.conservative_phase.enforce_courant_limit = false;
-        configured.transport.velocity.constant_value = {
+        configured.transport.advection.constant_value = {
             svmp::FE::Real{0.25}, svmp::FE::Real{0.0}, svmp::FE::Real{0.0}};
       });
   const auto before = gatherFeOrderedSolution(history().u());
@@ -18356,7 +18356,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
             svmp::FE::level_set::
             LevelSetConservativePhaseBoundaryFluxPolicy::
             GloballyBalancedDiscreteQFlux;
-        configured.transport.velocity.constant_value = {
+        configured.transport.advection.constant_value = {
             svmp::FE::Real{0.0}, svmp::FE::Real{0.25}, svmp::FE::Real{0.0}};
       });
 
@@ -18549,7 +18549,7 @@ TEST_F(ApplicationDriverConservativePhaseSquareTest,
             svmp::FE::level_set::
             LevelSetConservativePhaseBoundaryFluxPolicy::
             GloballyBalancedDiscreteQFlux;
-        configured.transport.velocity.constant_value = {
+        configured.transport.advection.constant_value = {
             svmp::FE::Real{0.0}, svmp::FE::Real{3.2}, svmp::FE::Real{0.0}};
       });
 
@@ -19367,7 +19367,7 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   const auto* raw_context = sim_.fe_system->cutIntegrationContext();
   requests_.front() = withMaintenanceConfiguration(
       requests_.front(), [&](auto& configured) {
-        configured.transport.velocity.constant_value = {
+        configured.transport.advection.constant_value = {
             svmp::FE::Real{10.0}, svmp::FE::Real{0.0}, svmp::FE::Real{0.0}};
         configured.transport.conservative_phase
             .impermeable_normal_velocity_tolerance = svmp::FE::Real{2.0};
@@ -19515,7 +19515,7 @@ TEST(ApplicationDriverLevelSetVolumeCorrection,
 
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration configuration;
   configuration.transport.level_set.field_name = "phi";
-  configuration.transport.velocity.field_name = "LevelSetAdvectionVelocity";
+  configuration.transport.advection.field_name = "LevelSetAdvectionVelocity";
   configuration.transport.kinematic_reconciliation.enabled = true;
   const std::vector<LevelSetMaintenanceRequest> requests{
       freezeMaintenanceConfiguration(std::move(configuration))};
@@ -19700,7 +19700,7 @@ TEST(ApplicationDriverLevelSetVolumeCorrection,
 
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration request_configuration;
   request_configuration.transport.level_set.field_name = "phi";
-  request_configuration.transport.velocity.field_name = "Velocity";
+  request_configuration.transport.advection.field_name = "Velocity";
   request_configuration.transport.kinematic_reconciliation.enabled = true;
   auto request = freezeMaintenanceConfiguration(
       std::move(request_configuration));

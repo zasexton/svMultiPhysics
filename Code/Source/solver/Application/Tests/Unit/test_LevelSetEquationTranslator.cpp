@@ -377,8 +377,8 @@ TEST(LevelSetEquationTranslator,
   const auto resolved =
       application::translators::level_set::resolveConfiguration(input);
   ASSERT_TRUE(resolved);
-  EXPECT_EQ(resolved->options.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::CoupledField);
+  EXPECT_EQ(resolved->options.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::CoupledField);
 #endif
 }
 
@@ -431,7 +431,7 @@ TEST(LevelSetEquationTranslator,
   auto resolved =
       application::translators::level_set::resolveConfiguration(input);
   ASSERT_TRUE(resolved);
-  EXPECT_EQ(resolved->options.velocity.constant_value,
+  EXPECT_EQ(resolved->options.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{1.25, -0.5, 3.0}));
 
   // Commas separate the components as well as white space.
@@ -439,7 +439,7 @@ TEST(LevelSetEquationTranslator,
       svmp::Physics::ParameterValue{true, "1.0, 2.0, 3.0"};
   resolved = application::translators::level_set::resolveConfiguration(input);
   ASSERT_TRUE(resolved);
-  EXPECT_EQ(resolved->options.velocity.constant_value,
+  EXPECT_EQ(resolved->options.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{1.0, 2.0, 3.0}));
 
   const auto expect_error = [&](const char* key, std::string value,
@@ -611,9 +611,9 @@ TEST(LevelSetEquationTranslator,
       application::translators::level_set::resolveConfiguration(
           later_direct_input);
   ASSERT_TRUE(later_direct_installation);
-  EXPECT_EQ(later_direct_installation->options.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::PrescribedData);
-  EXPECT_TRUE(later_direct_installation->options.velocity.auto_register_field);
+  EXPECT_EQ(later_direct_installation->options.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::PrescribedData);
+  EXPECT_TRUE(later_direct_installation->options.advection.auto_register_field);
 
   // A later constant velocity replaces an earlier velocity source.
   auto later_constant_input = makeMaintenanceCompatibilityInput(mesh);
@@ -626,9 +626,9 @@ TEST(LevelSetEquationTranslator,
       application::translators::level_set::resolveConfiguration(
           later_constant_input);
   ASSERT_TRUE(later_constant_installation);
-  EXPECT_EQ(later_constant_installation->options.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::ConstantVector);
-  EXPECT_FALSE(later_constant_installation->options.velocity.auto_register_field);
+  EXPECT_EQ(later_constant_installation->options.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector);
+  EXPECT_FALSE(later_constant_installation->options.advection.auto_register_field);
 
   auto repeated_constant_input = makeMaintenanceCompatibilityInput(mesh);
   repeated_constant_input.equation_params.erase("Velocity_source");
@@ -640,9 +640,9 @@ TEST(LevelSetEquationTranslator,
       application::translators::level_set::resolveConfiguration(
           repeated_constant_input);
   ASSERT_TRUE(repeated_constant_installation);
-  EXPECT_EQ(repeated_constant_installation->options.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::ConstantVector);
-  EXPECT_EQ(repeated_constant_installation->options.velocity.constant_value,
+  EXPECT_EQ(repeated_constant_installation->options.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector);
+  EXPECT_EQ(repeated_constant_installation->options.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{7.0, 8.0, 9.0}));
 
   // Within one element a constant velocity wins over the stated source and
@@ -660,9 +660,9 @@ TEST(LevelSetEquationTranslator,
       application::translators::level_set::resolveConfiguration(
           same_element_input);
   ASSERT_TRUE(same_element_installation);
-  EXPECT_EQ(same_element_installation->options.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::ConstantVector);
-  EXPECT_FALSE(same_element_installation->options.velocity.auto_register_field);
+  EXPECT_EQ(same_element_installation->options.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector);
+  EXPECT_FALSE(same_element_installation->options.advection.auto_register_field);
   EXPECT_TRUE(same_element_installation->options.interface_kinematic.enabled);
   EXPECT_EQ(same_element_installation->options.interface_kinematic
                 .interface_marker,
@@ -740,12 +740,12 @@ TEST(LevelSetEquationTranslator,
   const auto resolved =
       application::translators::level_set::resolveConfiguration(input);
   ASSERT_TRUE(resolved);
-  EXPECT_EQ(resolved->options.velocity.source,
-            svmp::FE::level_set::LevelSetVelocitySource::CoupledField);
-  EXPECT_TRUE(resolved->options.velocity.auto_register_field);
-  EXPECT_EQ(resolved->options.velocity.algebraic_extension_source_field_name,
+  EXPECT_EQ(resolved->options.advection.source,
+            svmp::FE::level_set::LevelSetAdvectionSource::CoupledField);
+  EXPECT_TRUE(resolved->options.advection.auto_register_field);
+  EXPECT_EQ(resolved->options.advection.algebraic_extension_source_field_name,
             "physical_velocity");
-  EXPECT_NE(resolved->options.velocity.space, nullptr);
+  EXPECT_NE(resolved->options.advection.space, nullptr);
 
   input.equation_params["Constant_velocity"] =
       svmp::Physics::ParameterValue{true, "1.0 2.0 3.0"};
@@ -910,7 +910,7 @@ TEST(LevelSetEquationTranslator,
   ASSERT_TRUE(resolved->input_snapshot);
   EXPECT_EQ(resolved->options.level_set.field_name, "captured_phi");
   EXPECT_EQ(resolved->options.operator_tag, "level_set");
-  EXPECT_EQ(resolved->options.velocity.constant_value,
+  EXPECT_EQ(resolved->options.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{1.25, -0.5, 0.0}));
 
   svmp::FE::systems::FESystem system(mesh);
@@ -953,7 +953,7 @@ TEST(LevelSetEquationTranslator,
                 .value,
             "raw_phi");
   EXPECT_FALSE(resolved->input_snapshot->legacy_maintenance_input.has_value());
-  EXPECT_EQ(resolved->options.velocity.constant_value,
+  EXPECT_EQ(resolved->options.advection.constant_value,
             (std::array<svmp::FE::Real, 3>{0.75, -0.25, 0.0}));
 
   svmp::FE::systems::FESystem system(mesh);
@@ -1240,10 +1240,10 @@ TEST(LevelSetEquationTranslator, RejectsExtensionSettingsWithoutAPdeMethod)
     const auto resolved =
         application::translators::level_set::resolveConfiguration(input);
     ASSERT_TRUE(resolved);
-    EXPECT_EQ(resolved->options.velocity.source,
-              svmp::FE::level_set::LevelSetVelocitySource::PrescribedData);
+    EXPECT_EQ(resolved->options.advection.source,
+              svmp::FE::level_set::LevelSetAdvectionSource::PrescribedData);
     EXPECT_TRUE(
-        resolved->options.velocity.algebraic_extension_source_field_name
+        resolved->options.advection.algebraic_extension_source_field_name
             .empty());
   }
 #endif
