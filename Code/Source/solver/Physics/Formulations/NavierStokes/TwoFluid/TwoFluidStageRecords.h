@@ -116,14 +116,13 @@ private:
   }
 
   svmp::FE::systems::FESystem* system_;
+  svmp::FE::systems::AcceptedStageRecords<TwoFluidStageRecordStore> records_;
   std::vector<TwoFluidAcceptedStageDiagnosticDeclaration>&
       two_fluid_accepted_stage_declarations_;
   std::vector<TwoFluidAcceptedStageDiagnosticHistoryRecord>&
       pending_two_fluid_accepted_stage_diagnostics_;
   std::vector<TwoFluidAcceptedStageDiagnosticHistoryRecord>&
       two_fluid_accepted_stage_diagnostic_history_;
-  bool& two_fluid_accepted_stage_declarations_frozen_;
-  bool& two_fluid_accepted_stage_transaction_active_;
   FieldRegistryAccess field_registry_;
 };
 
@@ -131,20 +130,32 @@ private:
 class ConstTwoFluidStageRecords {
 public:
   explicit ConstTwoFluidStageRecords(
-      const svmp::FE::systems::FESystem& system) noexcept;
+      const svmp::FE::systems::FESystem& system) noexcept
+      : records_(svmp::FE::systems::acceptedStageRecords<TwoFluidStageRecordStore>(system))
+  {
+  }
 
   [[nodiscard]] std::span<
       const TwoFluidAcceptedStageDiagnosticDeclaration>
-  twoFluidAcceptedStageDiagnosticDeclarations() const noexcept;
+  twoFluidAcceptedStageDiagnosticDeclarations() const noexcept
+  {
+    return records_.declarations();
+  }
   [[nodiscard]] std::span<
       const TwoFluidAcceptedStageDiagnosticHistoryRecord>
-  pendingTwoFluidAcceptedStageDiagnostics() const noexcept;
+  pendingTwoFluidAcceptedStageDiagnostics() const noexcept
+  {
+    return records_.pending();
+  }
   [[nodiscard]] std::span<
       const TwoFluidAcceptedStageDiagnosticHistoryRecord>
-  twoFluidAcceptedStageDiagnosticHistory() const noexcept;
+  twoFluidAcceptedStageDiagnosticHistory() const noexcept
+  {
+    return records_.history();
+  }
 
 private:
-  const TwoFluidStageRecordStore* store_{nullptr};
+  svmp::FE::systems::ConstAcceptedStageRecords<TwoFluidStageRecordStore> records_;
 };
 
 /// The two-fluid records of @p system (created on first use).

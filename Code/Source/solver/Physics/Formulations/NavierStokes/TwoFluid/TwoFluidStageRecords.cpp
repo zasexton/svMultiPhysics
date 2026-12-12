@@ -940,54 +940,12 @@ void validateTwoFluidAcceptedStageSolveTelemetry(
 
 TwoFluidStageRecords::TwoFluidStageRecords(FESystem& system)
     : system_(&system),
-      two_fluid_accepted_stage_declarations_(
-          system.attachment<TwoFluidStageRecordStore>().declarations),
-      pending_two_fluid_accepted_stage_diagnostics_(
-          system.attachment<TwoFluidStageRecordStore>().pending),
-      two_fluid_accepted_stage_diagnostic_history_(
-          system.attachment<TwoFluidStageRecordStore>().history),
-      two_fluid_accepted_stage_declarations_frozen_(
-          system.attachment<TwoFluidStageRecordStore>().declarations_frozen),
-      two_fluid_accepted_stage_transaction_active_(
-          system.attachment<TwoFluidStageRecordStore>().transaction_active),
+      records_(acceptedStageRecords<TwoFluidStageRecordStore>(system)),
+      two_fluid_accepted_stage_declarations_(records_.store().declarations),
+      pending_two_fluid_accepted_stage_diagnostics_(records_.store().pending),
+      two_fluid_accepted_stage_diagnostic_history_(records_.store().history),
       field_registry_{&system}
 {
-}
-
-ConstTwoFluidStageRecords::ConstTwoFluidStageRecords(
-    const FESystem& system) noexcept
-    : store_(system.findAttachment<TwoFluidStageRecordStore>())
-{
-}
-
-std::span<const TwoFluidAcceptedStageDiagnosticDeclaration>
-ConstTwoFluidStageRecords::twoFluidAcceptedStageDiagnosticDeclarations()
-    const noexcept
-{
-  if (store_ == nullptr) {
-    return {};
-  }
-  return store_->declarations;
-}
-
-std::span<const TwoFluidAcceptedStageDiagnosticHistoryRecord>
-ConstTwoFluidStageRecords::pendingTwoFluidAcceptedStageDiagnostics()
-    const noexcept
-{
-  if (store_ == nullptr) {
-    return {};
-  }
-  return store_->pending;
-}
-
-std::span<const TwoFluidAcceptedStageDiagnosticHistoryRecord>
-ConstTwoFluidStageRecords::twoFluidAcceptedStageDiagnosticHistory()
-    const noexcept
-{
-  if (store_ == nullptr) {
-    return {};
-  }
-  return store_->history;
 }
 
 TwoFluidStageRecords twoFluidStageRecords(FESystem& system)
@@ -1004,10 +962,7 @@ void TwoFluidStageRecords::declareTwoFluidAcceptedStageDiagnostics(
     TwoFluidAcceptedStageDiagnosticDeclaration declaration)
 {
     FE_THROW_IF(
-        isSetup() || two_fluid_accepted_stage_declarations_frozen_ ||
-            two_fluid_accepted_stage_transaction_active_ ||
-            !pending_two_fluid_accepted_stage_diagnostics_.empty() ||
-            !two_fluid_accepted_stage_diagnostic_history_.empty(),
+        isSetup() || !records_.declarationsOpen(),
         InvalidArgumentException,
         "FESystem::declareTwoFluidAcceptedStageDiagnostics: declarations "
         "must be complete before setup or any stage/history transaction");
@@ -1158,7 +1113,7 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
         const auto identities = operatorStageTimeIdentities(metadata, 64.0);
         FE_THROW_IF(
             !isSetup() || !dofHandler().isFinalized() ||
-                two_fluid_accepted_stage_transaction_active_ ||
+                records_.transactionActive() ||
                 !pending_two_fluid_accepted_stage_diagnostics_.empty() ||
                 !metadata.capabilities.observation_available ||
                 metadata.temporal_order != 1 ||
@@ -1590,7 +1545,7 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                 two_fluid_accepted_stage_declarations_.size()));
         appendMeshBoundaryToken(
             local_tokens,
-            two_fluid_accepted_stage_declarations_frozen_ ? 1u : 0u);
+            records_.declarationsFrozen() ? 1u : 0u);
         for (const auto& declaration :
              two_fluid_accepted_stage_declarations_) {
             appendTwoFluidDiagnosticDeclaration(local_tokens, declaration);
@@ -1642,7 +1597,7 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
     }
 
     local_exception = nullptr;
-    two_fluid_accepted_stage_transaction_active_ = true;
+    records_.beginTransaction();
     try {
         staged.reserve(states.size());
         for (std::size_t index = 0u; index < states.size(); ++index) {
@@ -1663,7 +1618,7 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
             collective,
             local_exception != nullptr,
             "FESystem::stageTwoFluidAcceptedStageDiagnostics/reserve")) {
-        two_fluid_accepted_stage_transaction_active_ = false;
+        records_.endTransaction();
         if (local_exception != nullptr) {
             std::rethrow_exception(local_exception);
         }
@@ -1672,8 +1627,8 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
             "communicator rank could not stage the complete group");
     }
     pending_two_fluid_accepted_stage_diagnostics_ = std::move(staged);
-    two_fluid_accepted_stage_declarations_frozen_ = true;
-    two_fluid_accepted_stage_transaction_active_ = false;
+    records_.freezeDeclarations();
+    records_.endTransaction();
 }
 
 void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
@@ -1697,7 +1652,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
                     .require_conservative_phase_momentum_reconciliation;
             }));
         FE_THROW_IF(
-            !isSetup() || two_fluid_accepted_stage_transaction_active_ ||
+            !isSetup() || records_.transactionActive() ||
                 pending_two_fluid_accepted_stage_diagnostics_.size() !=
                     two_fluid_accepted_stage_declarations_.size() ||
                 reconciliations.size() != required_count,
@@ -1801,16 +1756,14 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
 
     static_assert(std::is_nothrow_move_constructible_v<
                   IncompressibleTwoFluidMomentumReconciliation>);
-    two_fluid_accepted_stage_transaction_active_ = true;
     std::size_t reconciliation_index = 0u;
-    for (auto& pending : pending_two_fluid_accepted_stage_diagnostics_) {
+    for (auto& pending : records_.mutablePending()) {
         if (pending.declaration
                 .require_conservative_phase_momentum_reconciliation) {
             pending.momentum_reconciliation.emplace(
                 std::move(staged[reconciliation_index++]));
         }
     }
-    two_fluid_accepted_stage_transaction_active_ = false;
 }
 
 void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
@@ -1834,7 +1787,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
                 return declaration.require_accepted_stage_numerics;
             }));
         FE_THROW_IF(
-            !isSetup() || two_fluid_accepted_stage_transaction_active_ ||
+            !isSetup() || records_.transactionActive() ||
                 pending_two_fluid_accepted_stage_diagnostics_.size() !=
                     two_fluid_accepted_stage_declarations_.size() ||
                 required_count == 0u,
@@ -1995,18 +1948,15 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
 
     static_assert(std::is_nothrow_move_constructible_v<
                   TwoFluidAcceptedStageNumerics>);
-    two_fluid_accepted_stage_transaction_active_ = true;
     for (auto& [record_index, numerics] : staged) {
-        pending_two_fluid_accepted_stage_diagnostics_[record_index]
+        records_.mutablePending()[record_index]
             .numerics.emplace(std::move(numerics));
     }
-    two_fluid_accepted_stage_transaction_active_ = false;
 }
 
 void TwoFluidStageRecords::discardPendingTwoFluidAcceptedStageDiagnostics() noexcept
 {
-    pending_two_fluid_accepted_stage_diagnostics_.clear();
-    two_fluid_accepted_stage_transaction_active_ = false;
+    records_.discardPending();
 }
 
 void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
@@ -2025,7 +1975,7 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
 
     try {
         FE_THROW_IF(
-            two_fluid_accepted_stage_transaction_active_ ||
+            records_.transactionActive() ||
                 (declaration_count == 0u
                      ? !pending_two_fluid_accepted_stage_diagnostics_.empty()
                      : pending_two_fluid_accepted_stage_diagnostics_.size() !=
@@ -2248,7 +2198,7 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
         two_fluid_accepted_stage_diagnostic_history_.size();
     std::size_t appended_count = 0u;
     local_exception = nullptr;
-    two_fluid_accepted_stage_transaction_active_ = true;
+    records_.beginTransaction();
     try {
         for (auto& record : pending_two_fluid_accepted_stage_diagnostics_) {
             two_fluid_accepted_stage_diagnostic_history_.push_back(
@@ -2268,7 +2218,7 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
                                                               index]);
         }
         two_fluid_accepted_stage_diagnostic_history_.resize(history_size);
-        two_fluid_accepted_stage_transaction_active_ = false;
+        records_.endTransaction();
         if (local_exception != nullptr) {
             std::rethrow_exception(local_exception);
         }
@@ -2277,7 +2227,7 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
             "active communicator rank failed publication");
     }
     pending_two_fluid_accepted_stage_diagnostics_.clear();
-    two_fluid_accepted_stage_transaction_active_ = false;
+    records_.endTransaction();
 
     if (collective.rank() != 0) {
         return;
