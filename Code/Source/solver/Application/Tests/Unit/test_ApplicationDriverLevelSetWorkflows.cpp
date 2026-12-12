@@ -177,12 +177,12 @@ void expectMaintenanceCompatibilityFieldsEqual(
     const auto& actual_boundary = actual.open_boundaries[index];
     const auto& expected_boundary = expected.open_boundaries[index];
     EXPECT_EQ(actual_boundary.face_name, expected_boundary.face_name);
-    EXPECT_EQ(actual_boundary.inflow, expected_boundary.inflow);
-    ASSERT_EQ(actual_boundary.literal_inflow_value.has_value(),
-              expected_boundary.literal_inflow_value.has_value());
-    if (expected_boundary.literal_inflow_value) {
-      EXPECT_EQ(*actual_boundary.literal_inflow_value,
-                *expected_boundary.literal_inflow_value);
+    EXPECT_EQ(actual_boundary.incoming, expected_boundary.incoming);
+    ASSERT_EQ(actual_boundary.literal_incoming_value.has_value(),
+              expected_boundary.literal_incoming_value.has_value());
+    if (expected_boundary.literal_incoming_value) {
+      EXPECT_EQ(*actual_boundary.literal_incoming_value,
+                *expected_boundary.literal_incoming_value);
     }
   }
   ASSERT_EQ(actual.volume_cut_request.has_value(),
@@ -4136,15 +4136,15 @@ TEST(ApplicationDriverLevelSetWorkflows,
   ASSERT_EQ(requests.size(), 1u);
   ASSERT_EQ(requests.front().configuration->open_boundaries.size(), 2u);
   EXPECT_EQ(requests.front().configuration->open_boundaries[0].face_name, "inlet");
-  EXPECT_TRUE(requests.front().configuration->open_boundaries[0].inflow);
+  EXPECT_TRUE(requests.front().configuration->open_boundaries[0].incoming);
   ASSERT_TRUE(
-      requests.front().configuration->open_boundaries[0].literal_inflow_value.has_value());
-  EXPECT_DOUBLE_EQ(*requests.front().configuration->open_boundaries[0].literal_inflow_value,
+      requests.front().configuration->open_boundaries[0].literal_incoming_value.has_value());
+  EXPECT_DOUBLE_EQ(*requests.front().configuration->open_boundaries[0].literal_incoming_value,
                    1.25);
   EXPECT_EQ(requests.front().configuration->open_boundaries[1].face_name, "outlet");
-  EXPECT_FALSE(requests.front().configuration->open_boundaries[1].inflow);
+  EXPECT_FALSE(requests.front().configuration->open_boundaries[1].incoming);
   EXPECT_FALSE(
-      requests.front().configuration->open_boundaries[1].literal_inflow_value.has_value());
+      requests.front().configuration->open_boundaries[1].literal_incoming_value.has_value());
 }
 
 TEST(ApplicationDriverLevelSetWorkflows,

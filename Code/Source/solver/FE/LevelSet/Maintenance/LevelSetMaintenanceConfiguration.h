@@ -39,9 +39,9 @@ namespace level_set {
 /// A level-set inflow or outflow boundary, named by its mesh face.
 struct LevelSetMaintenanceOpenBoundary {
     std::string face_name{};
-    bool inflow{false};
+    bool incoming{false};
     /// Inflow value given as a literal, when one was given.
-    std::optional<Real> literal_inflow_value{};
+    std::optional<Real> literal_incoming_value{};
 };
 
 /**

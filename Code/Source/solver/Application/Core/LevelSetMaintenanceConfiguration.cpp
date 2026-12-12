@@ -106,7 +106,7 @@ resolveLegacyLevelSetMaintenanceConfiguration(
     }
     ResolvedLevelSetMaintenanceCompatibilityConfiguration::OpenBoundary open;
     open.face_name = parsing::trimCopy(boundary.name);
-    open.inflow = inflow;
+    open.incoming = inflow;
     if (inflow) {
       // The literal inflow value: the first of Value and Level_set_value with
       // a text (an unset Value gives its default), read with std::stod.
@@ -114,7 +114,7 @@ resolveLegacyLevelSetMaintenanceConfiguration(
         const auto found = boundary.parameters.find(name);
         if (found != boundary.parameters.end() &&
             !parsing::trimCopy(found->second.value).empty()) {
-          open.literal_inflow_value =
+          open.literal_incoming_value =
               static_cast<svmp::FE::Real>(std::stod(found->second.value));
           break;
         }

@@ -323,7 +323,7 @@ LevelSetKinematicReconciliationResult solveKinematicCandidate(
   std::vector<Real> without_spurious_crossings;
   std::size_t spurious_crossings = 0u;
   const bool inflow = std::any_of(configuration.open_boundaries.begin(), configuration.open_boundaries.end(),
-                                  [](const auto& open) { return open.inflow; });
+                                  [](const auto& open) { return open.incoming; });
   if (!inflow && shouldApplyLevelSetSignDefinitePatchBounds(configuration.transport.sign_definite_patch_bounds,
                                                             prospective_step)) {
     const LevelSetPatchBoundTransport bound_transport{
@@ -490,7 +490,7 @@ void boundMaintainedLevelSetPatches(
   // Where characteristics enter through an inflow boundary the value of
   // a boundary node comes from outside its patch.
   for (const auto& open : request.configuration->open_boundaries) {
-    if (open.inflow) {
+    if (open.incoming) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Level-set sign-definite patch "
           "bounds for field '" +

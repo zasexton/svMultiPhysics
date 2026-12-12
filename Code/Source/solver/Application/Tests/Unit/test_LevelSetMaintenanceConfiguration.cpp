@@ -356,12 +356,12 @@ TEST(LevelSetMaintenanceConfiguration,
   ASSERT_EQ((*resolved)->open_boundaries.size(), 2u);
   const auto &boundaries = (*resolved)->open_boundaries;
   EXPECT_EQ(boundaries[0].face_name, "inlet");
-  EXPECT_TRUE(boundaries[0].inflow);
-  ASSERT_TRUE(boundaries[0].literal_inflow_value.has_value());
-  EXPECT_DOUBLE_EQ(*boundaries[0].literal_inflow_value, 1.25);
+  EXPECT_TRUE(boundaries[0].incoming);
+  ASSERT_TRUE(boundaries[0].literal_incoming_value.has_value());
+  EXPECT_DOUBLE_EQ(*boundaries[0].literal_incoming_value, 1.25);
   EXPECT_EQ(boundaries[1].face_name, "outlet");
-  EXPECT_FALSE(boundaries[1].inflow);
-  EXPECT_FALSE(boundaries[1].literal_inflow_value.has_value());
+  EXPECT_FALSE(boundaries[1].incoming);
+  EXPECT_FALSE(boundaries[1].literal_incoming_value.has_value());
 }
 
 TEST(LevelSetMaintenanceConfiguration,

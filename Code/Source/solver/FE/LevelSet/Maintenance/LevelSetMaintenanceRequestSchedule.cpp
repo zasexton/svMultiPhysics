@@ -373,9 +373,9 @@ bool appendLevelSetMaintenanceConfigurationScheduleWords(
   for (const auto& boundary : configuration.open_boundaries) {
     appendMaintenanceScheduleString(
         words, boundary.face_name);
-    appendMaintenanceScheduleBool(words, boundary.inflow);
+    appendMaintenanceScheduleBool(words, boundary.incoming);
     appendMaintenanceScheduleOptionalReal(
-        words, boundary.literal_inflow_value);
+        words, boundary.literal_incoming_value);
   }
 
   appendMaintenanceScheduleBool(
