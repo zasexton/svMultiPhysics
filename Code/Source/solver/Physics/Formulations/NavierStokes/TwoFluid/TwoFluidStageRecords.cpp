@@ -981,6 +981,181 @@ constexpr AgreedRecordWordsTexts kNumericsWordsTexts{
         "FESystem::bindPendingTwoFluidAcceptedStageNumerics/consensus"),
 };
 
+/**
+ * @brief The two-fluid diagnostic records as an accepted group family
+ *        (AcceptedGroupFamily).
+ *
+ * Their words are the record words above and never hold a value without
+ * cross-rank identity; an accepted stamp needs a set-up system, finite
+ * values and a positive step length; a record was staged for its issued
+ * level's stamp; a pending record must repeat its declaration and the
+ * group's shared level and carry exactly the momentum and numerical evidence
+ * its declaration requires; a replay must repeat the rank-local mesh
+ * revision and geometry stamp the words exclude.
+ */
+struct TwoFluidDiagnosticGroupFamily {
+    const FESystem& system;
+
+    [[nodiscard]] bool declarationWords(
+        MeshBoundaryConsensusTokens& words,
+        const TwoFluidAcceptedStageDiagnosticDeclaration& declaration) const
+    {
+        appendTwoFluidDiagnosticDeclaration(words, declaration);
+        return false;
+    }
+    [[nodiscard]] bool recordWords(
+        MeshBoundaryConsensusTokens& words,
+        const TwoFluidAcceptedStageDiagnosticHistoryRecord& record) const
+    {
+        appendTwoFluidAcceptedStageRecord(words, record);
+        return false;
+    }
+    void requireAdmissible(const AcceptedGroupStamp& accepted) const
+    {
+        FE_THROW_IF(
+            !system.isSetup() || !system.dofHandler().isFinalized() ||
+                !std::isfinite(accepted.time) ||
+                !std::isfinite(accepted.dt) || !(accepted.dt > Real{0.0}),
+            InvalidArgumentException,
+            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+            "accepted metadata or setup is invalid");
+    }
+    [[nodiscard]] AcceptedGroupStamp stampOf(
+        const TwoFluidAcceptedStageDiagnosticHistoryRecord& record) const noexcept
+    {
+        return acceptedGroupStamp(record.stage);
+    }
+    void requireConsistent(
+        const TwoFluidAcceptedStageDiagnosticHistoryRecord& pending,
+        const TwoFluidAcceptedStageDiagnosticDeclaration& declaration,
+        const TwoFluidAcceptedStageDiagnosticHistoryRecord& first) const
+    {
+        FE_THROW_IF(
+            pending.declaration != declaration ||
+                pending.stage != first.stage ||
+                pending.state.interface_marker !=
+                    pending.declaration.interface_marker ||
+                pending.declaration
+                        .require_conservative_phase_momentum_reconciliation !=
+                    pending.momentum_reconciliation.has_value() ||
+                pending.declaration.require_accepted_stage_numerics !=
+                    pending.numerics.has_value(),
+            InvalidArgumentException,
+            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+            "pending group no longer matches its declaration or "
+            "shared stage, or required momentum/numerical evidence is missing");
+        if (pending.momentum_reconciliation.has_value()) {
+            try {
+                validateIncompressibleTwoFluidMomentumReconciliation(
+                    *pending.momentum_reconciliation);
+            } catch (const std::invalid_argument& error) {
+                throw InvalidArgumentException(
+                    std::string(
+                        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: ") +
+                    error.what());
+            }
+            FE_THROW_IF(
+                !pending.momentum_reconciliation->satisfied ||
+                    pending.momentum_reconciliation
+                            ->interface_marker !=
+                        pending.declaration.interface_marker ||
+                    pending.momentum_reconciliation
+                            ->raw_algebraic_revision !=
+                        pending.stage.state_revision,
+                InvalidArgumentException,
+                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: momentum reconciliation does not certify the pending raw stage");
+        }
+        if (pending.numerics.has_value()) {
+            validateTwoFluidAcceptedStageSolveTelemetry(
+                pending.numerics->solve);
+            const auto phase_matches = [&](const auto& phase,
+                                           auto side) {
+                return phase.side == side &&
+                       phase.pressure_stabilization.coefficient ==
+                           pending.declaration
+                               .pressure_stabilization_coefficient &&
+                       !phase.pressure_stabilization
+                            .accepted_stage_work.has_value() &&
+                       phase.linear_iteration_scope ==
+                           TwoFluidAcceptedStageLinearIterationScope::
+                               SharedCoupledSolve &&
+                       !phase.linear_iterations.has_value() &&
+                       phase.nonlinear_iteration_scope ==
+                           TwoFluidAcceptedStageNonlinearIterationScope::
+                               SharedCoupledSolve &&
+                       !phase.nonlinear_iterations.has_value();
+            };
+            FE_THROW_IF(
+                !phase_matches(
+                    pending.numerics->negative_phase,
+                    geometry::CutIntegrationSide::Negative) ||
+                    !phase_matches(
+                        pending.numerics->positive_phase,
+                        geometry::CutIntegrationSide::Positive),
+                InvalidArgumentException,
+                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: phase numerical evidence no longer matches its declaration or shared-solve scope");
+        }
+    }
+    [[nodiscard]] bool sameLocalProvenance(
+        const TwoFluidAcceptedStageDiagnosticHistoryRecord& pending,
+        const TwoFluidAcceptedStageDiagnosticHistoryRecord& accepted) const noexcept
+    {
+        return pending.state.local_mesh_revision ==
+                   accepted.state.local_mesh_revision &&
+               pending.stage.expected_stage_geometry ==
+                   accepted.stage.expected_stage_geometry;
+    }
+};
+
+/// The texts of a commit.
+constexpr AcceptedGroupTexts kCommitTexts{
+    .busy =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "pending group or transaction state is incomplete",
+    .incomplete_group =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "pending group or transaction state is incomplete",
+    .stamp_mismatch =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "accepted step/time/dt do not match the pending stage",
+    .incomplete_history =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "accepted history contains an incomplete group",
+    .step_order =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "accepted history step must be monotone",
+    .time_order =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "accepted history time must be monotone",
+    .replay_differs =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "an accepted step cannot be replayed with different "
+        "diagnostics or provenance",
+    .unreserved =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+        "staging did not reserve allocation-free publication",
+    .preflight =
+        {
+            .phase = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/preflight",
+            .remote_failure =
+                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: another "
+                "active communicator rank rejected publication",
+            .remote_kind = RemoteRankFailure::Kind::InvalidArgument,
+            .opaque_words =
+                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+                "distributed history may not contain opaque callbacks",
+            .word_count =
+                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
+                "consensus token sequence exceeds the MPI count range",
+            .consensus = wordConsensusTexts(
+                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/consensus"),
+        },
+    .publish_phase = "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/publish",
+    .publish_remote =
+        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: another "
+        "active communicator rank failed publication",
+};
+
 } // namespace
 
 TwoFluidStageRecords::TwoFluidStageRecords(FESystem& system)
@@ -1917,269 +2092,17 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
     Real dt)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    MeshBoundaryConsensusTokens local_tokens;
-    MeshBoundaryConsensusTokens minimum_tokens;
-    MeshBoundaryConsensusTokens maximum_tokens;
-    std::exception_ptr local_exception;
-    bool identical_replay = false;
-    const auto declaration_count =
-        two_fluid_accepted_stage_declarations_.size();
-
-    try {
-        FE_THROW_IF(
-            records_.transactionActive() ||
-                (declaration_count == 0u
-                     ? !pending_two_fluid_accepted_stage_diagnostics_.empty()
-                     : pending_two_fluid_accepted_stage_diagnostics_.size() !=
-                           declaration_count),
-            InvalidArgumentException,
-            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-            "pending group or transaction state is incomplete");
-        appendMeshBoundaryToken(
-            local_tokens, static_cast<std::uint64_t>(declaration_count));
-        for (const auto& declaration :
-             two_fluid_accepted_stage_declarations_) {
-            appendTwoFluidDiagnosticDeclaration(local_tokens, declaration);
-        }
-        if (declaration_count != 0u) {
-            FE_THROW_IF(
-                !isSetup() || !dofHandler().isFinalized() ||
-                    !std::isfinite(accepted_time) || !std::isfinite(dt) ||
-                    !(dt > Real{0.0}),
-                InvalidArgumentException,
-                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                "accepted metadata or setup is invalid");
-            const auto& pending_stage =
-                pending_two_fluid_accepted_stage_diagnostics_.front().stage;
-            FE_THROW_IF(
-                accepted_step != pending_stage.prospective_accepted_step ||
-                    accepted_time != pending_stage.step_end_time ||
-                    dt != pending_stage.dt,
-                InvalidArgumentException,
-                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                "accepted step/time/dt do not match the pending stage");
-            for (std::size_t index = 0u; index < declaration_count; ++index) {
-                const auto& pending =
-                    pending_two_fluid_accepted_stage_diagnostics_[index];
-                FE_THROW_IF(
-                    pending.declaration !=
-                            two_fluid_accepted_stage_declarations_[index] ||
-                        pending.stage != pending_stage ||
-                        pending.state.interface_marker !=
-                            pending.declaration.interface_marker ||
-                        pending.declaration
-                                .require_conservative_phase_momentum_reconciliation !=
-                            pending.momentum_reconciliation.has_value() ||
-                        pending.declaration.require_accepted_stage_numerics !=
-                            pending.numerics.has_value(),
-                    InvalidArgumentException,
-                    "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                    "pending group no longer matches its declaration or "
-                    "shared stage, or required momentum/numerical evidence is missing");
-                if (pending.momentum_reconciliation.has_value()) {
-                    try {
-                        validateIncompressibleTwoFluidMomentumReconciliation(
-                            *pending.momentum_reconciliation);
-                    } catch (const std::invalid_argument& error) {
-                        throw InvalidArgumentException(
-                            std::string(
-                                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: ") +
-                            error.what());
-                    }
-                    FE_THROW_IF(
-                        !pending.momentum_reconciliation->satisfied ||
-                            pending.momentum_reconciliation
-                                    ->interface_marker !=
-                                pending.declaration.interface_marker ||
-                            pending.momentum_reconciliation
-                                    ->raw_algebraic_revision !=
-                                pending.stage.state_revision,
-                        InvalidArgumentException,
-                        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: momentum reconciliation does not certify the pending raw stage");
-                }
-                if (pending.numerics.has_value()) {
-                    validateTwoFluidAcceptedStageSolveTelemetry(
-                        pending.numerics->solve);
-                    const auto phase_matches = [&](const auto& phase,
-                                                   auto side) {
-                        return phase.side == side &&
-                               phase.pressure_stabilization.coefficient ==
-                                   pending.declaration
-                                       .pressure_stabilization_coefficient &&
-                               !phase.pressure_stabilization
-                                    .accepted_stage_work.has_value() &&
-                               phase.linear_iteration_scope ==
-                                   TwoFluidAcceptedStageLinearIterationScope::
-                                       SharedCoupledSolve &&
-                               !phase.linear_iterations.has_value() &&
-                               phase.nonlinear_iteration_scope ==
-                                   TwoFluidAcceptedStageNonlinearIterationScope::
-                                       SharedCoupledSolve &&
-                               !phase.nonlinear_iterations.has_value();
-                    };
-                    FE_THROW_IF(
-                        !phase_matches(
-                            pending.numerics->negative_phase,
-                            geometry::CutIntegrationSide::Negative) ||
-                            !phase_matches(
-                                pending.numerics->positive_phase,
-                                geometry::CutIntegrationSide::Positive),
-                        InvalidArgumentException,
-                        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: phase numerical evidence no longer matches its declaration or shared-solve scope");
-                }
-                appendTwoFluidAcceptedStageRecord(local_tokens, pending);
-            }
-            appendMeshBoundaryToken(local_tokens, accepted_step);
-            appendMeshBoundaryToken(
-                local_tokens,
-                generatedBoundaryTraceRealBits(accepted_time));
-            appendMeshBoundaryToken(
-                local_tokens, generatedBoundaryTraceRealBits(dt));
-            FE_THROW_IF(
-                two_fluid_accepted_stage_diagnostic_history_.size() %
-                        declaration_count !=
-                    0u,
-                InvalidArgumentException,
-                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                "accepted history contains an incomplete group");
-            if (!two_fluid_accepted_stage_diagnostic_history_.empty()) {
-                const auto latest_begin =
-                    two_fluid_accepted_stage_diagnostic_history_.size() -
-                    declaration_count;
-                const auto& latest_stage =
-                    two_fluid_accepted_stage_diagnostic_history_[latest_begin]
-                        .stage;
-                FE_THROW_IF(
-                    accepted_step < latest_stage.prospective_accepted_step,
-                    InvalidArgumentException,
-                    "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                    "accepted history step must be monotone");
-                if (accepted_step == latest_stage.prospective_accepted_step) {
-                    identical_replay = true;
-                    for (std::size_t index = 0u; index < declaration_count;
-                         ++index) {
-                        MeshBoundaryConsensusTokens pending_tokens;
-                        MeshBoundaryConsensusTokens latest_tokens;
-                        appendTwoFluidAcceptedStageRecord(
-                            pending_tokens,
-                            pending_two_fluid_accepted_stage_diagnostics_[index]);
-                        appendTwoFluidAcceptedStageRecord(
-                            latest_tokens,
-                            two_fluid_accepted_stage_diagnostic_history_[
-                                latest_begin + index]);
-                        identical_replay =
-                            identical_replay &&
-                            pending_tokens == latest_tokens &&
-                            pending_two_fluid_accepted_stage_diagnostics_[index]
-                                    .state.local_mesh_revision ==
-                                two_fluid_accepted_stage_diagnostic_history_[
-                                    latest_begin + index]
-                                    .state.local_mesh_revision &&
-                            pending_two_fluid_accepted_stage_diagnostics_[index]
-                                    .stage.expected_stage_geometry ==
-                                two_fluid_accepted_stage_diagnostic_history_[
-                                    latest_begin + index]
-                                    .stage.expected_stage_geometry;
-                    }
-                    FE_THROW_IF(
-                        !identical_replay,
-                        InvalidArgumentException,
-                        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                        "an accepted step cannot be replayed with different "
-                        "diagnostics or provenance");
-                } else {
-                    FE_THROW_IF(
-                        accepted_time < latest_stage.step_end_time,
-                        InvalidArgumentException,
-                        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                        "accepted history time must be monotone");
-                }
-            }
-            FE_THROW_IF(
-                !identical_replay &&
-                    two_fluid_accepted_stage_diagnostic_history_.capacity() <
-                        two_fluid_accepted_stage_diagnostic_history_.size() +
-                            declaration_count,
-                InvalidArgumentException,
-                "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-                "staging did not reserve allocation-free publication");
-        }
-        appendMeshBoundaryToken(
-            local_tokens, identical_replay ? 1u : 0u);
-        FE_THROW_IF(
-            local_tokens.size() >
-                static_cast<std::size_t>(std::numeric_limits<int>::max()),
-            InvalidArgumentException,
-            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: "
-            "consensus token sequence exceeds the MPI count range");
-        minimum_tokens = local_tokens;
-        maximum_tokens = local_tokens;
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/preflight")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: another "
-            "active communicator rank rejected publication");
-    }
-    requireMeshBoundaryTokenConsensus(
+    const auto first_published = records_.commitAcceptedGroup(
         collective,
-        local_tokens,
-        minimum_tokens,
-        maximum_tokens,
-        "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/consensus");
-    if (declaration_count == 0u) {
-        return;
-    }
-    if (identical_replay) {
-        pending_two_fluid_accepted_stage_diagnostics_.clear();
+        AcceptedGroupStamp{
+            .step = accepted_step, .time = accepted_time, .dt = dt},
+        TwoFluidDiagnosticGroupFamily{.system = *system_},
+        kCommitTexts);
+    if (!first_published.has_value()) {
         return;
     }
 
-    static_assert(std::is_nothrow_move_constructible_v<
-                  TwoFluidAcceptedStageDiagnosticHistoryRecord>);
-    static_assert(std::is_nothrow_move_assignable_v<
-                  TwoFluidAcceptedStageDiagnosticHistoryRecord>);
-    const auto history_size =
-        two_fluid_accepted_stage_diagnostic_history_.size();
-    std::size_t appended_count = 0u;
-    local_exception = nullptr;
-    records_.beginTransaction();
-    try {
-        for (auto& record : pending_two_fluid_accepted_stage_diagnostics_) {
-            two_fluid_accepted_stage_diagnostic_history_.push_back(
-                std::move(record));
-            ++appended_count;
-        }
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics/publish")) {
-        for (std::size_t index = 0u; index < appended_count; ++index) {
-            pending_two_fluid_accepted_stage_diagnostics_[index] = std::move(
-                two_fluid_accepted_stage_diagnostic_history_[history_size +
-                                                              index]);
-        }
-        two_fluid_accepted_stage_diagnostic_history_.resize(history_size);
-        records_.endTransaction();
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: another "
-            "active communicator rank failed publication");
-    }
-    pending_two_fluid_accepted_stage_diagnostics_.clear();
-    records_.endTransaction();
+    const auto history_size = *first_published;
 
     if (collective.rank() != 0) {
         return;
