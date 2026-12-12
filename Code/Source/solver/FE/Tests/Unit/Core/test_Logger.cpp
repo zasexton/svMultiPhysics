@@ -30,7 +30,9 @@
 #include <optional>
 #include <stdexcept>
 #include <limits>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace svmp {
@@ -238,6 +240,38 @@ TEST(LogRecord, PutsTheDiagnosticFirstAndPrintsChildLines)
     EXPECT_NE(parent, std::string::npos) << err;
     EXPECT_NE(child, std::string::npos) << err;
     EXPECT_LT(parent, child);
+}
+
+// A child copies the identifying keys from a runtime list exactly as from a
+// braced list: in the listed order (not the parent's), the first field of a
+// repeated key, a key the parent lacks skipped; a root-only parent's child is
+// root-only.
+TEST(LogRecord, ChildCopiesIdentifyingKeysFromARuntimeList)
+{
+    const auto parent = [] {
+        LogRecord record("Owner", "keyed");
+        record.integer("step", 3).text("kind", "first").integer("marker", 7).text("kind", "second");
+        return record;
+    };
+    LogRecord braced = parent();
+    braced.child("row", {"marker", "missing", "kind", "step"}).integer("value", 1);
+    LogRecord runtime = parent();
+    const std::vector<std::string> owned{"marker", "missing", "kind", "step"};
+    const std::vector<std::string_view> keys(owned.begin(), owned.end());
+    runtime.child("row", std::span<const std::string_view>(keys)).integer("value", 1);
+    const std::vector<std::string> expected{
+        "Owner: keyed step=3 kind=first marker=7 kind=second",
+        "Owner: keyed diagnostic=row marker=7 kind=first step=3 value=1",
+    };
+    EXPECT_EQ(braced.lines(), expected);
+    EXPECT_EQ(runtime.lines(), expected);
+
+    // An empty list copies no field; the flag of a root-only parent is copied.
+    LogRecord root_only("Owner");
+    root_only.integer("step", 1).rootOnly();
+    auto& line = root_only.child("row", std::span<const std::string_view>{}).integer("value", 2);
+    EXPECT_TRUE(line.isRootOnly());
+    EXPECT_EQ(root_only.lines(), (std::vector<std::string>{"Owner: step=1", "Owner: diagnostic=row value=2"}));
 }
 
 // The lines a byte golden compares (Tests/Support/CapturedLogLines.h): the

@@ -152,10 +152,11 @@ public:
     /**
      * @brief A child line, printed after this record: the same owner, message
      *        and level, diagnostic=@p word, then this record's fields named
-     *        by @p identifying_keys (in that order); the caller adds the
+     *        by @p identifying_keys (in that order; the first field of each
+     *        key, a key this record lacks is skipped); the caller adds the
      *        child's own fields.  The reference is valid until the next child.
      */
-    LogRecord& child(std::string_view word, std::initializer_list<std::string_view> identifying_keys)
+    LogRecord& child(std::string_view word, std::span<const std::string_view> identifying_keys)
     {
         LogRecord line(owner_, message_, level_);
         line.diagnostic(word);
@@ -170,6 +171,12 @@ public:
         }
         children_.push_back(std::move(line));
         return children_.back();
+    }
+
+    /// The same child line from a braced list of keys.
+    LogRecord& child(std::string_view word, std::initializer_list<std::string_view> identifying_keys)
+    {
+        return child(word, std::span<const std::string_view>(identifying_keys.begin(), identifying_keys.size()));
     }
 
     /// The shortest text that reads back to @p value (std::to_chars; "nan", "inf", "-inf").
