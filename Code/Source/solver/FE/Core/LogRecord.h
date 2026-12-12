@@ -193,6 +193,25 @@ public:
         return std::string(buffer, result.ptr);
     }
 
+    /// The shortestReal() texts of @p values joined by ",": 0,-9.81,0 (empty for no values).
+    [[nodiscard]] static std::string shortestRealList(std::span<const Real> values)
+    {
+        std::string text;
+        for (std::size_t i = 0; i < values.size(); ++i) {
+            if (i != 0) {
+                text += ",";
+            }
+            text += shortestReal(values[i]);
+        }
+        return text;
+    }
+
+    /// "(", shortestRealList() of @p values, then ")": (0,-9.81,0).
+    [[nodiscard]] static std::string shortestRealTuple(std::span<const Real> values)
+    {
+        return "(" + shortestRealList(values) + ")";
+    }
+
     [[nodiscard]] const std::string& owner() const noexcept { return owner_; }
     [[nodiscard]] const std::string& message() const noexcept { return message_; }
     [[nodiscard]] LogLevel level() const noexcept { return level_; }

@@ -23,6 +23,7 @@
 #include "Core/RankLog.h"
 #include "Tests/Support/CapturedLogLines.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -205,6 +206,33 @@ TEST(LogRecord, WritesRealsInTheShortestRoundTripText)
                   .value("w", std::string("word"))
                   .str(),
               "Owner: b=false n=7 x=0.5 w=word");
+}
+
+// A tuple of reals is "(" + the shortest texts joined by "," + ")": for
+// three components, the characters of the inline concatenation it replaces,
+// with each special value in each position.
+TEST(LogRecord, WritesATupleOfShortestRealsAsTheInlineConcatenation)
+{
+    const std::vector<Real> specials{-0.0,
+                                     std::numeric_limits<Real>::quiet_NaN(),
+                                     std::numeric_limits<Real>::infinity(),
+                                     -std::numeric_limits<Real>::infinity(),
+                                     0.1,
+                                     1.0e300};
+    const auto inline_text = [](const std::array<Real, 3>& x) {
+        return "(" + LogRecord::shortestReal(x[0]) + "," + LogRecord::shortestReal(x[1]) + "," +
+               LogRecord::shortestReal(x[2]) + ")";
+    };
+    for (std::size_t position = 0; position < 3u; ++position) {
+        for (const Real special : specials) {
+            std::array<Real, 3> x{0.26, -9.81, 2.0};
+            x[position] = special;
+            EXPECT_EQ(LogRecord::shortestRealTuple(std::span<const Real>(x.data(), 3)), inline_text(x));
+        }
+    }
+    EXPECT_EQ(LogRecord::shortestRealTuple(std::vector<Real>{-0.0, 0.1, 1.0e300}), "(-0,0.1,1e+300)");
+    EXPECT_EQ(LogRecord::shortestRealTuple(std::vector<Real>{0.5}), "(0.5)");
+    EXPECT_EQ(LogRecord::shortestRealTuple(std::span<const Real>{}), "()");
 }
 
 TEST(LogRecord, PutsTheDiagnosticFirstAndPrintsChildLines)

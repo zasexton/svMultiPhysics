@@ -504,12 +504,6 @@ struct AggregationRuntimeOptions {
     bool max_lines_valid{true};
 };
 
-[[nodiscard]] std::string coordinateTripleText(const Real* x)
-{
-    return "(" + LogRecord::shortestReal(x[0]) + "," + LogRecord::shortestReal(x[1]) + "," +
-           LogRecord::shortestReal(x[2]) + ")";
-}
-
 void logGuardRootlessCandidate(const systems::FESystem& system,
                                std::string_view field_name,
                                std::string_view reason,
@@ -534,7 +528,7 @@ void logGuardRootlessCandidate(const systems::FESystem& system,
         .value("reason", reason)
         .quoted("field", field_name)
         .value("candidate_dof", candidate_dof)
-        .text("xyz", coordinateTripleText(coordinates.data()))
+        .text("xyz", LogRecord::shortestRealTuple(std::span<const Real>(coordinates.data(), 3)))
         .value("feature_cells", feature_cells);
     const auto time = system.lastConstraintUpdateTime();
     if (time.has_value()) {
@@ -7646,10 +7640,11 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                           .text("stage", "construction")
                           .quoted("field", rec.name)
                           .value("candidate_dof", declaration_dof)
-                          .text("xyz", coordinateTripleText(candidate.coordinates.data()))
+                          .text("xyz", LogRecord::shortestRealTuple(
+                                           std::span<const Real>(candidate.coordinates.data(), 3)))
                           .value("root_cell", root)
                           .value("root_distance", root_distance)
-                          .text("xi", coordinateTripleText(traced_xi.data()))
+                          .text("xi", LogRecord::shortestRealTuple(std::span<const Real>(traced_xi.data(), 3)))
                           .value("extrapolation", traced_extrapolation)
                           .value("outcome", outcome));
         };
@@ -10401,7 +10396,8 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                         .value("rank", outcome_rank)
                         .quoted("field", rec.name)
                         .value("candidate_dof", dof)
-                        .text("xyz", coordinateTripleText(candidate.coordinates.data()));
+                        .text("xyz", LogRecord::shortestRealTuple(
+                                         std::span<const Real>(candidate.coordinates.data(), 3)));
                     std::size_t root_count = 0u;
                     std::size_t local_count = 0u;
                     const auto roots = global_roots_by_candidate.find(dof);
@@ -10763,7 +10759,7 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                     logRecord(LogRecord("SmallCutAggregationConstraint", "probe vertex")
                                   .diagnostic("aggregation_probe_vertex")
                                   .value("vertex", probe)
-                                  .text("xyz", coordinateTripleText(xyz.data())));
+                                  .text("xyz", LogRecord::shortestRealTuple(std::span<const Real>(xyz.data(), 3))));
                 }
             }
         }
