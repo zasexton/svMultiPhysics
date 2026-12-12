@@ -36,6 +36,7 @@
  */
 
 #include "Core/Types.h"
+#include "Systems/AcceptedStageRecords.h"
 #include "Systems/FESystem.h"
 #include "Systems/OperatorStageMetadata.h"
 
@@ -47,14 +48,12 @@
 
 namespace svmp::FE::systems {
 
-/// The records of one FE system (its attachment).
-struct MeshNormalConstraintStageMeasurementStore {
-  std::vector<svmp::FE::systems::FittedALENormalMeasurementDeclaration> declarations{};
-  std::vector<svmp::FE::systems::FittedALENormalOperatorStageHistoryRecord> pending{};
-  std::vector<svmp::FE::systems::FittedALENormalOperatorStageHistoryRecord> history{};
-  bool declarations_frozen{false};
-  bool transaction_active{false};
-};
+/// The records of one FE system (its attachment): an accepted-stage record
+/// store, whose groups are staged and committed through the
+/// AcceptedStageRecords protocol.
+using MeshNormalConstraintStageMeasurementStore = AcceptedStageRecordStore<
+    svmp::FE::systems::FittedALENormalMeasurementDeclaration,
+    svmp::FE::systems::FittedALENormalOperatorStageHistoryRecord>;
 
 /**
  * @brief The mesh-normal constraint operator-stage measurement records of
@@ -208,14 +207,13 @@ private:
   }
 
   svmp::FE::systems::FESystem* system_;
+  AcceptedStageRecords<MeshNormalConstraintStageMeasurementStore> records_;
   std::vector<svmp::FE::systems::FittedALENormalMeasurementDeclaration>&
       fitted_ale_normal_measurement_declarations_;
   std::vector<svmp::FE::systems::FittedALENormalOperatorStageHistoryRecord>&
       pending_fitted_ale_normal_measurements_;
   std::vector<svmp::FE::systems::FittedALENormalOperatorStageHistoryRecord>&
       fitted_ale_normal_measurement_history_;
-  bool& fitted_ale_normal_measurement_declarations_frozen_;
-  bool& fitted_ale_normal_measurement_transaction_active_;
   FieldRegistryAccess field_registry_;
   SystemSequence<svmp::FE::systems::MeshNormalBoundaryConstraintDeclaration,
                  &svmp::FE::systems::FESystem::meshNormalBoundaryConstraints>
@@ -235,20 +233,32 @@ private:
 class ConstMeshNormalConstraintStageMeasurements {
 public:
   explicit ConstMeshNormalConstraintStageMeasurements(
-      const svmp::FE::systems::FESystem& system) noexcept;
+      const svmp::FE::systems::FESystem& system) noexcept
+      : records_(acceptedStageRecords<MeshNormalConstraintStageMeasurementStore>(system))
+  {
+  }
 
   [[nodiscard]] std::span<
       const svmp::FE::systems::FittedALENormalMeasurementDeclaration>
-  fittedALENormalOperatorStageMeasurementDeclarations() const noexcept;
+  fittedALENormalOperatorStageMeasurementDeclarations() const noexcept
+  {
+    return records_.declarations();
+  }
   [[nodiscard]] std::span<
       const svmp::FE::systems::FittedALENormalOperatorStageHistoryRecord>
-  pendingFittedALENormalOperatorStageMeasurements() const noexcept;
+  pendingFittedALENormalOperatorStageMeasurements() const noexcept
+  {
+    return records_.pending();
+  }
   [[nodiscard]] std::span<
       const svmp::FE::systems::FittedALENormalOperatorStageHistoryRecord>
-  fittedALENormalOperatorStageMeasurementHistory() const noexcept;
+  fittedALENormalOperatorStageMeasurementHistory() const noexcept
+  {
+    return records_.history();
+  }
 
 private:
-  const MeshNormalConstraintStageMeasurementStore* store_{nullptr};
+  ConstAcceptedStageRecords<MeshNormalConstraintStageMeasurementStore> records_;
 };
 
 /// The measurement records of @p system (created on first use).

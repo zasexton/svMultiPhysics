@@ -133,58 +133,16 @@ void appendFittedALENormalOperatorStageRecord(
 
 MeshNormalConstraintStageMeasurements::MeshNormalConstraintStageMeasurements(FESystem& system)
     : system_(&system),
-      fitted_ale_normal_measurement_declarations_(
-          system.attachment<MeshNormalConstraintStageMeasurementStore>().declarations),
-      pending_fitted_ale_normal_measurements_(
-          system.attachment<MeshNormalConstraintStageMeasurementStore>().pending),
-      fitted_ale_normal_measurement_history_(
-          system.attachment<MeshNormalConstraintStageMeasurementStore>().history),
-      fitted_ale_normal_measurement_declarations_frozen_(
-          system.attachment<MeshNormalConstraintStageMeasurementStore>().declarations_frozen),
-      fitted_ale_normal_measurement_transaction_active_(
-          system.attachment<MeshNormalConstraintStageMeasurementStore>().transaction_active),
+      records_(acceptedStageRecords<MeshNormalConstraintStageMeasurementStore>(system)),
+      fitted_ale_normal_measurement_declarations_(records_.store().declarations),
+      pending_fitted_ale_normal_measurements_(records_.store().pending),
+      fitted_ale_normal_measurement_history_(records_.store().history),
       field_registry_{&system},
       mesh_normal_boundary_constraints_{&system},
       mesh_normal_boundary_constraint_history_{&system},
       mesh_tangential_boundary_policies_{&system},
       mesh_tangential_boundary_policy_history_{&system}
 {
-}
-
-ConstMeshNormalConstraintStageMeasurements::ConstMeshNormalConstraintStageMeasurements(
-    const FESystem& system) noexcept
-    : store_(system.findAttachment<MeshNormalConstraintStageMeasurementStore>())
-{
-}
-
-std::span<const FittedALENormalMeasurementDeclaration>
-ConstMeshNormalConstraintStageMeasurements::fittedALENormalOperatorStageMeasurementDeclarations()
-    const noexcept
-{
-  if (store_ == nullptr) {
-    return {};
-  }
-  return store_->declarations;
-}
-
-std::span<const FittedALENormalOperatorStageHistoryRecord>
-ConstMeshNormalConstraintStageMeasurements::pendingFittedALENormalOperatorStageMeasurements()
-    const noexcept
-{
-  if (store_ == nullptr) {
-    return {};
-  }
-  return store_->pending;
-}
-
-std::span<const FittedALENormalOperatorStageHistoryRecord>
-ConstMeshNormalConstraintStageMeasurements::fittedALENormalOperatorStageMeasurementHistory()
-    const noexcept
-{
-  if (store_ == nullptr) {
-    return {};
-  }
-  return store_->history;
 }
 
 MeshNormalConstraintStageMeasurements meshNormalConstraintStageMeasurements(FESystem& system)
@@ -207,10 +165,7 @@ void MeshNormalConstraintStageMeasurements::registerFittedALENormalOperatorStage
         meshBoundaryHistoryTransactionActive() ||
             !mesh_normal_boundary_constraint_history_.empty() ||
             !mesh_tangential_boundary_policy_history_.empty() ||
-            fitted_ale_normal_measurement_declarations_frozen_ ||
-            fitted_ale_normal_measurement_transaction_active_ ||
-            !pending_fitted_ale_normal_measurements_.empty() ||
-            !fitted_ale_normal_measurement_history_.empty(),
+            !records_.declarationsOpen(),
         InvalidArgumentException,
         "FESystem::registerFittedALENormalOperatorStageMeasurement: "
         "declarations are frozen after staging or any accepted mesh-"
@@ -526,7 +481,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "system setup must be complete");
         FE_THROW_IF(
-            fitted_ale_normal_measurement_transaction_active_ ||
+            records_.transactionActive() ||
                 !pending_fitted_ale_normal_measurements_.empty(),
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: a "
@@ -731,7 +686,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                 fitted_ale_normal_measurement_declarations_.size()));
         appendMeshBoundaryToken(
             local_tokens,
-            fitted_ale_normal_measurement_declarations_frozen_ ? 1u : 0u);
+            records_.declarationsFrozen() ? 1u : 0u);
         for (const auto& declaration :
              fitted_ale_normal_measurement_declarations_) {
             appendFittedALENormalMeasurementDeclaration(
@@ -786,7 +741,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
 
     // Once a collective stage transaction begins, its declaration schedule
     // remains fixed even if the candidate is later discarded.
-    fitted_ale_normal_measurement_declarations_frozen_ = true;
+    records_.freezeDeclarations();
     system_->freezeMeshNormalBoundaryConstraintDeclarations();
 
     OperatorStageGeometryMetadata stage_mesh_revision{};
@@ -815,7 +770,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             "another active communicator rank observed stale stage geometry");
     }
 
-    fitted_ale_normal_measurement_transaction_active_ = true;
+    records_.beginTransaction();
     struct MeasurementRoute {
         BoundaryReductionService* service{nullptr};
         const forms::BoundaryFunctional* measure_functional{nullptr};
@@ -911,7 +866,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             collective,
             local_exception != nullptr,
             "FESystem::stageFittedALENormalOperatorStageMeasurements/prepare")) {
-        fitted_ale_normal_measurement_transaction_active_ = false;
+        records_.endTransaction();
         if (local_exception != nullptr) {
             std::rethrow_exception(local_exception);
         }
@@ -1041,7 +996,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             collective,
             local_exception != nullptr,
             "FESystem::stageFittedALENormalOperatorStageMeasurements/evaluate")) {
-        fitted_ale_normal_measurement_transaction_active_ = false;
+        records_.endTransaction();
         if (local_exception != nullptr) {
             std::rethrow_exception(local_exception);
         }
@@ -1072,7 +1027,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             collective,
             local_exception != nullptr,
             "FESystem::stageFittedALENormalOperatorStageMeasurements/reserve")) {
-        fitted_ale_normal_measurement_transaction_active_ = false;
+        records_.endTransaction();
         if (local_exception != nullptr) {
             std::rethrow_exception(local_exception);
         }
@@ -1084,14 +1039,13 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
 
     pending_fitted_ale_normal_measurements_ =
         std::move(staged_records);
-    fitted_ale_normal_measurement_transaction_active_ = false;
+    records_.endTransaction();
 }
 
 void MeshNormalConstraintStageMeasurements::discardPendingFittedALENormalOperatorStageMeasurements()
     noexcept
 {
-    pending_fitted_ale_normal_measurements_.clear();
-    fitted_ale_normal_measurement_transaction_active_ = false;
+    records_.discardPending();
 }
 
 void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperatorStageMeasurements(
@@ -1111,7 +1065,7 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
 
     try {
         FE_THROW_IF(
-            fitted_ale_normal_measurement_transaction_active_,
+            records_.transactionActive(),
             InvalidArgumentException,
             "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
             "another measurement transaction is active");
@@ -1364,7 +1318,7 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
         fitted_ale_normal_measurement_history_.size();
     std::size_t appended_count = 0u;
     local_exception = nullptr;
-    fitted_ale_normal_measurement_transaction_active_ = true;
+    records_.beginTransaction();
     try {
         for (auto& record :
              pending_fitted_ale_normal_measurements_) {
@@ -1388,7 +1342,7 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
                         history_size + index]);
         }
         fitted_ale_normal_measurement_history_.resize(history_size);
-        fitted_ale_normal_measurement_transaction_active_ = false;
+        records_.endTransaction();
         if (local_exception != nullptr) {
             std::rethrow_exception(local_exception);
         }
@@ -1398,7 +1352,7 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
     }
 
     pending_fitted_ale_normal_measurements_.clear();
-    fitted_ale_normal_measurement_transaction_active_ = false;
+    records_.endTransaction();
     try {
         for (std::size_t index = history_size;
              index < fitted_ale_normal_measurement_history_.size();
