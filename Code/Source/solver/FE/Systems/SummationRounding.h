@@ -11,8 +11,9 @@
 /**
  * @file SummationRounding.h
  * @brief Rounding bound for comparing two floating-point sums of the same terms,
- *        a relative comparison of two finite reals (finiteValuesAgree), and a
- *        relative check of a difference identity (differenceIdentityHolds).
+ *        a relative comparison of two finite reals (finiteValuesAgree), a
+ *        relative check of a difference identity (differenceIdentityHolds), and
+ *        a relative check of a moment bound (momentBoundHolds).
  *
  * An integral can be summed in two
  * ways, for example the active volume summed per retained rule and summed over
@@ -196,6 +197,32 @@ inline constexpr Real kSummationUnitRoundoff =
                                  std::abs(subtrahend)});
     return std::abs(observed - (minuend - subtrahend)) <=
            factor * std::numeric_limits<Real>::epsilon() * scale;
+}
+
+/**
+ * True when two reals are finite and @p moment_squared does not exceed
+ * @p bound by more than @p factor machine epsilons of the larger magnitude,
+ * taken as at least one:
+ *
+ *     moment_squared <= bound + factor * epsilon * max(1, |moment_squared|, |bound|).
+ *
+ * This is the rounded form of a Cauchy-Schwarz bound, for example
+ * (integral of f)^2 <= measure * (integral of f^2).  A non-finite operand
+ * never holds.  Each caller states the factor of the bound it checks; there is
+ * no default.
+ */
+[[nodiscard]] inline bool momentBoundHolds(
+    Real moment_squared,
+    Real bound,
+    Real factor) noexcept
+{
+    if (!std::isfinite(moment_squared) || !std::isfinite(bound)) {
+        return false;
+    }
+    const Real scale =
+        std::max({Real{1.0}, std::abs(moment_squared), std::abs(bound)});
+    return moment_squared <=
+           bound + factor * std::numeric_limits<Real>::epsilon() * scale;
 }
 
 } // namespace systems

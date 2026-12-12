@@ -464,3 +464,92 @@ TEST(SummationRounding, DifferenceIdentityHoldsAsTheReplacedChecksDecide)
     EXPECT_GT(holding, 10000u);
     EXPECT_GT(failing, 10000u);
 }
+
+TEST(SummationRounding, MomentBoundHoldsOnlyWithinTheStatedFactor)
+{
+    using svmp::FE::systems::momentBoundHolds;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    constexpr Real largest = std::numeric_limits<Real>::max();
+    const Real nan = std::numeric_limits<Real>::quiet_NaN();
+    for (const Real factor : {Real{64.0}, Real{2048.0}}) {
+        SCOPED_TRACE(factor);
+        // Bound 4: the edge 4 + factor * eps * 4 is representable and holds
+        // (its own magnitude raises the scale by far less than an ulp of the
+        // bound); the next representable value beyond it does not.
+        const Real edge = Real{4.0} + factor * eps * Real{4.0};
+        ASSERT_EQ(edge - Real{4.0}, factor * eps * Real{4.0});
+        EXPECT_TRUE(momentBoundHolds(Real{4.0}, Real{4.0}, factor));
+        EXPECT_TRUE(momentBoundHolds(Real{1.0}, Real{4.0}, factor));
+        EXPECT_TRUE(momentBoundHolds(edge, Real{4.0}, factor));
+        EXPECT_FALSE(momentBoundHolds(std::nextafter(edge, inf), Real{4.0}, factor));
+        // Below one the scale is one: 0.5 is within the factor of 0.5 - factor * eps.
+        const Real lower = Real{0.5} - factor * eps;
+        ASSERT_EQ(lower + factor * eps, Real{0.5});
+        EXPECT_TRUE(momentBoundHolds(Real{0.5}, lower, factor));
+        EXPECT_FALSE(momentBoundHolds(std::nextafter(Real{0.5}, inf), lower, factor));
+        // A bound is one-sided: any value below the bound holds.
+        EXPECT_TRUE(momentBoundHolds(-largest, Real{0.0}, factor));
+    }
+    EXPECT_TRUE(momentBoundHolds(Real{0.0}, -Real{0.0}, Real{2048.0}));
+    EXPECT_TRUE(momentBoundHolds(-Real{0.0}, Real{0.0}, Real{2048.0}));
+    // A non-finite operand never holds, in either position.
+    for (const Real bad : {inf, -inf, nan}) {
+        EXPECT_FALSE(momentBoundHolds(bad, Real{1.0}, Real{2048.0}));
+        EXPECT_FALSE(momentBoundHolds(Real{0.0}, bad, Real{2048.0}));
+        EXPECT_FALSE(momentBoundHolds(bad, bad, Real{2048.0}));
+    }
+}
+
+// momentBoundHolds decides as the staging check of its form written before
+// it, copied here as it reads (factor 2048).
+TEST(SummationRounding, MomentBoundHoldsAsTheReplacedCheckDecides)
+{
+    using svmp::FE::systems::momentBoundHolds;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    const auto staging = [](Real moment_squared, Real bound) {
+        const Real scale = std::max(
+            {Real{1.0}, std::abs(moment_squared), std::abs(bound)});
+        return std::isfinite(moment_squared) && std::isfinite(bound) &&
+               moment_squared <=
+                   bound + Real{2048.0} *
+                               std::numeric_limits<Real>::epsilon() * scale;
+    };
+    std::size_t holding = 0u;
+    std::size_t failing = 0u;
+    std::size_t mismatches = 0u;
+    std::string first_mismatch;
+    const auto check = [&](Real moment_squared, Real bound) {
+        const bool holds = momentBoundHolds(moment_squared, bound, Real{2048.0});
+        if (holds != staging(moment_squared, bound) && mismatches++ == 0u) {
+            first_mismatch = std::to_string(moment_squared) + " " + std::to_string(bound);
+        }
+        (holds ? holding : failing) += 1u;
+    };
+    const Real edge = Real{4.0} + Real{2048.0} * eps * Real{4.0};
+    const std::vector<Real> special{
+        Real{0.0}, -Real{0.0}, Real{1.0}, Real{-1.0}, Real{0.5}, Real{4.0}, edge, std::nextafter(edge, inf),
+        Real{1.0} + eps, Real{1.0e-300}, std::numeric_limits<Real>::denorm_min(), Real{1.0e16},
+        Real{1.0e16} + Real{2.0}, Real{1.0e300}, Real{-1.0e300}, std::numeric_limits<Real>::max(),
+        -std::numeric_limits<Real>::max(), inf, -inf, std::numeric_limits<Real>::quiet_NaN()};
+    for (const Real moment_squared : special) {
+        for (const Real bound : special) {
+            check(moment_squared, bound);
+        }
+    }
+    // Values near the tolerance edge on both sides, over many magnitudes.
+    std::mt19937_64 generator(20261213u);
+    std::uniform_real_distribution<Real> exponent(Real{-8.0}, Real{8.0});
+    std::uniform_real_distribution<Real> offset(Real{-1.0}, Real{3.0});
+    std::bernoulli_distribution negative(0.25);
+    for (int sample = 0; sample < 20000; ++sample) {
+        const Real bound =
+            (negative(generator) ? Real{-1.0} : Real{1.0}) * std::pow(Real{10.0}, exponent(generator));
+        const Real scale = std::max(Real{1.0}, std::abs(bound));
+        check(bound + offset(generator) * Real{2048.0} * eps * scale, bound);
+    }
+    EXPECT_EQ(mismatches, 0u) << "first at " << first_mismatch;
+    EXPECT_GT(holding, 8000u);
+    EXPECT_GT(failing, 8000u);
+}
