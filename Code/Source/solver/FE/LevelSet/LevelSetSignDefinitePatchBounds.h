@@ -92,9 +92,9 @@ struct LevelSetSignDefinitePatchBoundsResult {
  */
 /// The transport of the step, for the one-ring Courant limit of the bound.
 struct LevelSetPatchBoundTransport {
-    const dofs::DofHandler* velocity_dofs{nullptr};
-    std::span<const Real> previous_velocity{};
-    std::span<const Real> transported_velocity{};
+    const dofs::DofHandler* advection_dofs{nullptr};
+    std::span<const Real> previous_advection{};
+    std::span<const Real> transported_advection{};
     Real dt{0.0};
 };
 

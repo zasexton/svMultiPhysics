@@ -923,7 +923,7 @@ TEST(LevelSetKinematicReconciliation, RedistancingIsJudgedByItsOwnVolumeAndDispl
     config->transport.interface_preserving_redistancing.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
     requests.front().runtime.redistancing_accumulated_displacement = 1.;
-    const auto baseline = level_set::LevelSetKinematicBaseline{.level_set_field=s.phi, .velocity_field=s.velocity, .step=0, .level_set=previous, .velocity=velocity};
+    const auto baseline = level_set::LevelSetKinematicBaseline{.level_set_field=s.phi, .advection_field=s.velocity, .step=0, .level_set=previous, .advection=velocity};
     std::vector<FE::Real> physical_endpoint;
     int published_redistancings = 0;
     const level_set::LevelSetMaintenanceStageObserver observe =
@@ -1001,8 +1001,8 @@ TEST(LevelSetKinematicReconciliation, ReconcilesACandidateWithoutTheCrossingThat
     history.setTime(0.001);
     history.setDt(0.001);
     const auto baseline = level_set::LevelSetKinematicBaseline{
-        .level_set_field = s.phi, .velocity_field = s.velocity, .step = 0, .level_set = previous,
-        .velocity = velocity};
+        .level_set_field = s.phi, .advection_field = s.velocity, .step = 0, .level_set = previous,
+        .advection = velocity};
     for (const bool bounds : {false, true}) {
         SCOPED_TRACE(bounds);
         auto config = std::make_shared<level_set::LevelSetMaintenanceConfiguration>();
@@ -1061,7 +1061,7 @@ TEST(LevelSetKinematicReconciliation, InadmissibleRedistancingKeepsTheReconciled
     config->transport.interface_preserving_redistancing.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
     requests.front().runtime.redistancing_accumulated_displacement = 1.;
-    const auto baseline = level_set::LevelSetKinematicBaseline{.level_set_field=s.phi, .velocity_field=s.velocity, .step=0, .level_set=previous, .velocity=velocity};
+    const auto baseline = level_set::LevelSetKinematicBaseline{.level_set_field=s.phi, .advection_field=s.velocity, .step=0, .level_set=previous, .advection=velocity};
     std::vector<FE::Real> preceding;
     int declined = 0;
     const level_set::LevelSetMaintenanceStageObserver observe =
@@ -1306,7 +1306,7 @@ TEST(LevelSetKinematicReconciliation, PatchBoundsKeepAnIslandCarriedBeyondItsPat
     config->transport.sign_definite_patch_bounds.enabled = true;
     std::vector<level_set::LevelSetMaintenanceRequest> requests{{.configuration = config}};
     const auto baseline = level_set::LevelSetKinematicBaseline{
-        .level_set_field = s.phi, .velocity_field = s.velocity, .step = 0, .level_set = previous, .velocity = velocity};
+        .level_set_field = s.phi, .advection_field = s.velocity, .step = 0, .level_set = previous, .advection = velocity};
     (void)level_set::applyLevelSetMaintenance({.fe_system = &s.system}, history, requests, {}, {}, nullptr,
                                               nullptr, {&baseline, 1});
     const auto u = ts::test::getVectorByDof(history.u());

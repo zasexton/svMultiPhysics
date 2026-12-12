@@ -154,11 +154,11 @@ LevelSetSignDefinitePatchBoundsResult boundLevelSetOnSignDefinitePatches(
     } else if (level_set_dofs.getEntityDofMap() == nullptr) {
         local_failure = "requires a vertex-nodal level-set layout";
     } else if (transport != nullptr &&
-               (transport->velocity_dofs == nullptr || transport->velocity_dofs->getEntityDofMap() == nullptr ||
+               (transport->advection_dofs == nullptr || transport->advection_dofs->getEntityDofMap() == nullptr ||
                 !(transport->dt >= Real{0.0}) ||
-                transport->previous_velocity.size() !=
-                    static_cast<std::size_t>(transport->velocity_dofs->getNumDofs()) ||
-                transport->transported_velocity.size() != transport->previous_velocity.size())) {
+                transport->previous_advection.size() !=
+                    static_cast<std::size_t>(transport->advection_dofs->getNumDofs()) ||
+                transport->transported_advection.size() != transport->previous_advection.size())) {
         local_failure = "received a transport without a vertex-nodal velocity layout or time step";
     }
     for (std::size_t i = 0; local_failure.empty() && i < n; ++i) {
@@ -227,14 +227,14 @@ LevelSetSignDefinitePatchBoundsResult boundLevelSetOnSignDefinitePatches(
                 if (transport != nullptr) {
                     std::vector<std::array<Real, 3>> x;
                     mesh.getCellCoordinates(cell_id, x);
-                    const auto* velocity_map = transport->velocity_dofs->getEntityDofMap();
+                    const auto* advection_map = transport->advection_dofs->getEntityDofMap();
                     Real speed = 0.0;
                     for (int k = 0; k < corners; ++k) {
-                        const auto vdofs = velocity_map->getVertexDofs(nodes[static_cast<std::size_t>(k)]);
+                        const auto vdofs = advection_map->getVertexDofs(nodes[static_cast<std::size_t>(k)]);
                         Real speed2 = 0.0;
                         for (int d = 0; d < dimension && static_cast<std::size_t>(d) < vdofs.size(); ++d) {
                             const auto v = static_cast<std::size_t>(vdofs[static_cast<std::size_t>(d)]);
-                            const Real w = Real{0.5} * (transport->previous_velocity[v] + transport->transported_velocity[v]);
+                            const Real w = Real{0.5} * (transport->previous_advection[v] + transport->transported_advection[v]);
                             speed2 += w * w;
                         }
                         speed = std::max(speed, std::sqrt(speed2));

@@ -19525,7 +19525,7 @@ TEST(ApplicationDriverLevelSetVolumeCorrection,
     std::vector<svmp::FE::Real> reconciled;
     const auto result = svmp::FE::level_set::reconcileLevelSetWithKinematicFlux(
         sim.fe_system->meshAccess(), sim.fe_system->fieldDofHandler(phi), w_dofs,
-        0.0, 1.0e-12, dt, baseline.level_set, transported, baseline.velocity,
+        0.0, 1.0e-12, dt, baseline.level_set, transported, baseline.advection,
         std::vector<svmp::FE::Real>(velocity_coefficients.begin(), velocity_coefficients.end()),
         reconciled, sim.fe_system->fieldRecord(target_velocity).space.get());
     EXPECT_TRUE(result.success) << result.diagnostic;
@@ -19539,9 +19539,9 @@ TEST(ApplicationDriverLevelSetVolumeCorrection,
   const auto baselines = initialLevelSetKinematicBaselines(
       sim, history, requests, {extension});
   ASSERT_EQ(baselines.size(), 1u);
-  ASSERT_EQ(baselines.front().velocity.size(), velocity_coefficients.size());
+  ASSERT_EQ(baselines.front().advection.size(), velocity_coefficients.size());
   for (std::size_t i = 0; i < velocity_coefficients.size(); ++i) {
-    EXPECT_NEAR(baselines.front().velocity[i], velocity_coefficients[i], 1.0e-12) << "dof " << i;
+    EXPECT_NEAR(baselines.front().advection[i], velocity_coefficients[i], 1.0e-12) << "dof " << i;
   }
   EXPECT_NEAR(target(baselines.front()), dt, 1.0e-12);
 #endif

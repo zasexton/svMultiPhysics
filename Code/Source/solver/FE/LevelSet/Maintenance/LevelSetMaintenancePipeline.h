@@ -89,10 +89,10 @@ using LevelSetMaintenanceStageObserver = std::function<void(
  */
 struct LevelSetKinematicBaseline {
     FieldId level_set_field{INVALID_FIELD_ID};
-    FieldId velocity_field{INVALID_FIELD_ID};
+    FieldId advection_field{INVALID_FIELD_ID};
     int step{-1};
     std::vector<Real> level_set{};
-    std::vector<Real> velocity{};
+    std::vector<Real> advection{};
 };
 
 /**
@@ -118,7 +118,7 @@ struct LevelSetRedistancingTrigger {
 
 /// Transport-velocity coefficients in the velocity field's DOF numbering,
 /// from the unknown vector or from prescribed-data storage.
-[[nodiscard]] std::vector<Real> levelSetTransportVelocityCoefficients(
+[[nodiscard]] std::vector<Real> levelSetTransportAdvectionCoefficients(
     const systems::FESystem& system,
     FieldId velocity_field,
     std::span<const Real> fe_solution);
