@@ -13,6 +13,7 @@
 #include <bit>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -134,6 +135,144 @@ TEST(WordDigest, TheStepIsTheFnvStepOnWordsOrOnBytesLeastSignificantFirst)
     for (std::uint64_t b = 1; b <= 8; ++b) bytes = (bytes ^ b) * kFnvPrime;
     EXPECT_EQ(WordDigest::mix(kFnvOffsetBasis, word, WordMix::Bytes8), bytes);
     static_assert(WordDigest::mix(0u, 0u, WordMix::Word) == 0u);
+}
+
+// The canonical-word entries.  Every expected vector is a literal: the words the replaced helpers wrote for the same
+// arguments.
+
+enum class SignedByte : std::int8_t { Minus = -1, Plus = 1 };
+enum class UnsignedByte : std::uint8_t { Top = 255 };
+
+template <class Append>
+CanonicalWords wordsOf(Append&& append)
+{
+    CanonicalWords words;
+    append(words);
+    return words;
+}
+
+TEST(CanonicalWords, WordAndBoolAreTheWordItselfAndOneOrZero)
+{
+    EXPECT_EQ(wordsOf([](CanonicalWords& w) {
+                  appendCanonicalWord(w, 0u);
+                  appendCanonicalWord(w, 0xfedcba9876543210ull);
+                  appendCanonicalBool(w, true);
+                  appendCanonicalBool(w, false);
+              }),
+              (CanonicalWords{0u, 0xfedcba9876543210ull, 1u, 0u}));
+}
+
+TEST(CanonicalWords, RealsEnterByTheirBitsWithBothZerosAndNanKept)
+{
+    EXPECT_EQ(canonicalRealWord(Real{0.0}), 0x0000000000000000ull);
+    EXPECT_EQ(canonicalRealWord(Real{-0.0}), 0x8000000000000000ull);
+    EXPECT_EQ(canonicalRealWord(Real{1.5}), 0x3ff8000000000000ull);
+    EXPECT_EQ(canonicalRealWord(std::numeric_limits<Real>::quiet_NaN()), 0x7ff8000000000000ull);
+    EXPECT_EQ(canonicalRealWord(-std::numeric_limits<Real>::infinity()), 0xfff0000000000000ull);
+    static_assert(canonicalRealWord(Real{2.0}) == 0x4000000000000000ull);
+    EXPECT_EQ(wordsOf([](CanonicalWords& w) {
+                  appendCanonicalReal(w, Real{-0.0});
+                  appendCanonicalReal(w, Real{0.0});
+                  appendCanonicalReal(w, std::numeric_limits<Real>::quiet_NaN());
+              }),
+              (CanonicalWords{0x8000000000000000ull, 0x0000000000000000ull, 0x7ff8000000000000ull}));
+
+    // The digest takes the same bits (after its configured zero normalisation).
+    WordDigest digest(kWordsShortBasis);
+    digest.append(Real{-0.0});
+    WordDigest word(kWordsShortBasis);
+    word.append(std::uint64_t{0x8000000000000000ull});
+    EXPECT_EQ(digest.value(), word.value());
+}
+
+TEST(CanonicalWords, IntegersAreZeroOrSignExtendedAsEachRecordHasThem)
+{
+    // Zero extension: the value's own-width bit pattern.
+    EXPECT_EQ(wordsOf([](CanonicalWords& w) {
+                  appendCanonicalZeroExtended(w, int{-1});
+                  appendCanonicalZeroExtended(w, std::int8_t{-1});
+                  appendCanonicalZeroExtended(w, SignedByte::Minus);
+                  appendCanonicalZeroExtended(w, UnsignedByte::Top);
+                  appendCanonicalZeroExtended(w, std::int64_t{-1});
+                  appendCanonicalZeroExtended(w, std::size_t{7});
+              }),
+              (CanonicalWords{0x00000000ffffffffull, 0x00000000000000ffull, 0x00000000000000ffull, 0xffu,
+                              0xffffffffffffffffull, 7u}));
+    // Sign extension: the value modulo 2^64.
+    EXPECT_EQ(wordsOf([](CanonicalWords& w) {
+                  appendCanonicalSignExtended(w, int{-1});
+                  appendCanonicalSignExtended(w, std::int8_t{-1});
+                  appendCanonicalSignExtended(w, SignedByte::Minus);
+                  appendCanonicalSignExtended(w, UnsignedByte::Top);
+                  appendCanonicalSignExtended(w, std::int64_t{-1});
+                  appendCanonicalSignExtended(w, std::size_t{7});
+                  appendCanonicalSignExtended(w, true);
+                  appendCanonicalSignExtended(w, SignedByte::Plus);
+              }),
+              (CanonicalWords{0xffffffffffffffffull, 0xffffffffffffffffull, 0xffffffffffffffffull, 0xffu,
+                              0xffffffffffffffffull, 7u, 1u, 1u}));
+}
+
+TEST(CanonicalWords, TextIsItsLengthThenOneWordPerUnsignedByte)
+{
+    EXPECT_EQ(wordsOf([](CanonicalWords& w) {
+                  appendCanonicalString(w, std::string_view("a\xe9"));
+                  appendCanonicalString(w, std::string_view{});
+              }),
+              (CanonicalWords{2u, 0x61u, 0xe9u, 0u}));
+}
+
+TEST(CanonicalWords, VariableWidthOptionalWritesThePresenceWordThenTheValueOnlyWhenPresent)
+{
+    const auto real = [](CanonicalWords& w, Real v) { appendCanonicalReal(w, v); };
+    const std::optional<Real> present = 1.5;
+    const std::optional<Real> absent;
+    const int value = -1;
+    const int* pointer = &value;
+    const int* null_pointer = nullptr;
+    std::vector<bool> returned;
+    EXPECT_EQ(wordsOf([&](CanonicalWords& w) {
+                  returned.push_back(appendCanonicalOptional(w, present, real));
+                  returned.push_back(appendCanonicalOptional(w, absent, real));
+                  returned.push_back(appendCanonicalOptional(w, pointer, [](CanonicalWords& out, int v) {
+                      appendCanonicalSignExtended(out, v);
+                  }));
+                  returned.push_back(appendCanonicalOptional(w, null_pointer, [](CanonicalWords& out, int v) {
+                      appendCanonicalSignExtended(out, v);
+                  }));
+              }),
+              (CanonicalWords{1u, 0x3ff8000000000000ull, 0u, 1u, 0xffffffffffffffffull, 0u}));
+    EXPECT_EQ(returned, (std::vector<bool>{true, false, true, false}));
+}
+
+TEST(CanonicalWords, FixedWidthOptionalWritesThePresenceWordThenTheValueOrTheStatedAbsentValue)
+{
+    EXPECT_EQ(wordsOf([](CanonicalWords& w) {
+                  appendCanonicalFixedOptional(w, std::optional<int>{3}, 0);
+                  appendCanonicalFixedOptional(w, std::optional<int>{}, 0);
+                  appendCanonicalFixedOptional(w, std::optional<int>{}, -1);
+                  appendCanonicalFixedOptional(w, std::optional<int>{-2}, -1);
+                  appendCanonicalFixedOptional(w, std::optional<Real>{-0.0}, 0.0);
+                  appendCanonicalFixedOptional(w, std::optional<Real>{}, 0.0);
+                  appendCanonicalFixedOptional(w, std::optional<std::uint64_t>{0xabcdu}, 0);
+                  appendCanonicalFixedOptional(w, std::optional<std::uint64_t>{}, 0);
+              }),
+              (CanonicalWords{1u, 3u, 0u, 0u, 0u, 0xffffffffffffffffull, 1u, 0xfffffffffffffffeull, 1u,
+                              0x8000000000000000ull, 0u, 0u, 1u, 0xabcdu, 0u, 0u}));
+}
+
+TEST(CanonicalWords, SequenceIsItsCountThenEachElementInOrder)
+{
+    const auto word = [](CanonicalWords& w, std::uint64_t v) { appendCanonicalWord(w, v); };
+    EXPECT_EQ(wordsOf([&](CanonicalWords& w) { appendCanonicalSequence(w, std::vector<std::uint64_t>{}, word); }),
+              (CanonicalWords{0u}));
+    EXPECT_EQ(wordsOf([&](CanonicalWords& w) {
+                  appendCanonicalSequence(w, std::array<std::uint64_t, 1>{9u}, appendCanonicalWord);
+              }),
+              (CanonicalWords{1u, 9u}));
+    const std::vector<std::string_view> texts{"x", "", "yz"};
+    EXPECT_EQ(wordsOf([&](CanonicalWords& w) { appendCanonicalSequence(w, texts, appendCanonicalString); }),
+              (CanonicalWords{3u, 1u, 0x78u, 0u, 2u, 0x79u, 0x7au}));
 }
 
 } // namespace

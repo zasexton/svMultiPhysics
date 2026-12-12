@@ -587,6 +587,65 @@ TEST(SystemCollectivesMPI, OperatorStageRecordConsensusOutcomes)
     }
 }
 
+// The canonical words of a stage time level, as literals: the record name, the
+// temporal order (zero-extended), step, attempt, the five times by their bits,
+// the parameter count and values in issue order, the two revisions, and the
+// derivative-field count and ids.  Captured before the record support shared
+// its word entries with the rest of FE; rank-local, so every rank checks them.
+TEST(SystemCollectivesMPI, OperatorStageRecordWordsKeepTheirOrderAndForms)
+{
+    namespace ts = svmp::FE::timestepping;
+    using Stage = systems::OperatorStageMeasurementMetadata;
+    Stage parameter = ts::test::issuedParameterLevel(
+        {.alpha_m = std::bit_cast<double>(0x3feaaaaaaaaaaaabull),
+         .alpha_f = std::bit_cast<double>(0x3fe5555555555555ull),
+         .gamma = std::bit_cast<double>(0x3fe5555555555557ull)},
+        {.step = 3u,
+         .attempt = 1u,
+         .start = 1.0,
+         .end = std::bit_cast<double>(0x3ff199999999999aull),
+         .dt = std::bit_cast<double>(0x3fb999999999999aull)},
+        /*state_time=*/std::bit_cast<double>(0x3ff1111111111111ull),
+        /*rate_time=*/std::bit_cast<double>(0x3ff1555555555555ull));
+    parameter.state_revision = 0x5151u;
+    parameter.rate_revision = 0x5252u;
+    parameter.derivative_fields = {1, 2};
+    Stage endpoint = ts::test::issuedEndpointLevel(
+        ts::SchemeKind::BackwardEuler, {.step = 2u, .attempt = 0u, .start = 0.5, .end = 0.75, .dt = 0.25});
+    endpoint.temporal_order = -1;
+    endpoint.state_revision = 0xffffffffffffffffull;
+    const auto words = [](const Stage& level) {
+        systems::record_support::MeshBoundaryConsensusTokens tokens;
+        systems::record_support::appendOperatorStageMeasurementMetadata(tokens, level);
+        return std::vector<std::uint64_t>(tokens.begin(), tokens.end());
+    };
+    EXPECT_EQ(words(parameter),
+              (std::vector<std::uint64_t>{
+                  // the record name: its length, then one word per byte
+                  26u, 'G', 'e', 'n', 'e', 'r', 'a', 'l', 'i', 'z', 'e', 'd', 'A', 'l', 'p', 'h', 'a', 'F', 'i', 'r',
+                  's', 't', 'O', 'r', 'd', 'e', 'r',
+                  1u,                                                      // temporal order
+                  3u, 1u,                                                  // step, attempt
+                  0x3ff0000000000000ull, 0x3ff199999999999aull,            // start, end
+                  0x3ff1111111111111ull, 0x3ff1555555555555ull,            // state, rate
+                  0x3fb999999999999aull,                                   // dt
+                  4u, 0x3feaaaaaaaaaaaabull, 0x3fe5555555555555ull,       // the parameter count, then
+                  0x3fe5555555555557ull, 0x3fb999999999999aull,            // the values in issue order
+                  0x5151u, 0x5252u,                                        // state and rate revisions
+                  2u, 1u, 2u}));                                           // derivative-field count and ids
+    EXPECT_EQ(words(endpoint),
+              (std::vector<std::uint64_t>{
+                  13u, 'B', 'a', 'c', 'k', 'w', 'a', 'r', 'd', 'E', 'u', 'l', 'e', 'r',
+                  0x00000000ffffffffull,                                   // temporal order -1, zero-extended
+                  2u, 0u,                                                  // step, attempt
+                  0x3fe0000000000000ull, 0x3fe8000000000000ull,            // start, end
+                  0x3fe8000000000000ull, 0x3fe8000000000000ull,            // state, rate
+                  0x3fd0000000000000ull,                                   // dt
+                  0u,                                                      // no parameter
+                  0xffffffffffffffffull, 0u,                               // state and rate revisions
+                  0u}));                                                   // no derivative field
+}
+
 // The consensus of a whole word sequence throws the caller's texts on every
 // rank: a different word count, then a different word.  The overload that
 // takes a phase throws the texts of wordConsensusTexts, which keep their
