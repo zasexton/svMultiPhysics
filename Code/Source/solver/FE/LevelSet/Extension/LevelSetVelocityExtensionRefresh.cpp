@@ -20,6 +20,7 @@
 #include "LevelSet/LevelSetVelocityExtensionConstraint.h"
 #include "Mesh/Topology/CellTopology.h"
 #include "Systems/FESystem.h"
+#include "Systems/SummationRounding.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
 
@@ -870,11 +871,8 @@ bool refreshLevelSetVelocityExtensions(
             source_values[vertex * source_components + component];
         const double extension =
             extended[vertex * target_components + component];
-        const double tolerance =
-            trace_equality_factor * std::numeric_limits<double>::epsilon() *
-            std::max({1.0, std::abs(source), std::abs(extension)});
-        if (!std::isfinite(source) || !std::isfinite(extension) ||
-            std::abs(extension - source) > tolerance) {
+        if (!systems::finiteValuesAgree(extension, source,
+                                        trace_equality_factor)) {
           throw std::runtime_error(
               "[svMultiPhysics::Application] The level-set velocity extension failed the exact nodal trace-support equality invariant.");
         }

@@ -7,6 +7,8 @@
 
 #include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidDiagnostics.h"
 
+#include "FE/Systems/SummationRounding.h"
+
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
@@ -683,15 +685,6 @@ finalizeIncompressibleTwoFluidDiagnostics(
         return Real{2048.0} * std::numeric_limits<Real>::epsilon() *
                std::max({Real{1.0}, std::abs(lhs), std::abs(rhs)});
     };
-    const auto difference_tolerance = [](Real observed,
-                                         Real negative,
-                                         Real positive) {
-        return Real{2048.0} * std::numeric_limits<Real>::epsilon() *
-               std::max({Real{1.0},
-                         std::abs(observed),
-                         std::abs(negative),
-                         std::abs(positive)});
-    };
     const Real flux_jump =
         accumulator.negative_normal_flux -
         accumulator.positive_normal_flux;
@@ -750,27 +743,19 @@ finalizeIncompressibleTwoFluidDiagnostics(
             "incompressible two-fluid diagnostics viscous-traction-jump moment bound failed");
     }
     for (std::size_t component = 0u; component < 3u; ++component) {
-        const Real expected =
-            accumulator.negative_traction_integral[component] -
-            accumulator.positive_traction_integral[component];
-        if (std::abs(accumulator.traction_jump_integral[component] - expected) >
-            difference_tolerance(
+        if (!systems::differenceIdentityHolds(
                 accumulator.traction_jump_integral[component],
                 accumulator.negative_traction_integral[component],
-                accumulator.positive_traction_integral[component])) {
+                accumulator.positive_traction_integral[component],
+                Real{2048.0})) {
             throw std::invalid_argument(
                 "incompressible two-fluid diagnostics traction-jump integral identity failed");
         }
-        const Real expected_viscous =
-            accumulator.negative_viscous_traction_integral[component] -
-            accumulator.positive_viscous_traction_integral[component];
-        if (std::abs(
-                accumulator.viscous_traction_jump_integral[component] -
-                expected_viscous) >
-            difference_tolerance(
+        if (!systems::differenceIdentityHolds(
                 accumulator.viscous_traction_jump_integral[component],
                 accumulator.negative_viscous_traction_integral[component],
-                accumulator.positive_viscous_traction_integral[component])) {
+                accumulator.positive_viscous_traction_integral[component],
+                Real{2048.0})) {
             throw std::invalid_argument(
                 "incompressible two-fluid diagnostics viscous-traction-jump integral identity failed");
         }
