@@ -9,6 +9,7 @@
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
 
 #include "FE/Core/LogRecord.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include "FE/Core/FEException.h"
 #include "FE/Core/Logger.h"
@@ -1092,6 +1093,126 @@ constexpr AcceptedGroupTexts kCommitTexts{
         "active communicator rank failed publication",
 };
 
+/// The values of one interface state by name, which the accepted interface
+/// record (R1.9) prints: each interface value under its printed key (a real
+/// array for a 3-vector), each phase member under "<phase>.<member>", and
+/// the prescribed targets of @p parameters under their printed keys.
+RecordValues twoFluidInterfaceStateValues(
+    const IncompressibleTwoFluidDiagnosticState& state,
+    const IncompressibleTwoFluidDiagnosticParameters& parameters)
+{
+    RecordValues values;
+    values.set("snapshot_revision", state.snapshot_revision_key)
+        .set("transient_penalty_effective_dt", state.transient_penalty_effective_dt)
+        .set("interface_quadrature_points", state.interface_quadrature_point_count)
+        .set("interface_measure", state.interface_measure)
+        .set("interface_normal_integral", state.interface_normal_integral)
+        .set("velocity_jump_sq", state.velocity_jump_squared)
+        .set("velocity_jump_normal_sq", state.normal_velocity_jump_squared)
+        .set("velocity_jump_tangential_sq", state.tangential_velocity_jump_squared)
+        .set("negative_normal_flux", state.negative_normal_flux)
+        .set("positive_normal_flux", state.positive_normal_flux)
+        .set("normal_flux_jump", state.normal_flux_jump)
+        .set("negative_mass_flux", state.negative_mass_flux)
+        .set("positive_mass_flux", state.positive_mass_flux)
+        .set("mean_pressure_jump", state.mean_pressure_jump)
+        .set("pressure_jump_sq", state.pressure_jump_squared)
+        .set("pressure_jump_integral", state.pressure_jump_integral)
+        .set("traction_jump_sq", state.traction_jump_squared)
+        .set("traction_jump_normal_integral", state.traction_jump_normal_integral)
+        .set("negative_traction_integral", state.negative_traction_integral)
+        .set("positive_traction_integral", state.positive_traction_integral)
+        .set("traction_jump_integral", state.traction_jump_integral)
+        .set("viscous_traction_jump_sq", state.viscous_traction_jump_squared)
+        .set("negative_viscous_traction_integral", state.negative_viscous_traction_integral)
+        .set("positive_viscous_traction_integral", state.positive_viscous_traction_integral)
+        .set("viscous_traction_jump_integral", state.viscous_traction_jump_integral)
+        .set("surface_energy_work", state.surface_energy_work)
+        .set("nitsche_consistency_work", state.nitsche_consistency_work)
+        .set("nitsche_adjoint_work", state.nitsche_adjoint_work)
+        .set("nitsche_penalty_work", state.nitsche_penalty_work)
+        .set("prescribed_pressure_jump_error_sq", state.prescribed_pressure_jump_error_squared)
+        .set("prescribed_viscous_traction_jump_error_sq", state.prescribed_viscous_traction_jump_error_squared)
+        .set("prescribed_stress_jump_residual_sq", state.prescribed_stress_jump_residual_squared)
+        .set("prescribed_pressure_jump_target", parameters.prescribed_pressure_jump)
+        .set("prescribed_viscous_traction_jump_target", parameters.prescribed_viscous_traction_jump);
+    const std::array<const IncompressibleTwoFluidPhaseDiagnosticState*, 2> phases{
+        &state.negative_phase, &state.positive_phase};
+    for (std::size_t index = 0u; index < phases.size(); ++index) {
+        const auto& phase = *phases[index];
+        const std::string name = std::string(kTwoFluidPhaseNames[index]) + ".";
+        values.set(name + "quadrature_point_count", phase.quadrature_point_count)
+            .set(name + "density", phase.density)
+            .set(name + "volume", phase.volume)
+            .set(name + "mass", phase.mass)
+            .set(name + "momentum", phase.momentum)
+            .set(name + "mean_velocity", phase.mean_velocity)
+            .set(name + "maximum_quadrature_speed", phase.maximum_quadrature_speed)
+            .set(name + "kinetic_energy", phase.kinetic_energy)
+            .set(name + "pressure_integral", phase.pressure_integral)
+            .set(name + "mean_pressure", phase.mean_pressure)
+            .set(name + "pressure_squared_integral", phase.pressure_squared_integral)
+            .set(name + "pressure_gradient_integral", phase.pressure_gradient_integral)
+            .set(name + "body_force_density_integral", phase.body_force_density_integral)
+            .set(name + "hydrostatic_residual_integral", phase.hydrostatic_residual_integral)
+            .set(name + "hydrostatic_residual_squared", phase.hydrostatic_residual_squared);
+    }
+    return values;
+}
+
+/// The values of the accepted interface record (R1.9) of @p record in step
+/// @p accepted_step: its state's values, its stage's words, its momentum
+/// reconciliation and its solve numerics; a group the record does not hold
+/// enters only the value its presence is read from, as the absent value.
+RecordValues twoFluidInterfaceRecordValues(
+    const TwoFluidAcceptedStageDiagnosticHistoryRecord& record,
+    std::uint64_t accepted_step)
+{
+    auto values = twoFluidInterfaceStateValues(
+        record.state.diagnostics, record.declaration.parameters);
+    values.set("scheme", record.stage.scheme_name)
+        .set("accepted_step", accepted_step)
+        .set("attempt", record.stage.prospective_attempt)
+        .set("state_time", record.stage.state_time)
+        .set("interface_marker", record.state.interface_marker);
+    if (const auto& reconciliation = record.momentum_reconciliation) {
+        values.set("corrected_snapshot_revision", reconciliation->corrected_geometry_revision.snapshot_revision_key)
+            .set("raw_algebraic_revision", reconciliation->raw_algebraic_revision)
+            .set("corrected_algebraic_revision", reconciliation->corrected_algebraic_revision)
+            .set("momentum_relative_tolerance", reconciliation->relative_tolerance)
+            .set("negative_momentum_delta_norm", reconciliation->negative_phase.momentum_delta_norm)
+            .set("negative_allowed_momentum_delta", reconciliation->negative_phase.allowed_momentum_delta)
+            .set("positive_momentum_delta_norm", reconciliation->positive_phase.momentum_delta_norm)
+            .set("positive_allowed_momentum_delta", reconciliation->positive_phase.allowed_momentum_delta);
+    } else {
+        values.setAbsent("corrected_snapshot_revision");
+    }
+    if (const auto& numerics = record.numerics) {
+        const auto& solve = numerics->solve;
+        values.set("nonlinear_converged", solve.nonlinear.converged)
+            .set("nonlinear_iterations", solve.nonlinear.iterations)
+            .set("nonlinear_initial_residual_norm", solve.nonlinear.initial_residual_norm)
+            .set("nonlinear_final_residual_norm", solve.nonlinear.final_residual_norm)
+            .set("nonlinear_reason", solve.nonlinear.reason)
+            .set("linear_converged", solve.linear.converged)
+            .set("linear_iterations", solve.linear.iterations)
+            .set("linear_relative_residual", solve.linear.relative_residual)
+            .set("linear_reason", solve.linear.reason)
+            .set("blockschur_outer_iterations", solve.linear.blockschur_outer_iterations)
+            .set("negative_velocity_aggregate_dofs",
+                 numerics->negative_phase.velocity_aggregation.canonical_owned_aggregate_dofs)
+            .set("negative_pressure_aggregate_dofs",
+                 numerics->negative_phase.pressure_aggregation.canonical_owned_aggregate_dofs)
+            .set("positive_velocity_aggregate_dofs",
+                 numerics->positive_phase.velocity_aggregation.canonical_owned_aggregate_dofs)
+            .set("positive_pressure_aggregate_dofs",
+                 numerics->positive_phase.pressure_aggregation.canonical_owned_aggregate_dofs);
+    } else {
+        values.setAbsent("nonlinear_converged");
+    }
+    return values;
+}
+
 } // namespace
 
 TwoFluidStageRecords::TwoFluidStageRecords(FESystem& system)
@@ -2046,199 +2167,12 @@ void TwoFluidStageRecords::commitPendingTwoFluidAcceptedStageDiagnostics(
         for (std::size_t index = history_size;
              index < two_fluid_accepted_stage_diagnostic_history_.size();
              ++index) {
-            const auto& record =
-                two_fluid_accepted_stage_diagnostic_history_[index];
-            const auto& state = record.state.diagnostics;
             // The accepted two-fluid interface record (map entry R1.9); rank 0 prints it.
-            LogRecord log_line("TwoFluidStageRecords", "accepted two-fluid interface diagnostics");
-            log_line.diagnostic("two_fluid_interface_history");
-            log_line
-                    .text("semantics", "operator_stage")
-                    .quoted("scheme", record.stage.scheme_name)
-                    .value("accepted_step", accepted_step)
-                    .value("attempt", record.stage.prospective_attempt)
-                    .value("state_time", record.stage.state_time)
-                    .value("interface_marker", record.state.interface_marker)
-                    .value("snapshot_revision", state.snapshot_revision_key);
-            if (state.transient_penalty_effective_dt.has_value()) {
-                log_line.real("transient_penalty_effective_dt", *state.transient_penalty_effective_dt);
-            } else {
-                log_line.text("transient_penalty_effective_dt", "not_applicable");
-            }
-            log_line
-                    .value("interface_quadrature_points", state.interface_quadrature_point_count)
-                    .value("interface_measure", state.interface_measure)
-                    .value("interface_normal_integral_0", state.interface_normal_integral[0])
-                    .value("interface_normal_integral_1", state.interface_normal_integral[1])
-                    .value("interface_normal_integral_2", state.interface_normal_integral[2])
-                    .value("velocity_jump_sq", state.velocity_jump_squared)
-                    .value("velocity_jump_normal_sq", state.normal_velocity_jump_squared)
-                    .value("velocity_jump_tangential_sq", state.tangential_velocity_jump_squared)
-                    .value("negative_normal_flux", state.negative_normal_flux)
-                    .value("positive_normal_flux", state.positive_normal_flux)
-                    .value("normal_flux_jump", state.normal_flux_jump)
-                    .value("negative_mass_flux", state.negative_mass_flux)
-                    .value("positive_mass_flux", state.positive_mass_flux)
-                    .value("mean_pressure_jump", state.mean_pressure_jump)
-                    .value("pressure_jump_sq", state.pressure_jump_squared)
-                    .value("pressure_jump_integral", state.pressure_jump_integral)
-                    .value("traction_jump_sq", state.traction_jump_squared)
-                    .value("traction_jump_normal_integral", state.traction_jump_normal_integral)
-                    .value("negative_traction_integral_0", state.negative_traction_integral[0])
-                    .value("negative_traction_integral_1", state.negative_traction_integral[1])
-                    .value("negative_traction_integral_2", state.negative_traction_integral[2])
-                    .value("positive_traction_integral_0", state.positive_traction_integral[0])
-                    .value("positive_traction_integral_1", state.positive_traction_integral[1])
-                    .value("positive_traction_integral_2", state.positive_traction_integral[2])
-                    .value("traction_jump_integral_0", state.traction_jump_integral[0])
-                    .value("traction_jump_integral_1", state.traction_jump_integral[1])
-                    .value("traction_jump_integral_2", state.traction_jump_integral[2])
-                    .value("viscous_traction_jump_sq", state.viscous_traction_jump_squared)
-                    .value("negative_viscous_traction_integral_0", state.negative_viscous_traction_integral[0])
-                    .value("negative_viscous_traction_integral_1", state.negative_viscous_traction_integral[1])
-                    .value("negative_viscous_traction_integral_2", state.negative_viscous_traction_integral[2])
-                    .value("positive_viscous_traction_integral_0", state.positive_viscous_traction_integral[0])
-                    .value("positive_viscous_traction_integral_1", state.positive_viscous_traction_integral[1])
-                    .value("positive_viscous_traction_integral_2", state.positive_viscous_traction_integral[2])
-                    .value("viscous_traction_jump_integral_0", state.viscous_traction_jump_integral[0])
-                    .value("viscous_traction_jump_integral_1", state.viscous_traction_jump_integral[1])
-                    .value("viscous_traction_jump_integral_2", state.viscous_traction_jump_integral[2])
-                    .value("surface_energy_work", state.surface_energy_work)
-                    .value("nitsche_consistency_work", state.nitsche_consistency_work)
-                    .value("nitsche_adjoint_work", state.nitsche_adjoint_work)
-                    .value("nitsche_penalty_work", state.nitsche_penalty_work)
-                    .value("negative_phase_quadrature_points", state.negative_phase.quadrature_point_count)
-                    .value("negative_density", state.negative_phase.density)
-                    .value("negative_volume", state.negative_phase.volume)
-                    .value("negative_mass", state.negative_phase.mass)
-                    .value("negative_momentum_0", state.negative_phase.momentum[0])
-                    .value("negative_momentum_1", state.negative_phase.momentum[1])
-                    .value("negative_momentum_2", state.negative_phase.momentum[2])
-                    .value("negative_mean_velocity_0", state.negative_phase.mean_velocity[0])
-                    .value("negative_mean_velocity_1", state.negative_phase.mean_velocity[1])
-                    .value("negative_mean_velocity_2", state.negative_phase.mean_velocity[2])
-                    .value("negative_maximum_quadrature_speed", state.negative_phase.maximum_quadrature_speed)
-                    .value("negative_kinetic_energy", state.negative_phase.kinetic_energy)
-                    .value("negative_pressure_integral", state.negative_phase.pressure_integral)
-                    .value("negative_mean_pressure", state.negative_phase.mean_pressure)
-                    .value("negative_pressure_squared_integral", state.negative_phase.pressure_squared_integral)
-                    .value("negative_pressure_gradient_integral_0", state.negative_phase.pressure_gradient_integral[0])
-                    .value("negative_pressure_gradient_integral_1", state.negative_phase.pressure_gradient_integral[1])
-                    .value("negative_pressure_gradient_integral_2", state.negative_phase.pressure_gradient_integral[2])
-                    .value("negative_body_force_density_integral_0", state.negative_phase.body_force_density_integral[0])
-                    .value("negative_body_force_density_integral_1", state.negative_phase.body_force_density_integral[1])
-                    .value("negative_body_force_density_integral_2", state.negative_phase.body_force_density_integral[2])
-                    .value("negative_hydrostatic_residual_integral_0", state.negative_phase.hydrostatic_residual_integral[0])
-                    .value("negative_hydrostatic_residual_integral_1", state.negative_phase.hydrostatic_residual_integral[1])
-                    .value("negative_hydrostatic_residual_integral_2", state.negative_phase.hydrostatic_residual_integral[2])
-                    .value("negative_hydrostatic_residual_sq", state.negative_phase.hydrostatic_residual_squared)
-                    .value("positive_phase_quadrature_points", state.positive_phase.quadrature_point_count)
-                    .value("positive_density", state.positive_phase.density)
-                    .value("positive_volume", state.positive_phase.volume)
-                    .value("positive_mass", state.positive_phase.mass)
-                    .value("positive_momentum_0", state.positive_phase.momentum[0])
-                    .value("positive_momentum_1", state.positive_phase.momentum[1])
-                    .value("positive_momentum_2", state.positive_phase.momentum[2])
-                    .value("positive_mean_velocity_0", state.positive_phase.mean_velocity[0])
-                    .value("positive_mean_velocity_1", state.positive_phase.mean_velocity[1])
-                    .value("positive_mean_velocity_2", state.positive_phase.mean_velocity[2])
-                    .value("positive_maximum_quadrature_speed", state.positive_phase.maximum_quadrature_speed)
-                    .value("positive_kinetic_energy", state.positive_phase.kinetic_energy)
-                    .value("positive_pressure_integral", state.positive_phase.pressure_integral)
-                    .value("positive_mean_pressure", state.positive_phase.mean_pressure)
-                    .value("positive_pressure_squared_integral", state.positive_phase.pressure_squared_integral)
-                    .value("positive_pressure_gradient_integral_0", state.positive_phase.pressure_gradient_integral[0])
-                    .value("positive_pressure_gradient_integral_1", state.positive_phase.pressure_gradient_integral[1])
-                    .value("positive_pressure_gradient_integral_2", state.positive_phase.pressure_gradient_integral[2])
-                    .value("positive_body_force_density_integral_0", state.positive_phase.body_force_density_integral[0])
-                    .value("positive_body_force_density_integral_1", state.positive_phase.body_force_density_integral[1])
-                    .value("positive_body_force_density_integral_2", state.positive_phase.body_force_density_integral[2])
-                    .value("positive_hydrostatic_residual_integral_0", state.positive_phase.hydrostatic_residual_integral[0])
-                    .value("positive_hydrostatic_residual_integral_1", state.positive_phase.hydrostatic_residual_integral[1])
-                    .value("positive_hydrostatic_residual_integral_2", state.positive_phase.hydrostatic_residual_integral[2])
-                    .value("positive_hydrostatic_residual_sq", state.positive_phase.hydrostatic_residual_squared)
-                    .boolean("prescribed_pressure_jump_applicable", state.prescribed_pressure_jump_error_squared.has_value());
-            if (state.prescribed_pressure_jump_error_squared.has_value()) {
-                log_line
-                    .value("prescribed_pressure_jump_target", *record.declaration.parameters
-                            .prescribed_pressure_jump)
-                    .value("prescribed_pressure_jump_error_sq", *state.prescribed_pressure_jump_error_squared);
-            }
-            log_line
-                    .boolean("prescribed_viscous_traction_jump_applicable", state
-                                .prescribed_viscous_traction_jump_error_squared
-                                .has_value());
-            if (state.prescribed_viscous_traction_jump_error_squared
-                    .has_value()) {
-                const auto& target =
-                    *record.declaration.parameters
-                         .prescribed_viscous_traction_jump;
-                log_line
-                    .value("prescribed_viscous_traction_jump_target_0", target[0])
-                    .value("prescribed_viscous_traction_jump_target_1", target[1])
-                    .value("prescribed_viscous_traction_jump_target_2", target[2])
-                    .value("prescribed_viscous_traction_jump_error_sq", *state
-                            .prescribed_viscous_traction_jump_error_squared);
-            }
-            log_line
-                    .boolean("prescribed_stress_jump_residual_applicable", state.prescribed_stress_jump_residual_squared
-                                .has_value());
-            if (state.prescribed_stress_jump_residual_squared.has_value()) {
-                log_line
-                    .value("prescribed_stress_jump_residual_sq", *state.prescribed_stress_jump_residual_squared);
-            }
-            log_line
-                    .boolean("momentum_reconciliation_applicable", record.momentum_reconciliation.has_value());
-            if (record.momentum_reconciliation.has_value()) {
-                const auto& reconciliation =
-                    *record.momentum_reconciliation;
-                log_line
-                    .value("corrected_snapshot_revision", reconciliation.corrected_geometry_revision
-                           .snapshot_revision_key)
-                    .value("raw_algebraic_revision", reconciliation.raw_algebraic_revision)
-                    .value("corrected_algebraic_revision", reconciliation.corrected_algebraic_revision)
-                    .value("momentum_relative_tolerance", reconciliation.relative_tolerance)
-                    .boolean("velocity_update_applied", false)
-                    .value("negative_momentum_delta_norm", reconciliation.negative_phase.momentum_delta_norm)
-                    .value("negative_allowed_momentum_delta", reconciliation.negative_phase
-                           .allowed_momentum_delta)
-                    .value("positive_momentum_delta_norm", reconciliation.positive_phase.momentum_delta_norm)
-                    .value("positive_allowed_momentum_delta", reconciliation.positive_phase
-                           .allowed_momentum_delta)
-                    .boolean("momentum_reconciliation_satisfied", true);
-            }
-            log_line
-                    .boolean("accepted_stage_numerics_applicable", record.numerics.has_value());
-            if (record.numerics.has_value()) {
-                const auto& numerics = *record.numerics;
-                log_line
-                    .boolean("nonlinear_converged", numerics.solve.nonlinear.converged)
-                    .value("nonlinear_iterations", numerics.solve.nonlinear.iterations)
-                    .value("nonlinear_initial_residual_norm", numerics.solve.nonlinear.initial_residual_norm)
-                    .value("nonlinear_final_residual_norm", numerics.solve.nonlinear.final_residual_norm)
-                    .quoted("nonlinear_reason", numerics.solve.nonlinear.reason)
-                    .boolean("linear_converged", numerics.solve.linear.converged)
-                    .value("linear_iterations", numerics.solve.linear.iterations)
-                    .value("linear_relative_residual", numerics.solve.linear.relative_residual)
-                    .quoted("linear_reason", numerics.solve.linear.reason)
-                    .value("blockschur_outer_iterations", numerics.solve.linear.blockschur_outer_iterations)
-                    .value("negative_velocity_aggregate_dofs", numerics.negative_phase.velocity_aggregation
-                           .canonical_owned_aggregate_dofs)
-                    .value("negative_pressure_aggregate_dofs", numerics.negative_phase.pressure_aggregation
-                           .canonical_owned_aggregate_dofs)
-                    .value("positive_velocity_aggregate_dofs", numerics.positive_phase.velocity_aggregation
-                           .canonical_owned_aggregate_dofs)
-                    .value("positive_pressure_aggregate_dofs", numerics.positive_phase.pressure_aggregation
-                           .canonical_owned_aggregate_dofs);
-                // Fixed fields of the shared coupled solve, as key=value texts
-                // (the WP-10 capability-boundary contract reads these texts).
-                for (const std::string_view field : {std::string_view("pressure_stabilization_work=unavailable"),
-                                                     std::string_view("phase_iteration_scope=shared_coupled_solve")}) {
-                    const auto equals = field.find('=');
-                    log_line.text(std::string(field.substr(0, equals)), field.substr(equals + 1));
-                }
-            }
-            logRecord(log_line);
+            logRecord(renderRecord(
+                twoFluidInterfaceRecordLayout(),
+                twoFluidInterfaceRecordValues(
+                    two_fluid_accepted_stage_diagnostic_history_[index],
+                    accepted_step)));
         }
     } catch (...) {
         // Accepted semantic history is authoritative; diagnostics are best effort.

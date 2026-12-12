@@ -1460,6 +1460,110 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
 }
 
 // ---------------------------------------------------------------------------
+// Record layout of the accepted two-fluid interface record (map entry R1.9),
+// printed from the two-fluid stage records' interface state values
+// ---------------------------------------------------------------------------
+
+/// The two phases of a two-fluid interface, in print and check order.
+inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative", "positive"};
+
+/// R1.9: one accepted two-fluid interface, its two phases, the prescribed
+/// jumps, the momentum reconciliation and the solve numerics, each group
+/// printed in full only when present.
+[[nodiscard]] inline const FE::RecordLayout& twoFluidInterfaceRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "TwoFluidStageRecords",
+        .message = "accepted two-fluid interface diagnostics",
+        .diagnostic = "two_fluid_interface_history",
+        .entries = {
+            FE::recordLiteral("semantics", "operator_stage"), FE::recordField("scheme", FE::RecordFormat::Quoted),
+            FE::recordField("accepted_step"), FE::recordField("attempt"), FE::recordField("state_time"),
+            FE::recordField("interface_marker"), FE::recordField("snapshot_revision"),
+            FE::recordFieldOrText("transient_penalty_effective_dt", "not_applicable"),
+            FE::recordField("interface_quadrature_points"), FE::recordField("interface_measure"),
+            FE::recordComponents(3, {FE::recordField("interface_normal_integral")}),
+            FE::recordField("velocity_jump_sq"), FE::recordField("velocity_jump_normal_sq"),
+            FE::recordField("velocity_jump_tangential_sq"), FE::recordField("negative_normal_flux"),
+            FE::recordField("positive_normal_flux"), FE::recordField("normal_flux_jump"),
+            FE::recordField("negative_mass_flux"), FE::recordField("positive_mass_flux"),
+            FE::recordField("mean_pressure_jump"), FE::recordField("pressure_jump_sq"),
+            FE::recordField("pressure_jump_integral"), FE::recordField("traction_jump_sq"),
+            FE::recordField("traction_jump_normal_integral"),
+            FE::recordComponents(3, {FE::recordField("negative_traction_integral")}),
+            FE::recordComponents(3, {FE::recordField("positive_traction_integral")}),
+            FE::recordComponents(3, {FE::recordField("traction_jump_integral")}),
+            FE::recordField("viscous_traction_jump_sq"),
+            FE::recordComponents(3, {FE::recordField("negative_viscous_traction_integral")}),
+            FE::recordComponents(3, {FE::recordField("positive_viscous_traction_integral")}),
+            FE::recordComponents(3, {FE::recordField("viscous_traction_jump_integral")}),
+            FE::recordField("surface_energy_work"), FE::recordField("nitsche_consistency_work"),
+            FE::recordField("nitsche_adjoint_work"), FE::recordField("nitsche_penalty_work"),
+            FE::recordInstances(
+                {kTwoFluidPhaseNames.begin(), kTwoFluidPhaseNames.end()},
+                {FE::recordField("{}_phase_quadrature_points", FE::RecordFormat::ByType, "{}.quadrature_point_count"),
+                 FE::recordField("{}_density", FE::RecordFormat::ByType, "{}.density"),
+                 FE::recordField("{}_volume", FE::RecordFormat::ByType, "{}.volume"),
+                 FE::recordField("{}_mass", FE::RecordFormat::ByType, "{}.mass"),
+                 FE::recordComponents(3, {FE::recordField("{}_momentum", FE::RecordFormat::ByType, "{}.momentum")}),
+                 FE::recordComponents(
+                     3, {FE::recordField("{}_mean_velocity", FE::RecordFormat::ByType, "{}.mean_velocity")}),
+                 FE::recordField("{}_maximum_quadrature_speed", FE::RecordFormat::ByType,
+                                 "{}.maximum_quadrature_speed"),
+                 FE::recordField("{}_kinetic_energy", FE::RecordFormat::ByType, "{}.kinetic_energy"),
+                 FE::recordField("{}_pressure_integral", FE::RecordFormat::ByType, "{}.pressure_integral"),
+                 FE::recordField("{}_mean_pressure", FE::RecordFormat::ByType, "{}.mean_pressure"),
+                 FE::recordField("{}_pressure_squared_integral", FE::RecordFormat::ByType,
+                                 "{}.pressure_squared_integral"),
+                 FE::recordComponents(3, {FE::recordField("{}_pressure_gradient_integral", FE::RecordFormat::ByType,
+                                                          "{}.pressure_gradient_integral")}),
+                 FE::recordComponents(3, {FE::recordField("{}_body_force_density_integral", FE::RecordFormat::ByType,
+                                                          "{}.body_force_density_integral")}),
+                 FE::recordComponents(3, {FE::recordField("{}_hydrostatic_residual_integral",
+                                                          FE::RecordFormat::ByType,
+                                                          "{}.hydrostatic_residual_integral")}),
+                 FE::recordField("{}_hydrostatic_residual_sq", FE::RecordFormat::ByType,
+                                 "{}.hydrostatic_residual_squared")}),
+            FE::recordPresence("prescribed_pressure_jump_applicable", "prescribed_pressure_jump_error_sq"),
+            FE::recordGroup(FE::recordPresent("prescribed_pressure_jump_error_sq"),
+                            {FE::recordField("prescribed_pressure_jump_target"),
+                             FE::recordField("prescribed_pressure_jump_error_sq")}),
+            FE::recordPresence("prescribed_viscous_traction_jump_applicable",
+                               "prescribed_viscous_traction_jump_error_sq"),
+            FE::recordGroup(FE::recordPresent("prescribed_viscous_traction_jump_error_sq"),
+                            {FE::recordComponents(3, {FE::recordField("prescribed_viscous_traction_jump_target")}),
+                             FE::recordField("prescribed_viscous_traction_jump_error_sq")}),
+            FE::recordPresence("prescribed_stress_jump_residual_applicable", "prescribed_stress_jump_residual_sq"),
+            FE::recordGroup(FE::recordPresent("prescribed_stress_jump_residual_sq"),
+                            {FE::recordField("prescribed_stress_jump_residual_sq")}),
+            FE::recordPresence("momentum_reconciliation_applicable", "corrected_snapshot_revision"),
+            FE::recordGroup(
+                FE::recordPresent("corrected_snapshot_revision"),
+                {FE::recordField("corrected_snapshot_revision"), FE::recordField("raw_algebraic_revision"),
+                 FE::recordField("corrected_algebraic_revision"), FE::recordField("momentum_relative_tolerance"),
+                 FE::recordLiteral("velocity_update_applied", "false"),
+                 FE::recordField("negative_momentum_delta_norm"), FE::recordField("negative_allowed_momentum_delta"),
+                 FE::recordField("positive_momentum_delta_norm"), FE::recordField("positive_allowed_momentum_delta"),
+                 FE::recordLiteral("momentum_reconciliation_satisfied", "true")}),
+            FE::recordPresence("accepted_stage_numerics_applicable", "nonlinear_converged"),
+            FE::recordGroup(
+                FE::recordPresent("nonlinear_converged"),
+                {FE::recordField("nonlinear_converged"), FE::recordField("nonlinear_iterations"),
+                 FE::recordField("nonlinear_initial_residual_norm"), FE::recordField("nonlinear_final_residual_norm"),
+                 FE::recordField("nonlinear_reason", FE::RecordFormat::Quoted), FE::recordField("linear_converged"),
+                 FE::recordField("linear_iterations"), FE::recordField("linear_relative_residual"),
+                 FE::recordField("linear_reason", FE::RecordFormat::Quoted),
+                 FE::recordField("blockschur_outer_iterations"), FE::recordField("negative_velocity_aggregate_dofs"),
+                 FE::recordField("negative_pressure_aggregate_dofs"),
+                 FE::recordField("positive_velocity_aggregate_dofs"),
+                 FE::recordField("positive_pressure_aggregate_dofs"),
+                 // Fixed fields of the shared coupled solve (the WP-10 capability-boundary contract reads them).
+                 FE::recordLiteral("pressure_stabilization_work", "unavailable"),
+                 FE::recordLiteral("phase_iteration_scope", "shared_coupled_solve")})}};
+    return layout;
+}
+
+// ---------------------------------------------------------------------------
 // Two-fluid options (the two-fluid mode of IncompressibleNavierStokesVMSModule)
 // ---------------------------------------------------------------------------
 
