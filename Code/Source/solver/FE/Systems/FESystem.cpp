@@ -6,6 +6,7 @@
  */
 
 #include "Systems/FESystem.h"
+#include "Systems/AcceptedStageRecords.h"
 #include "Systems/CellLocalCondensation.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 
@@ -9115,21 +9116,8 @@ void FESystem::recordAcceptedMeshNormalBoundaryConstraints(
     std::uint64_t state_revision)
 {
     if (!mesh_boundary_history_collective_call_active_) {
-        int communicator_size = 1;
-#if FE_HAS_MPI
-        int initialized = 0;
-        int finalized = 0;
-        MPI_Initialized(&initialized);
-        if (initialized != 0) {
-            MPI_Finalized(&finalized);
-        }
-        if (initialized != 0 && finalized == 0) {
-            const auto communicator = activeMpiCommunicator();
-            if (communicator != MPI_COMM_NULL) {
-                MPI_Comm_size(communicator, &communicator_size);
-            }
-        }
-#endif
+        const int communicator_size =
+            activeCollectiveCommunicator(*this).size();
         const int mesh_parallel_size =
             mesh_access_ ? mesh_access_->parallelSize() : 1;
         FE_THROW_IF(
@@ -9251,16 +9239,11 @@ void FESystem::recordAcceptedMeshNormalBoundaryConstraints(
     const auto declaration_count =
         mesh_normal_boundary_constraints_.size();
     if (!mesh_normal_boundary_constraint_history_.empty()) {
-        FE_THROW_IF(
-            mesh_normal_boundary_constraint_history_.size() %
-                    declaration_count !=
-                0u,
-            InvalidArgumentException,
+        const auto group_begin = latestAcceptedGroupBegin(
+            mesh_normal_boundary_constraint_history_.size(),
+            declaration_count,
             "FESystem::recordAcceptedMeshNormalBoundaryConstraints: "
             "accepted history contains an incomplete constraint group");
-        const auto group_begin =
-            mesh_normal_boundary_constraint_history_.size() -
-            declaration_count;
         const auto& latest =
             mesh_normal_boundary_constraint_history_[group_begin];
         for (std::size_t index = 0u; index < declaration_count;
@@ -9299,13 +9282,18 @@ void FESystem::recordAcceptedMeshNormalBoundaryConstraints(
                 "accepted history constraint group is inconsistent with "
                 "its declarations or shared provenance");
         }
-        FE_THROW_IF(
-            accepted_step < latest.accepted_step ||
-                accepted_time < latest.accepted_time,
-            InvalidArgumentException,
+        const char* const order_text =
             "FESystem::recordAcceptedMeshNormalBoundaryConstraints: "
-            "accepted history must be monotone");
-        if (accepted_step == latest.accepted_step) {
+            "accepted history must be monotone";
+        const bool same_step = requireAcceptedGroupOrder(
+            AcceptedGroupStamp{.step = latest.accepted_step,
+                               .time = latest.accepted_time,
+                               .dt = latest.dt},
+            AcceptedGroupStamp{
+                .step = accepted_step, .time = accepted_time, .dt = dt},
+            order_text,
+            order_text);
+        if (same_step) {
             const bool identical =
                 accepted_time == latest.accepted_time && dt == latest.dt &&
                 state_revision == latest.state_revision &&
@@ -9630,21 +9618,8 @@ void FESystem::recordAcceptedMeshTangentialBoundaryPolicies(
     std::uint64_t state_revision)
 {
     if (!mesh_boundary_history_collective_call_active_) {
-        int communicator_size = 1;
-#if FE_HAS_MPI
-        int initialized = 0;
-        int finalized = 0;
-        MPI_Initialized(&initialized);
-        if (initialized != 0) {
-            MPI_Finalized(&finalized);
-        }
-        if (initialized != 0 && finalized == 0) {
-            const auto communicator = activeMpiCommunicator();
-            if (communicator != MPI_COMM_NULL) {
-                MPI_Comm_size(communicator, &communicator_size);
-            }
-        }
-#endif
+        const int communicator_size =
+            activeCollectiveCommunicator(*this).size();
         const int mesh_parallel_size =
             mesh_access_ ? mesh_access_->parallelSize() : 1;
         FE_THROW_IF(
@@ -9754,16 +9729,11 @@ void FESystem::recordAcceptedMeshTangentialBoundaryPolicies(
     const auto declaration_count =
         mesh_tangential_boundary_policies_.size();
     if (!mesh_tangential_boundary_policy_history_.empty()) {
-        FE_THROW_IF(
-            mesh_tangential_boundary_policy_history_.size() %
-                    declaration_count !=
-                0u,
-            InvalidArgumentException,
+        const auto group_begin = latestAcceptedGroupBegin(
+            mesh_tangential_boundary_policy_history_.size(),
+            declaration_count,
             "FESystem::recordAcceptedMeshTangentialBoundaryPolicies: "
             "accepted history contains an incomplete policy group");
-        const auto group_begin =
-            mesh_tangential_boundary_policy_history_.size() -
-            declaration_count;
         const auto& latest =
             mesh_tangential_boundary_policy_history_[group_begin];
         for (std::size_t index = 0u; index < declaration_count;
@@ -9798,13 +9768,18 @@ void FESystem::recordAcceptedMeshTangentialBoundaryPolicies(
                 "accepted history policy group is inconsistent with its "
                 "declarations or shared provenance");
         }
-        FE_THROW_IF(
-            accepted_step < latest.accepted_step ||
-                accepted_time < latest.accepted_time,
-            InvalidArgumentException,
+        const char* const order_text =
             "FESystem::recordAcceptedMeshTangentialBoundaryPolicies: "
-            "accepted history must be monotone");
-        if (accepted_step == latest.accepted_step) {
+            "accepted history must be monotone";
+        const bool same_step = requireAcceptedGroupOrder(
+            AcceptedGroupStamp{.step = latest.accepted_step,
+                               .time = latest.accepted_time,
+                               .dt = latest.dt},
+            AcceptedGroupStamp{
+                .step = accepted_step, .time = accepted_time, .dt = dt},
+            order_text,
+            order_text);
+        if (same_step) {
             const bool identical =
                 accepted_time == latest.accepted_time && dt == latest.dt &&
                 state_revision == latest.state_revision &&
