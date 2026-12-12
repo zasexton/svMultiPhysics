@@ -339,7 +339,7 @@ struct FittedALENormalMeasurementDeclaration {
         MeshTangentialBoundaryPolicy::SmoothingOnly};
     /** Present only for a prescribed tangential mesh-velocity policy. */
     std::optional<std::array<Real, 3>>
-        prescribed_tangential_mesh_velocity{};
+        prescribed_tangential_mesh_rate{};
     std::string mesh_normal_integral_functional{};
     std::string related_normal_integral_functional{};
     std::string normal_gap_squared_integral_functional{};

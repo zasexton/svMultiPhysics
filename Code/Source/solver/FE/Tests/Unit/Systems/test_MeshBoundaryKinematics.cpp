@@ -211,10 +211,10 @@ TEST(MeshBoundaryKinematics, PreparedAndCallbackDeclarationsKeepRelationsConsume
             EXPECT_EQ(measurement.normal_constraint.consumer_binding, constraint.consumer_binding);
         }
         EXPECT_EQ(measurements[0].tangential_policy, systems::MeshTangentialBoundaryPolicy::Free);
-        EXPECT_FALSE(measurements[0].prescribed_tangential_mesh_velocity);
+        EXPECT_FALSE(measurements[0].prescribed_tangential_mesh_rate);
         EXPECT_TRUE(measurements[0].tangential_target_gap_squared_integral_functional.empty());
         EXPECT_EQ(measurements[1].tangential_policy, systems::MeshTangentialBoundaryPolicy::Prescribed);
-        EXPECT_EQ(measurements[1].prescribed_tangential_mesh_velocity,
+        EXPECT_EQ(measurements[1].prescribed_tangential_mesh_rate,
                   (std::optional<std::array<Real, 3>>{{1, 2, 3}}));
         EXPECT_FALSE(measurements[1].tangential_target_gap_squared_integral_functional.empty());
     }

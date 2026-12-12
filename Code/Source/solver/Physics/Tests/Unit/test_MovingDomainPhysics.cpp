@@ -3623,10 +3623,10 @@ TEST(MovingDomainPhysics,
             ns::FreeSurfaceTangentialMeshPolicy::Prescribed) {
             ASSERT_TRUE(
                 measurements.front()
-                    .prescribed_tangential_mesh_velocity.has_value());
+                    .prescribed_tangential_mesh_rate.has_value());
             EXPECT_EQ(
                 *measurements.front()
-                     .prescribed_tangential_mesh_velocity,
+                     .prescribed_tangential_mesh_rate,
                 (std::array<FE::Real, 3>{
                     FE::Real{0.25},
                     FE::Real{-0.10},
@@ -3638,7 +3638,7 @@ TEST(MovingDomainPhysics,
         } else {
             EXPECT_FALSE(
                 measurements.front()
-                    .prescribed_tangential_mesh_velocity.has_value());
+                    .prescribed_tangential_mesh_rate.has_value());
             EXPECT_TRUE(
                 measurements.front()
                     .tangential_target_gap_squared_integral_functional

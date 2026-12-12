@@ -56,12 +56,12 @@ void appendFittedALENormalMeasurementDeclaration(
     appendCanonicalZeroExtended(tokens, declaration.tangential_policy);
     appendCanonicalWord(
         tokens,
-        declaration.prescribed_tangential_mesh_velocity.has_value()
+        declaration.prescribed_tangential_mesh_rate.has_value()
             ? 1u
             : 0u);
-    if (declaration.prescribed_tangential_mesh_velocity.has_value()) {
+    if (declaration.prescribed_tangential_mesh_rate.has_value()) {
         for (const auto value :
-             *declaration.prescribed_tangential_mesh_velocity) {
+             *declaration.prescribed_tangential_mesh_rate) {
             appendCanonicalReal(
                 tokens, value);
         }
@@ -364,7 +364,7 @@ void MeshNormalConstraintStageMeasurements::registerFittedALENormalOperatorStage
         .related_velocity_field = constraint.related_velocity_field,
         .normal_constraint = constraint,
         .tangential_policy = tangential_declaration->policy,
-        .prescribed_tangential_mesh_velocity =
+        .prescribed_tangential_mesh_rate =
             prescribed_tangential_mesh_velocity,
         .mesh_normal_integral_functional =
             name_base + "_integral_mesh_normal",
@@ -400,8 +400,8 @@ void MeshNormalConstraintStageMeasurements::registerFittedALENormalOperatorStage
                     appendMeshNormalDeclaration) ||
                 existing->tangential_policy !=
                     measurement.tangential_policy ||
-                existing->prescribed_tangential_mesh_velocity !=
-                    measurement.prescribed_tangential_mesh_velocity ||
+                existing->prescribed_tangential_mesh_rate !=
+                    measurement.prescribed_tangential_mesh_rate ||
                 existing->mesh_normal_integral_functional !=
                     measurement.mesh_normal_integral_functional ||
                 existing->related_normal_integral_functional !=
@@ -748,7 +748,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                                declaration.key.boundary_marker;
                 });
             const bool has_prescribed_target =
-                declaration.prescribed_tangential_mesh_velocity.has_value();
+                declaration.prescribed_tangential_mesh_rate.has_value();
             FE_THROW_IF(
                 declaration.related_velocity_field !=
                         constraint.related_velocity_field ||
@@ -949,7 +949,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                             .key = declaration.key,
                             .tangential_target_gap_sq =
                                 declaration
-                                        .prescribed_tangential_mesh_velocity
+                                        .prescribed_tangential_mesh_rate
                                         .has_value()
                                     ? std::optional<Real>{Real{0.0}}
                                     : std::nullopt,
