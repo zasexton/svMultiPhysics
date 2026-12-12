@@ -13,6 +13,7 @@
 #include "FE/LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 #include "FE/Systems/AcceptedStageRecords.h"
+#include "FE/Systems/SummationRounding.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/SystemState.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
@@ -47,6 +48,7 @@ using svmp::FE::systems::collectiveAnyTrue;
 using svmp::FE::systems::collectiveMaxDouble;
 using svmp::FE::systems::collectiveMinDouble;
 using svmp::FE::systems::collectiveMinMaxUint64;
+using svmp::FE::systems::finiteValuesAgree;
 using svmp::FE::systems::requireCollectivePhasePreparation;
 using svmp::FE::timestepping::stepRejectReasonName;
 
@@ -724,19 +726,10 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
             static_cast<std::uint64_t>(h.stepIndex() - 1);
         const double expected_preceding_time =
             account.time - account.dt;
-        const double preceding_time_scale = std::max(
-            {1.0,
-             std::abs(preceding_time),
-             std::abs(expected_preceding_time)});
         if (preceding_step != expected_preceding_step ||
             preceding_state_revision == 0u ||
-            !std::isfinite(preceding_time) ||
-            !std::isfinite(expected_preceding_time) ||
-            std::abs(
-                preceding_time - expected_preceding_time) >
-                64.0 *
-                    std::numeric_limits<double>::epsilon() *
-                    preceding_time_scale) {
+            !finiteValuesAgree(
+                preceding_time, expected_preceding_time, 64.0)) {
           throw std::logic_error(
               "[svMultiPhysics::Application] The preceding accepted functional endpoint does not match the physical maintenance interval.");
         }

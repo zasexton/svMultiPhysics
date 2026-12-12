@@ -31,6 +31,7 @@
 #include "Math/DenseLinearAlgebra.h"
 #include "Quadrature/QuadratureFactory.h"
 #include "Systems/FESystem.h"
+#include "Systems/SummationRounding.h"
 #include "Core/EnvironmentNames.h"
 
 #include <algorithm>
@@ -4735,12 +4736,8 @@ computeAggregationReuseInputs(
                 metadata_fraction < Real(0) || metadata_fraction > Real(1)) {
                 return std::nullopt;
             }
-            const auto fraction_scale =
-                std::max({Real(1), std::abs(fraction),
-                          std::abs(metadata_fraction)});
-            if (std::abs(fraction - metadata_fraction) >
-                Real(64) * std::numeric_limits<Real>::epsilon() *
-                    fraction_scale) {
+            if (!systems::finiteValuesAgree(fraction, metadata_fraction,
+                                            Real(64))) {
                 return std::nullopt;
             }
             const auto cell = meta.cell >= 0 ? meta.cell : meta.parent_entity;
@@ -7219,12 +7216,8 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                         "invalid_retained_volume_fraction fractions must be "
                         "finite and lie in [0,1]");
                 }
-                const auto fraction_scale =
-                    std::max({Real(1), std::abs(fraction),
-                              std::abs(metadata_fraction)});
-                if (std::abs(fraction - metadata_fraction) >
-                    Real(64) * std::numeric_limits<Real>::epsilon() *
-                        fraction_scale) {
+                if (!systems::finiteValuesAgree(fraction, metadata_fraction,
+                                                Real(64))) {
                     throw std::runtime_error(
                         "SmallCutAggregationConstraint: diagnostic="
                         "inconsistent_retained_volume_fraction metadata and "
