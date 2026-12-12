@@ -8244,8 +8244,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   auto& baseline_request = baseline.requests.front();
   baseline_request.enabled = true;
   baseline_request.phase_field_name = "phase";
-  baseline_request.velocity_field_name = "velocity";
-  baseline_request.velocity_source =
+  baseline_request.advection_field_name = "velocity";
+  baseline_request.advection_source =
       svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector;
   baseline_request.graph_identity.dimension = 2;
   baseline_request.graph_identity.nodes = 2u;

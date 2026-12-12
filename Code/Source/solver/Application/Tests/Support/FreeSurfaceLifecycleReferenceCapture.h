@@ -665,9 +665,9 @@ std::string conservativeCandidateStageJson(const Snapshot &snapshot) {
     requests.push_back(jsonObject({
         {"enabled", jsonBool(request.enabled)},
         {"phase_field_name", jsonString(request.phase_field_name)},
-        {"velocity_field_name", jsonString(request.velocity_field_name)},
+        {"velocity_field_name", jsonString(request.advection_field_name)},
         {"velocity_source",
-         jsonInteger(static_cast<unsigned>(request.velocity_source))},
+         jsonInteger(static_cast<unsigned>(request.advection_source))},
         {"material_interface_marker",
          jsonInteger(request.material_interface_marker)},
         {"graph_identity", phaseGraphIdentityJson(request.graph_identity)},

@@ -238,8 +238,8 @@ struct ConservativePhaseFixedGraphBinding {
 struct ConservativePhaseCandidateStageRequest {
   bool enabled{false};
   std::string phase_field_name{};
-  std::string velocity_field_name{};
-  svmp::FE::level_set::LevelSetAdvectionSource velocity_source{
+  std::string advection_field_name{};
+  svmp::FE::level_set::LevelSetAdvectionSource advection_source{
       svmp::FE::level_set::LevelSetAdvectionSource::ConstantVector};
   int material_interface_marker{-1};
   svmp::FE::level_set::LevelSetP1PhaseGraphIdentity graph_identity{};

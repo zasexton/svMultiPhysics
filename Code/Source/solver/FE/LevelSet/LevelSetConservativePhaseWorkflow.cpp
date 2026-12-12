@@ -1057,8 +1057,8 @@ void appendConservativePhaseCandidateStageWords(
   for (const auto& request : stage.requests) {
     appendMaintenanceScheduleBool(words, request.enabled);
     appendMaintenanceScheduleString(words, request.phase_field_name);
-    appendMaintenanceScheduleString(words, request.velocity_field_name);
-    appendMaintenanceScheduleEnum(words, request.velocity_source);
+    appendMaintenanceScheduleString(words, request.advection_field_name);
+    appendMaintenanceScheduleEnum(words, request.advection_source);
     appendMaintenanceScheduleSigned(
         words, request.material_interface_marker);
     if (!request.enabled) {
@@ -1477,8 +1477,8 @@ buildConservativePhaseCandidateStageSnapshot(
       staged_request.enabled = request.configuration->transport.conservative_phase.enabled;
       staged_request.phase_field_name =
           request.configuration->transport.conservative_phase.phase_indicator.field_name;
-      staged_request.velocity_field_name = request.configuration->transport.advection.field_name;
-      staged_request.velocity_source = request.configuration->transport.advection.source;
+      staged_request.advection_field_name = request.configuration->transport.advection.field_name;
+      staged_request.advection_source = request.configuration->transport.advection.source;
       staged_request.material_interface_marker =
           request.configuration->transport.advection.material_interface_marker;
       if (staged_request.enabled) {
@@ -2381,8 +2381,8 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
       if (staged_request.enabled != request.configuration->transport.conservative_phase.enabled ||
           staged_request.phase_field_name !=
               request.configuration->transport.conservative_phase.phase_indicator.field_name ||
-          staged_request.velocity_field_name != request.configuration->transport.advection.field_name ||
-          staged_request.velocity_source != request.configuration->transport.advection.source ||
+          staged_request.advection_field_name != request.configuration->transport.advection.field_name ||
+          staged_request.advection_source != request.configuration->transport.advection.source ||
           staged_request.material_interface_marker !=
               request.configuration->transport.advection.material_interface_marker) {
         local_stage_matches = false;
