@@ -2200,6 +2200,22 @@ TEST(IncompressibleTwoFluidModule,
   EXPECT_NE(prescribed_residual, baseline_residual);
 }
 
+/// The geometry revision of a snapshot of @p declaration's interface: source
+/// value revision 7, snapshot 91.
+FE::interfaces::LevelSetGeometryRevision makeTwoFluidGeometryRevision(
+    const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration) {
+  return FE::interfaces::LevelSetGeometryRevision{
+      .source_id = FE::interfaces::LevelSetInterfaceSource::fromField(
+                       declaration.level_set_field)
+                       .identifier(),
+      .domain_id = declaration.geometry_domain_id,
+      .interface_marker = declaration.interface_marker,
+      .isovalue = declaration.level_set_isovalue,
+      .source_value_revision = 7u,
+      .snapshot_revision_key = 91u,
+  };
+}
+
 svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState
 makeAcceptedTwoFluidDiagnosticState(
     const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration& declaration) {
@@ -2266,18 +2282,7 @@ makeAcceptedTwoFluidDiagnosticState(
   }
   return svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState{
       .interface_marker = declaration.interface_marker,
-      .geometry_revision =
-          FE::interfaces::LevelSetGeometryRevision{
-              .source_id =
-                  FE::interfaces::LevelSetInterfaceSource::fromField(
-                      declaration.level_set_field)
-                      .identifier(),
-              .domain_id = declaration.geometry_domain_id,
-              .interface_marker = declaration.interface_marker,
-              .isovalue = declaration.level_set_isovalue,
-              .source_value_revision = 7u,
-              .snapshot_revision_key = 91u,
-          },
+      .geometry_revision = makeTwoFluidGeometryRevision(declaration),
       .diagnostics =
           svmp::Physics::formulations::navier_stokes::two_fluid::finalizeIncompressibleTwoFluidDiagnostics(
               accumulator, parameters),
@@ -3738,6 +3743,219 @@ TEST(IncompressibleTwoFluidModule, UnpublishedInterfaceRecordsPrintNothing) {
   }));
   run.records().discardPendingTwoFluidAcceptedStageDiagnostics();
   EXPECT_EQ(run.records().twoFluidAcceptedStageDiagnosticHistory().size(), 1u);
+}
+
+// Every field of the accepted interface record from a value of its own: no
+// two fields of the line print the same value, but for the three out-of-plane
+// components a two-dimensional declaration holds at zero (the body-force
+// moments of both phases and the viscous-traction target).  Every
+// conditional group prints.  The state satisfies every staging identity; its
+// derived values are computed as staging computes them.
+TEST(IncompressibleTwoFluidModule,
+     AcceptedInterfaceRecordPrintsEachFieldFromItsOwnValue) {
+  ns::IncompressibleTwoFluidOptions options;
+  options.negative_phase.density = FE::Real{6.5};
+  options.positive_phase.density = FE::Real{0.75};
+  options.body_force = {FE::Real{0.375}, FE::Real{-2.25}, FE::Real{0.0}};
+  options.prescribed_pressure_jump = FE::Real{1.25};
+  options.prescribed_viscous_traction_jump =
+      std::array<FE::Real, 3>{{0.625, -1.75, 0.0}};
+  options.require_conservative_phase_momentum_reconciliation = true;
+  InterfaceRecordRun run(std::move(options));
+  const auto declaration = run.declaration();
+
+  tf::AcceptedTwoFluidStageDiagnosticState state{
+      .interface_marker = declaration.interface_marker,
+      .geometry_revision = makeTwoFluidGeometryRevision(declaration),
+  };
+  auto& s = state.diagnostics;
+  s.snapshot_revision_key = 91u;
+  // The rate's stencil time of the stage below.
+  s.transient_penalty_effective_dt = FE::Real{0.053333333333333344};
+  s.interface_quadrature_point_count = 5u;
+  s.interface_measure = FE::Real{0.6875};
+  s.interface_normal_integral = {{0.40625, -0.21875, 0.09375}};
+  s.normal_velocity_jump_squared = FE::Real{0.1875};
+  s.tangential_velocity_jump_squared = FE::Real{0.34375};
+  s.velocity_jump_squared =
+      s.normal_velocity_jump_squared + s.tangential_velocity_jump_squared;
+  s.negative_normal_flux = FE::Real{0.3125};
+  s.positive_normal_flux = FE::Real{0.078125};
+  s.normal_flux_jump = s.negative_normal_flux - s.positive_normal_flux;
+  s.negative_mass_flux = FE::Real{6.5} * s.negative_normal_flux;
+  s.positive_mass_flux = FE::Real{0.75} * s.positive_normal_flux;
+  s.pressure_jump_integral = FE::Real{1.65625};
+  s.mean_pressure_jump = s.pressure_jump_integral / s.interface_measure;
+  s.pressure_jump_squared = FE::Real{4.375};
+  s.negative_traction_integral = {{-1.15625, 0.84375, 0.296875}};
+  s.positive_traction_integral = {{0.1484375, -0.265625, 0.0546875}};
+  s.negative_viscous_traction_integral = {{0.46875, -1.03125, 0.171875}};
+  s.positive_viscous_traction_integral = {{0.0390625, 0.1171875, -0.0234375}};
+  for (std::size_t k = 0u; k < 3u; ++k) {
+    s.traction_jump_integral[k] =
+        s.negative_traction_integral[k] - s.positive_traction_integral[k];
+    s.viscous_traction_jump_integral[k] =
+        s.negative_viscous_traction_integral[k] -
+        s.positive_viscous_traction_integral[k];
+  }
+  s.traction_jump_normal_integral = FE::Real{-0.90625};
+  s.traction_jump_squared = FE::Real{4.625};
+  s.viscous_traction_jump_squared = FE::Real{2.3125};
+  s.surface_energy_work = FE::Real{-0.359375};
+  s.nitsche_consistency_work = FE::Real{0.890625};
+  s.nitsche_adjoint_work = FE::Real{-0.0703125};
+  s.nitsche_penalty_work = FE::Real{0.01953125};
+  // The three prescribed-target residues of the values above.
+  s.prescribed_pressure_jump_error_squared = FE::Real{1.30859375};
+  s.prescribed_viscous_traction_jump_error_squared = FE::Real{0.1298828125};
+  s.prescribed_stress_jump_residual_squared = FE::Real{9.7294921875};
+  const auto set_phase = [&](auto& phase, FE::geometry::CutIntegrationSide side,
+                             std::size_t quadrature_points, FE::Real density,
+                             FE::Real volume,
+                             std::array<FE::Real, 3> mean_velocity,
+                             FE::Real speed, FE::Real kinetic_energy,
+                             FE::Real pressure_integral,
+                             FE::Real pressure_squared_integral,
+                             std::array<FE::Real, 3> pressure_gradient,
+                             FE::Real hydrostatic_residual_squared) {
+    phase.side = side;
+    phase.quadrature_point_count = quadrature_points;
+    phase.density = density;
+    phase.volume = volume;
+    phase.mass = density * volume;
+    phase.mean_velocity = mean_velocity;
+    phase.maximum_quadrature_speed = speed;
+    phase.kinetic_energy = kinetic_energy;
+    phase.pressure_integral = pressure_integral;
+    phase.mean_pressure = pressure_integral / volume;
+    phase.pressure_squared_integral = pressure_squared_integral;
+    phase.pressure_gradient_integral = pressure_gradient;
+    for (std::size_t k = 0u; k < 3u; ++k) {
+      phase.momentum[k] = density * volume * mean_velocity[k];
+      phase.body_force_density_integral[k] =
+          density * declaration.parameters.body_force[k] * volume;
+      phase.hydrostatic_residual_integral[k] =
+          pressure_gradient[k] - phase.body_force_density_integral[k];
+    }
+    // One ulp away from the gradient moment it would otherwise equal (the
+    // identity holds within its tolerance).
+    phase.hydrostatic_residual_integral[2] = std::nextafter(
+        phase.hydrostatic_residual_integral[2],
+        std::numeric_limits<FE::Real>::infinity());
+    phase.hydrostatic_residual_squared = hydrostatic_residual_squared;
+  };
+  set_phase(s.negative_phase, FE::geometry::CutIntegrationSide::Negative, 7u,
+            FE::Real{6.5}, FE::Real{0.15625}, {{0.28125, -0.140625, 0.046875}},
+            FE::Real{0.4375}, FE::Real{0.0712890625}, FE::Real{-0.484375},
+            FE::Real{1.59375}, {{0.5625, -1.3125, 0.203125}}, FE::Real{6.875});
+  set_phase(s.positive_phase, FE::geometry::CutIntegrationSide::Positive, 11u,
+            FE::Real{0.75}, FE::Real{0.546875},
+            {{-0.6640625, 0.2578125, -0.1015625}}, FE::Real{0.8125},
+            FE::Real{0.1279296875}, FE::Real{0.3046875}, FE::Real{0.2265625},
+            {{-0.0947265625, 0.4609375, -0.0625}}, FE::Real{3.8125});
+
+  // A reconciliation whose corrected momenta differ from the raw ones, by a
+  // different amount in each phase.
+  auto corrected = state;
+  corrected.geometry_revision.source_value_revision = 8u;
+  corrected.geometry_revision.snapshot_revision_key = 92u;
+  corrected.diagnostics.snapshot_revision_key = 92u;
+  corrected.diagnostics.negative_phase.momentum[0] += FE::Real{0.0859375};
+  corrected.diagnostics.positive_phase.momentum[1] -= FE::Real{0.03515625};
+  const auto reconciliation =
+      tf::buildIncompressibleTwoFluidMomentumReconciliation(
+          state.interface_marker, state.geometry_revision, state.diagnostics,
+          /*raw_algebraic_revision=*/41u, corrected.geometry_revision,
+          corrected.diagnostics, /*corrected_algebraic_revision=*/43u,
+          FE::Real{0.375});
+
+  auto solve = makeTwoFluidAcceptedStageSolveTelemetry();
+  solve.nonlinear.iterations = 13;
+  solve.nonlinear.initial_residual_norm = FE::Real{2.5};
+  solve.nonlinear.final_residual_norm = FE::Real{3.0e-9};
+  solve.linear.iterations = 19;
+  solve.linear.relative_residual = FE::Real{4.0e-10};
+  solve.linear.blockschur_outer_iterations = 9;
+
+  ASSERT_NO_THROW(run.stage(makeGeneralizedAlphaTwoFluidStageMetadata(2u),
+                            state, reconciliation, solve));
+  EXPECT_EQ(run.commitLines(), (std::vector<std::string>{
+        "[INFO] TwoFluidStageRecords: accepted two-fluid interface diagnostics "
+        "diagnostic=two_fluid_interface_history semantics=operator_stage "
+        "scheme='GeneralizedAlphaFirstOrder' accepted_step=1 attempt=2 state_time=0.06666666666666667 "
+        "interface_marker=1529715 snapshot_revision=91 "
+        "transient_penalty_effective_dt=0.053333333333333344 interface_quadrature_points=5 "
+        "interface_measure=0.6875 interface_normal_integral_0=0.40625 "
+        "interface_normal_integral_1=-0.21875 interface_normal_integral_2=0.09375 "
+        "velocity_jump_sq=0.53125 velocity_jump_normal_sq=0.1875 velocity_jump_tangential_sq=0.34375 "
+        "negative_normal_flux=0.3125 positive_normal_flux=0.078125 normal_flux_jump=0.234375 "
+        "negative_mass_flux=2.03125 positive_mass_flux=0.05859375 "
+        "mean_pressure_jump=2.409090909090909 pressure_jump_sq=4.375 pressure_jump_integral=1.65625 "
+        "traction_jump_sq=4.625 traction_jump_normal_integral=-0.90625 "
+        "negative_traction_integral_0=-1.15625 negative_traction_integral_1=0.84375 "
+        "negative_traction_integral_2=0.296875 positive_traction_integral_0=0.1484375 "
+        "positive_traction_integral_1=-0.265625 positive_traction_integral_2=0.0546875 "
+        "traction_jump_integral_0=-1.3046875 traction_jump_integral_1=1.109375 "
+        "traction_jump_integral_2=0.2421875 viscous_traction_jump_sq=2.3125 "
+        "negative_viscous_traction_integral_0=0.46875 negative_viscous_traction_integral_1=-1.03125 "
+        "negative_viscous_traction_integral_2=0.171875 positive_viscous_traction_integral_0=0.0390625 "
+        "positive_viscous_traction_integral_1=0.1171875 "
+        "positive_viscous_traction_integral_2=-0.0234375 viscous_traction_jump_integral_0=0.4296875 "
+        "viscous_traction_jump_integral_1=-1.1484375 viscous_traction_jump_integral_2=0.1953125 "
+        "surface_energy_work=-0.359375 nitsche_consistency_work=0.890625 "
+        "nitsche_adjoint_work=-0.0703125 nitsche_penalty_work=0.01953125 "
+        "negative_phase_quadrature_points=7 negative_density=6.5 negative_volume=0.15625 "
+        "negative_mass=1.015625 negative_momentum_0=0.28564453125 negative_momentum_1=-0.142822265625 "
+        "negative_momentum_2=0.047607421875 negative_mean_velocity_0=0.28125 "
+        "negative_mean_velocity_1=-0.140625 negative_mean_velocity_2=0.046875 "
+        "negative_maximum_quadrature_speed=0.4375 negative_kinetic_energy=0.0712890625 "
+        "negative_pressure_integral=-0.484375 negative_mean_pressure=-3.1 "
+        "negative_pressure_squared_integral=1.59375 negative_pressure_gradient_integral_0=0.5625 "
+        "negative_pressure_gradient_integral_1=-1.3125 negative_pressure_gradient_integral_2=0.203125 "
+        "negative_body_force_density_integral_0=0.380859375 "
+        "negative_body_force_density_integral_1=-2.28515625 negative_body_force_density_integral_2=0 "
+        "negative_hydrostatic_residual_integral_0=0.181640625 "
+        "negative_hydrostatic_residual_integral_1=0.97265625 "
+        "negative_hydrostatic_residual_integral_2=0.20312500000000003 "
+        "negative_hydrostatic_residual_sq=6.875 positive_phase_quadrature_points=11 "
+        "positive_density=0.75 positive_volume=0.546875 positive_mass=0.41015625 "
+        "positive_momentum_0=-0.272369384765625 positive_momentum_1=0.105743408203125 "
+        "positive_momentum_2=-0.041656494140625 positive_mean_velocity_0=-0.6640625 "
+        "positive_mean_velocity_1=0.2578125 positive_mean_velocity_2=-0.1015625 "
+        "positive_maximum_quadrature_speed=0.8125 positive_kinetic_energy=0.1279296875 "
+        "positive_pressure_integral=0.3046875 positive_mean_pressure=0.5571428571428572 "
+        "positive_pressure_squared_integral=0.2265625 "
+        "positive_pressure_gradient_integral_0=-0.0947265625 "
+        "positive_pressure_gradient_integral_1=0.4609375 "
+        "positive_pressure_gradient_integral_2=-0.0625 "
+        "positive_body_force_density_integral_0=0.15380859375 "
+        "positive_body_force_density_integral_1=-0.9228515625 "
+        "positive_body_force_density_integral_2=0 "
+        "positive_hydrostatic_residual_integral_0=-0.24853515625 "
+        "positive_hydrostatic_residual_integral_1=1.3837890625 "
+        "positive_hydrostatic_residual_integral_2=-0.06249999999999999 "
+        "positive_hydrostatic_residual_sq=3.8125 prescribed_pressure_jump_applicable=true "
+        "prescribed_pressure_jump_target=1.25 prescribed_pressure_jump_error_sq=1.30859375 "
+        "prescribed_viscous_traction_jump_applicable=true "
+        "prescribed_viscous_traction_jump_target_0=0.625 "
+        "prescribed_viscous_traction_jump_target_1=-1.75 prescribed_viscous_traction_jump_target_2=0 "
+        "prescribed_viscous_traction_jump_error_sq=0.1298828125 "
+        "prescribed_stress_jump_residual_applicable=true "
+        "prescribed_stress_jump_residual_sq=9.7294921875 momentum_reconciliation_applicable=true "
+        "corrected_snapshot_revision=92 raw_algebraic_revision=41 corrected_algebraic_revision=43 "
+        "momentum_relative_tolerance=0.375 velocity_update_applied=false "
+        "negative_momentum_delta_norm=0.0859375 negative_allowed_momentum_delta=0.1666259765625 "
+        "positive_momentum_delta_norm=0.03515625 positive_allowed_momentum_delta=0.124969482421875 "
+        "momentum_reconciliation_satisfied=true accepted_stage_numerics_applicable=true "
+        "nonlinear_converged=true nonlinear_iterations=13 nonlinear_initial_residual_norm=2.5 "
+        "nonlinear_final_residual_norm=3e-09 nonlinear_reason='converged' linear_converged=true "
+        "linear_iterations=19 linear_relative_residual=4e-10 linear_reason='relative residual target "
+        "reached' blockschur_outer_iterations=9 negative_velocity_aggregate_dofs=3 "
+        "negative_pressure_aggregate_dofs=4 positive_velocity_aggregate_dofs=6 "
+        "positive_pressure_aggregate_dofs=8 pressure_stabilization_work=unavailable "
+        "phase_iteration_scope=shared_coupled_solve",
+        FE::test::kConsoleLineAtDefaultPrecision,
+    }));
 }
 
 // The words a published record is identified by (the two-fluid consensus
