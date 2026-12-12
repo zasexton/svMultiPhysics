@@ -247,24 +247,20 @@ void appendOperatorStageMeasurementMetadata(
         tokens, metadata.dt);
     // The integrator's parameters as it issued them: their count (the
     // presence word), then each value in the integrator's record order.
-    appendCanonicalWord(
+    appendCanonicalSequence(
         tokens,
-        static_cast<std::uint64_t>(metadata.integrator_parameters.size()));
-    for (const auto& parameter : metadata.integrator_parameters) {
-        appendCanonicalReal(
-            tokens, parameter.second);
-    }
+        metadata.integrator_parameters,
+        [](CanonicalWords& out, const auto& parameter) {
+            appendCanonicalReal(out, parameter.second);
+        });
     // expected_stage_geometry is a rank-local observation-vector stamp.  It
     // is validated against the live adapter but excluded from MPI consensus.
     appendCanonicalWord(tokens, metadata.state_revision);
     appendCanonicalWord(tokens, metadata.rate_revision);
-    appendCanonicalWord(
+    appendCanonicalSequence(
         tokens,
-        static_cast<std::uint64_t>(
-            metadata.derivative_fields.size()));
-    for (const auto field : metadata.derivative_fields) {
-        appendCanonicalZeroExtended(tokens, field);
-    }
+        metadata.derivative_fields,
+        appendCanonicalZeroExtended<FieldId>);
 }
 
 [[nodiscard]] OperatorStageGeometryMetadata captureOperatorStageGeometry(
