@@ -1136,3 +1136,325 @@ TEST(LevelSetMaintenanceWorkLedger, CancellingInterfacesSumSurfaceAndWallBeforeT
     };
     EXPECT_EQ(lines, expected);
 }
+
+namespace {
+
+/// An interface whose every value is its own: revisions revision_base + 1, 2,
+/// 3 and reals real_base + 0.25, 1.25, ..., 15.25, with every optional value
+/// present.
+LevelSetAuthoritativeFunctionalValue distinctFunctionalValue(
+    int interface_marker, std::uint64_t revision_base, double real_base)
+{
+    LevelSetAuthoritativeFunctionalValue value;
+    value.interface_marker = interface_marker;
+    value.snapshot_revision = revision_base + 1u;
+    value.mesh_topology_revision = revision_base + 2u;
+    value.cut_topology_revision = revision_base + 3u;
+    value.active_measure = real_base + 0.25;
+    value.liquid_gas_area = real_base + 1.25;
+    value.wetted_wall_area = real_base + 2.25;
+    value.contact_measure = real_base + 3.25;
+    value.surface_energy = real_base + 4.25;
+    value.young_wall_energy = real_base + 5.25;
+    value.volume_constraint_potential = real_base + 6.25;
+    value.total_potential = real_base + 7.25;
+    value.kinetic_energy = real_base + 8.25;
+    value.gravitational_energy = real_base + 9.25;
+    value.gravitational_potential_power = real_base + 10.25;
+    value.surface_wall_potential_power = real_base + 11.25;
+    value.volume_constraint_potential_power = real_base + 12.25;
+    value.bulk_viscous_dissipation_rate = real_base + 13.25;
+    value.external_pressure_power = real_base + 14.25;
+    value.modeled_stored_energy = real_base + 15.25;
+    return value;
+}
+
+/// Substages with row counts row_base + 1, ..., 6 and their own changes,
+/// in every presence pattern of the change and its accepted part.
+ledger::LevelSetMaintenanceModeledEnergyBreakdown distinctBreakdown(
+    std::size_t row_base, double real_base)
+{
+    using ModeledSubstage = ledger::LevelSetMaintenanceModeledEnergySubstage;
+    return {
+        .transport = ModeledSubstage{.row_count = row_base + 1u,
+                                     .modeled_energy_change = real_base + 0.5,
+                                     .accepted_modeled_energy_change = real_base + 1.5},
+        .limiting = ModeledSubstage{.row_count = row_base + 2u,
+                                    .modeled_energy_change = real_base + 2.5,
+                                    .accepted_modeled_energy_change = std::nullopt},
+        .reinitialization = ModeledSubstage{.row_count = row_base + 3u,
+                                            .modeled_energy_change = std::nullopt,
+                                            .accepted_modeled_energy_change = real_base + 3.5},
+        .geometry_reconciliation = ModeledSubstage{.row_count = row_base + 4u,
+                                                   .modeled_energy_change = std::nullopt,
+                                                   .accepted_modeled_energy_change = std::nullopt},
+        .global_correction = ModeledSubstage{.row_count = row_base + 5u,
+                                             .modeled_energy_change = real_base + 4.5,
+                                             .accepted_modeled_energy_change = real_base + 5.5},
+        .numerical_maintenance_total = ModeledSubstage{.row_count = row_base + 6u,
+                                                       .modeled_energy_change = real_base + 6.5,
+                                                       .accepted_modeled_energy_change = real_base + 7.5},
+    };
+}
+
+/// An account endpoint whose every value is its own: revisions
+/// revision_base + 1, ..., 5 and reals real_base + 0.75, ..., 9.75, with
+/// every optional value present.
+ledger::LevelSetMaintenanceAcceptedStepEnergyAccount::Endpoint distinctEndpoint(
+    std::uint64_t revision_base, double real_base)
+{
+    ledger::LevelSetMaintenanceAcceptedStepEnergyAccount::Endpoint endpoint;
+    endpoint.algebraic_state_revision = revision_base + 1u;
+    endpoint.snapshot_set_revision = revision_base + 2u;
+    endpoint.mesh_topology_set_revision = revision_base + 3u;
+    endpoint.cut_topology_set_revision = revision_base + 4u;
+    endpoint.extension_map_revision = revision_base + 5u;
+    endpoint.kinetic_energy = real_base + 0.75;
+    endpoint.gravitational_energy = real_base + 1.75;
+    endpoint.gravitational_potential_power = real_base + 2.75;
+    endpoint.liquid_gas_surface_energy = real_base + 3.75;
+    endpoint.solid_liquid_wall_energy = real_base + 4.75;
+    endpoint.surface_wall_potential_power = real_base + 5.75;
+    endpoint.volume_constraint_potential_power = real_base + 6.75;
+    endpoint.bulk_viscous_dissipation_rate = real_base + 7.75;
+    endpoint.external_pressure_power = real_base + 8.75;
+    endpoint.modeled_stored_energy = real_base + 9.75;
+    return endpoint;
+}
+
+} // namespace
+
+// Every field of the maintenance work records (map entries R2.144, R2.143,
+// R2.135) prints its own value here, so a record that printed one field from
+// another field's value fails; the goldens above repeat values across fields.
+// The printers do not validate, so the values need not close the ledger's
+// identities.  Each optional value is printed present and absent; across the
+// three account endpoints each optional value has its own presence pattern
+// (present at start, post-transport, end: kinetic yes/yes/yes, modeled
+// yes/yes/no, gravitational potential power yes/no/yes, surface-wall power
+// no/yes/yes, bulk dissipation yes/no/no, external power no/no/yes,
+// gravitational energy no/yes/no, volume-constraint power yes/no/yes,
+// extension revision no/yes/yes), so each availability key reads its own
+// value.  A before/after group of an interface line prints only when both
+// sides hold its value: interface 502 has one side of each group but the
+// dissipation.  Whole lines as printed.
+TEST(LevelSetMaintenanceWorkLedger, WorkRecordsPrintEachFieldFromItsOwnValue)
+{
+    ledger::LevelSetMaintenanceWorkRow row;
+    row.transaction_id = 7101u;
+    row.status = LevelSetMaintenanceWorkStatus::Trial;
+    row.substage = Substage::GeometryReconciliation;
+    row.step = 7102u;
+    row.attempt = 7103u;
+    row.time = 0.125;
+    row.dt = 0.0625;
+    row.algebraic_state_revision_before = 7201u;
+    row.algebraic_state_revision_after = 7202u;
+    row.snapshot_set_revision_before = 7203u;
+    row.snapshot_set_revision_after = 7204u;
+    row.mesh_topology_set_revision_before = 7205u;
+    row.mesh_topology_set_revision_after = 7206u;
+    row.cut_topology_set_revision_before = 7207u;
+    row.cut_topology_set_revision_after = 7208u;
+    row.extension_map_revision_before = 7209u;
+    row.declared_stage = LevelSetMaintenanceDeclaredStage::ProspectiveAcceptedEndpoint;
+    row.before = {distinctFunctionalValue(501, 1000u, 100.0), distinctFunctionalValue(502, 3000u, 300.0)};
+    row.after = {distinctFunctionalValue(501, 2000u, 200.0), distinctFunctionalValue(502, 4000u, 400.0)};
+    auto& before_502 = row.before[1];
+    auto& after_502 = row.after[1];
+    after_502.kinetic_energy.reset();
+    after_502.gravitational_energy.reset();
+    after_502.gravitational_potential_power.reset();
+    after_502.modeled_stored_energy.reset();
+    before_502.surface_wall_potential_power.reset();
+    before_502.volume_constraint_potential_power.reset();
+    after_502.external_pressure_power.reset();
+    row.numerical_work = 16.5;
+    row.accepted_numerical_work = 17.5;
+    row.accepted_modeled_energy_numerical_work = 18.5;
+
+    ledger::LevelSetMaintenanceWorkAttempt attempt;
+    attempt.transaction_id = 7301u;
+    attempt.status = LevelSetMaintenanceWorkStatus::Trial;
+    attempt.step = 7302u;
+    attempt.attempt = 7303u;
+    attempt.time = 0.375;
+    attempt.dt = 0.1875;
+    attempt.declared_stage = LevelSetMaintenanceDeclaredStage::AcceptedEndpointPostStep;
+    attempt.extension_map_revision = 7304u;
+    attempt.row_count = 7305u;
+    attempt.numerical_work = 19.5;
+    attempt.accepted_numerical_work = 20.5;
+    attempt.modeled_energy_numerical_work = 21.5;
+    attempt.modeled_energy_breakdown = distinctBreakdown(10u, 30.0);
+
+    ledger::LevelSetMaintenanceAcceptedStepEnergyAccount account;
+    account.step = 7401u;
+    account.attempt = 7402u;
+    account.time = 0.625;
+    account.dt = 0.3125;
+    account.transaction_count = 7403u;
+    account.row_count = 7404u;
+    account.modeled_energy_breakdown = distinctBreakdown(20u, 40.0);
+    auto start = distinctEndpoint(7500u, 50.0);
+    start.surface_wall_potential_power.reset();
+    start.external_pressure_power.reset();
+    start.gravitational_energy.reset();
+    start.extension_map_revision.reset();
+    auto post = distinctEndpoint(7600u, 60.0);
+    post.gravitational_potential_power.reset();
+    post.bulk_viscous_dissipation_rate.reset();
+    post.external_pressure_power.reset();
+    post.volume_constraint_potential_power.reset();
+    auto end = distinctEndpoint(7700u, 70.0);
+    end.modeled_stored_energy.reset();
+    end.bulk_viscous_dissipation_rate.reset();
+    end.gravitational_energy.reset();
+    account.maintenance_start = start;
+    account.post_transport = post;
+    account.maintenance_end = end;
+    account.numerical_maintenance_endpoint_residual = 81.5;
+
+    const auto record = ledger::levelSetMaintenanceWorkRowRecord(row);
+    const std::string head = "LevelSetMaintenanceWorkLedger: work row ";
+    const std::string row_keys =
+        "diagnostic=level_set_maintenance_work_interface transaction_id=7101 substage=geometry_reconciliation "
+        "step=7102 attempt=7103 ";
+    const std::vector<std::string> expected_row{
+        head + "diagnostic=level_set_maintenance_work transaction_id=7101 status=trial "
+               "substage=geometry_reconciliation step=7102 attempt=7103 time=0.125 dt=0.0625 "
+               "declared_stage=prospective_accepted_endpoint algebraic_state_revision_before=7201 "
+               "algebraic_state_revision_after=7202 snapshot_set_revision_before=7203 "
+               "snapshot_set_revision_after=7204 mesh_topology_set_revision_before=7205 "
+               "mesh_topology_set_revision_after=7206 cut_topology_set_revision_before=7207 "
+               "cut_topology_set_revision_after=7208 extension_map_revision_before=7209 "
+               "extension_map_revision_after=0 authoritative_functional_count=2 "
+               "numerical_work_sign=potential_after_minus_before numerical_work=16.5 accepted_numerical_work=17.5 "
+               "modeled_energy_work_available=false modeled_energy_numerical_work=0 "
+               "accepted_modeled_energy_numerical_work=18.5 modeled_energy_classification=numerical_maintenance_change "
+               "legacy_account_scope=maintenance_surface_wall_volume_potential "
+               "modeled_account_scope=kinetic_gravitational_surface_young_wall "
+               "complete_time_discrete_energy_identity=false",
+        head + row_keys +
+            "interface_marker=501 before_snapshot_revision=1001 after_snapshot_revision=2001 "
+            "before_mesh_topology_revision=1002 after_mesh_topology_revision=2002 before_cut_topology_revision=1003 "
+            "after_cut_topology_revision=2003 before_liquid_volume=100.25 after_liquid_volume=200.25 "
+            "before_liquid_gas_area=101.25 after_liquid_gas_area=201.25 before_wetted_wall_area=102.25 "
+            "after_wetted_wall_area=202.25 before_contact_measure=103.25 after_contact_measure=203.25 "
+            "before_surface_energy=104.25 after_surface_energy=204.25 before_young_wall_energy=105.25 "
+            "after_young_wall_energy=205.25 before_volume_constraint_potential=106.25 "
+            "after_volume_constraint_potential=206.25 before_total_potential=107.25 after_total_potential=207.25 "
+            "before_kinetic_energy=108.25 after_kinetic_energy=208.25 before_gravitational_energy=109.25 "
+            "after_gravitational_energy=209.25 before_gravitational_potential_power=110.25 "
+            "after_gravitational_potential_power=210.25 before_modeled_stored_energy=115.25 "
+            "after_modeled_stored_energy=215.25 before_surface_wall_potential_power=111.25 "
+            "after_surface_wall_potential_power=211.25 before_volume_constraint_potential_power=112.25 "
+            "after_volume_constraint_potential_power=212.25 before_bulk_viscous_dissipation_rate=113.25 "
+            "after_bulk_viscous_dissipation_rate=213.25 before_external_pressure_power=114.25 "
+            "after_external_pressure_power=214.25",
+        head + row_keys +
+            "interface_marker=502 before_snapshot_revision=3001 after_snapshot_revision=4001 "
+            "before_mesh_topology_revision=3002 after_mesh_topology_revision=4002 before_cut_topology_revision=3003 "
+            "after_cut_topology_revision=4003 before_liquid_volume=300.25 after_liquid_volume=400.25 "
+            "before_liquid_gas_area=301.25 after_liquid_gas_area=401.25 before_wetted_wall_area=302.25 "
+            "after_wetted_wall_area=402.25 before_contact_measure=303.25 after_contact_measure=403.25 "
+            "before_surface_energy=304.25 after_surface_energy=404.25 before_young_wall_energy=305.25 "
+            "after_young_wall_energy=405.25 before_volume_constraint_potential=306.25 "
+            "after_volume_constraint_potential=406.25 before_total_potential=307.25 after_total_potential=407.25 "
+            "before_bulk_viscous_dissipation_rate=313.25 after_bulk_viscous_dissipation_rate=413.25",
+    };
+    EXPECT_EQ(record.lines(), expected_row);
+    EXPECT_TRUE(record.isRootOnly());
+    ASSERT_EQ(record.children().size(), 2u);
+    for (const auto& child : record.children()) {
+        EXPECT_TRUE(child.isRootOnly());
+    }
+
+    const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+        ledger::logLevelSetMaintenanceWorkAttempts(
+            std::span<const ledger::LevelSetMaintenanceWorkAttempt>(&attempt, 1u));
+        ledger::logLevelSetMaintenanceAcceptedStepEnergyAccount(account);
+    });
+    if (!svmp::FE::rank_log::oopShouldLog()) {
+        EXPECT_TRUE(lines.empty());
+        return;
+    }
+    const std::vector<std::string> expected{
+        "[INFO] LevelSetMaintenanceWorkLedger: work attempt diagnostic=level_set_maintenance_work_attempt "
+            "transaction_id=7301 status=trial step=7302 attempt=7303 time=0.375 dt=0.1875 "
+            "declared_stage=accepted_endpoint_post_step extension_map_revision=7304 row_count=7305 "
+            "numerical_work=19.5 accepted_numerical_work=20.5 modeled_energy_work_available=true "
+            "modeled_energy_numerical_work=21.5 accepted_modeled_energy_numerical_work=0 "
+            "accepted_account_publication=zero_for_rejection "
+            "physical_transport_excluded_from_numerical_maintenance=true transport_row_count=11 "
+            "transport_modeled_energy_available=true transport_modeled_energy_change=30.5 "
+            "accepted_transport_modeled_energy_change=31.5 limiting_row_count=12 "
+            "limiting_modeled_energy_available=true limiting_modeled_energy_change=32.5 "
+            "accepted_limiting_modeled_energy_change=0 reinitialization_row_count=13 "
+            "reinitialization_modeled_energy_available=false reinitialization_modeled_energy_change=0 "
+            "accepted_reinitialization_modeled_energy_change=33.5 geometry_reconciliation_row_count=14 "
+            "geometry_reconciliation_modeled_energy_available=false geometry_reconciliation_modeled_energy_change=0 "
+            "accepted_geometry_reconciliation_modeled_energy_change=0 global_correction_row_count=15 "
+            "global_correction_modeled_energy_available=true global_correction_modeled_energy_change=34.5 "
+            "accepted_global_correction_modeled_energy_change=35.5 numerical_maintenance_total_row_count=16 "
+            "numerical_maintenance_total_modeled_energy_available=true "
+            "numerical_maintenance_total_modeled_energy_change=36.5 "
+            "accepted_numerical_maintenance_total_modeled_energy_change=37.5 "
+            "complete_time_discrete_energy_identity=false",
+        "[INFO] LevelSetMaintenanceWorkLedger: accepted-step energy account "
+            "diagnostic=level_set_maintenance_accepted_step_energy step=7401 attempt=7402 time=0.625 dt=0.3125 "
+            "transaction_count=7403 row_count=7404 physical_transport_excluded_from_numerical_maintenance=true "
+            "transport_row_count=21 transport_modeled_energy_available=true "
+            "accepted_transport_modeled_energy_change=41.5 limiting_row_count=22 "
+            "limiting_modeled_energy_available=false accepted_limiting_modeled_energy_change=0 "
+            "reinitialization_row_count=23 reinitialization_modeled_energy_available=true "
+            "accepted_reinitialization_modeled_energy_change=43.5 geometry_reconciliation_row_count=24 "
+            "geometry_reconciliation_modeled_energy_available=false "
+            "accepted_geometry_reconciliation_modeled_energy_change=0 global_correction_row_count=25 "
+            "global_correction_modeled_energy_available=true accepted_global_correction_modeled_energy_change=45.5 "
+            "numerical_maintenance_total_row_count=26 numerical_maintenance_total_modeled_energy_available=true "
+            "accepted_numerical_maintenance_total_modeled_energy_change=47.5 maintenance_start_available=true "
+            "maintenance_start_algebraic_state_revision=7501 maintenance_start_snapshot_set_revision=7502 "
+            "maintenance_start_mesh_topology_set_revision=7503 maintenance_start_cut_topology_set_revision=7504 "
+            "maintenance_start_extension_map_revision=0 maintenance_start_modeled_energy_available=true "
+            "maintenance_start_gravitational_potential_power_available=true "
+            "maintenance_start_surface_wall_potential_power_available=false "
+            "maintenance_start_bulk_viscous_dissipation_available=true "
+            "maintenance_start_external_pressure_power_available=false maintenance_start_kinetic_energy=50.75 "
+            "maintenance_start_gravitational_energy=0 maintenance_start_gravitational_potential_power=52.75 "
+            "maintenance_start_liquid_gas_surface_energy=53.75 maintenance_start_solid_liquid_wall_energy=54.75 "
+            "maintenance_start_surface_wall_potential_power=0 "
+            "maintenance_start_volume_constraint_potential_power=56.75 "
+            "maintenance_start_bulk_viscous_dissipation_rate=57.75 maintenance_start_external_pressure_power=0 "
+            "maintenance_start_modeled_stored_energy=59.75 post_transport_available=true "
+            "post_transport_algebraic_state_revision=7601 post_transport_snapshot_set_revision=7602 "
+            "post_transport_mesh_topology_set_revision=7603 post_transport_cut_topology_set_revision=7604 "
+            "post_transport_extension_map_revision=7605 post_transport_modeled_energy_available=true "
+            "post_transport_gravitational_potential_power_available=false "
+            "post_transport_surface_wall_potential_power_available=true "
+            "post_transport_bulk_viscous_dissipation_available=false "
+            "post_transport_external_pressure_power_available=false post_transport_kinetic_energy=60.75 "
+            "post_transport_gravitational_energy=61.75 post_transport_gravitational_potential_power=0 "
+            "post_transport_liquid_gas_surface_energy=63.75 post_transport_solid_liquid_wall_energy=64.75 "
+            "post_transport_surface_wall_potential_power=65.75 post_transport_volume_constraint_potential_power=0 "
+            "post_transport_bulk_viscous_dissipation_rate=0 post_transport_external_pressure_power=0 "
+            "post_transport_modeled_stored_energy=69.75 maintenance_end_available=true "
+            "maintenance_end_algebraic_state_revision=7701 maintenance_end_snapshot_set_revision=7702 "
+            "maintenance_end_mesh_topology_set_revision=7703 maintenance_end_cut_topology_set_revision=7704 "
+            "maintenance_end_extension_map_revision=7705 maintenance_end_modeled_energy_available=false "
+            "maintenance_end_gravitational_potential_power_available=true "
+            "maintenance_end_surface_wall_potential_power_available=true "
+            "maintenance_end_bulk_viscous_dissipation_available=false "
+            "maintenance_end_external_pressure_power_available=true maintenance_end_kinetic_energy=70.75 "
+            "maintenance_end_gravitational_energy=0 maintenance_end_gravitational_potential_power=72.75 "
+            "maintenance_end_liquid_gas_surface_energy=73.75 maintenance_end_solid_liquid_wall_energy=74.75 "
+            "maintenance_end_surface_wall_potential_power=75.75 "
+            "maintenance_end_volume_constraint_potential_power=76.75 "
+            "maintenance_end_bulk_viscous_dissipation_rate=0 maintenance_end_external_pressure_power=78.75 "
+            "maintenance_end_modeled_stored_energy=0 physical_transport_endpoint_residual_available=false "
+            "physical_transport_endpoint_residual=0 numerical_maintenance_endpoint_residual_available=true "
+            "numerical_maintenance_endpoint_residual=81.5 complete_time_discrete_energy_identity=false",
+        kConsoleLineAfterPrecisionChange,
+    };
+    EXPECT_EQ(lines, expected);
+}
