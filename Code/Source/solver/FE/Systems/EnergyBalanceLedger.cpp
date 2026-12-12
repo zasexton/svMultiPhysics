@@ -7,6 +7,8 @@
 
 #include "Systems/EnergyBalanceLedger.h"
 
+#include "Systems/SummationRounding.h"
+
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -121,16 +123,10 @@ void validateAttemptEnvelope(const std::string& subject,
          *metadata.physical_endpoint_extension_map_revision != 0u) &&
         (!metadata.extension_map_revision_after.has_value() ||
          *metadata.extension_map_revision_after != 0u);
-    const double time_span = metadata.time_after - metadata.time_before;
-    const double time_scale = std::max({1.0,
-                                        std::abs(metadata.time_before),
-                                        std::abs(metadata.time_after),
-                                        std::abs(metadata.dt)});
-    const double time_tolerance = 64.0 * std::numeric_limits<double>::epsilon() * time_scale;
     if (metadata.transaction_id == 0u || metadata.step == 0u || metadata.attempt == 0u ||
         !finite(metadata.time_before) || !finite(metadata.time_after) || !finite(metadata.dt) ||
         metadata.dt <= 0.0 || metadata.time_after <= metadata.time_before ||
-        std::abs(time_span - metadata.dt) > time_tolerance ||
+        !differenceIdentityHolds(metadata.dt, metadata.time_after, metadata.time_before, 64.0) ||
         metadata.algebraic_state_revision_before == 0u ||
         metadata.snapshot_set_revision_before == 0u ||
         metadata.mesh_topology_set_revision_before == 0u ||
