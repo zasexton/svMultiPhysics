@@ -936,6 +936,51 @@ void validateTwoFluidAcceptedStageSolveTelemetry(
         "FESystem::bindPendingTwoFluidAcceptedStageNumerics: linear solve evidence is invalid, unjustifiably unattempted, unconverged, or numerically broken down");
 }
 
+/// The agreed word preflight of a stage.
+constexpr AgreedRecordWordsTexts kStageWordsTexts{
+    .phase = "FESystem::stageTwoFluidAcceptedStageDiagnostics/preflight",
+    .remote_failure =
+        "FESystem::stageTwoFluidAcceptedStageDiagnostics: another active "
+        "communicator rank rejected the stage",
+    .remote_kind = RemoteRankFailure::Kind::InvalidArgument,
+    .opaque_words =
+        "FESystem::stageTwoFluidAcceptedStageDiagnostics: distributed "
+        "declarations may not contain opaque callbacks",
+    .word_count =
+        "FESystem::stageTwoFluidAcceptedStageDiagnostics: consensus "
+        "token sequence exceeds the MPI count range",
+    .consensus = wordConsensusTexts(
+        "FESystem::stageTwoFluidAcceptedStageDiagnostics/consensus"),
+};
+
+/// The agreed word preflight of a momentum-reconciliation binding.
+constexpr AgreedRecordWordsTexts kReconciliationWordsTexts{
+    .phase = "FESystem::bindPendingTwoFluidMomentumReconciliations/preflight",
+    .remote_failure =
+        "FESystem::bindPendingTwoFluidMomentumReconciliations: another active communicator rank rejected the binding",
+    .remote_kind = RemoteRankFailure::Kind::InvalidArgument,
+    .opaque_words =
+        "FESystem::bindPendingTwoFluidMomentumReconciliations: distributed bindings may not contain opaque callbacks",
+    .word_count =
+        "FESystem::bindPendingTwoFluidMomentumReconciliations: consensus token sequence exceeds the MPI count range",
+    .consensus = wordConsensusTexts(
+        "FESystem::bindPendingTwoFluidMomentumReconciliations/consensus"),
+};
+
+/// The agreed word preflight of a numerical-evidence binding.
+constexpr AgreedRecordWordsTexts kNumericsWordsTexts{
+    .phase = "FESystem::bindPendingTwoFluidAcceptedStageNumerics/preflight",
+    .remote_failure =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: another active communicator rank rejected the numerical-evidence binding",
+    .remote_kind = RemoteRankFailure::Kind::InvalidArgument,
+    .opaque_words =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: distributed bindings may not contain opaque callbacks",
+    .word_count =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: consensus token sequence exceeds the MPI count range",
+    .consensus = wordConsensusTexts(
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics/consensus"),
+};
+
 } // namespace
 
 TwoFluidStageRecords::TwoFluidStageRecords(FESystem& system)
@@ -1094,13 +1139,10 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
     std::span<const AcceptedTwoFluidStageDiagnosticState> states)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    MeshBoundaryConsensusTokens local_tokens;
-    MeshBoundaryConsensusTokens minimum_tokens;
-    MeshBoundaryConsensusTokens maximum_tokens;
-    std::exception_ptr local_exception;
-    std::vector<TwoFluidAcceptedStageDiagnosticHistoryRecord> staged;
-
-    try {
+    // The two-fluid words hold no value without cross-rank identity, so the
+    // opaque flag of the agreed word preflight stays clear.
+    const auto stage_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+                                 bool& /*contains_opaque_callable*/) {
         std::sort(
             metadata.derivative_fields.begin(),
             metadata.derivative_fields.end());
@@ -1563,42 +1605,17 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                 local_tokens, state.geometry_revision);
             appendTwoFluidDiagnosticState(local_tokens, state.diagnostics);
         }
-        FE_THROW_IF(
-            local_tokens.size() >
-                static_cast<std::size_t>(std::numeric_limits<int>::max()),
-            InvalidArgumentException,
-            "FESystem::stageTwoFluidAcceptedStageDiagnostics: consensus "
-            "token sequence exceeds the MPI count range");
-        minimum_tokens = local_tokens;
-        maximum_tokens = local_tokens;
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::stageTwoFluidAcceptedStageDiagnostics/preflight")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::stageTwoFluidAcceptedStageDiagnostics: another active "
-            "communicator rank rejected the stage");
-    }
-    requireMeshBoundaryTokenConsensus(
-        collective,
-        local_tokens,
-        minimum_tokens,
-        maximum_tokens,
-        "FESystem::stageTwoFluidAcceptedStageDiagnostics/consensus");
+    };
+    requireAgreedRecordWords(collective, kStageWordsTexts, stage_words);
     if (two_fluid_accepted_stage_declarations_.empty()) {
         return;
     }
 
-    local_exception = nullptr;
-    records_.beginTransaction();
-    try {
+    // Stage one record per declaration, reserving the accepted-history room
+    // for the group while the candidate can still be discarded, so that its
+    // publication never allocates.
+    const auto staged_group = [&] {
+        std::vector<TwoFluidAcceptedStageDiagnosticHistoryRecord> staged;
         staged.reserve(states.size());
         for (std::size_t index = 0u; index < states.size(); ++index) {
             staged.push_back(TwoFluidAcceptedStageDiagnosticHistoryRecord{
@@ -1608,27 +1625,16 @@ void TwoFluidStageRecords::stageTwoFluidAcceptedStageDiagnostics(
                 .state = states[index],
             });
         }
-        two_fluid_accepted_stage_diagnostic_history_.reserve(
-            two_fluid_accepted_stage_diagnostic_history_.size() +
-            staged.size());
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::stageTwoFluidAcceptedStageDiagnostics/reserve")) {
-        records_.endTransaction();
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::stageTwoFluidAcceptedStageDiagnostics: another active "
-            "communicator rank could not stage the complete group");
-    }
-    pending_two_fluid_accepted_stage_diagnostics_ = std::move(staged);
-    records_.freezeDeclarations();
-    records_.endTransaction();
+        return staged;
+    };
+    records_.stagePendingCollectively(
+        collective,
+        staged_group,
+        "FESystem::stageTwoFluidAcceptedStageDiagnostics/reserve",
+        "FESystem::stageTwoFluidAcceptedStageDiagnostics: another active "
+        "communicator rank could not stage the complete group",
+        "FESystem::stageTwoFluidAcceptedStageDiagnostics: accepted history "
+        "size would overflow");
 }
 
 void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
@@ -1636,14 +1642,12 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
         reconciliations)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    MeshBoundaryConsensusTokens local_tokens;
-    MeshBoundaryConsensusTokens minimum_tokens;
-    MeshBoundaryConsensusTokens maximum_tokens;
-    std::exception_ptr local_exception;
     std::vector<IncompressibleTwoFluidMomentumReconciliation>
         staged;
 
-    try {
+    // The reconciliation words hold no value without cross-rank identity.
+    const auto binding_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+                                   bool& /*contains_opaque_callable*/) {
         const auto required_count = static_cast<std::size_t>(std::count_if(
             two_fluid_accepted_stage_declarations_.begin(),
             two_fluid_accepted_stage_declarations_.end(),
@@ -1726,33 +1730,8 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
             appendTwoFluidMomentumReconciliation(
                 local_tokens, reconciliation);
         }
-        FE_THROW_IF(
-            local_tokens.size() >
-                static_cast<std::size_t>(std::numeric_limits<int>::max()),
-            InvalidArgumentException,
-            "FESystem::bindPendingTwoFluidMomentumReconciliations: consensus token sequence exceeds the MPI count range");
-        minimum_tokens = local_tokens;
-        maximum_tokens = local_tokens;
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::bindPendingTwoFluidMomentumReconciliations/preflight")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::bindPendingTwoFluidMomentumReconciliations: another active communicator rank rejected the binding");
-    }
-    requireMeshBoundaryTokenConsensus(
-        collective,
-        local_tokens,
-        minimum_tokens,
-        maximum_tokens,
-        "FESystem::bindPendingTwoFluidMomentumReconciliations/consensus");
+    };
+    requireAgreedRecordWords(collective, kReconciliationWordsTexts, binding_words);
 
     static_assert(std::is_nothrow_move_constructible_v<
                   IncompressibleTwoFluidMomentumReconciliation>);
@@ -1772,14 +1751,12 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
         aggregation_reports)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    MeshBoundaryConsensusTokens local_tokens;
-    MeshBoundaryConsensusTokens minimum_tokens;
-    MeshBoundaryConsensusTokens maximum_tokens;
-    std::exception_ptr local_exception;
     std::vector<std::pair<std::size_t, TwoFluidAcceptedStageNumerics>>
         staged;
 
-    try {
+    // The numerical-evidence words hold no value without cross-rank identity.
+    const auto binding_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+                                   bool& /*contains_opaque_callable*/) {
         const auto required_count = static_cast<std::size_t>(std::count_if(
             two_fluid_accepted_stage_declarations_.begin(),
             two_fluid_accepted_stage_declarations_.end(),
@@ -1918,33 +1895,8 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
                 local_tokens, static_cast<std::uint64_t>(record_index));
             appendTwoFluidAcceptedStageNumerics(local_tokens, numerics);
         }
-        FE_THROW_IF(
-            local_tokens.size() >
-                static_cast<std::size_t>(std::numeric_limits<int>::max()),
-            InvalidArgumentException,
-            "FESystem::bindPendingTwoFluidAcceptedStageNumerics: consensus token sequence exceeds the MPI count range");
-        minimum_tokens = local_tokens;
-        maximum_tokens = local_tokens;
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::bindPendingTwoFluidAcceptedStageNumerics/preflight")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::bindPendingTwoFluidAcceptedStageNumerics: another active communicator rank rejected the numerical-evidence binding");
-    }
-    requireMeshBoundaryTokenConsensus(
-        collective,
-        local_tokens,
-        minimum_tokens,
-        maximum_tokens,
-        "FESystem::bindPendingTwoFluidAcceptedStageNumerics/consensus");
+    };
+    requireAgreedRecordWords(collective, kNumericsWordsTexts, binding_words);
 
     static_assert(std::is_nothrow_move_constructible_v<
                   TwoFluidAcceptedStageNumerics>);
