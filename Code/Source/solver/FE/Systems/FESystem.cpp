@@ -1282,8 +1282,6 @@ using record_support::appendMeshBoundaryIntegral;
 using record_support::appendMeshBoundaryString;
 using record_support::appendOperatorStageMeasurementMetadata;
 using record_support::captureOperatorStageGeometry;
-using record_support::coordinateMeshBoundaryLocalFailure;
-using record_support::requireMeshBoundaryTokenConsensus;
 using record_support::countOperatorBoundBoundaryDescriptors;
 using record_support::appendMeshNormalDeclaration;
 
@@ -9888,71 +9886,10 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
         mesh_normal_boundary_constraint_history_.size();
     const auto tangential_history_size =
         mesh_tangential_boundary_policy_history_.size();
+    const auto collective = activeCollectiveCommunicator(*this);
 
-#if FE_HAS_MPI
-    MPI_Comm communicator = MPI_COMM_NULL;
-#endif
-    int communicator_size = 1;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        communicator = activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            MPI_Comm_size(communicator, &communicator_size);
-        }
-    }
-#endif
-
-    const auto coordinate_failure = [&](bool local_failed,
-                                        const char* phase) {
-        bool any_failed = local_failed;
-#if FE_HAS_MPI
-        if (communicator_size > 1) {
-            const int local_value = local_failed ? 1 : 0;
-            int global_value = local_value;
-            const auto sequence = debug::nextMpiCollectiveTraceSeq();
-            debug::traceMpiCollective(
-                "before",
-                sequence,
-                phase,
-                1,
-                MPI_INT,
-                MPI_MAX,
-                communicator);
-            MPI_Allreduce(
-                &local_value,
-                &global_value,
-                1,
-                MPI_INT,
-                MPI_MAX,
-                communicator);
-            debug::traceMpiCollective(
-                "after",
-                sequence,
-                phase,
-                1,
-                MPI_INT,
-                MPI_MAX,
-                communicator);
-            any_failed = global_value != 0;
-        }
-#else
-        static_cast<void>(phase);
-#endif
-        return any_failed;
-    };
-
-    MeshBoundaryConsensusTokens local_tokens;
-    MeshBoundaryConsensusTokens minimum_tokens;
-    MeshBoundaryConsensusTokens maximum_tokens;
-    bool contains_opaque_callable = false;
-    std::exception_ptr local_exception;
-    try {
+    const auto provenance_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+                                      bool& contains_opaque_callable) {
         FE_THROW_IF(
             !is_setup_ || !dof_handler_.isFinalized(),
             InvalidArgumentException,
@@ -10008,15 +9945,11 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
         if (normal_history_size != 0u) {
             const auto declaration_count =
                 mesh_normal_boundary_constraints_.size();
-            FE_THROW_IF(
-                declaration_count == 0u ||
-                    normal_history_size < declaration_count ||
-                    normal_history_size % declaration_count != 0u,
-                InvalidArgumentException,
+            const auto group_begin = latestAcceptedGroupBegin(
+                normal_history_size,
+                declaration_count,
                 "FESystem::recordAcceptedMeshBoundaryProvenance: existing "
                 "normal history has an incomplete group");
-            const auto group_begin =
-                normal_history_size - declaration_count;
             for (std::size_t index = 0u; index < declaration_count;
                  ++index) {
                 const auto& record =
@@ -10044,15 +9977,11 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
         if (tangential_history_size != 0u) {
             const auto declaration_count =
                 mesh_tangential_boundary_policies_.size();
-            FE_THROW_IF(
-                declaration_count == 0u ||
-                    tangential_history_size < declaration_count ||
-                    tangential_history_size % declaration_count != 0u,
-                InvalidArgumentException,
+            const auto group_begin = latestAcceptedGroupBegin(
+                tangential_history_size,
+                declaration_count,
                 "FESystem::recordAcceptedMeshBoundaryProvenance: existing "
                 "tangential history has an incomplete group");
-            const auto group_begin =
-                tangential_history_size - declaration_count;
             for (std::size_t index = 0u; index < declaration_count;
                  ++index) {
                 const auto& record =
@@ -10083,214 +10012,101 @@ void FESystem::recordAcceptedMeshBoundaryProvenance(
                     local_tokens, record.consumer_source);
             }
         }
-        FE_THROW_IF(
-            communicator_size > 1 && contains_opaque_callable,
-            InvalidArgumentException,
-            "FESystem::recordAcceptedMeshBoundaryProvenance: distributed "
-            "normal targets may not contain opaque callbacks without a "
-            "stable cross-rank identity contract");
-        FE_THROW_IF(
-            local_tokens.size() >
-                static_cast<std::size_t>(
-                    std::numeric_limits<int>::max()),
-            InvalidArgumentException,
-            "FESystem::recordAcceptedMeshBoundaryProvenance: consensus "
-            "token sequence exceeds the MPI count range");
-        minimum_tokens = local_tokens;
-        maximum_tokens = local_tokens;
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-
-    if (coordinate_failure(
-            local_exception != nullptr,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/preflight")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw std::runtime_error(
+    };
+    constexpr AgreedRecordWordsTexts provenance_texts{
+        .phase = "FESystem::recordAcceptedMeshBoundaryProvenance/preflight",
+        .remote_failure =
             "FESystem::recordAcceptedMeshBoundaryProvenance: another "
             "active FE communicator rank rejected the provenance "
-            "preflight");
-    }
-
-#if FE_HAS_MPI
-    if (communicator_size > 1) {
-        const std::uint64_t local_token_count =
-            static_cast<std::uint64_t>(local_tokens.size());
-        std::uint64_t minimum_token_count = local_token_count;
-        std::uint64_t maximum_token_count = local_token_count;
-        auto sequence = debug::nextMpiCollectiveTraceSeq();
-        debug::traceMpiCollective(
-            "before",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_count_min",
-            1,
-            MPI_UINT64_T,
-            MPI_MIN,
-            communicator);
-        MPI_Allreduce(
-            &local_token_count,
-            &minimum_token_count,
-            1,
-            MPI_UINT64_T,
-            MPI_MIN,
-            communicator);
-        debug::traceMpiCollective(
-            "after",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_count_min",
-            1,
-            MPI_UINT64_T,
-            MPI_MIN,
-            communicator);
-        sequence = debug::nextMpiCollectiveTraceSeq();
-        debug::traceMpiCollective(
-            "before",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_count_max",
-            1,
-            MPI_UINT64_T,
-            MPI_MAX,
-            communicator);
-        MPI_Allreduce(
-            &local_token_count,
-            &maximum_token_count,
-            1,
-            MPI_UINT64_T,
-            MPI_MAX,
-            communicator);
-        debug::traceMpiCollective(
-            "after",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_count_max",
-            1,
-            MPI_UINT64_T,
-            MPI_MAX,
-            communicator);
-        FE_THROW_IF(
-            minimum_token_count != maximum_token_count,
-            InvalidArgumentException,
-            "FESystem::recordAcceptedMeshBoundaryProvenance: declaration "
-            "or accepted-state metadata shape differs across ranks");
-
-        const int token_count =
-            static_cast<int>(local_tokens.size());
-        sequence = debug::nextMpiCollectiveTraceSeq();
-        debug::traceMpiCollective(
-            "before",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_min",
-            token_count,
-            MPI_UINT64_T,
-            MPI_MIN,
-            communicator);
-        MPI_Allreduce(
-            local_tokens.data(),
-            minimum_tokens.data(),
-            token_count,
-            MPI_UINT64_T,
-            MPI_MIN,
-            communicator);
-        debug::traceMpiCollective(
-            "after",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_min",
-            token_count,
-            MPI_UINT64_T,
-            MPI_MIN,
-            communicator);
-        sequence = debug::nextMpiCollectiveTraceSeq();
-        debug::traceMpiCollective(
-            "before",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_max",
-            token_count,
-            MPI_UINT64_T,
-            MPI_MAX,
-            communicator);
-        MPI_Allreduce(
-            local_tokens.data(),
-            maximum_tokens.data(),
-            token_count,
-            MPI_UINT64_T,
-            MPI_MAX,
-            communicator);
-        debug::traceMpiCollective(
-            "after",
-            sequence,
-            "FESystem::recordAcceptedMeshBoundaryProvenance/token_max",
-            token_count,
-            MPI_UINT64_T,
-            MPI_MAX,
-            communicator);
-        FE_THROW_IF(
-            minimum_tokens != maximum_tokens,
-            InvalidArgumentException,
-            "FESystem::recordAcceptedMeshBoundaryProvenance: symbolic "
-            "declarations, consumer bindings, accepted metadata, or "
-            "history shape differ across ranks");
-    }
-#endif
+            "preflight",
+        .remote_kind = RemoteRankFailure::Kind::Runtime,
+        .opaque_words =
+            "FESystem::recordAcceptedMeshBoundaryProvenance: distributed "
+            "normal targets may not contain opaque callbacks without a "
+            "stable cross-rank identity contract",
+        .word_count =
+            "FESystem::recordAcceptedMeshBoundaryProvenance: consensus "
+            "token sequence exceeds the MPI count range",
+        .consensus = {
+            .count_minimum_phase =
+                "FESystem::recordAcceptedMeshBoundaryProvenance/token_count_min",
+            .count_maximum_phase =
+                "FESystem::recordAcceptedMeshBoundaryProvenance/token_count_max",
+            .minimum_phase =
+                "FESystem::recordAcceptedMeshBoundaryProvenance/token_min",
+            .maximum_phase =
+                "FESystem::recordAcceptedMeshBoundaryProvenance/token_max",
+            .count_differs =
+                "FESystem::recordAcceptedMeshBoundaryProvenance: declaration "
+                "or accepted-state metadata shape differs across ranks",
+            .words_differ =
+                "FESystem::recordAcceptedMeshBoundaryProvenance: symbolic "
+                "declarations, consumer bindings, accepted metadata, or "
+                "history shape differ across ranks",
+        },
+    };
+    requireAgreedRecordWords(collective, provenance_texts, provenance_words);
 
     if (mesh_normal_boundary_constraints_.empty() &&
         mesh_tangential_boundary_policies_.empty()) {
         return;
     }
 
-    local_exception = nullptr;
-    mesh_boundary_history_collective_call_active_ = true;
-    mesh_boundary_history_defer_logging_ = true;
-    try {
-        recordAcceptedMeshNormalBoundaryConstraints(
-            accepted_step,
-            accepted_time,
-            dt,
-            state_revision);
-        recordAcceptedMeshTangentialBoundaryPolicies(
-            accepted_step,
-            accepted_time,
-            dt,
-            state_revision);
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    mesh_boundary_history_defer_logging_ = false;
-    mesh_boundary_history_collective_call_active_ = false;
-
-    const bool any_failed = coordinate_failure(
-        local_exception != nullptr,
-        "FESystem::recordAcceptedMeshBoundaryProvenance/commit");
-    if (!any_failed) {
-        mesh_boundary_history_transaction_active_ = true;
-        if (mesh_normal_boundary_constraint_history_.size() >
-            normal_history_size) {
-            emitAcceptedMeshNormalBoundaryConstraintHistory(
-                normal_history_size);
+    const auto commit_work = [&] {
+        std::exception_ptr local_exception;
+        mesh_boundary_history_collective_call_active_ = true;
+        mesh_boundary_history_defer_logging_ = true;
+        try {
+            recordAcceptedMeshNormalBoundaryConstraints(
+                accepted_step,
+                accepted_time,
+                dt,
+                state_revision);
+            recordAcceptedMeshTangentialBoundaryPolicies(
+                accepted_step,
+                accepted_time,
+                dt,
+                state_revision);
+        } catch (...) {
+            local_exception = std::current_exception();
         }
-        if (mesh_tangential_boundary_policy_history_.size() >
-            tangential_history_size) {
-            emitAcceptedMeshTangentialBoundaryPolicyHistory(
-                tangential_history_size);
+        mesh_boundary_history_defer_logging_ = false;
+        mesh_boundary_history_collective_call_active_ = false;
+        if (local_exception != nullptr) {
+            std::rethrow_exception(local_exception);
         }
-        return;
-    }
-    mesh_normal_boundary_constraint_history_.resize(
-        normal_history_size);
-    mesh_tangential_boundary_policy_history_.resize(
-        tangential_history_size);
-    try {
-        logRecord(LogRecord("MeshBoundaryKinematics", "accepted mesh-boundary provenance not published")
-                      .diagnostic("mesh_boundary_history_transaction_rollback"));
-    } catch (...) {
-        // Preserve the coordinated validation failure if diagnostics fail.
-    }
-    if (local_exception != nullptr) {
-        std::rethrow_exception(local_exception);
-    }
-    throw std::runtime_error(
+    };
+    const auto rollback = [&] {
+        mesh_normal_boundary_constraint_history_.resize(
+            normal_history_size);
+        mesh_tangential_boundary_policy_history_.resize(
+            tangential_history_size);
+        try {
+            logRecord(LogRecord("MeshBoundaryKinematics", "accepted mesh-boundary provenance not published")
+                          .diagnostic("mesh_boundary_history_transaction_rollback"));
+        } catch (...) {
+            // Preserve the coordinated validation failure if diagnostics fail.
+        }
+    };
+    runCollectiveRecordPhase(
+        collective,
+        "FESystem::recordAcceptedMeshBoundaryProvenance/commit",
         "FESystem::recordAcceptedMeshBoundaryProvenance: another active FE "
-        "communicator rank rejected accepted mesh-boundary provenance");
+        "communicator rank rejected accepted mesh-boundary provenance",
+        RemoteRankFailure::Kind::Runtime,
+        commit_work,
+        rollback);
+    mesh_boundary_history_transaction_active_ = true;
+    if (mesh_normal_boundary_constraint_history_.size() >
+        normal_history_size) {
+        emitAcceptedMeshNormalBoundaryConstraintHistory(
+            normal_history_size);
+    }
+    if (mesh_tangential_boundary_policy_history_.size() >
+        tangential_history_size) {
+        emitAcceptedMeshTangentialBoundaryPolicyHistory(
+            tangential_history_size);
+    }
 }
 
 assembly::MeshMotionFieldAccess FESystem::meshMotionFieldAccess() const noexcept
