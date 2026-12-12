@@ -1214,6 +1214,7 @@ set(FE_SYSTEMS_SOURCES
     Systems/CutIntegrationInvalidation.cpp
     Systems/ContactPenaltyKernel.cpp
     Systems/FEAdaptivityTransfer.cpp
+    Systems/AcceptedStageRecords.cpp
     Systems/EnergyBalanceLedger.cpp
     Systems/ExactAccumulator.cpp
     Systems/FunctionalForms.cpp

@@ -30,6 +30,12 @@
  * Collective helpers coordinate a local failure across the system's active
  * communicator (record_support in MeshBoundaryRecordSupport.h).  Collective
  * functions must be called on every rank in the same order.
+ *
+ * The accepted history is whole groups, one record per declaration.  The
+ * local decision on a new group (acceptedGroupCount,
+ * latestAcceptedGroupBegin, requireAcceptedGroupOrder,
+ * requireIdenticalReplay) is shared by every family, whether it records
+ * locally or commits collectively.
  */
 
 #include "Core/FEException.h"
@@ -38,7 +44,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
@@ -47,6 +55,92 @@
 namespace svmp {
 namespace FE {
 namespace systems {
+
+// ---- The accepted step of a group ----
+
+/**
+ * @brief The accepted step a group is committed under: the time loop's
+ *        accepted step index, end time and step length.
+ *
+ * Not a time level: no stage, no fraction, no capability (the level is
+ * OperatorStageMeasurementMetadata).  Two stamps are equal when the three
+ * members are; a NaN member never compares equal.
+ */
+struct AcceptedGroupStamp {
+    std::uint64_t step{0};
+    Real time{0.0};
+    Real dt{0.0};
+
+    friend bool operator==(const AcceptedGroupStamp&,
+                           const AcceptedGroupStamp&) = default;
+};
+
+/// The stamp a level was staged for: its prospective accepted step, its
+/// step end time and its step length (the stamp of every family whose
+/// records carry their issued level).
+[[nodiscard]] inline AcceptedGroupStamp acceptedGroupStamp(
+    const OperatorStageMeasurementMetadata& level) noexcept
+{
+    return AcceptedGroupStamp{.step = level.prospective_accepted_step,
+                              .time = level.step_end_time,
+                              .dt = level.dt};
+}
+
+// ---- The local decision on an accepted group ----
+
+/// The number of whole groups of @p declaration_count records in a history
+/// of @p history_size records; nothing when the declaration count is zero
+/// or the history is not whole groups.
+[[nodiscard]] constexpr std::optional<std::size_t> acceptedGroupCount(
+    std::size_t history_size,
+    std::size_t declaration_count) noexcept
+{
+    if (declaration_count == 0u || history_size % declaration_count != 0u) {
+        return std::nullopt;
+    }
+    return history_size / declaration_count;
+}
+
+/// The history index of the latest group.  Throws InvalidArgumentException
+/// with @p incomplete_history unless the history holds at least one whole
+/// group (acceptedGroupCount is one or more).
+[[nodiscard]] std::size_t latestAcceptedGroupBegin(
+    std::size_t history_size,
+    std::size_t declaration_count,
+    const char* incomplete_history);
+
+/// Refuses an accepted step below the latest group's (InvalidArgumentException
+/// with @p step_order), then an accepted time below the latest group's
+/// (@p time_order), for a new step and a replay alike.  Returns true when
+/// the accepted step is the latest group's step (a replay).  Families with
+/// one text pass it twice.
+[[nodiscard]] bool requireAcceptedGroupOrder(
+    const AcceptedGroupStamp& latest,
+    const AcceptedGroupStamp& accepted,
+    const char* step_order,
+    const char* time_order);
+
+/**
+ * @brief The replay rule of every family: a replayed step must repeat the
+ *        latest group row by row.
+ *
+ * Evaluates @p same_row(row) for every row below @p row_count, in order,
+ * then throws InvalidArgumentException with @p rows_differ unless every row
+ * held.  @p same_row is the family's row equality.  An identical replay
+ * publishes nothing; the caller returns.
+ */
+template <class SameRow>
+void requireIdenticalReplay(
+    std::size_t row_count,
+    SameRow&& same_row,
+    const char* rows_differ)
+{
+    bool identical = true;
+    for (std::size_t row = 0u; row < row_count; ++row) {
+        identical = same_row(row) && identical;
+    }
+    FE_THROW_IF(!identical, InvalidArgumentException, rows_differ);
+}
 
 /**
  * @brief Storage of one accepted-stage record family.
