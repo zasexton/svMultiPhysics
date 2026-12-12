@@ -50,6 +50,7 @@
 
 #include "Analysis/ConstraintRangeRecordVocabulary.h"
 #include "Analysis/RowContributionObserver.h"
+#include "Core/EnvironmentNames.h"
 #include "Core/Types.h"
 #include "Systems/DiagnosticRegistry.h"
 #include "TimeStepping/NewtonSolver.h"
@@ -257,7 +258,7 @@ struct ConstraintRangeMethod {
     bool initialize_constraint_field{false};
     /// Read before each sample. An explicit method without a reader uses
     /// the base catalogue's cache policy.
-    bool (*reassemble_each_sample)() noexcept{nullptr};
+    std::function<bool()> reassemble_each_sample{};
     /// Static record labels supplied by the owner of the observed balance.
     const ConstraintRangeRecordVocabulary* record_vocabulary{nullptr};
     [[nodiscard]] const ConstraintRangeRecordVocabulary& vocabulary() const noexcept;
@@ -266,8 +267,32 @@ struct ConstraintRangeMethod {
 /// Whether @p method samples at all.
 [[nodiscard]] bool constraintRangeMethodRequested(const ConstraintRangeMethod& method) noexcept;
 
-/// The method the environment gates below state.
-[[nodiscard]] ConstraintRangeMethod constraintRangeMethodFromEnvironment();
+/**
+ * The further spellings a catalogue extension declares for the certificate
+ * switches (constraint_range_environment), each list in precedence order
+ * after the canonical name: the first spelling set to a nonempty value
+ * decides each switch.  The record vocabulary, when given, is that of the
+ * method (ConstraintRangeMethod::record_vocabulary).
+ */
+struct ConstraintRangeAliases {
+    std::span<const std::string_view> observe{};
+    std::span<const std::string_view> reassemble{};
+    std::span<const std::string_view> range_distance{};
+    std::span<const std::string_view> constant_kkt_distance{};
+    std::span<const std::string_view> initialize{};
+    const ConstraintRangeRecordVocabulary* record_vocabulary{nullptr};
+};
+
+/// The method the environment gates below state, read through @p names,
+/// which declares every spelling of @p aliases and outlives the method (its
+/// cache policy reads it before each sample).
+[[nodiscard]] ConstraintRangeMethod constraintRangeMethodFromEnvironment(
+    const environment::EnvironmentNameRegistry& names = environment::EnvironmentNameRegistry::solver(),
+    const ConstraintRangeAliases& aliases = {});
+
+/// The spellings of the certificate's observation switch:
+/// constraint_range_environment::observe, then @p aliases.
+[[nodiscard]] std::vector<std::string> constraintRangeObserveSwitches(std::span<const std::string_view> aliases = {});
 
 /// The pair matrix and its vectors in a Newton workspace.
 class ConstraintRangeStorage final : public timestepping::NewtonExtensionStorage {
@@ -459,9 +484,26 @@ struct NewtonAnalysisMethod {
     RowObservationOptions row_options{};
 };
 
+/**
+ * The further spellings a formulation declares for the analysis switches,
+ * with its row labels and record vocabulary, as data
+ * (newtonAnalysisMethodFromEnvironment).  Observation switches are OR-ed
+ * over their spellings; every other switch, and through it the installation
+ * of operators, follows the first spelling set to a nonempty value.
+ */
+struct NewtonAnalysisEnvironmentAliases {
+    /// Declares every spelling below and outlives the method; null: the
+    /// solver catalogue.
+    const environment::EnvironmentNameRegistry* names{nullptr};
+    RowObservationAliases rows{};
+    ConstraintRangeAliases constraint_range{};
+};
+
 /// The method the environment states: the switches of the two residual
-/// observers, then the six certificate gates (constraintRangeMethodFromEnvironment).
-[[nodiscard]] NewtonAnalysisMethod newtonAnalysisMethodFromEnvironment();
+/// observers, then the six certificate gates (constraintRangeMethodFromEnvironment),
+/// each under its canonical name and the spellings of @p aliases.
+[[nodiscard]] NewtonAnalysisMethod newtonAnalysisMethodFromEnvironment(
+    const NewtonAnalysisEnvironmentAliases& aliases = {});
 
 /// The analysis extensions of a Newton solve, and the certificate among
 /// them, through which its results are read (null when none is installed).

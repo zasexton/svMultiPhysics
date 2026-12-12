@@ -24,11 +24,14 @@
  * lines are those the Newton solver printed before they left it.
  */
 
+#include "Core/EnvironmentNames.h"
 #include "Systems/DiagnosticRegistry.h"
 #include "TimeStepping/NewtonSolver.h"
 
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -58,13 +61,48 @@ struct RowObservationOptions {
     std::vector<GlobalIndex> matrix_samples{};
     bool matrix_support{false};
     bool matrix_summary{false};
-    const char* (*summary_operators)() noexcept{nullptr};
+    std::function<const char*()> summary_operators{};
     std::string subject{"observed"};
     std::string phase_prefix{"row_contribution"};
 };
 
-[[nodiscard]] RowObservationOptions rowObservationOptionsFromEnvironment();
+/**
+ * The further spellings a catalogue extension declares for the row
+ * switches, each list in precedence order after the canonical name, and the
+ * labels of the rows observed (empty: the defaults of RowObservationOptions).
+ * A switch that observes or adds matrix output is on when any of its
+ * spellings is set (EnvironmentNameRegistry::isSet); a sample list and the
+ * summary operator filter come from the first spelling set to a nonempty
+ * value (EnvironmentNameRegistry::firstValue).
+ */
+struct RowObservationAliases {
+    /// SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC.
+    std::span<const std::string_view> observe{};
+    /// SVMP_FE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC.
+    std::span<const std::string_view> matrix_support{};
+    /// SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC.
+    std::span<const std::string_view> matrix_summary{};
+    /// SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS, read at each observation.
+    std::span<const std::string_view> summary_operators{};
+    /// SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS.
+    std::span<const std::string_view> residual_samples{};
+    /// The residual field when SVMP_NEWTON_FIELD_RESIDUAL_FIELD names none.
+    std::string_view residual_field{};
+    std::string_view subject{};
+    std::string_view phase_prefix{};
+};
+
+/// The row options the environment states, read through @p names, which
+/// declares every spelling of @p aliases and outlives the options (their
+/// summary operator filter reads it at each observation).
+[[nodiscard]] RowObservationOptions rowObservationOptionsFromEnvironment(
+    const environment::EnvironmentNameRegistry& names = environment::EnvironmentNameRegistry::solver(),
+    const RowObservationAliases& aliases = {});
 [[nodiscard]] std::vector<GlobalIndex> parseRowSampleDofs(std::string_view value);
+
+/// The spellings of the row-contribution switch: SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC,
+/// then @p aliases (RowObservationAliases::observe).
+[[nodiscard]] std::vector<std::string> rowContributionSwitches(std::span<const std::string_view> aliases = {});
 
 /// Logs the norm, extremes and samples of one field's constrained residual.
 class FieldResidualObserver final : public timestepping::NewtonObserver {
@@ -111,11 +149,17 @@ private:
 };
 
 /// Whether the environment switches on the field-residual observer
-/// (SVMP_NEWTON_FIELD_RESIDUAL_DIAGNOSTIC or a row-contribution switch).
-[[nodiscard]] bool fieldResidualObserverSwitchedOn() noexcept;
+/// (SVMP_NEWTON_FIELD_RESIDUAL_DIAGNOSTIC or a row-contribution switch),
+/// read through @p names with the row-contribution @p aliases.
+[[nodiscard]] bool fieldResidualObserverSwitchedOn(
+    const environment::EnvironmentNameRegistry& names = environment::EnvironmentNameRegistry::solver(),
+    std::span<const std::string_view> aliases = {});
 
-/// Whether the numerical row-contribution observer was requested.
-[[nodiscard]] bool rowContributionObserverSwitchedOn() noexcept;
+/// Whether the numerical row-contribution observer was requested: any
+/// spelling of rowContributionSwitches(@p aliases) is set.
+[[nodiscard]] bool rowContributionObserverSwitchedOn(
+    const environment::EnvironmentNameRegistry& names = environment::EnvironmentNameRegistry::solver(),
+    std::span<const std::string_view> aliases = {});
 
 } // namespace analysis
 } // namespace FE

@@ -7,6 +7,10 @@
 
 #include "Core/EnvironmentNames.h"
 
+#include "Analysis/ConstraintRangeCertificate.h"
+#include "Analysis/ConstraintRangeRecordVocabulary.h"
+#include "Systems/DiagnosticRegistry.h"
+
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -256,6 +260,274 @@ TEST_F(EnvironmentNamesTest, ConfigurationRecordIsEmptyUnlessANameThatIsNotADiag
               "{\"name\":\"SVMP_TEST_ENVIRONMENT_TOLERANCE\",\"value\":\"1e-3\\\"\\n\","
               "\"kind\":\"numerical_override\",\"value_type\":\"real\",\"owner\":\"test\","
               "\"marks_non_reference\":true}]}");
+}
+
+// ---------------------------------------------------------------------------
+// Aliases of the Newton analysis switches (analysis::NewtonAnalysisEnvironmentAliases)
+// ---------------------------------------------------------------------------
+
+constexpr NameDeclaration kAnalysisAliases[] = {
+    {"SVMP_TEST_ROW_OBSERVE_ALIAS", NameKind::Diagnostic, "test", ValueType::Flag, "off", RunStatus::Reference,
+     "second spelling of the row-contribution switch"},
+    {"SVMP_TEST_ROW_MATRIX_ALIAS", NameKind::Diagnostic, "test", ValueType::Flag, "off", RunStatus::Reference,
+     "second spelling of the row matrix switch"},
+    {"SVMP_TEST_ROW_SAMPLES_ALIAS", NameKind::Diagnostic, "test", ValueType::List, "none", RunStatus::Reference,
+     "second spelling of the residual sample list; setting it also adds the matrix support"},
+    {"SVMP_TEST_ROW_SUMMARY_ALIAS", NameKind::Diagnostic, "test", ValueType::Flag, "off", RunStatus::Reference,
+     "second spelling of the row matrix summary switch"},
+    {"SVMP_TEST_ROW_SUMMARY_OPS_ALIAS", NameKind::Diagnostic, "test", ValueType::List, "every operator",
+     RunStatus::Reference, "second spelling of the summary operator filter"},
+    {"SVMP_TEST_RANGE_OBSERVE_ALIAS", NameKind::Diagnostic, "test", ValueType::Flag, "off", RunStatus::Reference,
+     "second spelling of the certificate switch"},
+    {"SVMP_TEST_RANGE_OBSERVE_THIRD", NameKind::Diagnostic, "test", ValueType::Flag, "off", RunStatus::Reference,
+     "third spelling of the certificate switch"},
+    {"SVMP_TEST_RANGE_REASSEMBLE_ALIAS", NameKind::Performance, "test", ValueType::Flag, "off", RunStatus::Reference,
+     "second spelling of the certificate cache policy"},
+    {"SVMP_TEST_RANGE_DISTANCE_ALIAS", NameKind::NumericalOverride, "test", ValueType::Real, "no gate",
+     RunStatus::NonReference, "second spelling of the range distance gate"},
+    {"SVMP_TEST_RANGE_KKT_ALIAS", NameKind::NumericalOverride, "test", ValueType::Real, "no gate",
+     RunStatus::NonReference, "second spelling of the constant-field distance gate"},
+    {"SVMP_TEST_RANGE_INITIALIZE_ALIAS", NameKind::NumericalOverride, "test", ValueType::Flag, "off",
+     RunStatus::NonReference, "second spelling of the initializer switch"},
+};
+
+constexpr std::string_view kRowObserveAliases[] = {"SVMP_TEST_ROW_OBSERVE_ALIAS"};
+constexpr std::string_view kRowMatrixAliases[] = {"SVMP_TEST_ROW_MATRIX_ALIAS", "SVMP_TEST_ROW_SAMPLES_ALIAS"};
+constexpr std::string_view kRowSummaryAliases[] = {"SVMP_TEST_ROW_SUMMARY_ALIAS"};
+constexpr std::string_view kRowSummaryOpsAliases[] = {"SVMP_TEST_ROW_SUMMARY_OPS_ALIAS"};
+constexpr std::string_view kRowSampleAliases[] = {"SVMP_TEST_ROW_SAMPLES_ALIAS"};
+constexpr std::string_view kRangeObserveAliases[] = {"SVMP_TEST_RANGE_OBSERVE_ALIAS", "SVMP_TEST_RANGE_OBSERVE_THIRD"};
+constexpr std::string_view kRangeReassembleAliases[] = {"SVMP_TEST_RANGE_REASSEMBLE_ALIAS"};
+constexpr std::string_view kRangeDistanceAliases[] = {"SVMP_TEST_RANGE_DISTANCE_ALIAS"};
+constexpr std::string_view kRangeKktAliases[] = {"SVMP_TEST_RANGE_KKT_ALIAS"};
+constexpr std::string_view kRangeInitializeAliases[] = {"SVMP_TEST_RANGE_INITIALIZE_ALIAS"};
+constexpr svmp::FE::analysis::ConstraintRangeRecordVocabulary kTestVocabulary{.range = "test_range"};
+
+/// The canonical analysis switches and the aliases above, all unset for the
+/// lifetime of the fixture, and a catalogue that declares the aliases.
+class NewtonAnalysisAliasesTest : public ::testing::Test {
+protected:
+    void SetUp() override
+    {
+        for (const char* name :
+             {"SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC", "SVMP_NEWTON_FIELD_RESIDUAL_DIAGNOSTIC",
+              "SVMP_NEWTON_FIELD_RESIDUAL_FIELD", "SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS",
+              "SVMP_NEWTON_MATRIX_SUPPORT_SAMPLE_DOFS", "SVMP_FE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC",
+              "SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC", "SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS",
+              svmp::FE::analysis::constraint_range_environment::observe,
+              svmp::FE::analysis::constraint_range_environment::reassemble,
+              svmp::FE::analysis::constraint_range_environment::range_distance,
+              svmp::FE::analysis::constraint_range_environment::constant_kkt_distance,
+              svmp::FE::analysis::constraint_range_environment::initialize}) {
+            guards_.emplace_back(std::make_unique<ScopedVariable>(name, nullptr));
+        }
+        for (const auto& declaration : kAnalysisAliases) {
+            guards_.emplace_back(std::make_unique<ScopedVariable>(declaration.name, nullptr));
+        }
+    }
+    void TearDown() override { guards_.clear(); }
+
+    [[nodiscard]] svmp::FE::analysis::NewtonAnalysisMethod method() const
+    {
+        return svmp::FE::analysis::newtonAnalysisMethodFromEnvironment(aliases_);
+    }
+
+    const EnvironmentNameRegistry names_{EnvironmentNameRegistry::solver(), kAnalysisAliases};
+    const svmp::FE::analysis::NewtonAnalysisEnvironmentAliases aliases_{
+        .names = &names_,
+        .rows = {.observe = kRowObserveAliases,
+                 .matrix_support = kRowMatrixAliases,
+                 .matrix_summary = kRowSummaryAliases,
+                 .summary_operators = kRowSummaryOpsAliases,
+                 .residual_samples = kRowSampleAliases,
+                 .residual_field = "Primary",
+                 .subject = "primary",
+                 .phase_prefix = "primary_row_contribution"},
+        .constraint_range = {.observe = kRangeObserveAliases,
+                             .reassemble = kRangeReassembleAliases,
+                             .range_distance = kRangeDistanceAliases,
+                             .constant_kkt_distance = kRangeKktAliases,
+                             .initialize = kRangeInitializeAliases,
+                             .record_vocabulary = &kTestVocabulary}};
+
+private:
+    std::vector<std::unique_ptr<ScopedVariable>> guards_{};
+};
+
+TEST_F(NewtonAnalysisAliasesTest, SwitchesListTheCanonicalNameThenTheAliasesInOrder)
+{
+    namespace analysis = svmp::FE::analysis;
+    EXPECT_EQ(switchSpellings("SVMP_A", std::span<const std::string_view>{}), (std::vector<std::string>{"SVMP_A"}));
+    EXPECT_EQ(analysis::rowContributionSwitches(kRowObserveAliases),
+              (std::vector<std::string>{"SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC", "SVMP_TEST_ROW_OBSERVE_ALIAS"}));
+    EXPECT_EQ(analysis::constraintRangeObserveSwitches(kRangeObserveAliases),
+              (std::vector<std::string>{analysis::constraint_range_environment::observe,
+                                        "SVMP_TEST_RANGE_OBSERVE_ALIAS", "SVMP_TEST_RANGE_OBSERVE_THIRD"}));
+    EXPECT_EQ(analysis::rowContributionSwitches(), (std::vector<std::string>{"SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC"}));
+}
+
+// OD7's first rule: an observation switch is on when any of its spellings is
+// set, whatever their order.  The diagnostic set of the same spellings, which
+// installs the sampled operators, follows the first spelling set to a
+// nonempty value (the second rule).
+TEST_F(NewtonAnalysisAliasesTest, ObservationSwitchesAreOrOverTheirSpellings)
+{
+    svmp::FE::systems::DiagnosticRegistry sets;
+    sets.declareSet("rows", svmp::FE::analysis::rowContributionSwitches(kRowObserveAliases), names_);
+    EXPECT_FALSE(method().observe_row_contributions);
+    EXPECT_FALSE(method().observe_field_residual);
+    EXPECT_FALSE(sets.enabled("rows"));
+    {
+        ScopedVariable canonical("SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC", "0");
+        ScopedVariable alias("SVMP_TEST_ROW_OBSERVE_ALIAS", "1");
+        EXPECT_TRUE(method().observe_row_contributions);
+        EXPECT_TRUE(method().observe_field_residual);
+        EXPECT_FALSE(sets.enabled("rows"));
+        // Without the aliases the canonical switch alone decides.
+        EXPECT_FALSE(svmp::FE::analysis::newtonAnalysisMethodFromEnvironment().observe_row_contributions);
+    }
+    {
+        ScopedVariable canonical("SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC", "1");
+        ScopedVariable alias("SVMP_TEST_ROW_OBSERVE_ALIAS", "off");
+        EXPECT_TRUE(method().observe_row_contributions);
+        EXPECT_TRUE(sets.enabled("rows"));
+    }
+    {
+        ScopedVariable canonical("SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC", "");
+        ScopedVariable alias("SVMP_TEST_ROW_OBSERVE_ALIAS", "yes");
+        EXPECT_TRUE(method().observe_row_contributions);
+        EXPECT_TRUE(sets.enabled("rows"));
+    }
+    {
+        ScopedVariable field_residual("SVMP_NEWTON_FIELD_RESIDUAL_DIAGNOSTIC", "1");
+        EXPECT_TRUE(method().observe_field_residual);
+        EXPECT_FALSE(method().observe_row_contributions);
+    }
+
+    // The matrix switches: a set alias of any type adds the matrix support,
+    // and the summary implies it.
+    EXPECT_FALSE(method().row_options.matrix_support);
+    {
+        ScopedVariable samples("SVMP_TEST_ROW_SAMPLES_ALIAS", "");
+        EXPECT_TRUE(method().row_options.matrix_support);
+        EXPECT_FALSE(method().row_options.matrix_summary);
+    }
+    {
+        ScopedVariable canonical("SVMP_FE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC", "off");
+        ScopedVariable matrix("SVMP_TEST_ROW_MATRIX_ALIAS", "on");
+        EXPECT_TRUE(method().row_options.matrix_support);
+    }
+    {
+        ScopedVariable canonical("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC", "0");
+        ScopedVariable summary("SVMP_TEST_ROW_SUMMARY_ALIAS", "1");
+        EXPECT_TRUE(method().row_options.matrix_summary);
+        EXPECT_TRUE(method().row_options.matrix_support);
+    }
+    {
+        ScopedVariable matrix_samples("SVMP_NEWTON_MATRIX_SUPPORT_SAMPLE_DOFS", "3");
+        EXPECT_TRUE(method().row_options.matrix_support);
+        EXPECT_EQ(method().row_options.matrix_samples, (std::vector<svmp::FE::GlobalIndex>{3}));
+    }
+}
+
+// OD7's second rule for every other switch: the first spelling set to a
+// nonempty value decides, the canonical name first.
+TEST_F(NewtonAnalysisAliasesTest, OtherSwitchesFollowTheFirstConfiguredSpelling)
+{
+    namespace controls = svmp::FE::analysis::constraint_range_environment;
+    {
+        ScopedVariable canonical(controls::observe, "off");
+        ScopedVariable alias("SVMP_TEST_RANGE_OBSERVE_ALIAS", "1");
+        EXPECT_FALSE(method().constraint_range.observe);
+        ScopedVariable empty(controls::observe, "");
+        EXPECT_TRUE(method().constraint_range.observe);
+        ScopedVariable second("SVMP_TEST_RANGE_OBSERVE_ALIAS", "no");
+        ScopedVariable third("SVMP_TEST_RANGE_OBSERVE_THIRD", "1");
+        EXPECT_FALSE(method().constraint_range.observe);
+    }
+    {
+        ScopedVariable third("SVMP_TEST_RANGE_OBSERVE_THIRD", "1");
+        EXPECT_TRUE(method().constraint_range.observe);
+    }
+    {
+        ScopedVariable canonical(controls::range_distance, "");
+        ScopedVariable alias("SVMP_TEST_RANGE_DISTANCE_ALIAS", "0.25");
+        ScopedVariable kkt("SVMP_TEST_RANGE_KKT_ALIAS", "1e-4");
+        EXPECT_EQ(method().constraint_range.max_range_distance, 0.25);
+        EXPECT_EQ(method().constraint_range.max_constant_field_kkt_distance, 1e-4);
+        ScopedVariable preferred(controls::range_distance, "0.5");
+        EXPECT_EQ(method().constraint_range.max_range_distance, 0.5);
+        ScopedVariable malformed("SVMP_TEST_RANGE_KKT_ALIAS", "2x");
+        ASSERT_TRUE(method().constraint_range.max_constant_field_kkt_distance.has_value());
+        EXPECT_TRUE(std::isnan(*method().constraint_range.max_constant_field_kkt_distance));
+    }
+    EXPECT_FALSE(method().constraint_range.max_range_distance.has_value());
+    {
+        ScopedVariable alias("SVMP_TEST_RANGE_INITIALIZE_ALIAS", "yes");
+        EXPECT_TRUE(method().constraint_range.initialize_constraint_field);
+        ScopedVariable canonical(controls::initialize, "0");
+        EXPECT_FALSE(method().constraint_range.initialize_constraint_field);
+    }
+
+    // The cache policy and the summary operator filter are read again at
+    // each call of the resolved method.
+    const auto resolved = method();
+    ASSERT_NE(resolved.constraint_range.reassemble_each_sample, nullptr);
+    ASSERT_NE(resolved.row_options.summary_operators, nullptr);
+    EXPECT_FALSE(resolved.constraint_range.reassemble_each_sample());
+    EXPECT_EQ(resolved.row_options.summary_operators(), nullptr);
+    {
+        ScopedVariable alias("SVMP_TEST_RANGE_REASSEMBLE_ALIAS", "on");
+        EXPECT_TRUE(resolved.constraint_range.reassemble_each_sample());
+        ScopedVariable canonical(controls::reassemble, "false");
+        EXPECT_FALSE(resolved.constraint_range.reassemble_each_sample());
+    }
+    {
+        ScopedVariable alias("SVMP_TEST_ROW_SUMMARY_OPS_ALIAS", "a,b");
+        EXPECT_STREQ(resolved.row_options.summary_operators(), "a,b");
+        ScopedVariable empty("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", "");
+        EXPECT_STREQ(resolved.row_options.summary_operators(), "a,b");
+        ScopedVariable canonical("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", "c");
+        EXPECT_STREQ(resolved.row_options.summary_operators(), "c");
+    }
+
+    // The residual samples: the first spelling set to a nonempty value.
+    {
+        ScopedVariable canonical("SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS", "");
+        ScopedVariable alias("SVMP_TEST_ROW_SAMPLES_ALIAS", "9,8-7");
+        EXPECT_EQ(method().row_options.residual_samples, (std::vector<svmp::FE::GlobalIndex>{7, 8, 9}));
+        ScopedVariable preferred("SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS", "3");
+        EXPECT_EQ(method().row_options.residual_samples, (std::vector<svmp::FE::GlobalIndex>{3}));
+    }
+}
+
+TEST_F(NewtonAnalysisAliasesTest, LabelsAndVocabularyAreTheFormulationsData)
+{
+    const auto resolved = method();
+    EXPECT_EQ(resolved.row_options.residual_field, "Primary");
+    EXPECT_EQ(resolved.row_options.subject, "primary");
+    EXPECT_EQ(resolved.row_options.phase_prefix, "primary_row_contribution");
+    EXPECT_EQ(resolved.constraint_range.record_vocabulary, &kTestVocabulary);
+    EXPECT_EQ(resolved.constraint_range.vocabulary().range, "test_range");
+    {
+        ScopedVariable field("SVMP_NEWTON_FIELD_RESIDUAL_FIELD", "Other");
+        EXPECT_EQ(method().row_options.residual_field, "Other");
+    }
+    {
+        ScopedVariable empty_field("SVMP_NEWTON_FIELD_RESIDUAL_FIELD", "");
+        EXPECT_EQ(method().row_options.residual_field, "Primary");
+    }
+    // Without aliases: the defaults of the option and method types.
+    const auto plain = svmp::FE::analysis::newtonAnalysisMethodFromEnvironment();
+    const svmp::FE::analysis::RowObservationOptions defaults;
+    EXPECT_EQ(plain.row_options.residual_field, "");
+    EXPECT_EQ(plain.row_options.subject, defaults.subject);
+    EXPECT_EQ(plain.row_options.phase_prefix, defaults.phase_prefix);
+    EXPECT_EQ(plain.constraint_range.record_vocabulary, nullptr);
+    // An alias that the catalogue does not declare is a programming error.
+    EXPECT_THROW((void)svmp::FE::analysis::newtonAnalysisMethodFromEnvironment(
+                     svmp::FE::analysis::NewtonAnalysisEnvironmentAliases{.rows = aliases_.rows}),
+                 std::logic_error);
 }
 
 // ---------------------------------------------------------------------------

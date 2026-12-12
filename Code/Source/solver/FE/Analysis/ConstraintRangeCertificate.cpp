@@ -1275,16 +1275,27 @@ const ConstraintRangeRecordVocabulary& ConstraintRangeMethod::vocabulary() const
     return record_vocabulary ? *record_vocabulary : defaults;
 }
 
-ConstraintRangeMethod constraintRangeMethodFromEnvironment()
+std::vector<std::string> constraintRangeObserveSwitches(std::span<const std::string_view> aliases)
+{
+    return environment::switchSpellings(constraint_range_environment::observe, aliases);
+}
+
+ConstraintRangeMethod constraintRangeMethodFromEnvironment(const environment::EnvironmentNameRegistry& names,
+                                                           const ConstraintRangeAliases& aliases)
 {
     namespace controls = constraint_range_environment;
-    const auto& names = environment::EnvironmentNameRegistry::solver();
+    using environment::switchSpellings;
     return ConstraintRangeMethod{
-        .observe = names.enabled(controls::observe),
-        .max_range_distance = names.optionalReal(controls::range_distance),
-        .max_constant_field_kkt_distance = names.optionalReal(controls::constant_kkt_distance),
-        .initialize_constraint_field = names.enabled(controls::initialize),
-        .reassemble_each_sample = reassembleEachCertificateSample};
+        .observe = names.firstEnabled(constraintRangeObserveSwitches(aliases.observe)),
+        .max_range_distance = names.firstReal(switchSpellings(controls::range_distance, aliases.range_distance)),
+        .max_constant_field_kkt_distance =
+            names.firstReal(switchSpellings(controls::constant_kkt_distance, aliases.constant_kkt_distance)),
+        .initialize_constraint_field = names.firstEnabled(switchSpellings(controls::initialize, aliases.initialize)),
+        .reassemble_each_sample =
+            [&names, spellings = switchSpellings(controls::reassemble, aliases.reassemble)] {
+                return names.firstEnabled(spellings);
+            },
+        .record_vocabulary = aliases.record_vocabulary};
 }
 
 ConstraintRangeStorage* findConstraintRangeStorage(timestepping::NewtonWorkspace& workspace)
@@ -2700,13 +2711,14 @@ ConstraintRangeProbeEvidence ConstraintRangeCertificate::probeEvidence(
     return evidence;
 }
 
-NewtonAnalysisMethod newtonAnalysisMethodFromEnvironment()
+NewtonAnalysisMethod newtonAnalysisMethodFromEnvironment(const NewtonAnalysisEnvironmentAliases& aliases)
 {
+    const auto& names = aliases.names ? *aliases.names : environment::EnvironmentNameRegistry::solver();
     NewtonAnalysisMethod method;
-    method.observe_field_residual = fieldResidualObserverSwitchedOn();
-    method.observe_row_contributions = rowContributionObserverSwitchedOn();
-    method.row_options = rowObservationOptionsFromEnvironment();
-    method.constraint_range = constraintRangeMethodFromEnvironment();
+    method.observe_field_residual = fieldResidualObserverSwitchedOn(names, aliases.rows.observe);
+    method.observe_row_contributions = rowContributionObserverSwitchedOn(names, aliases.rows.observe);
+    method.row_options = rowObservationOptionsFromEnvironment(names, aliases.rows);
+    method.constraint_range = constraintRangeMethodFromEnvironment(names, aliases.constraint_range);
     return method;
 }
 

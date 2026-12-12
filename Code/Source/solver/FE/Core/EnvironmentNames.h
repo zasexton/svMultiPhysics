@@ -154,6 +154,12 @@ private:
     std::vector<const NameDeclaration*> by_name_{};
 };
 
+/// The spellings of one switch in precedence order: @p canonical, then the
+/// further spellings @p aliases that a catalogue extension declares (the
+/// names the first* readers and a set-any rule go through).
+[[nodiscard]] std::vector<std::string> switchSpellings(std::string_view canonical,
+                                                       std::span<const std::string_view> aliases);
+
 /// Reads through the solver registry.
 [[nodiscard]] const char* value(std::string_view name);
 [[nodiscard]] bool isSet(std::string_view name);

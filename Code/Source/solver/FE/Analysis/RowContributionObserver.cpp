@@ -30,6 +30,7 @@
 #include <iomanip>
 #include <limits>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -103,9 +104,13 @@ using timestepping::stateSynchronizationPointName;
     return stateSynchronizationPointName(point);
 }
 
-[[nodiscard]] const char* numericalSummaryOperators() noexcept
+/// A switch that observes or adds output is on when any of its spellings
+/// is set: a flag when enabled, any other name when set to any value.
+[[nodiscard]] bool anySpellingSet(const environment::EnvironmentNameRegistry& names,
+                                  std::span<const std::string> spellings)
 {
-    return environment::value("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS");
+    return std::any_of(spellings.begin(), spellings.end(),
+                       [&names](const std::string& name) { return names.isSet(name); });
 }
 
 [[nodiscard]] bool rowMatrixSummaryOpSelected(const RowObservationOptions& options, std::string_view op)
@@ -1230,33 +1235,57 @@ void RowContributionObserver::observe(timestepping::NewtonObservation& observati
     }
 }
 
-bool rowContributionObserverSwitchedOn() noexcept
+std::vector<std::string> rowContributionSwitches(std::span<const std::string_view> aliases)
 {
-    return environment::enabled("SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC");
+    return environment::switchSpellings("SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC", aliases);
 }
 
-bool fieldResidualObserverSwitchedOn() noexcept
+bool rowContributionObserverSwitchedOn(const environment::EnvironmentNameRegistry& names,
+                                       std::span<const std::string_view> aliases)
 {
-    return environment::enabled("SVMP_NEWTON_FIELD_RESIDUAL_DIAGNOSTIC") || rowContributionObserverSwitchedOn();
+    return anySpellingSet(names, rowContributionSwitches(aliases));
 }
 
-RowObservationOptions rowObservationOptionsFromEnvironment()
+bool fieldResidualObserverSwitchedOn(const environment::EnvironmentNameRegistry& names,
+                                     std::span<const std::string_view> aliases)
 {
+    return names.enabled("SVMP_NEWTON_FIELD_RESIDUAL_DIAGNOSTIC") ||
+           rowContributionObserverSwitchedOn(names, aliases);
+}
+
+RowObservationOptions rowObservationOptionsFromEnvironment(const environment::EnvironmentNameRegistry& names,
+                                                           const RowObservationAliases& aliases)
+{
+    using environment::switchSpellings;
     RowObservationOptions options;
-    if (const auto* field = environment::value("SVMP_NEWTON_FIELD_RESIDUAL_FIELD")) {
+    if (const auto* field = names.value("SVMP_NEWTON_FIELD_RESIDUAL_FIELD")) {
         options.residual_field = field;
     }
-    if (const auto* samples = environment::value("SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS")) {
+    if (options.residual_field.empty()) {
+        options.residual_field = aliases.residual_field;
+    }
+    if (const auto* samples =
+            names.firstValue(switchSpellings("SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS", aliases.residual_samples))) {
         options.residual_samples = parseRowSampleDofs(samples);
     }
-    if (const auto* samples = environment::value("SVMP_NEWTON_MATRIX_SUPPORT_SAMPLE_DOFS")) {
+    if (const auto* samples = names.value("SVMP_NEWTON_MATRIX_SUPPORT_SAMPLE_DOFS")) {
         options.matrix_samples = parseRowSampleDofs(samples);
     }
-    options.matrix_summary = environment::enabled("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC");
+    options.matrix_summary = anySpellingSet(
+        names, switchSpellings("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC", aliases.matrix_summary));
     options.matrix_support = options.matrix_summary ||
-        environment::enabled("SVMP_FE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC") ||
-        environment::isSet("SVMP_NEWTON_MATRIX_SUPPORT_SAMPLE_DOFS");
-    options.summary_operators = numericalSummaryOperators;
+        anySpellingSet(names, switchSpellings("SVMP_FE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC", aliases.matrix_support)) ||
+        names.isSet("SVMP_NEWTON_MATRIX_SUPPORT_SAMPLE_DOFS");
+    options.summary_operators =
+        [&names, spellings = switchSpellings("SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", aliases.summary_operators)] {
+            return names.firstValue(spellings);
+        };
+    if (!aliases.subject.empty()) {
+        options.subject = aliases.subject;
+    }
+    if (!aliases.phase_prefix.empty()) {
+        options.phase_prefix = aliases.phase_prefix;
+    }
     return options;
 }
 

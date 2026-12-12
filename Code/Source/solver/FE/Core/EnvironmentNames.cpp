@@ -903,6 +903,17 @@ std::string EnvironmentNameRegistry::configurationRecord() const
            ",\"set\":[" + names + "]}";
 }
 
+std::vector<std::string> switchSpellings(std::string_view canonical, std::span<const std::string_view> aliases)
+{
+    std::vector<std::string> spellings;
+    spellings.reserve(1u + aliases.size());
+    spellings.emplace_back(canonical);
+    for (const auto alias : aliases) {
+        spellings.emplace_back(alias);
+    }
+    return spellings;
+}
+
 const char* value(std::string_view name)
 {
     return EnvironmentNameRegistry::solver().value(name);

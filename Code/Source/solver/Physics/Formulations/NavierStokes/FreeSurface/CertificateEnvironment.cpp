@@ -7,27 +7,8 @@
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 namespace {
 
-namespace controls = FE::analysis::constraint_range_environment;
 using FE::environment::EnvironmentNameRegistry;
 using FE::environment::NameDeclaration;
-
-bool reassembleEachSample() noexcept
-{
-    static const std::vector<std::string> names{
-        controls::reassemble,
-        "SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY",
-        "SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY"};
-    return environmentRegistry().firstEnabled(names);
-}
-
-const char* rowSummaryOperators() noexcept
-{
-    static const std::vector<std::string> names{
-        "SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS",
-        "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS",
-        "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS"};
-    return environmentRegistry().firstValue(names);
-}
 
 constexpr std::pair<std::string_view, std::string_view> certificate_reason_names[] = {
     {"constant_field_action_nonfinite", "constant_pressure_action_nonfinite"},
@@ -75,6 +56,35 @@ constexpr FE::analysis::ConstraintRangeRecordVocabulary certificate_records{
                    "gravitational_potential_virtual_work_norm", "physical_potential_virtual_work_norm",
                    "pressure_representability_load_virtual_work_norm", "conservative_balance_norm"},
     .reason_names = certificate_reason_names};
+
+// The further spellings of the FE analysis switches, each in precedence order
+// after the canonical name (FE::analysis::NewtonAnalysisEnvironmentAliases).
+constexpr std::string_view row_contribution_aliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC", "SVMP_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC"};
+constexpr std::string_view matrix_support_aliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC", "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC",
+    "SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS"};
+constexpr std::string_view matrix_summary_aliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC",
+    "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC"};
+constexpr std::string_view summary_operator_aliases[] = {
+    "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS", "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS"};
+constexpr std::string_view residual_sample_aliases[] = {"SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS"};
+constexpr std::string_view conservative_balance_aliases[] = {
+    "SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC", "SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC",
+    "SVMP_NS_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC", "SVMP_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC"};
+constexpr std::string_view reassemble_aliases[] = {
+    "SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY",
+    "SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC_EVERY_ASSEMBLY"};
+constexpr std::string_view range_distance_aliases[] = {
+    "SVMP_NS_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE",
+    "SVMP_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE"};
+constexpr std::string_view constant_kkt_distance_aliases[] = {
+    "SVMP_NS_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE",
+    "SVMP_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE"};
+constexpr std::string_view initialize_aliases[] = {
+    "SVMP_NS_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER",
+    "SVMP_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER"};
 
 } // namespace
 
@@ -156,74 +166,35 @@ bool keepFullCellPointsFromEnvironment()
 
 const std::vector<std::string>& rowContributionDiagnosticSwitches()
 {
-    static const std::vector<std::string> names{
-        "SVMP_FE_ROW_CONTRIBUTION_DIAGNOSTIC",
-        "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC",
-        "SVMP_PRESSURE_ROW_CONTRIBUTION_DIAGNOSTIC"};
+    static const std::vector<std::string> names = FE::analysis::rowContributionSwitches(row_contribution_aliases);
     return names;
 }
 
 const std::vector<std::string>& conservativeBalanceDiagnosticSwitches()
 {
-    static const std::vector<std::string> names{
-        controls::observe,
-        "SVMP_NS_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC",
-        "SVMP_FREE_SURFACE_CONSERVATIVE_BALANCE_DIAGNOSTIC",
-        "SVMP_NS_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC",
-        "SVMP_FREE_SURFACE_EQUILIBRIUM_DIAGNOSTIC"};
+    static const std::vector<std::string> names =
+        FE::analysis::constraintRangeObserveSwitches(conservative_balance_aliases);
     return names;
 }
 
 FE::analysis::NewtonAnalysisMethod newtonAnalysisMethodFromEnvironment()
 {
-    static const std::vector<std::string> range_names{
-        controls::range_distance,
-        "SVMP_NS_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE",
-        "SVMP_FREE_SURFACE_PRESSURE_REPRESENTABILITY_MAX_RELATIVE_DISTANCE"};
-    static const std::vector<std::string> kkt_names{
-        controls::constant_kkt_distance,
-        "SVMP_NS_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE",
-        "SVMP_FREE_SURFACE_CONSTANT_PRESSURE_KKT_MAX_RELATIVE_DISTANCE"};
-    static const std::vector<std::string> initialize_names{
-        controls::initialize,
-        "SVMP_NS_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER",
-        "SVMP_FREE_SURFACE_STATIC_COMPATIBLE_PRESSURE_INITIALIZER"};
-
-    auto method = FE::analysis::newtonAnalysisMethodFromEnvironment();
-    const auto& names = environmentRegistry();
-    // The historical enable flags are ORed for observation. Operator
-    // installation independently follows the first configured switch.
-    for (const auto& key : rowContributionDiagnosticSwitches()) {
-        method.observe_row_contributions |= names.enabled(key);
-    }
-    method.observe_field_residual |= method.observe_row_contributions;
-    auto& rows = method.row_options;
-    if (rows.residual_field.empty()) {
-        rows.residual_field = "Pressure";
-    }
-    const char* explicit_samples = names.value("SVMP_NEWTON_FIELD_RESIDUAL_SAMPLE_DOFS");
-    if (!explicit_samples || !*explicit_samples) {
-        if (const auto* samples = names.value("SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS")) {
-            rows.residual_samples = FE::analysis::parseRowSampleDofs(samples);
-        }
-    }
-    rows.matrix_summary |= names.enabled("SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC") ||
-                           names.enabled("SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_DIAGNOSTIC");
-    rows.matrix_support |= rows.matrix_summary ||
-                           names.enabled("SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC") ||
-                           names.enabled("SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_DIAGNOSTIC") ||
-                           names.isSet("SVMP_PRESSURE_ROW_CONTRIBUTION_SAMPLE_DOFS");
-    rows.summary_operators = rowSummaryOperators;
-    rows.subject = "pressure";
-    rows.phase_prefix = "pressure_row_contribution";
-    method.constraint_range = {
-        .observe = names.firstEnabled(conservativeBalanceDiagnosticSwitches()),
-        .max_range_distance = names.firstReal(range_names),
-        .max_constant_field_kkt_distance = names.firstReal(kkt_names),
-        .initialize_constraint_field = names.firstEnabled(initialize_names),
-        .reassemble_each_sample = reassembleEachSample,
-        .record_vocabulary = &certificate_records};
-    return method;
+    return FE::analysis::newtonAnalysisMethodFromEnvironment(FE::analysis::NewtonAnalysisEnvironmentAliases{
+        .names = &environmentRegistry(),
+        .rows = {.observe = row_contribution_aliases,
+                 .matrix_support = matrix_support_aliases,
+                 .matrix_summary = matrix_summary_aliases,
+                 .summary_operators = summary_operator_aliases,
+                 .residual_samples = residual_sample_aliases,
+                 .residual_field = "Pressure",
+                 .subject = "pressure",
+                 .phase_prefix = "pressure_row_contribution"},
+        .constraint_range = {.observe = conservative_balance_aliases,
+                             .reassemble = reassemble_aliases,
+                             .range_distance = range_distance_aliases,
+                             .constant_kkt_distance = constant_kkt_distance_aliases,
+                             .initialize = initialize_aliases,
+                             .record_vocabulary = &certificate_records}});
 }
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface
