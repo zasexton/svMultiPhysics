@@ -131,6 +131,9 @@ public:
     /// The first nonempty setting takes precedence over later aliases.
     [[nodiscard]] bool firstEnabled(std::span<const std::string> names) const;
     [[nodiscard]] std::optional<double> firstReal(std::span<const std::string> names) const;
+    /// The value of the first of @p names that is set to a nonempty value,
+    /// or nullptr when none is.
+    [[nodiscard]] const char* firstValue(std::span<const std::string> names) const;
 
     /// Unset or empty is absent. Malformed text is a present NaN so a
     /// numerical gate fails closed.

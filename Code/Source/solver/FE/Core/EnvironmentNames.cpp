@@ -858,6 +858,12 @@ std::optional<double> EnvironmentNameRegistry::firstReal(std::span<const std::st
     return name ? optionalReal(*name) : std::nullopt;
 }
 
+const char* EnvironmentNameRegistry::firstValue(std::span<const std::string> names) const
+{
+    const auto* name = firstConfigured(names);
+    return name ? value(*name) : nullptr;
+}
+
 std::vector<NameUse> EnvironmentNameRegistry::setNames() const
 {
     std::vector<NameUse> uses;

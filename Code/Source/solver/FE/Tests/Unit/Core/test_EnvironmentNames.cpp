@@ -140,6 +140,44 @@ TEST_F(EnvironmentNamesTest, ExtendsCataloguesAndChecksRealAliasesInOrder)
     EXPECT_THROW((void)extended.optionalReal("SVMP_TEST_ENVIRONMENT_TRACE"), std::logic_error);
 }
 
+TEST_F(EnvironmentNamesTest, FirstValueIsTheTextOfTheFirstAliasSetToANonemptyValue)
+{
+    constexpr NameDeclaration extra[] = {
+        {"SVMP_TEST_ADDITIONAL_SELECTION", NameKind::Diagnostic, "test", ValueType::List, "every entry",
+         RunStatus::Reference, "a second spelling of a selection"}};
+    const EnvironmentNameRegistry extended(registry_, extra);
+    ScopedVariable unset_extra(extra[0].name, nullptr);
+    const std::vector<std::string> aliases{"SVMP_TEST_ENVIRONMENT_FORCE_PATH", "SVMP_TEST_ENVIRONMENT_CACHE_ENTRIES",
+                                           extra[0].name};
+    EXPECT_EQ(extended.firstValue(aliases), nullptr);
+    EXPECT_EQ(extended.firstValue(std::span<const std::string>{}), nullptr);
+    {
+        // A later alias decides while the earlier ones are unset or empty.
+        ScopedVariable empty(aliases[1].c_str(), "");
+        ScopedVariable last(aliases[2].c_str(), "b,c");
+        EXPECT_STREQ(extended.firstValue(aliases), "b,c");
+        ScopedVariable middle(aliases[1].c_str(), "12");
+        EXPECT_STREQ(extended.firstValue(aliases), "12");
+        // The text is returned as set: a flag's false word is a value too.
+        ScopedVariable first(aliases[0].c_str(), "0");
+        EXPECT_STREQ(extended.firstValue(aliases), "0");
+        EXPECT_FALSE(extended.firstEnabled(aliases));
+    }
+    {
+        ScopedVariable first(aliases[0].c_str(), "");
+        ScopedVariable middle(aliases[1].c_str(), "");
+        ScopedVariable last(aliases[2].c_str(), "");
+        EXPECT_EQ(extended.firstValue(aliases), nullptr);
+    }
+    // The aliases are read through the registry: the base catalogue does not
+    // declare the extension's name.
+    ScopedVariable last(aliases[2].c_str(), "x");
+    EXPECT_STREQ(extended.firstValue(aliases), "x");
+    EXPECT_THROW((void)registry_.firstValue(aliases), std::logic_error);
+    const std::vector<std::string> undeclared{"SVMP_TEST_ENVIRONMENT_UNDECLARED"};
+    EXPECT_THROW((void)extended.firstValue(undeclared), std::logic_error);
+}
+
 TEST_F(EnvironmentNamesTest, ReadsTheProcessEnvironmentOnEveryCall)
 {
     EXPECT_EQ(registry_.value("SVMP_TEST_ENVIRONMENT_CACHE_ENTRIES"), nullptr);

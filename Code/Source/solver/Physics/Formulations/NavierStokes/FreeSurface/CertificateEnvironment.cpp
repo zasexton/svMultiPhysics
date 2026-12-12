@@ -22,16 +22,11 @@ bool reassembleEachSample() noexcept
 
 const char* rowSummaryOperators() noexcept
 {
-    const auto& names = environmentRegistry();
-    for (const char* key : {"SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS",
-                            "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS",
-                            "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS"}) {
-        const char* value = names.value(key);
-        if (value && *value) {
-            return value;
-        }
-    }
-    return nullptr;
+    static const std::vector<std::string> names{
+        "SVMP_FE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS",
+        "SVMP_NS_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS",
+        "SVMP_PRESSURE_ROW_CONTRIBUTION_MATRIX_SUMMARY_OPS"};
+    return environmentRegistry().firstValue(names);
 }
 
 constexpr std::pair<std::string_view, std::string_view> certificate_reason_names[] = {
