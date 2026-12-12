@@ -41,22 +41,6 @@ using namespace record_support;
 
 namespace {
 
-[[nodiscard]] bool meshNormalDeclarationsStructurallyEqual(
-    const MeshNormalBoundaryConstraintDeclaration& lhs,
-    const MeshNormalBoundaryConstraintDeclaration& rhs)
-{
-    MeshBoundaryConsensusTokens lhs_tokens;
-    MeshBoundaryConsensusTokens rhs_tokens;
-    bool lhs_contains_opaque_callable = false;
-    bool rhs_contains_opaque_callable = false;
-    appendMeshNormalDeclaration(
-        lhs_tokens, lhs, lhs_contains_opaque_callable);
-    appendMeshNormalDeclaration(
-        rhs_tokens, rhs, rhs_contains_opaque_callable);
-    return lhs_contains_opaque_callable == rhs_contains_opaque_callable &&
-           lhs_tokens == rhs_tokens;
-}
-
 void appendFittedALENormalMeasurementDeclaration(
     MeshBoundaryConsensusTokens& tokens,
     const FittedALENormalMeasurementDeclaration& declaration,
@@ -310,9 +294,10 @@ void MeshNormalConstraintStageMeasurements::registerFittedALENormalOperatorStage
         FE_THROW_IF(
             existing->related_velocity_field !=
                     measurement.related_velocity_field ||
-                !meshNormalDeclarationsStructurallyEqual(
+                !sameCanonicalWords(
                     existing->normal_constraint,
-                    measurement.normal_constraint) ||
+                    measurement.normal_constraint,
+                    appendMeshNormalDeclaration) ||
                 existing->tangential_policy !=
                     measurement.tangential_policy ||
                 existing->prescribed_tangential_mesh_velocity !=
@@ -672,9 +657,10 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             FE_THROW_IF(
                 declaration.related_velocity_field !=
                         constraint.related_velocity_field ||
-                    !meshNormalDeclarationsStructurallyEqual(
+                    !sameCanonicalWords(
                         declaration.normal_constraint,
-                        constraint) ||
+                        constraint,
+                        appendMeshNormalDeclaration) ||
                     tangential ==
                         mesh_tangential_boundary_policies_.end() ||
                     !tangential->consumer_bound ||
@@ -1216,9 +1202,10 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
                                 .tangential_target_gap_squared_integral_functional !=
                             declaration
                                 .tangential_target_gap_squared_integral_functional ||
-                        !meshNormalDeclarationsStructurallyEqual(
+                        !sameCanonicalWords(
                             pending.declaration.normal_constraint,
-                            declaration.normal_constraint) ||
+                            declaration.normal_constraint,
+                            appendMeshNormalDeclaration) ||
                         pending.stage != pending_stage ||
                         !pending.stage.expected_stage_geometry.has_value() ||
                         pending.raw.stage_mesh_revision !=
@@ -1270,22 +1257,13 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
                         const auto& latest =
                             fitted_ale_normal_measurement_history_[
                                 latest_begin + index];
-                        MeshBoundaryConsensusTokens pending_tokens;
-                        MeshBoundaryConsensusTokens latest_tokens;
-                        bool pending_opaque = false;
-                        bool latest_opaque = false;
-                        appendFittedALENormalOperatorStageRecord(
-                            pending_tokens,
+                        const bool same_words = sameCanonicalWords(
                             pending,
-                            pending_opaque);
-                        appendFittedALENormalOperatorStageRecord(
-                            latest_tokens,
                             latest,
-                            latest_opaque);
+                            appendFittedALENormalOperatorStageRecord);
                         identical_replay =
                             identical_replay &&
-                            pending_tokens == latest_tokens &&
-                            pending_opaque == latest_opaque &&
+                            same_words &&
                             pending.stage.expected_stage_geometry ==
                                 latest.stage.expected_stage_geometry &&
                             pending.raw.stage_mesh_revision ==

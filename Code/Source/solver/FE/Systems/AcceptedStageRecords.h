@@ -544,9 +544,10 @@ public:
      * (texts.incomplete_history), the order against the latest group
      * (requireAcceptedGroupOrder with texts.step_order and texts.time_order),
      * a replayed step against the latest group row by row
-     * (requireIdenticalReplay with texts.replay_differs: equal record words,
-     * equal opaque flags and the family's sameLocalProvenance), and, for a
-     * new step, the history room reserved at staging (texts.unreserved).
+     * (requireIdenticalReplay with texts.replay_differs: equal record words
+     * and opaque flags, record_support::sameCanonicalWords, then the
+     * family's sameLocalProvenance), and, for a new step, the history room
+     * reserved at staging (texts.unreserved).
      * The words agreed on are the declaration count and declaration words,
      * the pending count, then for a nonempty group the record words, the
      * accepted step, time and step length, the history size and the latest
@@ -632,6 +633,17 @@ public:
                             texts.step_order,
                             texts.time_order);
                         if (identical_replay) {
+                            const auto row_words =
+                                [&family](
+                                    record_support::MeshBoundaryConsensusTokens&
+                                        row_tokens,
+                                    const Record& row_record,
+                                    bool& row_opaque) {
+                                    if (family.recordWords(
+                                            row_tokens, row_record)) {
+                                        row_opaque = true;
+                                    }
+                                };
                             requireIdenticalReplay(
                                 declaration_count,
                                 [&](std::size_t row) {
@@ -639,18 +651,10 @@ public:
                                         pending_records[row];
                                     const auto& latest_row =
                                         history_records[latest_begin + row];
-                                    record_support::MeshBoundaryConsensusTokens
-                                        pending_words;
-                                    record_support::MeshBoundaryConsensusTokens
-                                        latest_words;
-                                    const bool pending_opaque =
-                                        family.recordWords(
-                                            pending_words, pending_row);
-                                    const bool latest_opaque =
-                                        family.recordWords(
-                                            latest_words, latest_row);
-                                    return pending_words == latest_words &&
-                                           pending_opaque == latest_opaque &&
+                                    return record_support::sameCanonicalWords(
+                                               pending_row,
+                                               latest_row,
+                                               row_words) &&
                                            family.sameLocalProvenance(
                                                pending_row, latest_row);
                                 },

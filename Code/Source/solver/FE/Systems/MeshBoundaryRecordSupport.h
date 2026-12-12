@@ -115,6 +115,31 @@ void appendMeshNormalDeclaration(
     const MeshNormalBoundaryConstraintDeclaration& declaration,
     bool& contains_opaque_callable);
 
+/**
+ * @brief Whether @p append writes the same canonical tokens for @p lhs and
+ * @p rhs and reports an opaque callable for both or for neither.
+ *
+ * @p append(tokens, value, contains_opaque_callable) is an encoder of the
+ * shape of appendMeshNormalDeclaration: it appends the tokens of a value and
+ * sets the flag when the value holds a callable without cross-rank identity.
+ * Rank-local: nothing is communicated.
+ */
+template <class Value, class Append>
+[[nodiscard]] bool sameCanonicalWords(
+    const Value& lhs,
+    const Value& rhs,
+    Append&& append)
+{
+    MeshBoundaryConsensusTokens lhs_tokens;
+    MeshBoundaryConsensusTokens rhs_tokens;
+    bool lhs_contains_opaque_callable = false;
+    bool rhs_contains_opaque_callable = false;
+    append(lhs_tokens, lhs, lhs_contains_opaque_callable);
+    append(rhs_tokens, rhs, rhs_contains_opaque_callable);
+    return lhs_contains_opaque_callable == rhs_contains_opaque_callable &&
+           lhs_tokens == rhs_tokens;
+}
+
 [[nodiscard]] OperatorStageGeometryMetadata captureOperatorStageGeometry(
     const assembly::IMeshAccess& mesh);
 
