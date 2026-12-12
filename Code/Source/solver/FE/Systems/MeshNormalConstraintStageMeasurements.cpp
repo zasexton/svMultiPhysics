@@ -129,6 +129,23 @@ void appendFittedALENormalOperatorStageRecord(
     appendFittedALENormalOperatorStageRawValue(tokens, record.raw);
 }
 
+/// The agreed word preflight of a measurement stage.
+constexpr AgreedRecordWordsTexts kStageWordsTexts{
+    .phase = "FESystem::stageFittedALENormalOperatorStageMeasurements/preflight",
+    .remote_failure =
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "another active communicator rank rejected stage provenance",
+    .remote_kind = RemoteRankFailure::Kind::InvalidArgument,
+    .opaque_words =
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "distributed declarations may not contain opaque callbacks",
+    .word_count =
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "consensus token sequence exceeds the MPI count range",
+    .consensus = wordConsensusTexts(
+        "FESystem::stageFittedALENormalOperatorStageMeasurements/consensus"),
+};
+
 } // namespace
 
 MeshNormalConstraintStageMeasurements::MeshNormalConstraintStageMeasurements(FESystem& system)
@@ -461,13 +478,8 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
     OperatorStageMeasurementMetadata metadata)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    MeshBoundaryConsensusTokens local_tokens;
-    MeshBoundaryConsensusTokens minimum_tokens;
-    MeshBoundaryConsensusTokens maximum_tokens;
-    std::exception_ptr local_exception;
-    bool contains_opaque_callable = false;
-
-    try {
+    const auto stage_words = [&](MeshBoundaryConsensusTokens& local_tokens,
+                                 bool& contains_opaque_callable) {
         std::sort(
             metadata.derivative_fields.begin(),
             metadata.derivative_fields.end());
@@ -699,41 +711,8 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             local_tokens,
             static_cast<std::uint64_t>(
                 fitted_ale_normal_measurement_history_.size()));
-        FE_THROW_IF(
-            collective.size() > 1 && contains_opaque_callable,
-            InvalidArgumentException,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "distributed declarations may not contain opaque callbacks");
-        FE_THROW_IF(
-            local_tokens.size() >
-                static_cast<std::size_t>(
-                    std::numeric_limits<int>::max()),
-            InvalidArgumentException,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "consensus token sequence exceeds the MPI count range");
-        minimum_tokens = local_tokens;
-        maximum_tokens = local_tokens;
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements/preflight")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "another active communicator rank rejected stage provenance");
-    }
-    requireMeshBoundaryTokenConsensus(
-        collective,
-        local_tokens,
-        minimum_tokens,
-        maximum_tokens,
-        "FESystem::stageFittedALENormalOperatorStageMeasurements/consensus");
+    };
+    requireAgreedRecordWords(collective, kStageWordsTexts, stage_words);
 
     if (fitted_ale_normal_measurement_declarations_.empty()) {
         return;
@@ -745,8 +724,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
     system_->freezeMeshNormalBoundaryConstraintDeclarations();
 
     OperatorStageGeometryMetadata stage_mesh_revision{};
-    local_exception = nullptr;
-    try {
+    const auto geometry = [&] {
         const auto& expected = *metadata.expected_stage_geometry;
         stage_mesh_revision =
             captureOperatorStageGeometry(meshAccess());
@@ -755,20 +733,13 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "geometry changed during stage consensus");
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements/geometry")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "another active communicator rank observed stale stage geometry");
-    }
+    };
+    runCollectiveRecordPhase(
+        collective,
+        "FESystem::stageFittedALENormalOperatorStageMeasurements/geometry",
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "another active communicator rank observed stale stage geometry",
+        geometry);
 
     records_.beginTransaction();
     struct MeasurementRoute {
@@ -786,8 +757,7 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
     std::optional<SystemStateView> measurement_state;
     std::vector<MeasurementRoute> measurement_routes;
     std::vector<FittedALENormalOperatorStageHistoryRecord> staged_records;
-    local_exception = nullptr;
-    try {
+    const auto prepare = [&] {
         exact_rate_alias.emplace();
         exact_rate_alias->integrator_name =
             "FittedALEExactOperatorStageRateAlias";
@@ -859,25 +829,17 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
                         },
                 });
         }
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements/prepare")) {
-        records_.endTransaction();
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "another active communicator rank could not prepare the fixed "
-            "measurement schedule");
-    }
+    };
+    runCollectiveRecordPhase(
+        collective,
+        "FESystem::stageFittedALENormalOperatorStageMeasurements/prepare",
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "another active communicator rank could not prepare the fixed "
+        "measurement schedule",
+        prepare,
+        [this] { records_.endTransaction(); });
 
-    local_exception = nullptr;
-    try {
+    const auto evaluate = [&] {
         // No allocation, record copy, or local validation occurs between
         // these fixed-order collective reduction calls.  Scalar validation
         // is deferred until every rank has completed the complete schedule.
@@ -988,58 +950,27 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             InvalidArgumentException,
             "FESystem::stageFittedALENormalOperatorStageMeasurements: "
             "stage geometry changed during boundary reduction evaluation");
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
+    };
+    runCollectiveRecordPhase(
+        collective,
+        "FESystem::stageFittedALENormalOperatorStageMeasurements/evaluate",
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "another active communicator rank rejected evaluated moments",
+        evaluate,
+        [this] { records_.endTransaction(); });
 
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements/evaluate")) {
-        records_.endTransaction();
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "another active communicator rank rejected evaluated moments");
-    }
-
-    // Reserve accepted-history storage while the candidate is still
-    // rollback-capable.  Accepted-step publication can then move records
-    // without allocating.
-    local_exception = nullptr;
-    try {
-        FE_THROW_IF(
-            staged_records.size() >
-                fitted_ale_normal_measurement_history_.max_size() -
-                    fitted_ale_normal_measurement_history_.size(),
-            InvalidArgumentException,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "accepted history size would overflow");
-        fitted_ale_normal_measurement_history_.reserve(
-            fitted_ale_normal_measurement_history_.size() +
-            staged_records.size());
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::stageFittedALENormalOperatorStageMeasurements/reserve")) {
-        records_.endTransaction();
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::stageFittedALENormalOperatorStageMeasurements: "
-            "another active communicator rank could not reserve accepted "
-            "history storage");
-    }
-
-    pending_fitted_ale_normal_measurements_ =
-        std::move(staged_records);
-    records_.endTransaction();
+    // Stage the group, reserving its accepted-history storage while the
+    // candidate is still rollback-capable.  Accepted-step publication can
+    // then move records without allocating.
+    records_.stagePendingCollectively(
+        collective,
+        [&] { return std::move(staged_records); },
+        "FESystem::stageFittedALENormalOperatorStageMeasurements/reserve",
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "another active communicator rank could not reserve accepted "
+        "history storage",
+        "FESystem::stageFittedALENormalOperatorStageMeasurements: "
+        "accepted history size would overflow");
 }
 
 void MeshNormalConstraintStageMeasurements::discardPendingFittedALENormalOperatorStageMeasurements()
