@@ -23,7 +23,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <iomanip>
 #include <limits>
 #include <optional>
@@ -31,7 +30,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -144,6 +142,137 @@ constexpr AgreedRecordWordsTexts kStageWordsTexts{
         "consensus token sequence exceeds the MPI count range",
     .consensus = wordConsensusTexts(
         "FESystem::stageFittedALENormalOperatorStageMeasurements/consensus"),
+};
+
+/**
+ * @brief The measurement records as an accepted group family
+ *        (AcceptedGroupFamily).
+ *
+ * Their words are the record_support words above; an accepted stamp needs a
+ * set-up system, finite values and a positive step length; a record was
+ * staged for its issued level's stamp; a pending record must repeat its
+ * declaration's words and the group's shared level and carry its live
+ * geometry stamp; a replay must repeat the rank-local geometry stamps the
+ * words exclude.
+ */
+struct MeasurementGroupFamily {
+    const FESystem& system;
+
+    [[nodiscard]] bool declarationWords(
+        MeshBoundaryConsensusTokens& words,
+        const FittedALENormalMeasurementDeclaration& declaration) const
+    {
+        bool contains_opaque_callable = false;
+        appendFittedALENormalMeasurementDeclaration(
+            words, declaration, contains_opaque_callable);
+        return contains_opaque_callable;
+    }
+    [[nodiscard]] bool recordWords(
+        MeshBoundaryConsensusTokens& words,
+        const FittedALENormalOperatorStageHistoryRecord& record) const
+    {
+        bool contains_opaque_callable = false;
+        appendFittedALENormalOperatorStageRecord(
+            words, record, contains_opaque_callable);
+        return contains_opaque_callable;
+    }
+    void requireAdmissible(const AcceptedGroupStamp& accepted) const
+    {
+        FE_THROW_IF(
+            !system.isSetup() || !system.dofHandler().isFinalized() ||
+                !std::isfinite(accepted.time) ||
+                !std::isfinite(accepted.dt) || accepted.dt <= Real{0.0},
+            InvalidArgumentException,
+            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+            "pending group, setup, and accepted metadata are invalid");
+    }
+    [[nodiscard]] AcceptedGroupStamp stampOf(
+        const FittedALENormalOperatorStageHistoryRecord& record) const noexcept
+    {
+        return acceptedGroupStamp(record.stage);
+    }
+    void requireConsistent(
+        const FittedALENormalOperatorStageHistoryRecord& pending,
+        const FittedALENormalMeasurementDeclaration& declaration,
+        const FittedALENormalOperatorStageHistoryRecord& first) const
+    {
+        FE_THROW_IF(
+            pending.raw.key != declaration.key ||
+                pending.declaration.key != declaration.key ||
+                !sameCanonicalWords(
+                    pending.declaration,
+                    declaration,
+                    appendFittedALENormalMeasurementDeclaration) ||
+                pending.stage != first.stage ||
+                !pending.stage.expected_stage_geometry.has_value() ||
+                pending.raw.stage_mesh_revision !=
+                    *pending.stage.expected_stage_geometry,
+            InvalidArgumentException,
+            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+            "pending group is inconsistent with its declaration or "
+            "shared stage provenance");
+    }
+    [[nodiscard]] bool sameLocalProvenance(
+        const FittedALENormalOperatorStageHistoryRecord& pending,
+        const FittedALENormalOperatorStageHistoryRecord& accepted) const noexcept
+    {
+        return pending.stage.expected_stage_geometry ==
+                   accepted.stage.expected_stage_geometry &&
+               pending.raw.stage_mesh_revision ==
+                   accepted.raw.stage_mesh_revision;
+    }
+};
+
+/// The texts of a measurement commit.
+constexpr AcceptedGroupTexts kCommitTexts{
+    .busy =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "another measurement transaction is active",
+    .incomplete_group =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "every nonempty declaration table requires one complete pending "
+        "group; only an empty declaration/pending pair is a no-op",
+    .stamp_mismatch =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "accepted step/time/dt do not match the pending prospective "
+        "stage",
+    .incomplete_history =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "accepted history contains an incomplete group",
+    .step_order =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "accepted history step must be monotone",
+    .time_order =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "accepted history time must be monotone",
+    .replay_differs =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "an accepted step cannot be replayed with different "
+        "operator-stage moments or provenance",
+    .unreserved =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "staging did not reserve allocation-free accepted-history "
+        "storage",
+    .preflight =
+        {
+            .phase = "FESystem::commitPendingFittedALENormalOperatorStageMeasurements/preflight",
+            .remote_failure =
+                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+                "another active communicator rank rejected accepted history",
+            .remote_kind = RemoteRankFailure::Kind::InvalidArgument,
+            .opaque_words =
+                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+                "distributed history may not contain opaque callbacks",
+            .word_count =
+                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+                "consensus token sequence exceeds the MPI count range",
+            .consensus = wordConsensusTexts(
+                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements/consensus"),
+        },
+    .publish_phase = "FESystem::commitPendingFittedALENormalOperatorStageMeasurements/publish",
+    .publish_remote =
+        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
+        "another active communicator rank failed accepted publication",
 };
 
 } // namespace
@@ -985,305 +1114,17 @@ void MeshNormalConstraintStageMeasurements::commitPendingFittedALENormalOperator
     Real dt)
 {
     const auto collective = activeCollectiveCommunicator(*system_);
-    MeshBoundaryConsensusTokens local_tokens;
-    MeshBoundaryConsensusTokens minimum_tokens;
-    MeshBoundaryConsensusTokens maximum_tokens;
-    std::exception_ptr local_exception;
-    bool contains_opaque_callable = false;
-    bool identical_replay = false;
-    const auto declaration_count =
-        fitted_ale_normal_measurement_declarations_.size();
-
-    try {
-        FE_THROW_IF(
-            records_.transactionActive(),
-            InvalidArgumentException,
-            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-            "another measurement transaction is active");
-        appendMeshBoundaryToken(
-            local_tokens,
-            static_cast<std::uint64_t>(declaration_count));
-        for (const auto& declaration :
-             fitted_ale_normal_measurement_declarations_) {
-            appendFittedALENormalMeasurementDeclaration(
-                local_tokens,
-                declaration,
-                contains_opaque_callable);
-        }
-        appendMeshBoundaryToken(
-            local_tokens,
-            static_cast<std::uint64_t>(
-                pending_fitted_ale_normal_measurements_.size()));
-
-        FE_THROW_IF(
-            declaration_count == 0u
-                ? !pending_fitted_ale_normal_measurements_.empty()
-                : pending_fitted_ale_normal_measurements_.size() !=
-                      declaration_count,
-            InvalidArgumentException,
-            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-            "every nonempty declaration table requires one complete pending "
-            "group; only an empty declaration/pending pair is a no-op");
-
-        if (!pending_fitted_ale_normal_measurements_.empty()) {
-            FE_THROW_IF(
-                !isSetup() || !dofHandler().isFinalized() ||
-                    !std::isfinite(accepted_time) ||
-                    !std::isfinite(dt) || dt <= Real{0.0},
-                InvalidArgumentException,
-                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                "pending group, setup, and accepted metadata are invalid");
-            const auto& pending_stage =
-                pending_fitted_ale_normal_measurements_.front().stage;
-            FE_THROW_IF(
-                accepted_step !=
-                        pending_stage.prospective_accepted_step ||
-                    accepted_time != pending_stage.step_end_time ||
-                    dt != pending_stage.dt,
-                InvalidArgumentException,
-                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                "accepted step/time/dt do not match the pending prospective "
-                "stage");
-            for (std::size_t index = 0u; index < declaration_count;
-                 ++index) {
-                const auto& pending =
-                    pending_fitted_ale_normal_measurements_[index];
-                const auto& declaration =
-                    fitted_ale_normal_measurement_declarations_[index];
-                FE_THROW_IF(
-                    pending.raw.key != declaration.key ||
-                        pending.declaration.key != declaration.key ||
-                        pending.declaration.related_velocity_field !=
-                            declaration.related_velocity_field ||
-                        pending.declaration.tangential_policy !=
-                            declaration.tangential_policy ||
-                        pending.declaration
-                                .prescribed_tangential_mesh_velocity !=
-                            declaration
-                                .prescribed_tangential_mesh_velocity ||
-                        pending.declaration
-                                .mesh_normal_integral_functional !=
-                            declaration.mesh_normal_integral_functional ||
-                        pending.declaration
-                                .related_normal_integral_functional !=
-                            declaration.related_normal_integral_functional ||
-                        pending.declaration
-                                .normal_gap_squared_integral_functional !=
-                            declaration
-                                .normal_gap_squared_integral_functional ||
-                        pending.declaration
-                                .mesh_velocity_squared_integral_functional !=
-                            declaration
-                                .mesh_velocity_squared_integral_functional ||
-                        pending.declaration
-                                .mesh_normal_squared_integral_functional !=
-                            declaration
-                                .mesh_normal_squared_integral_functional ||
-                        pending.declaration
-                                .mesh_tangential_squared_integral_functional !=
-                            declaration
-                                .mesh_tangential_squared_integral_functional ||
-                        pending.declaration
-                                .tangential_target_gap_squared_integral_functional !=
-                            declaration
-                                .tangential_target_gap_squared_integral_functional ||
-                        !sameCanonicalWords(
-                            pending.declaration.normal_constraint,
-                            declaration.normal_constraint,
-                            appendMeshNormalDeclaration) ||
-                        pending.stage != pending_stage ||
-                        !pending.stage.expected_stage_geometry.has_value() ||
-                        pending.raw.stage_mesh_revision !=
-                            *pending.stage.expected_stage_geometry,
-                    InvalidArgumentException,
-                    "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                    "pending group is inconsistent with its declaration or "
-                    "shared stage provenance");
-                appendFittedALENormalOperatorStageRecord(
-                    local_tokens,
-                    pending,
-                    contains_opaque_callable);
-            }
-            appendMeshBoundaryToken(local_tokens, accepted_step);
-            appendMeshBoundaryToken(
-                local_tokens,
-                generatedBoundaryTraceRealBits(accepted_time));
-            appendMeshBoundaryToken(
-                local_tokens, generatedBoundaryTraceRealBits(dt));
-
-            FE_THROW_IF(
-                fitted_ale_normal_measurement_history_.size() %
-                        declaration_count !=
-                    0u,
-                InvalidArgumentException,
-                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                "accepted history contains an incomplete group");
-            if (!fitted_ale_normal_measurement_history_.empty()) {
-                const auto latest_begin =
-                    fitted_ale_normal_measurement_history_.size() -
-                    declaration_count;
-                const auto& latest_stage =
-                    fitted_ale_normal_measurement_history_[latest_begin]
-                        .stage;
-                FE_THROW_IF(
-                    accepted_step <
-                        latest_stage.prospective_accepted_step,
-                    InvalidArgumentException,
-                    "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                    "accepted history step must be monotone");
-                if (accepted_step ==
-                    latest_stage.prospective_accepted_step) {
-                    identical_replay = true;
-                    for (std::size_t index = 0u;
-                         index < declaration_count;
-                         ++index) {
-                        const auto& pending =
-                            pending_fitted_ale_normal_measurements_[index];
-                        const auto& latest =
-                            fitted_ale_normal_measurement_history_[
-                                latest_begin + index];
-                        const bool same_words = sameCanonicalWords(
-                            pending,
-                            latest,
-                            appendFittedALENormalOperatorStageRecord);
-                        identical_replay =
-                            identical_replay &&
-                            same_words &&
-                            pending.stage.expected_stage_geometry ==
-                                latest.stage.expected_stage_geometry &&
-                            pending.raw.stage_mesh_revision ==
-                                latest.raw.stage_mesh_revision;
-                    }
-                    FE_THROW_IF(
-                        !identical_replay,
-                        InvalidArgumentException,
-                        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                        "an accepted step cannot be replayed with different "
-                        "operator-stage moments or provenance");
-                } else {
-                    FE_THROW_IF(
-                        accepted_time < latest_stage.step_end_time,
-                        InvalidArgumentException,
-                        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                        "accepted history time must be monotone");
-                }
-                appendMeshBoundaryToken(
-                    local_tokens,
-                    static_cast<std::uint64_t>(
-                        fitted_ale_normal_measurement_history_.size()));
-                for (std::size_t index = 0u;
-                     index < declaration_count;
-                     ++index) {
-                    appendFittedALENormalOperatorStageRecord(
-                        local_tokens,
-                        fitted_ale_normal_measurement_history_[
-                            latest_begin + index],
-                        contains_opaque_callable);
-                }
-            } else {
-                appendMeshBoundaryToken(local_tokens, 0u);
-            }
-            FE_THROW_IF(
-                !identical_replay &&
-                    fitted_ale_normal_measurement_history_.capacity() <
-                        fitted_ale_normal_measurement_history_.size() +
-                            declaration_count,
-                InvalidArgumentException,
-                "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-                "staging did not reserve allocation-free accepted-history "
-                "storage");
-        }
-        appendMeshBoundaryToken(
-            local_tokens, identical_replay ? 1u : 0u);
-        FE_THROW_IF(
-            collective.size() > 1 && contains_opaque_callable,
-            InvalidArgumentException,
-            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-            "distributed history may not contain opaque callbacks");
-        FE_THROW_IF(
-            local_tokens.size() >
-                static_cast<std::size_t>(
-                    std::numeric_limits<int>::max()),
-            InvalidArgumentException,
-            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-            "consensus token sequence exceeds the MPI count range");
-        minimum_tokens = local_tokens;
-        maximum_tokens = local_tokens;
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-
-    if (coordinateMeshBoundaryLocalFailure(
-            collective,
-            local_exception != nullptr,
-            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements/preflight")) {
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-            "another active communicator rank rejected accepted history");
-    }
-    requireMeshBoundaryTokenConsensus(
+    const auto first_published = records_.commitAcceptedGroup(
         collective,
-        local_tokens,
-        minimum_tokens,
-        maximum_tokens,
-        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements/consensus");
-
-    if (pending_fitted_ale_normal_measurements_.empty()) {
-        return;
-    }
-    if (identical_replay) {
-        pending_fitted_ale_normal_measurements_.clear();
+        AcceptedGroupStamp{
+            .step = accepted_step, .time = accepted_time, .dt = dt},
+        MeasurementGroupFamily{.system = *system_},
+        kCommitTexts);
+    if (!first_published.has_value()) {
         return;
     }
 
-    static_assert(
-        std::is_nothrow_move_constructible_v<
-            FittedALENormalOperatorStageHistoryRecord>);
-    static_assert(
-        std::is_nothrow_move_assignable_v<
-            FittedALENormalOperatorStageHistoryRecord>);
-    const auto history_size =
-        fitted_ale_normal_measurement_history_.size();
-    std::size_t appended_count = 0u;
-    local_exception = nullptr;
-    records_.beginTransaction();
-    try {
-        for (auto& record :
-             pending_fitted_ale_normal_measurements_) {
-            fitted_ale_normal_measurement_history_.push_back(
-                std::move(record));
-            ++appended_count;
-        }
-    } catch (...) {
-        local_exception = std::current_exception();
-    }
-    const bool any_failed = coordinateMeshBoundaryLocalFailure(
-        collective,
-        local_exception != nullptr,
-        "FESystem::commitPendingFittedALENormalOperatorStageMeasurements/publish");
-    if (any_failed) {
-        for (std::size_t index = 0u; index < appended_count;
-             ++index) {
-            pending_fitted_ale_normal_measurements_[index] =
-                std::move(
-                    fitted_ale_normal_measurement_history_[
-                        history_size + index]);
-        }
-        fitted_ale_normal_measurement_history_.resize(history_size);
-        records_.endTransaction();
-        if (local_exception != nullptr) {
-            std::rethrow_exception(local_exception);
-        }
-        throw InvalidArgumentException(
-            "FESystem::commitPendingFittedALENormalOperatorStageMeasurements: "
-            "another active communicator rank failed accepted publication");
-    }
-
-    pending_fitted_ale_normal_measurements_.clear();
-    records_.endTransaction();
+    const auto history_size = *first_published;
     try {
         for (std::size_t index = history_size;
              index < fitted_ale_normal_measurement_history_.size();
