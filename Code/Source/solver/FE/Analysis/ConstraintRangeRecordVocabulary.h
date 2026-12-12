@@ -6,7 +6,9 @@
 #define SVMP_FE_ANALYSIS_CONSTRAINT_RANGE_RECORD_VOCABULARY_H
 
 #include <array>
+#include <span>
 #include <string_view>
+#include <utility>
 
 namespace svmp::FE::analysis {
 
@@ -34,11 +36,19 @@ struct ConstraintRangeRecordVocabulary {
     std::array<std::string_view, 6> work_norms{
         "constraint_work_norm", "first_potential_work_norm", "second_potential_work_norm",
         "potential_work_norm", "load_norm", "balance_norm"};
-    std::string_view (*reason_name)(std::string_view) noexcept{nullptr};
+    /// (numerical reason, name) pairs; the formulation keeps the table.
+    std::span<const std::pair<std::string_view, std::string_view>> reason_names{};
 
+    /// The name of the first pair whose numerical reason matches, else the
+    /// numerical reason itself.
     [[nodiscard]] std::string_view reason(std::string_view numerical_reason) const noexcept
     {
-        return reason_name ? reason_name(numerical_reason) : numerical_reason;
+        for (const auto& [numerical, name] : reason_names) {
+            if (numerical == numerical_reason) {
+                return name;
+            }
+        }
+        return numerical_reason;
     }
 };
 

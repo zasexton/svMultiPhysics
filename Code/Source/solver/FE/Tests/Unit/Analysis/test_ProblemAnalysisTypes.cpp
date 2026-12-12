@@ -9,9 +9,12 @@
 #include "Analysis/AnalysisSummaryTypes.h"
 #include "Analysis/ProblemAnalysisContext.h"
 #include "Analysis/ProblemAnalyzer.h"
+#include "Analysis/ConstraintRangeRecordVocabulary.h"
 #include <sstream>
+#include <string_view>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 
 using namespace svmp::FE;
 using namespace svmp::FE::analysis;
@@ -1568,4 +1571,23 @@ TEST(ProblemAnalyzer, NullPassIgnored) {
     ProblemAnalyzer analyzer;
     analyzer.addPass(nullptr);
     EXPECT_EQ(analyzer.numPasses(), 0u);
+}
+
+// ============================================================================
+// ConstraintRangeRecordVocabulary: reason names from a table
+// ============================================================================
+
+TEST(ConstraintRangeRecordVocabulary, ReasonNamesComeFromTheFirstMatchingTableRow) {
+    static constexpr std::pair<std::string_view, std::string_view> names[] = {
+        {"first", "first_name"}, {"second", "second_name"}, {"first", "shadowed_name"}};
+    const ConstraintRangeRecordVocabulary defaults;
+    EXPECT_TRUE(defaults.reason_names.empty());
+    EXPECT_EQ(defaults.reason("first"), "first");
+    static constexpr ConstraintRangeRecordVocabulary labels{.reason_names = names};
+    EXPECT_EQ(labels.reason_names.size(), 3u);
+    EXPECT_EQ(labels.reason("first"), "first_name");
+    EXPECT_EQ(labels.reason("second"), "second_name");
+    EXPECT_EQ(labels.reason("third"), "third");
+    EXPECT_EQ(labels.reason(""), "");
+    EXPECT_EQ(labels.range, defaults.range);
 }

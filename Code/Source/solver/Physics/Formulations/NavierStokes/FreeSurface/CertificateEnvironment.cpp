@@ -34,38 +34,29 @@ const char* rowSummaryOperators() noexcept
     return nullptr;
 }
 
-std::string_view physicalReason(std::string_view numerical) noexcept
-{
-    static constexpr std::pair<std::string_view, std::string_view> names[] = {
-        {"constant_field_action_nonfinite", "constant_pressure_action_nonfinite"},
-        {"constant_field_action_outside_primary_trace", "constant_pressure_action_outside_velocity_trace"},
-        {"constant_field_direction_zero_or_nonfinite", "constant_pressure_direction_zero_or_nonfinite"},
-        {"constant_field_kkt_unavailable", "constant_pressure_kkt_unavailable"},
-        {"constant_field_metrics_nonfinite", "constant_pressure_metrics_nonfinite"},
-        {"constant_field_multiplier_nonfinite", "constant_pressure_multiplier_nonfinite"},
-        {"constant_field_projection_nonfinite", "constant_pressure_projection_nonfinite"},
-        {"constant_field_residual_nonfinite", "constant_pressure_residual_nonfinite"},
-        {"invalid_primary_or_constraint_range", "invalid_velocity_or_pressure_range"},
-        {"mixed_primary_constraint_fields_not_identifiable", "mixed_velocity_pressure_fields_not_identifiable"},
-        {"nonzero_constraint_field_inhomogeneity", "nonzero_pressure_constraint_inhomogeneity"},
-        {"field_constraints_do_not_preserve_constants", "pressure_constraints_do_not_preserve_constants"},
-        {"constraint_correction_breakdown", "pressure_correction_breakdown"},
-        {"constraint_correction_increased_residual", "pressure_correction_increased_residual"},
-        {"constraint_correction_nonfinite", "pressure_correction_nonfinite"},
-        {"constraint_correction_not_stationary", "pressure_correction_not_stationary"},
-        {"constraint_pair_or_load_unavailable", "pressure_pair_or_load_unavailable"},
-        {"constraint_solution_storage_unavailable", "pressure_solution_storage_unavailable"},
-        {"constraint_space_unit_coefficients_do_not_represent_constant", "pressure_space_unit_coefficients_do_not_represent_constant"},
-        {"solution_outside_constraint_subspace", "solution_outside_pressure_subspace"},
-        {"unit_constraint_field_nonfinite", "unit_pressure_field_nonfinite"},
-    };
-    for (const auto& [key, name] : names) {
-        if (key == numerical) {
-            return name;
-        }
-    }
-    return numerical;
-}
+constexpr std::pair<std::string_view, std::string_view> certificate_reason_names[] = {
+    {"constant_field_action_nonfinite", "constant_pressure_action_nonfinite"},
+    {"constant_field_action_outside_primary_trace", "constant_pressure_action_outside_velocity_trace"},
+    {"constant_field_direction_zero_or_nonfinite", "constant_pressure_direction_zero_or_nonfinite"},
+    {"constant_field_kkt_unavailable", "constant_pressure_kkt_unavailable"},
+    {"constant_field_metrics_nonfinite", "constant_pressure_metrics_nonfinite"},
+    {"constant_field_multiplier_nonfinite", "constant_pressure_multiplier_nonfinite"},
+    {"constant_field_projection_nonfinite", "constant_pressure_projection_nonfinite"},
+    {"constant_field_residual_nonfinite", "constant_pressure_residual_nonfinite"},
+    {"invalid_primary_or_constraint_range", "invalid_velocity_or_pressure_range"},
+    {"mixed_primary_constraint_fields_not_identifiable", "mixed_velocity_pressure_fields_not_identifiable"},
+    {"nonzero_constraint_field_inhomogeneity", "nonzero_pressure_constraint_inhomogeneity"},
+    {"field_constraints_do_not_preserve_constants", "pressure_constraints_do_not_preserve_constants"},
+    {"constraint_correction_breakdown", "pressure_correction_breakdown"},
+    {"constraint_correction_increased_residual", "pressure_correction_increased_residual"},
+    {"constraint_correction_nonfinite", "pressure_correction_nonfinite"},
+    {"constraint_correction_not_stationary", "pressure_correction_not_stationary"},
+    {"constraint_pair_or_load_unavailable", "pressure_pair_or_load_unavailable"},
+    {"constraint_solution_storage_unavailable", "pressure_solution_storage_unavailable"},
+    {"constraint_space_unit_coefficients_do_not_represent_constant", "pressure_space_unit_coefficients_do_not_represent_constant"},
+    {"solution_outside_constraint_subspace", "solution_outside_pressure_subspace"},
+    {"unit_constraint_field_nonfinite", "unit_pressure_field_nonfinite"},
+};
 
 constexpr FE::analysis::ConstraintRangeRecordVocabulary certificate_records{
     .sample_heading = "NewtonSolver: free-surface conservative balance diagnostic=free_surface_conservative_balance",
@@ -88,7 +79,7 @@ constexpr FE::analysis::ConstraintRangeRecordVocabulary certificate_records{
     .work_norms = {"pressure_virtual_work_norm", "surface_energy_virtual_work_norm",
                    "gravitational_potential_virtual_work_norm", "physical_potential_virtual_work_norm",
                    "pressure_representability_load_virtual_work_norm", "conservative_balance_norm"},
-    .reason_name = physicalReason};
+    .reason_names = certificate_reason_names};
 
 } // namespace
 
