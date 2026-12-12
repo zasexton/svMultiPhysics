@@ -31,6 +31,13 @@
  * ChannelDeclaration is the one channel model.  EnergyBalanceCatalogue holds
  * the energy ledger's channels grouped by its four kinds.  Add no other
  * container of ChannelDeclaration.
+ *
+ * The same model also relates the named values of one record table
+ * (RecordValues): deriveChannels computes the channels whose identity is a
+ * derive, and firstChannelCheckFailure checks the flags of channels and the
+ * rows of an identity vocabulary (linear combinations, moment bounds,
+ * difference identities and presence conditions) and returns the text of the
+ * first failure.
  */
 
 #include "Systems/OperatorStageMetadata.h"
@@ -48,6 +55,9 @@
 
 namespace svmp {
 namespace FE {
+
+class RecordValues;
+
 namespace systems {
 
 /// What a channel measures.  The ledger keeps one list of channels per kind.
@@ -102,33 +112,120 @@ void appendEnergyChannelSource(std::ostream& stream,
                                std::string_view label,
                                const EnergyChannelSource& source);
 
+/// Whether a channel's value may be absent: an absent value fails the flags
+/// of an Always channel and holds those of an Optional one.
+enum class ChannelPresence : std::uint8_t { Always, Optional };
+
 /**
- * @brief How the ledger evaluates a derived (non-stored) channel.
+ * @brief One factor of a term: the value of the table named @p name ("{}"
+ *        takes the instance name).
  *
- * With dt the attempt's duration, E_c(x) the staged stored energy c at
- * endpoint x and P the named input:
+ * Value reads a real; Component reads component k of a real array, k being
+ * the component the row is evaluated for; SquaredNorm reads a real array as
+ * s = +0.0, then s = s + x_k * x_k for each component in ascending order.
+ */
+struct ChannelFactor {
+    std::string name{};
+    enum class Read : std::uint8_t { Value, Component, SquaredNorm } read{Read::Value};
+
+    bool operator==(const ChannelFactor&) const = default;
+};
+
+/// One term, evaluated left to right: ((scale * f1) * f2 * ...) / d1 / d2 ...
+struct ChannelTerm {
+    Real scale{1.0};
+    std::vector<ChannelFactor> factors{};
+    std::vector<ChannelFactor> divisors{};
+
+    bool operator==(const ChannelTerm&) const = default;
+};
+
+/// How a check row compares: Exact (==), Agree (finiteValuesAgree),
+/// MomentBound (momentBoundHolds) or DifferenceIdentity
+/// (differenceIdentityHolds), the last three with @p factor; None for a
+/// derive and for a presence condition.
+struct ChannelTolerance {
+    enum class Kind : std::uint8_t { None, Exact, Agree, MomentBound, DifferenceIdentity } kind{Kind::None};
+    Real factor{0.0};
+
+    bool operator==(const ChannelTolerance&) const = default;
+};
+
+/**
+ * @brief How a channel is evaluated, or what a check row requires.
+ *
+ * The energy ledger evaluates a derived (non-stored) channel by one of its
+ * rules.  With dt the attempt's duration, E_c(x) the staged stored energy c
+ * at endpoint x and P the named input:
  * - Supplied: the caller stages the value;
  * - StoredTransport: (sum_c E_c(physical endpoint) - sum_c E_c(before))
  *   - dt * P, over the stored channels listed in operands, in their order;
  * - DomainTransport: P - E_c(before) for the one stored channel in operands;
  * - StepWork: dt * P.
+ *
+ * deriveChannels and firstChannelCheckFailure evaluate the vocabulary rules
+ * over the named values of one table, each term as ChannelTerm states:
+ * - LinearCombination: s = sumInOrder(terms, signs).  With tolerance None it
+ *   derives its channel's value s.  As a check row its one operand is the
+ *   observed value, which holds when absent and otherwise must equal s
+ *   (Exact) or agree with it (Agree).
+ * - MomentBound: momentBoundHolds(term 0, term 1, factor).
+ * - DifferenceIdentity: operands {observed, minuend, subtrahend}; holds when
+ *   the observed value is absent, otherwise differenceIdentityHolds.
+ * - PresentIff: operands {observed, condition, ...}; holds when "the
+ *   observed value is present" equals "some condition is on", a condition
+ *   being on when it is present and is not the boolean false.
+ * A check row with components n > 0 is evaluated for k = 0..n-1; its
+ * operands and Component factors read component k.  Any other absent value
+ * fails a check row, and makes a derived value absent.
  */
 struct ChannelIdentity {
-    enum class Rule : std::uint8_t { Supplied, StoredTransport, DomainTransport, StepWork };
+    enum class Rule : std::uint8_t {
+        Supplied,
+        StoredTransport,
+        DomainTransport,
+        StepWork,
+        LinearCombination,
+        MomentBound,
+        DifferenceIdentity,
+        PresentIff
+    };
 
     Rule rule{Rule::Supplied};
-    /// The declared channels the rule reads, in evaluation order.
+    /// The named values the rule reads, in evaluation order (for a check row,
+    /// operands[0] is the observed value).
     std::vector<std::string> operands{};
     std::string input{};
+    std::vector<ChannelTerm> terms{};
+    /// +1 or -1 per term; empty adds every term.
+    std::vector<int> signs{};
+    ChannelTolerance tolerance{};
+    /// A check row's component count: 0 for a row of scalars.
+    std::size_t components{0};
+    /// The check row's own failure text; empty: the text of the call.
+    std::string failure{};
 
     bool operator==(const ChannelIdentity&) const = default;
 };
 
+/**
+ * @brief One named channel: the flags of its value and how it is evaluated.
+ *
+ * A present value has @p components components (a real or an integer for one
+ * component, a real array of that length otherwise); each component must be
+ * finite when @p finite, not negative when @p nonnegative and greater than
+ * zero when @p positive.  The energy ledger evaluates name, nonnegative and
+ * identity only; its catalogue refuses the other members.
+ */
 struct ChannelDeclaration {
     std::string name{};
     /// The staged value must not be negative (dissipation rates always).
     bool nonnegative{false};
     ChannelIdentity identity{};
+    std::size_t components{1};
+    bool positive{false};
+    bool finite{true};
+    ChannelPresence presence{ChannelPresence::Always};
 
     bool operator==(const ChannelDeclaration&) const = default;
 };
@@ -138,7 +235,10 @@ struct ChannelDeclaration {
  *
  * @p subject names the balance in messages.  Names
  * are unique within a kind; only non-stored channels declare identities, and
- * an identity names declared stored channels and one input.
+ * an identity names declared stored channels and one input.  A channel that
+ * sets a member the ledger does not evaluate (components, positive, finite,
+ * presence, or an identity's terms, signs, tolerance, components or failure)
+ * is refused, as is a vocabulary rule.
  */
 class EnergyBalanceCatalogue {
 public:
@@ -175,6 +275,39 @@ private:
  */
 [[nodiscard]] double sumInOrder(std::span<const double> values,
                                 std::span<const int> signs = {}) noexcept;
+
+/**
+ * @brief Enters in @p values, in declared order, the value of each channel of
+ *        @p channels whose identity is a LinearCombination with tolerance
+ *        None, under the channel's name: the absent value when any value it
+ *        reads is absent.
+ *
+ * A derive may read a channel derived before it.  Throws
+ * std::invalid_argument for a declaration defect or for a derived name the
+ * table already holds, and std::logic_error for a value the table does not
+ * hold or holds in a form its read does not take.
+ */
+void deriveChannels(std::span<const ChannelDeclaration> channels, RecordValues& values);
+
+/**
+ * @brief The text of the first failure among the flags of @p channels and the
+ *        rows of @p checks over @p values; std::nullopt when all hold.
+ *
+ * For each name of @p instances in order (once, with names unchanged, when
+ * there are none) "{}" in every name takes the instance name; the flags of
+ * the channels are checked in declared order, then the rows in declared
+ * order, a maximal run of consecutive rows with the same components n > 0
+ * being evaluated component by component (k outer, rows inner).  A failing
+ * row with its own failure text gives that text; any other failure gives
+ * @p failure.  Throws only for defects, as deriveChannels does; the caller
+ * throws its own type with the returned text.
+ */
+[[nodiscard]] std::optional<std::string_view> firstChannelCheckFailure(
+    std::span<const ChannelDeclaration> channels,
+    std::span<const ChannelIdentity> checks,
+    const RecordValues& values,
+    std::string_view failure,
+    std::span<const std::string_view> instances = {});
 
 /// sum(after) - before[0] - before[1] - ..., evaluated left to right.
 [[nodiscard]] double energyChange(std::span<const double> after,

@@ -7,16 +7,19 @@
 
 #include "Systems/EnergyBalanceLedger.h"
 
+#include "Core/LogRecord.h"
 #include "Systems/SummationRounding.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace svmp {
 namespace FE {
@@ -339,6 +342,435 @@ double transportCouplingWork(double energy_change, double dt, double power) noex
     return energy_change - dt * power;
 }
 
+// ---------------------------------------------------------------------------
+// Channel checks and derives over named values
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using IdentityRule = ChannelIdentity::Rule;
+using FactorRead = ChannelFactor::Read;
+using ToleranceKind = ChannelTolerance::Kind;
+
+[[noreturn]] void declarationDefect(const std::string& label, const std::string& what)
+{
+    throw std::invalid_argument("Channel '" + label + "' " + what + ".");
+}
+
+[[noreturn]] void valueDefect(const std::string& name, const std::string& what)
+{
+    throw std::logic_error("The channel value '" + name + "' " + what + ".");
+}
+
+/// A check row's name in defect messages: its first operand, else the first
+/// factor of its first term.
+std::string rowLabel(const ChannelIdentity& row)
+{
+    if (!row.operands.empty()) {
+        return row.operands.front();
+    }
+    if (!row.terms.empty() && !row.terms.front().factors.empty()) {
+        return row.terms.front().factors.front().name;
+    }
+    return "(unnamed check row)";
+}
+
+bool deriveIdentity(const ChannelIdentity& identity) noexcept
+{
+    return identity.rule == IdentityRule::LinearCombination &&
+           identity.tolerance.kind == ToleranceKind::None;
+}
+
+bool plainIdentity(const ChannelIdentity& identity)
+{
+    return identity == ChannelIdentity{};
+}
+
+/// The terms, signs and tolerance factor that every rule of the vocabulary
+/// requires; @p per_component when the row is evaluated per component.
+void requireVocabularyShape(const ChannelIdentity& identity,
+                            const std::string& label,
+                            bool per_component)
+{
+    if (!identity.input.empty()) {
+        declarationDefect(label, "names an input, which only the energy ledger reads");
+    }
+    if (!identity.signs.empty() && identity.signs.size() != identity.terms.size()) {
+        declarationDefect(label, "declares a sign count other than its term count");
+    }
+    for (const int sign : identity.signs) {
+        if (sign != 1 && sign != -1) {
+            declarationDefect(label, "declares a sign other than +1 or -1");
+        }
+    }
+    for (const auto& term : identity.terms) {
+        for (const auto* reads : {&term.factors, &term.divisors}) {
+            for (const auto& read : *reads) {
+                if (read.read == FactorRead::Component && !per_component) {
+                    declarationDefect(label, "reads a component in a row without components");
+                }
+            }
+        }
+    }
+    const auto kind = identity.tolerance.kind;
+    const Real factor = identity.tolerance.factor;
+    const bool takes_factor = kind == ToleranceKind::Agree || kind == ToleranceKind::MomentBound ||
+                              kind == ToleranceKind::DifferenceIdentity;
+    if (takes_factor ? !(finite(factor) && factor >= 0.0) : factor != 0.0) {
+        declarationDefect(label, "declares a tolerance factor its comparison does not take");
+    }
+}
+
+/// Refuses a check row that is not one of the vocabulary's check rules with
+/// its tolerance and operand count.
+void requireCheckRow(const ChannelIdentity& row)
+{
+    const auto label = rowLabel(row);
+    const auto kind = row.tolerance.kind;
+    const auto operand_count = row.operands.size();
+    bool operands_valid = false;
+    bool reads_terms = false;
+    switch (row.rule) {
+        case IdentityRule::LinearCombination:
+            if (kind == ToleranceKind::None) {
+                declarationDefect(label, "declares a derive as a check row");
+            }
+            if (kind != ToleranceKind::Exact && kind != ToleranceKind::Agree) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            operands_valid = operand_count == 1u;
+            reads_terms = true;
+            break;
+        case IdentityRule::MomentBound:
+            if (kind != ToleranceKind::MomentBound) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            if (row.terms.size() != 2u || !row.signs.empty()) {
+                declarationDefect(label, "declares a moment bound other than two unsigned terms");
+            }
+            operands_valid = operand_count == 0u;
+            reads_terms = true;
+            break;
+        case IdentityRule::DifferenceIdentity:
+            if (kind != ToleranceKind::DifferenceIdentity) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            operands_valid = operand_count == 3u;
+            break;
+        case IdentityRule::PresentIff:
+            if (kind != ToleranceKind::None) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            if (row.components != 0u) {
+                declarationDefect(label, "declares components for a presence condition");
+            }
+            operands_valid = operand_count >= 2u;
+            break;
+        case IdentityRule::Supplied:
+        case IdentityRule::StoredTransport:
+        case IdentityRule::DomainTransport:
+        case IdentityRule::StepWork:
+            declarationDefect(label, "declares a rule that is not a check");
+    }
+    if (!operands_valid) {
+        declarationDefect(label, "declares an operand count its rule does not take");
+    }
+    if (reads_terms ? row.terms.empty() : (!row.terms.empty() || !row.signs.empty())) {
+        declarationDefect(label, "declares terms its rule does not take");
+    }
+    requireVocabularyShape(row, label, row.components > 0u);
+}
+
+/// Refuses a channel whose identity is neither supplied nor a derive, or
+/// whose value would have no component.
+void requireChannelDeclaration(const ChannelDeclaration& channel)
+{
+    if (channel.components == 0u) {
+        declarationDefect(channel.name, "declares no component");
+    }
+    const auto& identity = channel.identity;
+    if (plainIdentity(identity)) {
+        return;
+    }
+    if (!deriveIdentity(identity)) {
+        declarationDefect(channel.name, "declares an identity other than a derive");
+    }
+    if (!identity.operands.empty() || identity.terms.empty() || identity.components != 0u ||
+        !identity.failure.empty()) {
+        declarationDefect(channel.name, "declares a derive other than terms of scalar reads");
+    }
+    requireVocabularyShape(identity, channel.name, false);
+}
+
+/// Where a rule reads: the table, the instance name that "{}" takes, and the
+/// row's component count with the component being evaluated.
+struct ReadScope {
+    const RecordValues* values{nullptr};
+    std::optional<std::string_view> instance{};
+    std::size_t components{0};
+    std::size_t component{0};
+};
+
+const RecordValue& lookup(const std::string& pattern, const ReadScope& scope, std::string& name)
+{
+    name = scope.instance.has_value() ? RecordValues::instanceText(pattern, *scope.instance) : pattern;
+    const RecordValue* value = scope.values->find(name);
+    if (value == nullptr) {
+        valueDefect(name, "is not in the table");
+    }
+    return *value;
+}
+
+/// The real a read takes from the value named @p pattern; std::nullopt for
+/// the absent value.
+std::optional<Real> readReal(const std::string& pattern, FactorRead read, const ReadScope& scope)
+{
+    std::string name;
+    const RecordValue& value = lookup(pattern, scope, name);
+    if (std::holds_alternative<std::monostate>(value)) {
+        return std::nullopt;
+    }
+    if (read == FactorRead::Value) {
+        if (const auto* real = std::get_if<Real>(&value)) {
+            return *real;
+        }
+        valueDefect(name, "is read as a real and holds another type");
+    }
+    const auto* array = std::get_if<std::vector<Real>>(&value);
+    if (array == nullptr) {
+        valueDefect(name, "is read by component or as a squared norm and holds no real array");
+    }
+    if (read == FactorRead::Component) {
+        if (array->size() < scope.components) {
+            valueDefect(name, "holds " + std::to_string(array->size()) +
+                                  " components where its row reads " +
+                                  std::to_string(scope.components));
+        }
+        return (*array)[scope.component];
+    }
+    Real sum{0.0};
+    for (const Real component : *array) {
+        sum = sum + component * component;
+    }
+    return sum;
+}
+
+std::optional<Real> evaluateTerm(const ChannelTerm& term, const ReadScope& scope)
+{
+    bool absent = false;
+    Real value = term.scale;
+    for (const auto& factor : term.factors) {
+        const auto x = readReal(factor.name, factor.read, scope);
+        absent = absent || !x.has_value();
+        value = x.has_value() ? value * *x : value;
+    }
+    for (const auto& divisor : term.divisors) {
+        const auto x = readReal(divisor.name, divisor.read, scope);
+        absent = absent || !x.has_value();
+        value = x.has_value() ? value / *x : value;
+    }
+    if (absent) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/// Every term in order; std::nullopt when any is absent (each is still read).
+std::optional<std::vector<double>> evaluateTerms(std::span<const ChannelTerm> terms,
+                                                 const ReadScope& scope)
+{
+    bool absent = false;
+    std::vector<double> values;
+    values.reserve(terms.size());
+    for (const auto& term : terms) {
+        const auto value = evaluateTerm(term, scope);
+        absent = absent || !value.has_value();
+        values.push_back(value.value_or(0.0));
+    }
+    if (absent) {
+        return std::nullopt;
+    }
+    return values;
+}
+
+/// {present, on}: on when present and not the boolean false.
+std::pair<bool, bool> conditionOf(const std::string& pattern, const ReadScope& scope)
+{
+    std::string name;
+    const RecordValue& value = lookup(pattern, scope, name);
+    if (std::holds_alternative<std::monostate>(value)) {
+        return {false, false};
+    }
+    if (const auto* flag = std::get_if<bool>(&value)) {
+        return {true, *flag};
+    }
+    if (std::holds_alternative<Real>(value) || std::holds_alternative<std::vector<Real>>(value)) {
+        return {true, true};
+    }
+    valueDefect(name, "is read as a condition and holds an integer, a text or named reals");
+}
+
+bool flagsHold(const ChannelDeclaration& channel, const ReadScope& scope)
+{
+    std::string name;
+    const RecordValue& value = lookup(channel.name, scope, name);
+    if (std::holds_alternative<std::monostate>(value)) {
+        return channel.presence == ChannelPresence::Optional;
+    }
+    Real single{0.0};
+    std::span<const Real> components;
+    if (const auto* real = std::get_if<Real>(&value)) {
+        components = std::span<const Real>(real, 1u);
+    } else if (const auto* signed_integer = std::get_if<std::int64_t>(&value)) {
+        single = static_cast<Real>(*signed_integer);
+        components = std::span<const Real>(&single, 1u);
+    } else if (const auto* unsigned_integer = std::get_if<std::uint64_t>(&value)) {
+        single = static_cast<Real>(*unsigned_integer);
+        components = std::span<const Real>(&single, 1u);
+    } else if (const auto* array = std::get_if<std::vector<Real>>(&value)) {
+        components = *array;
+    } else {
+        valueDefect(name, "holds no real, integer or real array");
+    }
+    if (components.size() != channel.components) {
+        valueDefect(name, "holds " + std::to_string(components.size()) +
+                              " components where its channel declares " +
+                              std::to_string(channel.components));
+    }
+    for (const Real component : components) {
+        if ((channel.finite && !finite(component)) || (channel.nonnegative && component < 0.0) ||
+            (channel.positive && !(component > 0.0))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool rowHolds(const ChannelIdentity& row, const ReadScope& scope)
+{
+    const FactorRead observed_read = scope.components > 0u ? FactorRead::Component : FactorRead::Value;
+    const Real factor = row.tolerance.factor;
+    switch (row.rule) {
+        case IdentityRule::LinearCombination: {
+            const auto observed = readReal(row.operands.front(), observed_read, scope);
+            const auto terms = evaluateTerms(row.terms, scope);
+            if (!observed.has_value()) {
+                return true;
+            }
+            if (!terms.has_value()) {
+                return false;
+            }
+            const double sum = sumInOrder(*terms, row.signs);
+            return row.tolerance.kind == ToleranceKind::Exact ? *observed == sum
+                                                              : finiteValuesAgree(*observed, sum, factor);
+        }
+        case IdentityRule::MomentBound: {
+            const auto terms = evaluateTerms(row.terms, scope);
+            return terms.has_value() && momentBoundHolds((*terms)[0], (*terms)[1], factor);
+        }
+        case IdentityRule::DifferenceIdentity: {
+            const auto observed = readReal(row.operands[0], observed_read, scope);
+            const auto minuend = readReal(row.operands[1], observed_read, scope);
+            const auto subtrahend = readReal(row.operands[2], observed_read, scope);
+            if (!observed.has_value()) {
+                return true;
+            }
+            return minuend.has_value() && subtrahend.has_value() &&
+                   differenceIdentityHolds(*observed, *minuend, *subtrahend, factor);
+        }
+        case IdentityRule::PresentIff: {
+            const bool observed_present = conditionOf(row.operands.front(), scope).first;
+            bool any_on = false;
+            for (std::size_t i = 1; i < row.operands.size(); ++i) {
+                any_on = conditionOf(row.operands[i], scope).second || any_on;
+            }
+            return observed_present == any_on;
+        }
+        case IdentityRule::Supplied:
+        case IdentityRule::StoredTransport:
+        case IdentityRule::DomainTransport:
+        case IdentityRule::StepWork:
+            break;
+    }
+    throw std::logic_error("A channel check row reached the checker with a rule that is not a check.");
+}
+
+} // namespace
+
+void deriveChannels(std::span<const ChannelDeclaration> channels, RecordValues& values)
+{
+    for (const auto& channel : channels) {
+        requireChannelDeclaration(channel);
+    }
+    for (const auto& channel : channels) {
+        if (!deriveIdentity(channel.identity)) {
+            continue;
+        }
+        if (values.find(channel.name) != nullptr) {
+            declarationDefect(channel.name, "is derived, and the table already holds it");
+        }
+        const auto terms = evaluateTerms(channel.identity.terms, ReadScope{.values = &values});
+        if (terms.has_value()) {
+            values.set(channel.name, sumInOrder(*terms, channel.identity.signs));
+        } else {
+            values.setAbsent(channel.name);
+        }
+    }
+}
+
+std::optional<std::string_view> firstChannelCheckFailure(std::span<const ChannelDeclaration> channels,
+                                                         std::span<const ChannelIdentity> checks,
+                                                         const RecordValues& values,
+                                                         std::string_view failure,
+                                                         std::span<const std::string_view> instances)
+{
+    for (const auto& channel : channels) {
+        requireChannelDeclaration(channel);
+    }
+    for (const auto& row : checks) {
+        requireCheckRow(row);
+    }
+    const auto first_failure =
+        [&](std::optional<std::string_view> instance) -> std::optional<std::string_view> {
+        ReadScope scope{.values = &values, .instance = instance};
+        for (const auto& channel : channels) {
+            if (!flagsHold(channel, scope)) {
+                return failure;
+            }
+        }
+        // A maximal run of rows with the same component count n > 0 is
+        // evaluated component by component; a row of scalars is a run alone.
+        for (std::size_t begin = 0; begin < checks.size();) {
+            const std::size_t components = checks[begin].components;
+            std::size_t end = begin + 1u;
+            while (components > 0u && end < checks.size() && checks[end].components == components) {
+                ++end;
+            }
+            scope.components = components;
+            for (std::size_t k = 0; k < std::max<std::size_t>(components, 1u); ++k) {
+                scope.component = k;
+                for (std::size_t r = begin; r < end; ++r) {
+                    if (!rowHolds(checks[r], scope)) {
+                        return checks[r].failure.empty() ? failure
+                                                         : std::string_view(checks[r].failure);
+                    }
+                }
+            }
+            begin = end;
+        }
+        return std::nullopt;
+    };
+    if (instances.empty()) {
+        return first_failure(std::nullopt);
+    }
+    for (const auto instance : instances) {
+        if (const auto text = first_failure(instance)) {
+            return text;
+        }
+    }
+    return std::nullopt;
+}
+
 // Evaluate the residual-work channels in declaration order.
 std::vector<double> evaluateResidualStepWork(std::span<const ResidualWorkPairing> pairings,
                                              std::span<const std::string> channels,
@@ -429,6 +861,13 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 }
             }
             const auto& identity = channel.identity;
+            if (channel.components != 1u || channel.positive || !channel.finite ||
+                channel.presence != ChannelPresence::Always || !identity.terms.empty() ||
+                !identity.signs.empty() || identity.tolerance != ChannelTolerance{} ||
+                identity.components != 0u || !identity.failure.empty()) {
+                throw std::invalid_argument(sentence(subject_) + " channel '" + qualified +
+                                            "' declares a member the ledger does not evaluate.");
+            }
             using Rule = ChannelIdentity::Rule;
             if (identity.rule == Rule::Supplied) {
                 if (!identity.operands.empty() || !identity.input.empty()) {
@@ -729,6 +1168,10 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
                     add(dt * input->value, 1);
                     break;
                 case Rule::Supplied:
+                case Rule::LinearCombination:
+                case Rule::MomentBound:
+                case Rule::DifferenceIdentity:
+                case Rule::PresentIff:
                     continue;
             }
             slots[i] = sumInOrder(terms, signs);

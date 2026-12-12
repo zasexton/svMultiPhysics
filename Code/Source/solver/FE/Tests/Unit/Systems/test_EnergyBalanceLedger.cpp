@@ -6,17 +6,25 @@
  */
 
 #include "Systems/EnergyBalanceLedger.h"
+#include "Core/LogRecord.h"
+#include "Systems/SummationRounding.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -479,6 +487,811 @@ TEST(EnergyBalanceLedger, ResidualStepWorkIsMinusDtTimesThePairingInDeclaredOrde
         (void)systems::evaluateResidualStepWork(
             std::span(pairings).first(2), channels, 0.25, "test work"),
         std::invalid_argument);
+}
+
+// The ledger catalogue refuses each member of the channel model it does not
+// evaluate, one at a time; a vocabulary rule with default members is still an
+// incomplete identity there.
+TEST(EnergyBalanceLedger, CatalogueRefusesMembersTheLedgerDoesNotEvaluate)
+{
+    using Channels = std::array<std::vector<ChannelDeclaration>, 4>;
+    const auto declare = [](ChannelDeclaration numerical) {
+        try {
+            const EnergyBalanceCatalogue declared(
+                "test energy", Channels{{{{.name = "kinetic"}}, {}, {}, {std::move(numerical)}}});
+            (void)declared;
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("accepted");
+    };
+    const std::string refused =
+        "Test energy channel 'numerical.n' declares a member the ledger does not evaluate.";
+    using systems::ChannelPresence;
+    using systems::ChannelTerm;
+    using Tolerance = systems::ChannelTolerance::Kind;
+    const std::vector<std::pair<std::string, ChannelDeclaration>> cases{
+        {"components", {.name = "n", .components = 2u}},
+        {"positive", {.name = "n", .positive = true}},
+        {"finite", {.name = "n", .finite = false}},
+        {"presence", {.name = "n", .presence = ChannelPresence::Optional}},
+        {"terms", {.name = "n", .identity = {.terms = {ChannelTerm{}}}}},
+        {"signs", {.name = "n", .identity = {.signs = {1}}}},
+        {"tolerance", {.name = "n", .identity = {.tolerance = {.kind = Tolerance::Agree, .factor = 1.0}}}},
+        {"identity components", {.name = "n", .identity = {.components = 3u}}},
+        {"failure", {.name = "n", .identity = {.failure = "text"}}},
+    };
+    for (const auto& [member, channel] : cases) {
+        EXPECT_EQ(declare(channel), refused) << member;
+    }
+    EXPECT_EQ(declare({.name = "n"}), "accepted");
+    EXPECT_EQ(declare({.name = "n", .identity = {.rule = Rule::MomentBound}}),
+              "Test energy channel 'numerical.n' declares an incomplete identity.");
+}
+
+// ---------------------------------------------------------------------------
+// The channel model over one table of named values: flags, check rows and
+// derives (deriveChannels, firstChannelCheckFailure)
+// ---------------------------------------------------------------------------
+
+using svmp::FE::Real;
+using svmp::FE::RecordValues;
+using systems::ChannelFactor;
+using systems::ChannelPresence;
+using systems::ChannelTerm;
+using systems::ChannelTolerance;
+using Read = ChannelFactor::Read;
+using Tolerance = ChannelTolerance::Kind;
+
+constexpr double kInf = std::numeric_limits<double>::infinity();
+constexpr double kEps = std::numeric_limits<double>::epsilon();
+constexpr std::string_view kCallText = "the call's text";
+
+ChannelFactor valueOf(std::string name)
+{
+    return ChannelFactor{.name = std::move(name)};
+}
+
+ChannelFactor componentOf(std::string name)
+{
+    return ChannelFactor{.name = std::move(name), .read = Read::Component};
+}
+
+ChannelFactor squaredNormOf(std::string name)
+{
+    return ChannelFactor{.name = std::move(name), .read = Read::SquaredNorm};
+}
+
+ChannelTerm termOf(std::vector<ChannelFactor> factors,
+                   std::vector<ChannelFactor> divisors = {},
+                   double scale = 1.0)
+{
+    return ChannelTerm{.scale = scale, .factors = std::move(factors), .divisors = std::move(divisors)};
+}
+
+/// A derive of @p terms with @p signs on the channel @p name.
+ChannelDeclaration derived(std::string name, std::vector<ChannelTerm> terms, std::vector<int> signs = {})
+{
+    return ChannelDeclaration{
+        .name = std::move(name),
+        .identity = {.rule = Rule::LinearCombination, .terms = std::move(terms), .signs = std::move(signs)},
+    };
+}
+
+/// The text of the first failure, or "holds".
+std::string checked(std::span<const ChannelDeclaration> channels,
+                    std::span<const ChannelIdentity> checks,
+                    const RecordValues& values,
+                    std::span<const std::string_view> instances = {})
+{
+    const auto failure = systems::firstChannelCheckFailure(channels, checks, values, kCallText, instances);
+    return failure.has_value() ? std::string(*failure) : std::string("holds");
+}
+
+bool rowHolds(const ChannelIdentity& row, const RecordValues& values)
+{
+    return checked({}, std::span<const ChannelIdentity>(&row, 1u), values) == "holds";
+}
+
+/// The value derived for @p channel over @p values (absent: std::nullopt).
+std::optional<Real> derive(const ChannelDeclaration& channel, RecordValues values)
+{
+    systems::deriveChannels(std::span<const ChannelDeclaration>(&channel, 1u), values);
+    return values.real(channel.name);
+}
+
+TEST(ChannelModel, PresenceDecidesAnAbsentValue)
+{
+    const std::vector<ChannelDeclaration> always{{.name = "a"}};
+    const std::vector<ChannelDeclaration> optional{{.name = "a", .presence = ChannelPresence::Optional}};
+    RecordValues values;
+    values.setAbsent("a");
+    EXPECT_EQ(checked(always, {}, values), kCallText);
+    EXPECT_EQ(checked(optional, {}, values), "holds");
+    values.set("a", 1.0);
+    EXPECT_EQ(checked(always, {}, values), "holds");
+    EXPECT_EQ(checked(optional, {}, values), "holds");
+    // A present value of an Optional channel meets its flags.
+    values.set("a", kNaN);
+    EXPECT_EQ(checked(optional, {}, values), kCallText);
+}
+
+TEST(ChannelModel, FiniteFlagChecksEveryComponent)
+{
+    const std::vector<ChannelDeclaration> finite{{.name = "v", .components = 3u}};
+    const std::vector<ChannelDeclaration> unchecked{{.name = "v", .components = 3u, .finite = false}};
+    for (const double bad : {kNaN, kInf, -kInf}) {
+        RecordValues values;
+        values.set("v", std::vector<Real>{1.0, -2.0, bad});
+        EXPECT_EQ(checked(finite, {}, values), kCallText) << bad;
+        EXPECT_EQ(checked(unchecked, {}, values), "holds") << bad;
+    }
+    RecordValues values;
+    values.set("v", std::vector<Real>{1.0, -2.0, 3.0});
+    EXPECT_EQ(checked(finite, {}, values), "holds");
+}
+
+TEST(ChannelModel, NonnegativeFlagRefusesOnlyNegativeValues)
+{
+    const std::vector<ChannelDeclaration> nonnegative{{.name = "x", .nonnegative = true}};
+    const std::vector<ChannelDeclaration> sign_only{{.name = "x", .nonnegative = true, .finite = false}};
+    const auto with = [](auto value) {
+        RecordValues values;
+        values.set("x", value);
+        return values;
+    };
+    EXPECT_EQ(checked(nonnegative, {}, with(-1.0)), kCallText);
+    EXPECT_EQ(checked(nonnegative, {}, with(-0.0)), "holds");
+    EXPECT_EQ(checked(nonnegative, {}, with(0.0)), "holds");
+    // NaN is not negative: it passes this flag and fails the finite flag.
+    EXPECT_EQ(checked(sign_only, {}, with(kNaN)), "holds");
+    EXPECT_EQ(checked(nonnegative, {}, with(kNaN)), kCallText);
+    EXPECT_EQ(checked(nonnegative, {}, with(std::int64_t{-1})), kCallText);
+    EXPECT_EQ(checked(nonnegative, {}, with(std::int64_t{0})), "holds");
+}
+
+TEST(ChannelModel, PositiveFlagRefusesZeroNegativeZeroAndNaN)
+{
+    const std::vector<ChannelDeclaration> positive{{.name = "x", .positive = true, .finite = false}};
+    const auto with = [](auto value) {
+        RecordValues values;
+        values.set("x", value);
+        return values;
+    };
+    EXPECT_EQ(checked(positive, {}, with(0.0)), kCallText);
+    EXPECT_EQ(checked(positive, {}, with(-0.0)), kCallText);
+    EXPECT_EQ(checked(positive, {}, with(kNaN)), kCallText);
+    EXPECT_EQ(checked(positive, {}, with(-1.0)), kCallText);
+    EXPECT_EQ(checked(positive, {}, with(1.0)), "holds");
+    EXPECT_EQ(checked(positive, {}, with(std::numeric_limits<double>::denorm_min())), "holds");
+    // An unsigned count is read as its real: zero fails, one holds.
+    EXPECT_EQ(checked(positive, {}, with(std::size_t{0})), kCallText);
+    EXPECT_EQ(checked(positive, {}, with(std::size_t{1})), "holds");
+}
+
+// A term is ((scale * f1) * f2 * ...) / d1 / ..., left to right; a squared
+// norm sums from +0.0 in ascending component order.
+TEST(ChannelModel, TermsEvaluateLeftToRight)
+{
+    const auto product = derived("t", {termOf({valueOf("a"), valueOf("b")}, {valueOf("c"), valueOf("d")}, 2.0)});
+    const std::vector<double> grid{0.1, -0.3, 3.0, 7.0 / 3.0, 1.0e-300, 1.0e300, -0.0, 0.0};
+    std::size_t compared = 0u;
+    for (const double a : grid) {
+        for (const double b : grid) {
+            for (const double c : grid) {
+                for (const double d : grid) {
+                    RecordValues values;
+                    values.set("a", a).set("b", b).set("c", c).set("d", d);
+                    const auto t = derive(product, values);
+                    ASSERT_TRUE(t.has_value());
+                    EXPECT_TRUE(sameBits(*t, ((2.0 * a) * b) / c / d)) << a << " " << b << " " << c << " " << d;
+                    ++compared;
+                }
+            }
+        }
+    }
+    EXPECT_EQ(compared, 4096u);
+
+    const auto norm = derived("n", {termOf({squaredNormOf("v")})});
+    RecordValues values;
+    values.set("v", std::vector<Real>{1.0e8, 1.0, 1.0});
+    // Ascending: (1e16 + 1) + 1 rounds to 1e16; descending would give 1e16 + 2.
+    EXPECT_TRUE(sameBits(*derive(norm, values), ((0.0 + 1.0e16) + 1.0) + 1.0));
+    EXPECT_TRUE(sameBits(*derive(norm, values), 1.0e16));
+    values.set("v", std::vector<Real>{-0.0, -0.0});
+    EXPECT_FALSE(std::signbit(*derive(norm, values)));
+    values.set("v", std::vector<Real>{});
+    EXPECT_TRUE(sameBits(*derive(norm, values), 0.0));
+}
+
+TEST(ChannelModel, LinearCombinationDerivesInDeclaredOrder)
+{
+    RecordValues values;
+    values.set("a", 1.0e16).set("b", 1.0).set("c", -1.0e16).set("d", 1.0e16);
+    // (1e16 + 1) + -1e16 is 0, not 1.
+    EXPECT_TRUE(sameBits(*derive(derived("t", {termOf({valueOf("a")}), termOf({valueOf("b")}),
+                                               termOf({valueOf("c")})}),
+                                 values),
+                         0.0));
+    EXPECT_TRUE(sameBits(*derive(derived("t",
+                                         {termOf({valueOf("a")}), termOf({valueOf("b")}), termOf({valueOf("d")})},
+                                         {1, 1, -1}),
+                                 values),
+                         (1.0e16 + 1.0) - 1.0e16));
+    // A first sign -1 negates the first term.
+    EXPECT_TRUE(std::signbit(*derive(derived("t", {termOf({valueOf("a")})}, {-1}), values)));
+
+    // An absent value makes the derived value absent; later derives read
+    // earlier ones, in declared order.
+    values.setAbsent("e");
+    const std::vector<ChannelDeclaration> chain{
+        derived("t", {termOf({valueOf("a")}), termOf({valueOf("b")})}, {1, -1}),
+        derived("u", {termOf({valueOf("t")}, {}, 2.0)}),
+        derived("w", {termOf({valueOf("a")}), termOf({valueOf("e")})}),
+        derived("z", {termOf({valueOf("w")})}),
+    };
+    auto table = values;
+    systems::deriveChannels(chain, table);
+    EXPECT_TRUE(sameBits(*table.real("t"), 1.0e16 - 1.0));
+    EXPECT_TRUE(sameBits(*table.real("u"), 2.0 * (1.0e16 - 1.0)));
+    EXPECT_FALSE(table.real("w").has_value());
+    EXPECT_FALSE(table.real("z").has_value());
+    // A supplied channel is not derived.
+    auto supplied = values;
+    const std::vector<ChannelDeclaration> plain{{.name = "a"}};
+    systems::deriveChannels(plain, supplied);
+    EXPECT_TRUE(sameBits(*supplied.real("a"), 1.0e16));
+    // A derived name the table already holds is refused.
+    EXPECT_THROW(systems::deriveChannels(chain, table), std::invalid_argument);
+}
+
+// The finite agreement: Agree is finiteValuesAgree of the observed value and
+// the sum; Exact is ==; an absent observed value holds.
+TEST(ChannelModel, LinearCombinationChecksCompareTheObservedValue)
+{
+    const ChannelIdentity agree{
+        .rule = Rule::LinearCombination,
+        .operands = {"o"},
+        .terms = {termOf({valueOf("a")}), termOf({valueOf("b")})},
+        .signs = {1, -1},
+        .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0},
+    };
+    const auto holds = [&agree](double o, double a, double b) {
+        RecordValues values;
+        values.set("o", o).set("a", a).set("b", b);
+        return rowHolds(agree, values);
+    };
+    // 4 - 1 = 3; below 3 the scale is 3, and 3 - 1024 * eps * 3 is representable.
+    const double tolerance = 1024.0 * kEps * 3.0;
+    const double edge = 3.0 - tolerance;
+    ASSERT_EQ(3.0 - edge, tolerance);
+    EXPECT_TRUE(holds(3.0, 4.0, 1.0));
+    EXPECT_TRUE(holds(edge, 4.0, 1.0));
+    EXPECT_FALSE(holds(std::nextafter(edge, -kInf), 4.0, 1.0));
+    EXPECT_FALSE(holds(kNaN, 4.0, 1.0));
+    EXPECT_FALSE(holds(3.0, kInf, 1.0));
+    // Equal to finiteValuesAgree on a grid.
+    const std::vector<double> grid{0.0, -0.0, 1.0, -1.0, 3.0, edge, std::nextafter(edge, -kInf), 1.0e16,
+                                   1.0e300, -1.0e300, std::numeric_limits<double>::max(), kInf, kNaN};
+    for (const double o : grid) {
+        for (const double a : grid) {
+            for (const double b : grid) {
+                EXPECT_EQ(holds(o, a, b), systems::finiteValuesAgree(o, a - b, 1024.0)) << o << " " << a << " " << b;
+            }
+        }
+    }
+
+    ChannelIdentity exact{
+        .rule = Rule::LinearCombination,
+        .operands = {"o"},
+        .terms = {termOf({valueOf("a")})},
+        .tolerance = {.kind = Tolerance::Exact},
+    };
+    RecordValues values;
+    values.set("o", 0.0).set("a", -0.0);
+    EXPECT_TRUE(rowHolds(exact, values));
+    values.set("o", kNaN).set("a", kNaN);
+    EXPECT_FALSE(rowHolds(exact, values));
+    values.set("o", 1.0).set("a", std::nextafter(1.0, 2.0));
+    EXPECT_FALSE(rowHolds(exact, values));
+    // An absent observed value holds; an absent term with a present observed
+    // value fails.
+    values.setAbsent("o");
+    EXPECT_TRUE(rowHolds(exact, values));
+    values.set("o", 1.0).setAbsent("a");
+    EXPECT_FALSE(rowHolds(exact, values));
+}
+
+// Rows of today's identity shapes evaluate their expression trees as the
+// checks they replace, written inline as they read: near (factor 1024),
+// bounded_moment and near_difference (factor 2048).
+TEST(ChannelModel, RowsDecideAsTheChecksWrittenInline)
+{
+    const auto near = [](Real lhs, Real rhs) {
+        if (!std::isfinite(lhs) || !std::isfinite(rhs)) {
+            return false;
+        }
+        const Real scale = std::max({Real{1.0}, std::abs(lhs), std::abs(rhs)});
+        return std::abs(lhs - rhs) <= Real{1024.0} * std::numeric_limits<Real>::epsilon() * scale;
+    };
+    const auto bounded_moment = [](Real moment_squared, Real bound) {
+        const Real scale = std::max({Real{1.0}, std::abs(moment_squared), std::abs(bound)});
+        return std::isfinite(moment_squared) && std::isfinite(bound) &&
+               moment_squared <= bound + Real{2048.0} * std::numeric_limits<Real>::epsilon() * scale;
+    };
+    const auto near_difference = [](Real observed, Real negative, Real positive) {
+        if (!std::isfinite(observed) || !std::isfinite(negative) || !std::isfinite(positive)) {
+            return false;
+        }
+        const Real scale =
+            std::max({Real{1.0}, std::abs(observed), std::abs(negative), std::abs(positive)});
+        return std::abs(observed - (negative - positive)) <=
+               Real{2048.0} * std::numeric_limits<Real>::epsilon() * scale;
+    };
+    const auto squared_norm = [](const std::vector<Real>& values) {
+        Real result{0.0};
+        for (const auto value : values) {
+            result += value * value;
+        }
+        return result;
+    };
+    const ChannelTolerance agree{.kind = Tolerance::Agree, .factor = 1024.0};
+    const ChannelTolerance bound{.kind = Tolerance::MomentBound, .factor = 2048.0};
+    const ChannelTolerance difference{.kind = Tolerance::DifferenceIdentity, .factor = 2048.0};
+    const auto check = [](std::vector<std::string> operands, std::vector<ChannelTerm> terms, std::vector<int> signs,
+                          ChannelTolerance tolerance, std::size_t components) {
+        const Rule rule = tolerance.kind == Tolerance::MomentBound          ? Rule::MomentBound
+                          : tolerance.kind == Tolerance::DifferenceIdentity ? Rule::DifferenceIdentity
+                                                                            : Rule::LinearCombination;
+        return ChannelIdentity{.rule = rule,
+                               .operands = std::move(operands),
+                               .terms = std::move(terms),
+                               .signs = std::move(signs),
+                               .tolerance = tolerance,
+                               .components = components};
+    };
+    const std::vector<ChannelIdentity> rows{
+        // 0: o ~ a + b; 1: o ~ a - b; 2: o ~ c * a; 3: o ~ a / m
+        check({"o"}, {termOf({valueOf("a")}), termOf({valueOf("b")})}, {1, 1}, agree, 0u),
+        check({"o"}, {termOf({valueOf("a")}), termOf({valueOf("b")})}, {1, -1}, agree, 0u),
+        check({"o"}, {termOf({valueOf("c"), valueOf("a")})}, {}, agree, 0u),
+        check({"o"}, {termOf({valueOf("a")}, {valueOf("m")})}, {}, agree, 0u),
+        // 4: (a * a) <= (m * b); 5: |v|^2 <= (m * b); 6: (2 * a) / c <= (m * b) * b; 7: |v|^2 <= (2 * m) * a
+        check({}, {termOf({valueOf("a"), valueOf("a")}), termOf({valueOf("m"), valueOf("b")})}, {}, bound, 0u),
+        check({}, {termOf({squaredNormOf("v")}), termOf({valueOf("m"), valueOf("b")})}, {}, bound, 0u),
+        check({}, {termOf({valueOf("a")}, {valueOf("c")}, 2.0), termOf({valueOf("m"), valueOf("b"), valueOf("b")})},
+              {}, bound, 0u),
+        check({}, {termOf({squaredNormOf("v")}), termOf({valueOf("m"), valueOf("a")}, {}, 2.0)}, {}, bound, 0u),
+        // 8: v[k] ~ (c * m) * w[k]; 9: v[k] ~ (c * w[k]) * m; 10: v[k] vs w[k] - x[k]
+        check({"v"}, {termOf({valueOf("c"), valueOf("m"), componentOf("w")})}, {}, agree, 3u),
+        check({"v"}, {termOf({valueOf("c"), componentOf("w"), valueOf("m")})}, {}, agree, 3u),
+        check({"v", "w", "x"}, {}, {}, difference, 3u),
+    };
+    std::mt19937_64 generator(20261214u);
+    std::uniform_real_distribution<Real> exponent(Real{-6.0}, Real{6.0});
+    std::uniform_real_distribution<Real> offset(Real{-2.0}, Real{2.0});
+    std::bernoulli_distribution negative(0.3);
+    const auto random = [&] {
+        return (negative(generator) ? Real{-1.0} : Real{1.0}) * std::pow(Real{10.0}, exponent(generator));
+    };
+    // A value placed within a few tolerances of @p target.
+    const auto near_to = [&](Real target, Real factor) {
+        return target + offset(generator) * factor * kEps * std::max(Real{1.0}, std::abs(target));
+    };
+    std::array<std::size_t, 11> holding{};
+    std::array<std::size_t, 11> failing{};
+    for (int sample = 0; sample < 4000; ++sample) {
+        const Real a = random();
+        const Real b = std::abs(random());
+        const Real c = random();
+        const Real m = std::abs(random());
+        std::vector<Real> w{random(), random(), random()};
+        std::vector<Real> x{random(), random(), random()};
+        const int shape = sample % 11;
+        // The observed values sit near each row's expected value so that both
+        // decisions occur.
+        Real o = 0.0;
+        std::vector<Real> v(3u);
+        Real a_row = a;
+        Real b_row = b;
+        switch (shape) {
+            case 0: o = near_to(a + b, 1024.0); break;
+            case 1: o = near_to(a - b, 1024.0); break;
+            case 2: o = near_to(c * a, 1024.0); break;
+            case 3: o = near_to(a / m, 1024.0); break;
+            case 4: b_row = near_to(a * a, 2048.0) / m; break;
+            case 5: v = {random(), random(), random()}; b_row = near_to(squared_norm(v), 2048.0) / m; break;
+            case 6: a_row = std::abs(a); b_row = std::sqrt(std::abs(near_to(2.0 * a_row / c, 2048.0) / m)); break;
+            case 7: v = {random(), random(), random()}; a_row = near_to(squared_norm(v), 2048.0) / (2.0 * m); break;
+            case 8:
+                for (std::size_t k = 0; k < 3u; ++k) {
+                    v[k] = near_to(c * m * w[k], 1024.0);
+                }
+                break;
+            case 9:
+                for (std::size_t k = 0; k < 3u; ++k) {
+                    v[k] = near_to(c * w[k] * m, 1024.0);
+                }
+                break;
+            default:
+                for (std::size_t k = 0; k < 3u; ++k) {
+                    v[k] = near_to(w[k] - x[k], 2048.0);
+                }
+                break;
+        }
+        RecordValues values;
+        values.set("o", o).set("a", a_row).set("b", b_row).set("c", c).set("m", m).set("v", v).set("w", w).set("x", x);
+        bool expected = false;
+        switch (shape) {
+            case 0: expected = near(o, a_row + b_row); break;
+            case 1: expected = near(o, a_row - b_row); break;
+            case 2: expected = near(o, c * a_row); break;
+            case 3: expected = near(o, a_row / m); break;
+            case 4: expected = bounded_moment(a_row * a_row, m * b_row); break;
+            case 5: expected = bounded_moment(squared_norm(v), m * b_row); break;
+            case 6: expected = bounded_moment(Real{2.0} * a_row / c, m * b_row * b_row); break;
+            case 7: expected = bounded_moment(squared_norm(v), Real{2.0} * m * a_row); break;
+            case 8:
+            case 9:
+            default:
+                expected = true;
+                for (std::size_t k = 0; k < 3u; ++k) {
+                    const bool component_holds = shape == 8   ? near(v[k], c * m * w[k])
+                                                 : shape == 9 ? near(v[k], c * w[k] * m)
+                                                              : near_difference(v[k], w[k], x[k]);
+                    expected = expected && component_holds;
+                }
+                break;
+        }
+        const bool holds = rowHolds(rows[static_cast<std::size_t>(shape)], values);
+        EXPECT_EQ(holds, expected) << "row " << shape << " sample " << sample;
+        (holds ? holding : failing)[static_cast<std::size_t>(shape)] += 1u;
+    }
+    for (std::size_t shape = 0; shape < 11u; ++shape) {
+        EXPECT_GT(holding[shape], 20u) << "row " << shape;
+        EXPECT_GT(failing[shape], 20u) << "row " << shape;
+    }
+}
+
+TEST(ChannelModel, MomentBoundRowsUseTheMomentBound)
+{
+    const ChannelIdentity row{
+        .rule = Rule::MomentBound,
+        .terms = {termOf({valueOf("m")}), termOf({valueOf("b")})},
+        .tolerance = {.kind = Tolerance::MomentBound, .factor = 2048.0},
+    };
+    const double edge = 4.0 + 2048.0 * kEps * 4.0;
+    const std::vector<double> grid{0.0, -0.0, 1.0, 4.0, edge, std::nextafter(edge, kInf), 1.0e300,
+                                   std::numeric_limits<double>::max(), -1.0, kInf, -kInf, kNaN};
+    for (const double m : grid) {
+        for (const double b : grid) {
+            RecordValues values;
+            values.set("m", m).set("b", b);
+            EXPECT_EQ(rowHolds(row, values), systems::momentBoundHolds(m, b, 2048.0)) << m << " " << b;
+        }
+    }
+    // Any absent value fails a moment bound.
+    RecordValues values;
+    values.set("m", 0.0).setAbsent("b");
+    EXPECT_FALSE(rowHolds(row, values));
+    values.setAbsent("m").set("b", 1.0);
+    EXPECT_FALSE(rowHolds(row, values));
+}
+
+TEST(ChannelModel, DifferenceIdentityRowsHoldPerComponentAndAreNotSymmetric)
+{
+    const ChannelIdentity row{
+        .rule = Rule::DifferenceIdentity,
+        .operands = {"o", "m", "s"},
+        .tolerance = {.kind = Tolerance::DifferenceIdentity, .factor = 2048.0},
+        .components = 3u,
+    };
+    const ChannelIdentity swapped{
+        .rule = Rule::DifferenceIdentity,
+        .operands = {"o", "s", "m"},
+        .tolerance = {.kind = Tolerance::DifferenceIdentity, .factor = 2048.0},
+        .components = 3u,
+    };
+    RecordValues values;
+    values.set("o", std::vector<Real>{3.0, -1.0, 0.0}).set("m", std::vector<Real>{4.0, 1.0, 2.0});
+    values.set("s", std::vector<Real>{1.0, 2.0, 2.0});
+    EXPECT_TRUE(rowHolds(row, values));
+    EXPECT_FALSE(rowHolds(swapped, values));
+    const std::vector<double> grid{0.0, 1.0, -1.0, 3.0, 4.0, 3.0 + 2048.0 * kEps * 4.0,
+                                   std::nextafter(3.0 + 2048.0 * kEps * 4.0, kInf), 1.0e300, kInf, kNaN};
+    for (const double o : grid) {
+        for (const double m : grid) {
+            for (const double s : grid) {
+                // The second component carries the grid; the others hold.
+                values.set("o", std::vector<Real>{3.0, o, 0.0});
+                values.set("m", std::vector<Real>{4.0, m, 2.0});
+                values.set("s", std::vector<Real>{1.0, s, 2.0});
+                EXPECT_EQ(rowHolds(row, values), systems::differenceIdentityHolds(o, m, s, 2048.0))
+                    << o << " " << m << " " << s;
+            }
+        }
+    }
+    // An absent observed value holds; an absent minuend fails.
+    values.setAbsent("o");
+    EXPECT_TRUE(rowHolds(row, values));
+    values.set("o", std::vector<Real>{3.0, 1.0, 0.0}).setAbsent("m");
+    EXPECT_FALSE(rowHolds(row, values));
+}
+
+TEST(ChannelModel, PresentIffComparesPresenceWithItsConditions)
+{
+    const ChannelIdentity row{.rule = Rule::PresentIff, .operands = {"o", "switch"}};
+    const auto holds = [&row](std::optional<double> observed, auto condition) {
+        RecordValues values;
+        values.set("o", observed).set("switch", condition);
+        return rowHolds(row, values);
+    };
+    EXPECT_TRUE(holds(1.0, true));
+    EXPECT_FALSE(holds(std::nullopt, true));
+    EXPECT_FALSE(holds(1.0, false));
+    EXPECT_TRUE(holds(std::nullopt, false));
+    // A present real is on, even at 0.0; an absent condition is off.
+    EXPECT_TRUE(holds(1.0, 0.0));
+    EXPECT_FALSE(holds(std::nullopt, 0.0));
+    EXPECT_TRUE(holds(std::nullopt, std::optional<double>{}));
+    EXPECT_FALSE(holds(2.0, std::optional<double>{}));
+    // Any of two conditions; a real array is on.
+    const ChannelIdentity any{.rule = Rule::PresentIff, .operands = {"o", "c1", "c2"}};
+    RecordValues values;
+    values.set("o", 1.0).setAbsent("c1").set("c2", std::vector<Real>{0.0, 0.0, 0.0});
+    EXPECT_TRUE(rowHolds(any, values));
+    values.setAbsent("c2");
+    EXPECT_FALSE(rowHolds(any, values));
+    values.setAbsent("o");
+    EXPECT_TRUE(rowHolds(any, values));
+}
+
+// Consecutive rows with the same component count are evaluated component by
+// component: the first failing component decides, then the declared order.
+TEST(ChannelModel, ComponentRunsEvaluateComponentByComponent)
+{
+    const auto row = [](std::string observed, std::string failure, std::size_t components) {
+        return ChannelIdentity{
+            .rule = Rule::DifferenceIdentity,
+            .operands = {std::move(observed), "m", "s"},
+            .tolerance = {.kind = Tolerance::DifferenceIdentity, .factor = 2048.0},
+            .components = components,
+            .failure = std::move(failure),
+        };
+    };
+    // m - s = {1, 1, 1}; "good" holds at every component.
+    RecordValues values;
+    values.set("m", std::vector<Real>{2.0, 2.0, 2.0}).set("s", std::vector<Real>{1.0, 1.0, 1.0});
+    values.set("good", std::vector<Real>{1.0, 1.0, 1.0});
+    values.set("fails_at_0", std::vector<Real>{5.0, 1.0, 1.0});
+    values.set("fails_at_1", std::vector<Real>{1.0, 5.0, 1.0});
+    const std::vector<ChannelIdentity> late_then_early{row("fails_at_1", "first", 3u), row("fails_at_0", "second", 3u)};
+    EXPECT_EQ(checked({}, late_then_early, values), "second");
+    const std::vector<ChannelIdentity> same_component{row("fails_at_0", "first", 3u), row("fails_at_0", "second", 3u)};
+    EXPECT_EQ(checked({}, same_component, values), "first");
+    // A row with another component count ends the run.
+    const std::vector<ChannelIdentity> broken{row("fails_at_1", "first", 3u), row("good", "between", 2u),
+                                              row("fails_at_0", "second", 3u)};
+    EXPECT_EQ(checked({}, broken, values), "first");
+    const std::vector<ChannelIdentity> holding{row("good", "first", 3u), row("good", "second", 3u)};
+    EXPECT_EQ(checked({}, holding, values), "holds");
+}
+
+// "{}" takes each instance name in order; the checks of one instance all run
+// before those of the next.
+TEST(ChannelModel, InstancesSubstituteNamesInOrder)
+{
+    const auto equal = [](std::string observed, std::string expected, std::string failure) {
+        return ChannelIdentity{
+            .rule = Rule::LinearCombination,
+            .operands = {std::move(observed)},
+            .terms = {termOf({valueOf(std::move(expected))})},
+            .tolerance = {.kind = Tolerance::Exact},
+            .failure = std::move(failure),
+        };
+    };
+    const std::vector<ChannelIdentity> rows{equal("{}.a", "shared", "A"), equal("{}.b", "{}.c", "B")};
+    const std::vector<ChannelDeclaration> channels{{.name = "{}.a"}};
+    RecordValues values;
+    values.set("shared", 1.0);
+    values.set("first.a", 1.0).set("first.b", 1.0).set("first.c", 2.0);   // B fails
+    values.set("second.a", 2.0).set("second.b", 1.0).set("second.c", 1.0); // A fails
+    const std::vector<std::string_view> forward{"first", "second"};
+    const std::vector<std::string_view> backward{"second", "first"};
+    EXPECT_EQ(checked(channels, rows, values, forward), "B");
+    EXPECT_EQ(checked(channels, rows, values, backward), "A");
+    values.set("first.c", 1.0).set("second.a", 1.0);
+    EXPECT_EQ(checked(channels, rows, values, forward), "holds");
+    // An instance's channel flags run before its rows.
+    values.set("second.a", kNaN).set("first.c", 2.0);
+    EXPECT_EQ(checked(channels, rows, values, backward), kCallText);
+    // Without instances a name keeps its "{}".
+    RecordValues plain;
+    plain.set("{}.a", 1.0).set("shared", 2.0);
+    EXPECT_EQ(checked(channels, std::span<const ChannelIdentity>(rows).first(1u), plain), "A");
+}
+
+TEST(ChannelModel, FlagsRunBeforeRowsAndARowTextWins)
+{
+    const std::vector<ChannelDeclaration> channels{{.name = "x"}};
+    ChannelIdentity row{
+        .rule = Rule::LinearCombination,
+        .operands = {"o"},
+        .terms = {termOf({valueOf("a")})},
+        .tolerance = {.kind = Tolerance::Exact},
+        .failure = "the row's text",
+    };
+    std::vector<ChannelIdentity> rows{row};
+    RecordValues values;
+    values.set("x", kNaN).set("o", 1.0).set("a", 2.0);
+    EXPECT_EQ(checked(channels, rows, values), kCallText);
+    values.set("x", 0.0);
+    EXPECT_EQ(checked(channels, rows, values), "the row's text");
+    rows.front().failure.clear();
+    EXPECT_EQ(checked(channels, rows, values), kCallText);
+    values.set("a", 1.0);
+    EXPECT_EQ(checked(channels, rows, values), "holds");
+}
+
+// A value the table does not hold, or holds in a form its read does not take,
+// is a defect of the producer: std::logic_error.
+TEST(ChannelModel, ProducerDefectsThrowLogicError)
+{
+    const ChannelIdentity equal{
+        .rule = Rule::LinearCombination,
+        .operands = {"o"},
+        .terms = {termOf({valueOf("a")})},
+        .tolerance = {.kind = Tolerance::Exact},
+    };
+    const ChannelIdentity per_component{
+        .rule = Rule::LinearCombination,
+        .operands = {"v"},
+        .terms = {termOf({componentOf("w")})},
+        .tolerance = {.kind = Tolerance::Exact},
+        .components = 3u,
+    };
+    const ChannelIdentity norm{
+        .rule = Rule::MomentBound,
+        .terms = {termOf({squaredNormOf("w")}), termOf({valueOf("a")}, {}, 4.0)},
+        .tolerance = {.kind = Tolerance::MomentBound, .factor = 2048.0},
+    };
+    const ChannelIdentity condition{.rule = Rule::PresentIff, .operands = {"o", "c"}};
+    const std::vector<ChannelDeclaration> scalar{{.name = "x"}};
+    const std::vector<ChannelDeclaration> vector3{{.name = "x", .components = 3u}};
+    const auto table = [] {
+        RecordValues values;
+        values.set("o", 1.0).set("a", 1.0).set("x", 1.0).set("c", true);
+        values.set("v", std::vector<Real>{1.0, 1.0, 1.0}).set("w", std::vector<Real>{1.0, 1.0, 1.0});
+        return values;
+    };
+    ASSERT_EQ(checked(scalar, std::vector<ChannelIdentity>{equal, per_component, norm, condition}, table()),
+              "holds");
+    const auto throws = [](auto&& call) {
+        try {
+            call();
+        } catch (const std::logic_error& error) {
+            return dynamic_cast<const std::invalid_argument*>(&error) == nullptr;
+        }
+        return false;
+    };
+    const auto rows = [](const ChannelIdentity& one) { return std::vector<ChannelIdentity>{one}; };
+    // A missing name: a channel, an operand, a factor.
+    for (const auto* name : {"x", "o", "a"}) {
+        RecordValues missing;
+        for (const auto* kept : {"x", "o", "a", "c"}) {
+            if (std::string_view(kept) != name) {
+                missing.set(kept, 1.0);
+            }
+        }
+        EXPECT_TRUE(throws([&] { (void)checked(scalar, rows(equal), missing); })) << name;
+    }
+    // A channel's component count, a component read beyond the array, and
+    // reads of the wrong type.
+    EXPECT_TRUE(throws([&] { (void)checked(vector3, {}, table()); }));
+    auto values = table();
+    values.set("x", std::vector<Real>{1.0, 2.0});
+    EXPECT_TRUE(throws([&] { (void)checked(scalar, {}, values); }));
+    values = table();
+    values.set("w", std::vector<Real>{1.0, 1.0});
+    EXPECT_TRUE(throws([&] { (void)checked({}, rows(per_component), values); }));
+    for (const auto& form : {RecordValues().set("x", "text"), RecordValues().set("x", true),
+                             RecordValues().set("x", std::vector<std::pair<std::string, Real>>{{"n", 1.0}})}) {
+        EXPECT_TRUE(throws([&] { (void)checked(scalar, {}, form); }));
+    }
+    values = table();
+    values.set("a", std::int64_t{1});
+    EXPECT_TRUE(throws([&] { (void)checked({}, rows(equal), values); }));
+    values.set("a", true);
+    EXPECT_TRUE(throws([&] { (void)checked({}, rows(equal), values); }));
+    values.set("a", std::vector<Real>{1.0});
+    EXPECT_TRUE(throws([&] { (void)checked({}, rows(equal), values); }));
+    values = table();
+    values.set("w", 1.0);
+    EXPECT_TRUE(throws([&] { (void)checked({}, rows(norm), values); }));
+    values = table();
+    values.set("c", std::uint64_t{1});
+    EXPECT_TRUE(throws([&] { (void)checked({}, rows(condition), values); }));
+    // The same defects in a derive.
+    RecordValues derive_values;
+    derive_values.set("a", "text");
+    EXPECT_TRUE(throws([&] { systems::deriveChannels(std::vector{derived("t", {termOf({valueOf("a")})})}, derive_values); }));
+    EXPECT_TRUE(throws([&] { systems::deriveChannels(std::vector{derived("t", {termOf({valueOf("b")})})}, derive_values); }));
+}
+
+// A declaration outside the vocabulary is refused with std::invalid_argument
+// before any value is read.
+TEST(ChannelModel, DeclarationDefectsThrowInvalidArgument)
+{
+    const ChannelTolerance agree{.kind = Tolerance::Agree, .factor = 1024.0};
+    const ChannelTolerance bound{.kind = Tolerance::MomentBound, .factor = 2048.0};
+    const ChannelTolerance difference{.kind = Tolerance::DifferenceIdentity, .factor = 2048.0};
+    const std::vector<ChannelTerm> one{termOf({valueOf("a")})};
+    const std::vector<ChannelTerm> two{termOf({valueOf("a")}), termOf({valueOf("b")})};
+    const std::vector<std::pair<std::string, ChannelIdentity>> bad_rows{
+        {"derive as a check", {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one}},
+        {"linear combination with a moment bound",
+         {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one, .tolerance = bound}},
+        {"moment bound with agree", {.rule = Rule::MomentBound, .terms = two, .tolerance = agree}},
+        {"difference identity with exact",
+         {.rule = Rule::DifferenceIdentity, .operands = {"o", "m", "s"}, .tolerance = {.kind = Tolerance::Exact}}},
+        {"presence with agree", {.rule = Rule::PresentIff, .operands = {"o", "c"}, .tolerance = agree}},
+        {"supplied", {}},
+        {"ledger rule", {.rule = Rule::StepWork, .input = "p"}},
+        {"sign count", {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = two, .signs = {1}, .tolerance = agree}},
+        {"sign value", {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one, .signs = {2}, .tolerance = agree}},
+        {"combination without operand", {.rule = Rule::LinearCombination, .terms = one, .tolerance = agree}},
+        {"combination with two operands",
+         {.rule = Rule::LinearCombination, .operands = {"o", "p"}, .terms = one, .tolerance = agree}},
+        {"combination without terms", {.rule = Rule::LinearCombination, .operands = {"o"}, .tolerance = agree}},
+        {"moment bound with an operand", {.rule = Rule::MomentBound, .operands = {"o"}, .terms = two, .tolerance = bound}},
+        {"moment bound with one term", {.rule = Rule::MomentBound, .terms = one, .tolerance = bound}},
+        {"moment bound with signs", {.rule = Rule::MomentBound, .terms = two, .signs = {1, 1}, .tolerance = bound}},
+        {"difference identity with two operands",
+         {.rule = Rule::DifferenceIdentity, .operands = {"o", "m"}, .tolerance = difference}},
+        {"difference identity with a term",
+         {.rule = Rule::DifferenceIdentity, .operands = {"o", "m", "s"}, .terms = one, .tolerance = difference}},
+        {"presence without a condition", {.rule = Rule::PresentIff, .operands = {"o"}}},
+        {"presence with components", {.rule = Rule::PresentIff, .operands = {"o", "c"}, .components = 3u}},
+        {"component read in a scalar row",
+         {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = {termOf({componentOf("w")})}, .tolerance = agree}},
+        {"input", {.rule = Rule::LinearCombination, .operands = {"o"}, .input = "p", .terms = one, .tolerance = agree}},
+        {"negative factor",
+         {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one, .tolerance = {.kind = Tolerance::Agree, .factor = -1.0}}},
+        {"nan factor",
+         {.rule = Rule::MomentBound, .terms = two, .tolerance = {.kind = Tolerance::MomentBound, .factor = kNaN}}},
+        {"factor on exact",
+         {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one, .tolerance = {.kind = Tolerance::Exact, .factor = 1.0}}},
+    };
+    const RecordValues empty;
+    for (const auto& [name, row] : bad_rows) {
+        EXPECT_THROW((void)systems::firstChannelCheckFailure({}, std::vector<ChannelIdentity>{row}, empty, kCallText),
+                     std::invalid_argument)
+            << name;
+    }
+    const std::vector<std::pair<std::string, ChannelDeclaration>> bad_channels{
+        {"no component", {.name = "x", .components = 0u}},
+        {"check rule as a derive",
+         {.name = "x", .identity = {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one, .tolerance = agree}}},
+        {"moment bound as a derive", {.name = "x", .identity = {.rule = Rule::MomentBound, .terms = two, .tolerance = bound}}},
+        {"presence as a derive", {.name = "x", .identity = {.rule = Rule::PresentIff, .operands = {"o", "c"}}}},
+        {"ledger rule", {.name = "x", .identity = {.rule = Rule::StepWork, .input = "p"}}},
+        {"supplied with an operand", {.name = "x", .identity = {.operands = {"o"}}}},
+        {"derive with an operand",
+         {.name = "x", .identity = {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = one}}},
+        {"derive without terms", {.name = "x", .identity = {.rule = Rule::LinearCombination}}},
+        {"derive with components", {.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = one, .components = 3u}}},
+        {"derive with a text", {.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = one, .failure = "text"}}},
+        {"derive reading a component",
+         {.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = {termOf({componentOf("w")})}}}},
+        {"derive with a sign count", {.name = "x", .identity = {.rule = Rule::LinearCombination, .terms = two, .signs = {1}}}},
+    };
+    for (const auto& [name, channel] : bad_channels) {
+        const std::vector<ChannelDeclaration> channels{channel};
+        EXPECT_THROW((void)systems::firstChannelCheckFailure(channels, {}, empty, kCallText), std::invalid_argument)
+            << name;
+        RecordValues values;
+        EXPECT_THROW(systems::deriveChannels(channels, values), std::invalid_argument) << name;
+    }
 }
 
 } // namespace
