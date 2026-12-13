@@ -26,14 +26,44 @@ using namespace svmp::FE::level_set;
 
 namespace {
 
-using svmp::FE::systems::collectiveMaxDouble;
-using svmp::FE::systems::collectiveMinDouble;
-using svmp::FE::systems::collectiveMinMaxUint64;
 using svmp::FE::systems::requireCollectivePhasePreparation;
 
 } // namespace
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+
+namespace {
+
+/// What FE's operator-stage capture reads of the contact stages: the run's
+/// FE system and communicator, whether the run's integrator requires exact
+/// capture on a system of temporal order one, the level-set and velocity
+/// fields of the dynamic-contact declarations, the fingerprint of their walls
+/// and the texts.
+svmp::FE::timestepping::AttemptStageContext dynamicContactAttemptStageContext(
+    const svmp::FE::timestepping::StepContext& context,
+    bool has_dynamic_contact_stage,
+    std::span<const FreeSurfaceDiscreteFunctionalDeclaration> declarations,
+    svmp::FE::GlobalIndex state_size)
+{
+  return svmp::FE::timestepping::AttemptStageContext{
+      .system = context.sim.fe_system.get(),
+      .comm = context.active_comm,
+      .armed = has_dynamic_contact_stage &&
+               context.transient_scheme.stage_capabilities.exact_capture_required &&
+               context.sim.fe_system->temporalOrder() == 1,
+      .state_size = state_size,
+      .captured_fields = dynamicContactStageFields(declarations),
+      .boundary_fingerprint =
+          [declarations](const svmp::FE::assembly::IMeshAccess& mesh) {
+            return dynamicContactWallBoundaryFingerprint(mesh, declarations);
+          },
+      .identity_factor = svmp::FE::Real{512.0},
+      .texts = kDynamicContactAttemptStageTexts,
+      .slice_texts = kDynamicContactStageSliceTexts,
+  };
+}
+
+} // namespace
 
 ContactStageParticipant::ContactStageParticipant(
     const svmp::FE::timestepping::StepContext& context,
@@ -41,129 +71,19 @@ ContactStageParticipant::ContactStageParticipant(
     std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
         free_surface_declarations,
     svmp::FE::GlobalIndex fitted_ale_operator_stage_state_size)
-    : svmp::FE::timestepping::StepContext(context),
-      has_dynamic_contact_stage(has_dynamic_contact_stage),
-      free_surface_declarations(free_surface_declarations),
-      fitted_ale_operator_stage_state_size(
-          fitted_ale_operator_stage_state_size)
+    : svmp::FE::timestepping::AttemptStageParticipant(
+          dynamicContactAttemptStageContext(
+              context, has_dynamic_contact_stage, free_surface_declarations,
+              fitted_ale_operator_stage_state_size)),
+      svmp::FE::timestepping::StepContext(context),
+      has_dynamic_contact_stage(has_dynamic_contact_stage)
 {
-  const bool exact_capture_required =
-      transient_scheme.stage_capabilities.exact_capture_required;
-  capture_dynamic_contact_operator_stage =
-      has_dynamic_contact_stage && exact_capture_required &&
-      sim.fe_system->temporalOrder() == 1;
-  if (has_dynamic_contact_stage && exact_capture_required &&
-      !capture_dynamic_contact_operator_stage) {
+  if (has_dynamic_contact_stage &&
+      transient_scheme.stage_capabilities.exact_capture_required &&
+      !armed()) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
         "provenance currently requires a temporal-order-one FE system.");
-  }
-}
-
-svmp::FE::timestepping::StepHook ContactStageParticipant::hooks()
-    const noexcept
-{
-  return capture_dynamic_contact_operator_stage
-             ? svmp::FE::timestepping::StepHook::CandidateStage
-             : svmp::FE::timestepping::StepHook::None;
-}
-
-void ContactStageParticipant::onCandidateStage(
-    const svmp::FE::timestepping::CandidateStageObservation& observation)
-{
-  std::optional<DynamicContactOperatorStageCapture> captured;
-  std::exception_ptr local_capture_failure;
-  try {
-    if (pending_dynamic_contact_operator_stage_capture.has_value()) {
-      throw std::logic_error(
-          "Dynamic-contact generalized-alpha candidate-stage "
-          "provenance is not one-shot.");
-    }
-    // The capture also requires state and rate vectors of the FE state size.
-    captured = makeDynamicContactOperatorStageCapture(
-        observation, fitted_ale_operator_stage_state_size);
-    if (!dynamicContactStageMeshRevisionMatches(
-            captured->mesh_revision,
-            sim.fe_system->meshAccess())) {
-      throw std::invalid_argument(
-          "Dynamic-contact generalized-alpha provenance has a stale "
-          "candidate-stage mesh revision.");
-    }
-    captured->contact_wall_boundary_fingerprint =
-        dynamicContactWallBoundaryFingerprint(
-            sim.fe_system->meshAccess(),
-            free_surface_declarations);
-    if (dynamic_contact_solve_attempt_index < 0 ||
-        captured->time_level.prospective_attempt !=
-            static_cast<std::uint64_t>(
-                dynamic_contact_solve_attempt_index)) {
-      throw std::invalid_argument(
-          "Dynamic-contact generalized-alpha provenance does not "
-          "belong to the active solve/retry attempt.");
-    }
-    // Contact geometry/functionals consume only operator-stage state
-    // values. Retaining the exact phi and velocity slices makes
-    // algebraic fields authentic here; this path neither consumes nor
-    // infers a field-rate value from the level's derivative fields.
-  } catch (...) {
-    local_capture_failure = std::current_exception();
-  }
-  requireCollectivePhasePreparation(
-      local_capture_failure,
-      active_comm,
-      "dynamic_contact_generalized_alpha_observation_capture");
-  if (!captured.has_value()) {
-    throw std::logic_error(
-        "[svMultiPhysics::Application] Dynamic-contact generalized-"
-        "alpha provenance remained unavailable after collective "
-        "capture validation.");
-  }
-  captured->operator_stage_state =
-      svmp::FE::systems::captureFieldSlicesCollectively(
-          *sim.fe_system,
-          dynamicContactStageFields(free_surface_declarations),
-          *observation.state_vector,
-          active_comm,
-          kDynamicContactStageSliceTexts);
-  svmp::FE::systems::requireFieldSliceSnapshotConsensus(
-      captured->time_level, captured->operator_stage_state, active_comm,
-      kDynamicContactStageSliceTexts);
-  std::exception_ptr local_storage_failure;
-  try {
-    pending_dynamic_contact_operator_stage_capture.emplace(
-        std::move(*captured));
-  } catch (...) {
-    local_storage_failure = std::current_exception();
-  }
-  requireCollectivePhasePreparation(
-      local_storage_failure,
-      active_comm,
-      "dynamic_contact_generalized_alpha_observation_storage");
-}
-
-void ContactStageParticipant::beginAttempt(
-    const svmp::FE::timestepping::TimeHistory& h)
-{
-  if (capture_dynamic_contact_operator_stage) {
-    if (!dynamic_contact_solve_attempt_step.has_value() ||
-        *dynamic_contact_solve_attempt_step != h.stepIndex()) {
-      dynamic_contact_solve_attempt_step = h.stepIndex();
-      dynamic_contact_solve_attempt_index = 0;
-    } else {
-      ++dynamic_contact_solve_attempt_index;
-    }
-    const auto [minimum_pending_stage, maximum_pending_stage] =
-        collectiveMinMaxUint64(
-            pending_dynamic_contact_operator_stage_capture.has_value()
-                ? 1u
-                : 0u,
-            active_comm);
-    if (minimum_pending_stage != maximum_pending_stage ||
-        maximum_pending_stage != 0u) {
-      throw std::logic_error(
-          "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
-          "provenance survived into a new solve/retry attempt.");
-    }
   }
 }
 
@@ -179,23 +99,19 @@ ContactStageParticipant::resolveTimeLevelCollectively(
   std::vector<svmp::FE::Real> level_values;
   std::exception_ptr local_failure;
   try {
-    if (pending_dynamic_contact_operator_stage_capture.has_value() &&
-        !dynamicContactStageProvenanceMatches(
-            *pending_dynamic_contact_operator_stage_capture,
-            sim.fe_system->meshAccess(),
-            free_surface_declarations)) {
+    if (pendingCapture().has_value() &&
+        !captureProvenanceMatches(sim.fe_system->meshAccess())) {
       throw std::logic_error(
           "Dynamic-contact generalized-alpha candidate-stage "
           "base-mesh or contact-wall provenance is stale for the "
           "live FE mesh.");
     }
-    resolved = resolveFreeSurfaceContactStageTimeLevel(
+    resolved = attemptTimeLevel(
         transient_scheme.stage_capabilities,
         transient_scheme.stage_record_name,
         sim.fe_system->temporalOrder(),
         history,
-        expected_attempt_index,
-        pending_dynamic_contact_operator_stage_capture);
+        expected_attempt_index);
     if (resolved.has_value()) {
       level_values = {resolved->state_time, resolved->stage_fraction};
       for (const auto& [name, value] : resolved->integrator_parameters) {

@@ -529,11 +529,13 @@ def _isolate_production_definition(
 
 
 # The contact stage of an attempt is the time level the integrator issued for
-# it: the contact resolver maps FE's attempt resolution to its texts, and the
-# contact-stage step participant applies it with the run's own capabilities.
+# it: FE's attempt-stage participant maps FE's attempt resolution to its
+# texts (AttemptStageParticipant::attemptTimeLevel), and the contact-stage
+# step participant, derived from it, applies it with the run's own
+# capabilities.
 CONTACT_STAGE_TIME_LEVEL_RESOLVER = re.compile(
     r"\b(?:\w+::)*OperatorStageMeasurementMetadata\s+"
-    r"(?:\w+::)*resolveFreeSurfaceContactStageTimeLevel\s*\("
+    r"(?:\w+::)*attemptTimeLevel\s*\("
 )
 COLLECTIVE_CONTACT_STAGE_TIME_LEVEL_RESOLVER = re.compile(
     r"\b(?:\w+::)*resolveTimeLevelCollectively\s*\("
@@ -556,10 +558,14 @@ FIRST_RATE_INITIALIZATION_GUARD = re.compile(
     r"\bscheme\s*==\s*SchemeKind::GeneralizedAlpha\s*&&\s*"
     r"(?:options_\.)?initialize_first_order_rate_from_pde\b"
 )
-STEP_PARTICIPANT_CLASS = re.compile(
-    r"\b(?:class|struct)\s+(\w+)(?:\s+final)?\s*:\s*(?:public\s+)?"
-    r"(?:\w+::)*IStepParticipant\b"
-)
+
+
+def _derived_class(base: str) -> re.Pattern[str]:
+    """A class or struct whose first base is base (public or default)."""
+    return re.compile(
+        r"\b(?:class|struct)\s+(\w+)(?:\s+final)?\s*:\s*(?:public\s+)?"
+        rf"(?:\w+::)*{base}\b"
+    )
 
 
 def contact_stage_time_level_resolver_source() -> Path:
@@ -567,7 +573,7 @@ def contact_stage_time_level_resolver_source() -> Path:
     resolver."""
     return _isolate_production_definition(
         CONTACT_STAGE_TIME_LEVEL_RESOLVER,
-        "resolveFreeSurfaceContactStageTimeLevel",
+        "attemptTimeLevel",
         "contact stage time-level resolver",
     )[0]
 
@@ -590,13 +596,20 @@ def _step_participant_definitions() -> list[str]:
     """The member function definitions of every production step participant
     (a class derived from FE's IStepParticipant): the code that the
     transient loop composes through its step callbacks."""
-    names = sorted(
-        {
+    # A class derived from IStepParticipant is a participant, and so is a
+    # class derived from a participant.
+    found: set[str] = set()
+    frontier = {"IStepParticipant"}
+    while frontier:
+        derived = {
             match.group(1)
-            for _, text in _production_sources("IStepParticipant")
-            for match in STEP_PARTICIPANT_CLASS.finditer(text)
+            for base in frontier
+            for _, text in _production_sources(base)
+            for match in _derived_class(base).finditer(text)
         }
-    )
+        frontier = derived - found
+        found |= derived
+    names = sorted(found)
     definitions = []
     for name in names:
         member = re.compile(rf"\b{name}::~?\w+\s*\(")
@@ -852,14 +865,14 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
     )
     _, contact_resolver = _isolate_production_definition(
         CONTACT_STAGE_TIME_LEVEL_RESOLVER,
-        "resolveFreeSurfaceContactStageTimeLevel",
+        "attemptTimeLevel",
         "contact stage time-level resolver",
     )
     _require_tokens_in_order(
         contact_resolver,
         (
             "resolveAttemptTimeLevel(",
-            "&captured->time_level",
+            "&pending_->time_level",
             "AttemptTimeLevelStatus::Resolved:",
             "return std::move(resolved.level);",
         ),
@@ -894,7 +907,7 @@ def validate_wp8_production_source_contract() -> dict[str, int]:
     _require_tokens_in_order(
         collective_resolver,
         (
-            "resolveFreeSurfaceContactStageTimeLevel(",
+            "attemptTimeLevel(",
             "transient_scheme.stage_capabilities,",
             "transient_scheme.stage_record_name,",
         ),

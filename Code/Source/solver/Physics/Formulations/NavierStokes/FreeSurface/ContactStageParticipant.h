@@ -11,12 +11,13 @@
  * @file ContactStageParticipant.h
  * @ingroup fe_level_set
  * @brief Step participant of the accepted contact stages of level-set
- *        interfaces with a dynamic contact law: the exact capture of each
- *        solve attempt's operator stage when the run's integrator requires
- *        it (ContactOperatorStageCapture.h), the collective time level of
- *        the contact stage, the pending accepted contact stages of a
- *        candidate (ContactLineStageObservables.h) and their binding to the
- *        accepted endpoint.
+ *        interfaces with a dynamic contact law: FE's capture of each solve
+ *        attempt's operator stage when the run's integrator requires it
+ *        (FE::timestepping::AttemptStageParticipant, with the data of
+ *        ContactOperatorStageCapture.h), the collective time level of the
+ *        contact stage, the pending accepted contact stages of a candidate
+ *        (ContactLineStageObservables.h) and their binding to the accepted
+ *        endpoint.
  *
  * The contact-stage candidate is built by the application inside its
  * level-set geometry transaction and stored in the pending members below.
@@ -63,7 +64,7 @@ inline constexpr FE::systems::EndpointBindingTexts
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 class ContactStageParticipant final
-    : public svmp::FE::timestepping::IStepParticipant,
+    : public svmp::FE::timestepping::AttemptStageParticipant,
       private svmp::FE::timestepping::StepContext {
 public:
   /// @p has_dynamic_contact_stage: a dynamic contact law is declared on
@@ -77,19 +78,6 @@ public:
       std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
           free_surface_declarations,
       svmp::FE::GlobalIndex fitted_ale_operator_stage_state_size);
-
-  /// CandidateStage when the operator stage of each attempt is captured.
-  [[nodiscard]] svmp::FE::timestepping::StepHook hooks() const noexcept override;
-
-  /// Captures the operator stage of a solve attempt whose issued time level
-  /// requires exact capture (collective).
-  void onCandidateStage(
-      const svmp::FE::timestepping::CandidateStageObservation& observation)
-      override;
-
-  /// Counts the solve attempts of the step of @p h and requires that no
-  /// observation survived the previous attempt (collective).
-  void beginAttempt(const svmp::FE::timestepping::TimeHistory& h);
 
   /// The time level of the contact stage of the current attempt of
   /// @p history, validated and agreed on the active FE communicator
@@ -111,14 +99,6 @@ public:
       std::uint64_t pending_pre_maintenance_endpoint_state_revision);
 
   bool has_dynamic_contact_stage{false};
-  std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
-      free_surface_declarations{};
-  svmp::FE::GlobalIndex fitted_ale_operator_stage_state_size{0};
-  bool capture_dynamic_contact_operator_stage{false};
-  std::optional<DynamicContactOperatorStageCapture>
-      pending_dynamic_contact_operator_stage_capture;
-  std::optional<int> dynamic_contact_solve_attempt_step;
-  int dynamic_contact_solve_attempt_index{-1};
   std::vector<FreeSurfaceAcceptedContactStageState>
       pending_contact_stages;
   std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>

@@ -402,13 +402,13 @@ def test_wp8_production_source_contract_is_fail_closed(tmp_path):
     resolver_path = runner.contact_stage_time_level_resolver_source()
     resolver_source = resolver_path.read_text(encoding="utf-8")
     resolver_signature = (
-        "OperatorStageMeasurementMetadata\n"
-        "resolveFreeSurfaceContactStageTimeLevel("
+        "OperatorStageMeasurementMetadata "
+        "AttemptStageParticipant::attemptTimeLevel("
     )
     assert resolver_source.count(resolver_signature) == 1
     resolver_mutations = {
         "nominal-capture": (
-            "&captured->time_level",
+            "&pending_->time_level",
             "nullptr",
             "WP-8 production",
         ),

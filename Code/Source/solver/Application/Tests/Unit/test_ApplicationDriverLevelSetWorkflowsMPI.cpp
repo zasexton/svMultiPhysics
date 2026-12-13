@@ -7481,7 +7481,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
 
   // The level a generalized-alpha integrator issues at alpha_f = 1/2 for
   // attempt 0 of step 2 from 0.05 to 0.10.
-  DynamicContactOperatorStageCapture
+  svmp::FE::timestepping::AttemptStageSnapshot
       rank_inconsistent_operator_stage{
           .time_level = svmp::FE::timestepping::test::issuedParameterLevel(
               {.alpha_m = 0.5, .alpha_f = 0.5, .gamma = 0.5},
@@ -7491,7 +7491,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                .end = svmp::FE::Real{0.10},
                .dt = svmp::FE::Real{0.05}},
               svmp::FE::Real{0.075}, svmp::FE::Real{0.075}),
-          .operator_stage_state = {
+          .slices = {
               .full_state_size = 4,
               .slices = {{
                   .field = 0,
@@ -7503,14 +7503,14 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           },
       };
   if (rank == 0) {
-    rank_inconsistent_operator_stage.operator_stage_state.slices.front()
+    rank_inconsistent_operator_stage.slices.slices.front()
         .values.back() += svmp::FE::Real{0.125};
   }
   bool local_operator_stage_mismatch_rejected = false;
   try {
     svmp::FE::systems::requireFieldSliceSnapshotConsensus(
         rank_inconsistent_operator_stage.time_level,
-        rank_inconsistent_operator_stage.operator_stage_state,
+        rank_inconsistent_operator_stage.slices,
         svmp::MeshComm::world(),
         svmp::Physics::formulations::navier_stokes::free_surface::
             kDynamicContactStageSliceTexts);
@@ -7528,16 +7528,16 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                 MPI_COMM_WORLD);
   EXPECT_EQ(communicator_operator_stage_rejection, 1);
 
-  rank_inconsistent_operator_stage.operator_stage_state.slices.front()
+  rank_inconsistent_operator_stage.slices.slices.front()
       .values.assign(full_ordered_state.begin(), full_ordered_state.end());
-  rank_inconsistent_operator_stage.operator_stage_state.slices.front()
+  rank_inconsistent_operator_stage.slices.slices.front()
       .values.front() = rank == 0 ? svmp::FE::Real{-0.0}
                                   : svmp::FE::Real{0.0};
   bool local_signed_zero_mismatch_rejected = false;
   try {
     svmp::FE::systems::requireFieldSliceSnapshotConsensus(
         rank_inconsistent_operator_stage.time_level,
-        rank_inconsistent_operator_stage.operator_stage_state,
+        rank_inconsistent_operator_stage.slices,
         svmp::MeshComm::world(),
         svmp::Physics::formulations::navier_stokes::free_surface::
             kDynamicContactStageSliceTexts);

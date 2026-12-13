@@ -10,13 +10,10 @@
 /**
  * @file ContactOperatorStageCapture.h
  * @ingroup fe_timestepping
- * @brief Capture of a converged operator stage: the time level the
- *        integrator issued for a solve attempt whose stage it requires to be
- *        captured exactly, with the base mesh revision and the exact field
- *        slices of the stage state (FE::systems::captureFieldSlicesCollectively)
- *        that a later reconstruction overlays, and the time level of the
- *        contact stage of an attempt (the attempt's endpoint, or the captured
- *        stage).
+ * @brief What the contact-stage participant hands to FE's capture of a
+ *        converged operator stage (FE::timestepping::AttemptStageParticipant,
+ *        FE::systems::captureFieldSlicesCollectively): the captured fields, the
+ *        fingerprint of the dynamic-contact walls and the texts.
  *
  * The fields are those of the declared interfaces with a dynamic contact law
  * (level set and velocity), and the boundary fingerprint covers their walls.
@@ -24,15 +21,11 @@
 
 #include "FE/Core/Types.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
-#include "FE/Systems/OperatorStageMetadata.h"
 #include "FE/Systems/SystemCollectives.h"
-#include "FE/TimeStepping/TimeHistory.h"
-#include "FE/TimeStepping/TimeLoop.h"
+#include "FE/TimeStepping/StepParticipants.h"
 
 #include <cstdint>
-#include <optional>
 #include <span>
-#include <string_view>
 #include <vector>
 
 namespace svmp::FE {
@@ -43,44 +36,12 @@ class IMeshAccess;
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
-/// One captured operator stage: the time level the integrator issued for the
-/// attempt, the stage's base mesh revision, the wall fingerprint and the
-/// retained field slices.
-struct DynamicContactOperatorStageCapture {
-  FE::systems::OperatorStageMeasurementMetadata time_level{};
-  FE::timestepping::CandidateStageMeshRevision mesh_revision{};
-  std::uint64_t contact_wall_boundary_fingerprint{0u};
-  FE::systems::FieldSliceSnapshot operator_stage_state{};
-};
-
-/// The base mesh and coordinate frame of @p captured still match
-/// @p live_mesh (generated-domain epochs may advance).
-[[nodiscard]] bool dynamicContactStageMeshRevisionMatches(
-    const FE::timestepping::CandidateStageMeshRevision& captured,
-    const FE::assembly::IMeshAccess& live_mesh);
-
 /// Rank-local fingerprint of the boundary faces of the dynamic-contact walls
 /// of @p declarations.
 [[nodiscard]] std::uint64_t dynamicContactWallBoundaryFingerprint(
     const FE::assembly::IMeshAccess& mesh,
     std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
         declarations);
-
-/// The captured mesh revision and wall fingerprint match @p live_mesh.
-[[nodiscard]] bool dynamicContactStageProvenanceMatches(
-    const DynamicContactOperatorStageCapture& captured,
-    const FE::assembly::IMeshAccess& live_mesh,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
-        declarations);
-
-/// The capture of a complete, temporal-order-one candidate stage whose
-/// issued time level requires exact capture, with state and rate vectors of
-/// @p expected_state_size entries, and whose times and integrator parameters
-/// agree (throws std::invalid_argument otherwise).
-[[nodiscard]] DynamicContactOperatorStageCapture
-makeDynamicContactOperatorStageCapture(
-    const FE::timestepping::CandidateStageObservation& observation,
-    FE::GlobalIndex expected_state_size);
 
 /// The level-set and velocity fields of the declarations with a dynamic
 /// contact law: the fields whose operator-stage slices are captured.
@@ -156,18 +117,43 @@ inline constexpr FE::systems::FieldSliceTexts kDynamicContactStageSliceTexts{
         "operator-stage digest differs after exact consensus.",
 };
 
-/// The time level of the contact stage of the current attempt of @p history
-/// (FE::timestepping::resolveAttemptTimeLevel): the attempt's endpoint level
-/// when @p capabilities certify an endpoint stage, the level of @p captured
-/// when they require exact capture; each refusal is std::logic_error with
-/// its text.
-[[nodiscard]] FE::systems::OperatorStageMeasurementMetadata
-resolveFreeSurfaceContactStageTimeLevel(
-    const FE::systems::OperatorStageCapabilities& capabilities,
-    std::string_view record_name,
-    int temporal_order,
-    const FE::timestepping::TimeHistory& history,
-    int expected_attempt_index,
-    const std::optional<DynamicContactOperatorStageCapture>& captured);
+/// The texts of the contact-stage participant's capture of the operator stage
+/// and of the time level of an attempt's contact stage.
+inline constexpr FE::timestepping::AttemptStageTexts
+    kDynamicContactAttemptStageTexts{
+        .not_one_shot =
+            "Dynamic-contact generalized-alpha candidate-stage "
+            "provenance is not one-shot.",
+        .incomplete_level =
+            "Dynamic-contact generalized-alpha provenance requires one complete "
+            "temporal-order-one candidate-stage observation.",
+        .inconsistent_level =
+            "Dynamic-contact generalized-alpha provenance has inconsistent "
+            "scheme parameters or stage times.",
+        .stale_stamp =
+            "Dynamic-contact generalized-alpha provenance has a stale "
+            "candidate-stage mesh revision.",
+        .other_attempt =
+            "Dynamic-contact generalized-alpha provenance does not "
+            "belong to the active solve/retry attempt.",
+        .capture_phase = "dynamic_contact_generalized_alpha_observation_capture",
+        .unavailable =
+            "[svMultiPhysics::Application] Dynamic-contact generalized-"
+            "alpha provenance remained unavailable after collective "
+            "capture validation.",
+        .storage_phase = "dynamic_contact_generalized_alpha_observation_storage",
+        .survived_attempt =
+            "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
+            "provenance survived into a new solve/retry attempt.",
+        .unexpected_capture =
+            "Endpoint contact-stage construction received generalized-alpha "
+            "provenance.",
+        .stale_capture =
+            "Dynamic-contact generalized-alpha stage provenance is stale for the "
+            "current candidate step.",
+        .missing_capture =
+            "Dynamic-contact generalized-alpha stage construction is missing its "
+            "authentic candidate-stage provenance.",
+    };
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

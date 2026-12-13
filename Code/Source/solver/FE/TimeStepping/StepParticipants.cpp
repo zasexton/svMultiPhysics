@@ -8,12 +8,16 @@
 #include "TimeStepping/StepParticipants.h"
 
 #include "Backends/Interfaces/GenericVector.h"
+#include "Systems/FESystem.h"
 #include "TimeStepping/NewtonSolver.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/TimeHistory.h"
 
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace svmp {
@@ -54,6 +58,142 @@ systems::OperatorStageMeasurementMetadata certifiedStageLevel(const CandidateSta
     level.state_revision = state_revision;
     level.rate_revision = rate_revision;
     return level;
+}
+
+AttemptStageParticipant::AttemptStageParticipant(AttemptStageContext context)
+    : context_(std::move(context))
+{
+}
+
+StepHook AttemptStageParticipant::hooks() const noexcept
+{
+    return context_.armed ? StepHook::CandidateStage : StepHook::None;
+}
+
+void AttemptStageParticipant::onCandidateStage(const CandidateStageObservation& observation)
+{
+    const auto& texts = context_.texts;
+    std::optional<AttemptStageSnapshot> captured;
+    std::exception_ptr local_capture_failure;
+    try {
+        if (pending_.has_value()) {
+            throw std::logic_error(std::string(texts.not_one_shot));
+        }
+        // The issued level: of an integrator that requires exact capture, at
+        // temporal order one, ready (step, attempt, two distinct vectors of
+        // the state size, stage stamp), with finite times and a positive
+        // step; then its times and integrator parameters agree with each
+        // other.
+        const auto& level = observation.time_level;
+        const auto identities = systems::operatorStageTimeIdentities(level, context_.identity_factor);
+        if (!level.capabilities.exact_capture_required || level.temporal_order != 1 ||
+            !candidateStageObservationReady(observation, context_.state_size) || !identities.shape ||
+            !identities.finite_times || !identities.positive_step) {
+            throw std::invalid_argument(std::string(texts.incomplete_level));
+        }
+        if (!timeLevelParametersAgree(level, level.dt).all() || !identities.end_time || !identities.state_time ||
+            !identities.rate_time) {
+            throw std::invalid_argument(std::string(texts.inconsistent_level));
+        }
+        captured = AttemptStageSnapshot{
+            .time_level = level,
+            .stamp = *level.expected_stage_geometry,
+        };
+        // Publishing generated geometry may advance the field-layout and
+        // label revisions between the capture and its use; the slices are
+        // checked against the live field layout when they are overlaid.
+        const auto& mesh = context_.system->meshAccess();
+        if (!systems::record_support::operatorStageBaseGeometryMatches(captured->stamp, mesh)) {
+            throw std::invalid_argument(std::string(texts.stale_stamp));
+        }
+        captured->boundary_fingerprint = context_.boundary_fingerprint(mesh);
+        if (attempt_index_ < 0 ||
+            captured->time_level.prospective_attempt != static_cast<std::uint64_t>(attempt_index_)) {
+            throw std::invalid_argument(std::string(texts.other_attempt));
+        }
+    } catch (...) {
+        local_capture_failure = std::current_exception();
+    }
+    systems::requireCollectivePhasePreparation(local_capture_failure, context_.comm, texts.capture_phase);
+    if (!captured.has_value()) {
+        throw std::logic_error(std::string(texts.unavailable));
+    }
+    captured->slices = systems::captureFieldSlicesCollectively(*context_.system, context_.captured_fields,
+                                                               *observation.state_vector, context_.comm,
+                                                               context_.slice_texts);
+    systems::requireFieldSliceSnapshotConsensus(captured->time_level, captured->slices, context_.comm,
+                                                context_.slice_texts);
+    std::exception_ptr local_storage_failure;
+    try {
+        pending_.emplace(std::move(*captured));
+    } catch (...) {
+        local_storage_failure = std::current_exception();
+    }
+    systems::requireCollectivePhasePreparation(local_storage_failure, context_.comm, texts.storage_phase);
+}
+
+void AttemptStageParticipant::beginAttempt(const TimeHistory& history)
+{
+    if (!context_.armed) {
+        return;
+    }
+    if (!attempt_step_.has_value() || *attempt_step_ != history.stepIndex()) {
+        attempt_step_ = history.stepIndex();
+        attempt_index_ = 0;
+    } else {
+        ++attempt_index_;
+    }
+    const auto [minimum_pending, maximum_pending] =
+        systems::collectiveMinMaxUint64(pending_.has_value() ? 1u : 0u, context_.comm);
+    if (minimum_pending != maximum_pending || maximum_pending != 0u) {
+        throw std::logic_error(std::string(context_.texts.survived_attempt));
+    }
+}
+
+const std::optional<AttemptStageSnapshot>& AttemptStageParticipant::pendingCapture() const noexcept
+{
+    return pending_;
+}
+
+void AttemptStageParticipant::clearPendingCapture() noexcept
+{
+    pending_.reset();
+}
+
+bool AttemptStageParticipant::armed() const noexcept
+{
+    return context_.armed;
+}
+
+const int& AttemptStageParticipant::attemptIndex() const noexcept
+{
+    return attempt_index_;
+}
+
+bool AttemptStageParticipant::captureProvenanceMatches(const assembly::IMeshAccess& live_mesh) const
+{
+    return pending_.has_value() &&
+           attemptStageProvenanceMatches(*pending_, live_mesh,
+                                         [&] { return context_.boundary_fingerprint(live_mesh); });
+}
+
+systems::OperatorStageMeasurementMetadata AttemptStageParticipant::attemptTimeLevel(
+    const systems::OperatorStageCapabilities& capabilities, std::string_view record_name, int temporal_order,
+    const TimeHistory& history, int attempt) const
+{
+    auto resolved = resolveAttemptTimeLevel(capabilities, record_name, temporal_order, history, attempt,
+                                            pending_.has_value() ? &pending_->time_level : nullptr);
+    switch (resolved.status) {
+        case AttemptTimeLevelStatus::Resolved:
+            return std::move(resolved.level);
+        case AttemptTimeLevelStatus::UnexpectedCapture:
+            throw std::logic_error(std::string(context_.texts.unexpected_capture));
+        case AttemptTimeLevelStatus::Stale:
+            throw std::logic_error(std::string(context_.texts.stale_capture));
+        case AttemptTimeLevelStatus::MissingCapture:
+            break;
+    }
+    throw std::logic_error(std::string(context_.texts.missing_capture));
 }
 
 void IStepParticipant::onStepStart(const TimeHistory& /*history*/) {}

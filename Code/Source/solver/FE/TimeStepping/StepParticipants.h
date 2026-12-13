@@ -34,18 +34,28 @@
  * valid after the list is destroyed.
  */
 
+#include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/OperatorStageMetadata.h"
+#include "Systems/SystemCollectives.h"
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/TimeLoop.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace svmp {
 namespace FE {
+
+namespace assembly {
+class IMeshAccess;
+} // namespace assembly
+
 namespace timestepping {
 
 class TimeHistory;
@@ -163,6 +173,145 @@ public:
 [[nodiscard]] systems::OperatorStageMeasurementMetadata
 certifiedStageLevel(const CandidateStageObservation& observation, std::uint64_t state_revision,
                     std::uint64_t rate_revision);
+
+/**
+ * @brief The snapshot of one solve attempt's operator stage, taken from its
+ *        candidate-stage observation: the time level the integrator issued
+ *        for the attempt, the stage's mesh stamp, the incidence fingerprint
+ *        of the boundary set the snapshot covers and the field slices of the
+ *        stage state.
+ */
+struct AttemptStageSnapshot {
+    systems::OperatorStageMeasurementMetadata time_level{};
+    systems::OperatorStageGeometryMetadata stamp{};
+    std::uint64_t boundary_fingerprint{0u};
+    systems::FieldSliceSnapshot slices{};
+};
+
+/**
+ * @brief Whether an attempt's stage snapshot still belongs to @p live_mesh:
+ *        its boundary fingerprint is nonzero, its stamp's base mesh and frame
+ *        words match the live mesh
+ *        (record_support::operatorStageBaseGeometryMatches), and the
+ *        fingerprint equals live_fingerprint(), which runs only when both
+ *        earlier terms hold.
+ */
+template <class LiveFingerprint>
+[[nodiscard]] bool attemptStageProvenanceMatches(const AttemptStageSnapshot& snapshot,
+                                                 const assembly::IMeshAccess& live_mesh,
+                                                 LiveFingerprint&& live_fingerprint)
+{
+    return snapshot.boundary_fingerprint != 0u &&
+           systems::record_support::operatorStageBaseGeometryMatches(snapshot.stamp, live_mesh) &&
+           snapshot.boundary_fingerprint == std::forward<LiveFingerprint>(live_fingerprint)();
+}
+
+/// The texts of AttemptStageParticipant: data of the caller.
+struct AttemptStageTexts {
+    std::string_view not_one_shot;        ///< std::logic_error: a capture of the attempt is pending
+    std::string_view incomplete_level;    ///< std::invalid_argument: not a complete exact-capture level
+    std::string_view inconsistent_level;  ///< std::invalid_argument: its times or parameters disagree
+    std::string_view stale_stamp;         ///< std::invalid_argument: its stamp is not the live mesh's
+    std::string_view other_attempt;       ///< std::invalid_argument: it is not the current attempt's
+    std::string_view capture_phase;       ///< phase of the rank-local checks
+    std::string_view unavailable;         ///< std::logic_error: no capture after the agreed checks
+    std::string_view storage_phase;       ///< phase of storing the capture
+    std::string_view survived_attempt;    ///< std::logic_error: a capture outlived its attempt
+    std::string_view unexpected_capture;  ///< std::logic_error: attemptTimeLevel, a capture for an endpoint stage
+    std::string_view stale_capture;       ///< std::logic_error: attemptTimeLevel, a capture of another attempt
+    std::string_view missing_capture;     ///< std::logic_error: attemptTimeLevel, no capture where one is required
+};
+
+/// What AttemptStageParticipant reads of the run.
+struct AttemptStageContext {
+    /// The FE system whose state is captured.
+    const systems::FESystem* system{nullptr};
+    /// The active FE communicator of the run.
+    systems::CollectiveCommunicator comm{};
+    /// Whether the run captures the operator stage of every attempt.
+    bool armed{false};
+    /// The size of the state and rate vectors of a ready observation.
+    GlobalIndex state_size{0};
+    /// The fields whose slices are captured (captureFieldSlicesCollectively).
+    std::vector<FieldId> captured_fields{};
+    /// The rank-local incidence fingerprint of the boundary set the capture
+    /// covers, on a mesh (for example record_support::boundaryFaceIncidenceFingerprint
+    /// of the caller's markers).  Called inside the capture's rank-local phase.
+    std::function<std::uint64_t(const assembly::IMeshAccess&)> boundary_fingerprint{};
+    /// The factor of operatorStageTimeIdentities for the level's times.
+    Real identity_factor;
+    AttemptStageTexts texts{};
+    systems::FieldSliceTexts slice_texts{};
+};
+
+/**
+ * @brief Takes the snapshot of the operator stage of every solve attempt of
+ *        an integrator that requires its stages to be captured exactly, once
+ *        per attempt.
+ *
+ * At the candidate stage of an armed run it checks, rank-locally, that no
+ * capture is pending, that the issued level requires exact capture, is of
+ * temporal order one, comes with a ready observation
+ * (candidateStageObservationReady) and has consistent times and parameters
+ * (operatorStageTimeIdentities with the context's factor,
+ * timeLevelParametersAgree), that its stamp's base words match the live mesh,
+ * and that it belongs to the current attempt; it takes the boundary
+ * fingerprint in the same phase.  The ranks agree on that phase, then the
+ * slices of the captured fields are captured and agreed
+ * (captureFieldSlicesCollectively, requireFieldSliceSnapshotConsensus) and
+ * the capture is stored, which is agreed as well.  The capture stays pending
+ * until the host clears it; an attempt that begins with a capture pending is
+ * refused.
+ */
+class AttemptStageParticipant : public IStepParticipant {
+public:
+    explicit AttemptStageParticipant(AttemptStageContext context);
+
+    /// CandidateStage when the run is armed.
+    [[nodiscard]] StepHook hooks() const noexcept override;
+
+    /// Captures the operator stage of the current attempt (collective).
+    void onCandidateStage(const CandidateStageObservation& observation) override;
+
+    /// When armed, counts the attempts of the step of @p history (0 for its
+    /// first) and requires on every rank that no capture is pending
+    /// (collective); otherwise does nothing.
+    void beginAttempt(const TimeHistory& history);
+
+    /// The stage snapshot of the current attempt, if any.
+    [[nodiscard]] const std::optional<AttemptStageSnapshot>& pendingCapture() const noexcept;
+
+    /// Forgets the pending capture.
+    void clearPendingCapture() noexcept;
+
+    /// Whether the run captures the operator stage of every attempt.
+    [[nodiscard]] bool armed() const noexcept;
+
+    /// The index of the current attempt within its step; -1 before the first.
+    [[nodiscard]] const int& attemptIndex() const noexcept;
+
+    /// A capture is pending and still belongs to @p live_mesh
+    /// (attemptStageProvenanceMatches with the context's boundary
+    /// fingerprint of @p live_mesh).
+    [[nodiscard]] bool captureProvenanceMatches(const assembly::IMeshAccess& live_mesh) const;
+
+    /// The time level of attempt @p attempt of @p history
+    /// (resolveAttemptTimeLevel with the pending capture's level): the
+    /// attempt's endpoint level or the captured level; each refusal is
+    /// std::logic_error with its text.
+    [[nodiscard]] systems::OperatorStageMeasurementMetadata attemptTimeLevel(
+        const systems::OperatorStageCapabilities& capabilities,
+        std::string_view record_name,
+        int temporal_order,
+        const TimeHistory& history,
+        int attempt) const;
+
+private:
+    AttemptStageContext context_;
+    std::optional<AttemptStageSnapshot> pending_{};
+    std::optional<int> attempt_step_{};
+    int attempt_index_{-1};
+};
 
 /// Ordered step participants and their composition with base callbacks.
 class StepParticipantList {

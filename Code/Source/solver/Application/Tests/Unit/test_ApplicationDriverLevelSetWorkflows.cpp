@@ -2833,18 +2833,31 @@ TEST(ApplicationDriverLevelSetWorkflows,
             0.3 + parameters.alpha_f * 0.1, 0.3 + parameters.alpha_m * 0.1),
         {}, &history.u(), &history.uDot());
   };
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  // The contact-stage participant's capture path: FE's attempt-stage
+  // participant with the contact stage's texts on a one-field system of four
+  // DOFs.
+  const auto capture_of = [](const ts::CandidateStageObservation& issued) {
+    auto run = ts::test::attemptStageRun(
+        fs::kDynamicContactAttemptStageTexts, fs::kDynamicContactStageSliceTexts);
+    return ts::test::attemptStageSnapshotOf(run, issued);
+  };
   const auto resolve =
       [&](ts::SchemeKind scheme, int expected_attempt_index,
-          const std::optional<DynamicContactOperatorStageCapture>& captured) {
+          const std::optional<ts::CandidateStageObservation>& issued) {
+        auto run = ts::test::attemptStageRun(
+            fs::kDynamicContactAttemptStageTexts,
+            fs::kDynamicContactStageSliceTexts);
+        if (issued.has_value()) {
+          (void)ts::test::attemptStageSnapshotOf(run, *issued);
+        }
         const auto run_row = ts::test::issuedRow(scheme);
-        return svmp::Physics::formulations::navier_stokes::free_surface::
-            resolveFreeSurfaceContactStageTimeLevel(
-                run_row.capabilities, run_row.record_name, 1, history,
-                expected_attempt_index, captured);
+        return run.participant->attemptTimeLevel(
+            run_row.capabilities, run_row.record_name, 1, history,
+            expected_attempt_index);
       };
   const auto observation = observe(parameters);
-  const auto captured =
-      makeDynamicContactOperatorStageCapture(observation, 4);
+  const auto captured = capture_of(observation);
   const auto& captured_parameters = captured.time_level.integrator_parameters;
   ASSERT_EQ(captured_parameters.size(), 4u);
   EXPECT_EQ(captured.time_level.prospective_attempt, 2u);
@@ -2854,21 +2867,20 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_DOUBLE_EQ(captured_parameters[3].second, 0.1);
 
   const auto resolved = resolve(ts::SchemeKind::GeneralizedAlpha,
-                                /*expected_attempt_index=*/2, captured);
+                                /*expected_attempt_index=*/2, observation);
   EXPECT_DOUBLE_EQ(resolved.state_time, observation.time_level.state_time);
   EXPECT_DOUBLE_EQ(resolved.stage_fraction, parameters.alpha_f);
   ASSERT_FALSE(resolved.integrator_parameters.empty());
   EXPECT_EQ(resolved.integrator_parameters, captured_parameters);
   EXPECT_THROW(
       (void)resolve(ts::SchemeKind::GeneralizedAlpha,
-                    /*expected_attempt_index=*/3, captured),
+                    /*expected_attempt_index=*/3, observation),
       std::logic_error);
 
   auto invalid_parameters = parameters;
   invalid_parameters.gamma += 0.125;
   EXPECT_THROW(
-      (void)makeDynamicContactOperatorStageCapture(
-          observe(invalid_parameters), 4),
+      (void)capture_of(observe(invalid_parameters)),
       std::invalid_argument);
   // alpha_m = 0.75, alpha_f = 0.75, gamma = 0.5 at dt = 0.1.
   EXPECT_FALSE(ts::generalizedAlphaFirstOrderFamilyContains(
@@ -2934,15 +2946,27 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const std::vector<
       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration>
       declarations{declaration};
-  DynamicContactOperatorStageCapture observation{
-      .mesh_revision = captured,
-      .contact_wall_boundary_fingerprint =
+  const svmp::FE::timestepping::AttemptStageSnapshot observation{
+      .stamp = captured,
+      .boundary_fingerprint =
           dynamicContactWallBoundaryFingerprint(
               live_mesh, declarations),
   };
-  EXPECT_TRUE(dynamicContactStageMeshRevisionMatches(captured, live_mesh));
-  EXPECT_TRUE(dynamicContactStageProvenanceMatches(
-      observation, live_mesh, declarations));
+  // The base-mesh match and the provenance check of the attempt-stage
+  // participant with the live wall fingerprint of the declarations.
+  const auto base_matches = [&] {
+    return svmp::FE::systems::record_support::operatorStageBaseGeometryMatches(
+        captured, live_mesh);
+  };
+  const auto provenance_matches = [&] {
+    return svmp::FE::timestepping::attemptStageProvenanceMatches(
+        observation, live_mesh, [&] {
+          return dynamicContactWallBoundaryFingerprint(live_mesh,
+                                                       declarations);
+        });
+  };
+  EXPECT_TRUE(base_matches());
+  EXPECT_TRUE(provenance_matches());
 
   // Endpoint cut-domain publication owns generated mesh fields and labels.
   // Those epochs may advance between exact stage capture and reconstruction;
@@ -2955,44 +2979,38 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FieldScalarType::Float64,
       1);
   EXPECT_GT(live_mesh.fieldLayoutRevision(), field_layout_revision);
-  EXPECT_TRUE(dynamicContactStageMeshRevisionMatches(captured, live_mesh));
-  EXPECT_TRUE(dynamicContactStageProvenanceMatches(
-      observation, live_mesh, declarations));
+  EXPECT_TRUE(base_matches());
+  EXPECT_TRUE(provenance_matches());
 
   const auto label_revision = live_mesh.labelRevision();
   mesh->local_mesh().set_boundary_label(
       unrelated_face, unrelated_marker);
   EXPECT_GT(live_mesh.labelRevision(), label_revision);
-  EXPECT_TRUE(dynamicContactStageMeshRevisionMatches(captured, live_mesh));
-  EXPECT_TRUE(dynamicContactStageProvenanceMatches(
-      observation, live_mesh, declarations));
+  EXPECT_TRUE(base_matches());
+  EXPECT_TRUE(provenance_matches());
 
   // A global label epoch is too coarse to distinguish generated-domain
   // publication from a physical contact-wall change. The targeted boundary
   // fingerprint keeps the latter fail-closed.
   mesh->local_mesh().set_boundary_label(
       contact_face, unrelated_marker);
-  EXPECT_TRUE(dynamicContactStageMeshRevisionMatches(captured, live_mesh));
-  EXPECT_FALSE(dynamicContactStageProvenanceMatches(
-      observation, live_mesh, declarations));
+  EXPECT_TRUE(base_matches());
+  EXPECT_FALSE(provenance_matches());
   mesh->local_mesh().set_boundary_label(
       contact_face, contact_wall_marker);
-  EXPECT_TRUE(dynamicContactStageProvenanceMatches(
-      observation, live_mesh, declarations));
+  EXPECT_TRUE(provenance_matches());
 
   // This system is bound to reference coordinates. A mutation confined to
   // the unused current frame must not invalidate its stage provenance.
   mesh->local_mesh().mark_current_geometry_changed();
-  EXPECT_TRUE(dynamicContactStageMeshRevisionMatches(captured, live_mesh));
-  EXPECT_TRUE(dynamicContactStageProvenanceMatches(
-      observation, live_mesh, declarations));
+  EXPECT_TRUE(base_matches());
+  EXPECT_TRUE(provenance_matches());
 
   // Mutating the coordinate frame selected by MeshAccess must invalidate the
   // captured stage immediately.
   mesh->local_mesh().mark_reference_geometry_changed();
-  EXPECT_FALSE(dynamicContactStageMeshRevisionMatches(captured, live_mesh));
-  EXPECT_FALSE(dynamicContactStageProvenanceMatches(
-      observation, live_mesh, declarations));
+  EXPECT_FALSE(base_matches());
+  EXPECT_FALSE(provenance_matches());
 #endif
 }
 
@@ -9261,10 +9279,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
            .end = svmp::FE::Real{0.10},
            .dt = svmp::FE::Real{0.05}},
           svmp::FE::Real{0.075}, svmp::FE::Real{0.075});
-  DynamicContactOperatorStageCapture
+  svmp::FE::timestepping::AttemptStageSnapshot
       exact_operator_stage_observation{
           .time_level = generalized_alpha_level,
-          .mesh_revision = {
+          .stamp = {
               .geometry_revision = contact_stage_mesh.geometryRevision(),
               .topology_revision = contact_stage_mesh.topologyRevision(),
               .ownership_revision = contact_stage_mesh.ownershipRevision(),
@@ -9277,7 +9295,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
               .coordinate_configuration_key =
                   contact_stage_mesh.coordinateConfigurationKey(),
           },
-          .contact_wall_boundary_fingerprint =
+          .boundary_fingerprint =
               dynamicContactWallBoundaryFingerprint(
                   contact_stage_mesh, contact_stage_declarations),
       };
@@ -9289,7 +9307,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           /*allocate_second_order_state=*/false);
   scatterFeOrderedSolution(
       exact_operator_stage_history.u(), exact_operator_stage_solution);
-  exact_operator_stage_observation.operator_stage_state =
+  exact_operator_stage_observation.slices =
       svmp::FE::systems::captureFieldSlicesCollectively(
           *sim.fe_system,
           svmp::Physics::formulations::navier_stokes::free_surface::
@@ -9301,7 +9319,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   std::optional<std::size_t> retained_phi_entry;
   std::optional<std::size_t> retained_velocity_entry;
   for (auto& field :
-       exact_operator_stage_observation.operator_stage_state.slices) {
+       exact_operator_stage_observation.slices.slices) {
     if (field.field == phi) {
       ASSERT_FALSE(field.values.empty());
       retained_phi_entry = static_cast<std::size_t>(field.offset);
@@ -9999,7 +10017,7 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       .end = svmp::FE::Real{0.10},
       .dt = svmp::FE::Real{0.05},
   };
-  DynamicContactOperatorStageCapture observation{
+  svmp::FE::timestepping::AttemptStageSnapshot observation{
       .time_level = svmp::FE::timestepping::test::issuedParameterLevel(
           {.alpha_m = provenance.alpha_m,
            .alpha_f = provenance.alpha_f,
@@ -10007,7 +10025,7 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
           stage_attempt,
           svmp::FE::Real{0.05} + provenance.alpha_f * svmp::FE::Real{0.05},
           svmp::FE::Real{0.05} + provenance.alpha_m * svmp::FE::Real{0.05}),
-      .mesh_revision = {
+      .stamp = {
           .geometry_revision = live_mesh.geometryRevision(),
           .topology_revision = live_mesh.topologyRevision(),
           .ownership_revision = live_mesh.ownershipRevision(),
@@ -10017,10 +10035,10 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
           .active_configuration_epoch = live_mesh.activeConfigurationEpoch(),
           .coordinate_configuration_key = live_mesh.coordinateConfigurationKey(),
       },
-      .contact_wall_boundary_fingerprint =
+      .boundary_fingerprint =
           dynamicContactWallBoundaryFingerprint(live_mesh, declarations),
   };
-  observation.operator_stage_state = svmp::FE::systems::captureFieldSlicesCollectively(
+  observation.slices = svmp::FE::systems::captureFieldSlicesCollectively(
       *sim.fe_system,
       svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageFields(declarations),
       operator_stage_history.u(), comm,
@@ -15143,14 +15161,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto endpoint =
       ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
   const auto capture_of = [&](const Level& stage) {
-    return DynamicContactOperatorStageCapture{
+    return ts::AttemptStageSnapshot{
         .time_level = stage,
-        .mesh_revision = stamp,
-        .contact_wall_boundary_fingerprint = 1u,
+        .stamp = stamp,
+        .boundary_fingerprint = 1u,
     };
   };
   const auto build =
-      [&](const Level& stage, const DynamicContactOperatorStageCapture* capture) {
+      [&](const Level& stage, const ts::AttemptStageSnapshot* capture) {
         try {
           (void)buildAcceptedFreeSurfaceContactStageCandidate(
               run.sim, *run.params, run.lifecycle, refresh_cache, requests,
@@ -15194,7 +15212,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   }
   {
     auto capture = consistent;
-    capture.mesh_revision.geometry_revision += 1u;
+    capture.stamp.geometry_revision += 1u;
     EXPECT_EQ(build(level, &capture), stale) << "stamp of another geometry";
   }
   EXPECT_EQ(build(level, &consistent),
@@ -15228,7 +15246,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
                                             {}, n);
     EXPECT_EQ(armed.hooks(), exact ? ts::StepHook::CandidateStage
                                    : ts::StepHook::None);
-    EXPECT_EQ(armed.capture_dynamic_contact_operator_stage, exact);
+    EXPECT_EQ(armed.armed(), exact);
     const fs::ContactStageParticipant without_contact(
         run.context(scheme, name), false, {}, n);
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);
@@ -15364,22 +15382,20 @@ TEST(ApplicationDriverLevelSetWorkflows,
 
   auto contact = participant(ts::SchemeKind::GeneralizedAlpha);
   contact->beginAttempt(h);
-  EXPECT_EQ(contact->dynamic_contact_solve_attempt_index, 0);
+  EXPECT_EQ(contact->attemptIndex(), 0);
   EXPECT_EQ(resolve(*contact, 0), missing) << "nothing captured yet";
   ASSERT_EQ(capture(*contact, ready), "captured");
-  ASSERT_TRUE(
-      contact->pending_dynamic_contact_operator_stage_capture.has_value());
-  const auto& captured =
-      *contact->pending_dynamic_contact_operator_stage_capture;
+  ASSERT_TRUE(contact->pendingCapture().has_value());
+  const auto& captured = *contact->pendingCapture();
   EXPECT_EQ(captured.time_level.prospective_accepted_step, 1u);
   EXPECT_EQ(captured.time_level.prospective_attempt, 0u);
   EXPECT_EQ(ts::test::realWords(captured.time_level),
             ts::test::realWords(level));
   EXPECT_EQ(captured.time_level, level);
-  EXPECT_EQ(captured.mesh_revision, stamp);
-  EXPECT_NE(captured.contact_wall_boundary_fingerprint, 0u);
-  EXPECT_EQ(captured.operator_stage_state.full_state_size, n);
-  EXPECT_EQ(captured.operator_stage_state.slices.size(), 2u);
+  EXPECT_EQ(captured.stamp, stamp);
+  EXPECT_NE(captured.boundary_fingerprint, 0u);
+  EXPECT_EQ(captured.slices.full_state_size, n);
+  EXPECT_EQ(captured.slices.slices.size(), 2u);
   EXPECT_EQ(capture(*contact, ready),
             "logic_error: Dynamic-contact generalized-alpha candidate-stage "
             "provenance is not one-shot.");
@@ -15433,25 +15449,31 @@ TEST(ApplicationDriverLevelSetWorkflows,
     } else {
       EXPECT_EQ(outcome, texts[row]) << name;
     }
-    EXPECT_FALSE(
-        fresh->pending_dynamic_contact_operator_stage_capture.has_value())
-        << name;
+    EXPECT_FALSE(fresh->pendingCapture().has_value()) << name;
   }
   {
     auto fresh = participant(ts::SchemeKind::GeneralizedAlpha);
     EXPECT_EQ(capture(*fresh, ready), "invalid_argument: " + other_attempt)
         << "no attempt began";
-    EXPECT_FALSE(
-        fresh->pending_dynamic_contact_operator_stage_capture.has_value());
+    EXPECT_FALSE(fresh->pendingCapture().has_value());
   }
 
   auto backward_euler = participant(ts::SchemeKind::BackwardEuler);
   EXPECT_EQ(backward_euler->hooks(), ts::StepHook::None);
   EXPECT_EQ(resolve(*backward_euler, 0), "endpoint");
-  backward_euler->pending_dynamic_contact_operator_stage_capture = captured;
-  EXPECT_EQ(resolve(*backward_euler, 0),
-            "Endpoint contact-stage construction received generalized-alpha "
-            "provenance.");
+  // A backward-Euler level resolved with the captured stage still pending
+  // (the run's own integrator decides only which row it passes).
+  const auto backward_euler_row =
+      ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
+  try {
+    (void)contact->attemptTimeLevel(backward_euler_row.capabilities,
+                                    backward_euler_row.record_name, 1, h, 0);
+    ADD_FAILURE() << "a captured stage was accepted for an endpoint level";
+  } catch (const std::logic_error& error) {
+    EXPECT_EQ(std::string(error.what()),
+              "Endpoint contact-stage construction received generalized-alpha "
+              "provenance.");
+  }
   auto dg0 = participant(ts::SchemeKind::DG0);
   EXPECT_EQ(resolve(*dg0, 0), missing);
 #endif

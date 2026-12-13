@@ -11,10 +11,15 @@
 
 #include "Core/Types.h"
 #include "Dofs/DofHandler.h"
+#include "Spaces/H1Space.h"
+#include "Systems/FESystem.h"
 #include "Systems/OperatorStageMetadata.h"
+#include "Systems/SystemCollectives.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "TimeStepping/GeneratedState.h"
 #include "TimeStepping/StepIntegration.h"
+#include "TimeStepping/StepParticipants.h"
+#include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
 #include "TimeStepping/TimeSteppingUtils.h"
 
@@ -366,6 +371,61 @@ public:
 private:
     std::array<std::uint64_t, 8> revisions_{};
 };
+
+/// The mesh, FE system and participant of an attempt-stage test: one
+/// tetrahedron whose revisions are those of a stage stamp, one scalar field
+/// (4 DOFs), and an armed AttemptStageParticipant of that field with the
+/// caller's texts, the identity factor 512 and a boundary fingerprint of 1.
+struct AttemptStageRun {
+    std::shared_ptr<RevisionTrackingSingleTetraMeshAccess> mesh{};
+    std::unique_ptr<systems::FESystem> system{};
+    FieldId field{INVALID_FIELD_ID};
+    std::shared_ptr<AttemptStageParticipant> participant{};
+};
+
+[[nodiscard]] inline AttemptStageRun attemptStageRun(const AttemptStageTexts& texts,
+                                                     const systems::FieldSliceTexts& slice_texts,
+                                                     const CandidateStageMeshRevision& stamp = {})
+{
+    AttemptStageRun run;
+    run.mesh = std::make_shared<RevisionTrackingSingleTetraMeshAccess>(std::array<std::uint64_t, 8>{
+        stamp.geometry_revision, stamp.topology_revision, stamp.ownership_revision, stamp.numbering_revision,
+        stamp.field_layout_revision, stamp.label_revision, stamp.active_configuration_epoch,
+        stamp.coordinate_configuration_key});
+    run.system = std::make_unique<systems::FESystem>(run.mesh);
+    run.field = run.system->addField(
+        systems::FieldSpec{.name = "s", .space = std::make_shared<spaces::H1Space>(ElementType::Tetra4, 1),
+                           .components = 1});
+    run.system->setup();
+    run.participant = std::make_shared<AttemptStageParticipant>(AttemptStageContext{
+        .system = run.system.get(),
+        .comm = {},
+        .armed = true,
+        .state_size = run.system->dofHandler().getNumDofs(),
+        .captured_fields = {run.field},
+        .boundary_fingerprint = [](const assembly::IMeshAccess&) { return std::uint64_t{1u}; },
+        .identity_factor = 512.0,
+        .texts = texts,
+        .slice_texts = slice_texts,
+    });
+    return run;
+}
+
+/// Begins the attempts 0 to that of @p observation (at most ten) of one step
+/// and hands @p observation to the run's participant; returns the snapshot it
+/// then holds (what the participant throws propagates).
+inline AttemptStageSnapshot attemptStageSnapshotOf(AttemptStageRun& run,
+                                                   const CandidateStageObservation& observation)
+{
+    TimeHistory history;
+    history.setStepIndex(0);
+    const auto attempts = std::min<std::uint64_t>(observation.time_level.prospective_attempt, 9u) + 1u;
+    for (std::uint64_t attempt = 0u; attempt < attempts; ++attempt) {
+        run.participant->beginAttempt(history);
+    }
+    run.participant->onCandidateStage(observation);
+    return *run.participant->pendingCapture();
+}
 
 } // namespace svmp::FE::timestepping::test
 

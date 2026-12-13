@@ -16,7 +16,7 @@
 #include "FE/Systems/SummationRounding.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/SystemState.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
+#include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/TimeStepping/StepController.h"
 #include "FE/TimeStepping/StepIntegration.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
@@ -46,7 +46,6 @@ using svmp::FE::renderRecord;
 using svmp::FE::rank_log::oopCout;
 using svmp::FE::systems::acceptedGroupCount;
 using svmp::FE::systems::captureFeOrderedVectorCollectively;
-using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageMeshRevisionMatches;
 using svmp::FE::systems::collectiveAnyTrue;
 using svmp::FE::systems::collectiveMaxDouble;
 using svmp::FE::systems::collectiveMinDouble;
@@ -253,7 +252,7 @@ void EnergyParticipant::onCandidateStage(
       level.integrator_parameters.empty() &&
       svmp::FE::timestepping::candidateStageStateReady(
           observation, expected_size) &&
-      dynamicContactStageMeshRevisionMatches(
+      svmp::FE::systems::record_support::operatorStageBaseGeometryMatches(
           *level.expected_stage_geometry,
           sim.fe_system->meshAccess()) &&
       free_surface_residual_work_scratch != nullptr &&

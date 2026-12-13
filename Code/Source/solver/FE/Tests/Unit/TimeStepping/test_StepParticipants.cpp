@@ -9,12 +9,17 @@
 
 #include "Backends/Interfaces/BackendFactory.h"
 #include "Backends/Interfaces/GenericVector.h"
+#include "Spaces/H1Space.h"
+#include "Systems/FESystem.h"
 #include "Systems/FESystemHandle.h"
+#include "Systems/MeshBoundaryRecordSupport.h"
+#include "Systems/SystemCollectives.h"
 #include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/StepContext.h"
 #include "TimeStepping/StepController.h"
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
 #include "Tests/Support/RecordingStepParticipant.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
@@ -463,4 +468,334 @@ TEST(StepController, RejectReasonNamesAreTheEnumeratorNames)
     EXPECT_EQ(ts::stepRejectReasonName(ts::StepRejectReason::LinearSolveFailed),
               "LinearSolveFailed");
     EXPECT_EQ(ts::stepRejectReasonName(static_cast<ts::StepRejectReason>(7)), "7");
+}
+
+namespace {
+
+// Distinct texts for every refusal and phase of the attempt-stage
+// participant and of its slices.
+constexpr ts::AttemptStageTexts kCaptureTexts{
+    .not_one_shot = "not one-shot",
+    .incomplete_level = "incomplete level",
+    .inconsistent_level = "inconsistent level",
+    .stale_stamp = "stale stamp",
+    .other_attempt = "other attempt",
+    .capture_phase = "capture_phase",
+    .unavailable = "unavailable",
+    .storage_phase = "storage_phase",
+    .survived_attempt = "survived attempt",
+    .unexpected_capture = "unexpected capture",
+    .stale_capture = "stale capture",
+    .missing_capture = "missing capture",
+};
+
+constexpr svmp::FE::systems::FieldSliceTexts kCaptureSliceTexts{
+    .state_layout = "slice state layout",
+    .no_fields = "slice no fields",
+    .invalid_field = "slice invalid field",
+    .slice_outside_state = "slice outside state",
+    .slices_overlap = "slices overlap",
+    .layout_phase = "slice_layout_phase",
+    .layout_differs = "slice layout differs",
+    .layout_digest_differs = "slice layout digest differs",
+    .unordered_rows = "slice unordered rows",
+    .no_read_view = "slice no read view",
+    .read_preparation_phase = "slice_read_preparation_phase",
+    .read_phase = "slice_read_phase",
+    .row_outside_chunk = "slice row outside chunk",
+    .capture_requires_mpi = "slice capture requires MPI",
+    .one_owner = "slice one owner",
+    .non_finite = "slice non-finite",
+    .state_size_differs = "slice state size differs",
+    .stale_coverage = "slice stale coverage",
+    .stale_layout = "slice stale layout",
+    .metadata_differs = "slice metadata differs",
+    .values_differ = "slice values differ",
+    .consensus_requires_mpi = "slice consensus requires MPI",
+    .digest_differs = "slice digest differs",
+};
+
+using ts::test::bits;
+using ts::test::thrownText;
+
+// The clock of an attempt from start to end with the step length dt.
+ts::TimeHistory attemptHistory(double start, double dt, double end, int step_index)
+{
+    ts::TimeHistory history;
+    history.setTime(start);
+    history.setAttemptInterval(dt, end);
+    history.setStepIndex(step_index);
+    return history;
+}
+
+// One scalar field (4 DOFs) on one quadrilateral that tracks the revisions
+// 11, 12, 13 and 0 (a tensor-product mesh).
+struct QuadScalarSystem {
+    std::shared_ptr<svmp::FE::testing::quad_cut::SingleQuadBoundaryMesh> mesh;
+    std::unique_ptr<svmp::FE::systems::FESystem> system;
+    svmp::FE::FieldId field{};
+};
+
+QuadScalarSystem quadScalarSystem()
+{
+    QuadScalarSystem out;
+    out.mesh = std::make_shared<svmp::FE::testing::quad_cut::SingleQuadBoundaryMesh>();
+    out.mesh->enableRevisionTracking();
+    out.system = std::make_unique<svmp::FE::systems::FESystem>(out.mesh);
+    out.field = out.system->addField(svmp::FE::systems::FieldSpec{
+        .name = "s",
+        .space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1),
+        .components = 1});
+    out.system->setup();
+    return out;
+}
+
+} // namespace
+
+// An armed attempt-stage participant takes the candidate-stage hook and
+// captures the issued level of the current attempt once, with its stamp, the
+// boundary fingerprint and the slices of its fields bit for bit.  It refuses a
+// second capture of the attempt and an attempt that begins with a capture
+// pending (after counting it), and its host clears it; a new step restarts the
+// count.  A participant that is not armed takes no hook and counts nothing.
+// In a participant list it runs in its registration slot.
+TEST(StepParticipants, AttemptStageParticipantTakesTheIssuedStageOfTheAttemptOnce)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    auto& participant = *run.participant;
+    EXPECT_EQ(participant.hooks(), ts::StepHook::CandidateStage);
+    EXPECT_TRUE(participant.armed());
+    EXPECT_EQ(participant.attemptIndex(), -1);
+
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const std::vector<svmp::FE::Real> values{0.25, -0.0, 1.5, -3.0};
+    ts::test::setVectorByDof(*state, values);
+    const auto observation = ts::test::issuedObservation(
+        ts::test::issuedParameterLevel(0.5, {.step = 1u, .attempt = 1u, .start = 0.0, .end = 0.1, .dt = 0.1}), {},
+        state.get(), rate.get());
+    auto history = attemptHistory(0.0, 0.1, 0.1, 0);
+    EXPECT_EQ(thrownText([&] { participant.onCandidateStage(observation); }), "other attempt") << "no attempt began";
+    participant.beginAttempt(history);
+    EXPECT_EQ(participant.attemptIndex(), 0);
+    EXPECT_EQ(thrownText([&] { participant.onCandidateStage(observation); }), "other attempt");
+    EXPECT_FALSE(participant.pendingCapture().has_value());
+    participant.beginAttempt(history);
+    EXPECT_EQ(participant.attemptIndex(), 1);
+    participant.onCandidateStage(observation);
+    ASSERT_TRUE(participant.pendingCapture().has_value());
+    const auto& captured = *participant.pendingCapture();
+    EXPECT_EQ(captured.time_level, observation.time_level);
+    EXPECT_EQ(captured.stamp, *observation.time_level.expected_stage_geometry);
+    EXPECT_EQ(captured.boundary_fingerprint, 1u);
+    EXPECT_EQ(captured.slices.full_state_size, 4);
+    ASSERT_EQ(captured.slices.slices.size(), 1u);
+    EXPECT_EQ(captured.slices.slices[0].field, run.field);
+    EXPECT_EQ(bits(captured.slices.slices[0].values), bits(values));
+
+    EXPECT_EQ(thrownText([&] { participant.onCandidateStage(observation); }), "not one-shot");
+    EXPECT_EQ(thrownText([&] { participant.beginAttempt(history); }), "survived attempt");
+    EXPECT_EQ(participant.attemptIndex(), 2);
+    participant.clearPendingCapture();
+    EXPECT_FALSE(participant.pendingCapture().has_value());
+    participant.beginAttempt(history);
+    EXPECT_EQ(participant.attemptIndex(), 3);
+    history.setStepIndex(1);
+    participant.beginAttempt(history);
+    EXPECT_EQ(participant.attemptIndex(), 0);
+
+    ts::AttemptStageParticipant idle({.system = run.system.get(),
+                                      .state_size = 4,
+                                      .captured_fields = {run.field},
+                                      .identity_factor = 512.0,
+                                      .texts = kCaptureTexts,
+                                      .slice_texts = kCaptureSliceTexts});
+    EXPECT_EQ(idle.hooks(), ts::StepHook::None);
+    EXPECT_FALSE(idle.armed());
+    idle.beginAttempt(history);
+    EXPECT_EQ(idle.attemptIndex(), -1);
+
+    // Registered between two recording participants, an armed participant
+    // takes the composed candidate-stage hook in its slot: its refusal stops
+    // the later participant, and its snapshot is taken after the earlier one.
+    auto listed = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    std::vector<std::string> calls;
+    ts::StepParticipantList list;
+    list.add(std::make_shared<RecordingParticipant>("before", ts::StepHook::CandidateStage, calls));
+    list.add(listed.participant);
+    list.add(std::make_shared<RecordingParticipant>("after", ts::StepHook::CandidateStage, calls));
+    const auto composed = list.callbacks();
+    EXPECT_EQ(thrownText([&] { composed.on_candidate_stage(observation); }), "other attempt");
+    EXPECT_EQ(calls, (std::vector<std::string>{"before.stage"}));
+    EXPECT_FALSE(listed.participant->pendingCapture().has_value());
+    const auto listed_history = attemptHistory(0.0, 0.1, 0.1, 0);
+    listed.participant->beginAttempt(listed_history);
+    listed.participant->beginAttempt(listed_history);
+    composed.on_candidate_stage(observation);
+    EXPECT_EQ(calls, (std::vector<std::string>{"before.stage", "before.stage", "after.stage"}));
+    ASSERT_TRUE(listed.participant->pendingCapture().has_value());
+    EXPECT_EQ(bits(listed.participant->pendingCapture()->slices.slices[0].values), bits(values));
+}
+
+// The capture refuses with its texts, before anything is captured, a level
+// that is not a complete exact-capture level of temporal order one, a level
+// whose times or parameters disagree, a stamp whose base words are not the
+// live mesh's, and a level of another attempt; the field-layout and label
+// revisions may advance.  On a tetrahedron and on a quadrilateral.
+TEST(StepParticipants, AttemptStageParticipantRefusesEachLevelWithItsText)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    const auto quad = quadScalarSystem();
+    const auto quad_stamp = svmp::FE::systems::record_support::captureOperatorStageGeometry(quad.system->meshAccess());
+    const ts::CandidateStageMeshRevision tetra_stamp{.geometry_revision = 11u, .topology_revision = 12u};
+    auto tetra = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts, tetra_stamp);
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const ts::test::IssuedAttempt attempt{.step = 2u, .attempt = 0u, .start = 0.2, .end = 0.3, .dt = 0.1};
+    for (const bool on_quad : {false, true}) {
+        SCOPED_TRACE(on_quad ? "quadrilateral" : "tetrahedron");
+        const auto& stamp = on_quad ? quad_stamp : tetra_stamp;
+        const auto make = [&] {
+            return ts::AttemptStageParticipant(
+                {.system = on_quad ? quad.system.get() : tetra.system.get(),
+                 .armed = true,
+                 .state_size = 4,
+                 .captured_fields = {on_quad ? quad.field : tetra.field},
+                 .boundary_fingerprint = [](const svmp::FE::assembly::IMeshAccess&) { return std::uint64_t{9u}; },
+                 .identity_factor = 512.0,
+                 .texts = kCaptureTexts,
+                 .slice_texts = kCaptureSliceTexts});
+        };
+        const auto capture = [&](ts::CandidateStageObservation observation) {
+            auto participant = make();
+            participant.beginAttempt(attemptHistory(0.2, 0.1, 0.3, 1));
+            const auto text = thrownText([&] { participant.onCandidateStage(observation); });
+            EXPECT_EQ(participant.pendingCapture().has_value(), text == "none");
+            return text;
+        };
+        const auto observe = [&](svmp::FE::systems::OperatorStageMeasurementMetadata level) {
+            return ts::test::issuedObservation(std::move(level), {}, state.get(), rate.get(), stamp);
+        };
+        const auto ready = observe(ts::test::issuedParameterLevel(0.5, attempt));
+        EXPECT_EQ(capture(ready), "none");
+        auto generated = ready;
+        generated.time_level.expected_stage_geometry->field_layout_revision += 1u;
+        generated.time_level.expected_stage_geometry->label_revision += 1u;
+        EXPECT_EQ(capture(generated), "none") << "generated revisions advanced";
+
+        EXPECT_EQ(capture(observe(ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt))),
+                  "incomplete level");
+        auto second_order = ready;
+        second_order.time_level.temporal_order = 2;
+        EXPECT_EQ(capture(second_order), "incomplete level");
+        auto no_rate = ready;
+        no_rate.rate_vector = nullptr;
+        EXPECT_EQ(capture(no_rate), "incomplete level");
+        auto moved_time = ready;
+        moved_time.time_level.state_time += 1.0e-3;
+        EXPECT_EQ(capture(moved_time), "inconsistent level");
+        auto other_geometry = ready;
+        other_geometry.time_level.expected_stage_geometry->geometry_revision += 1u;
+        EXPECT_EQ(capture(other_geometry), "stale stamp");
+        EXPECT_EQ(capture(observe(ts::test::issuedParameterLevel(
+                      0.5, {.step = 2u, .attempt = 1u, .start = 0.2, .end = 0.3, .dt = 0.1}))),
+                  "other attempt");
+    }
+}
+
+// The time level of an attempt for every status of resolveAttemptTimeLevel:
+// the endpoint level of an endpoint integrator without a capture, refused
+// with a capture; the captured level of an exact-capture integrator for its
+// own attempt, refused for another attempt or without a capture.
+TEST(StepParticipants, AttemptStageParticipantResolvesTheAttemptLevelOrRefusesWithItsText)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    const auto level =
+        ts::test::issuedParameterLevel(0.5, {.step = 2u, .attempt = 0u, .start = 0.2, .end = 0.3, .dt = 0.1});
+    const auto history = attemptHistory(0.2, 0.1, 0.3, 1);
+    const auto endpoint_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
+    const auto exact_row = ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha);
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    const auto& participant = *run.participant;
+    const auto resolve = [&](const ts::test::IssuedRow& row, int attempt) {
+        return thrownText([&] { (void)participant.attemptTimeLevel(row.capabilities, row.record_name, 1, history,
+                                                                   attempt); });
+    };
+    EXPECT_EQ(participant.attemptTimeLevel(endpoint_row.capabilities, endpoint_row.record_name, 1, history, 0),
+              ts::endpointTimeLevel(endpoint_row.capabilities, endpoint_row.record_name, 1, history, 0));
+    EXPECT_EQ(resolve(exact_row, 0), "missing capture");
+
+    const auto observation = ts::test::issuedObservation(level, {}, state.get(), rate.get());
+    (void)ts::test::attemptStageSnapshotOf(run, observation);
+    EXPECT_EQ(participant.attemptTimeLevel(exact_row.capabilities, exact_row.record_name, 1, history, 0),
+              observation.time_level);
+    EXPECT_EQ(resolve(exact_row, 1), "stale capture");
+    EXPECT_EQ(resolve(endpoint_row, 0), "unexpected capture");
+}
+
+// An attempt's stage snapshot still belongs to the live mesh while its
+// boundary fingerprint is nonzero, its stamp's base words match the mesh and
+// the live fingerprint equals it; the live fingerprint is taken only when the
+// two earlier terms hold.  Without a snapshot nothing belongs.
+TEST(StepParticipants, AttemptStageProvenanceTakesTheLiveFingerprintLast)
+{
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    auto run = ts::test::attemptStageRun(kCaptureTexts, kCaptureSliceTexts);
+    int calls = 0;
+    std::uint64_t live = 5u;
+    ts::AttemptStageParticipant participant({.system = run.system.get(),
+                                             .armed = true,
+                                             .state_size = 4,
+                                             .captured_fields = {run.field},
+                                             .boundary_fingerprint =
+                                                 [&](const svmp::FE::assembly::IMeshAccess&) {
+                                                     ++calls;
+                                                     return live;
+                                                 },
+                                             .identity_factor = 512.0,
+                                             .texts = kCaptureTexts,
+                                             .slice_texts = kCaptureSliceTexts});
+    const auto& mesh = run.system->meshAccess();
+    EXPECT_FALSE(participant.captureProvenanceMatches(mesh));
+    EXPECT_EQ(calls, 0);
+
+    const auto state = factory->createVector(4);
+    const auto rate = factory->createVector(4);
+    participant.beginAttempt(attemptHistory(0.2, 0.1, 0.3, 1));
+    participant.onCandidateStage(ts::test::issuedObservation(
+        ts::test::issuedParameterLevel(0.5, {.step = 2u, .attempt = 0u, .start = 0.2, .end = 0.3, .dt = 0.1}), {},
+        state.get(), rate.get()));
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(participant.captureProvenanceMatches(mesh));
+    EXPECT_EQ(calls, 2);
+    run.mesh->setGeometryRevision(7u);
+    EXPECT_FALSE(participant.captureProvenanceMatches(mesh));
+    EXPECT_EQ(calls, 2) << "the base words differ first";
+    run.mesh->setGeometryRevision(0u);
+    live = 6u;
+    EXPECT_FALSE(participant.captureProvenanceMatches(mesh));
+    EXPECT_EQ(calls, 3);
+
+    auto unfingerprinted = *participant.pendingCapture();
+    unfingerprinted.boundary_fingerprint = 0u;
+    EXPECT_FALSE(ts::attemptStageProvenanceMatches(unfingerprinted, mesh, [&] {
+        ++calls;
+        return std::uint64_t{0u};
+    }));
+    EXPECT_EQ(calls, 3);
 }
