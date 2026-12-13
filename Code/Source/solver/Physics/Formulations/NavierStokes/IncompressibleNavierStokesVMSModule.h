@@ -1564,6 +1564,43 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
 }
 
 // ---------------------------------------------------------------------------
+// Record layouts of the free-surface functional records (map entries R2.11,
+// R2.6), printed from the functional records' values by key
+// ---------------------------------------------------------------------------
+
+/// R2.11: a declared functional, then one child line per Young wall and one per contact-stage wall.
+[[nodiscard]] inline const FE::RecordLayout& freeSurfaceFunctionalDeclarationRecordLayout()
+{
+    static const FE::RecordLayout layout{
+        .owner = "FunctionalRecords",
+        .message = "declared free-surface functional",
+        .diagnostic = "free_surface_discrete_functional_declaration",
+        .entries = {
+            FE::recordField("interface_marker"), FE::recordField("level_set_field"), FE::recordField("velocity_field"),
+            FE::recordField("geometry_domain_id", FE::RecordFormat::Quoted), FE::recordField("liquid_side"),
+            FE::recordField("surface_tension"), FE::recordField("volume_multiplier"),
+            FE::recordCount("young_wall_count", "young_walls"), FE::recordCount("contact_stage_count", "contact_walls"),
+            FE::recordField("active_volume_energy"),
+            FE::recordField("static_conservative_body_force_complete", FE::RecordFormat::Integer),
+            FE::recordField("active_volume_dissipation"), FE::recordField("external_pressure_power"),
+            FE::recordField("endpoint_functional_power"), FE::recordField("capillary_balance_method"),
+            FE::recordField("capillary_balance_qualification"), FE::recordField("owner", FE::RecordFormat::Quoted),
+            FE::recordGroup(FE::recordPresent("active_volume_density"),
+                            {FE::recordField("active_volume_density"), FE::recordTuple("gravitational_acceleration"),
+                             FE::recordTuple("gravitational_reference_point")}),
+            FE::recordChildren("young_walls", "free_surface_wall_declaration", {"interface_marker"},
+                               {FE::recordField("young_wall_marker"),
+                                FE::recordField("equilibrium_contact_angle_radians")}),
+            FE::recordChildren("contact_walls", "free_surface_contact_stage_wall_declaration", {"interface_marker"},
+                               {FE::recordField("contact_stage_marker"), FE::recordField("contact_stage_law"),
+                                FE::recordField("contact_stage_equilibrium_angle_radians"),
+                                FE::recordField("contact_stage_mobility"),
+                                FE::recordField("contact_stage_slip_length"),
+                                FE::recordField("contact_stage_viscosity")})}};
+    return layout;
+}
+
+// ---------------------------------------------------------------------------
 // Two-fluid options (the two-fluid mode of IncompressibleNavierStokesVMSModule)
 // ---------------------------------------------------------------------------
 

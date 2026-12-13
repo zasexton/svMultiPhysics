@@ -9,6 +9,7 @@
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include "FE/Core/FEException.h"
 #include "FE/Core/LogRecord.h"
@@ -490,6 +491,88 @@ bool freeSurfaceFunctionalValueNear(Real actual, Real expected) noexcept
         {Real{1.0}, std::abs(actual), std::abs(expected)});
     return std::abs(actual - expected) <=
            Real{512.0} * std::numeric_limits<Real>::epsilon() * scale;
+}
+
+// The values of the functional records by key, which the record layouts of
+// IncompressibleNavierStokesVMSModule.h print (map entries R2.11, R2.6).
+
+/// The printed word of an active side.
+const char* activeSideText(geometry::CutIntegrationSide side) noexcept
+{
+    return side == geometry::CutIntegrationSide::Negative ? "Negative" : "Positive";
+}
+
+/// The printed word of a capillary-balance method.
+const char* capillaryBalanceMethodText(FreeSurfaceCapillaryBalanceMethod method) noexcept
+{
+    return method == FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity
+               ? "discrete_energy_volume_stationarity"
+               : "unselected";
+}
+
+/// The printed word of a capillary-balance qualification.
+const char* capillaryBalanceQualificationText(FreeSurfaceCapillaryBalanceQualification qualification) noexcept
+{
+    return qualification == FreeSurfaceCapillaryBalanceQualification::Qualified ? "qualified"
+           : qualification == FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly
+               ? "prerequisite_only"
+               : "unselected";
+}
+
+/// The printed word of a contact law.
+const char* contactLawText(FreeSurfaceContactLaw law) noexcept
+{
+    return law == FreeSurfaceContactLaw::DynamicRenE ? "DynamicRenE" : "PrescribedAngle";
+}
+
+/// The declared functional record's values (map entry R2.11): the
+/// declaration's values and words; its active-volume energy parameters, or
+/// only the density, as the absent value, without them; one row of the group
+/// "young_walls" per Young wall and one of "contact_walls" per contact-stage
+/// wall.
+RecordValues functionalDeclarationRecordValues(const FreeSurfaceDiscreteFunctionalDeclaration& declaration)
+{
+    const auto enabled = [](bool on) { return on ? "enabled" : "disabled"; };
+    RecordValues values;
+    values.set("interface_marker", declaration.interface_marker)
+        .set("level_set_field", declaration.level_set_field)
+        .set("velocity_field", declaration.velocity_field)
+        .set("geometry_domain_id", declaration.geometry_domain_id)
+        .set("liquid_side", activeSideText(declaration.parameters.active_side))
+        .set("surface_tension", declaration.parameters.surface_tension)
+        .set("volume_multiplier", declaration.parameters.volume_multiplier)
+        .set("active_volume_energy", enabled(declaration.active_volume_energy_parameters.has_value()))
+        .set("static_conservative_body_force_complete", declaration.static_conservative_body_force_complete)
+        .set("active_volume_dissipation", enabled(declaration.active_volume_dissipation_parameters.has_value()))
+        .set("external_pressure_power", enabled(declaration.external_pressure_power_parameters.has_value()))
+        .set("endpoint_functional_power", enabled(declaration.endpoint_functional_power_enabled))
+        .set("capillary_balance_method", capillaryBalanceMethodText(declaration.capillary_balance_method))
+        .set("capillary_balance_qualification",
+             capillaryBalanceQualificationText(declaration.capillary_balance_qualification))
+        .set("owner", declaration.owner_component);
+    if (declaration.active_volume_energy_parameters.has_value()) {
+        const auto& energy = *declaration.active_volume_energy_parameters;
+        values.set("active_volume_density", energy.density)
+            .set("gravitational_acceleration", energy.gravitational_acceleration)
+            .set("gravitational_reference_point", energy.gravitational_reference_point);
+    } else {
+        values.setAbsent("active_volume_density");
+    }
+    for (const auto& wall : declaration.parameters.young_wall_coefficients) {
+        values.addRow("young_walls")
+            .set("young_wall_marker", wall.boundary_marker)
+            .set("equilibrium_contact_angle_radians", wall.equilibrium_contact_angle_radians);
+    }
+    for (const auto& contact : declaration.parameters.dynamic_contact_coefficients) {
+        values.addRow("contact_walls")
+            .set("contact_stage_marker", contact.boundary_marker)
+            .set("contact_stage_law", contactLawText(contact.law))
+            .set("contact_stage_equilibrium_angle_radians", contact.equilibrium_contact_angle_radians)
+            .set("contact_stage_mobility", contact.mobility)
+            .set("contact_stage_slip_length", contact.slip_length)
+            .set("contact_stage_viscosity", contact.dynamic_viscosity);
+    }
+    return values;
 }
 
 } // namespace
@@ -1110,63 +1193,7 @@ void FunctionalRecords::declareFunctional(
         });
     // The declaration record (map entry R2.11), the Young walls and the
     // contact-stage walls as child lines.
-    const auto point = [](const std::array<Real, 3>& x) {
-        return "(" + LogRecord::shortestReal(x[0]) + "," + LogRecord::shortestReal(x[1]) + "," +
-               LogRecord::shortestReal(x[2]) + ")";
-    };
-    LogRecord log_line("FunctionalRecords", "declared free-surface functional");
-    log_line.diagnostic("free_surface_discrete_functional_declaration")
-        .value("interface_marker", stored.interface_marker)
-        .value("level_set_field", stored.level_set_field)
-        .value("velocity_field", stored.velocity_field)
-        .quoted("geometry_domain_id", stored.geometry_domain_id)
-        .text("liquid_side",
-              stored.parameters.active_side == geometry::CutIntegrationSide::Negative ? "Negative" : "Positive")
-        .value("surface_tension", stored.parameters.surface_tension)
-        .value("volume_multiplier", stored.parameters.volume_multiplier)
-        .value("young_wall_count", stored.parameters.young_wall_coefficients.size())
-        .value("contact_stage_count", stored.parameters.dynamic_contact_coefficients.size())
-        .text("active_volume_energy", stored.active_volume_energy_parameters.has_value() ? "enabled" : "disabled")
-        .integer("static_conservative_body_force_complete", stored.static_conservative_body_force_complete ? 1 : 0)
-        .text("active_volume_dissipation",
-              stored.active_volume_dissipation_parameters.has_value() ? "enabled" : "disabled")
-        .text("external_pressure_power",
-              stored.external_pressure_power_parameters.has_value() ? "enabled" : "disabled")
-        .text("endpoint_functional_power", stored.endpoint_functional_power_enabled ? "enabled" : "disabled")
-        .text("capillary_balance_method",
-              stored.capillary_balance_method == FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity
-                  ? "discrete_energy_volume_stationarity"
-                  : "unselected")
-        .text("capillary_balance_qualification",
-              stored.capillary_balance_qualification == FreeSurfaceCapillaryBalanceQualification::Qualified
-                  ? "qualified"
-                  : stored.capillary_balance_qualification ==
-                            FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly
-                        ? "prerequisite_only"
-                        : "unselected")
-        .quoted("owner", stored.owner_component);
-    if (stored.active_volume_energy_parameters.has_value()) {
-        const auto& energy = *stored.active_volume_energy_parameters;
-        log_line.value("active_volume_density", energy.density)
-            .text("gravitational_acceleration", point(energy.gravitational_acceleration))
-            .text("gravitational_reference_point", point(energy.gravitational_reference_point));
-    }
-    for (const auto& wall : stored.parameters.young_wall_coefficients) {
-        log_line.child("free_surface_wall_declaration", {"interface_marker"})
-            .value("young_wall_marker", wall.boundary_marker)
-            .value("equilibrium_contact_angle_radians", wall.equilibrium_contact_angle_radians);
-    }
-    for (const auto& contact : stored.parameters.dynamic_contact_coefficients) {
-        log_line.child("free_surface_contact_stage_wall_declaration", {"interface_marker"})
-            .value("contact_stage_marker", contact.boundary_marker)
-            .text("contact_stage_law",
-                  contact.law == FreeSurfaceContactLaw::DynamicRenE ? "DynamicRenE" : "PrescribedAngle")
-            .value("contact_stage_equilibrium_angle_radians", contact.equilibrium_contact_angle_radians)
-            .value("contact_stage_mobility", contact.mobility)
-            .value("contact_stage_slip_length", contact.slip_length)
-            .value("contact_stage_viscosity", contact.dynamic_viscosity);
-    }
-    logRecord(log_line);
+    logRecord(renderRecord(freeSurfaceFunctionalDeclarationRecordLayout(), functionalDeclarationRecordValues(stored)));
 }
 
 void FunctionalRecords::recordAcceptedFunctionals(
