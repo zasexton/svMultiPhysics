@@ -509,4 +509,36 @@ inline interfaces::LevelSetGeometryScalarEvaluator affineTriangleScalar(
     return scalar;
 }
 
+/// The snapshot of linearTriangleCutDomain(@p interface_marker, @p values) on
+/// @p mesh (a Triangle3 SingleQuadBoundaryMesh with the reference corners), with
+/// the contact domain of the interface on @p wall_marker and both active
+/// sides of that boundary.
+inline std::shared_ptr<const interfaces::LevelSetGeometrySnapshot> triangleCutSnapshot(
+    const SingleQuadBoundaryMesh& mesh,
+    int interface_marker,
+    int wall_marker,
+    const std::array<FE::Real, 3>& values,
+    interfaces::LevelSetGeometrySnapshotPolicy policy = {})
+{
+    using Side = FE::geometry::CutIntegrationSide;
+    auto domain = linearTriangleCutDomain(interface_marker, values);
+    auto contact =
+        interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
+            contactRequest(interface_marker, wall_marker), domain, mesh);
+    interfaces::GeneratedActiveBoundaryScalarField field;
+    field.value_at_node = [values](FE::GlobalIndex node) {
+        return values.at(static_cast<std::size_t>(node));
+    };
+    auto negative = interfaces::buildGeneratedActiveBoundaryDomain(
+        activeRequest(interface_marker, wall_marker, Side::Negative),
+        domain, contact, mesh, field);
+    auto positive = interfaces::buildGeneratedActiveBoundaryDomain(
+        activeRequest(interface_marker, wall_marker, Side::Positive),
+        domain, contact, mesh, field);
+    return interfaces::buildLevelSetGeometrySnapshot(
+        std::move(domain), {std::move(contact)},
+        {std::move(negative), std::move(positive)}, mesh, policy,
+        affineTriangleScalar(values), "sharp_boundary_test");
+}
+
 } // namespace svmp::FE::testing::quad_cut

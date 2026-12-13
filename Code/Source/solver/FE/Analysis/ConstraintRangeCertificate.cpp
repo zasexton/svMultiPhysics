@@ -724,17 +724,10 @@ RetainedFieldSupportResult retainedFieldSupport(
 
     const auto snapshot_revision =
         cut->levelSetGeometrySnapshotRevisionForMarker(binding->marker);
-    std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>
-        selected_snapshot;
-    std::size_t local_snapshot_matches = 0u;
-    for (const auto& snapshot : cut->levelSetGeometrySnapshots()) {
-        if (snapshot &&
-            snapshot->revision().snapshot_revision_key ==
-                snapshot_revision) {
-            ++local_snapshot_matches;
-            selected_snapshot = snapshot;
-        }
-    }
+    const auto local_snapshot_matches =
+        cut->levelSetGeometrySnapshotCountForRevision(snapshot_revision);
+    const auto selected_snapshot =
+        cut->levelSetGeometrySnapshotForRevision(snapshot_revision);
     const bool local_snapshot_current =
         snapshot_revision ==
             report.revision.level_set_snapshot_revision &&

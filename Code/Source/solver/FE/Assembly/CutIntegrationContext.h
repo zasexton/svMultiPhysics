@@ -1981,6 +1981,86 @@ public:
         return level_set_geometry_snapshots_;
     }
 
+    // Lookups in the registered snapshots, in registration order.  Each
+    // returns the owning pointer, or null when no snapshot matches; none
+    // checks currency (see assertAllLevelSetGeometrySnapshotsCurrent()).
+
+    /// The first registered snapshot whose revision key is @p key.
+    [[nodiscard]] std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>
+    levelSetGeometrySnapshotForRevision(std::uint64_t key) const noexcept {
+        for (const auto& snapshot : level_set_geometry_snapshots_) {
+            if (snapshot &&
+                snapshot->revision().snapshot_revision_key == key) {
+                return snapshot;
+            }
+        }
+        return nullptr;
+    }
+
+    /// The number of registered snapshots whose revision key is @p key; a
+    /// caller that refuses an ambiguous key tests it before the lookup.
+    [[nodiscard]] std::size_t levelSetGeometrySnapshotCountForRevision(
+        std::uint64_t key) const noexcept {
+        return static_cast<std::size_t>(std::count_if(
+            level_set_geometry_snapshots_.begin(),
+            level_set_geometry_snapshots_.end(),
+            [key](const auto& snapshot) {
+                return snapshot &&
+                       snapshot->revision().snapshot_revision_key == key;
+            }));
+    }
+
+    /// The snapshot of the revision bound to @p marker, which may be the
+    /// interface, a contact or an active-boundary marker of a snapshot; null
+    /// when the marker is unbound.
+    [[nodiscard]] std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>
+    levelSetGeometrySnapshotForMarker(int marker) const noexcept {
+        const auto bound =
+            level_set_snapshot_revision_by_marker_.find(marker);
+        if (bound == level_set_snapshot_revision_by_marker_.end()) {
+            return nullptr;
+        }
+        return levelSetGeometrySnapshotForRevision(bound->second);
+    }
+
+    /// The registered snapshot whose interface domain has @p marker.
+    /// Registration refuses a marker that is already bound, so at most one
+    /// matches; unlike levelSetGeometrySnapshotForMarker(), a contact or
+    /// active-boundary marker matches none, and a revision key shared with an
+    /// earlier snapshot cannot select that one.
+    [[nodiscard]] std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>
+    levelSetGeometrySnapshotForInterfaceMarker(int marker) const noexcept {
+        for (const auto& snapshot : level_set_geometry_snapshots_) {
+            if (snapshot && snapshot->interfaceDomain().marker() == marker) {
+                return snapshot;
+            }
+        }
+        return nullptr;
+    }
+
+    /// The first registered snapshot whose revision carries the four words
+    /// of an interface declaration: its marker, domain id, source id and
+    /// isovalue.
+    [[nodiscard]] std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>
+    levelSetGeometrySnapshotForInterface(int marker,
+                                         std::string_view domain_id,
+                                         std::string_view source_id,
+                                         Real isovalue) const noexcept {
+        for (const auto& snapshot : level_set_geometry_snapshots_) {
+            if (!snapshot) {
+                continue;
+            }
+            const auto& revision = snapshot->revision();
+            if (revision.interface_marker == marker &&
+                revision.domain_id == domain_id &&
+                revision.source_id == source_id &&
+                revision.isovalue == isovalue) {
+                return snapshot;
+            }
+        }
+        return nullptr;
+    }
+
     void assertLevelSetGeometrySnapshotCurrentForMarker(int marker) const {
         const auto key = snapshotCurrencyKey(
             SnapshotCurrencyCheck::Marker, marker, 0u);
@@ -2042,14 +2122,8 @@ private:
             }
             return;
         }
-        const interfaces::LevelSetGeometrySnapshot* snapshot = nullptr;
-        for (const auto& candidate : level_set_geometry_snapshots_) {
-            if (candidate &&
-                candidate->revision().snapshot_revision_key == bound->second) {
-                snapshot = candidate.get();
-                break;
-            }
-        }
+        const auto snapshot =
+            levelSetGeometrySnapshotForRevision(bound->second);
         if (snapshot == nullptr || !snapshot->revision().complete()) {
             throw std::invalid_argument(
                 "generated marker references an unavailable level-set geometry snapshot");

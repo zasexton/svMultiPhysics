@@ -20,11 +20,10 @@ std::shared_ptr<const CutIntegrationContext> CutIntegrationContext::withPlanarMa
     const auto& request = cut.domain.request();
     const int marker = request.interface_marker;
     assertAllLevelSetGeometrySnapshotsCurrent();
-    const auto snapshot = std::find_if(level_set_geometry_snapshots_.begin(), level_set_geometry_snapshots_.end(),
-        [marker](const auto& s) { return s->interfaceDomain().marker() == marker; });
-    if (snapshot == level_set_geometry_snapshots_.end())
+    const auto snapshot = levelSetGeometrySnapshotForInterfaceMarker(marker);
+    if (!snapshot)
         throw std::invalid_argument("material trajectory requires an installed volume snapshot");
-    if (!cut.matchesTrajectoryDomain((*snapshot)->interfaceDomain()))
+    if (!cut.matchesTrajectoryDomain(snapshot->interfaceDomain()))
         throw std::invalid_argument("material trajectory does not belong to the frozen cut epoch");
 
     const auto side = geometry::CutIntegrationSide::Negative;

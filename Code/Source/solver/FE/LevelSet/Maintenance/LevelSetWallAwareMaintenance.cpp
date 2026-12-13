@@ -275,15 +275,9 @@ resolveLevelSetWallContactConstraints(
           "[svMultiPhysics::Application] Wall-aware level-set maintenance found different geometry revisions across ranks for interface marker " +
           std::to_string(field_interface.interface_marker) + ".");
     }
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto snapshot_it = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     snapshot_revision;
-        });
-    if (globalMinDouble(snapshot_it != snapshots.end() ? 1.0 : 0.0, comm) !=
-        1.0) {
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(snapshot_revision);
+    if (globalMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Wall-aware level-set maintenance found incomplete snapshot storage for interface marker " +
           std::to_string(field_interface.interface_marker) + ".");
@@ -300,7 +294,7 @@ resolveLevelSetWallContactConstraints(
           "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected a stale geometry snapshot for interface marker " +
           std::to_string(field_interface.interface_marker) + ".");
     }
-    const auto& snapshot = **snapshot_it;
+    const auto& snapshot = *found;
     const bool local_snapshot_matches_declaration =
         snapshot.revision().complete() &&
         snapshot.revision().interface_marker ==

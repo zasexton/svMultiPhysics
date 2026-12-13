@@ -476,23 +476,17 @@ canonicalLevelSetMaintenanceGeometryState(
             ? context->expectedGeneratedSourceValueRevision(*marker)
             : 0u);
 
-    const auto& snapshots =
-        context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(),
-        [&](const auto& snapshot) {
-          return snapshot &&
-                 snapshot->revision().interface_marker == *marker &&
-                 snapshot->revision().snapshot_revision_key ==
-                     bound_snapshot_revision;
-        });
+    const auto found =
+        context->levelSetGeometrySnapshotForInterfaceMarker(*marker);
     const bool has_bound_snapshot =
-        has_snapshot_binding && found != snapshots.end();
+        has_snapshot_binding && found != nullptr &&
+        found->revision().snapshot_revision_key ==
+            bound_snapshot_revision;
     appendCanonicalBool(
         words, has_bound_snapshot);
     if (has_bound_snapshot) {
       appendCanonicalLevelSetGeometryRevision(
-          words, (*found)->revision());
+          words, found->revision());
     } else {
       state.supported = false;
     }

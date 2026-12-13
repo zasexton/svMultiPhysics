@@ -2298,29 +2298,13 @@ TEST(FreeSurfaceGeometrySnapshot,
         /*expose_opposite_face=*/true);
     const std::array<FE::Real, 3> values{{-delta, -delta, 1.0 - delta}};
     const auto build = [&](std::optional<Side> interface_retention_side) {
-        auto domain = linearTriangleCutDomain(interface_marker, values);
-        auto contact =
-            interfaces::buildGeneratedInterfaceBoundaryIntersectionDomain(
-                contactRequest(interface_marker, wall_marker), domain, mesh);
-        interfaces::GeneratedActiveBoundaryScalarField field;
-        field.value_at_node = [values](FE::GlobalIndex node) {
-            return values.at(static_cast<std::size_t>(node));
-        };
-        auto negative = interfaces::buildGeneratedActiveBoundaryDomain(
-            activeRequest(interface_marker, wall_marker, Side::Negative),
-            domain, contact, mesh, field);
-        auto positive = interfaces::buildGeneratedActiveBoundaryDomain(
-            activeRequest(interface_marker, wall_marker, Side::Positive),
-            domain, contact, mesh, field);
         interfaces::LevelSetGeometrySnapshotPolicy policy;
         policy.minimum_retained_volume_fraction =
             FE::assembly::CutIntegrationContext::
                 minGeneratedCutVolumeFraction();
         policy.interface_retention_side = interface_retention_side;
-        return interfaces::buildLevelSetGeometrySnapshot(
-            std::move(domain), {std::move(contact)},
-            {std::move(negative), std::move(positive)}, mesh, policy,
-            affineTriangleScalar(values), "sharp_boundary_test");
+        return triangleCutSnapshot(
+            mesh, interface_marker, wall_marker, values, policy);
     };
     const auto liquid_flux = [](const auto& snapshot) {
         FE::Real flux{0.0};
@@ -8123,4 +8107,216 @@ TEST(GeneratedActiveBoundaryDomain, SingletonContactHasVanishingMeasureAndDoesNo
     interfaces::GeneratedInterfaceBoundaryIntersectionFragment tangent;
     tangent.degeneracy = interfaces::GeneratedInterfaceBoundaryIntersectionDegeneracy::TangentIntersection;
     EXPECT_TRUE(interfaces::rejectsGeneratedContactRefresh(tangent));
+}
+
+namespace {
+
+using SnapshotPointer = std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>;
+
+/// The registered snapshot that a registry traversal with the two-term
+/// predicate (interface marker and revision key) selects, or null.
+SnapshotPointer firstSnapshotWithMarkerAndKey(const FE::assembly::CutIntegrationContext& context,
+                                              int marker,
+                                              std::uint64_t key)
+{
+    const auto& snapshots = context.levelSetGeometrySnapshots();
+    const auto found = std::find_if(snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
+        return candidate != nullptr && candidate->revision().interface_marker == marker &&
+               candidate->revision().snapshot_revision_key == key;
+    });
+    return found == snapshots.end() ? nullptr : *found;
+}
+
+/// Every lookup of @p context resolves the registered @p snapshot from its own
+/// words and refuses each word changed; its contact and active-boundary
+/// markers resolve it only through the bound revision.
+void expectLookupsResolve(const FE::assembly::CutIntegrationContext& context,
+                          const SnapshotPointer& snapshot)
+{
+    const auto& revision = snapshot->revision();
+    const int marker = snapshot->interfaceDomain().marker();
+    EXPECT_EQ(revision.interface_marker, marker);
+    EXPECT_EQ(context.levelSetGeometrySnapshotForRevision(revision.snapshot_revision_key), snapshot);
+    EXPECT_EQ(context.levelSetGeometrySnapshotCountForRevision(revision.snapshot_revision_key), 1u);
+    EXPECT_EQ(context.levelSetGeometrySnapshotForMarker(marker), snapshot);
+    EXPECT_EQ(context.levelSetGeometrySnapshotForInterfaceMarker(marker), snapshot);
+    EXPECT_EQ(context.levelSetGeometrySnapshotForInterface(
+                  marker, revision.domain_id, revision.source_id, revision.isovalue),
+              snapshot);
+    EXPECT_EQ(context.levelSetGeometrySnapshotForInterface(
+                  marker, revision.domain_id + "_other", revision.source_id, revision.isovalue),
+              nullptr);
+    EXPECT_EQ(context.levelSetGeometrySnapshotForInterface(
+                  marker, revision.domain_id, revision.source_id + "_other", revision.isovalue),
+              nullptr);
+    EXPECT_EQ(context.levelSetGeometrySnapshotForInterface(
+                  marker, revision.domain_id, revision.source_id,
+                  std::nextafter(revision.isovalue, FE::Real{1.0})),
+              nullptr);
+
+    std::vector<int> generated_markers;
+    for (const auto& contact : snapshot->contactDomains()) {
+        generated_markers.push_back(contact.marker());
+    }
+    for (const auto& active : snapshot->activeBoundaryDomains()) {
+        generated_markers.push_back(active.marker());
+    }
+    EXPECT_EQ(generated_markers.size(), 3u);
+    for (const int generated : generated_markers) {
+        SCOPED_TRACE(generated);
+        EXPECT_NE(generated, marker);
+        EXPECT_TRUE(context.hasLevelSetGeometrySnapshotForMarker(generated));
+        EXPECT_EQ(context.levelSetGeometrySnapshotForMarker(generated), snapshot);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForInterfaceMarker(generated), nullptr);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForInterface(
+                      generated, revision.domain_id, revision.source_id, revision.isovalue),
+                  nullptr);
+    }
+}
+
+/// Runs @p check on a reference triangle and on a quadrilateral, each
+/// with its snapshot builder for an interface marker.
+template <class Check>
+void forSimplexAndQuadSnapshots(int wall_marker, const Check& check)
+{
+    {
+        SCOPED_TRACE("Triangle3");
+        const SingleQuadBoundaryMesh mesh(
+            wall_marker, 0, 1, 0, true, FE::ElementType::Triangle3,
+            {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}},
+            /*expose_opposite_face=*/true);
+        // phi = y - 1/2 meets the wall x = 0.
+        check([&](int marker) {
+            return triangleCutSnapshot(mesh, marker, wall_marker, {{-0.5, -0.5, 0.5}});
+        });
+    }
+    {
+        SCOPED_TRACE("Quad4");
+        const SingleQuadBoundaryMesh mesh(wall_marker);
+        check([&](int marker) { return verticalCutSnapshot(mesh, marker, wall_marker); });
+    }
+}
+
+} // namespace
+
+TEST(CutIntegrationSnapshotLookup, ResolvesEveryQueryOnTwoRegisteredSnapshots)
+{
+    forSimplexAndQuadSnapshots(/*wall_marker=*/17, [](const auto& build) {
+        constexpr int first_marker = 151;
+        constexpr int second_marker = 152;
+        constexpr int unbound_marker = 153;
+        const auto first = build(first_marker);
+        const auto second = build(second_marker);
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        const auto first_key = first->revision().snapshot_revision_key;
+        const auto second_key = second->revision().snapshot_revision_key;
+        ASSERT_NE(first_key, second_key);
+        std::uint64_t absent_key = 1u;
+        while (absent_key == first_key || absent_key == second_key) {
+            ++absent_key;
+        }
+
+        FE::assembly::CutIntegrationContext context;
+        EXPECT_EQ(context.levelSetGeometrySnapshotForRevision(first_key), nullptr);
+        EXPECT_EQ(context.levelSetGeometrySnapshotCountForRevision(first_key), 0u);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForMarker(first_marker), nullptr);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForInterfaceMarker(first_marker), nullptr);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForInterface(
+                      first_marker, first->revision().domain_id, first->revision().source_id,
+                      first->revision().isovalue),
+                  nullptr);
+
+        context.addLevelSetGeometrySnapshot(first);
+        context.addLevelSetGeometrySnapshot(second);
+        ASSERT_EQ(context.levelSetGeometrySnapshots().size(), 2u);
+        {
+            SCOPED_TRACE("first");
+            expectLookupsResolve(context, first);
+        }
+        {
+            SCOPED_TRACE("second");
+            expectLookupsResolve(context, second);
+        }
+        // The two snapshots share the domain, source and isovalue words; the
+        // marker alone tells them apart.
+        EXPECT_EQ(first->revision().domain_id, second->revision().domain_id);
+        EXPECT_EQ(first->revision().source_id, second->revision().source_id);
+
+        EXPECT_EQ(context.levelSetGeometrySnapshotForRevision(absent_key), nullptr);
+        EXPECT_EQ(context.levelSetGeometrySnapshotCountForRevision(absent_key), 0u);
+        EXPECT_FALSE(context.hasLevelSetGeometrySnapshotForMarker(unbound_marker));
+        EXPECT_EQ(context.levelSetGeometrySnapshotForMarker(unbound_marker), nullptr);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForInterfaceMarker(unbound_marker), nullptr);
+
+        // The interface-marker lookup followed by a key test selects what a
+        // traversal with the two-term predicate selects, for every marker and
+        // key, including the second snapshot.
+        std::vector<int> markers{first_marker, second_marker, unbound_marker};
+        for (const auto& snapshot : {first, second}) {
+            for (const auto& contact : snapshot->contactDomains()) {
+                markers.push_back(contact.marker());
+            }
+            for (const auto& active : snapshot->activeBoundaryDomains()) {
+                markers.push_back(active.marker());
+            }
+        }
+        std::size_t selections = 0u;
+        for (const int marker : markers) {
+            for (const auto key : {first_key, second_key, absent_key}) {
+                SCOPED_TRACE(::testing::Message() << "marker " << marker << " key " << key);
+                const auto candidate = context.levelSetGeometrySnapshotForInterfaceMarker(marker);
+                const auto selected =
+                    candidate != nullptr && candidate->revision().snapshot_revision_key == key
+                        ? candidate
+                        : nullptr;
+                EXPECT_EQ(selected, firstSnapshotWithMarkerAndKey(context, marker, key));
+                selections += selected != nullptr ? 1u : 0u;
+            }
+        }
+        EXPECT_EQ(selections, 2u);
+        EXPECT_EQ(firstSnapshotWithMarkerAndKey(context, second_marker, second_key), second);
+
+        // A copy of the context resolves the same snapshots.
+        const FE::assembly::CutIntegrationContext copy = context;
+        EXPECT_EQ(copy.levelSetGeometrySnapshotForRevision(second_key), second);
+        EXPECT_EQ(copy.levelSetGeometrySnapshotForInterfaceMarker(first_marker), first);
+    });
+}
+
+TEST(CutIntegrationSnapshotLookup, RefusesASecondSnapshotOfOneRevisionKeyAndKeepsTheFirst)
+{
+    // Two builds of one input are two snapshots with one revision key.  The
+    // key digests the interface marker and registration refuses a bound
+    // marker, so two registered snapshots share a key only if two markers
+    // give one 64-bit key: the count stays one and lookups keep the first.
+    forSimplexAndQuadSnapshots(/*wall_marker=*/18, [](const auto& build) {
+        constexpr int marker = 161;
+        const auto first = build(marker);
+        const auto rebuilt = build(marker);
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(rebuilt, nullptr);
+        ASSERT_NE(first, rebuilt);
+        const auto key = first->revision().snapshot_revision_key;
+        ASSERT_EQ(rebuilt->revision().snapshot_revision_key, key);
+
+        FE::assembly::CutIntegrationContext context;
+        context.addLevelSetGeometrySnapshot(first);
+        std::string refusal = "no exception";
+        try {
+            context.addLevelSetGeometrySnapshot(rebuilt);
+        } catch (const std::invalid_argument& error) {
+            refusal = error.what();
+        }
+        EXPECT_EQ(refusal, "level-set snapshot marker is already imported");
+        ASSERT_EQ(context.levelSetGeometrySnapshots().size(), 1u);
+        EXPECT_EQ(context.levelSetGeometrySnapshotCountForRevision(key), 1u);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForRevision(key), first);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForMarker(marker), first);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForInterfaceMarker(marker), first);
+        EXPECT_EQ(context.levelSetGeometrySnapshotForInterface(
+                      marker, first->revision().domain_id, first->revision().source_id,
+                      first->revision().isovalue),
+                  first);
+    });
 }

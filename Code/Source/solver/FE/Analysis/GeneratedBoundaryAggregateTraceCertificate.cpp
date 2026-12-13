@@ -1188,17 +1188,12 @@ struct SelectedState {
         reject("generated markers and aggregation report use different snapshots");
     }
 
-    for (const auto& snapshot :
-         cut.levelSetGeometrySnapshots()) {
-        if (snapshot &&
-            snapshot->revision().snapshot_revision_key ==
-                volume_snapshot_revision) {
-            if (selected.snapshot) {
-                reject("level-set snapshot revision is ambiguous");
-            }
-            selected.snapshot = snapshot;
-        }
+    if (cut.levelSetGeometrySnapshotCountForRevision(
+            volume_snapshot_revision) > 1u) {
+        reject("level-set snapshot revision is ambiguous");
     }
+    selected.snapshot =
+        cut.levelSetGeometrySnapshotForRevision(volume_snapshot_revision);
     if (!selected.snapshot) {
         reject("authoritative level-set snapshot is unavailable");
     }

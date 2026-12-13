@@ -4192,20 +4192,14 @@ prepareRefreshProvenance(
         const auto bound_revision =
             cut_context.levelSetGeometrySnapshotRevisionForMarker(
                 interface_marker);
-        const interfaces::LevelSetGeometrySnapshot* selected = nullptr;
-        for (const auto& snapshot :
-             cut_context.levelSetGeometrySnapshots()) {
-            if (snapshot != nullptr &&
-                snapshot->revision().snapshot_revision_key ==
-                    bound_revision) {
-                if (selected != nullptr) {
-                    throw std::logic_error(
-                        std::string("SmallCutAggregationConstraint: authoritative ") +
-                        level_set::levelSetRecordLabels(system).snapshot + " identity is ambiguous");
-                }
-                selected = snapshot.get();
-            }
+        if (cut_context.levelSetGeometrySnapshotCountForRevision(
+                bound_revision) > 1u) {
+            throw std::logic_error(
+                std::string("SmallCutAggregationConstraint: authoritative ") +
+                level_set::levelSetRecordLabels(system).snapshot + " identity is ambiguous");
         }
+        const auto selected =
+            cut_context.levelSetGeometrySnapshotForRevision(bound_revision);
         if (selected == nullptr || !selected->revision().complete() ||
             selected->revision().interface_marker != interface_marker) {
             throw std::runtime_error(
@@ -5939,81 +5933,82 @@ std::vector<std::int64_t> localCertifiedCutRootWords(
     if (field_basis.order() < 1 || field_basis.basis_type() != BasisType::Lagrange) {
         return words;
     }
-    for (const auto& snapshot : context.levelSetGeometrySnapshots()) {
-        const auto& domain = snapshot->interfaceDomain();
-        if (domain.marker() != marker ||
-            domain.request().frame != geometry::CutGeometryFrame::Reference ||
-            domain.request().implicit_geometry_mode != "LinearCorner") {
+    const auto snapshot = context.levelSetGeometrySnapshotForInterfaceMarker(marker);
+    if (snapshot == nullptr) {
+        return words;
+    }
+    const auto& domain = snapshot->interfaceDomain();
+    if (domain.request().frame != geometry::CutGeometryFrame::Reference ||
+        domain.request().implicit_geometry_mode != "LinearCorner") {
+        return words;
+    }
+    std::set<MeshIndex> original_parent_cuts;
+    for (const auto& fragment : domain.fragments()) {
+        if (fragment.linear_corner_surface && fragment.active()) {
+            original_parent_cuts.insert(fragment.parent_cell);
+        }
+    }
+    for (const auto& region : domain.volumeRegions()) {
+        const auto cell = region.parent_cell;
+        if (region.side != side || !original_parent_cuts.contains(cell) ||
+            region.full_cell_equivalent || !mesh.isOwnedCell(cell) ||
+            region.reference_subcells.empty()) {
             continue;
         }
-        std::set<MeshIndex> original_parent_cuts;
-        for (const auto& fragment : domain.fragments()) {
-            if (fragment.linear_corner_surface && fragment.active()) {
-                original_parent_cuts.insert(fragment.parent_cell);
-            }
+        const auto type = mesh.getCellType(cell);
+        if (linearElementType(field_basis.element_type()) != linearElementType(type)) {
+            continue;
         }
-        for (const auto& region : domain.volumeRegions()) {
-            const auto cell = region.parent_cell;
-            if (region.side != side || !original_parent_cuts.contains(cell) ||
-                region.full_cell_equivalent || !mesh.isOwnedCell(cell) ||
-                region.reference_subcells.empty()) {
-                continue;
+        const auto fraction = retained_fraction(region);
+        if (!fraction || !std::isfinite(*fraction) || *fraction <= 0 || *fraction > 1) {
+            continue;
+        }
+        const auto corners = elements::ReferenceElement::shared(linearElementType(type)).num_nodes();
+        std::vector<GlobalIndex> material;
+        bool certified = true;
+        for (const auto& subcell : region.reference_subcells) {
+            if (!subcell.has_represented_signed_values || subcell.vertex_count == 0u ||
+                subcell.vertex_count > subcell.vertices.size()) {
+                certified = false;
+                break;
             }
-            const auto type = mesh.getCellType(cell);
-            if (linearElementType(field_basis.element_type()) != linearElementType(type)) {
-                continue;
-            }
-            const auto fraction = retained_fraction(region);
-            if (!fraction || !std::isfinite(*fraction) || *fraction <= 0 || *fraction > 1) {
-                continue;
-            }
-            const auto corners = elements::ReferenceElement::shared(linearElementType(type)).num_nodes();
-            std::vector<GlobalIndex> material;
-            bool certified = true;
-            for (const auto& subcell : region.reference_subcells) {
-                if (!subcell.has_represented_signed_values || subcell.vertex_count == 0u ||
-                    subcell.vertex_count > subcell.vertices.size()) {
-                    certified = false;
-                    break;
+            for (std::size_t vertex = 0; vertex < subcell.vertex_count; ++vertex) {
+                const auto signed_value = subcell.represented_signed_values[vertex];
+                const bool interior = side == geometry::CutIntegrationSide::Negative
+                    ? signed_value < 0 : signed_value > 0;
+                if (!interior) {
+                    continue;
                 }
-                for (std::size_t vertex = 0; vertex < subcell.vertex_count; ++vertex) {
-                    const auto signed_value = subcell.represented_signed_values[vertex];
-                    const bool interior = side == geometry::CutIntegrationSide::Negative
-                        ? signed_value < 0 : signed_value > 0;
-                    if (!interior) {
-                        continue;
-                    }
-                    for (std::size_t i = 0; i < corners; ++i) {
-                        const auto x = basis::ReferenceNodeLayout::get_node_coords(type, i);
-                        const auto& y = subcell.vertices[vertex];
-                        if (x[0] == y[0] && x[1] == y[1] && x[2] == y[2]) {
-                            if (const auto dof = corner_dof(cell, i); dof >= 0) {
-                                material.push_back(dof);
-                            }
+                for (std::size_t i = 0; i < corners; ++i) {
+                    const auto x = basis::ReferenceNodeLayout::get_node_coords(type, i);
+                    const auto& y = subcell.vertices[vertex];
+                    if (x[0] == y[0] && x[1] == y[1] && x[2] == y[2]) {
+                        if (const auto dof = corner_dof(cell, i); dof >= 0) {
+                            material.push_back(dof);
                         }
                     }
                 }
             }
-            std::sort(material.begin(), material.end());
-            material.erase(std::unique(material.begin(), material.end()), material.end());
-            if (!certified || material.empty()) {
-                continue;
-            }
-            const auto* rule = retained_rule(region);
-            if (rule == nullptr) {
-                continue;
-            }
-            const auto relative_mass =
-                cutCellRelativeMass(mesh, static_cast<GlobalIndex>(cell), field_basis, region, *fraction, *rule);
-            if (!relative_mass || !std::isfinite(*relative_mass)) {
-                continue;
-            }
-            words.push_back(region.parent_cell_global_id);
-            words.push_back(std::bit_cast<std::int64_t>(static_cast<double>(*fraction)));
-            words.push_back(std::bit_cast<std::int64_t>(static_cast<double>(*relative_mass)));
-            words.push_back(static_cast<std::int64_t>(material.size()));
-            words.insert(words.end(), material.begin(), material.end());
         }
+        std::sort(material.begin(), material.end());
+        material.erase(std::unique(material.begin(), material.end()), material.end());
+        if (!certified || material.empty()) {
+            continue;
+        }
+        const auto* rule = retained_rule(region);
+        if (rule == nullptr) {
+            continue;
+        }
+        const auto relative_mass =
+            cutCellRelativeMass(mesh, static_cast<GlobalIndex>(cell), field_basis, region, *fraction, *rule);
+        if (!relative_mass || !std::isfinite(*relative_mass)) {
+            continue;
+        }
+        words.push_back(region.parent_cell_global_id);
+        words.push_back(std::bit_cast<std::int64_t>(static_cast<double>(*fraction)));
+        words.push_back(std::bit_cast<std::int64_t>(static_cast<double>(*relative_mass)));
+        words.push_back(static_cast<std::int64_t>(material.size()));
+        words.insert(words.end(), material.begin(), material.end());
     }
     return words;
 }
