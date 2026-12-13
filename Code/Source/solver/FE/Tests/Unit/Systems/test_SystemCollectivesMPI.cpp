@@ -14,6 +14,7 @@
 #include "Systems/FESystem.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
+#include "Tests/Unit/Systems/BoundaryReductionSparseReadVector.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "TimeStepping/StepIntegration.h"
 
@@ -38,6 +39,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -1142,5 +1144,90 @@ TEST(SystemCollectivesMPI, FieldRevisionReadsOnlyItsSliceAndThrowsTheCallersText
         ADD_FAILURE() << "expected the divergence text";
     } catch (const std::runtime_error& error) {
         EXPECT_EQ(std::string(error.what()), "field revision differs");
+    }
+}
+
+namespace {
+
+// An FE-ordered state distributed over the ranks: rank r holds and owns the
+// rows i with i % size == r, read through a sparse test vector.  Each row has
+// exactly one owner on every rank count.
+std::unique_ptr<systems::testing::BoundaryReductionSparseReadVector> partitionedState(
+    const std::vector<svmp::FE::Real>& values)
+{
+    const int rank = worldRank();
+    const int size = worldSize();
+    std::unordered_map<svmp::FE::GlobalIndex, svmp::FE::Real> local;
+    std::vector<svmp::FE::GlobalIndex> owned;
+    for (std::size_t i = static_cast<std::size_t>(rank); i < values.size(); i += static_cast<std::size_t>(size)) {
+        local.emplace(static_cast<svmp::FE::GlobalIndex>(i), values[i]);
+        owned.push_back(static_cast<svmp::FE::GlobalIndex>(i));
+    }
+    auto vector = std::make_unique<systems::testing::BoundaryReductionSparseReadVector>(
+        static_cast<svmp::FE::GlobalIndex>(values.size()), std::move(local));
+    vector->certifyOwnedRows(std::move(owned));
+    return vector;
+}
+
+using svmp::FE::timestepping::test::bits;
+
+} // namespace
+
+// The FE-ordered capture of a distributed state is the state, bit for bit
+// (-0 included), on every rank: the 16 rows of the two-field state of a
+// tetrahedron, the 12 of the same fields on a quadrilateral, and a state of
+// three full chunks and a partial one.  A row with two owners and a rank whose
+// owned rows are not ordered are refused on every rank with their texts.
+TEST(SystemCollectivesMPI, FeOrderedCaptureReplicatesAPartitionedStateBitForBit)
+{
+    const auto comm = world();
+    for (const std::size_t n : {std::size_t{16}, std::size_t{12}, 3u * systems::kWordChunkCapacity + 17u}) {
+        SCOPED_TRACE(n);
+        const auto state = fixedState(n);
+        auto vector = partitionedState(state);
+        EXPECT_EQ(bits(systems::captureFeOrderedVectorCollectively(*vector, comm)), bits(state));
+    }
+
+    const auto state = fixedState(16u);
+    if (worldSize() > 1) {
+        // Every rank also claims row 0 (rank 0 already owns it).
+        std::unordered_map<svmp::FE::GlobalIndex, svmp::FE::Real> local{{0, state[0]}};
+        std::vector<svmp::FE::GlobalIndex> owned{0};
+        for (std::size_t i = static_cast<std::size_t>(worldRank()); i < state.size();
+             i += static_cast<std::size_t>(worldSize())) {
+            if (i != 0u) {
+                local.emplace(static_cast<svmp::FE::GlobalIndex>(i), state[i]);
+                owned.push_back(static_cast<svmp::FE::GlobalIndex>(i));
+            }
+        }
+        systems::testing::BoundaryReductionSparseReadVector shared(16, std::move(local));
+        shared.certifyOwnedRows(std::move(owned));
+        try {
+            (void)systems::captureFeOrderedVectorCollectively(shared, comm);
+            ADD_FAILURE() << "a row with two owners was accepted";
+        } catch (const std::runtime_error& error) {
+            EXPECT_EQ(std::string(error.what()),
+                      "[svMultiPhysics::Application] Collective FE-vector capture "
+                      "requires exactly one backend owner for every FE row.");
+        }
+    }
+
+    auto unordered = partitionedState(state);
+    const bool reversed = worldRank() == worldSize() - 1;
+    if (reversed) {
+        auto rows = unordered->ownedGlobalRows();
+        std::reverse(rows.begin(), rows.end());
+        unordered->certifyOwnedRows(std::move(rows));
+    }
+    try {
+        (void)systems::captureFeOrderedVectorCollectively(*unordered, comm);
+        ADD_FAILURE() << "unordered owned rows were accepted";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string(error.what()),
+                  reversed ? std::string("[svMultiPhysics::Application] Collective FE-vector capture "
+                                         "requires strictly ordered, unique, in-range backend-owned rows.")
+                           : std::string("[svMultiPhysics::Application] Another active FE communicator rank "
+                                         "failed local preparation for collective phase "
+                                         "'collective_fe_vector_capture_prepare_before_owned_reads'."));
     }
 }

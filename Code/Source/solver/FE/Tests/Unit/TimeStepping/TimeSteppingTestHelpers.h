@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -161,6 +162,14 @@ inline void setVectorByDof(svmp::FE::backends::GenericVector& vec, const std::ve
 [[nodiscard]] inline std::uint64_t bits(double value)
 {
     return std::bit_cast<std::uint64_t>(value);
+}
+
+/// The bit words of a sequence of doubles, in order.
+[[nodiscard]] inline std::vector<std::uint64_t> bits(std::span<const double> values)
+{
+    std::vector<std::uint64_t> words(values.size());
+    std::transform(values.begin(), values.end(), words.begin(), [](double value) { return bits(value); });
+    return words;
 }
 
 [[nodiscard]] inline double fromBits(std::uint64_t word)

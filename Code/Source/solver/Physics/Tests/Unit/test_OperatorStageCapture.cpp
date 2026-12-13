@@ -16,6 +16,7 @@
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/SummationRounding.h"
 #include "FE/Tests/Support/QuadCutSnapshotFixture.h"
+#include "FE/Tests/Unit/Systems/BoundaryReductionSparseReadVector.h"
 #include "FE/Tests/Unit/Forms/FormsTestHelpers.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
@@ -27,9 +28,11 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -596,6 +599,126 @@ TEST(OperatorStageCapture, OverlayWritesTheCapturedSlicesBitForBit)
     }
     EXPECT_EQ(realBits(stage[level_set_offset + 1u]), 0x8000000000000000u);
     EXPECT_EQ(realBits(stage[transported_offset + 2u]), 0x8000000000000000u);
+}
+
+// The refusals of the slice capture and of the overlay keep their texts and
+// kinds: a state that is not the system's full layout, declarations without a
+// level-set/velocity pair, an invalid field, owned rows that are not ordered,
+// a row of a captured field without an owner and a non-finite value at
+// capture; a stage solution of another size, a captured field set that is not
+// the declared one, and captured values of another count or not finite at
+// overlay.
+TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
+{
+    namespace systems = svmp::FE::systems;
+    const auto factory = ts::test::createTestFactory();
+    if (!factory) {
+        GTEST_SKIP() << "Requires a serial backend.";
+    }
+    auto scalar = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
+    auto vector = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar, 3);
+    systems::FESystem system(std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>());
+    const auto level_set = system.addField(systems::FieldSpec{.name = "phi", .space = scalar, .components = 1});
+    const auto transported = system.addField(systems::FieldSpec{.name = "u", .space = vector, .components = 3});
+    (void)system.addField(systems::FieldSpec{.name = "q", .space = scalar, .components = 1});
+    system.setup();
+    auto declaration = contactDeclaration({1});
+    declaration.level_set_field = level_set;
+    declaration.velocity_field = transported;
+    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> declarations{declaration};
+    const auto size = static_cast<std::size_t>(system.dofHandler().getNumDofs());
+    std::vector<Real> values(size);
+    for (std::size_t i = 0u; i < size; ++i) {
+        values[i] = Real{0.5} + static_cast<Real>(i);
+    }
+    const systems::CollectiveCommunicator one_rank{};
+    const auto capture = [&](std::span<const free_surface::FreeSurfaceDiscreteFunctionalDeclaration> fields,
+                             const svmp::FE::backends::GenericVector& state) {
+        try {
+            (void)free_surface::captureDynamicContactOperatorStageState(system, fields, state, one_rank);
+        } catch (const std::invalid_argument& error) {
+            return std::string("invalid_argument: ") + error.what();
+        } catch (const std::runtime_error& error) {
+            return std::string("runtime_error: ") + error.what();
+        }
+        return std::string("captured");
+    };
+
+    const auto state = factory->createVector(static_cast<svmp::FE::GlobalIndex>(size));
+    ts::test::setVectorByDof(*state, values);
+    ASSERT_EQ(capture(declarations, *state), "captured");
+    const auto other_size = factory->createVector(static_cast<svmp::FE::GlobalIndex>(size + 1u));
+    EXPECT_EQ(capture(declarations, *other_size),
+              "invalid_argument: Dynamic-contact operator-stage retention requires the current full FE state layout.");
+    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> without_contact{
+        free_surface::FreeSurfaceDiscreteFunctionalDeclaration{}};
+    EXPECT_EQ(capture(without_contact, *state),
+              "invalid_argument: Dynamic-contact operator-stage retention requires at least one declared "
+              "level-set/velocity field pair.");
+    auto invalid = declaration;
+    invalid.velocity_field = svmp::FE::INVALID_FIELD_ID;
+    EXPECT_EQ(capture(std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration>{invalid}, *state),
+              "invalid_argument: Dynamic-contact operator-stage retention found an invalid field.");
+
+    // Owned rows through a sparse test vector: reversed, or without row 0 of
+    // the level-set slice.
+    const auto sparse = [&](std::vector<svmp::FE::GlobalIndex> rows) {
+        std::unordered_map<svmp::FE::GlobalIndex, Real> local;
+        for (const auto row : rows) {
+            local.emplace(row, values[static_cast<std::size_t>(row)]);
+        }
+        auto vector = std::make_unique<systems::testing::BoundaryReductionSparseReadVector>(
+            static_cast<svmp::FE::GlobalIndex>(size), std::move(local));
+        vector->certifyOwnedRows(std::move(rows));
+        return vector;
+    };
+    std::vector<svmp::FE::GlobalIndex> all_rows(size);
+    std::iota(all_rows.begin(), all_rows.end(), svmp::FE::GlobalIndex{0});
+    EXPECT_EQ(capture(declarations, *sparse(all_rows)), "captured");
+    auto reversed_rows = all_rows;
+    std::reverse(reversed_rows.begin(), reversed_rows.end());
+    EXPECT_EQ(capture(declarations, *sparse(reversed_rows)),
+              "runtime_error: Dynamic-contact operator-stage retention requires strictly ordered, unique, in-range "
+              "backend-owned rows.");
+    auto missing_rows = all_rows;
+    missing_rows.erase(missing_rows.begin() + system.fieldDofOffset(level_set));
+    EXPECT_EQ(capture(declarations, *sparse(missing_rows)),
+              "runtime_error: [svMultiPhysics::Application] Dynamic-contact operator-stage retention requires every "
+              "requested FE row to have exactly one backend owner.");
+    auto not_finite = values;
+    not_finite[static_cast<std::size_t>(system.fieldDofOffset(transported)) + 1u] =
+        std::numeric_limits<Real>::quiet_NaN();
+    const auto not_finite_state = factory->createVector(static_cast<svmp::FE::GlobalIndex>(size));
+    ts::test::setVectorByDof(*not_finite_state, not_finite);
+    EXPECT_EQ(capture(declarations, *not_finite_state),
+              "runtime_error: [svMultiPhysics::Application] Dynamic-contact operator-stage retention reconstructed a "
+              "non-finite owned value.");
+
+    const auto captured =
+        free_surface::captureDynamicContactOperatorStageState(system, declarations, *state, one_rank);
+    const auto overlay = [&](const auto& snapshot, std::size_t stage_size) {
+        std::vector<Real> stage(stage_size, Real{0.0});
+        try {
+            free_surface::overlayDynamicContactOperatorStageState(system, declarations, snapshot, stage);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("overlaid");
+    };
+    EXPECT_EQ(overlay(captured, size), "overlaid");
+    EXPECT_EQ(overlay(captured, size + 1u),
+              "Dynamic-contact operator-stage snapshot does not match the current full FE state size.");
+    auto fewer = captured;
+    fewer.fields.pop_back();
+    EXPECT_EQ(overlay(fewer, size), "Dynamic-contact operator-stage snapshot has stale field coverage.");
+    auto longer = captured;
+    longer.fields.front().values.push_back(Real{1.0});
+    EXPECT_EQ(overlay(longer, size),
+              "Dynamic-contact operator-stage snapshot has stale field layout or invalid retained values.");
+    auto infinite = captured;
+    infinite.fields.back().values.front() = std::numeric_limits<Real>::infinity();
+    EXPECT_EQ(overlay(infinite, size),
+              "Dynamic-contact operator-stage snapshot has stale field layout or invalid retained values.");
 }
 
 namespace {

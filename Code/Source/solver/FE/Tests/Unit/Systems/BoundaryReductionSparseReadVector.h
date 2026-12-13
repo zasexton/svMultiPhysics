@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -27,7 +28,9 @@ namespace svmp::FE::systems::testing {
 /**
  * Test vector with O(locally-relevant rows) storage and an independently
  * reported global size. ownedGlobalRows() deliberately rejects so a test fails
- * if a reduction regresses to owner enumeration or a global dense snapshot.
+ * if a reduction regresses to owner enumeration or a global dense snapshot;
+ * a test of an owner exchange certifies the rows it reports instead
+ * (certifyOwnedRows).
  */
 class BoundaryReductionSparseReadVector final
     : public backends::GenericVector {
@@ -142,8 +145,19 @@ public:
 
     [[nodiscard]] std::vector<GlobalIndex> ownedGlobalRows() const override
     {
+        if (owned_rows_.has_value()) {
+            return *owned_rows_;
+        }
         FE_THROW(FEException,
                  "BoundaryReductionSparseReadVector: owner enumeration is forbidden");
+    }
+
+    /// Reports @p rows as this rank's owned rows (in the given order,
+    /// unchecked), for a test of an owner exchange; owner enumeration is
+    /// refused until this is called.
+    void certifyOwnedRows(std::vector<GlobalIndex> rows)
+    {
+        owned_rows_ = std::move(rows);
     }
 
     [[nodiscard]] Real read(GlobalIndex dof) const
@@ -275,6 +289,7 @@ private:
 
     GlobalIndex global_size_{0};
     std::unordered_map<GlobalIndex, Real> values_{};
+    std::optional<std::vector<GlobalIndex>> owned_rows_{};
     std::uint64_t revision_{0};
     mutable std::uint64_t read_count_{0};
     std::uint64_t ghost_refresh_count_{0};
