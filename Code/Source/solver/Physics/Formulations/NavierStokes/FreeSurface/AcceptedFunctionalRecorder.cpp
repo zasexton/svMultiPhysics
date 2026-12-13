@@ -282,13 +282,8 @@ currentAcceptedFunctionalLayouts(
     const auto snapshot_revision =
         context->levelSetGeometrySnapshotRevisionForMarker(
             declaration.interface_marker);
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     snapshot_revision;
-        });
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(snapshot_revision);
     const auto [minimum_revision, maximum_revision] =
         collectiveMinMaxUint64(snapshot_revision, comm);
     if (minimum_revision != maximum_revision) {
@@ -299,8 +294,8 @@ currentAcceptedFunctionalLayouts(
           << ": local=" << snapshot_revision
           << " minimum=" << minimum_revision
           << " maximum=" << maximum_revision;
-      if (found != snapshots.end()) {
-        const auto& revision = (*found)->revision();
+      if (found != nullptr) {
+        const auto& revision = found->revision();
         diagnostic
             << " source_layout=" << revision.source_layout_revision
             << " source_value=" << revision.source_value_revision
@@ -313,7 +308,7 @@ currentAcceptedFunctionalLayouts(
       diagnostic << ".";
       throw std::runtime_error(diagnostic.str());
     }
-    const bool local_snapshot_available = found != snapshots.end();
+    const bool local_snapshot_available = found != nullptr;
     if (collectiveMinDouble(local_snapshot_available ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Free-surface geometry snapshot storage is incomplete across the FE communicator for marker " +
@@ -321,7 +316,7 @@ currentAcceptedFunctionalLayouts(
     }
     context->assertAllLevelSetGeometrySnapshotsCurrent(
         sim.fe_system->meshAccess());
-    const auto& snapshot = **found;
+    const auto& snapshot = *found;
     const bool geometry_pruning_occurred =
         collectiveMaxDouble(
             snapshot.ledger().pruned_rule_count != 0u ? 1.0 : 0.0,
@@ -442,14 +437,10 @@ void attachAcceptedFreeSurfaceEndpointFunctionalPowers(
       }
       continue;
     }
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     accepted.geometry_revision.snapshot_revision_key;
-        });
-    if (collectiveMinDouble(found != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(
+            accepted.geometry_revision.snapshot_revision_key);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Endpoint functional-power snapshot storage is incomplete across the FE communicator for marker " +
@@ -464,7 +455,7 @@ void attachAcceptedFreeSurfaceEndpointFunctionalPowers(
       // functional (applyDeclaredFunctionalForms).
       local_power =
           freeSurfaceDiscreteFunctionalVariationLayout(
-              **found, declaration.parameters);
+              *found, declaration.parameters);
     } catch (...) {
       local_failure = std::current_exception();
     }
@@ -591,14 +582,10 @@ void attachAcceptedActiveVolumeEnergies(
       throw std::runtime_error(
           "[svMultiPhysics::Application] Active-volume energy state ordering does not match its free-surface declaration.");
     }
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     accepted.geometry_revision.snapshot_revision_key;
-        });
-    if (collectiveMinDouble(found != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(
+            accepted.geometry_revision.snapshot_revision_key);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Active-volume energy snapshot storage is incomplete across the FE communicator for marker " +
@@ -612,14 +599,14 @@ void attachAcceptedActiveVolumeEnergies(
     std::exception_ptr local_failure;
     try {
       FreeSurfaceActiveVolumeEnergyState energy;
-      energy.snapshot_revision_key = (*found)->revision().snapshot_revision_key;
+      energy.snapshot_revision_key = found->revision().snapshot_revision_key;
       energy.active_side = parameters.active_side;
       energy.density = parameters.density;
       energy.gravitational_acceleration = parameters.gravitational_acceleration;
       energy.gravitational_reference_point = parameters.gravitational_reference_point;
       energy.owned_quadrature_point_count =
           svmp::FE::interfaces::ownedSnapshotRulePointCount(
-              **found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
+              *found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
       local_energy = std::move(energy);
     } catch (...) {
       local_failure = std::current_exception();
@@ -692,14 +679,10 @@ void attachAcceptedFreeSurfaceActiveVolumeDissipation(
       }
       continue;
     }
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     accepted.geometry_revision.snapshot_revision_key;
-        });
-    if (collectiveMinDouble(found != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(
+            accepted.geometry_revision.snapshot_revision_key);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Active-volume dissipation snapshot storage is incomplete across the FE communicator for marker " +
@@ -713,12 +696,12 @@ void attachAcceptedFreeSurfaceActiveVolumeDissipation(
       // The record's structure; the values are the declared functionals.
       const auto& parameters = *declaration.active_volume_dissipation_parameters;
       FreeSurfaceActiveVolumeDissipationState dissipation;
-      dissipation.snapshot_revision_key = (*found)->revision().snapshot_revision_key;
+      dissipation.snapshot_revision_key = found->revision().snapshot_revision_key;
       dissipation.active_side = parameters.active_side;
       dissipation.dynamic_viscosity = parameters.dynamic_viscosity;
       dissipation.owned_quadrature_point_count =
           svmp::FE::interfaces::ownedSnapshotRulePointCount(
-              **found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
+              *found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
       local_dissipation = std::move(dissipation);
     } catch (...) {
       local_failure = std::current_exception();
@@ -794,14 +777,10 @@ void attachAcceptedFreeSurfaceExternalPressurePowers(
       }
       continue;
     }
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     accepted.geometry_revision.snapshot_revision_key;
-        });
-    if (collectiveMinDouble(found != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(
+            accepted.geometry_revision.snapshot_revision_key);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Exterior-pressure-power snapshot storage is incomplete across the FE communicator for marker " +
@@ -815,12 +794,12 @@ void attachAcceptedFreeSurfaceExternalPressurePowers(
       // The record's structure; the values are the declared functionals.
       const auto& parameters = *declaration.external_pressure_power_parameters;
       FreeSurfaceExternalPressurePowerState power;
-      power.snapshot_revision_key = (*found)->revision().snapshot_revision_key;
+      power.snapshot_revision_key = found->revision().snapshot_revision_key;
       power.active_side = parameters.active_side;
       power.external_pressure = parameters.external_pressure;
       power.owned_quadrature_point_count =
           svmp::FE::interfaces::ownedSnapshotRulePointCount(
-              **found, svmp::FE::interfaces::LevelSetGeometryRuleRole::Interface);
+              *found, svmp::FE::interfaces::LevelSetGeometryRuleRole::Interface);
       local_power = std::move(power);
     } catch (...) {
       local_failure = std::current_exception();
@@ -940,14 +919,10 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
         velocity_revisions_it->second.first;
     const auto endpoint_velocity_revision =
         velocity_revisions_it->second.second;
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     accepted.geometry_revision.snapshot_revision_key;
-        });
-    if (collectiveMinDouble(found != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(
+            accepted.geometry_revision.snapshot_revision_key);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Backward-Euler kinetic-work endpoint snapshot storage is incomplete across the FE communicator for marker " +
@@ -965,14 +940,14 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
       const auto& parameters =
           *declaration.active_volume_energy_parameters;
       FreeSurfaceBackwardEulerKineticWorkState work;
-      work.snapshot_revision_key = (*found)->revision().snapshot_revision_key;
+      work.snapshot_revision_key = found->revision().snapshot_revision_key;
       work.previous_velocity_revision = previous_velocity_revision;
       work.endpoint_velocity_revision = endpoint_velocity_revision;
       work.active_side = parameters.active_side;
       work.density = parameters.density;
       work.owned_quadrature_point_count =
           svmp::FE::interfaces::ownedSnapshotRulePointCount(
-              **found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
+              *found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
       local_work = std::move(work);
     } catch (...) {
       local_failure = std::current_exception();
@@ -1176,22 +1151,6 @@ struct WallFunctionalForms {
     out.contact_measure = sum_of(std::move(contact));
   }
   return out;
-}
-
-/// The snapshot of the current geometry of @p interface_marker, or null.
-[[nodiscard]] const interfaces::LevelSetGeometrySnapshot* currentSnapshot(
-    const assembly::CutIntegrationContext* context, int interface_marker)
-{
-  if (context == nullptr || !context->hasLevelSetGeometrySnapshotForMarker(interface_marker)) {
-    return nullptr;
-  }
-  const auto revision = context->levelSetGeometrySnapshotRevisionForMarker(interface_marker);
-  for (const auto& candidate : context->levelSetGeometrySnapshots()) {
-    if (candidate && candidate->revision().snapshot_revision_key == revision) {
-      return candidate.get();
-    }
-  }
-  return nullptr;
 }
 
 /// Writes the value of one declared quantity into its record field(s);
@@ -1486,16 +1445,11 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
         record_declarations.begin(), record_declarations.end(), [&](const auto& declaration) {
           return declaration.interface_marker == accepted.interface_marker;
         });
-    const interfaces::LevelSetGeometrySnapshot* snapshot = nullptr;
-    if (context != nullptr) {
-      for (const auto& candidate : context->levelSetGeometrySnapshots()) {
-        if (candidate && candidate->revision().snapshot_revision_key ==
-                             accepted.geometry_revision.snapshot_revision_key) {
-          snapshot = candidate.get();
-          break;
-        }
-      }
-    }
+    const auto snapshot =
+        context != nullptr
+            ? context->levelSetGeometrySnapshotForRevision(
+                  accepted.geometry_revision.snapshot_revision_key)
+            : nullptr;
     if (record_declaration != record_declarations.end() && snapshot != nullptr) {
       for (const auto& wall : accepted.state.walls) {
         const std::string wall_prefix = prefix + "wall." + std::to_string(wall.boundary_marker) + ".";
@@ -1639,7 +1593,9 @@ std::optional<svmp::FE::forms::FormExpr> freeSurfaceFunctionalForm(
       record_declarations.begin(), record_declarations.end(), [&](const auto& declaration) {
         return declaration.interface_marker == interface_marker;
       });
-  const auto* snapshot = currentSnapshot(system.cutIntegrationContext(), interface_marker);
+  const auto* context = system.cutIntegrationContext();
+  const auto snapshot =
+      context != nullptr ? context->levelSetGeometrySnapshotForMarker(interface_marker) : nullptr;
   if (record == record_declarations.end() || snapshot == nullptr) {
     return std::nullopt;
   }
@@ -1847,7 +1803,6 @@ levelSetMaintenanceFunctionalValues(
   }
   (void)applyDeclaredFunctionalForms(
       sim, solution, {}, enriched_states, time, dt);
-  const auto& snapshots = context->levelSetGeometrySnapshots();
   for (const auto& state : enriched_states) {
     const auto marker = static_cast<double>(state.interface_marker);
     if (collectiveMinDouble(marker, comm) !=
@@ -1855,14 +1810,9 @@ levelSetMaintenanceFunctionalValues(
       throw std::runtime_error(
           "[svMultiPhysics::Application] Level-set maintenance functional ordering differs across the FE communicator.");
     }
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& snapshot) {
-          return snapshot &&
-                 snapshot->revision().snapshot_revision_key ==
-                     state.geometry_revision.snapshot_revision_key;
-        });
-    if (collectiveMinDouble(
-            found != snapshots.end() ? 1.0 : 0.0, comm) != 1.0) {
+    const auto found = context->levelSetGeometrySnapshotForRevision(
+        state.geometry_revision.snapshot_revision_key);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Level-set maintenance work could not resolve its authoritative geometry snapshot.");
     }
@@ -1899,7 +1849,7 @@ levelSetMaintenanceFunctionalValues(
                 state.geometry_revision.mesh_topology_revision,
             .cut_topology_revision =
                 snapshotOwnedRuleTopologyRevision(
-                    **found, comm),
+                    *found, comm),
             .active_measure = state.state.owned_liquid_volume,
             .liquid_gas_area = state.state.owned_liquid_gas_area,
             .wetted_wall_area = state.state.owned_wetted_wall_area,
@@ -2246,8 +2196,6 @@ recordAcceptedFunctionals(
     throw std::runtime_error(
         "[svMultiPhysics::Application] Accepted free-surface functional history requires the authoritative cut-integration context.");
   }
-  const auto& accepted_snapshots =
-      accepted_cut_context->levelSetGeometrySnapshots();
   for (std::size_t index = 0; index < declarations.size(); ++index) {
     const auto& declaration = declarations[index];
     auto& accepted_state = accepted_states[index];
@@ -2255,26 +2203,17 @@ recordAcceptedFunctionals(
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted free-surface functional evaluation changed declaration order.");
     }
-    const auto accepted_snapshot = std::find_if(
-        accepted_snapshots.begin(),
-        accepted_snapshots.end(),
-        [&](const auto& candidate) {
-          return candidate &&
-              candidate->revision().snapshot_revision_key ==
-                  accepted_state.geometry_revision
-                      .snapshot_revision_key;
-        });
+    const auto accepted_snapshot =
+        accepted_cut_context->levelSetGeometrySnapshotForRevision(
+            accepted_state.geometry_revision.snapshot_revision_key);
     if (collectiveMinDouble(
-            accepted_snapshot != accepted_snapshots.end()
-                ? 1.0
-                : 0.0,
-            comm) != 1.0) {
+            accepted_snapshot != nullptr ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted free-surface functional history cannot resolve its authoritative geometry snapshot.");
     }
     accepted_state.cut_topology_revision =
         snapshotOwnedRuleTopologyRevision(
-            **accepted_snapshot, comm);
+            *accepted_snapshot, comm);
     const auto contact_stage =
         contact_stage_by_marker.find(declaration.interface_marker);
     const bool dynamic_contact_declared =

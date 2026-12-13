@@ -84,25 +84,16 @@ evaluateCurrentTwoFluidStageDiagnostics(
         svmp::FE::interfaces::LevelSetInterfaceSource::fromField(
             declaration.level_set_field)
             .identifier();
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().interface_marker ==
-                     declaration.interface_marker &&
-                 candidate->revision().domain_id ==
-                     declaration.geometry_domain_id &&
-                 candidate->revision().source_id == expected_source_id &&
-                 candidate->revision().isovalue ==
-                     declaration.level_set_isovalue;
-        });
-    if (collectiveMinDouble(found != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found = context->levelSetGeometrySnapshotForInterface(
+        declaration.interface_marker, declaration.geometry_domain_id,
+        expected_source_id, declaration.level_set_isovalue);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Two-fluid stage diagnostics cannot resolve the declared authoritative snapshot for marker " +
           std::to_string(declaration.interface_marker) + ".");
     }
-    const auto& snapshot = **found;
+    const auto& snapshot = *found;
     const auto [minimum_snapshot_revision, maximum_snapshot_revision] =
         collectiveMinMaxUint64(
             snapshot.revision().snapshot_revision_key, comm);

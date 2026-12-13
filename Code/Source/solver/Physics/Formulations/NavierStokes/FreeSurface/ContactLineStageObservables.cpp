@@ -241,14 +241,9 @@ evaluateAcceptedFreeSurfaceContactStages(
           "[svMultiPhysics::Application] Accepted contact-stage geometry revision differs across the FE communicator for marker " +
           std::to_string(declaration.interface_marker) + ".");
     }
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto found = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     snapshot_revision;
-        });
-    if (collectiveMinDouble(found != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found =
+        context->levelSetGeometrySnapshotForRevision(snapshot_revision);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage snapshot storage is incomplete across the FE communicator for marker " +
@@ -266,7 +261,7 @@ evaluateAcceptedFreeSurfaceContactStages(
           "[svMultiPhysics::Application] Accepted contact-stage snapshot is stale or incomplete on at least one rank for marker " +
           std::to_string(declaration.interface_marker) + ".");
     }
-    const auto& snapshot = **found;
+    const auto& snapshot = *found;
     std::optional<
         FreeSurfaceDynamicContactState>
         local_state;
@@ -444,20 +439,15 @@ captureAcceptedContactStageWallConstraints(
           std::to_string(declaration.interface_marker) + ".");
     }
     const auto& stage = *stage_it->second;
-    const auto& snapshots = context->levelSetGeometrySnapshots();
-    const auto snapshot_it = std::find_if(
-        snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-          return candidate &&
-                 candidate->revision().snapshot_revision_key ==
-                     stage.geometry_revision.snapshot_revision_key;
-        });
-    if (collectiveMinDouble(snapshot_it != snapshots.end() ? 1.0 : 0.0, comm) !=
+    const auto found = context->levelSetGeometrySnapshotForRevision(
+        stage.geometry_revision.snapshot_revision_key);
+    if (collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) !=
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage constraint capture cannot retain the stage geometry for interface marker " +
           std::to_string(declaration.interface_marker) + ".");
     }
-    const auto& snapshot = **snapshot_it;
+    const auto& snapshot = *found;
     const bool local_revision_valid =
         stage.geometry_revision.complete() &&
         snapshot.revision().snapshot_revision_key ==

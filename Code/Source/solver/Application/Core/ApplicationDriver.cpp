@@ -2068,20 +2068,15 @@ std::vector<WetVolumeDiagnostic> collectWetVolumeDiagnostics(
     if (cut_context->hasLevelSetGeometrySnapshotForMarker(*marker)) {
       diagnostic.level_set_snapshot_revision_key =
           cut_context->levelSetGeometrySnapshotRevisionForMarker(*marker);
-      const auto& snapshots = cut_context->levelSetGeometrySnapshots();
-      const auto found = std::find_if(
-          snapshots.begin(), snapshots.end(), [&](const auto& candidate) {
-            return candidate &&
-                   candidate->revision().snapshot_revision_key ==
-                       diagnostic.level_set_snapshot_revision_key;
-          });
-      if (found == snapshots.end()) {
+      const auto found = cut_context->levelSetGeometrySnapshotForRevision(
+          diagnostic.level_set_snapshot_revision_key);
+      if (found == nullptr) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Wet-volume diagnostic could not "
             "resolve its authoritative geometry snapshot revision.");
       }
       diagnostic.source_value_revision =
-          (*found)->revision().source_value_revision;
+          found->revision().source_value_revision;
       const std::array<std::uint64_t, 2> revision_words{
           diagnostic.level_set_snapshot_revision_key,
           diagnostic.source_value_revision};
@@ -5952,23 +5947,16 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
       const auto bound_revision =
           cut_context->levelSetGeometrySnapshotRevisionForMarker(
               *marker);
-      const auto& snapshots =
-          cut_context->levelSetGeometrySnapshots();
-      const auto snapshot = std::find_if(
-          snapshots.begin(), snapshots.end(),
-          [&](const auto& candidate) {
-            return candidate != nullptr &&
-                   candidate->revision().interface_marker == *marker &&
-                   candidate->revision().snapshot_revision_key ==
-                       bound_revision;
-          });
-      if (snapshot == snapshots.end()) {
+      const auto snapshot =
+          cut_context->levelSetGeometrySnapshotForInterfaceMarker(*marker);
+      if (snapshot == nullptr ||
+          snapshot->revision().snapshot_revision_key != bound_revision) {
         local_active_support_invalid = true;
       } else {
         const auto& field_dofs =
             system.fieldDofHandler(level_set_field);
         for (const auto cell :
-             (*snapshot)->interfaceDomain().cutCells()) {
+             snapshot->interfaceDomain().cutCells()) {
           for (const auto dof : field_dofs.getCellDofs(cell)) {
             if (dof < 0 ||
                 static_cast<std::uint64_t>(dof) >=
