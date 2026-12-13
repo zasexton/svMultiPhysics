@@ -29,6 +29,7 @@
 #include "Mesh/Mesh.h"
 #include "Mesh/Topology/CellShape.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -1213,6 +1214,769 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
     EXPECT_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states),
                  svmp::FE::InvalidArgumentException);
     EXPECT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 2u);
+}
+
+namespace {
+
+// Distinct-value pins of the declared functional record (map entry R2.11)
+// and the accepted functional history record (R2.6): every field of a pinned
+// line prints a value of its own, so a value entered under another field's
+// key changes the line.  The goldens above repeat values across fields (the
+// owner's liquid volume is also both active-volume measures, most counts
+// are 0, 1 or 4, the two steps share most values), so they cannot see such
+// a swap.  The values that repeat are listed at each test; each repeat is
+// required by a check of the record.
+
+constexpr Real kPinUnit = 1.0 / 1024.0;
+constexpr int kPinMarker = 37;
+constexpr Real kPinTension = 0.0859375;
+constexpr Real kPinMultiplier = -0.375;
+constexpr Real kPinAngle11 = 1.1875;
+constexpr Real kPinAngle13 = 2.0625;
+
+/// A system of one quadrilateral whose level set and velocity are the fields
+/// 4 and 5, above every count the pinned lines print: four unused scalar
+/// fields come first.
+struct DistinctValueFunctionalSystem {
+    std::shared_ptr<svmp::Mesh> mesh{build_single_quad_mesh()};
+    std::shared_ptr<H1Space> scalar_space{std::make_shared<H1Space>(ElementType::Quad4, 1)};
+    std::shared_ptr<ProductSpace> velocity_space{std::make_shared<ProductSpace>(scalar_space, 2)};
+    FESystem system{mesh};
+    std::array<svmp::FE::FieldId, 4> unused{scalarField("unused_record_pin_0"), scalarField("unused_record_pin_1"),
+                                            scalarField("unused_record_pin_2"), scalarField("unused_record_pin_3")};
+    svmp::FE::FieldId phi{scalarField("phi_record_pin")};
+    svmp::FE::FieldId velocity{
+        system.addField(FieldSpec{.name = "u_record_pin", .space = velocity_space, .components = 2})};
+
+    svmp::FE::FieldId scalarField(std::string name)
+    {
+        return system.addField(FieldSpec{.name = std::move(name), .space = scalar_space, .components = 1});
+    }
+
+    /// The geometry revision of the history pin's interface.
+    [[nodiscard]] svmp::FE::interfaces::LevelSetGeometryRevision revision(std::uint64_t source_value_revision,
+                                                                          std::uint64_t snapshot) const
+    {
+        return svmp::FE::interfaces::LevelSetGeometryRevision{
+            .source_id = "field:" + std::to_string(phi),
+            .domain_id = "pin_owner",
+            .interface_marker = kPinMarker,
+            .isovalue = 0.03125,
+            .source_layout_revision = 71u,
+            .source_value_revision = source_value_revision,
+            .mesh_geometry_revision = 74u,
+            .mesh_topology_revision = 75u,
+            .ownership_revision = 76u,
+            .numbering_revision = 77u,
+            .quadrature_policy_key = 78u,
+            .snapshot_revision_key = snapshot,
+        };
+    }
+};
+
+/// The history pin's declaration: every optional channel, Young walls 11 and
+/// 13, each with a Ren-E contact wall.
+fs::FreeSurfaceDiscreteFunctionalDeclaration pinOwnerDeclaration(const DistinctValueFunctionalSystem& pin)
+{
+    return fs::FreeSurfaceDiscreteFunctionalDeclaration{
+        .interface_marker = kPinMarker,
+        .level_set_field = pin.phi,
+        .velocity_field = pin.velocity,
+        .geometry_domain_id = "pin_owner",
+        .parameters =
+            fs::FreeSurfaceDiscreteFunctionalParameters{
+                .active_side = CutIntegrationSide::Positive,
+                .surface_tension = kPinTension,
+                .young_wall_coefficients = {{.boundary_marker = 11, .equilibrium_contact_angle_radians = kPinAngle11},
+                                            {.boundary_marker = 13, .equilibrium_contact_angle_radians = kPinAngle13}},
+                .dynamic_contact_coefficients = {{.boundary_marker = 11,
+                                                  .equilibrium_contact_angle_radians = kPinAngle11,
+                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
+                                                  .mobility = 0.625,
+                                                  .slip_length = 0.15625,
+                                                  .dynamic_viscosity = 0.0234375},
+                                                 {.boundary_marker = 13,
+                                                  .equilibrium_contact_angle_radians = kPinAngle13,
+                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
+                                                  .mobility = 0.875,
+                                                  .slip_length = 0.21875,
+                                                  .dynamic_viscosity = 0.0390625}},
+                .volume_multiplier = kPinMultiplier,
+            },
+        .active_volume_energy_parameters =
+            fs::FreeSurfaceActiveVolumeEnergyParameters{
+                .active_side = CutIntegrationSide::Positive,
+                .density = 1.25,
+                .gravitational_acceleration = {{0.375, -9.625, 0.0}},
+                .gravitational_reference_point = {{0.0, 0.5625, 0.0}},
+            },
+        .static_conservative_body_force_complete = true,
+        .active_volume_dissipation_parameters =
+            fs::FreeSurfaceActiveVolumeDissipationParameters{.active_side = CutIntegrationSide::Positive,
+                                                             .dynamic_viscosity = 0.046875},
+        .external_pressure_power_parameters =
+            fs::FreeSurfaceExternalPressurePowerParameters{.active_side = CutIntegrationSide::Positive,
+                                                           .external_pressure = 1.625},
+        .endpoint_functional_power_enabled = true,
+        .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+        .capillary_balance_qualification = fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
+        .owner_component = "FunctionalRecordsPin.Owner",
+    };
+}
+
+/// One Ren-E contact wall of the history pin at one stage: its point counts,
+/// measures, means and additive vector integrals.  The angle, cosine and
+/// speed integrals are the means times the measure; the residual integral
+/// follows the law and its absolute integral lies @c residual_excess above
+/// its magnitude.
+struct PinContactWall {
+    int marker{-1};
+    Real angle{0.0};
+    Real mobility{0.0};
+    Real slip_length{0.0};
+    Real viscosity{0.0};
+    std::size_t advancing{0u};
+    std::size_t receding{0u};
+    std::size_t stationary{0u};
+    std::size_t wetted_points{0u};
+    Real measure{0.0};
+    Real mean_angle{0.0};
+    Real mean_cosine{0.0};
+    Real mean_speed{0.0};
+    Real speed_squared{0.0};
+    Real residual_excess{0.0};
+    Real wetted{0.0};
+    Real slip_speed{0.0};
+    Real slip_speed_squared{0.0};
+    std::array<Real, 3> tangential{};
+    std::array<Real, 3> position{};
+    std::array<Real, 3> normal{};
+    std::array<Real, 3> footprint{};
+    std::array<Real, 3> tangent{};
+};
+
+fs::FreeSurfaceDynamicContactWallState pinContactWall(const PinContactWall& w)
+{
+    fs::FreeSurfaceDynamicContactWallState wall{
+        .boundary_marker = w.marker,
+        .equilibrium_contact_angle_radians = w.angle,
+        .law = fs::FreeSurfaceContactLaw::DynamicRenE,
+        .mobility = w.mobility,
+        .slip_length = w.slip_length,
+        .dynamic_viscosity = w.viscosity,
+        .owned_quadrature_point_count = w.advancing + w.receding + w.stationary,
+        .owned_advancing_point_count = w.advancing,
+        .owned_receding_point_count = w.receding,
+        .owned_stationary_point_count = w.stationary,
+        .owned_contact_measure = w.measure,
+        .dynamic_angle_integral = w.mean_angle * w.measure,
+        .dynamic_cosine_integral = w.mean_cosine * w.measure,
+        .contact_speed_integral = w.mean_speed * w.measure,
+        .contact_speed_squared_integral = w.speed_squared,
+        .owned_wetted_wall_quadrature_point_count = w.wetted_points,
+        .owned_wetted_wall_measure = w.wetted,
+        .wall_slip_speed_integral = w.slip_speed,
+        .wall_slip_speed_squared_integral = w.slip_speed_squared,
+        .wall_tangential_velocity_integral = w.tangential,
+        .contact_position_integral = w.position,
+        .wall_normal_integral = w.normal,
+        .footprint_direction_integral = w.footprint,
+        .contact_line_tangent_integral = w.tangent,
+    };
+    wall.constitutive_residual_integral =
+        wall.contact_speed_integral / wall.mobility -
+        kPinTension * (std::cos(wall.equilibrium_contact_angle_radians) * wall.owned_contact_measure -
+                       wall.dynamic_cosine_integral);
+    wall.absolute_constitutive_residual_integral = std::abs(wall.constitutive_residual_integral) + w.residual_excess;
+    return wall;
+}
+
+/// The two contact walls of the history pin at step 7 or 8: both mixed, with
+/// footprint directions that keep their orientation between the steps.
+std::array<PinContactWall, 2> pinContactWalls(bool second_step)
+{
+    constexpr Real u = kPinUnit;
+    if (!second_step) {
+        return {PinContactWall{.marker = 11, .angle = kPinAngle11, .mobility = 0.625, .slip_length = 0.15625,
+                               .viscosity = 0.0234375, .advancing = 2u, .receding = 3u, .stationary = 4u,
+                               .wetted_points = 5u, .measure = 80 * u, .mean_angle = 1.25,
+                               .mean_cosine = 0.3046875, .mean_speed = 0.0546875, .speed_squared = 0.00048828125,
+                               .residual_excess = 0.001953125, .wetted = 104 * u, .slip_speed = 20 * u,
+                               .slip_speed_squared = 8 * u, .tangential = {{15 * u, -6 * u, 1 * u}},
+                               .position = {{24 * u, 41 * u, 7 * u}}, .normal = {{11 * u, -71 * u, 3 * u}},
+                               .footprint = {{69 * u, 9 * u, -2 * u}}, .tangent = {{-5 * u, 17 * u, 74 * u}}},
+                PinContactWall{.marker = 13, .angle = kPinAngle13, .mobility = 0.875, .slip_length = 0.21875,
+                               .viscosity = 0.0390625, .advancing = 6u, .receding = 1u, .stationary = 3u,
+                               .wetted_points = 2u, .measure = 88 * u, .mean_angle = 2.125,
+                               .mean_cosine = -0.4921875, .mean_speed = -0.0390625,
+                               .speed_squared = 0.0003662109375, .residual_excess = 0.0029296875, .wetted = 120 * u,
+                               .slip_speed = 26 * u, .slip_speed_squared = 11 * u,
+                               .tangential = {{-19 * u, 7 * u, 3 * u}}, .position = {{57 * u, 13 * u, 5 * u}},
+                               .normal = {{-77 * u, 2 * u, -9 * u}}, .footprint = {{-6 * u, 83 * u, 4 * u}},
+                               .tangent = {{21 * u, -1 * u, 79 * u}}}};
+    }
+    return {PinContactWall{.marker = 11, .angle = kPinAngle11, .mobility = 0.625, .slip_length = 0.15625,
+                           .viscosity = 0.0234375, .advancing = 3u, .receding = 2u, .stationary = 5u,
+                           .wetted_points = 4u, .measure = 84 * u, .mean_angle = 1.3125, .mean_cosine = 0.2578125,
+                           .mean_speed = 0.0703125, .speed_squared = 0.0006103515625, .residual_excess = 0.0013671875,
+                           .wetted = 98 * u, .slip_speed = 18 * u, .slip_speed_squared = 7 * u,
+                           .tangential = {{13 * u, -5 * u, 2 * u}}, .position = {{29 * u, 37 * u, 6 * u}},
+                           .normal = {{10 * u, -76 * u, 1 * u}}, .footprint = {{73 * u, 12 * u, -3 * u}},
+                           .tangent = {{-4 * u, 15 * u, 78 * u}}},
+            PinContactWall{.marker = 13, .angle = kPinAngle13, .mobility = 0.875, .slip_length = 0.21875,
+                           .viscosity = 0.0390625, .advancing = 4u, .receding = 5u, .stationary = 1u,
+                           .wetted_points = 3u, .measure = 92 * u, .mean_angle = 2.0, .mean_cosine = -0.4140625,
+                           .mean_speed = -0.0234375, .speed_squared = 0.0002685546875,
+                           .residual_excess = 0.00244140625, .wetted = 116 * u, .slip_speed = 22 * u,
+                           .slip_speed_squared = 9 * u, .tangential = {{-16 * u, 9 * u, -1 * u}},
+                           .position = {{51 * u, 19 * u, 4 * u}}, .normal = {{-81 * u, 3 * u, -7 * u}},
+                           .footprint = {{-8 * u, 85 * u, 2 * u}}, .tangent = {{18 * u, -2 * u, 83 * u}}}};
+}
+
+/// The accepted state of the history pin's interface at step 7 (accepted at
+/// 0.8125, a generalized-alpha stage with rho_inf = 0.5) or step 8 (0.875,
+/// rho_inf = 0.4, the backward-Euler work and the kinematics of both contact
+/// walls against @p previous).  Every channel the declaration names is
+/// present; the walls are the two configured Young walls and wall 17, which
+/// has no Young coefficient.  The active-volume, dissipation and
+/// exterior-pressure measures lie one or two ulps from the state's, and the
+/// backward-Euler endpoint kinetic energy one ulp from the energy's.
+fs::AcceptedFreeSurfaceDiscreteFunctionalState pinHistoryState(
+    const DistinctValueFunctionalSystem& pin,
+    bool second_step,
+    const fs::FreeSurfaceDiscreteFunctionalHistoryRecord* previous)
+{
+    constexpr Real u = kPinUnit;
+    const std::uint64_t step = second_step ? 8u : 7u;
+    const Real accepted_time = second_step ? 0.875 : 0.8125;
+    const Real dt = 0.0625;
+    const std::uint64_t snapshot = second_step ? 102u : 101u;
+    fs::FreeSurfaceDiscreteFunctionalState state{
+        .snapshot_revision_key = snapshot,
+        .active_side = CutIntegrationSide::Positive,
+        .surface_tension = kPinTension,
+        .volume_multiplier = kPinMultiplier,
+        .walls = {{.boundary_marker = 11,
+                   .equilibrium_contact_angle_radians = kPinAngle11,
+                   .owned_wetted_wall_area = 112 * u,
+                   .owned_contact_measure = 56 * u},
+                  {.boundary_marker = 13,
+                   .equilibrium_contact_angle_radians = kPinAngle13,
+                   .owned_wetted_wall_area = 144 * u,
+                   .owned_contact_measure = 72 * u},
+                  {.boundary_marker = 17, .owned_wetted_wall_area = 48 * u, .owned_contact_measure = 24 * u}},
+        .owned_liquid_volume = 0.3125,
+        .owned_liquid_gas_area = 0.4375,
+    };
+    for (auto& wall : state.walls) {
+        if (wall.equilibrium_contact_angle_radians.has_value()) {
+            wall.young_wall_energy = -state.surface_tension * std::cos(*wall.equilibrium_contact_angle_radians) *
+                                     wall.owned_wetted_wall_area;
+        }
+        state.owned_wetted_wall_area += wall.owned_wetted_wall_area;
+        state.owned_contact_measure += wall.owned_contact_measure;
+        state.young_wall_energy += wall.young_wall_energy;
+    }
+    state.liquid_gas_surface_energy = state.surface_tension * state.owned_liquid_gas_area;
+    state.volume_constraint_potential = state.volume_multiplier * state.owned_liquid_volume;
+    state.total_potential =
+        state.liquid_gas_surface_energy + state.young_wall_energy + state.volume_constraint_potential;
+
+    fs::FreeSurfaceDiscreteFunctionalVariationState power{
+        .snapshot_revision_key = snapshot,
+        .active_side = CutIntegrationSide::Positive,
+        .surface_tension = kPinTension,
+        .volume_multiplier = kPinMultiplier,
+        .walls = {{.boundary_marker = 11,
+                   .equilibrium_contact_angle_radians = kPinAngle11,
+                   .owned_wetted_wall_area_variation = 8 * u},
+                  {.boundary_marker = 13,
+                   .equilibrium_contact_angle_radians = kPinAngle13,
+                   .owned_wetted_wall_area_variation = -12 * u},
+                  {.boundary_marker = 17, .owned_wetted_wall_area_variation = 7 * u}},
+        .owned_liquid_volume_variation = 24 * u,
+        .owned_liquid_gas_area_variation = 34 * u,
+    };
+    for (auto& wall : power.walls) {
+        if (wall.equilibrium_contact_angle_radians.has_value()) {
+            wall.young_wall_energy_variation = -power.surface_tension *
+                                               std::cos(*wall.equilibrium_contact_angle_radians) *
+                                               wall.owned_wetted_wall_area_variation;
+        }
+        power.owned_wetted_wall_area_variation += wall.owned_wetted_wall_area_variation;
+        power.young_wall_energy_variation += wall.young_wall_energy_variation;
+    }
+    power.liquid_gas_surface_energy_variation = power.surface_tension * power.owned_liquid_gas_area_variation;
+    power.volume_constraint_potential_variation = power.volume_multiplier * power.owned_liquid_volume_variation;
+    power.total_potential_variation = power.liquid_gas_surface_energy_variation + power.young_wall_energy_variation +
+                                      power.volume_constraint_potential_variation;
+
+    fs::AcceptedFreeSurfaceDiscreteFunctionalState accepted{
+        .interface_marker = kPinMarker,
+        .geometry_revision = pin.revision(second_step ? 73u : 72u, snapshot),
+        .cut_topology_revision = second_step ? 112u : 111u,
+        .geometry_pruning_occurred = !second_step,
+        .state = state,
+        .endpoint_functional_power = power,
+        .active_volume_energy =
+            fs::FreeSurfaceActiveVolumeEnergyState{
+                .snapshot_revision_key = snapshot,
+                .active_side = CutIntegrationSide::Positive,
+                .density = 1.25,
+                .gravitational_acceleration = {{0.375, -9.625, 0.0}},
+                .gravitational_reference_point = {{0.0, 0.5625, 0.0}},
+                .owned_quadrature_point_count = 6u,
+                .owned_liquid_volume = std::nextafter(Real{0.3125}, Real{1.0}),
+                .kinetic_energy = 0.40625,
+                .gravitational_energy = -1.15625,
+                .gravitational_potential_power = 0.28125,
+                .total_energy = 0.40625 + -1.15625,
+            },
+        .active_volume_dissipation =
+            fs::FreeSurfaceActiveVolumeDissipationState{
+                .snapshot_revision_key = snapshot,
+                .active_side = CutIntegrationSide::Positive,
+                .dynamic_viscosity = 0.046875,
+                .owned_quadrature_point_count = 6u,
+                .owned_liquid_volume = std::nextafter(std::nextafter(Real{0.3125}, Real{1.0}), Real{1.0}),
+                .bulk_viscous_dissipation_rate = 53 * u,
+            },
+        .external_pressure_power =
+            fs::FreeSurfaceExternalPressurePowerState{
+                .snapshot_revision_key = snapshot,
+                .active_side = CutIntegrationSide::Positive,
+                .external_pressure = 1.625,
+                .owned_quadrature_point_count = 12u,
+                .owned_liquid_gas_area = std::nextafter(Real{0.4375}, Real{1.0}),
+                .outward_liquid_volume_flux_rate = 0.09375,
+                .external_pressure_power = -1.625 * 0.09375,
+            },
+    };
+    if (second_step) {
+        fs::FreeSurfaceBackwardEulerKineticWorkState work{
+            .snapshot_revision_key = snapshot,
+            .previous_velocity_revision = 91u,
+            .endpoint_velocity_revision = 92u,
+            .active_side = CutIntegrationSide::Positive,
+            .density = 1.25,
+            .owned_quadrature_point_count = 6u,
+            .owned_liquid_volume = 0.3125,
+            .kinetic_energy_before_on_endpoint_domain = 0.21875,
+            .kinetic_energy_after = std::nextafter(Real{0.40625}, Real{1.0}),
+            .time_discretization_loss = 28 * u,
+        };
+        work.kinetic_energy_change_on_endpoint_domain =
+            work.kinetic_energy_after - work.kinetic_energy_before_on_endpoint_domain;
+        work.step_integrated_inertia_work =
+            work.kinetic_energy_change_on_endpoint_domain + work.time_discretization_loss;
+        work.identity_residual = work.step_integrated_inertia_work - work.kinetic_energy_change_on_endpoint_domain -
+                                 work.time_discretization_loss;
+        accepted.backward_euler_kinetic_work = work;
+    }
+    const auto walls = pinContactWalls(second_step);
+    fs::FreeSurfaceDynamicContactState contact;
+    contact.snapshot_revision_key = second_step ? 142u : 141u;
+    contact.active_side = CutIntegrationSide::Positive;
+    contact.surface_tension = kPinTension;
+    for (const auto& wall : walls) {
+        contact.walls.push_back(pinContactWall(wall));
+    }
+    fs::finalizeFreeSurfaceDynamicContactState(contact);
+    fs::FreeSurfaceAcceptedContactStageState stage{
+        {
+            .stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
+                second_step ? 0.4 : 0.5,
+                {.step = step, .attempt = 0u, .start = accepted_time - dt, .end = accepted_time, .dt = dt}),
+            .previous_state_revision = second_step ? 123u : 121u,
+            .endpoint_state_revision = second_step ? 63u : 61u,
+            .stage_state_revision = second_step ? 132u : 131u,
+            .geometry_revision = pin.revision(second_step ? 152u : 151u, contact.snapshot_revision_key),
+        },
+        contact,
+    };
+    if (previous != nullptr) {
+        accepted.contact_line_kinematics = fs::deriveAcceptedContactLineKinematics(*previous, step, stage);
+    }
+    accepted.contact_stage = stage;
+    return accepted;
+}
+
+} // namespace
+
+// Map entry R2.11 with a value of its own in every field of each line, on the
+// hand-built record before it prints from a layout (F3.5d).  The bulk
+// declaration (negative active side) owns the active-volume energy and has a
+// Ren-E and a prescribed-angle contact wall; the exterior declaration
+// (positive active side) has exterior-pressure power and one Ren-E contact
+// wall.  Repeats: the enabled/disabled words, each pair of the four switches
+// differing on one of the two lines; a contact wall's angle equals its Young
+// wall's (a check of the declaration), on another line.
+TEST(FunctionalRecords, DeclarationRecordPrintsEachFieldFromItsOwnValue)
+{
+    DistinctValueFunctionalSystem pin;
+    const fs::FreeSurfaceDiscreteFunctionalDeclaration bulk{
+        .interface_marker = 23,
+        .level_set_field = pin.phi,
+        .velocity_field = pin.velocity,
+        .geometry_domain_id = "pin_bulk",
+        .parameters =
+            fs::FreeSurfaceDiscreteFunctionalParameters{
+                .active_side = CutIntegrationSide::Negative,
+                .surface_tension = 0.0703125,
+                .young_wall_coefficients = {{.boundary_marker = 7, .equilibrium_contact_angle_radians = 0.9375},
+                                            {.boundary_marker = 9, .equilibrium_contact_angle_radians = 1.3125},
+                                            {.boundary_marker = 12, .equilibrium_contact_angle_radians = 2.4375}},
+                .dynamic_contact_coefficients = {{.boundary_marker = 7,
+                                                  .equilibrium_contact_angle_radians = 0.9375,
+                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
+                                                  .mobility = 0.75,
+                                                  .slip_length = 0.0625,
+                                                  .dynamic_viscosity = 0.03125},
+                                                 {.boundary_marker = 12,
+                                                  .equilibrium_contact_angle_radians = 2.4375,
+                                                  .law = fs::FreeSurfaceContactLaw::PrescribedAngle,
+                                                  .mobility = 0.0,
+                                                  .slip_length = 0.1875,
+                                                  .dynamic_viscosity = 0.015625}},
+                .volume_multiplier = 0.4375,
+            },
+        .active_volume_energy_parameters =
+            fs::FreeSurfaceActiveVolumeEnergyParameters{
+                .active_side = CutIntegrationSide::Negative,
+                .density = 1.5,
+                .gravitational_acceleration = {{0.25, -9.75, 0.5}},
+                .gravitational_reference_point = {{0.125, 0.625, -0.875}},
+            },
+        .static_conservative_body_force_complete = true,
+        .endpoint_functional_power_enabled = true,
+        .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+        .capillary_balance_qualification = fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
+        .owner_component = "FunctionalRecordsPin.Bulk",
+    };
+    const fs::FreeSurfaceDiscreteFunctionalDeclaration exterior{
+        .interface_marker = 31,
+        .level_set_field = pin.phi,
+        .velocity_field = pin.velocity,
+        .geometry_domain_id = "pin_exterior",
+        .parameters =
+            fs::FreeSurfaceDiscreteFunctionalParameters{
+                .active_side = CutIntegrationSide::Positive,
+                .surface_tension = 0.15625,
+                .young_wall_coefficients = {{.boundary_marker = 3, .equilibrium_contact_angle_radians = 0.6875},
+                                            {.boundary_marker = 6, .equilibrium_contact_angle_radians = 1.8125}},
+                .dynamic_contact_coefficients = {{.boundary_marker = 6,
+                                                  .equilibrium_contact_angle_radians = 1.8125,
+                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
+                                                  .mobility = 1.25,
+                                                  .slip_length = 0.09375,
+                                                  .dynamic_viscosity = 0.046875}},
+                .volume_multiplier = -0.25,
+            },
+        .external_pressure_power_parameters =
+            fs::FreeSurfaceExternalPressurePowerParameters{.active_side = CutIntegrationSide::Positive,
+                                                           .external_pressure = 1.75},
+        .endpoint_functional_power_enabled = true,
+        .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+        .capillary_balance_qualification = fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
+        .owner_component = "FunctionalRecordsPin.Exterior",
+    };
+    const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+        functionalRecords(pin.system).declareFunctional(bulk);
+        functionalRecords(pin.system).declareFunctional(exterior);
+    });
+    std::vector<std::string> expected{
+        "[INFO] FunctionalRecords: declared free-surface functional "
+            "diagnostic=free_surface_discrete_functional_declaration interface_marker=23 level_set_field=4 "
+            "velocity_field=5 geometry_domain_id='pin_bulk' liquid_side=Negative surface_tension=0.0703125 "
+            "volume_multiplier=0.4375 young_wall_count=3 contact_stage_count=2 active_volume_energy=enabled "
+            "static_conservative_body_force_complete=1 active_volume_dissipation=disabled "
+            "external_pressure_power=disabled endpoint_functional_power=enabled "
+            "capillary_balance_method=discrete_energy_volume_stationarity "
+            "capillary_balance_qualification=prerequisite_only owner='FunctionalRecordsPin.Bulk' "
+            "active_volume_density=1.5 gravitational_acceleration=(0.25,-9.75,0.5) "
+            "gravitational_reference_point=(0.125,0.625,-0.875)",
+        "[INFO] FunctionalRecords: declared free-surface functional diagnostic=free_surface_wall_declaration "
+            "interface_marker=23 young_wall_marker=7 equilibrium_contact_angle_radians=0.9375",
+        "[INFO] FunctionalRecords: declared free-surface functional diagnostic=free_surface_wall_declaration "
+            "interface_marker=23 young_wall_marker=9 equilibrium_contact_angle_radians=1.3125",
+        "[INFO] FunctionalRecords: declared free-surface functional diagnostic=free_surface_wall_declaration "
+            "interface_marker=23 young_wall_marker=12 equilibrium_contact_angle_radians=2.4375",
+        "[INFO] FunctionalRecords: declared free-surface functional "
+            "diagnostic=free_surface_contact_stage_wall_declaration interface_marker=23 contact_stage_marker=7 "
+            "contact_stage_law=DynamicRenE contact_stage_equilibrium_angle_radians=0.9375 "
+            "contact_stage_mobility=0.75 contact_stage_slip_length=0.0625 contact_stage_viscosity=0.03125",
+        "[INFO] FunctionalRecords: declared free-surface functional "
+            "diagnostic=free_surface_contact_stage_wall_declaration interface_marker=23 contact_stage_marker=12 "
+            "contact_stage_law=PrescribedAngle contact_stage_equilibrium_angle_radians=2.4375 "
+            "contact_stage_mobility=0 contact_stage_slip_length=0.1875 contact_stage_viscosity=0.015625",
+        "[INFO] FunctionalRecords: declared free-surface functional "
+            "diagnostic=free_surface_discrete_functional_declaration interface_marker=31 level_set_field=4 "
+            "velocity_field=5 geometry_domain_id='pin_exterior' liquid_side=Positive surface_tension=0.15625 "
+            "volume_multiplier=-0.25 young_wall_count=2 contact_stage_count=1 active_volume_energy=disabled "
+            "static_conservative_body_force_complete=0 active_volume_dissipation=disabled "
+            "external_pressure_power=enabled endpoint_functional_power=enabled "
+            "capillary_balance_method=discrete_energy_volume_stationarity "
+            "capillary_balance_qualification=prerequisite_only owner='FunctionalRecordsPin.Exterior'",
+        "[INFO] FunctionalRecords: declared free-surface functional diagnostic=free_surface_wall_declaration "
+            "interface_marker=31 young_wall_marker=3 equilibrium_contact_angle_radians=0.6875",
+        "[INFO] FunctionalRecords: declared free-surface functional diagnostic=free_surface_wall_declaration "
+            "interface_marker=31 young_wall_marker=6 equilibrium_contact_angle_radians=1.8125",
+        "[INFO] FunctionalRecords: declared free-surface functional "
+            "diagnostic=free_surface_contact_stage_wall_declaration interface_marker=31 contact_stage_marker=6 "
+            "contact_stage_law=DynamicRenE contact_stage_equilibrium_angle_radians=1.8125 "
+            "contact_stage_mobility=1.25 contact_stage_slip_length=0.09375 contact_stage_viscosity=0.046875",
+    };
+    if (svmp::FE::rank_log::oopShouldLog()) {
+        expected.emplace_back(kConsoleLineAfterPrecisionChange);
+    }
+    EXPECT_EQ(lines, expected);
+}
+
+// Map entry R2.6 with a value of its own in every field of each line, on the
+// hand-built record before it prints from a layout (F3.5d): two accepted
+// steps of one interface with every optional channel, three walls (one
+// without a Young coefficient) and two mixed Ren-E contact walls, the second
+// step with the backward-Euler work, an extension map and the kinematics of
+// both contact walls.  Repeats, each required by a check of the record: the
+// step and dt of the stage parameters, the stage fraction and alpha_f, the
+// contact-stage endpoint revision and the pre-maintenance endpoint revision,
+// the active-volume energy's and dissipation's quadrature point counts, and
+// a contact wall's mean speed and its kinematics' fluid speed.
+TEST(FunctionalRecords, HistoryRecordPrintsEachFieldFromItsOwnValue)
+{
+    DistinctValueFunctionalSystem pin;
+    functionalRecords(pin.system).declareFunctional(pinOwnerDeclaration(pin));
+    ASSERT_NO_THROW(pin.system.setup({}));
+    const std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> first{pinHistoryState(pin, false, nullptr)};
+    std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> second;
+    const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+        ASSERT_NO_THROW(functionalRecords(pin.system).recordAcceptedFunctionals(7u, 0.8125, 0.0625, 61u, 62u, first));
+        const auto history = functionalRecords(pin.system).acceptedFunctionalHistory();
+        ASSERT_EQ(history.size(), 1u);
+        second = {pinHistoryState(pin, true, &history.front())};
+        ASSERT_NO_THROW(
+            functionalRecords(pin.system).recordAcceptedFunctionals(8u, 0.875, 0.0625, 63u, 64u, second, 65u));
+    });
+    ASSERT_EQ(second.size(), 1u);
+    ASSERT_EQ(second.front().contact_line_kinematics.size(), 2u);
+    std::vector<std::string> expected{
+        "[INFO] FunctionalRecords: accepted free-surface functionals "
+            "diagnostic=free_surface_discrete_functional_history accepted_step=7 accepted_time=0.8125 dt=0.0625 "
+            "pre_maintenance_endpoint_state_revision=61 state_revision=62 extension_map_revision_available=false "
+            "extension_map_revision=0 interface_marker=37 level_set_field=4 velocity_field=5 "
+            "capillary_balance_method=discrete_energy_volume_stationarity "
+            "capillary_balance_qualification=prerequisite_only geometry_source_id='field:4' "
+            "geometry_domain_id='pin_owner' geometry_isovalue=0.03125 source_layout_revision=71 "
+            "source_value_revision=72 mesh_geometry_revision=74 mesh_topology_revision=75 ownership_revision=76 "
+            "numbering_revision=77 quadrature_policy_key=78 snapshot_revision=101 cut_topology_revision=111 "
+            "geometry_pruning_occurred=true liquid_side=Positive surface_tension=0.0859375 volume_multiplier=-0.375 "
+            "liquid_volume=0.3125 liquid_gas_area=0.4375 wetted_wall_area=0.296875 contact_measure=0.1484375 "
+            "liquid_gas_surface_energy=0.03759765625 young_wall_energy=0.002190464006947022 "
+            "volume_constraint_potential=-0.1171875 total_potential=-0.07739937974305297 wall_count=3 "
+            "owner='FunctionalRecordsPin.Owner' endpoint_liquid_volume_power=0.0234375 "
+            "endpoint_liquid_gas_area_power=0.033203125 endpoint_wetted_wall_area_power=0.0029296875 "
+            "endpoint_liquid_gas_surface_energy_power=0.0028533935546875 "
+            "endpoint_young_wall_energy_power=-0.0007265560745525945 endpoint_volume_constraint_power=-0.0087890625 "
+            "endpoint_total_functional_power=-0.006662225019865095 active_volume_qpoints=6 "
+            "active_volume_liquid_measure=0.31250000000000006 kinetic_energy=0.40625 gravitational_energy=-1.15625 "
+            "gravitational_potential_power=0.28125 active_volume_total_energy=-0.75 "
+            "active_volume_dissipation_qpoints=6 active_volume_dissipation_liquid_measure=0.3125000000000001 "
+            "bulk_viscous_dissipation_rate=0.0517578125 exterior_pressure_surface_qpoints=12 "
+            "exterior_pressure_surface_area=0.43750000000000006 exterior_pressure_outward_liquid_flux_rate=0.09375 "
+            "exterior_pressure=1.625 exterior_pressure_power=-0.15234375 contact_stage_time=0.7916666666666666 "
+            "contact_stage_alpha_f=0.6666666666666666 contact_stage_previous_state_revision=121 "
+            "contact_stage_endpoint_state_revision=61 contact_stage_state_revision=131 "
+            "contact_stage_snapshot_revision=141 contact_stage_source_value_revision=151 "
+            "contact_stage_measure=0.1640625 contact_stage_wetted_wall_measure=0.21875 "
+            "contact_stage_line_friction_dissipation=0.0011997767857142858 "
+            "contact_stage_wall_slip_dissipation=0.003090122767857143 "
+            "contact_stage_total_dissipation=0.004289899553571429 "
+            "contact_stage_generalized_alpha_alpha_m=0.8333333333333334 "
+            "contact_stage_generalized_alpha_alpha_f=0.6666666666666666 "
+            "contact_stage_generalized_alpha_gamma=0.6666666666666669 contact_stage_generalized_alpha_dt=0.0625",
+        "[INFO] FunctionalRecords: accepted free-surface functionals diagnostic=free_surface_wall_history "
+            "accepted_step=7 interface_marker=37 wall_marker=11 wall_equilibrium_contact_angle_radians=1.1875 "
+            "wall_wetted_area=0.109375 wall_contact_measure=0.0546875 wall_young_energy=-0.0035151894010606757",
+        "[INFO] FunctionalRecords: accepted free-surface functionals diagnostic=free_surface_wall_history "
+            "accepted_step=7 interface_marker=37 wall_marker=13 wall_equilibrium_contact_angle_radians=2.0625 "
+            "wall_wetted_area=0.140625 wall_contact_measure=0.0703125 wall_young_energy=0.005705653408007698",
+        "[INFO] FunctionalRecords: accepted free-surface functionals diagnostic=free_surface_wall_history "
+            "accepted_step=7 interface_marker=37 wall_marker=17 wall_equilibrium_contact_angle_radians=none "
+            "wall_wetted_area=0.046875 wall_contact_measure=0.0234375 wall_young_energy=0",
+        "[INFO] FunctionalRecords: accepted free-surface functionals "
+            "diagnostic=free_surface_contact_stage_wall_history accepted_step=7 interface_marker=37 "
+            "contact_wall_marker=11 contact_law=DynamicRenE contact_equilibrium_angle_radians=1.1875 "
+            "contact_mobility=0.625 contact_slip_length=0.15625 contact_dynamic_viscosity=0.0234375 "
+            "contact_qpoints=9 contact_advancing_qpoints=2 contact_receding_qpoints=3 contact_stationary_qpoints=4 "
+            "contact_measure=0.078125 contact_motion=Mixed contact_line_friction_dissipation=0.00078125 "
+            "contact_speed_squared_integral=0.00048828125 contact_wetted_wall_qpoints=5 "
+            "contact_wetted_wall_measure=0.1015625 contact_wall_slip_speed_integral=0.01953125 "
+            "contact_wall_slip_speed_squared_integral=0.0078125 contact_wall_slip_dissipation=0.001171875 "
+            "contact_geometric_kinematics_available=false contact_mean_dynamic_angle_radians=1.25 "
+            "contact_mean_dynamic_cosine=0.3046875 contact_mean_speed=0.0546875 "
+            "contact_mean_constitutive_residual=0.08154520750726668 "
+            "contact_mean_absolute_constitutive_residual=0.10654520750726669 "
+            "contact_mean_wall_slip_speed=0.19230769230769232 contact_mean_position_0=0.30000000000000004 "
+            "contact_mean_wall_normal_0=0.1375 contact_mean_footprint_direction_0=0.8625 "
+            "contact_mean_contact_line_tangent_0=-0.0625 contact_mean_wall_tangential_velocity_0=0.14423076923076925 "
+            "contact_mean_position_1=0.5125000000000001 contact_mean_wall_normal_1=-0.8875000000000001 "
+            "contact_mean_footprint_direction_1=0.1125 contact_mean_contact_line_tangent_1=0.21250000000000002 "
+            "contact_mean_wall_tangential_velocity_1=-0.057692307692307696 "
+            "contact_mean_position_2=0.08750000000000001 contact_mean_wall_normal_2=0.037500000000000006 "
+            "contact_mean_footprint_direction_2=-0.025 contact_mean_contact_line_tangent_2=0.925 "
+            "contact_mean_wall_tangential_velocity_2=0.009615384615384616",
+        "[INFO] FunctionalRecords: accepted free-surface functionals "
+            "diagnostic=free_surface_contact_stage_wall_history accepted_step=7 interface_marker=37 "
+            "contact_wall_marker=13 contact_law=DynamicRenE contact_equilibrium_angle_radians=2.0625 "
+            "contact_mobility=0.875 contact_slip_length=0.21875 contact_dynamic_viscosity=0.0390625 "
+            "contact_qpoints=10 contact_advancing_qpoints=6 contact_receding_qpoints=1 contact_stationary_qpoints=3 "
+            "contact_measure=0.0859375 contact_motion=Mixed contact_line_friction_dissipation=0.0004185267857142857 "
+            "contact_speed_squared_integral=0.0003662109375 contact_wetted_wall_qpoints=2 "
+            "contact_wetted_wall_measure=0.1171875 contact_wall_slip_speed_integral=0.025390625 "
+            "contact_wall_slip_speed_squared_integral=0.0107421875 "
+            "contact_wall_slip_dissipation=0.001918247767857143 contact_geometric_kinematics_available=false "
+            "contact_mean_dynamic_angle_radians=2.125 contact_mean_dynamic_cosine=-0.4921875 "
+            "contact_mean_speed=-0.0390625 contact_mean_constitutive_residual=-0.04636668507827462 "
+            "contact_mean_absolute_constitutive_residual=0.08045759416918372 "
+            "contact_mean_wall_slip_speed=0.21666666666666667 contact_mean_position_0=0.6477272727272727 "
+            "contact_mean_wall_normal_0=-0.875 contact_mean_footprint_direction_0=-0.06818181818181818 "
+            "contact_mean_contact_line_tangent_0=0.23863636363636365 "
+            "contact_mean_wall_tangential_velocity_0=-0.15833333333333333 "
+            "contact_mean_position_1=0.14772727272727273 contact_mean_wall_normal_1=0.022727272727272728 "
+            "contact_mean_footprint_direction_1=0.9431818181818182 "
+            "contact_mean_contact_line_tangent_1=-0.011363636363636364 "
+            "contact_mean_wall_tangential_velocity_1=0.058333333333333334 "
+            "contact_mean_position_2=0.05681818181818182 contact_mean_wall_normal_2=-0.10227272727272728 "
+            "contact_mean_footprint_direction_2=0.045454545454545456 "
+            "contact_mean_contact_line_tangent_2=0.8977272727272727 contact_mean_wall_tangential_velocity_2=0.025",
+        "[INFO] FunctionalRecords: accepted free-surface functionals "
+            "diagnostic=free_surface_discrete_functional_history accepted_step=8 accepted_time=0.875 dt=0.0625 "
+            "pre_maintenance_endpoint_state_revision=63 state_revision=64 extension_map_revision_available=true "
+            "extension_map_revision=65 interface_marker=37 level_set_field=4 velocity_field=5 "
+            "capillary_balance_method=discrete_energy_volume_stationarity "
+            "capillary_balance_qualification=prerequisite_only geometry_source_id='field:4' "
+            "geometry_domain_id='pin_owner' geometry_isovalue=0.03125 source_layout_revision=71 "
+            "source_value_revision=73 mesh_geometry_revision=74 mesh_topology_revision=75 ownership_revision=76 "
+            "numbering_revision=77 quadrature_policy_key=78 snapshot_revision=102 cut_topology_revision=112 "
+            "geometry_pruning_occurred=false liquid_side=Positive surface_tension=0.0859375 volume_multiplier=-0.375 "
+            "liquid_volume=0.3125 liquid_gas_area=0.4375 wetted_wall_area=0.296875 contact_measure=0.1484375 "
+            "liquid_gas_surface_energy=0.03759765625 young_wall_energy=0.002190464006947022 "
+            "volume_constraint_potential=-0.1171875 total_potential=-0.07739937974305297 wall_count=3 "
+            "owner='FunctionalRecordsPin.Owner' endpoint_liquid_volume_power=0.0234375 "
+            "endpoint_liquid_gas_area_power=0.033203125 endpoint_wetted_wall_area_power=0.0029296875 "
+            "endpoint_liquid_gas_surface_energy_power=0.0028533935546875 "
+            "endpoint_young_wall_energy_power=-0.0007265560745525945 endpoint_volume_constraint_power=-0.0087890625 "
+            "endpoint_total_functional_power=-0.006662225019865095 active_volume_qpoints=6 "
+            "active_volume_liquid_measure=0.31250000000000006 kinetic_energy=0.40625 gravitational_energy=-1.15625 "
+            "gravitational_potential_power=0.28125 active_volume_total_energy=-0.75 "
+            "active_volume_dissipation_qpoints=6 active_volume_dissipation_liquid_measure=0.3125000000000001 "
+            "bulk_viscous_dissipation_rate=0.0517578125 exterior_pressure_surface_qpoints=12 "
+            "exterior_pressure_surface_area=0.43750000000000006 exterior_pressure_outward_liquid_flux_rate=0.09375 "
+            "exterior_pressure=1.625 exterior_pressure_power=-0.15234375 "
+            "backward_euler_previous_velocity_revision=91 backward_euler_endpoint_velocity_revision=92 "
+            "backward_euler_kinetic_before_on_endpoint_domain=0.21875 "
+            "backward_euler_kinetic_after=0.40625000000000006 "
+            "backward_euler_kinetic_change_on_endpoint_domain=0.18750000000000006 "
+            "backward_euler_step_integrated_inertia_work=0.21484375000000006 "
+            "backward_euler_time_discretization_loss=0.02734375 backward_euler_kinetic_identity_residual=0 "
+            "contact_stage_time=0.8571428571428571 contact_stage_alpha_f=0.7142857142857143 "
+            "contact_stage_previous_state_revision=123 contact_stage_endpoint_state_revision=63 "
+            "contact_stage_state_revision=132 contact_stage_snapshot_revision=142 "
+            "contact_stage_source_value_revision=152 contact_stage_measure=0.171875 "
+            "contact_stage_wetted_wall_measure=0.208984375 "
+            "contact_stage_line_friction_dissipation=0.0012834821428571429 "
+            "contact_stage_wall_slip_dissipation=0.0025948660714285718 "
+            "contact_stage_total_dissipation=0.0038783482142857144 "
+            "contact_stage_generalized_alpha_alpha_m=0.9285714285714287 "
+            "contact_stage_generalized_alpha_alpha_f=0.7142857142857143 "
+            "contact_stage_generalized_alpha_gamma=0.7142857142857145 contact_stage_generalized_alpha_dt=0.0625",
+        "[INFO] FunctionalRecords: accepted free-surface functionals diagnostic=free_surface_wall_history "
+            "accepted_step=8 interface_marker=37 wall_marker=11 wall_equilibrium_contact_angle_radians=1.1875 "
+            "wall_wetted_area=0.109375 wall_contact_measure=0.0546875 wall_young_energy=-0.0035151894010606757",
+        "[INFO] FunctionalRecords: accepted free-surface functionals diagnostic=free_surface_wall_history "
+            "accepted_step=8 interface_marker=37 wall_marker=13 wall_equilibrium_contact_angle_radians=2.0625 "
+            "wall_wetted_area=0.140625 wall_contact_measure=0.0703125 wall_young_energy=0.005705653408007698",
+        "[INFO] FunctionalRecords: accepted free-surface functionals diagnostic=free_surface_wall_history "
+            "accepted_step=8 interface_marker=37 wall_marker=17 wall_equilibrium_contact_angle_radians=none "
+            "wall_wetted_area=0.046875 wall_contact_measure=0.0234375 wall_young_energy=0",
+        "[INFO] FunctionalRecords: accepted free-surface functionals "
+            "diagnostic=free_surface_contact_stage_wall_history accepted_step=8 interface_marker=37 "
+            "contact_wall_marker=11 contact_law=DynamicRenE contact_equilibrium_angle_radians=1.1875 "
+            "contact_mobility=0.625 contact_slip_length=0.15625 contact_dynamic_viscosity=0.0234375 "
+            "contact_qpoints=10 contact_advancing_qpoints=3 contact_receding_qpoints=2 contact_stationary_qpoints=5 "
+            "contact_measure=0.08203125 contact_motion=Mixed contact_line_friction_dissipation=0.0009765625 "
+            "contact_speed_squared_integral=0.0006103515625 contact_wetted_wall_qpoints=4 "
+            "contact_wetted_wall_measure=0.095703125 contact_wall_slip_speed_integral=0.017578125 "
+            "contact_wall_slip_speed_squared_integral=0.0068359375 contact_wall_slip_dissipation=0.001025390625 "
+            "contact_geometric_kinematics_available=true contact_geometric_previous_accepted_step=7 "
+            "contact_geometric_previous_accepted_time=0.8125 "
+            "contact_geometric_previous_stage_time=0.7916666666666666 "
+            "contact_geometric_previous_stage_state_revision=131 contact_geometric_previous_snapshot_revision=141 "
+            "contact_geometric_stage_time_interval=0.06547619047619047 "
+            "contact_projected_centroid_speed=0.5313447535255149 contact_geometric_mean_fluid_speed=0.0703125 "
+            "contact_fluid_minus_geometric_speed=-0.4610322535255149 contact_mean_dynamic_angle_radians=1.3125 "
+            "contact_mean_dynamic_cosine=0.2578125 contact_mean_speed=0.0703125 "
+            "contact_mean_constitutive_residual=0.10251688719476668 "
+            "contact_mean_absolute_constitutive_residual=0.11918355386143334 "
+            "contact_mean_wall_slip_speed=0.18367346938775508 contact_mean_position_0=0.34523809523809523 "
+            "contact_mean_wall_normal_0=0.11904761904761904 contact_mean_footprint_direction_0=0.869047619047619 "
+            "contact_mean_contact_line_tangent_0=-0.047619047619047616 "
+            "contact_mean_wall_tangential_velocity_0=0.13265306122448978 "
+            "contact_geometric_previous_mean_position_0=0.30000000000000004 "
+            "contact_geometric_projection_direction_0=0.9887222335323392 contact_mean_position_1=0.44047619047619047 "
+            "contact_mean_wall_normal_1=-0.9047619047619047 contact_mean_footprint_direction_1=0.14285714285714285 "
+            "contact_mean_contact_line_tangent_1=0.17857142857142855 "
+            "contact_mean_wall_tangential_velocity_1=-0.0510204081632653 "
+            "contact_geometric_previous_mean_position_1=0.5125000000000001 "
+            "contact_geometric_projection_direction_1=0.14570220711274995 "
+            "contact_mean_position_2=0.07142857142857142 contact_mean_wall_normal_2=0.011904761904761904 "
+            "contact_mean_footprint_direction_2=-0.03571428571428571 "
+            "contact_mean_contact_line_tangent_2=0.9285714285714285 "
+            "contact_mean_wall_tangential_velocity_2=0.02040816326530612 "
+            "contact_geometric_previous_mean_position_2=0.08750000000000001 "
+            "contact_geometric_projection_direction_2=-0.03462963703672941",
+        "[INFO] FunctionalRecords: accepted free-surface functionals "
+            "diagnostic=free_surface_contact_stage_wall_history accepted_step=8 interface_marker=37 "
+            "contact_wall_marker=13 contact_law=DynamicRenE contact_equilibrium_angle_radians=2.0625 "
+            "contact_mobility=0.875 contact_slip_length=0.21875 contact_dynamic_viscosity=0.0390625 "
+            "contact_qpoints=10 contact_advancing_qpoints=4 contact_receding_qpoints=5 contact_stationary_qpoints=1 "
+            "contact_measure=0.08984375 contact_motion=Mixed contact_line_friction_dissipation=0.0003069196428571429 "
+            "contact_speed_squared_integral=0.0002685546875 contact_wetted_wall_qpoints=3 "
+            "contact_wetted_wall_measure=0.11328125 contact_wall_slip_speed_integral=0.021484375 "
+            "contact_wall_slip_speed_squared_integral=0.0087890625 "
+            "contact_wall_slip_dissipation=0.0015694754464285715 contact_geometric_kinematics_available=true "
+            "contact_geometric_previous_accepted_step=7 contact_geometric_previous_accepted_time=0.8125 "
+            "contact_geometric_previous_stage_time=0.7916666666666666 "
+            "contact_geometric_previous_stage_state_revision=131 contact_geometric_previous_snapshot_revision=141 "
+            "contact_geometric_stage_time_interval=0.06547619047619047 "
+            "contact_projected_centroid_speed=1.0051815031414209 contact_geometric_mean_fluid_speed=-0.0234375 "
+            "contact_fluid_minus_geometric_speed=-1.0286190031414209 contact_mean_dynamic_angle_radians=2 "
+            "contact_mean_dynamic_cosine=-0.4140625 contact_mean_speed=-0.0234375 "
+            "contact_mean_constitutive_residual=-0.021795675033631768 "
+            "contact_mean_absolute_constitutive_residual=0.04896958807711002 "
+            "contact_mean_wall_slip_speed=0.1896551724137931 contact_mean_position_0=0.5543478260869565 "
+            "contact_mean_wall_normal_0=-0.8804347826086957 contact_mean_footprint_direction_0=-0.08695652173913043 "
+            "contact_mean_contact_line_tangent_0=0.19565217391304346 "
+            "contact_mean_wall_tangential_velocity_0=-0.13793103448275862 "
+            "contact_geometric_previous_mean_position_0=0.6477272727272727 "
+            "contact_geometric_projection_direction_0=-0.08285898534968104 "
+            "contact_mean_position_1=0.20652173913043478 contact_mean_wall_normal_1=0.03260869565217391 "
+            "contact_mean_footprint_direction_1=0.9239130434782609 "
+            "contact_mean_contact_line_tangent_1=-0.021739130434782608 "
+            "contact_mean_wall_tangential_velocity_1=0.07758620689655173 "
+            "contact_geometric_previous_mean_position_1=0.14772727272727273 "
+            "contact_geometric_projection_direction_1=0.9959208982543345 "
+            "contact_mean_position_2=0.043478260869565216 contact_mean_wall_normal_2=-0.07608695652173914 "
+            "contact_mean_footprint_direction_2=0.021739130434782608 "
+            "contact_mean_contact_line_tangent_2=0.9021739130434783 "
+            "contact_mean_wall_tangential_velocity_2=-0.008620689655172414 "
+            "contact_geometric_previous_mean_position_2=0.05681818181818182 "
+            "contact_geometric_projection_direction_2=0.03572048385871549",
+    };
+    if (svmp::FE::rank_log::oopShouldLog()) {
+        expected.emplace_back(kConsoleLineAfterPrecisionChange);
+    }
+    EXPECT_EQ(lines, expected);
 }
 
 // The functional records are printed by every rank (map scope "every"): at
