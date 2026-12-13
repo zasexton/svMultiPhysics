@@ -573,6 +573,112 @@ struct NewtonReport {
     NewtonExtensionRecords extension_records{};
 };
 
+// ---- Telemetry of an accepted solve ----
+//
+// The canonical, timing-free subset of a NewtonReport that records and
+// replays of an accepted step keep: equal on every rank of a collective
+// solve, so ranks compare its words (appendAcceptedSolveTelemetryTokens).
+
+/// The nonlinear part: counts, norms and the relaxation state of the outer
+/// fixed point, and a reason word.
+struct AcceptedNonlinearSolveTelemetry {
+    bool converged{false};
+    int iterations{0};
+    int outer_iterations{0};
+    int inner_iterations_total{0};
+    Real outer_state_change_norm{0.0};
+    bool outer_dynamic_relaxation_enabled{false};
+    int outer_dynamic_relaxation_updates{0};
+    int outer_dynamic_relaxation_safeguards{0};
+    int outer_dynamic_relaxation_resets{0};
+    Real outer_dynamic_relaxation_factor{1.0};
+    Real outer_relaxed_state_change_norm{0.0};
+    /// Absent when the report's ratio is not finite.
+    std::optional<Real> outer_raw_contraction_ratio{};
+    Real initial_residual_norm{0.0};
+    Real final_residual_norm{0.0};
+    Real initial_field_residual_norm{0.0};
+    Real final_field_residual_norm{0.0};
+    Real initial_auxiliary_residual_norm{0.0};
+    Real final_auxiliary_residual_norm{0.0};
+    bool component_residual_convergence{false};
+    std::string reason{};
+
+    [[nodiscard]] friend bool operator==(const AcceptedNonlinearSolveTelemetry&,
+                                         const AcceptedNonlinearSolveTelemetry&) = default;
+};
+
+/// The linear part: the backend's SolverReport without its timings, under
+/// the report's own member names.
+struct AcceptedLinearSolveTelemetry {
+    bool attempted{true};
+    bool converged{false};
+    bool numerical_breakdown{false};
+    int iterations{0};
+    Real initial_residual_norm{0.0};
+    Real final_residual_norm{0.0};
+    Real relative_residual{0.0};
+    std::uint64_t collective_calls{0u};
+    std::uint64_t collective_words{0u};
+    int blockschur_outer_iterations{0};
+    std::uint64_t blockschur_collective_calls_max_per_outer{0u};
+    int blockschur_primary_solve_calls{0};
+    int blockschur_primary_iterations{0};
+    int blockschur_primary_restart_cycles{0};
+    std::uint64_t blockschur_primary_collective_calls{0u};
+    std::uint64_t blockschur_primary_collective_words{0u};
+    int blockschur_schur_solve_calls{0};
+    int blockschur_schur_iterations{0};
+    int blockschur_true_residual_retries{0};
+    std::uint64_t blockschur_schur_collective_calls{0u};
+    std::uint64_t blockschur_schur_collective_words{0u};
+    std::string reason{};
+
+    [[nodiscard]] friend bool operator==(const AcceptedLinearSolveTelemetry&,
+                                         const AcceptedLinearSolveTelemetry&) = default;
+};
+
+struct AcceptedSolveTelemetry {
+    AcceptedNonlinearSolveTelemetry nonlinear{};
+    AcceptedLinearSolveTelemetry linear{};
+
+    [[nodiscard]] friend bool operator==(const AcceptedSolveTelemetry&,
+                                         const AcceptedSolveTelemetry&) = default;
+};
+
+/// The telemetry of @p report.  The nonlinear reason is "converged" or
+/// "not_converged".  The linear solve counts as attempted when the report
+/// counts a Newton or an inner iteration; a converged report with neither
+/// converged at entry, and its linear part reads converged with the reason
+/// "not_required_exact_entry_convergence".  Otherwise the linear reason is
+/// the backend's message, or "converged" / "not_converged" when the message
+/// is blank.  A ratio that is not finite is absent.
+[[nodiscard]] AcceptedSolveTelemetry acceptedSolveTelemetry(const NewtonReport& report);
+
+/// The texts validateAcceptedSolveTelemetry raises: data of its caller.
+struct AcceptedSolveTelemetryTexts {
+    std::string_view nonlinear_invalid{};
+    std::string_view linear_invalid{};
+};
+
+/// Accepts only the telemetry of a converged solve.  Throws
+/// InvalidArgumentException with texts.nonlinear_invalid unless the nonlinear
+/// part converged, has no negative count, has every norm, factor and present
+/// ratio finite and nonnegative, and a reason that is not blank; then with
+/// texts.linear_invalid unless the linear part converged without a numerical
+/// breakdown, has no negative count, finite nonnegative norms, a reason that
+/// is not blank, and, when it was not attempted, no Newton or inner iteration
+/// and every count and norm zero.
+void validateAcceptedSolveTelemetry(const AcceptedSolveTelemetry& telemetry,
+                                    const AcceptedSolveTelemetryTexts& texts);
+
+/// Appends the canonical words of @p telemetry (Core/WordDigest.h entries) in
+/// member order: a flag as the word 1 or 0, an int zero-extended, a count of
+/// type std::uint64_t as is, a real by its bits, the ratio as an optional of
+/// variable width, a reason as a text.
+void appendAcceptedSolveTelemetryTokens(std::vector<std::uint64_t>& tokens,
+                                        const AcceptedSolveTelemetry& telemetry);
+
 /// Which initializers of the options a workspace lifecycle has consumed,
 /// one entry per initializer in NewtonExtensions order.  A consumed
 /// initializer proposes nothing more until the ledger is restored: by the

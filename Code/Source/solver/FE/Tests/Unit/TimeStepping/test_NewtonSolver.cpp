@@ -12229,3 +12229,376 @@ TEST(NewtonSolver, CoupledSolveAcceptsOriginalLinearTarget)
     EXPECT_TRUE(rep.linear.converged);
     EXPECT_NE(rep.linear.message.find("accepted original coupled target"), std::string::npos);
 }
+
+// ---- Telemetry of an accepted solve ----
+
+namespace {
+
+/// A converged solve's telemetry, every member a value of its own.
+svmp::FE::timestepping::AcceptedSolveTelemetry distinctTelemetry()
+{
+    return {
+        .nonlinear = {.converged = true,
+                      .iterations = 3,
+                      .outer_iterations = 5,
+                      .inner_iterations_total = 7,
+                      .outer_state_change_norm = 0.25,
+                      .outer_dynamic_relaxation_enabled = true,
+                      .outer_dynamic_relaxation_updates = 11,
+                      .outer_dynamic_relaxation_safeguards = 13,
+                      .outer_dynamic_relaxation_resets = 17,
+                      .outer_dynamic_relaxation_factor = 0.75,
+                      .outer_relaxed_state_change_norm = 0.125,
+                      .outer_raw_contraction_ratio = 0.5,
+                      .initial_residual_norm = 2.0,
+                      .final_residual_norm = 1.0e-9,
+                      .initial_field_residual_norm = 3.0,
+                      .final_field_residual_norm = 2.0e-9,
+                      .initial_auxiliary_residual_norm = 4.0,
+                      .final_auxiliary_residual_norm = 3.0e-9,
+                      .component_residual_convergence = true,
+                      .reason = "ok"},
+        .linear = {.attempted = true,
+                   .converged = true,
+                   .numerical_breakdown = false,
+                   .iterations = 19,
+                   .initial_residual_norm = 1.5,
+                   .final_residual_norm = 2.0e-10,
+                   .relative_residual = 3.0e-10,
+                   .collective_calls = 23u,
+                   .collective_words = 29u,
+                   .blockschur_outer_iterations = 31,
+                   .blockschur_collective_calls_max_per_outer = 37u,
+                   .blockschur_primary_solve_calls = 41,
+                   .blockschur_primary_iterations = 43,
+                   .blockschur_primary_restart_cycles = 47,
+                   .blockschur_primary_collective_calls = 53u,
+                   .blockschur_primary_collective_words = 59u,
+                   .blockschur_schur_solve_calls = 61,
+                   .blockschur_schur_iterations = 67,
+                   .blockschur_true_residual_retries = 71,
+                   .blockschur_schur_collective_calls = 73u,
+                   .blockschur_schur_collective_words = 79u,
+                   .reason = "done"},
+    };
+}
+
+/// The words of distinctTelemetry(), as the records that adopted the
+/// telemetry wrote them before it moved here.
+std::vector<std::uint64_t> distinctTelemetryWords()
+{
+    using ts_test::bits;
+    return {
+        // nonlinear
+        1u, 3u, 5u, 7u, bits(0.25), 1u, 11u, 13u, 17u, bits(0.75), bits(0.125),
+        1u, bits(0.5),
+        bits(2.0), bits(1.0e-9), bits(3.0), bits(2.0e-9), bits(4.0), bits(3.0e-9),
+        1u, 2u, 'o', 'k',
+        // linear
+        1u, 1u, 0u, 19u, bits(1.5), bits(2.0e-10), bits(3.0e-10), 23u, 29u, 31u, 37u,
+        41u, 43u, 47u, 53u, 59u, 61u, 67u, 71u, 73u, 79u,
+        4u, 'd', 'o', 'n', 'e'};
+}
+
+/// An unconverged telemetry with the edge words: negative and extreme
+/// counts, an absent ratio, a negative zero, infinities, a NaN, a denormal,
+/// an empty reason and a byte above 127.
+svmp::FE::timestepping::AcceptedSolveTelemetry edgeTelemetry()
+{
+    using Limits = std::numeric_limits<double>;
+    return {
+        .nonlinear = {.converged = false,
+                      .iterations = -1,
+                      .outer_iterations = std::numeric_limits<int>::min(),
+                      .inner_iterations_total = std::numeric_limits<int>::max(),
+                      .outer_state_change_norm = -0.0,
+                      .outer_dynamic_relaxation_enabled = false,
+                      .outer_dynamic_relaxation_updates = 0,
+                      .outer_dynamic_relaxation_safeguards = -2,
+                      .outer_dynamic_relaxation_resets = 1,
+                      .outer_dynamic_relaxation_factor = Limits::infinity(),
+                      .outer_relaxed_state_change_norm = -1.5,
+                      .outer_raw_contraction_ratio = std::nullopt,
+                      .initial_residual_norm = Limits::quiet_NaN(),
+                      .final_residual_norm = Limits::denorm_min(),
+                      .initial_field_residual_norm = -Limits::infinity(),
+                      .final_field_residual_norm = Limits::max(),
+                      .initial_auxiliary_residual_norm = 0.0,
+                      .final_auxiliary_residual_norm = 1.0,
+                      .component_residual_convergence = false,
+                      .reason = ""},
+        .linear = {.attempted = false,
+                   .converged = false,
+                   .numerical_breakdown = true,
+                   .iterations = -7,
+                   .initial_residual_norm = -0.0,
+                   .final_residual_norm = Limits::quiet_NaN(),
+                   .relative_residual = Limits::lowest(),
+                   .collective_calls = std::numeric_limits<std::uint64_t>::max(),
+                   .collective_words = 0u,
+                   .blockschur_outer_iterations = -1,
+                   .blockschur_collective_calls_max_per_outer = std::uint64_t{1} << 63,
+                   .blockschur_primary_solve_calls = std::numeric_limits<int>::min(),
+                   .blockschur_primary_iterations = 0,
+                   .blockschur_primary_restart_cycles = 2,
+                   .blockschur_primary_collective_calls = 0u,
+                   .blockschur_primary_collective_words = std::numeric_limits<std::uint64_t>::max() - 1u,
+                   .blockschur_schur_solve_calls = -3,
+                   .blockschur_schur_iterations = 5,
+                   .blockschur_true_residual_retries = 0,
+                   .blockschur_schur_collective_calls = 7u,
+                   .blockschur_schur_collective_words = 9u,
+                   .reason = "\t\xff"},
+    };
+}
+
+/// The words of edgeTelemetry(), as the records that adopted the telemetry
+/// wrote them before it moved here: an int by its own 32 bits, a count as
+/// is, a real by its bits with no normalisation, a byte as unsigned.
+std::vector<std::uint64_t> edgeTelemetryWords()
+{
+    using ts_test::bits;
+    using Limits = std::numeric_limits<double>;
+    return {
+        // nonlinear
+        0u, 0xffffffffu, 0x80000000u, 0x7fffffffu, 0x8000000000000000u, 0u, 0u, 0xfffffffeu, 1u,
+        0x7ff0000000000000u, bits(-1.5),
+        0u,
+        bits(Limits::quiet_NaN()), 1u, 0xfff0000000000000u, 0x7fefffffffffffffu, 0u, bits(1.0),
+        0u, 0u,
+        // linear
+        0u, 0u, 1u, 0xfffffff9u, 0x8000000000000000u, bits(Limits::quiet_NaN()), 0xffefffffffffffffu,
+        0xffffffffffffffffu, 0u, 0xffffffffu, 0x8000000000000000u,
+        0x80000000u, 0u, 2u, 0u, 0xfffffffffffffffeu, 0xfffffffdu, 5u, 0u, 7u, 9u,
+        2u, 9u, 255u};
+}
+
+constexpr svmp::FE::timestepping::AcceptedSolveTelemetryTexts kTelemetryTexts{
+    .nonlinear_invalid = "nonlinear part refused",
+    .linear_invalid = "linear part refused",
+};
+
+} // namespace
+
+TEST(AcceptedSolveTelemetry, CopiesEveryTimingFreeMemberOfTheReport)
+{
+    svmp::FE::timestepping::NewtonReport report;
+    report.converged = true;
+    report.iterations = 3;
+    report.outer_iterations = 5;
+    report.inner_iterations_total = 7;
+    report.outer_state_change_norm = 0.25;
+    report.outer_dynamic_relaxation_enabled = true;
+    report.outer_dynamic_relaxation_updates = 11;
+    report.outer_dynamic_relaxation_safeguards = 13;
+    report.outer_dynamic_relaxation_resets = 17;
+    report.outer_dynamic_relaxation_factor = 0.75;
+    report.outer_relaxed_state_change_norm = 0.125;
+    report.outer_raw_contraction_ratio = 0.5;
+    report.residual_norm0 = 2.0;
+    report.residual_norm = 1.0e-9;
+    report.field_residual_norm0 = 3.0;
+    report.field_residual_norm = 2.0e-9;
+    report.auxiliary_residual_norm0 = 4.0;
+    report.auxiliary_residual_norm = 3.0e-9;
+    report.component_residual_convergence = true;
+    report.linear.converged = true;
+    report.linear.iterations = 19;
+    report.linear.initial_residual_norm = 1.5;
+    report.linear.final_residual_norm = 2.0e-10;
+    report.linear.relative_residual = 3.0e-10;
+    report.linear.collective_calls = 23u;
+    report.linear.collective_words = 29u;
+    report.linear.blockschur_outer_iterations = 31;
+    report.linear.blockschur_collective_calls_max_per_outer = 37u;
+    report.linear.blockschur_primary_solve_calls = 41;
+    report.linear.blockschur_primary_iterations = 43;
+    report.linear.blockschur_primary_restart_cycles = 47;
+    report.linear.blockschur_primary_collective_calls = 53u;
+    report.linear.blockschur_primary_collective_words = 59u;
+    report.linear.blockschur_schur_solve_calls = 61;
+    report.linear.blockschur_schur_iterations = 67;
+    report.linear.blockschur_true_residual_retries = 71;
+    report.linear.blockschur_schur_collective_calls = 73u;
+    report.linear.blockschur_schur_collective_words = 79u;
+    report.linear.message = "done";
+    // Timings and the members the telemetry does not keep.
+    report.failure_message = "unread";
+    report.accepted_line_search_refresh_skips = 2;
+    report.linear_solve_failures = 3;
+    report.linear.setup_time_seconds = 1.0;
+    report.linear.validation_time_seconds = 2.0;
+    report.linear.collective_time_seconds = 3.0;
+    report.linear.blockschur_collective_time_max_per_outer = 4.0;
+    report.linear.blockschur_primary_solve_time_seconds = 5.0;
+    report.linear.blockschur_primary_collective_time_seconds = 6.0;
+    report.linear.blockschur_schur_setup_time_seconds = 7.0;
+    report.linear.blockschur_schur_solve_time_seconds = 8.0;
+    report.linear.blockschur_schur_collective_time_seconds = 9.0;
+
+    auto expected = distinctTelemetry();
+    expected.nonlinear.reason = "converged";
+    EXPECT_EQ(svmp::FE::timestepping::acceptedSolveTelemetry(report), expected);
+
+    for (const double ratio : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        report.outer_raw_contraction_ratio = ratio;
+        EXPECT_FALSE(
+            svmp::FE::timestepping::acceptedSolveTelemetry(report).nonlinear.outer_raw_contraction_ratio.has_value());
+    }
+}
+
+TEST(AcceptedSolveTelemetry, ReasonsAndTheAttemptFollowTheReport)
+{
+    using svmp::FE::timestepping::acceptedSolveTelemetry;
+    svmp::FE::timestepping::NewtonReport entry;
+    entry.converged = true;
+    entry.outer_iterations = 1;
+    const auto exact = acceptedSolveTelemetry(entry);
+    EXPECT_EQ(exact.nonlinear.reason, "converged");
+    EXPECT_FALSE(exact.linear.attempted);
+    EXPECT_TRUE(exact.linear.converged);
+    EXPECT_EQ(exact.linear.reason, "not_required_exact_entry_convergence");
+
+    svmp::FE::timestepping::NewtonReport stalled;
+    stalled.linear.message = " \t\r\n";
+    const auto unconverged = acceptedSolveTelemetry(stalled);
+    EXPECT_EQ(unconverged.nonlinear.reason, "not_converged");
+    EXPECT_FALSE(unconverged.linear.attempted);
+    EXPECT_FALSE(unconverged.linear.converged);
+    EXPECT_EQ(unconverged.linear.reason, "not_converged");
+
+    svmp::FE::timestepping::NewtonReport inner_only;
+    inner_only.converged = true;
+    inner_only.inner_iterations_total = 2;
+    inner_only.linear.converged = true;
+    const auto attempted = acceptedSolveTelemetry(inner_only);
+    EXPECT_TRUE(attempted.linear.attempted);
+    EXPECT_EQ(attempted.linear.reason, "converged");
+
+    inner_only.linear.message = "backend text";
+    EXPECT_EQ(acceptedSolveTelemetry(inner_only).linear.reason, "backend text");
+}
+
+TEST(AcceptedSolveTelemetry, ValidationAcceptsAConvergedSolveAndAnExactEntry)
+{
+    using svmp::FE::timestepping::validateAcceptedSolveTelemetry;
+    EXPECT_NO_THROW(validateAcceptedSolveTelemetry(distinctTelemetry(), kTelemetryTexts));
+
+    svmp::FE::timestepping::NewtonReport entry;
+    entry.converged = true;
+    entry.outer_iterations = 1;
+    auto exact = svmp::FE::timestepping::acceptedSolveTelemetry(entry);
+    EXPECT_NO_THROW(validateAcceptedSolveTelemetry(exact, kTelemetryTexts));
+
+    // A negative zero is a nonnegative value.
+    exact.nonlinear.final_residual_norm = -0.0;
+    exact.linear.relative_residual = -0.0;
+    EXPECT_NO_THROW(validateAcceptedSolveTelemetry(exact, kTelemetryTexts));
+}
+
+TEST(AcceptedSolveTelemetry, ValidationRefusesEachInvalidMemberWithItsCallersText)
+{
+    using Telemetry = svmp::FE::timestepping::AcceptedSolveTelemetry;
+    using Limits = std::numeric_limits<double>;
+    struct Row {
+        const char* name;
+        bool exact_entry;  // edit the exact-entry telemetry instead of distinctTelemetry()
+        std::function<void(Telemetry&)> edit;
+        std::string_view text;
+    };
+    const auto nonlinear = kTelemetryTexts.nonlinear_invalid;
+    const auto linear = kTelemetryTexts.linear_invalid;
+    const std::vector<Row> rows{
+        {"nonlinear unconverged", false, [](Telemetry& t) { t.nonlinear.converged = false; }, nonlinear},
+        {"iterations", false, [](Telemetry& t) { t.nonlinear.iterations = -1; }, nonlinear},
+        {"outer iterations", false, [](Telemetry& t) { t.nonlinear.outer_iterations = -1; }, nonlinear},
+        {"inner iterations", false, [](Telemetry& t) { t.nonlinear.inner_iterations_total = -1; }, nonlinear},
+        {"relaxation updates", false, [](Telemetry& t) { t.nonlinear.outer_dynamic_relaxation_updates = -1; },
+         nonlinear},
+        {"relaxation safeguards", false,
+         [](Telemetry& t) { t.nonlinear.outer_dynamic_relaxation_safeguards = -1; }, nonlinear},
+        {"relaxation resets", false, [](Telemetry& t) { t.nonlinear.outer_dynamic_relaxation_resets = -1; },
+         nonlinear},
+        {"state change", false, [](Telemetry& t) { t.nonlinear.outer_state_change_norm = -1.0; }, nonlinear},
+        {"relaxation factor", false,
+         [](Telemetry& t) { t.nonlinear.outer_dynamic_relaxation_factor = Limits::quiet_NaN(); }, nonlinear},
+        {"relaxed change", false,
+         [](Telemetry& t) { t.nonlinear.outer_relaxed_state_change_norm = Limits::infinity(); }, nonlinear},
+        {"initial residual", false, [](Telemetry& t) { t.nonlinear.initial_residual_norm = -Limits::infinity(); },
+         nonlinear},
+        {"final residual", false, [](Telemetry& t) { t.nonlinear.final_residual_norm = -Limits::denorm_min(); },
+         nonlinear},
+        {"initial field residual", false,
+         [](Telemetry& t) { t.nonlinear.initial_field_residual_norm = Limits::quiet_NaN(); }, nonlinear},
+        {"final field residual", false,
+         [](Telemetry& t) { t.nonlinear.final_field_residual_norm = Limits::infinity(); }, nonlinear},
+        {"initial auxiliary residual", false,
+         [](Telemetry& t) { t.nonlinear.initial_auxiliary_residual_norm = -2.0; }, nonlinear},
+        {"final auxiliary residual", false,
+         [](Telemetry& t) { t.nonlinear.final_auxiliary_residual_norm = Limits::quiet_NaN(); }, nonlinear},
+        {"negative ratio", false, [](Telemetry& t) { t.nonlinear.outer_raw_contraction_ratio = -0.5; }, nonlinear},
+        {"NaN ratio", false, [](Telemetry& t) { t.nonlinear.outer_raw_contraction_ratio = Limits::quiet_NaN(); },
+         nonlinear},
+        {"empty nonlinear reason", false, [](Telemetry& t) { t.nonlinear.reason.clear(); }, nonlinear},
+        {"blank nonlinear reason", false, [](Telemetry& t) { t.nonlinear.reason = " \t\r\n"; }, nonlinear},
+        {"both parts, nonlinear first", false,
+         [](Telemetry& t) {
+             t.nonlinear.converged = false;
+             t.linear.converged = false;
+         },
+         nonlinear},
+        {"linear unconverged", false, [](Telemetry& t) { t.linear.converged = false; }, linear},
+        {"breakdown", false, [](Telemetry& t) { t.linear.numerical_breakdown = true; }, linear},
+        {"linear iterations", false, [](Telemetry& t) { t.linear.iterations = -1; }, linear},
+        {"outer block iterations", false, [](Telemetry& t) { t.linear.blockschur_outer_iterations = -1; }, linear},
+        {"primary solve calls", false, [](Telemetry& t) { t.linear.blockschur_primary_solve_calls = -1; }, linear},
+        {"primary iterations", false, [](Telemetry& t) { t.linear.blockschur_primary_iterations = -1; }, linear},
+        {"primary restart cycles", false, [](Telemetry& t) { t.linear.blockschur_primary_restart_cycles = -1; },
+         linear},
+        {"schur solve calls", false, [](Telemetry& t) { t.linear.blockschur_schur_solve_calls = -1; }, linear},
+        {"schur iterations", false, [](Telemetry& t) { t.linear.blockschur_schur_iterations = -1; }, linear},
+        {"residual retries", false, [](Telemetry& t) { t.linear.blockschur_true_residual_retries = -1; }, linear},
+        {"linear initial residual", false, [](Telemetry& t) { t.linear.initial_residual_norm = Limits::quiet_NaN(); },
+         linear},
+        {"linear final residual", false, [](Telemetry& t) { t.linear.final_residual_norm = -1.0; }, linear},
+        {"relative residual", false, [](Telemetry& t) { t.linear.relative_residual = Limits::infinity(); }, linear},
+        {"empty linear reason", false, [](Telemetry& t) { t.linear.reason.clear(); }, linear},
+        {"blank linear reason", false, [](Telemetry& t) { t.linear.reason = "\r\n"; }, linear},
+        {"unattempted after iterations", false, [](Telemetry& t) { t.linear.attempted = false; }, linear},
+        {"exact entry with a Newton iteration", true, [](Telemetry& t) { t.nonlinear.iterations = 1; }, linear},
+        {"exact entry with an inner iteration", true, [](Telemetry& t) { t.nonlinear.inner_iterations_total = 1; },
+         linear},
+        {"exact entry with a linear count", true, [](Telemetry& t) { t.linear.blockschur_schur_iterations = 1; },
+         linear},
+        {"exact entry with a collective count", true, [](Telemetry& t) { t.linear.collective_words = 1u; }, linear},
+        {"exact entry with a primary collective count", true,
+         [](Telemetry& t) { t.linear.blockschur_primary_collective_calls = 1u; }, linear},
+        {"exact entry with a norm", true, [](Telemetry& t) { t.linear.relative_residual = 1.0e-12; }, linear},
+    };
+    svmp::FE::timestepping::NewtonReport entry;
+    entry.converged = true;
+    entry.outer_iterations = 1;
+    const auto exact = svmp::FE::timestepping::acceptedSolveTelemetry(entry);
+    for (const auto& row : rows) {
+        auto telemetry = row.exact_entry ? exact : distinctTelemetry();
+        row.edit(telemetry);
+        try {
+            svmp::FE::timestepping::validateAcceptedSolveTelemetry(telemetry, kTelemetryTexts);
+            ADD_FAILURE() << row.name << ": accepted";
+        } catch (const svmp::FE::InvalidArgumentException& error) {
+            EXPECT_EQ(error.message(), row.text) << row.name;
+        }
+    }
+}
+
+TEST(AcceptedSolveTelemetry, TokensKeepTheirWords)
+{
+    for (const auto& [telemetry, words] :
+         {std::pair{distinctTelemetry(), distinctTelemetryWords()}, std::pair{edgeTelemetry(), edgeTelemetryWords()}}) {
+        std::vector<std::uint64_t> tokens{42u};
+        svmp::FE::timestepping::appendAcceptedSolveTelemetryTokens(tokens, telemetry);
+        ASSERT_FALSE(tokens.empty());
+        EXPECT_EQ(tokens.front(), 42u);  // appends after what the stream holds
+        EXPECT_EQ(std::vector<std::uint64_t>(tokens.begin() + 1, tokens.end()), words);
+    }
+}
