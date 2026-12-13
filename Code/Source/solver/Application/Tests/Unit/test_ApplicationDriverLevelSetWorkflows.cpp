@@ -15761,6 +15761,172 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(lines, expected);
 }
 
+// Each field of the physical endpoint channel record (map entry R2.139)
+// prints a value of its own (booleans aside), through the energy
+// participant.  The other R2.139 goldens repeat values across fields: 0 for
+// every absent channel and residual work, equal post-transport and
+// maintenance-end endpoints, equal preceding and post-transport set
+// revisions.  Here the preceding accepted group is CancellingGroupRun's at
+// step 7 with extension map 59 (owner 701, preceding gravitational energy
+// -0.125, preceding surface and wall energy 3.5); the maintenance chain is a
+// transport row and a reinitialization row of one interface whose three
+// endpoints differ in every value the record could read; and the
+// participant evaluates residual work (the flag is set by hand) with a
+// staged stage of seven distinct works for the account's step, attempt and
+// maintenance start.  The account record (R2.135) printed before the
+// channels is left out.
+TEST(ApplicationDriverLevelSetWorkflows,
+     MaintenanceEndpointChannelRecordPrintsEachFieldFromItsOwnValue)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  energy_golden::CancellingGroupRun run;
+  std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> group;
+  for (const int marker : {701, 703, 705}) {
+    group.push_back(run.state(marker));
+  }
+  fs::functionalRecords(*run.sim.fe_system)
+      .recordAcceptedFunctionals(7u, 0.35, 0.05, 61u, 61u, group, 59u);
+  fs::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  ASSERT_TRUE(energy.has_free_surface_functional);
+  energy.evaluate_free_surface_residual_work = true;
+  energy.pending_free_surface_residual_work_stage.emplace(
+      fs::EnergyParticipant::FreeSurfaceResidualWorkStage{
+          .step = 8u,
+          .attempt_index = 1,
+          .time = 0.4,
+          .dt = 0.05,
+          .algebraic_state_revision = 71u,
+          .channels = {.convection = -0.5,
+                       .pressure_continuity = 0.375,
+                       .nonconservative_body_force = -0.0625,
+                       .weak_boundary = 1.125,
+                       .vms_pspg = -1.75,
+                       .cut_stabilization = 2.5,
+                       .ghost_penalty = -3.25},
+      });
+  auto& h = run.history();
+  h.setStepIndex(8);
+  h.setDt(0.05);
+  h.setTime(0.4);
+
+  // Interface 409 at one maintenance endpoint.
+  struct Endpoint {
+    std::uint64_t snapshot{0u};
+    std::uint64_t mesh_topology{0u};
+    std::uint64_t cut_topology{0u};
+    double surface{0.0};
+    double wall{0.0};
+    double kinetic{0.0};
+    double gravitational{0.0};
+    double gravitational_power{0.0};
+    double surface_wall_power{0.0};
+    double volume_constraint_power{0.0};
+    double dissipation{0.0};
+    double exterior_power{0.0};
+  };
+  const auto value = [](const Endpoint& endpoint) {
+    application::core::LevelSetAuthoritativeFunctionalValue result{
+        .interface_marker = 409,
+        .snapshot_revision = endpoint.snapshot,
+        .mesh_topology_revision = endpoint.mesh_topology,
+        .cut_topology_revision = endpoint.cut_topology,
+        .active_measure = 1.25,
+        .liquid_gas_area = 2.5,
+        .wetted_wall_area = 0.75,
+        .contact_measure = 0.5,
+        .surface_energy = endpoint.surface,
+        .young_wall_energy = endpoint.wall,
+        .volume_constraint_potential = 0.5,
+        .total_potential = endpoint.surface + endpoint.wall + 0.5,
+        .kinetic_energy = endpoint.kinetic,
+        .gravitational_energy = endpoint.gravitational,
+        .gravitational_potential_power = endpoint.gravitational_power,
+        .surface_wall_potential_power = endpoint.surface_wall_power,
+        .volume_constraint_potential_power = endpoint.volume_constraint_power,
+        .bulk_viscous_dissipation_rate = endpoint.dissipation,
+        .external_pressure_power = endpoint.exterior_power,
+    };
+    result.modeled_stored_energy = endpoint.kinetic + endpoint.gravitational +
+                                   endpoint.surface + endpoint.wall;
+    return result;
+  };
+  const auto start = value({.snapshot = 921u, .mesh_topology = 27u,
+                            .cut_topology = 33u, .surface = 4.25,
+                            .wall = -0.625, .kinetic = 0.75,
+                            .gravitational = 1.375,
+                            .gravitational_power = -1.25,
+                            .surface_wall_power = 0.625,
+                            .volume_constraint_power = 0.0625,
+                            .dissipation = 0.1875, .exterior_power = 3.5});
+  const auto post_transport = value(
+      {.snapshot = 922u, .mesh_topology = 29u, .cut_topology = 35u,
+       .surface = 4.5, .wall = -0.75, .kinetic = 0.875,
+       .gravitational = 0.875, .gravitational_power = -2.0,
+       .surface_wall_power = 1.5, .volume_constraint_power = 0.125,
+       .dissipation = 0.3125, .exterior_power = 4.0});
+  const auto end = value({.snapshot = 923u, .mesh_topology = 31u,
+                          .cut_topology = 37u, .surface = 4.75,
+                          .wall = -0.875, .kinetic = 1.0,
+                          .gravitational = 0.625,
+                          .gravitational_power = -2.25,
+                          .surface_wall_power = 1.75,
+                          .volume_constraint_power = 0.1875,
+                          .dissipation = 0.4375, .exterior_power = 4.5});
+  application::core::LevelSetMaintenanceWorkLedger maintenance;
+  maintenance.beginTransaction(makeMaintenanceWorkTransaction(401u));
+  maintenance.stageRow(
+      application::core::LevelSetMaintenanceWorkSubstage::Transport, 71u,
+      72u, {start}, {post_transport}, 317u);
+  maintenance.stageRow(
+      application::core::LevelSetMaintenanceWorkSubstage::Reinitialization,
+      72u, 73u, {post_transport}, {end}, 331u);
+  maintenance.commitTransaction();
+  const auto lines = svmp::FE::test::withoutDiagnostics(
+      energy_golden::linesFromDefaultPrecision([&] {
+        energy.recordAcceptedStepMaintenanceAccount(h, maintenance, 0u, 0u,
+                                                    2u);
+      }),
+      {"level_set_maintenance_accepted_step_energy"});
+  // Channels: (4.5 - 0.75) - 3.5 = 0.25 and 0.25 - 0.05 * 1.5 = 0.175;
+  // 0.875 - (-0.125) = 1 and 1 - 0.05 * (-2) = 1.1; dissipation 0.3125;
+  // 0.05 * 4 = 0.2.
+  const std::vector<std::string> expected_lines{
+      "[INFO] LevelSetEnergyBalance: maintenance physical endpoint channels "
+          "diagnostic=level_set_maintenance_physical_endpoint_channels step=8 attempt=2 time=0.4 dt=0.05 "
+          "preceding_accepted_step=7 preceding_accepted_time=0.35 preceding_state_revision=61 "
+          "preceding_snapshot_set_revision=11761507760817227350 "
+          "preceding_mesh_topology_set_revision=6889057851802030900 "
+          "preceding_cut_topology_set_revision=2322528850215319983 "
+          "preceding_extension_map_revision_available=true preceding_extension_map_revision=59 "
+          "preceding_functional_count=3 preceding_surface_wall_energy=3.5 "
+          "post_transport_algebraic_state_revision=72 post_transport_snapshot_set_revision=16690841695018671210 "
+          "post_transport_mesh_topology_set_revision=14704348199885861416 "
+          "post_transport_cut_topology_set_revision=11416159021888355286 "
+          "post_transport_extension_map_revision=317 active_volume_owner_available=true "
+          "active_volume_owner_interface_marker=701 preceding_gravitational_energy_available=true "
+          "preceding_gravitational_energy=-0.125 surface_wall_energy_change_available=true "
+          "surface_wall_energy_change=0.25 surface_transport_coupling_work_available=true "
+          "surface_transport_coupling_work=0.175 gravitational_energy_change_available=true "
+          "gravitational_energy_change=1 gravitational_transport_coupling_work_available=true "
+          "gravitational_transport_coupling_work=1.1 bulk_viscous_dissipation_rate_available=true "
+          "bulk_viscous_dissipation_rate=0.3125 external_pressure_work_available=true "
+          "external_pressure_work=0.2 convection_work_available=true convection_work=-0.5 "
+          "pressure_continuity_work_available=true pressure_continuity_work=0.375 "
+          "nonconservative_body_force_work_available=true nonconservative_body_force_work=-0.0625 "
+          "weak_boundary_work_available=true weak_boundary_work=1.125 vms_pspg_work_available=true "
+          "vms_pspg_work=-1.75 cut_stabilization_work_available=true cut_stabilization_work=2.5 "
+          "ghost_penalty_work_available=true ghost_penalty_work=-3.25 complete_energy_record_connected=false",
+      svmp::FE::test::kConsoleLineAtDefaultPrecision,
+  };
+  EXPECT_EQ(lines, expected_lines);
+#endif
+}
+
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerCountsOneBulkOwnerAcrossMultipleInterfaces)
 {
