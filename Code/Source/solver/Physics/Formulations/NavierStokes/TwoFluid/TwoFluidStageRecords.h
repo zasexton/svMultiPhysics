@@ -70,7 +70,7 @@ public:
           reconciliations);
   /** Bind solver and canonical phase-stability evidence to the pending group. */
   void bindPendingTwoFluidAcceptedStageNumerics(
-      TwoFluidAcceptedStageSolveTelemetry solve,
+      svmp::FE::timestepping::AcceptedSolveTelemetry solve,
       std::span<const svmp::FE::constraints::SmallCutAggregationRefreshReport>
           aggregation_reports);
   /** Discard a rejected candidate without publishing accepted history. */

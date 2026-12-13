@@ -553,7 +553,7 @@ TEST(ApplicationDriverTwoFluidAcceptedStageTelemetry,
   report.converged = true;
   report.outer_iterations = 1;
 
-  const auto telemetry = makeTwoFluidAcceptedStageSolveTelemetry(report);
+  const auto telemetry = acceptedSolveTelemetry(report);
 
   EXPECT_TRUE(telemetry.nonlinear.converged);
   EXPECT_FALSE(telemetry.linear.attempted);

@@ -12916,9 +12916,9 @@ struct DistributedTwoFluidStage {
     svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageDiagnosticDeclaration declaration{};
     FE::systems::OperatorStageGeometryMetadata stage_geometry{};
     svmp::Physics::formulations::navier_stokes::two_fluid::AcceptedTwoFluidStageDiagnosticState state{};
-    const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageSolveTelemetry solve_telemetry{
+    const FE::timestepping::AcceptedSolveTelemetry solve_telemetry{
         .nonlinear =
-            svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageNonlinearTelemetry{
+            FE::timestepping::AcceptedNonlinearSolveTelemetry{
                 .converged = true,
                 .iterations = 2,
                 .outer_iterations = 1,
@@ -12928,7 +12928,7 @@ struct DistributedTwoFluidStage {
                 .reason = "converged",
             },
         .linear =
-            svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageLinearTelemetry{
+            FE::timestepping::AcceptedLinearSolveTelemetry{
                 .converged = true,
                 .iterations = 11,
                 .initial_residual_norm = FE::Real{1.0},

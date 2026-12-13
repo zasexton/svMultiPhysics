@@ -2736,7 +2736,8 @@ using svmp::Physics::formulations::navier_stokes::free_surface::recordAcceptedFu
 // requests follows ConservativePhaseRequestViews below.
 using svmp::Physics::formulations::navier_stokes::two_fluid::evaluateCurrentTwoFluidStageDiagnostics;
 using svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidMomentumReconciliationBatch;
-using svmp::Physics::formulations::navier_stokes::two_fluid::makeTwoFluidAcceptedStageSolveTelemetry;
+// The telemetry of an accepted solve is FE/TimeStepping/NewtonSolver.h's.
+using svmp::FE::timestepping::acceptedSolveTelemetry;
 
 // The algebraic state revision is in
 // FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h; the field

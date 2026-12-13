@@ -12,9 +12,8 @@
 /**
  * @file
  * @brief Accepted-stage diagnostics of the incompressible two-fluid
- *        interface: phase diagnostics at the current stage, the momentum
- *        reconciliation of conservative-phase maintenance and the
- *        accepted-stage solve telemetry.
+ *        interface: phase diagnostics at the current stage and the momentum
+ *        reconciliation of conservative-phase maintenance.
  */
 
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidRecordTypes.h"
@@ -23,7 +22,6 @@
 #include "FE/LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/FESystemHandle.h"
-#include "FE/TimeStepping/NewtonSolver.h"
 #include "Mesh/Core/MeshComm.h"
 
 #include <cstdint>
@@ -56,10 +54,6 @@ buildCurrentTwoFluidMomentumReconciliations(
     std::uint64_t corrected_algebraic_revision,
     svmp::FE::Real effective_dt,
     const svmp::MeshComm& comm);
-
-TwoFluidAcceptedStageSolveTelemetry
-makeTwoFluidAcceptedStageSolveTelemetry(
-    const svmp::FE::timestepping::NewtonReport& report);
 
 } // namespace svmp::Physics::formulations::navier_stokes::two_fluid
 

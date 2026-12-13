@@ -11,8 +11,9 @@
 /**
  * @file TwoFluidRecordTypes.h
  * @brief Data types of the two-fluid accepted-stage diagnostic records:
- *        declarations, stage states, solve telemetry, aggregation evidence,
- *        numerics and history records.
+ *        declarations, stage states, aggregation evidence, numerics (with
+ *        the solve telemetry of FE/TimeStepping/NewtonSolver.h) and history
+ *        records.
  *
  * The two-fluid formulation owns these coefficients and acceptance records.
  */
@@ -23,6 +24,7 @@
 #include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidDiagnostics.h"
 #include "FE/Systems/OperatorRegistry.h"
 #include "FE/Systems/OperatorStageMetadata.h"
+#include "FE/TimeStepping/NewtonSolver.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -63,73 +65,6 @@ struct AcceptedTwoFluidStageDiagnosticState {
     FE::interfaces::LevelSetGeometryRevision geometry_revision{};
     FE::interfaces::LevelSetGeometryLocalMeshRevision local_mesh_revision{};
     IncompressibleTwoFluidDiagnosticState diagnostics{};
-};
-
-/** Communicator-canonical nonlinear evidence for one accepted coupled solve. */
-struct TwoFluidAcceptedStageNonlinearTelemetry {
-    bool converged{false};
-    int iterations{0};
-    int outer_iterations{0};
-    int inner_iterations_total{0};
-    FE::Real outer_state_change_norm{0.0};
-    bool outer_dynamic_relaxation_enabled{false};
-    int outer_dynamic_relaxation_updates{0};
-    int outer_dynamic_relaxation_safeguards{0};
-    int outer_dynamic_relaxation_resets{0};
-    FE::Real outer_dynamic_relaxation_factor{1.0};
-    FE::Real outer_relaxed_state_change_norm{0.0};
-    std::optional<FE::Real> outer_raw_contraction_ratio{};
-    FE::Real initial_residual_norm{0.0};
-    FE::Real final_residual_norm{0.0};
-    FE::Real initial_field_residual_norm{0.0};
-    FE::Real final_field_residual_norm{0.0};
-    FE::Real initial_auxiliary_residual_norm{0.0};
-    FE::Real final_auxiliary_residual_norm{0.0};
-    bool component_residual_convergence{false};
-    std::string reason{};
-
-    [[nodiscard]] friend bool operator==(
-        const TwoFluidAcceptedStageNonlinearTelemetry&,
-        const TwoFluidAcceptedStageNonlinearTelemetry&) = default;
-};
-
-/** Timing-free linear evidence for one accepted coupled solve. */
-struct TwoFluidAcceptedStageLinearTelemetry {
-    bool attempted{true};
-    bool converged{false};
-    bool numerical_breakdown{false};
-    int iterations{0};
-    FE::Real initial_residual_norm{0.0};
-    FE::Real final_residual_norm{0.0};
-    FE::Real relative_residual{0.0};
-    std::uint64_t collective_calls{0u};
-    std::uint64_t collective_words{0u};
-    int blockschur_outer_iterations{0};
-    std::uint64_t blockschur_collective_calls_max_per_outer{0u};
-    int blockschur_momentum_solve_calls{0};
-    int blockschur_momentum_iterations{0};
-    int blockschur_momentum_restart_cycles{0};
-    std::uint64_t blockschur_momentum_collective_calls{0u};
-    std::uint64_t blockschur_momentum_collective_words{0u};
-    int blockschur_schur_solve_calls{0};
-    int blockschur_schur_iterations{0};
-    int blockschur_true_residual_retries{0};
-    std::uint64_t blockschur_schur_collective_calls{0u};
-    std::uint64_t blockschur_schur_collective_words{0u};
-    std::string reason{};
-
-    [[nodiscard]] friend bool operator==(
-        const TwoFluidAcceptedStageLinearTelemetry&,
-        const TwoFluidAcceptedStageLinearTelemetry&) = default;
-};
-
-struct TwoFluidAcceptedStageSolveTelemetry {
-    TwoFluidAcceptedStageNonlinearTelemetry nonlinear{};
-    TwoFluidAcceptedStageLinearTelemetry linear{};
-
-    [[nodiscard]] friend bool operator==(
-        const TwoFluidAcceptedStageSolveTelemetry&,
-        const TwoFluidAcceptedStageSolveTelemetry&) = default;
 };
 
 /** Exact rank-invariant subset of an aggregation publication identity. */
@@ -265,7 +200,7 @@ struct TwoFluidAcceptedStagePhaseNumerics {
 };
 
 struct TwoFluidAcceptedStageNumerics {
-    TwoFluidAcceptedStageSolveTelemetry solve{};
+    FE::timestepping::AcceptedSolveTelemetry solve{};
     TwoFluidAcceptedStagePhaseNumerics negative_phase{};
     TwoFluidAcceptedStagePhaseNumerics positive_phase{};
 

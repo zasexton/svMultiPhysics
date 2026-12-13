@@ -208,7 +208,7 @@ void TwoFluidStageParticipant::bindCandidateNumerics(
           "[svMultiPhysics::Application] Two-fluid candidate reached its final gate without solved operator-stage aggregation evidence.");
     }
     twoFluidStageRecords(*sim.fe_system).bindPendingTwoFluidAcceptedStageNumerics(
-        makeTwoFluidAcceptedStageSolveTelemetry(newton_report),
+        svmp::FE::timestepping::acceptedSolveTelemetry(newton_report),
         pending_two_fluid_operator_stage_aggregation_reports);
     pending_two_fluid_operator_stage_aggregation_reports.clear();
     pending_two_fluid_operator_stage_aggregation_captured = false;

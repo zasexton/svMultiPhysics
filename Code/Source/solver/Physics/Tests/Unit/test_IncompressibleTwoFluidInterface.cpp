@@ -2899,11 +2899,11 @@ makeTwoFluidAcceptedStageAggregationReports(
   };
 }
 
-svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageSolveTelemetry
-makeTwoFluidAcceptedStageSolveTelemetry() {
-  return svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageSolveTelemetry{
+FE::timestepping::AcceptedSolveTelemetry
+convergedSolveTelemetry() {
+  return FE::timestepping::AcceptedSolveTelemetry{
       .nonlinear =
-          svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageNonlinearTelemetry{
+          FE::timestepping::AcceptedNonlinearSolveTelemetry{
               .converged = true,
               .iterations = 3,
               .outer_iterations = 1,
@@ -2913,7 +2913,7 @@ makeTwoFluidAcceptedStageSolveTelemetry() {
               .reason = "converged",
           },
       .linear =
-          svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageLinearTelemetry{
+          FE::timestepping::AcceptedLinearSolveTelemetry{
               .converged = true,
               .numerical_breakdown = false,
               .iterations = 17,
@@ -2921,8 +2921,8 @@ makeTwoFluidAcceptedStageSolveTelemetry() {
               .final_residual_norm = FE::Real{2.0e-10},
               .relative_residual = FE::Real{2.0e-10},
               .blockschur_outer_iterations = 6,
-              .blockschur_momentum_solve_calls = 6,
-              .blockschur_momentum_iterations = 12,
+              .blockschur_primary_solve_calls = 6,
+              .blockschur_primary_iterations = 12,
               .blockschur_schur_solve_calls = 6,
               .blockschur_schur_iterations = 9,
               .reason = "relative residual target reached",
@@ -2937,7 +2937,7 @@ void bindAcceptedTwoFluidStageNumerics(
   const auto reports =
       makeTwoFluidAcceptedStageAggregationReports(declaration, state);
   svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(system).bindPendingTwoFluidAcceptedStageNumerics(
-      makeTwoFluidAcceptedStageSolveTelemetry(), reports);
+      convergedSolveTelemetry(), reports);
 }
 
 TEST(IncompressibleTwoFluidModule,
@@ -2967,7 +2967,7 @@ TEST(IncompressibleTwoFluidModule,
                    .front()
                    .numerics.has_value());
 
-  const auto solve = makeTwoFluidAcceptedStageSolveTelemetry();
+  const auto solve = convergedSolveTelemetry();
   auto reports = makeTwoFluidAcceptedStageAggregationReports(
       declarations.front(), state);
   auto mismatched = reports;
@@ -3043,7 +3043,7 @@ TEST(IncompressibleTwoFluidModule,
   ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).stageTwoFluidAcceptedStageDiagnostics(
       makeTwoFluidStageMetadata(), states));
 
-  const auto solve = makeTwoFluidAcceptedStageSolveTelemetry();
+  const auto solve = convergedSolveTelemetry();
   const auto reports = makeTwoFluidAcceptedStageAggregationReports(
       declarations.front(), state);
   const std::array missing{reports[0], reports[1], reports[2]};
@@ -3161,7 +3161,7 @@ TEST(IncompressibleTwoFluidModule,
   reports.push_back(std::move(unexpected));
 
   EXPECT_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
-                   makeTwoFluidAcceptedStageSolveTelemetry(), reports),
+                   convergedSolveTelemetry(), reports),
                FE::InvalidArgumentException);
   EXPECT_FALSE(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics()
                    .front()
@@ -3185,15 +3185,15 @@ TEST(IncompressibleTwoFluidModule,
 
   const auto reports = makeTwoFluidAcceptedStageAggregationReports(
       declarations.front(), state);
-  const svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageSolveTelemetry solve{
+  const FE::timestepping::AcceptedSolveTelemetry solve{
       .nonlinear =
-          svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageNonlinearTelemetry{
+          FE::timestepping::AcceptedNonlinearSolveTelemetry{
               .converged = true,
               .outer_iterations = 1,
               .reason = "entry state satisfies nonlinear tolerances",
           },
       .linear =
-          svmp::Physics::formulations::navier_stokes::two_fluid::TwoFluidAcceptedStageLinearTelemetry{
+          FE::timestepping::AcceptedLinearSolveTelemetry{
               .attempted = false,
               .converged = true,
               .reason =
@@ -3246,7 +3246,7 @@ TEST(IncompressibleTwoFluidModule,
   }
 
   ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).bindPendingTwoFluidAcceptedStageNumerics(
-      makeTwoFluidAcceptedStageSolveTelemetry(), reports));
+      convergedSolveTelemetry(), reports));
   const auto pending =
       svmp::Physics::formulations::navier_stokes::two_fluid::twoFluidStageRecords(fixture.system).pendingTwoFluidAcceptedStageDiagnostics();
   ASSERT_TRUE(pending.front().numerics.has_value());
@@ -3431,8 +3431,8 @@ struct InterfaceRecordRun {
              const std::optional<
                  tf::IncompressibleTwoFluidMomentumReconciliation>&
                  reconciliation = std::nullopt,
-             const tf::TwoFluidAcceptedStageSolveTelemetry& solve =
-                 makeTwoFluidAcceptedStageSolveTelemetry()) {
+             const FE::timestepping::AcceptedSolveTelemetry& solve =
+                 convergedSolveTelemetry()) {
     const std::array states{state};
     records().stageTwoFluidAcceptedStageDiagnostics(metadata, states);
     if (reconciliation.has_value()) {
@@ -3869,7 +3869,7 @@ TEST(IncompressibleTwoFluidModule,
           corrected.diagnostics, /*corrected_algebraic_revision=*/43u,
           FE::Real{0.375});
 
-  auto solve = makeTwoFluidAcceptedStageSolveTelemetry();
+  auto solve = convergedSolveTelemetry();
   solve.nonlinear.iterations = 13;
   solve.nonlinear.initial_residual_norm = FE::Real{2.5};
   solve.nonlinear.final_residual_norm = FE::Real{3.0e-9};
@@ -3976,7 +3976,7 @@ TEST(IncompressibleTwoFluidModule,
     bool agrees;
     std::function<void(FE::systems::OperatorStageMeasurementMetadata&,
                        tf::AcceptedTwoFluidStageDiagnosticState&,
-                       tf::TwoFluidAcceptedStageSolveTelemetry&,
+                       FE::timestepping::AcceptedSolveTelemetry&,
                        std::uint64_t&)>
         edit;
     std::function<void(std::array<
@@ -4046,7 +4046,7 @@ TEST(IncompressibleTwoFluidModule,
 
     auto metadata = makeTwoFluidStageMetadata();
     auto state = accepted_state;
-    auto solve = makeTwoFluidAcceptedStageSolveTelemetry();
+    auto solve = convergedSolveTelemetry();
     std::uint64_t corrected = 43u;
     row.edit(metadata, state, solve, corrected);
     auto reports = makeTwoFluidAcceptedStageAggregationReports(

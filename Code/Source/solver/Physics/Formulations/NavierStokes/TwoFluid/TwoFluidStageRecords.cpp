@@ -16,6 +16,7 @@
 #include "FE/Core/Logger.h"
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/Systems/OperatorStageMetadata.h"
+#include "FE/TimeStepping/NewtonSolver.h"
 
 #include <algorithm>
 #include <array>
@@ -405,87 +406,6 @@ void appendTwoFluidAcceptedStageAggregation(
         appendTwoFluidAcceptedStageAggregationTransition);
 }
 
-void appendTwoFluidAcceptedStageSolveTelemetry(
-    CanonicalWords& tokens,
-    const TwoFluidAcceptedStageSolveTelemetry& solve)
-{
-    const auto& nonlinear = solve.nonlinear;
-    appendCanonicalWord(tokens, nonlinear.converged ? 1u : 0u);
-    appendCanonicalZeroExtended(tokens, nonlinear.iterations);
-    appendCanonicalZeroExtended(tokens, nonlinear.outer_iterations);
-    appendCanonicalZeroExtended(tokens, nonlinear.inner_iterations_total);
-    appendCanonicalReal(
-        tokens, nonlinear.outer_state_change_norm);
-    appendCanonicalWord(
-        tokens, nonlinear.outer_dynamic_relaxation_enabled ? 1u : 0u);
-    appendCanonicalZeroExtended(
-        tokens, nonlinear.outer_dynamic_relaxation_updates);
-    appendCanonicalZeroExtended(
-        tokens, nonlinear.outer_dynamic_relaxation_safeguards);
-    appendCanonicalZeroExtended(
-        tokens, nonlinear.outer_dynamic_relaxation_resets);
-    appendCanonicalReal(
-        tokens,
-        nonlinear.outer_dynamic_relaxation_factor);
-    appendCanonicalReal(
-        tokens,
-        nonlinear.outer_relaxed_state_change_norm);
-    appendCanonicalOptional(
-        tokens, nonlinear.outer_raw_contraction_ratio, appendCanonicalReal);
-    const std::array<Real, 6> nonlinear_residuals{
-        nonlinear.initial_residual_norm,
-        nonlinear.final_residual_norm,
-        nonlinear.initial_field_residual_norm,
-        nonlinear.final_field_residual_norm,
-        nonlinear.initial_auxiliary_residual_norm,
-        nonlinear.final_auxiliary_residual_norm};
-    for (const auto value : nonlinear_residuals) {
-        appendCanonicalReal(
-            tokens, value);
-    }
-    appendCanonicalWord(
-        tokens, nonlinear.component_residual_convergence ? 1u : 0u);
-    appendCanonicalString(tokens, nonlinear.reason);
-
-    const auto& linear = solve.linear;
-    appendCanonicalWord(tokens, linear.attempted ? 1u : 0u);
-    appendCanonicalWord(tokens, linear.converged ? 1u : 0u);
-    appendCanonicalWord(tokens, linear.numerical_breakdown ? 1u : 0u);
-    appendCanonicalZeroExtended(tokens, linear.iterations);
-    for (const auto value : {linear.initial_residual_norm,
-                             linear.final_residual_norm,
-                             linear.relative_residual}) {
-        appendCanonicalReal(
-            tokens, value);
-    }
-    appendCanonicalWord(tokens, linear.collective_calls);
-    appendCanonicalWord(tokens, linear.collective_words);
-    appendCanonicalZeroExtended(tokens, linear.blockschur_outer_iterations);
-    appendCanonicalWord(
-        tokens, linear.blockschur_collective_calls_max_per_outer);
-    appendCanonicalZeroExtended(
-        tokens, linear.blockschur_momentum_solve_calls);
-    appendCanonicalZeroExtended(
-        tokens, linear.blockschur_momentum_iterations);
-    appendCanonicalZeroExtended(
-        tokens, linear.blockschur_momentum_restart_cycles);
-    appendCanonicalWord(
-        tokens, linear.blockschur_momentum_collective_calls);
-    appendCanonicalWord(
-        tokens, linear.blockschur_momentum_collective_words);
-    appendCanonicalZeroExtended(
-        tokens, linear.blockschur_schur_solve_calls);
-    appendCanonicalZeroExtended(
-        tokens, linear.blockschur_schur_iterations);
-    appendCanonicalZeroExtended(
-        tokens, linear.blockschur_true_residual_retries);
-    appendCanonicalWord(
-        tokens, linear.blockschur_schur_collective_calls);
-    appendCanonicalWord(
-        tokens, linear.blockschur_schur_collective_words);
-    appendCanonicalString(tokens, linear.reason);
-}
-
 void appendTwoFluidAcceptedStagePhaseNumerics(
     CanonicalWords& tokens,
     const TwoFluidAcceptedStagePhaseNumerics& phase)
@@ -515,7 +435,7 @@ void appendTwoFluidAcceptedStageNumerics(
     CanonicalWords& tokens,
     const TwoFluidAcceptedStageNumerics& numerics)
 {
-    appendTwoFluidAcceptedStageSolveTelemetry(tokens, numerics.solve);
+    timestepping::appendAcceptedSolveTelemetryTokens(tokens, numerics.solve);
     appendTwoFluidAcceptedStagePhaseNumerics(
         tokens, numerics.negative_phase);
     appendTwoFluidAcceptedStagePhaseNumerics(
@@ -539,12 +459,6 @@ void appendTwoFluidAcceptedStageRecord(
         appendTwoFluidMomentumReconciliation);
     appendCanonicalOptional(
         tokens, record.numerics, appendTwoFluidAcceptedStageNumerics);
-}
-
-[[nodiscard]] bool twoFluidTelemetryStringPresent(
-    const std::string& value) noexcept
-{
-    return value.find_first_not_of(" \t\r\n") != std::string::npos;
 }
 
 [[nodiscard]] bool twoFluidTelemetryFiniteNonnegative(Real value) noexcept
@@ -786,94 +700,14 @@ compactTwoFluidAcceptedStageAggregation(
     return compact;
 }
 
-void validateTwoFluidAcceptedStageSolveTelemetry(
-    const TwoFluidAcceptedStageSolveTelemetry& solve)
-{
-    const auto& nonlinear = solve.nonlinear;
-    const std::array<int, 6> nonlinear_counts{
-        nonlinear.iterations,
-        nonlinear.outer_iterations,
-        nonlinear.inner_iterations_total,
-        nonlinear.outer_dynamic_relaxation_updates,
-        nonlinear.outer_dynamic_relaxation_safeguards,
-        nonlinear.outer_dynamic_relaxation_resets};
-    const std::array<Real, 10> nonlinear_scalars{
-        nonlinear.outer_state_change_norm,
-        nonlinear.outer_dynamic_relaxation_factor,
-        nonlinear.outer_relaxed_state_change_norm,
-        nonlinear.initial_residual_norm,
-        nonlinear.final_residual_norm,
-        nonlinear.initial_field_residual_norm,
-        nonlinear.final_field_residual_norm,
-        nonlinear.initial_auxiliary_residual_norm,
-        nonlinear.final_auxiliary_residual_norm,
-        nonlinear.outer_raw_contraction_ratio.value_or(Real{0.0})};
-    FE_THROW_IF(
-        !nonlinear.converged ||
-            std::any_of(
-                nonlinear_counts.begin(), nonlinear_counts.end(),
-                [](int value) { return value < 0; }) ||
-            std::any_of(
-                nonlinear_scalars.begin(),
-                nonlinear_scalars.end(),
-                [](Real value) {
-                    return !twoFluidTelemetryFiniteNonnegative(value);
-                }) ||
-            !twoFluidTelemetryStringPresent(nonlinear.reason),
-        InvalidArgumentException,
-        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: nonlinear solve evidence is invalid or unconverged");
-
-    const auto& linear = solve.linear;
-    const std::array<int, 8> linear_counts{
-        linear.iterations,
-        linear.blockschur_outer_iterations,
-        linear.blockschur_momentum_solve_calls,
-        linear.blockschur_momentum_iterations,
-        linear.blockschur_momentum_restart_cycles,
-        linear.blockschur_schur_solve_calls,
-        linear.blockschur_schur_iterations,
-        linear.blockschur_true_residual_retries};
-    const std::array<std::uint64_t, 7> linear_collective_counts{
-        linear.collective_calls,
-        linear.collective_words,
-        linear.blockschur_collective_calls_max_per_outer,
-        linear.blockschur_momentum_collective_calls,
-        linear.blockschur_momentum_collective_words,
-        linear.blockschur_schur_collective_calls,
-        linear.blockschur_schur_collective_words};
-    const std::array<Real, 3> linear_scalars{
-        linear.initial_residual_norm,
-        linear.final_residual_norm,
-        linear.relative_residual};
-    const bool valid_unattempted_exact_entry =
-        nonlinear.iterations == 0 &&
-        nonlinear.inner_iterations_total == 0 &&
-        std::all_of(
-            linear_counts.begin(), linear_counts.end(),
-            [](int value) { return value == 0; }) &&
-        std::all_of(
-            linear_collective_counts.begin(),
-            linear_collective_counts.end(),
-            [](std::uint64_t value) { return value == 0u; }) &&
-        std::all_of(
-            linear_scalars.begin(), linear_scalars.end(),
-            [](Real value) { return value == Real{0.0}; });
-    FE_THROW_IF(
-        !linear.converged ||
-            linear.numerical_breakdown ||
-            std::any_of(
-                linear_counts.begin(), linear_counts.end(),
-                [](int value) { return value < 0; }) ||
-            std::any_of(
-                linear_scalars.begin(), linear_scalars.end(),
-                [](Real value) {
-                    return !twoFluidTelemetryFiniteNonnegative(value);
-                }) ||
-            !twoFluidTelemetryStringPresent(linear.reason) ||
-            (!linear.attempted && !valid_unattempted_exact_entry),
-        InvalidArgumentException,
-        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: linear solve evidence is invalid, unjustifiably unattempted, unconverged, or numerically broken down");
-}
+/// The refusal texts of the solve telemetry of a numerical-evidence binding,
+/// which the commit checks again with the same texts.
+constexpr timestepping::AcceptedSolveTelemetryTexts kSolveTelemetryTexts{
+    .nonlinear_invalid =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: nonlinear solve evidence is invalid or unconverged",
+    .linear_invalid =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: linear solve evidence is invalid, unjustifiably unattempted, unconverged, or numerically broken down",
+};
 
 /// The agreed word preflight of a stage.
 constexpr AgreedRecordWordsTexts kStageWordsTexts{
@@ -1005,8 +839,8 @@ struct TwoFluidDiagnosticGroupFamily {
                 "FESystem::commitPendingTwoFluidAcceptedStageDiagnostics: momentum reconciliation does not certify the pending raw stage");
         }
         if (pending.numerics.has_value()) {
-            validateTwoFluidAcceptedStageSolveTelemetry(
-                pending.numerics->solve);
+            timestepping::validateAcceptedSolveTelemetry(
+                pending.numerics->solve, kSolveTelemetryTexts);
             const auto phase_matches = [&](const auto& phase,
                                            auto side) {
                 return phase.side == side &&
@@ -1776,7 +1610,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidMomentumReconciliations(
 }
 
 void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
-    TwoFluidAcceptedStageSolveTelemetry solve,
+    FE::timestepping::AcceptedSolveTelemetry solve,
     std::span<const constraints::SmallCutAggregationRefreshReport>
         aggregation_reports)
 {
@@ -1800,7 +1634,7 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
                 required_count == 0u,
             InvalidArgumentException,
             "FESystem::bindPendingTwoFluidAcceptedStageNumerics: pending group or required numerical-evidence coverage is invalid");
-        validateTwoFluidAcceptedStageSolveTelemetry(solve);
+        timestepping::validateAcceptedSolveTelemetry(solve, kSolveTelemetryTexts);
         staged.reserve(required_count);
 
         for (std::size_t record_index = 0u;
