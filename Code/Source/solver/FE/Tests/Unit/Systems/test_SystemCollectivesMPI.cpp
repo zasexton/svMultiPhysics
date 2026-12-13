@@ -1028,22 +1028,30 @@ std::vector<svmp::FE::Real> fixedState(std::size_t size)
 }
 
 // One tetrahedron with a three-component field (12 DOFs) and a scalar field
-// (4 DOFs), set up on every rank alone, so both slices are the same on every
-// rank count.
+// (4 DOFs), or one quadrilateral with a two-component field (8 DOFs) and a
+// scalar field (4 DOFs), set up on every rank alone, so both slices are the
+// same on every rank count.
 struct TwoFieldSystem {
     std::unique_ptr<systems::FESystem> system;
     svmp::FE::FieldId vector_field{};
     svmp::FE::FieldId scalar_field{};
 };
 
-TwoFieldSystem twoFieldSystem()
+TwoFieldSystem twoFieldSystem(svmp::FE::ElementType type = svmp::FE::ElementType::Tetra4)
 {
-    auto mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
-    auto scalar = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Tetra4, 1);
-    auto vector = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar, 3);
+    const bool quadrilateral = type == svmp::FE::ElementType::Quad4;
+    std::shared_ptr<const svmp::FE::assembly::IMeshAccess> mesh;
+    if (quadrilateral) {
+        mesh = std::make_shared<svmp::FE::testing::quad_cut::SingleQuadBoundaryMesh>();
+    } else {
+        mesh = std::make_shared<svmp::FE::forms::test::SingleTetraMeshAccess>();
+    }
+    const int components = quadrilateral ? 2 : 3;
+    auto scalar = std::make_shared<svmp::FE::spaces::H1Space>(type, 1);
+    auto vector = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar, components);
     TwoFieldSystem out;
     out.system = std::make_unique<systems::FESystem>(mesh);
-    out.vector_field = out.system->addField({.name = "a", .space = vector, .components = 3});
+    out.vector_field = out.system->addField({.name = "a", .space = vector, .components = components});
     out.scalar_field = out.system->addField({.name = "b", .space = scalar});
     out.system->setup();
     return out;
@@ -1230,4 +1238,201 @@ TEST(SystemCollectivesMPI, FeOrderedCaptureReplicatesAPartitionedStateBitForBit)
                                          "failed local preparation for collective phase "
                                          "'collective_fe_vector_capture_prepare_before_owned_reads'."));
     }
+}
+
+namespace {
+
+// Distinct texts for every refusal and phase of the slice services.
+constexpr systems::FieldSliceTexts kSliceTexts{
+    .state_layout = "state layout",
+    .no_fields = "no fields",
+    .invalid_field = "invalid field",
+    .slice_outside_state = "slice outside state",
+    .slices_overlap = "slices overlap",
+    .layout_phase = "slice_layout_phase",
+    .layout_differs = "layout differs",
+    .layout_digest_differs = "layout digest differs",
+    .unordered_rows = "unordered rows",
+    .no_read_view = "no read view",
+    .read_preparation_phase = "slice_read_preparation_phase",
+    .read_phase = "slice_read_phase",
+    .row_outside_chunk = "row outside chunk",
+    .capture_requires_mpi = "capture requires MPI",
+    .one_owner = "one owner",
+    .non_finite = "non-finite",
+    .state_size_differs = "state size differs",
+    .stale_coverage = "stale coverage",
+    .stale_layout = "stale layout",
+    .metadata_differs = "metadata differs",
+    .values_differ = "values differ",
+    .consensus_requires_mpi = "consensus requires MPI",
+    .digest_differs = "digest differs",
+};
+
+// The level a parameter integrator issues for attempt 1 of step 3 from 0.2
+// to 0.3, and the endpoint level of the same attempt.
+svmp::FE::systems::OperatorStageMeasurementMetadata fixedParameterLevel()
+{
+    return svmp::FE::timestepping::test::issuedParameterLevel(
+        0.5, {.step = 3u, .attempt = 1u, .start = 0.2, .end = 0.2 + 0.1, .dt = 0.1});
+}
+
+svmp::FE::systems::OperatorStageMeasurementMetadata fixedEndpointLevel()
+{
+    return svmp::FE::timestepping::test::issuedEndpointLevel(
+        svmp::FE::timestepping::SchemeKind::BackwardEuler,
+        {.step = 3u, .attempt = 1u, .start = 0.2, .end = 0.2 + 0.1, .dt = 0.1});
+}
+
+// A 16-row snapshot of fixedState: field 0 on rows [0, 12), field 1 on
+// rows [12, 16).
+systems::FieldSliceSnapshot fixedSnapshot()
+{
+    const auto state = fixedState(16u);
+    return systems::FieldSliceSnapshot{
+        .full_state_size = 16,
+        .slices = {{.field = 0, .offset = 0, .count = 12,
+                    .values = std::vector<svmp::FE::Real>(state.begin(), state.begin() + 12)},
+                   {.field = 1, .offset = 12, .count = 4,
+                    .values = std::vector<svmp::FE::Real>(state.begin() + 12, state.end())}},
+    };
+}
+
+using svmp::FE::timestepping::test::thrownText;
+
+} // namespace
+
+// The slices of a distributed two-field state, captured on every rank: the
+// field list sorted and made unique, each slice the field's rows bit for bit
+// (-0 included), on a tetrahedron and on a quadrilateral.  The overlay writes
+// exactly the captured rows into a state and keeps the bits of every other row.
+TEST(SystemCollectivesMPI, FieldSlicesOfAPartitionedStateAreCapturedAndOverlaidBitForBit)
+{
+    const auto comm = world();
+    for (const auto type : {svmp::FE::ElementType::Tetra4, svmp::FE::ElementType::Quad4}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        const auto two = twoFieldSystem(type);
+        const auto& system = *two.system;
+        const auto n = static_cast<std::size_t>(system.dofHandler().getNumDofs());
+        ASSERT_EQ(n, type == svmp::FE::ElementType::Quad4 ? 12u : 16u);
+        const auto state = fixedState(n);
+        auto vector = partitionedState(state);
+        const std::vector<svmp::FE::FieldId> fields{two.scalar_field, two.vector_field, two.scalar_field};
+        const auto snapshot = systems::captureFieldSlicesCollectively(system, fields, *vector, comm, kSliceTexts);
+        EXPECT_EQ(snapshot.full_state_size, static_cast<svmp::FE::GlobalIndex>(n));
+        ASSERT_EQ(snapshot.slices.size(), 2u);
+        EXPECT_LT(snapshot.slices[0].field, snapshot.slices[1].field);
+        for (const auto& slice : snapshot.slices) {
+            EXPECT_EQ(slice.offset, system.fieldDofOffset(slice.field));
+            EXPECT_EQ(slice.count, system.fieldDofHandler(slice.field).getNumDofs());
+            const auto first = state.begin() + static_cast<std::ptrdiff_t>(slice.offset);
+            EXPECT_EQ(bits(slice.values),
+                      bits(std::vector<svmp::FE::Real>(first, first + static_cast<std::ptrdiff_t>(slice.count))));
+        }
+        EXPECT_NO_THROW(systems::requireFieldSliceSnapshotConsensus(fixedParameterLevel(), snapshot, comm,
+                                                                    kSliceTexts));
+
+        const std::vector<svmp::FE::FieldId> scalar_only{two.scalar_field};
+        const auto scalar = systems::captureFieldSlicesCollectively(system, scalar_only, *vector, comm, kSliceTexts);
+        std::vector<svmp::FE::Real> target(n, svmp::FE::Real{7.0});
+        systems::overlayFieldSlices(system, scalar_only, scalar, target, kSliceTexts);
+        const auto offset = static_cast<std::size_t>(system.fieldDofOffset(two.scalar_field));
+        for (std::size_t i = 0; i < n; ++i) {
+            const bool overlaid = i >= offset && i < offset + 4u;
+            EXPECT_EQ(bits(target[i]), bits(overlaid ? state[i] : svmp::FE::Real{7.0})) << i;
+        }
+        EXPECT_EQ(thrownText([&] { systems::overlayFieldSlices(system, fields, scalar, target, kSliceTexts); }),
+                  "stale coverage");
+        EXPECT_EQ(thrownText([&] {
+                      (void)systems::captureFieldSlicesCollectively(system, std::vector<svmp::FE::FieldId>{}, *vector,
+                                                                    comm, kSliceTexts);
+                  }),
+                  "no fields");
+    }
+}
+
+// A rank whose field list differs makes every rank refuse the layout with the
+// caller's text, before any value is read.
+TEST(SystemCollectivesMPI, FieldSliceLayoutThatDiffersAcrossRanksIsRefusedOnEveryRank)
+{
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    const auto two = twoFieldSystem();
+    const auto& system = *two.system;
+    auto vector = partitionedState(fixedState(16u));
+    std::vector<svmp::FE::FieldId> fields{two.vector_field};
+    if (worldRank() == worldSize() - 1) {
+        fields.push_back(two.scalar_field);
+    }
+    EXPECT_EQ(thrownText([&] {
+                  (void)systems::captureFieldSlicesCollectively(system, fields, *vector, world(), kSliceTexts);
+              }),
+              "layout differs");
+}
+
+// The consensus of a slice snapshot runs its three stages in order, each with
+// its own text on every rank: a level word or a slice word that differs on one
+// rank fails the metadata, a value in the second chunk of a long slice fails
+// the values; -0 and +0 differ.  Identical snapshots pass on every rank count.
+TEST(SystemCollectivesMPI, FieldSliceConsensusNamesTheStageThatDiffers)
+{
+    const auto comm = world();
+    const auto level = fixedParameterLevel();
+    EXPECT_NO_THROW(systems::requireFieldSliceSnapshotConsensus(level, fixedSnapshot(), comm, kSliceTexts));
+    const auto chunk = systems::kWordChunkCapacity;
+    systems::FieldSliceSnapshot long_slice{
+        .full_state_size = static_cast<svmp::FE::GlobalIndex>(chunk + 10u),
+        .slices = {{.field = 0, .offset = 0, .count = static_cast<svmp::FE::GlobalIndex>(chunk + 10u),
+                    .values = fixedState(chunk + 10u)}},
+    };
+    EXPECT_NO_THROW(systems::requireFieldSliceSnapshotConsensus(level, long_slice, comm, kSliceTexts));
+    if (worldSize() < 2) {
+        GTEST_SKIP() << "needs at least two ranks";
+    }
+    const bool differs = worldRank() == worldSize() - 1;
+    const auto consensus = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& at,
+                               const systems::FieldSliceSnapshot& snapshot) {
+        return thrownText([&] { systems::requireFieldSliceSnapshotConsensus(at, snapshot, comm, kSliceTexts); });
+    };
+    auto moved_level = level;
+    if (differs) {
+        moved_level.state_time += 1.0e-3;
+    }
+    EXPECT_EQ(consensus(moved_level, fixedSnapshot()), "metadata differs");
+    auto moved_slice = fixedSnapshot();
+    if (differs) {
+        moved_slice.slices[1].offset += 1;
+    }
+    EXPECT_EQ(consensus(level, moved_slice), "metadata differs");
+    auto moved_value = long_slice;
+    if (differs) {
+        moved_value.slices[0].values[chunk + 3u] += 1.0;
+    }
+    EXPECT_EQ(consensus(level, moved_value), "values differ");
+    auto signed_zero = fixedSnapshot();
+    ASSERT_EQ(bits(signed_zero.slices[0].values[6]), 0x8000000000000000ull);
+    if (differs) {
+        signed_zero.slices[0].values[6] = 0.0;
+    }
+    EXPECT_EQ(consensus(level, signed_zero), "values differ");
+}
+
+// The revision of a fixed slice snapshot at a parameter level and at an
+// endpoint level keeps the value of the formulation's operator-stage digest it
+// replaces (taken from that digest at 50e12b81e on the same snapshot), on every
+// rank count; it reads the level, the layout and every value.
+TEST(SystemCollectivesMPI, FieldSliceSnapshotRevisionKeepsItsValue)
+{
+    const auto snapshot = fixedSnapshot();
+    EXPECT_EQ(systems::fieldSliceSnapshotRevision(fixedParameterLevel(), snapshot), 0x0803edd8f2af69edull);
+    EXPECT_EQ(systems::fieldSliceSnapshotRevision(fixedEndpointLevel(), snapshot), 0x7fbac1dc0487cbbbull);
+    auto positive_zero = snapshot;
+    positive_zero.slices[0].values[6] = 0.0;
+    EXPECT_NE(systems::fieldSliceSnapshotRevision(fixedParameterLevel(), positive_zero),
+              systems::fieldSliceSnapshotRevision(fixedParameterLevel(), snapshot));
+    auto moved = snapshot;
+    moved.slices[1].offset += 1;
+    EXPECT_NE(systems::fieldSliceSnapshotRevision(fixedParameterLevel(), moved),
+              systems::fieldSliceSnapshotRevision(fixedParameterLevel(), snapshot));
 }

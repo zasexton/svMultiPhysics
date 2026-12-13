@@ -119,13 +119,15 @@ void ContactStageParticipant::onCandidateStage(
         "capture validation.");
   }
   captured->operator_stage_state =
-      captureDynamicContactOperatorStageState(
+      svmp::FE::systems::captureFieldSlicesCollectively(
           *sim.fe_system,
-          free_surface_declarations,
+          dynamicContactStageFields(free_surface_declarations),
           *observation.state_vector,
-          active_comm);
-  requireDynamicContactOperatorStageObservationConsensus(
-      *captured, active_comm);
+          active_comm,
+          kDynamicContactStageSliceTexts);
+  svmp::FE::systems::requireFieldSliceSnapshotConsensus(
+      captured->time_level, captured->operator_stage_state, active_comm,
+      kDynamicContactStageSliceTexts);
   std::exception_ptr local_storage_failure;
   try {
     pending_dynamic_contact_operator_stage_capture.emplace(

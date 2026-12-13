@@ -57,6 +57,7 @@ struct LevelSetGeometryOwnershipCollective;
 namespace systems {
 
 class FESystem;
+struct OperatorStageMeasurementMetadata;
 struct SystemStateView;
 
 /**
@@ -443,9 +444,10 @@ struct CanonicalWordsDisagreementReport {
  * @brief Replicate a distributed vector on every rank, in FE (global row) order.
  *
  * Every rank reads its backend-owned rows; the rows are combined exactly
- * (bit patterns, one owner per row, checked) in bounded chunks.  Throws on
- * every rank when sizes differ, ownership is not a partition of the rows,
- * or any rank fails to read.
+ * (bit patterns, one owner per row, checked) in chunks of 4096 rows, by the
+ * owner exchange captureFieldSlicesCollectively also uses.  Throws on every
+ * rank when sizes differ, ownership is not a partition of the rows, or any
+ * rank fails to read.
  */
 [[nodiscard]] std::vector<Real> captureFeOrderedVectorCollectively(
     backends::GenericVector& solution,
@@ -460,6 +462,136 @@ struct CanonicalWordsDisagreementReport {
 [[nodiscard]] std::vector<Real> captureFeOrderedVectorCollectively(
     const SystemStateView& state,
     const CollectiveCommunicator& comm);
+
+/// One field's values in an FE-ordered state: the rows [offset, offset + count).
+struct FieldSlice {
+    FieldId field{INVALID_FIELD_ID};
+    GlobalIndex offset{0};
+    GlobalIndex count{0};
+    std::vector<Real> values{};
+};
+
+/// The slices of a set of fields of an FE-ordered state with full_state_size
+/// rows, in increasing field order.
+struct FieldSliceSnapshot {
+    GlobalIndex full_state_size{0};
+    std::vector<FieldSlice> slices{};
+};
+
+/**
+ * @brief The texts of captureFieldSlicesCollectively, overlayFieldSlices and
+ * requireFieldSliceSnapshotConsensus: data of the caller, one per refusal or
+ * phase.
+ */
+struct FieldSliceTexts {
+    // The layout of the slices (std::invalid_argument).
+    std::string_view state_layout;         ///< the state is not the system's full FE layout
+    std::string_view no_fields;            ///< the field list is empty
+    std::string_view invalid_field;        ///< a field is INVALID_FIELD_ID
+    std::string_view slice_outside_state;  ///< a field's rows are not inside the state
+    std::string_view slices_overlap;       ///< two fields share a row
+    // The capture.
+    std::string_view layout_phase;            ///< phase of the rank-local layout
+    std::string_view layout_differs;          ///< std::runtime_error: a layout word differs across ranks
+    std::string_view layout_digest_differs;   ///< std::runtime_error: the layout digest differs after that
+    std::string_view unordered_rows;          ///< std::runtime_error: owned rows not ordered, unique, in range
+    std::string_view no_read_view;            ///< std::runtime_error: no owned-row read view
+    std::string_view read_preparation_phase;  ///< phase of the owned-row preparation
+    std::string_view read_phase;              ///< phase of each chunk's owned read
+    std::string_view row_outside_chunk;       ///< std::runtime_error: a read row escaped its chunk
+    std::string_view capture_requires_mpi;    ///< std::runtime_error: several ranks without MPI
+    std::string_view one_owner;               ///< std::runtime_error: a row without exactly one owner
+    std::string_view non_finite;              ///< std::runtime_error: a captured value is not finite
+    // The overlay (std::invalid_argument).
+    std::string_view state_size_differs;  ///< the state is not the snapshot's full size
+    std::string_view stale_coverage;      ///< the snapshot's slice count is not the field count
+    std::string_view stale_layout;        ///< a slice is not the current one or holds invalid values
+    // The consensus (std::runtime_error).
+    std::string_view metadata_differs;        ///< a level, size or slice word differs across ranks
+    std::string_view values_differ;           ///< a captured value differs across ranks
+    std::string_view consensus_requires_mpi;  ///< several ranks without MPI
+    std::string_view digest_differs;          ///< the snapshot revision differs after that
+};
+
+/**
+ * @brief The exact values of the fields @p fields of a distributed FE-ordered
+ * @p state, the same on every rank (collective).
+ *
+ * The field list is sorted and made unique; a field's slice is its rows
+ * [fieldDofOffset(field), fieldDofOffset(field) +
+ * fieldDofHandler(field).getNumDofs()).  In order:
+ * - the rank-local layout (std::invalid_argument with texts.state_layout when
+ *   the state is not the system's full layout, texts.no_fields,
+ *   texts.invalid_field, texts.slice_outside_state, texts.slices_overlap),
+ *   agreed as the phase texts.layout_phase;
+ * - the full size, the slice count and each slice's field, offset and count,
+ *   one minimum and maximum each, all taken before the comparison is acted on
+ *   (texts.layout_differs), then a digest of the same words
+ *   (texts.layout_digest_differs);
+ * - the backend-owned rows of the state and their read view
+ *   (texts.unordered_rows, texts.no_read_view), agreed as
+ *   texts.read_preparation_phase;
+ * - each slice read in chunks of 4096 rows by the owner exchange of
+ *   captureFeOrderedVectorCollectively (texts.read_phase,
+ *   texts.row_outside_chunk, texts.capture_requires_mpi, texts.one_owner),
+ *   every value required finite (texts.non_finite).
+ */
+[[nodiscard]] FieldSliceSnapshot captureFieldSlicesCollectively(
+    const FESystem& system,
+    std::span<const FieldId> fields,
+    const backends::GenericVector& state,
+    const CollectiveCommunicator& comm,
+    const FieldSliceTexts& texts);
+
+/**
+ * @brief Writes the slices of @p snapshot into the FE-ordered @p state after
+ * checking them against the current layout of @p fields (rank-local).
+ *
+ * Throws std::invalid_argument: texts.state_size_differs when @p state does
+ * not have snapshot.full_state_size entries; the layout texts of
+ * captureFieldSlicesCollectively; texts.stale_coverage when the snapshot holds
+ * another number of slices; texts.stale_layout when a slice's field, offset or
+ * count is not the current one or its values are not count finite values.
+ * Every other entry of @p state keeps its bits.
+ */
+void overlayFieldSlices(
+    const FESystem& system,
+    std::span<const FieldId> fields,
+    const FieldSliceSnapshot& snapshot,
+    std::span<Real> state,
+    const FieldSliceTexts& texts);
+
+/**
+ * @brief Rank-local revision of @p snapshot taken at @p level: the whole-word
+ * digest (kWordsShortBasis) of the level's step and attempt words, its step
+ * start, step end, state and rate times and each integrator parameter value,
+ * the full state size and the slice count, then per slice its field, offset,
+ * count, value count and values; never zero.  -0 and +0 differ.
+ */
+[[nodiscard]] std::uint64_t fieldSliceSnapshotRevision(
+    const OperatorStageMeasurementMetadata& level,
+    const FieldSliceSnapshot& snapshot) noexcept;
+
+/**
+ * @brief Every rank holds the same @p snapshot, taken at the same @p level
+ * (collective).
+ *
+ * Three stages, each throwing std::runtime_error with its text on every rank:
+ * - the metadata: the words of the level as fieldSliceSnapshotRevision reads
+ *   them, the full size and the slice count and, when the slice counts agree,
+ *   each slice's field, offset, count and value count, one minimum and maximum
+ *   each, and on every rank each slice's value count equal to its count
+ *   (texts.metadata_differs);
+ * - the values of each slice, by agreeOnWordChunks
+ *   (texts.consensus_requires_mpi, texts.values_differ);
+ * - fieldSliceSnapshotRevision (texts.digest_differs).
+ * Nothing is allocated once the first reduction runs.
+ */
+void requireFieldSliceSnapshotConsensus(
+    const OperatorStageMeasurementMetadata& level,
+    const FieldSliceSnapshot& snapshot,
+    const CollectiveCommunicator& comm,
+    const FieldSliceTexts& texts);
 
 /**
  * @brief Rank-local revision of an algebraic state: the byte-wise word digest

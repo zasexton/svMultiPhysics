@@ -9290,15 +9290,18 @@ TEST(ApplicationDriverLevelSetWorkflows,
   scatterFeOrderedSolution(
       exact_operator_stage_history.u(), exact_operator_stage_solution);
   exact_operator_stage_observation.operator_stage_state =
-      captureDynamicContactOperatorStageState(
+      svmp::FE::systems::captureFieldSlicesCollectively(
           *sim.fe_system,
-          contact_stage_declarations,
+          svmp::Physics::formulations::navier_stokes::free_surface::
+              dynamicContactStageFields(contact_stage_declarations),
           exact_operator_stage_history.u(),
-          activeFESystemCommunicator(*sim.fe_system));
+          activeFESystemCommunicator(*sim.fe_system),
+          svmp::Physics::formulations::navier_stokes::free_surface::
+              kDynamicContactStageSliceTexts);
   std::optional<std::size_t> retained_phi_entry;
   std::optional<std::size_t> retained_velocity_entry;
   for (auto& field :
-       exact_operator_stage_observation.operator_stage_state.fields) {
+       exact_operator_stage_observation.operator_stage_state.slices) {
     if (field.field == phi) {
       ASSERT_FALSE(field.values.empty());
       retained_phi_entry = static_cast<std::size_t>(field.offset);
@@ -10017,8 +10020,11 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
       .contact_wall_boundary_fingerprint =
           dynamicContactWallBoundaryFingerprint(live_mesh, declarations),
   };
-  observation.operator_stage_state = captureDynamicContactOperatorStageState(
-      *sim.fe_system, declarations, operator_stage_history.u(), comm);
+  observation.operator_stage_state = svmp::FE::systems::captureFieldSlicesCollectively(
+      *sim.fe_system,
+      svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageFields(declarations),
+      operator_stage_history.u(), comm,
+      svmp::Physics::formulations::navier_stokes::free_surface::kDynamicContactStageSliceTexts);
   const auto generalized_alpha_stage = buildAcceptedFreeSurfaceContactStageCandidate(
       sim,
       *params,
@@ -15373,7 +15379,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_EQ(captured.mesh_revision, stamp);
   EXPECT_NE(captured.contact_wall_boundary_fingerprint, 0u);
   EXPECT_EQ(captured.operator_stage_state.full_state_size, n);
-  EXPECT_EQ(captured.operator_stage_state.fields.size(), 2u);
+  EXPECT_EQ(captured.operator_stage_state.slices.size(), 2u);
   EXPECT_EQ(capture(*contact, ready),
             "logic_error: Dynamic-contact generalized-alpha candidate-stage "
             "provenance is not one-shot.");

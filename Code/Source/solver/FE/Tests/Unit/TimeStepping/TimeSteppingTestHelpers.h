@@ -23,9 +23,11 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -175,6 +177,18 @@ inline void setVectorByDof(svmp::FE::backends::GenericVector& vec, const std::ve
 [[nodiscard]] inline double fromBits(std::uint64_t word)
 {
     return std::bit_cast<double>(word);
+}
+
+/// The text of the exception @p call throws, or "none" when it returns.
+template <class Call>
+[[nodiscard]] std::string thrownText(Call&& call)
+{
+    try {
+        call();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return "none";
 }
 
 /// Every integrator the time loop offers, in SchemeKind order.

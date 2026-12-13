@@ -188,7 +188,7 @@ TEST(OperatorStageCapture, ObservesACompleteFirstOrderGeneralizedAlphaStage)
     EXPECT_DOUBLE_EQ(captured.time_level.integrator_parameters.at(3).second, 0.1);
     EXPECT_DOUBLE_EQ(captured.time_level.state_time, observation.time_level.state_time);
     EXPECT_EQ(captured.contact_wall_boundary_fingerprint, 0u);
-    EXPECT_TRUE(captured.operator_stage_state.fields.empty());
+    EXPECT_TRUE(captured.operator_stage_state.slices.empty());
 
     auto stale_time = observation;
     stale_time.time_level.state_time += 1.0e-3;
@@ -573,11 +573,12 @@ TEST(OperatorStageCapture, OverlayWritesTheCapturedSlicesBitForBit)
     const auto state = factory->createVector(static_cast<svmp::FE::GlobalIndex>(size));
     ts::test::setVectorByDof(*state, exact);
 
-    const auto captured = free_surface::captureDynamicContactOperatorStageState(
-        system, declarations, *state, systems::CollectiveCommunicator{});
+    const auto captured = systems::captureFieldSlicesCollectively(
+        system, free_surface::dynamicContactStageFields(declarations), *state, systems::CollectiveCommunicator{},
+        free_surface::kDynamicContactStageSliceTexts);
     ASSERT_EQ(captured.full_state_size, static_cast<svmp::FE::GlobalIndex>(size));
-    ASSERT_EQ(captured.fields.size(), 2u);
-    for (const auto& field : captured.fields) {
+    ASSERT_EQ(captured.slices.size(), 2u);
+    for (const auto& field : captured.slices) {
         EXPECT_TRUE(field.field == level_set || field.field == transported);
         for (std::size_t k = 0u; k < field.values.size(); ++k) {
             EXPECT_EQ(realBits(field.values[k]),
@@ -592,7 +593,8 @@ TEST(OperatorStageCapture, OverlayWritesTheCapturedSlicesBitForBit)
         stage[i] = (Real{1.0} - theta) * previous[i] + theta * edited_endpoint[i];
     }
     const auto interpolated = stage;
-    free_surface::overlayDynamicContactOperatorStageState(system, declarations, captured, stage);
+    systems::overlayFieldSlices(system, free_surface::dynamicContactStageFields(declarations), captured, stage,
+                                free_surface::kDynamicContactStageSliceTexts);
     for (std::size_t i = 0u; i < size; ++i) {
         SCOPED_TRACE(i);
         EXPECT_EQ(realBits(stage[i]), realBits(retained(i) ? exact[i] : interpolated[i]));
@@ -635,7 +637,8 @@ TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
     const auto capture = [&](std::span<const free_surface::FreeSurfaceDiscreteFunctionalDeclaration> fields,
                              const svmp::FE::backends::GenericVector& state) {
         try {
-            (void)free_surface::captureDynamicContactOperatorStageState(system, fields, state, one_rank);
+            (void)systems::captureFieldSlicesCollectively(system, free_surface::dynamicContactStageFields(fields),
+                                                          state, one_rank, free_surface::kDynamicContactStageSliceTexts);
         } catch (const std::invalid_argument& error) {
             return std::string("invalid_argument: ") + error.what();
         } catch (const std::runtime_error& error) {
@@ -695,11 +698,13 @@ TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
               "non-finite owned value.");
 
     const auto captured =
-        free_surface::captureDynamicContactOperatorStageState(system, declarations, *state, one_rank);
+        systems::captureFieldSlicesCollectively(system, free_surface::dynamicContactStageFields(declarations), *state,
+                                                one_rank, free_surface::kDynamicContactStageSliceTexts);
     const auto overlay = [&](const auto& snapshot, std::size_t stage_size) {
         std::vector<Real> stage(stage_size, Real{0.0});
         try {
-            free_surface::overlayDynamicContactOperatorStageState(system, declarations, snapshot, stage);
+            systems::overlayFieldSlices(system, free_surface::dynamicContactStageFields(declarations), snapshot, stage,
+                                        free_surface::kDynamicContactStageSliceTexts);
         } catch (const std::invalid_argument& error) {
             return std::string(error.what());
         }
@@ -709,14 +714,14 @@ TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
     EXPECT_EQ(overlay(captured, size + 1u),
               "Dynamic-contact operator-stage snapshot does not match the current full FE state size.");
     auto fewer = captured;
-    fewer.fields.pop_back();
+    fewer.slices.pop_back();
     EXPECT_EQ(overlay(fewer, size), "Dynamic-contact operator-stage snapshot has stale field coverage.");
     auto longer = captured;
-    longer.fields.front().values.push_back(Real{1.0});
+    longer.slices.front().values.push_back(Real{1.0});
     EXPECT_EQ(overlay(longer, size),
               "Dynamic-contact operator-stage snapshot has stale field layout or invalid retained values.");
     auto infinite = captured;
-    infinite.fields.back().values.front() = std::numeric_limits<Real>::infinity();
+    infinite.slices.back().values.front() = std::numeric_limits<Real>::infinity();
     EXPECT_EQ(overlay(infinite, size),
               "Dynamic-contact operator-stage snapshot has stale field layout or invalid retained values.");
 }

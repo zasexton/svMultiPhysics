@@ -2704,16 +2704,11 @@ void requireCollectivePhasePreparation(
 // observables (FE/Interfaces/ContactLineStageObservables.h), the accepted
 // wall-contact cells (FE/LevelSet/Maintenance/LevelSetWallAwareMaintenance.h)
 // and the step participant (FE/LevelSet/LevelSetContactStageParticipant.h).
-using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageFieldSlice;
-using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageState;
 using svmp::Physics::formulations::navier_stokes::free_surface::DynamicContactOperatorStageCapture;
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageMeshRevisionMatches;
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactWallBoundaryFingerprint;
 using svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageProvenanceMatches;
 using svmp::Physics::formulations::navier_stokes::free_surface::makeDynamicContactOperatorStageCapture;
-using svmp::Physics::formulations::navier_stokes::free_surface::captureDynamicContactOperatorStageState;
-using svmp::Physics::formulations::navier_stokes::free_surface::overlayDynamicContactOperatorStageState;
-using svmp::Physics::formulations::navier_stokes::free_surface::requireDynamicContactOperatorStageObservationConsensus;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAcceptedFreeSurfaceContactStages;
 using svmp::FE::level_set::makeAcceptedSnapshotWallConstraint;
 using svmp::FE::level_set::canonicalizeAcceptedWallConstraints;
@@ -4306,11 +4301,13 @@ buildAcceptedFreeSurfaceContactStageCandidate(
             "for contact-stage "
             "construction.");
       }
-      overlayDynamicContactOperatorStageState(
+      svmp::FE::systems::overlayFieldSlices(
           *sim.fe_system,
-          svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
+          svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageFields(
+              svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations()),
           observation.operator_stage_state,
-          contact_stage.stage_solution);
+          contact_stage.stage_solution,
+          svmp::Physics::formulations::navier_stokes::free_surface::kDynamicContactStageSliceTexts);
     }
   } catch (...) {
     local_preparation_failure = std::current_exception();
@@ -4330,8 +4327,10 @@ buildAcceptedFreeSurfaceContactStageCandidate(
         "communicator.");
   }
   if (exact_operator_stage_observation != nullptr) {
-    requireDynamicContactOperatorStageObservationConsensus(
-        *exact_operator_stage_observation, comm);
+    svmp::FE::systems::requireFieldSliceSnapshotConsensus(
+        exact_operator_stage_observation->time_level,
+        exact_operator_stage_observation->operator_stage_state, comm,
+        svmp::Physics::formulations::navier_stokes::free_surface::kDynamicContactStageSliceTexts);
   }
 
   std::exception_ptr local_transaction_begin_failure;

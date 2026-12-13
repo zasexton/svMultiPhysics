@@ -17,6 +17,7 @@
 #include "Dofs/DofHandler.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Systems/FESystem.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemState.h"
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
@@ -35,6 +36,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace svmp {
 namespace FE {
@@ -611,6 +613,245 @@ bool collectiveCanonicalWordsAgree(
 #endif
 }
 
+namespace {
+
+/// The backend-owned rows of a distributed vector and its read view.
+struct OwnedRowRead {
+  std::vector<GlobalIndex> rows{};
+  std::unique_ptr<assembly::GlobalSystemView> view{};
+};
+
+/// The texts of prepareOwnedRowRead.
+struct OwnedRowReadTexts {
+  std::string_view unordered_rows;
+  std::string_view no_read_view;
+};
+
+/// The backend-owned rows of @p vector, required strictly increasing and in
+/// [0, @p row_limit), and its ghosted read view (rank-local; throws
+/// std::runtime_error with the texts).
+OwnedRowRead prepareOwnedRowRead(
+    const backends::GenericVector& vector,
+    GlobalIndex row_limit,
+    const OwnedRowReadTexts& texts)
+{
+  OwnedRowRead read;
+  read.rows = vector.ownedGlobalRows();
+  if (std::adjacent_find(
+          read.rows.begin(), read.rows.end(),
+          [](GlobalIndex left, GlobalIndex right) { return left >= right; }) !=
+          read.rows.end() ||
+      !std::all_of(
+          read.rows.begin(), read.rows.end(),
+          [&](GlobalIndex row) { return row >= 0 && row < row_limit; })) {
+    throw std::runtime_error(std::string(texts.unordered_rows));
+  }
+  read.view = const_cast<backends::GenericVector&>(vector).createGhostedReadView();
+  if (!read.view) {
+    throw std::runtime_error(std::string(texts.no_read_view));
+  }
+  return read;
+}
+
+/// The rows [begin, begin + count) of an FE-ordered vector.
+struct RowRange {
+  GlobalIndex begin{0};
+  GlobalIndex count{0};
+};
+
+/// The texts of exchangeOwnedRows.
+struct OwnedRowExchangeTexts {
+  std::string_view read_phase;
+  std::string_view row_outside_chunk;
+  std::string_view requires_mpi;
+  std::string_view one_owner;
+};
+
+/// Rows per chunk of exchangeOwnedRows.
+constexpr std::size_t kOwnedRowChunkRows = 4096u;
+
+/**
+ * Replicates the rows of @p ranges exactly on every rank (collective), range
+ * by range in chunks of kOwnedRowChunkRows rows: each rank reads the owned
+ * rows of the chunk and writes each one's word (canonicalRealWord) and an
+ * owner count of one at its place; a failed read is agreed as the phase
+ * texts.read_phase; one MPI_SUM of the owner counts and one MPI_BOR of the
+ * words (copies on one rank; several ranks without MPI throw
+ * texts.requires_mpi); every row needs exactly one owner (texts.one_owner);
+ * then on_chunk(range index, first row of the chunk relative to the range,
+ * the chunk's values).  Returns the number of owned rows read.
+ */
+template <class OnChunk>
+std::size_t exchangeOwnedRows(
+    const OwnedRowRead& read,
+    std::span<const RowRange> ranges,
+    const CollectiveCommunicator& comm,
+    const OwnedRowExchangeTexts& texts,
+    OnChunk&& on_chunk)
+{
+  static_assert(
+      sizeof(Real) == sizeof(std::uint64_t),
+      "The exact owner exchange requires a 64-bit FE scalar.");
+  std::array<std::uint64_t, kOwnedRowChunkRows> local_bits{};
+  std::array<std::uint64_t, kOwnedRowChunkRows> global_bits{};
+  std::array<std::uint32_t, kOwnedRowChunkRows> local_counts{};
+  std::array<std::uint32_t, kOwnedRowChunkRows> global_counts{};
+  std::array<Real, kOwnedRowChunkRows> owned_values{};
+  std::size_t owned_rows_read = 0u;
+  for (std::size_t range_index = 0u; range_index < ranges.size(); ++range_index) {
+    const auto& range = ranges[range_index];
+    for (GlobalIndex relative_begin = 0; relative_begin < range.count;
+         relative_begin += static_cast<GlobalIndex>(kOwnedRowChunkRows)) {
+      const auto chunk_size = static_cast<std::size_t>(std::min<GlobalIndex>(
+          static_cast<GlobalIndex>(kOwnedRowChunkRows), range.count - relative_begin));
+      std::fill_n(local_bits.begin(), chunk_size, std::uint64_t{0u});
+      std::fill_n(global_bits.begin(), chunk_size, std::uint64_t{0u});
+      std::fill_n(local_counts.begin(), chunk_size, std::uint32_t{0u});
+      std::fill_n(global_counts.begin(), chunk_size, std::uint32_t{0u});
+
+      const auto chunk_begin = range.begin + relative_begin;
+      const auto chunk_end = chunk_begin + static_cast<GlobalIndex>(chunk_size);
+      const auto first = std::lower_bound(read.rows.begin(), read.rows.end(), chunk_begin);
+      const auto last = std::lower_bound(first, read.rows.end(), chunk_end);
+      const auto first_index = static_cast<std::size_t>(std::distance(read.rows.begin(), first));
+      const auto owned_count = static_cast<std::size_t>(std::distance(first, last));
+
+      std::exception_ptr local_read_failure;
+      try {
+        if (owned_count != 0u) {
+          read.view->getVectorEntries(
+              std::span<const GlobalIndex>(
+                  read.rows.data() + static_cast<std::ptrdiff_t>(first_index), owned_count),
+              std::span<Real>(owned_values.data(), owned_count));
+        }
+        for (std::size_t index = 0u; index < owned_count; ++index) {
+          const auto row = read.rows[first_index + index];
+          const auto relative = static_cast<std::size_t>(row - chunk_begin);
+          if (relative >= chunk_size) {
+            throw std::runtime_error(std::string(texts.row_outside_chunk));
+          }
+          local_bits[relative] = canonicalRealWord(owned_values[index]);
+          local_counts[relative] = 1u;
+        }
+      } catch (...) {
+        local_read_failure = std::current_exception();
+      }
+      requireCollectivePhase(local_read_failure, comm, kLocalPreparationFailure, texts.read_phase);
+
+#if FE_HAS_MPI
+      if (comm.isParallel()) {
+#ifdef MPI_UINT32_T
+        const MPI_Datatype count_type = MPI_UINT32_T;
+#else
+        static_assert(sizeof(std::uint32_t) == sizeof(unsigned));
+        const MPI_Datatype count_type = MPI_UNSIGNED;
+#endif
+#ifdef MPI_UINT64_T
+        const MPI_Datatype word_type = MPI_UINT64_T;
+#else
+        static_assert(sizeof(std::uint64_t) == sizeof(unsigned long long));
+        const MPI_Datatype word_type = MPI_UNSIGNED_LONG_LONG;
+#endif
+        MPI_Allreduce(
+            local_counts.data(), global_counts.data(),
+            static_cast<int>(chunk_size), count_type, MPI_SUM, comm.native());
+        MPI_Allreduce(
+            local_bits.data(), global_bits.data(),
+            static_cast<int>(chunk_size), word_type, MPI_BOR, comm.native());
+      } else {
+        std::copy_n(local_counts.begin(), chunk_size, global_counts.begin());
+        std::copy_n(local_bits.begin(), chunk_size, global_bits.begin());
+      }
+#else
+      if (comm.isParallel()) {
+        throw std::runtime_error(std::string(texts.requires_mpi));
+      }
+      std::copy_n(local_counts.begin(), chunk_size, global_counts.begin());
+      std::copy_n(local_bits.begin(), chunk_size, global_bits.begin());
+#endif
+      if (std::any_of(
+              global_counts.begin(),
+              global_counts.begin() + static_cast<std::ptrdiff_t>(chunk_size),
+              [](std::uint32_t count) { return count != 1u; })) {
+        throw std::runtime_error(std::string(texts.one_owner));
+      }
+      for (std::size_t index = 0u; index < chunk_size; ++index) {
+        owned_values[index] = std::bit_cast<Real>(global_bits[index]);
+      }
+      on_chunk(range_index, relative_begin,
+               std::span<const Real>(owned_values.data(), chunk_size));
+      owned_rows_read += owned_count;
+    }
+  }
+  return owned_rows_read;
+}
+
+/// The slices of @p fields in a state of @p full_state_size rows: the sorted,
+/// unique field list and each field's rows, checked inside the state and
+/// disjoint (rank-local; throws std::invalid_argument with the layout texts).
+std::vector<FieldSlice> fieldSliceLayout(
+    const FESystem& system,
+    std::span<const FieldId> fields,
+    GlobalIndex full_state_size,
+    const FieldSliceTexts& texts)
+{
+  if (full_state_size < 0 ||
+      full_state_size != system.dofHandler().getNumDofs()) {
+    throw std::invalid_argument(std::string(texts.state_layout));
+  }
+  std::vector<FieldId> sorted(fields.begin(), fields.end());
+  std::sort(sorted.begin(), sorted.end());
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+  if (sorted.empty()) {
+    throw std::invalid_argument(std::string(texts.no_fields));
+  }
+
+  std::vector<FieldSlice> slices;
+  slices.reserve(sorted.size());
+  for (const auto field : sorted) {
+    if (field == INVALID_FIELD_ID) {
+      throw std::invalid_argument(std::string(texts.invalid_field));
+    }
+    const auto offset = system.fieldDofOffset(field);
+    const auto count = system.fieldDofHandler(field).getNumDofs();
+    if (offset < 0 || count <= 0 || offset > full_state_size ||
+        count > full_state_size - offset) {
+      throw std::invalid_argument(std::string(texts.slice_outside_state));
+    }
+    slices.push_back(FieldSlice{.field = field, .offset = offset, .count = count});
+  }
+  auto by_offset = slices;
+  std::sort(by_offset.begin(), by_offset.end(), [](const auto& left, const auto& right) {
+    return std::tie(left.offset, left.count, left.field) <
+           std::tie(right.offset, right.count, right.field);
+  });
+  for (std::size_t index = 1u; index < by_offset.size(); ++index) {
+    const auto& previous = by_offset[index - 1u];
+    const auto& current = by_offset[index];
+    if (current.offset < previous.offset + previous.count) {
+      throw std::invalid_argument(std::string(texts.slices_overlap));
+    }
+  }
+  return slices;
+}
+
+/// The digest (kWordsShortBasis) of a snapshot's layout words: the full
+/// size, the slice count and each slice's field, offset and count; never zero.
+std::uint64_t fieldSliceLayoutRevision(const FieldSliceSnapshot& snapshot) noexcept
+{
+  WordDigest revision(kWordsShortBasis);
+  revision.append(static_cast<std::uint64_t>(snapshot.full_state_size));
+  revision.append(static_cast<std::uint64_t>(snapshot.slices.size()));
+  for (const auto& slice : snapshot.slices) {
+    revision.append(static_cast<std::uint64_t>(slice.field));
+    revision.append(static_cast<std::uint64_t>(slice.offset));
+    revision.append(static_cast<std::uint64_t>(slice.count));
+  }
+  return revision.nonzeroValue();
+}
+
+} // namespace
+
 std::vector<Real> captureFeOrderedVectorCollectively(
     svmp::FE::backends::GenericVector& solution,
     const CollectiveCommunicator& comm)
@@ -640,32 +881,18 @@ std::vector<Real> captureFeOrderedVectorCollectively(
       "differ across the active FE communicator.");
 
   std::vector<svmp::FE::Real> values;
-  std::vector<svmp::FE::GlobalIndex> owned_rows;
-  std::unique_ptr<svmp::FE::assembly::GlobalSystemView> read_view;
+  OwnedRowRead read;
   std::exception_ptr local_failure;
   try {
     values.resize(static_cast<std::size_t>(global_size));
-    owned_rows = solution.ownedGlobalRows();
-    if (std::adjacent_find(
-            owned_rows.begin(), owned_rows.end(),
-            [](svmp::FE::GlobalIndex left,
-               svmp::FE::GlobalIndex right) { return left >= right; }) !=
-            owned_rows.end() ||
-        !std::all_of(
-            owned_rows.begin(), owned_rows.end(),
-            [&](svmp::FE::GlobalIndex row) {
-              return row >= 0 && row < local_size;
-            })) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Collective FE-vector capture "
-          "requires strictly ordered, unique, in-range backend-owned rows.");
-    }
-    read_view = solution.createGhostedReadView();
-    if (!read_view) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Collective FE-vector capture "
-          "requires an owned-row read view.");
-    }
+    read = prepareOwnedRowRead(
+        solution, local_size,
+        {.unordered_rows =
+             "[svMultiPhysics::Application] Collective FE-vector capture "
+             "requires strictly ordered, unique, in-range backend-owned rows.",
+         .no_read_view =
+             "[svMultiPhysics::Application] Collective FE-vector capture "
+             "requires an owned-row read view."});
   } catch (...) {
     local_failure = std::current_exception();
   }
@@ -675,116 +902,24 @@ std::vector<Real> captureFeOrderedVectorCollectively(
       kLocalPreparationFailure,
       "collective_fe_vector_capture_prepare_before_owned_reads");
 
-  constexpr std::size_t chunk_capacity = 4096u;
-  static_assert(
-      sizeof(svmp::FE::Real) == sizeof(std::uint64_t),
-      "Exact collective FE-vector capture requires a 64-bit FE scalar.");
-  std::array<std::uint64_t, chunk_capacity> local_bits{};
-  std::array<std::uint64_t, chunk_capacity> global_bits{};
-  std::array<std::uint32_t, chunk_capacity> local_counts{};
-  std::array<std::uint32_t, chunk_capacity> global_counts{};
-  std::array<svmp::FE::Real, chunk_capacity> owned_values{};
-  std::size_t owned_cursor = 0u;
-  for (std::uint64_t chunk_begin = 0u; chunk_begin < global_size;
-       chunk_begin += chunk_capacity) {
-    const auto chunk_size = static_cast<std::size_t>(
-        std::min<std::uint64_t>(
-            chunk_capacity, global_size - chunk_begin));
-    const auto chunk_end = chunk_begin + chunk_size;
-    std::fill_n(local_bits.begin(), chunk_size, std::uint64_t{0u});
-    std::fill_n(global_bits.begin(), chunk_size, std::uint64_t{0u});
-    std::fill_n(local_counts.begin(), chunk_size, std::uint32_t{0u});
-    std::fill_n(global_counts.begin(), chunk_size, std::uint32_t{0u});
-
-    const auto first = owned_rows.begin() +
-        static_cast<std::ptrdiff_t>(owned_cursor);
-    const auto last =
-        std::lower_bound(first, owned_rows.end(),
-                         static_cast<svmp::FE::GlobalIndex>(chunk_end));
-    const auto owned_count =
-        static_cast<std::size_t>(std::distance(first, last));
-    local_failure = nullptr;
-    try {
-      if (owned_count != 0u) {
-        read_view->getVectorEntries(
-            std::span<const svmp::FE::GlobalIndex>(
-                owned_rows.data() +
-                    static_cast<std::ptrdiff_t>(owned_cursor),
-                owned_count),
-            std::span<svmp::FE::Real>(owned_values.data(), owned_count));
-      }
-      for (std::size_t i = 0u; i < owned_count; ++i) {
-        const auto row = owned_rows[owned_cursor + i];
-        if (row < static_cast<svmp::FE::GlobalIndex>(chunk_begin) ||
-            row >= static_cast<svmp::FE::GlobalIndex>(chunk_end)) {
-          throw std::runtime_error(
-              "[svMultiPhysics::Application] Collective FE-vector owned "
-              "read escaped its fixed global chunk.");
-        }
-        const auto relative = static_cast<std::size_t>(
-            static_cast<std::uint64_t>(row) - chunk_begin);
-        local_bits[relative] =
-            std::bit_cast<std::uint64_t>(owned_values[i]);
-        local_counts[relative] = 1u;
-      }
-    } catch (...) {
-      local_failure = std::current_exception();
-    }
-    requireCollectivePhase(
-        local_failure,
-        comm,
-        kLocalPreparationFailure,
-        "collective_fe_vector_capture_owned_read_before_replication");
-
-#if FE_HAS_MPI
-    if (comm.isParallel()) {
-#ifdef MPI_UINT32_T
-      const MPI_Datatype count_type = MPI_UINT32_T;
-#else
-      static_assert(sizeof(std::uint32_t) == sizeof(unsigned));
-      const MPI_Datatype count_type = MPI_UNSIGNED;
-#endif
-#ifdef MPI_UINT64_T
-      const MPI_Datatype value_type = MPI_UINT64_T;
-#else
-      static_assert(sizeof(std::uint64_t) == sizeof(unsigned long long));
-      const MPI_Datatype value_type = MPI_UNSIGNED_LONG_LONG;
-#endif
-      MPI_Allreduce(
-          local_counts.data(), global_counts.data(),
-          static_cast<int>(chunk_size), count_type, MPI_SUM, comm.native());
-      MPI_Allreduce(
-          local_bits.data(), global_bits.data(),
-          static_cast<int>(chunk_size), value_type, MPI_BOR, comm.native());
-    } else {
-      std::copy_n(local_counts.begin(), chunk_size, global_counts.begin());
-      std::copy_n(local_bits.begin(), chunk_size, global_bits.begin());
-    }
-#else
-    if (comm.isParallel()) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Distributed collective FE-vector "
-          "capture requires MPI.");
-    }
-    std::copy_n(local_counts.begin(), chunk_size, global_counts.begin());
-    std::copy_n(local_bits.begin(), chunk_size, global_bits.begin());
-#endif
-    if (std::any_of(
-            global_counts.begin(),
-            global_counts.begin() +
-                static_cast<std::ptrdiff_t>(chunk_size),
-            [](std::uint32_t count) { return count != 1u; })) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Collective FE-vector capture "
-          "requires exactly one backend owner for every FE row.");
-    }
-    for (std::size_t i = 0u; i < chunk_size; ++i) {
-      values[static_cast<std::size_t>(chunk_begin) + i] =
-          std::bit_cast<svmp::FE::Real>(global_bits[i]);
-    }
-    owned_cursor += owned_count;
-  }
-  if (owned_cursor != owned_rows.size()) {
+  const RowRange whole{.begin = 0, .count = local_size};
+  const auto owned_rows_read = exchangeOwnedRows(
+      read, std::span<const RowRange>(&whole, 1u), comm,
+      {.read_phase = "collective_fe_vector_capture_owned_read_before_replication",
+       .row_outside_chunk =
+           "[svMultiPhysics::Application] Collective FE-vector owned "
+           "read escaped its fixed global chunk.",
+       .requires_mpi =
+           "[svMultiPhysics::Application] Distributed collective FE-vector "
+           "capture requires MPI.",
+       .one_owner =
+           "[svMultiPhysics::Application] Collective FE-vector capture "
+           "requires exactly one backend owner for every FE row."},
+      [&](std::size_t, GlobalIndex relative_begin, std::span<const Real> chunk) {
+        std::copy(chunk.begin(), chunk.end(),
+                  values.begin() + static_cast<std::ptrdiff_t>(relative_begin));
+      });
+  if (owned_rows_read != read.rows.size()) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Collective FE-vector capture did "
         "not consume every backend-owned row.");
@@ -806,6 +941,221 @@ std::vector<Real> captureFeOrderedVectorCollectively(
   }
   throw std::runtime_error(
       "[svMultiPhysics::Application] Could not collectively gather FE-ordered state values.");
+}
+
+FieldSliceSnapshot captureFieldSlicesCollectively(
+    const FESystem& system,
+    std::span<const FieldId> fields,
+    const backends::GenericVector& state,
+    const CollectiveCommunicator& comm,
+    const FieldSliceTexts& texts)
+{
+  FieldSliceSnapshot captured;
+  std::exception_ptr local_layout_failure;
+  try {
+    captured.full_state_size = state.size();
+    captured.slices = fieldSliceLayout(system, fields, captured.full_state_size, texts);
+  } catch (...) {
+    local_layout_failure = std::current_exception();
+  }
+  requireCollectivePhasePreparation(local_layout_failure, comm, texts.layout_phase);
+  const auto [minimum_full_state_size, maximum_full_state_size] =
+      collectiveMinMaxUint64(static_cast<std::uint64_t>(captured.full_state_size), comm);
+  const auto [minimum_slice_count, maximum_slice_count] =
+      collectiveMinMaxUint64(static_cast<std::uint64_t>(captured.slices.size()), comm);
+  bool exact_layout_agrees =
+      minimum_full_state_size == maximum_full_state_size &&
+      minimum_slice_count == maximum_slice_count;
+  if (minimum_slice_count == maximum_slice_count) {
+    // The slice count fixes the schedule of the per-slice reductions: every
+    // one runs before a difference is acted on, so all ranks enter the same
+    // reductions in the same order.
+    for (const auto& slice : captured.slices) {
+      const auto [minimum_field, maximum_field] =
+          collectiveMinMaxUint64(static_cast<std::uint64_t>(slice.field), comm);
+      const auto [minimum_offset, maximum_offset] =
+          collectiveMinMaxUint64(static_cast<std::uint64_t>(slice.offset), comm);
+      const auto [minimum_count, maximum_count] =
+          collectiveMinMaxUint64(static_cast<std::uint64_t>(slice.count), comm);
+      exact_layout_agrees = minimum_field == maximum_field &&
+                            minimum_offset == maximum_offset &&
+                            minimum_count == maximum_count && exact_layout_agrees;
+    }
+  }
+  if (!exact_layout_agrees) {
+    throw std::runtime_error(std::string(texts.layout_differs));
+  }
+  const auto [minimum_layout_revision, maximum_layout_revision] =
+      collectiveMinMaxUint64(fieldSliceLayoutRevision(captured), comm);
+  if (minimum_layout_revision != maximum_layout_revision) {
+    throw std::runtime_error(std::string(texts.layout_digest_differs));
+  }
+
+  OwnedRowRead read;
+  std::vector<RowRange> ranges;
+  std::exception_ptr local_read_preparation_failure;
+  try {
+    read = prepareOwnedRowRead(
+        state, state.size(),
+        {.unordered_rows = texts.unordered_rows, .no_read_view = texts.no_read_view});
+    ranges.reserve(captured.slices.size());
+    for (auto& slice : captured.slices) {
+      slice.values.resize(static_cast<std::size_t>(slice.count), Real{0.0});
+      ranges.push_back(RowRange{.begin = slice.offset, .count = slice.count});
+    }
+  } catch (...) {
+    local_read_preparation_failure = std::current_exception();
+  }
+  requireCollectivePhasePreparation(
+      local_read_preparation_failure, comm, texts.read_preparation_phase);
+
+  (void)exchangeOwnedRows(
+      read, ranges, comm,
+      {.read_phase = texts.read_phase,
+       .row_outside_chunk = texts.row_outside_chunk,
+       .requires_mpi = texts.capture_requires_mpi,
+       .one_owner = texts.one_owner},
+      [&](std::size_t range_index, GlobalIndex relative_begin, std::span<const Real> chunk) {
+        auto& values = captured.slices[range_index].values;
+        for (std::size_t index = 0u; index < chunk.size(); ++index) {
+          const auto value = chunk[index];
+          if (!std::isfinite(value)) {
+            throw std::runtime_error(std::string(texts.non_finite));
+          }
+          values[static_cast<std::size_t>(relative_begin) + index] = value;
+        }
+      });
+  return captured;
+}
+
+void overlayFieldSlices(
+    const FESystem& system,
+    std::span<const FieldId> fields,
+    const FieldSliceSnapshot& snapshot,
+    std::span<Real> state,
+    const FieldSliceTexts& texts)
+{
+  if (snapshot.full_state_size < 0 ||
+      static_cast<std::size_t>(snapshot.full_state_size) != state.size()) {
+    throw std::invalid_argument(std::string(texts.state_size_differs));
+  }
+  const auto expected = fieldSliceLayout(system, fields, snapshot.full_state_size, texts);
+  if (expected.size() != snapshot.slices.size()) {
+    throw std::invalid_argument(std::string(texts.stale_coverage));
+  }
+  for (std::size_t index = 0u; index < expected.size(); ++index) {
+    const auto& current = expected[index];
+    const auto& captured = snapshot.slices[index];
+    if (captured.field != current.field || captured.offset != current.offset ||
+        captured.count != current.count ||
+        captured.values.size() != static_cast<std::size_t>(captured.count) ||
+        !std::all_of(captured.values.begin(), captured.values.end(),
+                     [](Real value) { return std::isfinite(value); })) {
+      throw std::invalid_argument(std::string(texts.stale_layout));
+    }
+    std::copy(captured.values.begin(), captured.values.end(),
+              state.begin() + static_cast<std::ptrdiff_t>(captured.offset));
+  }
+}
+
+std::uint64_t fieldSliceSnapshotRevision(
+    const OperatorStageMeasurementMetadata& level,
+    const FieldSliceSnapshot& snapshot) noexcept
+{
+  WordDigest revision(kWordsShortBasis);
+  revision.append(level.prospective_accepted_step);
+  revision.append(level.prospective_attempt);
+  revision.append(level.step_start_time);
+  revision.append(level.step_end_time);
+  revision.append(level.state_time);
+  revision.append(level.rate_time);
+  for (const auto& [name, value] : level.integrator_parameters) {
+    revision.append(value);
+  }
+  revision.append(static_cast<std::uint64_t>(snapshot.full_state_size));
+  revision.append(static_cast<std::uint64_t>(snapshot.slices.size()));
+  for (const auto& slice : snapshot.slices) {
+    revision.append(static_cast<std::uint64_t>(slice.field));
+    revision.append(static_cast<std::uint64_t>(slice.offset));
+    revision.append(static_cast<std::uint64_t>(slice.count));
+    revision.append(static_cast<std::uint64_t>(slice.values.size()));
+    for (const auto value : slice.values) {
+      revision.append(value);
+    }
+  }
+  return revision.nonzeroValue();
+}
+
+void requireFieldSliceSnapshotConsensus(
+    const OperatorStageMeasurementMetadata& level,
+    const FieldSliceSnapshot& snapshot,
+    const CollectiveCommunicator& comm,
+    const FieldSliceTexts& texts)
+{
+  static_assert(sizeof(Real) == sizeof(std::uint64_t));
+  bool exact_metadata_agrees = true;
+  const auto compare_word = [&](std::uint64_t word) {
+    const auto [minimum, maximum] = collectiveMinMaxUint64(word, comm);
+    exact_metadata_agrees = minimum == maximum && exact_metadata_agrees;
+  };
+  compare_word(level.prospective_accepted_step);
+  compare_word(level.prospective_attempt);
+  compare_word(canonicalRealWord(level.step_start_time));
+  compare_word(canonicalRealWord(level.step_end_time));
+  compare_word(canonicalRealWord(level.state_time));
+  compare_word(canonicalRealWord(level.rate_time));
+  // Every rank holds the same number of parameters: the capture checked the
+  // level in a coordinated phase before this consensus.
+  for (const auto& [name, value] : level.integrator_parameters) {
+    compare_word(canonicalRealWord(value));
+  }
+  compare_word(static_cast<std::uint64_t>(snapshot.full_state_size));
+
+  const auto [minimum_slice_count, maximum_slice_count] =
+      collectiveMinMaxUint64(static_cast<std::uint64_t>(snapshot.slices.size()), comm);
+  exact_metadata_agrees =
+      minimum_slice_count == maximum_slice_count && exact_metadata_agrees;
+  if (minimum_slice_count == maximum_slice_count) {
+    for (const auto& slice : snapshot.slices) {
+      compare_word(static_cast<std::uint64_t>(slice.field));
+      compare_word(static_cast<std::uint64_t>(slice.offset));
+      compare_word(static_cast<std::uint64_t>(slice.count));
+      compare_word(static_cast<std::uint64_t>(slice.values.size()));
+      exact_metadata_agrees =
+          slice.count >= 0 &&
+          static_cast<std::uint64_t>(slice.count) == slice.values.size() &&
+          exact_metadata_agrees;
+    }
+  }
+  if (!exact_metadata_agrees) {
+    throw std::runtime_error(std::string(texts.metadata_differs));
+  }
+
+  bool exact_values_agree = true;
+  for (const auto& slice : snapshot.slices) {
+    agreeOnWordChunks(
+        slice.values.size(), comm, texts.consensus_requires_mpi,
+        [&](std::size_t offset, std::span<std::uint64_t> local) {
+          for (std::size_t index = 0u; index < local.size(); ++index) {
+            local[index] = canonicalRealWord(slice.values[offset + index]);
+          }
+        },
+        [&](std::size_t, std::span<const std::uint64_t>, std::span<const std::uint64_t> minimum,
+            std::span<const std::uint64_t> maximum) {
+          exact_values_agree =
+              std::equal(minimum.begin(), minimum.end(), maximum.begin()) && exact_values_agree;
+          return true;
+        });
+  }
+  if (!exact_values_agree) {
+    throw std::runtime_error(std::string(texts.values_differ));
+  }
+
+  const auto [minimum_revision, maximum_revision] =
+      collectiveMinMaxUint64(fieldSliceSnapshotRevision(level, snapshot), comm);
+  if (minimum_revision != maximum_revision) {
+    throw std::runtime_error(std::string(texts.digest_differs));
+  }
 }
 
 std::uint64_t stateRevision(std::span<const Real> state) noexcept

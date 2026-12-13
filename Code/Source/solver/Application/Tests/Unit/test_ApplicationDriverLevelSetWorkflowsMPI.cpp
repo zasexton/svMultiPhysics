@@ -7493,7 +7493,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
               svmp::FE::Real{0.075}, svmp::FE::Real{0.075}),
           .operator_stage_state = {
               .full_state_size = 4,
-              .fields = {{
+              .slices = {{
                   .field = 0,
                   .offset = 0,
                   .count = 4,
@@ -7503,13 +7503,17 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           },
       };
   if (rank == 0) {
-    rank_inconsistent_operator_stage.operator_stage_state.fields.front()
+    rank_inconsistent_operator_stage.operator_stage_state.slices.front()
         .values.back() += svmp::FE::Real{0.125};
   }
   bool local_operator_stage_mismatch_rejected = false;
   try {
-    requireDynamicContactOperatorStageObservationConsensus(
-        rank_inconsistent_operator_stage, svmp::MeshComm::world());
+    svmp::FE::systems::requireFieldSliceSnapshotConsensus(
+        rank_inconsistent_operator_stage.time_level,
+        rank_inconsistent_operator_stage.operator_stage_state,
+        svmp::MeshComm::world(),
+        svmp::Physics::formulations::navier_stokes::free_surface::
+            kDynamicContactStageSliceTexts);
   } catch (const std::runtime_error&) {
     local_operator_stage_mismatch_rejected = true;
   }
@@ -7524,15 +7528,19 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                 MPI_COMM_WORLD);
   EXPECT_EQ(communicator_operator_stage_rejection, 1);
 
-  rank_inconsistent_operator_stage.operator_stage_state.fields.front()
+  rank_inconsistent_operator_stage.operator_stage_state.slices.front()
       .values.assign(full_ordered_state.begin(), full_ordered_state.end());
-  rank_inconsistent_operator_stage.operator_stage_state.fields.front()
+  rank_inconsistent_operator_stage.operator_stage_state.slices.front()
       .values.front() = rank == 0 ? svmp::FE::Real{-0.0}
                                   : svmp::FE::Real{0.0};
   bool local_signed_zero_mismatch_rejected = false;
   try {
-    requireDynamicContactOperatorStageObservationConsensus(
-        rank_inconsistent_operator_stage, svmp::MeshComm::world());
+    svmp::FE::systems::requireFieldSliceSnapshotConsensus(
+        rank_inconsistent_operator_stage.time_level,
+        rank_inconsistent_operator_stage.operator_stage_state,
+        svmp::MeshComm::world(),
+        svmp::Physics::formulations::navier_stokes::free_surface::
+            kDynamicContactStageSliceTexts);
   } catch (const std::runtime_error&) {
     local_signed_zero_mismatch_rejected = true;
   }
