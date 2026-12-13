@@ -88,31 +88,22 @@ evaluateFreeSurfaceResidualWorkChannels(
     std::span<const svmp::FE::systems::ResidualWorkPairing> pairings,
     double dt);
 
-struct LevelSetMaintenancePhysicalEndpointChannels {
-  std::optional<double> surface_wall_energy_change{};
-  std::optional<double> surface_transport_coupling_work{};
-  std::optional<double> gravitational_energy_change{};
-  std::optional<double>
-      gravitational_transport_coupling_work{};
-  std::optional<double> bulk_viscous_dissipation_rate{};
-  std::optional<double> external_pressure_work{};
-  std::optional<double> convection_work{};
-  std::optional<double> pressure_continuity_work{};
-  std::optional<double> nonconservative_body_force_work{};
-  std::optional<double> weak_boundary_work{};
-  std::optional<double> vms_pspg_work{};
-  std::optional<double> cut_stabilization_work{};
-  std::optional<double> ghost_penalty_work{};
-};
-
 /**
  * Pair the post-Transport endpoint with the preceding accepted
- * post-maintenance stored state. Coupling work uses
+ * post-maintenance stored state, by name: the account's values
+ * (levelSetMaintenanceAcceptedStepEnergyValues), the two preceding energies,
+ * the residual works "<channel>_work" of freeSurfaceResidualWorkChannelNames()
+ * (absent until a residual-work stage sets them; their names are the name
+ * list "residual_work") and the channels of
+ * post::maintenancePhysicalEndpointChannels(). Coupling work uses
  *   endpoint stored-energy change - dt * endpoint potential power.
  * Exterior-pressure power is converted to signed step work with dt.
- * Missing producers remain unavailable.
+ * Missing producers remain unavailable. Throws std::invalid_argument for
+ * the inputs of post::maintenancePhysicalEndpointInputs() and
+ * std::overflow_error for channels that are not finite or a negative
+ * dissipation.
  */
-[[nodiscard]] LevelSetMaintenancePhysicalEndpointChannels
+[[nodiscard]] svmp::FE::RecordValues
 evaluateLevelSetMaintenancePhysicalEndpointChannels(
     const LevelSetMaintenanceAcceptedStepEnergyAccount&
         account,
@@ -121,11 +112,16 @@ evaluateLevelSetMaintenancePhysicalEndpointChannels(
     std::optional<double>
         preceding_surface_wall_energy);
 
-/** Log the physical-endpoint channels of an accepted-step account. */
+/**
+ * Log the physical-endpoint channels of an accepted-step account (map entry
+ * R2.139; rank 0 prints it): @p channels as
+ * evaluateLevelSetMaintenancePhysicalEndpointChannels returned them for
+ * @p account, with the values of the preceding accepted group.
+ */
 void logLevelSetMaintenancePhysicalEndpointChannels(
     const LevelSetMaintenanceAcceptedStepEnergyAccount&
         account,
-    const LevelSetMaintenancePhysicalEndpointChannels& channels,
+    svmp::FE::RecordValues channels,
     std::uint64_t preceding_accepted_step,
     double preceding_accepted_time,
     std::uint64_t preceding_state_revision,

@@ -1460,6 +1460,53 @@ contactLineWallNormal(const FreeSurfaceContactLine& contact_line)
 }
 
 // ---------------------------------------------------------------------------
+// Record layout of the physical endpoint channels of the accepted-step
+// maintenance account (map entry R2.139), printed from the channels' values
+// (post::maintenancePhysicalEndpointChannels) and the preceding accepted group
+// ---------------------------------------------------------------------------
+
+/// R2.139: the account's step and post-transport endpoint after the preceding accepted group, then each channel and
+/// each residual work ("residual_work") with its presence, an absent one printing 0.
+[[nodiscard]] inline const FE::RecordLayout& levelSetMaintenancePhysicalEndpointChannelsRecordLayout()
+{
+    static const std::vector<FE::RecordEntry> channel{FE::recordPresence("{}_available", "{}"),
+                                                      FE::recordFieldOr("{}", FE::Real{0.0})};
+    static const FE::RecordLayout layout{
+        .owner = "LevelSetEnergyBalance",
+        .message = "maintenance physical endpoint channels",
+        .diagnostic = "level_set_maintenance_physical_endpoint_channels",
+        .entries = {
+            FE::recordField("step"), FE::recordField("attempt"), FE::recordField("time"), FE::recordField("dt"),
+            FE::recordField("preceding_accepted_step"), FE::recordField("preceding_accepted_time"),
+            FE::recordField("preceding_state_revision"), FE::recordField("preceding_snapshot_set_revision"),
+            FE::recordField("preceding_mesh_topology_set_revision"),
+            FE::recordField("preceding_cut_topology_set_revision"),
+            FE::recordPresence("preceding_extension_map_revision_available", "preceding_extension_map_revision"),
+            FE::recordFieldOr("preceding_extension_map_revision", std::uint64_t{0}),
+            FE::recordField("preceding_functional_count"), FE::recordField("preceding_surface_wall_energy"),
+            FE::recordField("post_transport_algebraic_state_revision", FE::RecordFormat::ByType,
+                            "post_transport.algebraic_state_revision"),
+            FE::recordField("post_transport_snapshot_set_revision", FE::RecordFormat::ByType,
+                            "post_transport.snapshot_set_revision"),
+            FE::recordField("post_transport_mesh_topology_set_revision", FE::RecordFormat::ByType,
+                            "post_transport.mesh_topology_set_revision"),
+            FE::recordField("post_transport_cut_topology_set_revision", FE::RecordFormat::ByType,
+                            "post_transport.cut_topology_set_revision"),
+            FE::recordFieldOr("post_transport_extension_map_revision", std::uint64_t{0}, FE::RecordFormat::ByType,
+                              "post_transport.extension_map_revision"),
+            FE::recordPresence("active_volume_owner_available", "active_volume_owner_interface_marker"),
+            FE::recordFieldOr("active_volume_owner_interface_marker", std::int64_t{-1}),
+            FE::recordInstances({"preceding_gravitational_energy", "surface_wall_energy_change",
+                                 "surface_transport_coupling_work", "gravitational_energy_change",
+                                 "gravitational_transport_coupling_work", "bulk_viscous_dissipation_rate",
+                                 "external_pressure_work"},
+                                channel),
+            FE::recordListInstances("residual_work", channel),
+            FE::recordLiteral("complete_energy_record_connected", "false")}};
+    return layout;
+}
+
+// ---------------------------------------------------------------------------
 // Record layout of the accepted two-fluid interface record (map entry R1.9),
 // printed from the two-fluid stage records' interface state values
 // ---------------------------------------------------------------------------

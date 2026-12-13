@@ -23,6 +23,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/AcceptedFunctionalRecorder.h"
 
 #include "FE/Backends/Interfaces/GenericVector.h"
+#include "FE/Core/LogRecord.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
 #include "FE/Systems/FESystem.h"
@@ -160,7 +161,7 @@ public:
   std::uint64_t pending_pre_maintenance_endpoint_state_revision{0u};
   std::optional<LevelSetMaintenanceAcceptedStepEnergyAccount>
       pending_accepted_step_maintenance_energy_account;
-  std::optional<LevelSetMaintenancePhysicalEndpointChannels>
+  std::optional<svmp::FE::RecordValues>
       pending_accepted_step_physical_endpoint_channels;
 };
 

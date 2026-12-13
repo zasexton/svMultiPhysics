@@ -7103,20 +7103,20 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
               /*preceding_gravitational_energy=*/2.1,
               /*preceding_surface_wall_energy=*/3.0);
   ASSERT_TRUE(
-      physical_channels.surface_wall_energy_change.has_value());
+      physical_channels.real("surface_wall_energy_change").has_value());
   ASSERT_TRUE(
-      physical_channels.surface_transport_coupling_work
+      physical_channels.real("surface_transport_coupling_work")
           .has_value());
   ASSERT_TRUE(
-      physical_channels.gravitational_energy_change.has_value());
+      physical_channels.real("gravitational_energy_change").has_value());
   ASSERT_TRUE(
-      physical_channels.gravitational_transport_coupling_work
+      physical_channels.real("gravitational_transport_coupling_work")
           .has_value());
   ASSERT_TRUE(
-      physical_channels.bulk_viscous_dissipation_rate
+      physical_channels.real("bulk_viscous_dissipation_rate")
           .has_value());
   ASSERT_TRUE(
-      physical_channels.external_pressure_work.has_value());
+      physical_channels.real("external_pressure_work").has_value());
   const std::array<std::uint64_t, 11> local_step_metadata{
       step_account->step,
       step_account->attempt,
@@ -7181,12 +7181,12 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
            ->bulk_viscous_dissipation_rate,
       *step_account->maintenance_end
            ->external_pressure_power,
-      *physical_channels.surface_wall_energy_change,
-      *physical_channels.surface_transport_coupling_work,
-      *physical_channels.gravitational_energy_change,
-      *physical_channels.gravitational_transport_coupling_work,
-      *physical_channels.bulk_viscous_dissipation_rate,
-      *physical_channels.external_pressure_work,
+      *physical_channels.real("surface_wall_energy_change"),
+      *physical_channels.real("surface_transport_coupling_work"),
+      *physical_channels.real("gravitational_energy_change"),
+      *physical_channels.real("gravitational_transport_coupling_work"),
+      *physical_channels.real("bulk_viscous_dissipation_rate"),
+      *physical_channels.real("external_pressure_work"),
   };
   std::array<double, 21> minimum_step_values{};
   std::array<double, 21> maximum_step_values{};
@@ -7211,15 +7211,15 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       -0.05,
       1.0e-15);
   EXPECT_NEAR(
-      *physical_channels.surface_transport_coupling_work,
+      *physical_channels.real("surface_transport_coupling_work"),
       0.1125,
       1.0e-15);
   EXPECT_NEAR(
-      *physical_channels.gravitational_transport_coupling_work,
+      *physical_channels.real("gravitational_transport_coupling_work"),
       -0.075,
       1.0e-15);
   EXPECT_NEAR(
-      *physical_channels.external_pressure_work,
+      *physical_channels.real("external_pressure_work"),
       -0.02,
       1.0e-15);
 

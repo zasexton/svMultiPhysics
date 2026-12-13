@@ -6,6 +6,8 @@
  */
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include "FE/Core/LogRecord.h"
 #include "FE/Core/WordDigest.h"
@@ -160,91 +162,41 @@ evaluateFreeSurfaceResidualWorkChannels(
   };
 }
 
-LevelSetMaintenancePhysicalEndpointChannels
+svmp::FE::RecordValues
 evaluateLevelSetMaintenancePhysicalEndpointChannels(
     const LevelSetMaintenanceAcceptedStepEnergyAccount&
         account,
     std::optional<double> preceding_gravitational_energy,
     std::optional<double> preceding_surface_wall_energy)
 {
-  if (!account.post_transport.has_value() ||
-      !std::isfinite(account.dt) || !(account.dt > 0.0) ||
-      (preceding_gravitational_energy.has_value() &&
-       !std::isfinite(*preceding_gravitational_energy)) ||
-      (preceding_surface_wall_energy.has_value() &&
-       !std::isfinite(*preceding_surface_wall_energy))) {
-    throw std::invalid_argument(
-        "Physical endpoint energy channels require a complete post-Transport endpoint, positive duration, and finite preceding energies.");
+  auto values = levelSetMaintenanceAcceptedStepEnergyValues(account);
+  values.set("preceding_gravitational_energy", preceding_gravitational_energy)
+      .set("preceding_surface_wall_energy", preceding_surface_wall_energy);
+  std::vector<std::string> residual_works;
+  for (const auto& name : freeSurfaceResidualWorkChannelNames()) {
+    residual_works.push_back(name + "_work");
+    values.setAbsent(residual_works.back());
   }
-  const auto& endpoint = *account.post_transport;
-  LevelSetMaintenancePhysicalEndpointChannels channels;
-  if (preceding_surface_wall_energy.has_value()) {
-    const std::array<double, 2> surface_wall{{
-        endpoint.liquid_gas_surface_energy,
-        endpoint.solid_liquid_wall_energy,
-    }};
-    const std::array<double, 1> preceding{{
-        *preceding_surface_wall_energy,
-    }};
-    channels.surface_wall_energy_change =
-        svmp::FE::systems::energyChange(surface_wall, preceding);
-    if (endpoint.surface_wall_potential_power.has_value()) {
-      channels.surface_transport_coupling_work =
-          svmp::FE::systems::transportCouplingWork(
-              *channels.surface_wall_energy_change,
-              account.dt,
-              *endpoint.surface_wall_potential_power);
-    }
+  values.setNames("residual_work", std::move(residual_works));
+  if (const auto failure = svmp::FE::systems::firstChannelCheckFailure(
+          post::maintenancePhysicalEndpointInputs(), {}, values,
+          "Physical endpoint energy channels require a complete post-Transport endpoint, positive duration, and finite preceding energies.")) {
+    throw std::invalid_argument(std::string(*failure));
   }
-  if (preceding_gravitational_energy.has_value() &&
-      endpoint.gravitational_energy.has_value()) {
-    const std::array<double, 1> gravitational{{
-        *endpoint.gravitational_energy,
-    }};
-    const std::array<double, 1> preceding{{
-        *preceding_gravitational_energy,
-    }};
-    channels.gravitational_energy_change =
-        svmp::FE::systems::energyChange(gravitational, preceding);
-    if (endpoint.gravitational_potential_power.has_value()) {
-      channels.gravitational_transport_coupling_work =
-          svmp::FE::systems::transportCouplingWork(
-              *channels.gravitational_energy_change,
-              account.dt,
-              *endpoint.gravitational_potential_power);
-    }
+  svmp::FE::systems::deriveChannels(
+      post::maintenancePhysicalEndpointChannels(), values);
+  if (const auto failure = svmp::FE::systems::firstChannelCheckFailure(
+          post::maintenancePhysicalEndpointChannels(), {}, values,
+          "Physical endpoint energy-channel evaluation is not finite or has negative dissipation.")) {
+    throw std::overflow_error(std::string(*failure));
   }
-  channels.bulk_viscous_dissipation_rate =
-      endpoint.bulk_viscous_dissipation_rate;
-  if (endpoint.external_pressure_power.has_value()) {
-    channels.external_pressure_work =
-        account.dt * *endpoint.external_pressure_power;
-  }
-  const std::array<std::optional<double>, 6> values{{
-      channels.surface_wall_energy_change,
-      channels.surface_transport_coupling_work,
-      channels.gravitational_energy_change,
-      channels.gravitational_transport_coupling_work,
-      channels.bulk_viscous_dissipation_rate,
-      channels.external_pressure_work,
-  }};
-  if (std::any_of(
-          values.begin(), values.end(), [](const auto& value) {
-            return value.has_value() &&
-                !std::isfinite(*value);
-          }) ||
-      (channels.bulk_viscous_dissipation_rate.has_value() &&
-       *channels.bulk_viscous_dissipation_rate < 0.0)) {
-    throw std::overflow_error(
-        "Physical endpoint energy-channel evaluation is not finite or has negative dissipation.");
-  }
-  return channels;
+  return values;
 }
 
 void logLevelSetMaintenancePhysicalEndpointChannels(
     const LevelSetMaintenanceAcceptedStepEnergyAccount&
         account,
-    const LevelSetMaintenancePhysicalEndpointChannels& channels,
+    svmp::FE::RecordValues channels,
     std::uint64_t preceding_accepted_step,
     double preceding_accepted_time,
     std::uint64_t preceding_state_revision,
@@ -263,50 +215,19 @@ void logLevelSetMaintenancePhysicalEndpointChannels(
         "[svMultiPhysics::Application] Physical endpoint channel logging requires a post-Transport endpoint.");
   }
   // Map entry R2.139; rank 0 prints it.
-  svmp::FE::LogRecord log("LevelSetEnergyBalance", "maintenance physical endpoint channels");
-  const auto append_channel = [&log](std::string_view name, std::optional<double> value) {
-    const std::string key(name);
-    log.boolean(key + "_available", value.has_value()).value(key, value.value_or(0.0));
-  };
-  log.diagnostic("level_set_maintenance_physical_endpoint_channels")
-      .rootOnly()
-      .value("step", account.step)
-      .value("attempt", account.attempt)
-      .value("time", account.time)
-      .value("dt", account.dt)
-      .value("preceding_accepted_step", preceding_accepted_step)
-      .value("preceding_accepted_time", preceding_accepted_time)
-      .value("preceding_state_revision", preceding_state_revision)
-      .value("preceding_snapshot_set_revision", preceding_snapshot_set_revision)
-      .value("preceding_mesh_topology_set_revision", preceding_mesh_topology_set_revision)
-      .value("preceding_cut_topology_set_revision", preceding_cut_topology_set_revision)
-      .boolean("preceding_extension_map_revision_available", preceding_extension_map_revision.has_value())
-      .value("preceding_extension_map_revision", preceding_extension_map_revision.value_or(0u))
-      .value("preceding_functional_count", preceding_functional_count)
-      .value("preceding_surface_wall_energy", preceding_surface_wall_energy)
-      .value("post_transport_algebraic_state_revision", account.post_transport->algebraic_state_revision)
-      .value("post_transport_snapshot_set_revision", account.post_transport->snapshot_set_revision)
-      .value("post_transport_mesh_topology_set_revision", account.post_transport->mesh_topology_set_revision)
-      .value("post_transport_cut_topology_set_revision", account.post_transport->cut_topology_set_revision)
-      .value("post_transport_extension_map_revision", account.post_transport->extension_map_revision.value_or(0u))
-      .boolean("active_volume_owner_available", active_volume_owner_interface_marker.has_value())
-      .value("active_volume_owner_interface_marker", active_volume_owner_interface_marker.value_or(-1));
-  append_channel("preceding_gravitational_energy", preceding_gravitational_energy);
-  append_channel("surface_wall_energy_change", channels.surface_wall_energy_change);
-  append_channel("surface_transport_coupling_work", channels.surface_transport_coupling_work);
-  append_channel("gravitational_energy_change", channels.gravitational_energy_change);
-  append_channel("gravitational_transport_coupling_work", channels.gravitational_transport_coupling_work);
-  append_channel("bulk_viscous_dissipation_rate", channels.bulk_viscous_dissipation_rate);
-  append_channel("external_pressure_work", channels.external_pressure_work);
-  append_channel("convection_work", channels.convection_work);
-  append_channel("pressure_continuity_work", channels.pressure_continuity_work);
-  append_channel("nonconservative_body_force_work", channels.nonconservative_body_force_work);
-  append_channel("weak_boundary_work", channels.weak_boundary_work);
-  append_channel("vms_pspg_work", channels.vms_pspg_work);
-  append_channel("cut_stabilization_work", channels.cut_stabilization_work);
-  append_channel("ghost_penalty_work", channels.ghost_penalty_work);
-  log.boolean("complete_energy_record_connected", false);
-  svmp::FE::logRecord(log);
+  channels.set("preceding_accepted_step", preceding_accepted_step)
+      .set("preceding_accepted_time", preceding_accepted_time)
+      .set("preceding_state_revision", preceding_state_revision)
+      .set("preceding_snapshot_set_revision", preceding_snapshot_set_revision)
+      .set("preceding_mesh_topology_set_revision", preceding_mesh_topology_set_revision)
+      .set("preceding_cut_topology_set_revision", preceding_cut_topology_set_revision)
+      .set("preceding_extension_map_revision", preceding_extension_map_revision)
+      .set("preceding_functional_count", preceding_functional_count)
+      .set("preceding_surface_wall_energy", preceding_surface_wall_energy)
+      .set("preceding_gravitational_energy", preceding_gravitational_energy)
+      .set("active_volume_owner_interface_marker", active_volume_owner_interface_marker);
+  svmp::FE::logRecord(svmp::FE::renderRecord(
+      levelSetMaintenancePhysicalEndpointChannelsRecordLayout(), channels, true));
 }
 
 FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(

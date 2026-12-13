@@ -13166,32 +13166,32 @@ TEST(ApplicationDriverLevelSetWorkflows,
               /*preceding_gravitational_energy=*/1.9,
               /*preceding_surface_wall_energy=*/2.5);
   ASSERT_TRUE(
-      physical_channels.surface_wall_energy_change.has_value());
+      physical_channels.real("surface_wall_energy_change").has_value());
   EXPECT_NEAR(
-      *physical_channels.surface_wall_energy_change,
+      *physical_channels.real("surface_wall_energy_change"),
       0.25,
       1.0e-15);
   EXPECT_FALSE(
-      physical_channels.surface_transport_coupling_work
+      physical_channels.real("surface_transport_coupling_work")
           .has_value());
   ASSERT_TRUE(
-      physical_channels.gravitational_energy_change.has_value());
+      physical_channels.real("gravitational_energy_change").has_value());
   ASSERT_TRUE(
-      physical_channels.gravitational_transport_coupling_work
+      physical_channels.real("gravitational_transport_coupling_work")
           .has_value());
   EXPECT_NEAR(
-      *physical_channels.gravitational_energy_change,
+      *physical_channels.real("gravitational_energy_change"),
       -0.1,
       1.0e-15);
   EXPECT_NEAR(
-      *physical_channels.gravitational_transport_coupling_work,
+      *physical_channels.real("gravitational_transport_coupling_work"),
       -0.08,
       1.0e-15);
   EXPECT_FALSE(
-      physical_channels.bulk_viscous_dissipation_rate
+      physical_channels.real("bulk_viscous_dissipation_rate")
           .has_value());
   EXPECT_FALSE(
-      physical_channels.external_pressure_work.has_value());
+      physical_channels.real("external_pressure_work").has_value());
   ASSERT_TRUE(
       step_account->modeled_energy_breakdown.transport
           .accepted_modeled_energy_change.has_value());
@@ -15500,7 +15500,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   // preceding sum per interface, 3.5, the change is -0.75; the per-channel
   // sum of the same terms, 2, would give 0.75.
   EXPECT_EQ(energy.pending_accepted_step_physical_endpoint_channels
-                ->surface_wall_energy_change,
+                ->real("surface_wall_energy_change"),
             std::optional<double>{-0.75});
   const std::vector<std::string> expected_lines{
       "[INFO] LevelSetMaintenanceWorkLedger: accepted-step energy account "

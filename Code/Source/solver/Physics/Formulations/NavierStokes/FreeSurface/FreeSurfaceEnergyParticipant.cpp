@@ -807,23 +807,19 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
             throw std::logic_error(
                 "[svMultiPhysics::Application] Accepted residual-work stage does not match the physical maintenance-chain start.");
           }
+          // The residual works by name, in the order of the channel
+          // names (FreeSurfaceResidualWorkChannels' members).
           auto& physical_channels =
               *pending_accepted_step_physical_endpoint_channels;
-          physical_channels.convection_work =
-              residual_work_stage.channels.convection;
-          physical_channels.pressure_continuity_work =
-              residual_work_stage.channels.pressure_continuity;
-          physical_channels.nonconservative_body_force_work =
-              residual_work_stage.channels
-                  .nonconservative_body_force;
-          physical_channels.weak_boundary_work =
-              residual_work_stage.channels.weak_boundary;
-          physical_channels.vms_pspg_work =
-              residual_work_stage.channels.vms_pspg;
-          physical_channels.cut_stabilization_work =
-              residual_work_stage.channels.cut_stabilization;
-          physical_channels.ghost_penalty_work =
-              residual_work_stage.channels.ghost_penalty;
+          const auto names = physical_channels.names("residual_work");
+          const auto& works = residual_work_stage.channels;
+          physical_channels.set(names[0], works.convection)
+              .set(names[1], works.pressure_continuity)
+              .set(names[2], works.nonconservative_body_force)
+              .set(names[3], works.weak_boundary)
+              .set(names[4], works.vms_pspg)
+              .set(names[5], works.cut_stabilization)
+              .set(names[6], works.ghost_penalty);
         }
         logLevelSetMaintenancePhysicalEndpointChannels(
             account,
@@ -1314,23 +1310,15 @@ void EnergyParticipant::publishAcceptedEnergy(
                 ->maintenance_start
                 ->algebraic_state_revision ==
             residual_work_stage.algebraic_state_revision;
+    const auto& physical_channels =
+        pending_accepted_step_physical_endpoint_channels;
     const bool physical_channel_connection_complete =
-        pending_accepted_step_physical_endpoint_channels
-                .has_value() &&
-        pending_accepted_step_physical_endpoint_channels
-            ->convection_work.has_value() &&
-        pending_accepted_step_physical_endpoint_channels
-            ->pressure_continuity_work.has_value() &&
-        pending_accepted_step_physical_endpoint_channels
-            ->nonconservative_body_force_work.has_value() &&
-        pending_accepted_step_physical_endpoint_channels
-            ->weak_boundary_work.has_value() &&
-        pending_accepted_step_physical_endpoint_channels
-            ->vms_pspg_work.has_value() &&
-        pending_accepted_step_physical_endpoint_channels
-            ->cut_stabilization_work.has_value() &&
-        pending_accepted_step_physical_endpoint_channels
-            ->ghost_penalty_work.has_value();
+        physical_channels.has_value() &&
+        std::ranges::all_of(
+            physical_channels->names("residual_work"),
+            [&](const std::string& name) {
+              return physical_channels->real(name).has_value();
+            });
     // Map entry R2.133; rank 0 prints it.
     keepConsolePrecision();
     logRecord(LogRecord("LevelSetEnergyParticipant", "residual work stage")

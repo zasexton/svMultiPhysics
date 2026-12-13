@@ -33,7 +33,6 @@ using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintena
 using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceWorkAttempt;
 using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenanceAcceptedStepEnergyAccount;
 using svmp::Physics::formulations::navier_stokes::free_surface::aggregateLevelSetMaintenanceAcceptedStepEnergy;
-using svmp::Physics::formulations::navier_stokes::free_surface::LevelSetMaintenancePhysicalEndpointChannels;
 using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannels;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateFreeSurfaceResidualWorkChannels;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateLevelSetMaintenancePhysicalEndpointChannels;

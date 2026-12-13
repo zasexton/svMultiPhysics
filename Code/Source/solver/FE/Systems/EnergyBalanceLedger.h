@@ -302,14 +302,6 @@ void deriveChannels(std::span<const ChannelDeclaration> channels, RecordValues& 
     std::string_view failure,
     std::span<const std::string_view> instances = {});
 
-/// sum(after) - before[0] - before[1] - ..., evaluated left to right.
-[[nodiscard]] double energyChange(std::span<const double> after,
-                                  std::span<const double> before) noexcept;
-
-/// @p energy_change - dt * @p power: the transport-coupling work of a stored
-/// energy whose endpoint power is declared.
-[[nodiscard]] double transportCouplingWork(double energy_change, double dt, double power) noexcept;
-
 /**
  * @brief The pairing R(x)[x] of one declared work channel's residual with the
  *        converged state x.

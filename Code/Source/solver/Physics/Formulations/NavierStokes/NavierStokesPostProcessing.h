@@ -1309,6 +1309,70 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
     return checks;
 }
 
+// ---------------------------------------------------------------------------
+// The physical endpoint channels of the accepted-step maintenance account
+// (map entry R2.139): the inputs they read, then the channels derived from
+// the account's post-transport endpoint ("post_transport.<member>") and the
+// preceding accepted energies, each absent when a value it reads is absent
+// ---------------------------------------------------------------------------
+
+/// A post-transport endpoint, a finite positive duration and finite preceding energies.
+[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> maintenancePhysicalEndpointInputs()
+{
+    static const std::array<FE::systems::ChannelDeclaration, 4> channels{{
+        {.name = "post_transport.algebraic_state_revision", .finite = false},
+        {.name = "dt", .positive = true},
+        {.name = "preceding_gravitational_energy", .presence = FE::systems::ChannelPresence::Optional},
+        {.name = "preceding_surface_wall_energy", .presence = FE::systems::ChannelPresence::Optional},
+    }};
+    return channels;
+}
+
+/// The channels in derive order (each coupling work after its energy change), finite when present and the
+/// dissipation nonnegative: the energy changes since the preceding accepted group, the coupling works (the change
+/// minus dt times the endpoint potential power), the dissipation and the exterior work (dt times the power).
+[[nodiscard]] inline std::span<const FE::systems::ChannelDeclaration> maintenancePhysicalEndpointChannels()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    static const std::array<FE::systems::ChannelDeclaration, 6> channels{{
+        {.name = "surface_wall_energy_change",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"post_transport.liquid_gas_surface_energy"}}},
+                                {.factors = {{"post_transport.solid_liquid_wall_energy"}}},
+                                {.factors = {{"preceding_surface_wall_energy"}}}},
+                      .signs = {1, 1, -1}},
+         .presence = kOptional},
+        {.name = "surface_transport_coupling_work",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"surface_wall_energy_change"}}},
+                                {.factors = {{"dt"}, {"post_transport.surface_wall_potential_power"}}}},
+                      .signs = {1, -1}},
+         .presence = kOptional},
+        {.name = "gravitational_energy_change",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"post_transport.gravitational_energy"}}},
+                                {.factors = {{"preceding_gravitational_energy"}}}},
+                      .signs = {1, -1}},
+         .presence = kOptional},
+        {.name = "gravitational_transport_coupling_work",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"gravitational_energy_change"}}},
+                                {.factors = {{"dt"}, {"post_transport.gravitational_potential_power"}}}},
+                      .signs = {1, -1}},
+         .presence = kOptional},
+        {.name = "bulk_viscous_dissipation_rate", .nonnegative = true,
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"post_transport.bulk_viscous_dissipation_rate"}}}}},
+         .presence = kOptional},
+        {.name = "external_pressure_work",
+         .identity = {.rule = Rule::LinearCombination,
+                      .terms = {{.factors = {{"dt"}, {"post_transport.external_pressure_power"}}}}},
+         .presence = kOptional},
+    }};
+    return channels;
+}
+
 } // namespace post
 } // namespace navier_stokes
 } // namespace formulations

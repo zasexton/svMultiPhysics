@@ -317,20 +317,6 @@ double sumInOrder(std::span<const double> values, std::span<const int> signs) no
     return sum;
 }
 
-double energyChange(std::span<const double> after, std::span<const double> before) noexcept
-{
-    double change = sumInOrder(after);
-    for (const double value : before) {
-        change -= value;
-    }
-    return change;
-}
-
-double transportCouplingWork(double energy_change, double dt, double power) noexcept
-{
-    return energy_change - dt * power;
-}
-
 // ---------------------------------------------------------------------------
 // Channel checks and derives over named values
 // ---------------------------------------------------------------------------

@@ -281,10 +281,12 @@ TEST(EnergyBalanceLedger, SumsAndIdentityHelpersFoldLeftToRight)
     EXPECT_TRUE(sameBits(systems::sumInOrder(difference, add_subtract), 0.7 - 0.25 * 0.9));
     const std::vector<int> all_added{1, 1, 1, 1};
     EXPECT_TRUE(sameBits(systems::sumInOrder(terms, all_added), systems::sumInOrder(terms)));
-    const std::vector<double> after{0.1, 0.2};
-    const std::vector<double> before{0.3};
-    EXPECT_TRUE(sameBits(systems::energyChange(after, before), (0.1 + 0.2) - 0.3));
-    EXPECT_TRUE(sameBits(systems::transportCouplingWork(0.7, 0.25, 0.9), 0.7 - 0.25 * 0.9));
+    // A stored-energy change (after, after, before) and a transport-coupling
+    // work (the change, then dt * power) are signed sums.
+    const std::vector<double> change{0.1, 0.2, 0.3};
+    EXPECT_TRUE(sameBits(systems::sumInOrder(change, add_add_subtract), (0.1 + 0.2) - 0.3));
+    const std::vector<double> coupling{0.7, 0.25 * 0.9};
+    EXPECT_TRUE(sameBits(systems::sumInOrder(coupling, add_subtract), 0.7 - 0.25 * 0.9));
 }
 
 TEST(EnergyBalanceLedger, IdentityChannelsAreEvaluatedOnlyByTheLedger)

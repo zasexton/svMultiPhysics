@@ -510,9 +510,9 @@ void setAccountEndpoint(
       .set(prefix + "modeled_stored_energy", endpoint->modeled_stored_energy);
 }
 
-/// An accepted-step account's values, with its modeled-energy breakdown and
-/// its three endpoints.
-FE::RecordValues accountRecordValues(
+} // namespace
+
+FE::RecordValues levelSetMaintenanceAcceptedStepEnergyValues(
     const LevelSetMaintenanceAcceptedStepEnergyAccount& account)
 {
   FE::RecordValues values;
@@ -530,8 +530,6 @@ FE::RecordValues accountRecordValues(
   setAccountEndpoint(values, "maintenance_end", account.maintenance_end);
   return values;
 }
-
-} // namespace
 
 std::optional<LevelSetMaintenanceAcceptedStepEnergyAccount>
 aggregateLevelSetMaintenanceAcceptedStepEnergy(
@@ -1480,7 +1478,8 @@ void logLevelSetMaintenanceAcceptedStepEnergyAccount(
     const LevelSetMaintenanceAcceptedStepEnergyAccount& account)
 {
   // Map entry R2.135; rank 0 prints it.
-  logRecord(FE::renderRecord(levelSetMaintenanceAcceptedStepEnergyRecordLayout(), accountRecordValues(account), true));
+  logRecord(FE::renderRecord(levelSetMaintenanceAcceptedStepEnergyRecordLayout(),
+                             levelSetMaintenanceAcceptedStepEnergyValues(account), true));
 }
 
 void logLevelSetMaintenanceWorkPublishedSince(

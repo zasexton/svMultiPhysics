@@ -35,6 +35,7 @@
 
 namespace svmp::FE {
 class LogRecord;
+class RecordValues;
 }
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
@@ -343,7 +344,21 @@ void logLevelSetMaintenanceWorkRows(
 void logLevelSetMaintenanceWorkAttempts(
     std::span<const LevelSetMaintenanceWorkAttempt> attempts);
 
-/** Log the accepted-step maintenance energy account. */
+/**
+ * The values of an accepted-step account by member name, for a record layout
+ * (FE::renderRecord): step, attempt, time, dt, transaction_count, row_count
+ * and the two endpoint residuals; "<substage>.<member>" for each substage of
+ * the modeled-energy breakdown; and "<endpoint>.<member>" for each endpoint
+ * (maintenance_start, post_transport, maintenance_end), an absent endpoint
+ * entering only "<endpoint>.algebraic_state_revision", as the absent value.
+ */
+[[nodiscard]] FE::RecordValues levelSetMaintenanceAcceptedStepEnergyValues(
+    const LevelSetMaintenanceAcceptedStepEnergyAccount& account);
+
+/**
+ * Log the accepted-step maintenance energy account (map entry R2.135;
+ * levelSetMaintenanceAcceptedStepEnergyValues).
+ */
 void logLevelSetMaintenanceAcceptedStepEnergyAccount(
     const LevelSetMaintenanceAcceptedStepEnergyAccount& account);
 
