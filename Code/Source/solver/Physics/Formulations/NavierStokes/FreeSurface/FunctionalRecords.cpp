@@ -525,6 +525,24 @@ const char* contactLawText(FreeSurfaceContactLaw law) noexcept
     return law == FreeSurfaceContactLaw::DynamicRenE ? "DynamicRenE" : "PrescribedAngle";
 }
 
+/// The printed word of a contact motion.
+const char* contactMotionText(FreeSurfaceContactMotion motion) noexcept
+{
+    switch (motion) {
+    case FreeSurfaceContactMotion::Absent:
+        break;
+    case FreeSurfaceContactMotion::Stationary:
+        return "Stationary";
+    case FreeSurfaceContactMotion::Advancing:
+        return "Advancing";
+    case FreeSurfaceContactMotion::Receding:
+        return "Receding";
+    case FreeSurfaceContactMotion::Mixed:
+        return "Mixed";
+    }
+    return "Absent";
+}
+
 /// The declared functional record's values (map entry R2.11): the
 /// declaration's values and words; its active-volume energy parameters, or
 /// only the density, as the absent value, without them; one row of the group
@@ -571,6 +589,201 @@ RecordValues functionalDeclarationRecordValues(const FreeSurfaceDiscreteFunction
             .set("contact_stage_mobility", contact.mobility)
             .set("contact_stage_slip_length", contact.slip_length)
             .set("contact_stage_viscosity", contact.dynamic_viscosity);
+    }
+    return values;
+}
+
+/// The accepted functional history record's values (map entry R2.6): the
+/// record's step, revisions, declaration words, geometry revision and
+/// functional state; each optional channel's values, or only its first
+/// value, as the absent value, without the channel; one row of the group
+/// "walls" per wall; and the contact stage's values, its integrator
+/// parameters and one row of "contact_walls" per contact-stage wall, with
+/// the kinematics of the wall's marker, or only the stage time, as the
+/// absent value, without a contact stage.
+RecordValues functionalHistoryRecordValues(const FreeSurfaceDiscreteFunctionalHistoryRecord& record)
+{
+    const auto& declaration = record.declaration;
+    const auto& revision = record.geometry_revision;
+    const auto& state = record.state;
+    RecordValues values;
+    values.set("accepted_step", record.accepted_step)
+        .set("accepted_time", record.accepted_time)
+        .set("dt", record.dt)
+        .set("pre_maintenance_endpoint_state_revision", record.pre_maintenance_endpoint_state_revision)
+        .set("state_revision", record.state_revision)
+        .set("extension_map_revision", record.extension_map_revision)
+        .set("interface_marker", declaration.interface_marker)
+        .set("level_set_field", declaration.level_set_field)
+        .set("velocity_field", declaration.velocity_field)
+        .set("capillary_balance_method", capillaryBalanceMethodText(declaration.capillary_balance_method))
+        .set("capillary_balance_qualification",
+             capillaryBalanceQualificationText(declaration.capillary_balance_qualification))
+        .set("geometry_source_id", revision.source_id)
+        .set("geometry_domain_id", revision.domain_id)
+        .set("geometry_isovalue", revision.isovalue)
+        .set("source_layout_revision", revision.source_layout_revision)
+        .set("source_value_revision", revision.source_value_revision)
+        .set("mesh_geometry_revision", revision.mesh_geometry_revision)
+        .set("mesh_topology_revision", revision.mesh_topology_revision)
+        .set("ownership_revision", revision.ownership_revision)
+        .set("numbering_revision", revision.numbering_revision)
+        .set("quadrature_policy_key", revision.quadrature_policy_key)
+        .set("snapshot_revision", revision.snapshot_revision_key)
+        .set("cut_topology_revision", record.cut_topology_revision)
+        .set("geometry_pruning_occurred", record.geometry_pruning_occurred)
+        .set("liquid_side", activeSideText(state.active_side))
+        .set("surface_tension", state.surface_tension)
+        .set("volume_multiplier", state.volume_multiplier)
+        .set("liquid_volume", state.owned_liquid_volume)
+        .set("liquid_gas_area", state.owned_liquid_gas_area)
+        .set("wetted_wall_area", state.owned_wetted_wall_area)
+        .set("contact_measure", state.owned_contact_measure)
+        .set("liquid_gas_surface_energy", state.liquid_gas_surface_energy)
+        .set("young_wall_energy", state.young_wall_energy)
+        .set("volume_constraint_potential", state.volume_constraint_potential)
+        .set("total_potential", state.total_potential)
+        .set("owner", declaration.owner_component);
+    if (record.endpoint_functional_power.has_value()) {
+        const auto& power = *record.endpoint_functional_power;
+        values.set("endpoint_liquid_volume_power", power.owned_liquid_volume_variation)
+            .set("endpoint_liquid_gas_area_power", power.owned_liquid_gas_area_variation)
+            .set("endpoint_wetted_wall_area_power", power.owned_wetted_wall_area_variation)
+            .set("endpoint_liquid_gas_surface_energy_power", power.liquid_gas_surface_energy_variation)
+            .set("endpoint_young_wall_energy_power", power.young_wall_energy_variation)
+            .set("endpoint_volume_constraint_power", power.volume_constraint_potential_variation)
+            .set("endpoint_total_functional_power", power.total_potential_variation);
+    } else {
+        values.setAbsent("endpoint_liquid_volume_power");
+    }
+    if (record.active_volume_energy.has_value()) {
+        const auto& energy = *record.active_volume_energy;
+        values.set("active_volume_qpoints", energy.owned_quadrature_point_count)
+            .set("active_volume_liquid_measure", energy.owned_liquid_volume)
+            .set("kinetic_energy", energy.kinetic_energy)
+            .set("gravitational_energy", energy.gravitational_energy)
+            .set("gravitational_potential_power", energy.gravitational_potential_power)
+            .set("active_volume_total_energy", energy.total_energy);
+    } else {
+        values.setAbsent("active_volume_qpoints");
+    }
+    if (record.active_volume_dissipation.has_value()) {
+        const auto& dissipation = *record.active_volume_dissipation;
+        values.set("active_volume_dissipation_qpoints", dissipation.owned_quadrature_point_count)
+            .set("active_volume_dissipation_liquid_measure", dissipation.owned_liquid_volume)
+            .set("bulk_viscous_dissipation_rate", dissipation.bulk_viscous_dissipation_rate);
+    } else {
+        values.setAbsent("active_volume_dissipation_qpoints");
+    }
+    if (record.external_pressure_power.has_value()) {
+        const auto& pressure = *record.external_pressure_power;
+        values.set("exterior_pressure_surface_qpoints", pressure.owned_quadrature_point_count)
+            .set("exterior_pressure_surface_area", pressure.owned_liquid_gas_area)
+            .set("exterior_pressure_outward_liquid_flux_rate", pressure.outward_liquid_volume_flux_rate)
+            .set("exterior_pressure", pressure.external_pressure)
+            .set("exterior_pressure_power", pressure.external_pressure_power);
+    } else {
+        values.setAbsent("exterior_pressure_surface_qpoints");
+    }
+    if (record.backward_euler_kinetic_work.has_value()) {
+        const auto& work = *record.backward_euler_kinetic_work;
+        values.set("backward_euler_previous_velocity_revision", work.previous_velocity_revision)
+            .set("backward_euler_endpoint_velocity_revision", work.endpoint_velocity_revision)
+            .set("backward_euler_kinetic_before_on_endpoint_domain", work.kinetic_energy_before_on_endpoint_domain)
+            .set("backward_euler_kinetic_after", work.kinetic_energy_after)
+            .set("backward_euler_kinetic_change_on_endpoint_domain", work.kinetic_energy_change_on_endpoint_domain)
+            .set("backward_euler_step_integrated_inertia_work", work.step_integrated_inertia_work)
+            .set("backward_euler_time_discretization_loss", work.time_discretization_loss)
+            .set("backward_euler_kinetic_identity_residual", work.identity_residual);
+    } else {
+        values.setAbsent("backward_euler_previous_velocity_revision");
+    }
+    for (const auto& wall : state.walls) {
+        values.addRow("walls")
+            .set("wall_marker", wall.boundary_marker)
+            .set("wall_equilibrium_contact_angle_radians", wall.equilibrium_contact_angle_radians)
+            .set("wall_wetted_area", wall.owned_wetted_wall_area)
+            .set("wall_contact_measure", wall.owned_contact_measure)
+            .set("wall_young_energy", wall.young_wall_energy);
+    }
+    if (!record.contact_stage.has_value()) {
+        values.setAbsent("contact_stage_time");
+        return values;
+    }
+    const auto& contact_stage = *record.contact_stage;
+    const auto& stage_level = contact_stage.stage_level;
+    values.set("contact_stage_time", stage_level.state_time)
+        .set("contact_stage_alpha_f", stage_level.stage_fraction)
+        .set("contact_stage_previous_state_revision", contact_stage.previous_state_revision)
+        .set("contact_stage_endpoint_state_revision", contact_stage.endpoint_state_revision)
+        .set("contact_stage_state_revision", contact_stage.stage_state_revision)
+        .set("contact_stage_snapshot_revision", contact_stage.geometry_revision.snapshot_revision_key)
+        .set("contact_stage_source_value_revision", contact_stage.geometry_revision.source_value_revision)
+        .set("contact_stage_measure", contact_stage.state.owned_contact_measure)
+        .set("contact_stage_wetted_wall_measure", contact_stage.state.owned_wetted_wall_measure)
+        .set("contact_stage_line_friction_dissipation", contact_stage.state.line_friction_dissipation)
+        .set("contact_stage_wall_slip_dissipation", contact_stage.state.wall_slip_dissipation)
+        .set("contact_stage_total_dissipation", contact_stage.state.total_dissipation)
+        .set("contact_stage_generalized_alpha", stage_level.integrator_parameters);
+    for (const auto& contact : contact_stage.state.walls) {
+        auto& row = values.addRow("contact_walls");
+        row.set("contact_wall_marker", contact.boundary_marker)
+            .set("contact_law", contactLawText(contact.law))
+            .set("contact_equilibrium_angle_radians", contact.equilibrium_contact_angle_radians)
+            .set("contact_mobility", contact.mobility)
+            .set("contact_slip_length", contact.slip_length)
+            .set("contact_dynamic_viscosity", contact.dynamic_viscosity)
+            .set("contact_qpoints", contact.owned_quadrature_point_count)
+            .set("contact_advancing_qpoints", contact.owned_advancing_point_count)
+            .set("contact_receding_qpoints", contact.owned_receding_point_count)
+            .set("contact_stationary_qpoints", contact.owned_stationary_point_count)
+            .set("contact_measure", contact.owned_contact_measure)
+            .set("contact_motion", contactMotionText(contact.motion))
+            .set("contact_line_friction_dissipation", contact.line_friction_dissipation)
+            .set("contact_speed_squared_integral", contact.contact_speed_squared_integral)
+            .set("contact_wetted_wall_qpoints", contact.owned_wetted_wall_quadrature_point_count)
+            .set("contact_wetted_wall_measure", contact.owned_wetted_wall_measure)
+            .set("contact_wall_slip_speed_integral", contact.wall_slip_speed_integral)
+            .set("contact_wall_slip_speed_squared_integral", contact.wall_slip_speed_squared_integral)
+            .set("contact_wall_slip_dissipation", contact.wall_slip_dissipation)
+            .set("contact_mean_wall_slip_speed", contact.mean_wall_slip_speed)
+            .set("contact_mean_position", contact.mean_contact_position)
+            .set("contact_mean_wall_normal", contact.mean_wall_normal)
+            .set("contact_mean_footprint_direction", contact.mean_footprint_direction)
+            .set("contact_mean_contact_line_tangent", contact.mean_contact_line_tangent)
+            .set("contact_mean_wall_tangential_velocity", contact.mean_wall_tangential_velocity);
+        const auto kinematics = std::find_if(
+            record.contact_line_kinematics.begin(), record.contact_line_kinematics.end(),
+            [&](const auto& candidate) { return candidate.boundary_marker == contact.boundary_marker; });
+        if (kinematics != record.contact_line_kinematics.end()) {
+            row.set("contact_geometric_previous_accepted_step", kinematics->previous_accepted_step)
+                .set("contact_geometric_previous_accepted_time", kinematics->previous_accepted_time)
+                .set("contact_geometric_previous_stage_time", kinematics->previous_stage_time)
+                .set("contact_geometric_previous_stage_state_revision", kinematics->previous_stage_state_revision)
+                .set("contact_geometric_previous_snapshot_revision", kinematics->previous_snapshot_revision_key)
+                .set("contact_geometric_stage_time_interval", kinematics->stage_time_interval)
+                .set("contact_projected_centroid_speed", kinematics->projected_contact_centroid_speed)
+                .set("contact_geometric_mean_fluid_speed", kinematics->mean_fluid_contact_speed)
+                .set("contact_fluid_minus_geometric_speed", kinematics->fluid_minus_geometric_contact_speed)
+                .set("contact_geometric_previous_mean_position", kinematics->previous_mean_contact_position)
+                .set("contact_geometric_projection_direction", kinematics->projection_direction);
+        } else {
+            row.setAbsent("contact_geometric_previous_accepted_step");
+        }
+        // The five contact means are present together, with the angle's mean.
+        if (contact.mean_dynamic_angle_radians.has_value()) {
+            row.set("contact_mean_dynamic_angle_radians", *contact.mean_dynamic_angle_radians)
+                .set("contact_mean_dynamic_cosine", *contact.mean_dynamic_cosine)
+                .set("contact_mean_speed", *contact.mean_contact_speed)
+                .set("contact_mean_constitutive_residual", *contact.mean_constitutive_residual)
+                .set("contact_mean_absolute_constitutive_residual", *contact.mean_absolute_constitutive_residual);
+        } else {
+            row.setAbsent("contact_mean_dynamic_angle_radians")
+                .setAbsent("contact_mean_dynamic_cosine")
+                .setAbsent("contact_mean_speed")
+                .setAbsent("contact_mean_constitutive_residual")
+                .setAbsent("contact_mean_absolute_constitutive_residual");
+        }
     }
     return values;
 }
@@ -2570,232 +2783,10 @@ void FunctionalRecords::recordAcceptedFunctionals(
                 .contact_line_kinematics =
                     accepted.contact_line_kinematics,
             });
-        const auto& revision = accepted.geometry_revision;
-        const auto& state = accepted.state;
         // The history record (map entry R2.6), the walls and the
-        // contact-stage walls as child lines.
-        LogRecord log_line("FunctionalRecords", "accepted free-surface functionals");
-        log_line.diagnostic("free_surface_discrete_functional_history")
-            .value("accepted_step", accepted_step)
-            .value("accepted_time", accepted_time)
-            .value("dt", dt)
-            .value("pre_maintenance_endpoint_state_revision", pre_maintenance_endpoint_state_revision)
-            .value("state_revision", state_revision)
-            .boolean("extension_map_revision_available", extension_map_revision.has_value())
-            .value("extension_map_revision", extension_map_revision.value_or(0u))
-            .value("interface_marker", declaration.interface_marker)
-            .value("level_set_field", declaration.level_set_field)
-            .value("velocity_field", declaration.velocity_field)
-            .text("capillary_balance_method",
-                  declaration.capillary_balance_method ==
-                          FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity
-                      ? "discrete_energy_volume_stationarity"
-                      : "unselected")
-            .text("capillary_balance_qualification",
-                  declaration.capillary_balance_qualification == FreeSurfaceCapillaryBalanceQualification::Qualified
-                      ? "qualified"
-                      : declaration.capillary_balance_qualification ==
-                                FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly
-                            ? "prerequisite_only"
-                            : "unselected")
-            .quoted("geometry_source_id", revision.source_id)
-            .quoted("geometry_domain_id", revision.domain_id)
-            .value("geometry_isovalue", revision.isovalue)
-            .value("source_layout_revision", revision.source_layout_revision)
-            .value("source_value_revision", revision.source_value_revision)
-            .value("mesh_geometry_revision", revision.mesh_geometry_revision)
-            .value("mesh_topology_revision", revision.mesh_topology_revision)
-            .value("ownership_revision", revision.ownership_revision)
-            .value("numbering_revision", revision.numbering_revision)
-            .value("quadrature_policy_key", revision.quadrature_policy_key)
-            .value("snapshot_revision", revision.snapshot_revision_key)
-            .value("cut_topology_revision", accepted.cut_topology_revision)
-            .boolean("geometry_pruning_occurred", accepted.geometry_pruning_occurred)
-            .text("liquid_side", state.active_side == geometry::CutIntegrationSide::Negative ? "Negative" : "Positive")
-            .value("surface_tension", state.surface_tension)
-            .value("volume_multiplier", state.volume_multiplier)
-            .value("liquid_volume", state.owned_liquid_volume)
-            .value("liquid_gas_area", state.owned_liquid_gas_area)
-            .value("wetted_wall_area", state.owned_wetted_wall_area)
-            .value("contact_measure", state.owned_contact_measure)
-            .value("liquid_gas_surface_energy", state.liquid_gas_surface_energy)
-            .value("young_wall_energy", state.young_wall_energy)
-            .value("volume_constraint_potential", state.volume_constraint_potential)
-            .value("total_potential", state.total_potential)
-            .value("wall_count", state.walls.size())
-            .quoted("owner", declaration.owner_component);
-        if (accepted.endpoint_functional_power.has_value()) {
-            const auto& power = *accepted.endpoint_functional_power;
-            log_line.value("endpoint_liquid_volume_power", power.owned_liquid_volume_variation)
-                .value("endpoint_liquid_gas_area_power", power.owned_liquid_gas_area_variation)
-                .value("endpoint_wetted_wall_area_power", power.owned_wetted_wall_area_variation)
-                .value("endpoint_liquid_gas_surface_energy_power", power.liquid_gas_surface_energy_variation)
-                .value("endpoint_young_wall_energy_power", power.young_wall_energy_variation)
-                .value("endpoint_volume_constraint_power", power.volume_constraint_potential_variation)
-                .value("endpoint_total_functional_power", power.total_potential_variation);
-        }
-        if (accepted.active_volume_energy.has_value()) {
-            const auto& energy = *accepted.active_volume_energy;
-            log_line.value("active_volume_qpoints", energy.owned_quadrature_point_count)
-                .value("active_volume_liquid_measure", energy.owned_liquid_volume)
-                .value("kinetic_energy", energy.kinetic_energy)
-                .value("gravitational_energy", energy.gravitational_energy)
-                .value("gravitational_potential_power", energy.gravitational_potential_power)
-                .value("active_volume_total_energy", energy.total_energy);
-        }
-        if (accepted.active_volume_dissipation.has_value()) {
-            const auto& dissipation = *accepted.active_volume_dissipation;
-            log_line.value("active_volume_dissipation_qpoints", dissipation.owned_quadrature_point_count)
-                .value("active_volume_dissipation_liquid_measure", dissipation.owned_liquid_volume)
-                .value("bulk_viscous_dissipation_rate", dissipation.bulk_viscous_dissipation_rate);
-        }
-        if (accepted.external_pressure_power.has_value()) {
-            const auto& pressure = *accepted.external_pressure_power;
-            log_line.value("exterior_pressure_surface_qpoints", pressure.owned_quadrature_point_count)
-                .value("exterior_pressure_surface_area", pressure.owned_liquid_gas_area)
-                .value("exterior_pressure_outward_liquid_flux_rate", pressure.outward_liquid_volume_flux_rate)
-                .value("exterior_pressure", pressure.external_pressure)
-                .value("exterior_pressure_power", pressure.external_pressure_power);
-        }
-        if (accepted.backward_euler_kinetic_work.has_value()) {
-            const auto& work = *accepted.backward_euler_kinetic_work;
-            log_line.value("backward_euler_previous_velocity_revision", work.previous_velocity_revision)
-                .value("backward_euler_endpoint_velocity_revision", work.endpoint_velocity_revision)
-                .value("backward_euler_kinetic_before_on_endpoint_domain",
-                       work.kinetic_energy_before_on_endpoint_domain)
-                .value("backward_euler_kinetic_after", work.kinetic_energy_after)
-                .value("backward_euler_kinetic_change_on_endpoint_domain",
-                       work.kinetic_energy_change_on_endpoint_domain)
-                .value("backward_euler_step_integrated_inertia_work", work.step_integrated_inertia_work)
-                .value("backward_euler_time_discretization_loss", work.time_discretization_loss)
-                .value("backward_euler_kinetic_identity_residual", work.identity_residual);
-        }
-        for (const auto& wall : state.walls) {
-            log_line.child("free_surface_wall_history", {"accepted_step", "interface_marker"})
-                .value("wall_marker", wall.boundary_marker)
-                .optionalReal("wall_equilibrium_contact_angle_radians", wall.equilibrium_contact_angle_radians)
-                .value("wall_wetted_area", wall.owned_wetted_wall_area)
-                .value("wall_contact_measure", wall.owned_contact_measure)
-                .value("wall_young_energy", wall.young_wall_energy);
-        }
-        if (accepted.contact_stage.has_value()) {
-            const auto& contact_stage = *accepted.contact_stage;
-            const auto& stage_level = contact_stage.stage_level;
-            log_line.value("contact_stage_time", stage_level.state_time)
-                .value("contact_stage_alpha_f", stage_level.stage_fraction)
-                .value("contact_stage_previous_state_revision", contact_stage.previous_state_revision)
-                .value("contact_stage_endpoint_state_revision", contact_stage.endpoint_state_revision)
-                .value("contact_stage_state_revision", contact_stage.stage_state_revision)
-                .value("contact_stage_snapshot_revision", contact_stage.geometry_revision.snapshot_revision_key)
-                .value("contact_stage_source_value_revision", contact_stage.geometry_revision.source_value_revision)
-                .value("contact_stage_measure", contact_stage.state.owned_contact_measure)
-                .value("contact_stage_wetted_wall_measure", contact_stage.state.owned_wetted_wall_measure)
-                .value("contact_stage_line_friction_dissipation", contact_stage.state.line_friction_dissipation)
-                .value("contact_stage_wall_slip_dissipation", contact_stage.state.wall_slip_dissipation)
-                .value("contact_stage_total_dissipation", contact_stage.state.total_dissipation);
-            // The level's integrator parameters in list order, each keyed by
-            // the record's parameter key and the entry's name, or "none".
-            const std::string parameters_key = "contact_stage_generalized_alpha";
-            if (!stage_level.integrator_parameters.empty()) {
-                for (const auto& [name, parameter] : stage_level.integrator_parameters) {
-                    log_line.value(parameters_key + "_" + name, parameter);
-                }
-            } else {
-                log_line.text(parameters_key, "none");
-            }
-            for (const auto& contact : contact_stage.state.walls) {
-                const char* motion = "Absent";
-                switch (contact.motion) {
-                case FreeSurfaceContactMotion::Absent:
-                    break;
-                case FreeSurfaceContactMotion::Stationary:
-                    motion = "Stationary";
-                    break;
-                case FreeSurfaceContactMotion::Advancing:
-                    motion = "Advancing";
-                    break;
-                case FreeSurfaceContactMotion::Receding:
-                    motion = "Receding";
-                    break;
-                case FreeSurfaceContactMotion::Mixed:
-                    motion = "Mixed";
-                    break;
-                }
-                auto& wall_line =
-                    log_line.child("free_surface_contact_stage_wall_history", {"accepted_step", "interface_marker"});
-                wall_line.value("contact_wall_marker", contact.boundary_marker)
-                    .text("contact_law",
-                          contact.law == FreeSurfaceContactLaw::DynamicRenE ? "DynamicRenE"
-                                                                                       : "PrescribedAngle")
-                    .value("contact_equilibrium_angle_radians", contact.equilibrium_contact_angle_radians)
-                    .value("contact_mobility", contact.mobility)
-                    .value("contact_slip_length", contact.slip_length)
-                    .value("contact_dynamic_viscosity", contact.dynamic_viscosity)
-                    .value("contact_qpoints", contact.owned_quadrature_point_count)
-                    .value("contact_advancing_qpoints", contact.owned_advancing_point_count)
-                    .value("contact_receding_qpoints", contact.owned_receding_point_count)
-                    .value("contact_stationary_qpoints", contact.owned_stationary_point_count)
-                    .value("contact_measure", contact.owned_contact_measure)
-                    .text("contact_motion", motion)
-                    .value("contact_line_friction_dissipation", contact.line_friction_dissipation)
-                    .value("contact_speed_squared_integral", contact.contact_speed_squared_integral)
-                    .value("contact_wetted_wall_qpoints", contact.owned_wetted_wall_quadrature_point_count)
-                    .value("contact_wetted_wall_measure", contact.owned_wetted_wall_measure)
-                    .value("contact_wall_slip_speed_integral", contact.wall_slip_speed_integral)
-                    .value("contact_wall_slip_speed_squared_integral", contact.wall_slip_speed_squared_integral)
-                    .value("contact_wall_slip_dissipation", contact.wall_slip_dissipation);
-                const auto kinematics = std::find_if(
-                    accepted.contact_line_kinematics.begin(), accepted.contact_line_kinematics.end(),
-                    [&](const auto& candidate) { return candidate.boundary_marker == contact.boundary_marker; });
-                const bool has_kinematics = kinematics != accepted.contact_line_kinematics.end();
-                wall_line.boolean("contact_geometric_kinematics_available", has_kinematics);
-                if (has_kinematics) {
-                    wall_line.value("contact_geometric_previous_accepted_step", kinematics->previous_accepted_step)
-                        .value("contact_geometric_previous_accepted_time", kinematics->previous_accepted_time)
-                        .value("contact_geometric_previous_stage_time", kinematics->previous_stage_time)
-                        .value("contact_geometric_previous_stage_state_revision",
-                               kinematics->previous_stage_state_revision)
-                        .value("contact_geometric_previous_snapshot_revision",
-                               kinematics->previous_snapshot_revision_key)
-                        .value("contact_geometric_stage_time_interval", kinematics->stage_time_interval)
-                        .value("contact_projected_centroid_speed", kinematics->projected_contact_centroid_speed)
-                        .value("contact_geometric_mean_fluid_speed", kinematics->mean_fluid_contact_speed)
-                        .value("contact_fluid_minus_geometric_speed", kinematics->fluid_minus_geometric_contact_speed);
-                }
-                if (contact.mean_dynamic_angle_radians.has_value()) {
-                    wall_line.value("contact_mean_dynamic_angle_radians", *contact.mean_dynamic_angle_radians)
-                        .value("contact_mean_dynamic_cosine", *contact.mean_dynamic_cosine)
-                        .value("contact_mean_speed", *contact.mean_contact_speed)
-                        .value("contact_mean_constitutive_residual", *contact.mean_constitutive_residual)
-                        .value("contact_mean_absolute_constitutive_residual",
-                               *contact.mean_absolute_constitutive_residual);
-                } else {
-                    wall_line.text("contact_mean_dynamic_angle_radians", "none")
-                        .text("contact_mean_dynamic_cosine", "none")
-                        .text("contact_mean_speed", "none")
-                        .text("contact_mean_constitutive_residual", "none")
-                        .text("contact_mean_absolute_constitutive_residual", "none");
-                }
-                wall_line.optionalReal("contact_mean_wall_slip_speed", contact.mean_wall_slip_speed);
-                for (std::size_t component = 0; component < 3u; ++component) {
-                    const std::string c = std::to_string(component);
-                    wall_line.value("contact_mean_position_" + c, contact.mean_contact_position[component])
-                        .value("contact_mean_wall_normal_" + c, contact.mean_wall_normal[component])
-                        .value("contact_mean_footprint_direction_" + c, contact.mean_footprint_direction[component])
-                        .value("contact_mean_contact_line_tangent_" + c, contact.mean_contact_line_tangent[component])
-                        .value("contact_mean_wall_tangential_velocity_" + c,
-                               contact.mean_wall_tangential_velocity[component]);
-                    if (has_kinematics) {
-                        wall_line
-                            .value("contact_geometric_previous_mean_position_" + c,
-                                   kinematics->previous_mean_contact_position[component])
-                            .value("contact_geometric_projection_direction_" + c,
-                                   kinematics->projection_direction[component]);
-                    }
-                }
-            }
-        }
-        logRecord(log_line);
+        // contact-stage walls as child lines, from the record just appended.
+        logRecord(renderRecord(freeSurfaceFunctionalHistoryRecordLayout(),
+                               functionalHistoryRecordValues(functional_history_.back())));
     }
 }
 
