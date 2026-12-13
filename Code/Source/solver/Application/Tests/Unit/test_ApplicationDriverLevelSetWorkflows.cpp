@@ -15591,6 +15591,176 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// The refusals of the physical endpoint channels (map entry R2.139), their
+// texts and their types: the inputs (a post-transport endpoint, a finite
+// positive duration, finite preceding energies) are checked before the
+// channels are evaluated, and an input defect wins over a defect of the
+// evaluated channels (not finite, or a negative dissipation).  The account
+// is built by hand; the evaluation reads only the duration and the
+// post-transport endpoint.
+TEST(ApplicationDriverLevelSetWorkflows,
+     MaintenanceEndpointChannelsRefuseInvalidInputsAndResults)
+{
+  using Account =
+      application::core::LevelSetMaintenanceAcceptedStepEnergyAccount;
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kMaximum = std::numeric_limits<double>::max();
+  const std::string input_text =
+      "std::invalid_argument Physical endpoint energy channels require a "
+      "complete post-Transport endpoint, positive duration, and finite "
+      "preceding energies.";
+  const std::string result_text =
+      "std::overflow_error Physical endpoint energy-channel evaluation is not "
+      "finite or has negative dissipation.";
+  Account complete{.step = 3u, .attempt = 1u, .time = 0.15, .dt = 0.05};
+  complete.post_transport = Account::Endpoint{
+      .algebraic_state_revision = 52u,
+      .gravitational_energy = 1.5,
+      .gravitational_potential_power = -0.5,
+      .liquid_gas_surface_energy = 1.25,
+      .solid_liquid_wall_energy = -0.25,
+      .surface_wall_potential_power = 0.75,
+      .volume_constraint_potential_power = 0.0,
+      .bulk_viscous_dissipation_rate = 0.125,
+      .external_pressure_power = 2.0,
+  };
+  auto without_endpoint = complete;
+  without_endpoint.post_transport.reset();
+  auto nan_dt = complete;
+  nan_dt.dt = kNaN;
+  auto zero_dt = complete;
+  zero_dt.dt = 0.0;
+  // DBL_MAX + DBL_MAX overflows: the surface and wall change is infinite.
+  auto infinite_change = complete;
+  infinite_change.post_transport->liquid_gas_surface_energy = kMaximum;
+  infinite_change.post_transport->solid_liquid_wall_energy = kMaximum;
+  auto negative_dissipation = complete;
+  negative_dissipation.post_transport->bulk_viscous_dissipation_rate = -1.0;
+  auto input_and_result_defects = negative_dissipation;
+  input_and_result_defects.dt = kNaN;
+  struct Case {
+    std::string name;
+    const Account* account;
+    std::optional<double> preceding_gravitational_energy;
+    std::optional<double> preceding_surface_wall_energy;
+  };
+  const std::vector<Case> cases{
+      {"complete", &complete, 2.0, 1.0},
+      {"no post-transport endpoint", &without_endpoint, 2.0, 1.0},
+      {"nan dt", &nan_dt, 2.0, 1.0},
+      {"zero dt", &zero_dt, 2.0, 1.0},
+      {"nan preceding gravitational energy", &complete, kNaN, 1.0},
+      {"nan preceding surface and wall energy", &complete, 2.0, kNaN},
+      {"infinite surface and wall change", &infinite_change, 2.0, 1.0},
+      {"negative dissipation", &negative_dissipation, 2.0, 1.0},
+      {"input and result defects", &input_and_result_defects, 2.0, 1.0},
+  };
+  std::vector<std::string> outcomes;
+  for (const auto& entry : cases) {
+    std::string outcome = entry.name + ": ";
+    try {
+      const auto channels = application::core::
+          evaluateLevelSetMaintenancePhysicalEndpointChannels(
+              *entry.account, entry.preceding_gravitational_energy,
+              entry.preceding_surface_wall_energy);
+      (void)channels;
+      outcome += "evaluated";
+    } catch (const std::invalid_argument& error) {
+      outcome += std::string("std::invalid_argument ") + error.what();
+    } catch (const std::overflow_error& error) {
+      outcome += std::string("std::overflow_error ") + error.what();
+    }
+    outcomes.push_back(std::move(outcome));
+  }
+  const std::vector<std::string> expected{
+      "complete: evaluated",
+      "no post-transport endpoint: " + input_text,
+      "nan dt: " + input_text,
+      "zero dt: " + input_text,
+      "nan preceding gravitational energy: " + input_text,
+      "nan preceding surface and wall energy: " + input_text,
+      "infinite surface and wall change: " + result_text,
+      "negative dissipation: " + result_text,
+      "input and result defects: " + input_text,
+  };
+  EXPECT_EQ(outcomes, expected);
+}
+
+// The presence branches of the physical endpoint channel record (map entry
+// R2.139) that no other golden prints: a present preceding extension-map
+// revision, and an absent surface and wall energy change (absent because the
+// preceding surface and wall energy is).  The account is the one-row account
+// of ApplicationDriverLevelSetWorkflowsMPI.
+// EnergyParticipantPrintsItsRecordsOnTheRootOnly; without preceding energies
+// and endpoint powers every channel is absent.
+TEST(ApplicationDriverLevelSetWorkflows,
+     MaintenanceEndpointChannelRecordPrintsEveryPresenceBranch)
+{
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  application::core::LevelSetAuthoritativeFunctionalValue value{
+      .interface_marker = 733,
+      .snapshot_revision = 41u,
+      .mesh_topology_revision = 42u,
+      .cut_topology_revision = 43u,
+      .active_measure = 0.5,
+      .liquid_gas_area = 2.0,
+      .surface_energy = 1.3,
+      .total_potential = 1.3,
+  };
+  application::core::LevelSetMaintenanceWorkLedger maintenance;
+  maintenance.beginTransaction(
+      application::core::LevelSetMaintenanceWorkTransaction{
+          .transaction_id = 1u,
+          .step = 3u,
+          .attempt = 1u,
+          .time = 0.15,
+          .dt = 0.05,
+          .declared_stage = application::core::LevelSetMaintenanceDeclaredStage::
+              ProspectiveAcceptedEndpoint,
+      });
+  maintenance.stageRow(
+      application::core::LevelSetMaintenanceWorkSubstage::Transport, 51u, 52u,
+      {value}, {value});
+  maintenance.commitTransaction();
+  const auto account = fs::aggregateLevelSetMaintenanceAcceptedStepEnergy(
+      maintenance.acceptedAttempts(), maintenance.acceptedRows());
+  ASSERT_TRUE(account.has_value());
+  const auto channels = fs::evaluateLevelSetMaintenancePhysicalEndpointChannels(
+      *account, std::nullopt, std::nullopt);
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+    fs::logLevelSetMaintenancePhysicalEndpointChannels(
+        *account, channels, 2u, 0.1, 61u, 62u, 63u, 64u,
+        std::optional<std::uint64_t>{7u}, 1u, 1.25, std::nullopt,
+        std::nullopt);
+  });
+  const std::vector<std::string> expected{
+      "[INFO] LevelSetEnergyBalance: maintenance physical endpoint channels "
+          "diagnostic=level_set_maintenance_physical_endpoint_channels step=3 attempt=1 time=0.15 dt=0.05 "
+          "preceding_accepted_step=2 preceding_accepted_time=0.1 preceding_state_revision=61 "
+          "preceding_snapshot_set_revision=62 preceding_mesh_topology_set_revision=63 "
+          "preceding_cut_topology_set_revision=64 preceding_extension_map_revision_available=true "
+          "preceding_extension_map_revision=7 preceding_functional_count=1 preceding_surface_wall_energy=1.25 "
+          "post_transport_algebraic_state_revision=52 post_transport_snapshot_set_revision=4352230386802321249 "
+          "post_transport_mesh_topology_set_revision=6584545793769910658 "
+          "post_transport_cut_topology_set_revision=8816861200737500067 post_transport_extension_map_revision=0 "
+          "active_volume_owner_available=false active_volume_owner_interface_marker=-1 "
+          "preceding_gravitational_energy_available=false preceding_gravitational_energy=0 "
+          "surface_wall_energy_change_available=false surface_wall_energy_change=0 "
+          "surface_transport_coupling_work_available=false surface_transport_coupling_work=0 "
+          "gravitational_energy_change_available=false gravitational_energy_change=0 "
+          "gravitational_transport_coupling_work_available=false gravitational_transport_coupling_work=0 "
+          "bulk_viscous_dissipation_rate_available=false bulk_viscous_dissipation_rate=0 "
+          "external_pressure_work_available=false external_pressure_work=0 convection_work_available=false "
+          "convection_work=0 pressure_continuity_work_available=false pressure_continuity_work=0 "
+          "nonconservative_body_force_work_available=false nonconservative_body_force_work=0 "
+          "weak_boundary_work_available=false weak_boundary_work=0 vms_pspg_work_available=false "
+          "vms_pspg_work=0 cut_stabilization_work_available=false cut_stabilization_work=0 "
+          "ghost_penalty_work_available=false ghost_penalty_work=0 complete_energy_record_connected=false",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(lines, expected);
+}
+
 TEST(ApplicationDriverLevelSetWorkflows,
      MaintenanceWorkLedgerCountsOneBulkOwnerAcrossMultipleInterfaces)
 {
