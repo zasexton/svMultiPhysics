@@ -81,7 +81,7 @@ void run_process(std::string executable, std::string input_file)
   while (waitpid(process, &status, 0) == -1) {
     if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "Could not wait for " + executable);
   }
-  if (!WIFEXITED(status)) throw std::runtime_error("Process terminated abnormally: " + executable);
+  if (WIFSIGNALED(status)) throw std::runtime_error("Process terminated by signal " + std::to_string(WTERMSIG(status)) + ": " + executable);
   status = WEXITSTATUS(status);
 #endif
   if (status != 0) throw std::runtime_error("Process exited with status " + std::to_string(status) + ": " + executable);
@@ -103,6 +103,13 @@ double cput()
 {
   const auto now = std::chrono::system_clock::now();
   return std::chrono::duration<double>(now.time_since_epoch()).count();
+}
+
+double generalized_alpha_time(const double endpoint_time,
+                              const double time_step,
+                              const double alpha_f)
+{
+  return endpoint_time - (1.0 - alpha_f) * time_step;
 }
 
 Vector<double> 

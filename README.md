@@ -1,6 +1,6 @@
 # svMultiPhysics
 
-[![Tests](https://github.com/SimVascular/svMultiPhysics/actions/workflows/tests.yml/badge.svg)](https://github.com/SimVascular/svMultiPhysics/actions/workflows/tests.yml)
+[![Tests](https://github.com/SimVascular/svMultiPhysics/actions/workflows/full-tests.yml/badge.svg)](https://github.com/SimVascular/svMultiPhysics/actions/workflows/full-tests.yml)
 [![codecov](https://codecov.io/github/SimVascular/svMultiPhysics/graph/badge.svg?token=I848DNIHSP)](https://codecov.io/github/SimVascular/svMultiPhysics)
 ![Latest Release](https://img.shields.io/github/v/release/SimVascular/svMultiPhysics?label=latest)
 ![Platform](https://img.shields.io/badge/platform-macOS%20|%20linux-blue)
@@ -13,6 +13,7 @@
 **[Running the svMultiPhysics Program](#running_svmultiphysics)**<br> 
 **[Docker Container](#docker_container)**<br>
 **[Testing](tests/README.md)**<br>
+**[Development Principles](DEVELOPMENT_PRINCIPLES.md)**<br>
 
 
 <!--- =================================================================================== -->
@@ -32,7 +33,6 @@ The [svMultiPhysics Developer Gude Documentation](https://simvascular.github.io/
 ## Test Data
 The `svMultiPhysics/test/cases` directory contains mesh, data and solver XML files that are used for testing changes made to the svMultiPhysics code base. The VTK files located in these directories don't initially contain data after cloning the svMultiPhysics repository. They are stored using `git lfs` and must be downloaded separately. See 
 [Testing](tests/README.md) for details about how to use `git lfs`.
-
 
 <!--- =================================================================================== -->
 <!---                       Building the svMultiPhysics                                   -->
@@ -107,7 +107,7 @@ To rebuild the program after making code changes
 
 ## Windows build
 
-svMultiPhysics builds on 64-bit Windows 10 or 11 with Visual Studio 2022. Use VTK, BLAS, and LAPACK built for the same toolchain, with 32-bit integers for BLAS and LAPACK (OpenBLAS works), install the [Microsoft MPI](https://www.microsoft.com/en-us/download/details.aspx?id=105289) runtime (`msmpisetup.exe`), and set `MSMPI_INC` and `MSMPI_LIB64` to the headers and libraries of the MS-MPI SDK or the conda-forge `msmpi` package. The Windows jobs in [.github/workflows/tests.yml](.github/workflows/tests.yml) show the complete setup, including Trilinos and PETSc (configured in Cygwin). From the repository root, in a Bash shell started from a Visual Studio developer prompt:
+svMultiPhysics builds on 64-bit Windows 10 or 11 with Visual Studio 2022. Use VTK, BLAS, and LAPACK built for the same toolchain, with 32-bit integers for BLAS and LAPACK (OpenBLAS works), install the [Microsoft MPI](https://www.microsoft.com/en-us/download/details.aspx?id=105289) runtime (`msmpisetup.exe`), and set `MSMPI_INC` and `MSMPI_LIB64` to the headers and libraries of the MS-MPI SDK or the conda-forge `msmpi` package. The Windows jobs in [.github/workflows/windows-tests.yml](.github/workflows/windows-tests.yml) show the complete setup, including Trilinos and PETSc (configured in Cygwin). From the repository root, in a Bash shell started from a Visual Studio developer prompt:
 
 ```bash
 cmake -S Code -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLA_VENDOR=OpenBLAS -DSV_ENABLE_DISTRIBUTION=ON
@@ -196,7 +196,7 @@ These packages may be not be available for the latest version using a package-ma
 The following CMake command-line arguments are used to build svMultiPhysics with external linear algebra packages
 ```
 -DSV_USE_TRILINOS:BOOL=ON - Sets an option for CMake to look for the Trilinos package
--DSV_PETSC_DIR:PathToPetsInstall - Sets the location where the PETSc package is installed
+-DSV_PETSC_DIR=PathToPetsInstall - Sets the location where the PETSc package is installed
 ```
 
 When built with an external linear algebra package svMultiPhysics can be run using that package by setting the **Linear_algebra** parameter in the solver input file.
