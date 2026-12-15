@@ -252,8 +252,8 @@ jobs:
             & $tool instrument --session-id $session "build/windows/bin/$binary.exe"
             if ($LASTEXITCODE) { throw "Could not instrument $binary" }
           }
-          $runtime = Get-ChildItem (Split-Path $tool) -Recurse -Filter static_covrun64.dll | Select-Object -First 1
-          Copy-Item $runtime.FullName build/windows/bin
+          $runtime = Join-Path $env:VSINSTALLDIR 'Team Tools\Dynamic Code Coverage Tools\amd64\static_covrun64.dll'
+          Copy-Item $runtime build/windows/bin
           & $tool collect --server-mode --background --session-id $session --output-format cobertura --output build/windows/coverage.xml
           if ($LASTEXITCODE) { throw 'Could not start coverage collection' }
           "COVERAGE_TOOL=$tool" >> $env:GITHUB_ENV
