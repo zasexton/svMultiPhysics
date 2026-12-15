@@ -8,6 +8,8 @@ This directory contains GitHub Actions workflows for tests, checks, Docker build
 
 The fast workflow validates Release builds on Ubuntu, macOS and Windows for pull requests.
 
+All three platforms use separate compiler caches for fast and full builds. Both workflows run pytest once per MPI rank count, with two workers for one rank and one worker for higher counts. Tests in the same file stay on the same worker.
+
 **Triggers**:
 - Pull requests
 
@@ -26,7 +28,9 @@ The fast workflow validates Release builds on Ubuntu, macOS and Windows for pull
 
 ### 2. Full Tests Workflow (`workflows/full-tests.yml`)
 
-The full workflow runs integration tests with 1, 3 and 4 MPI ranks on Ubuntu, macOS and Windows. It enables coverage and array-index checking on Ubuntu and macOS. Both workflows use the same Windows build and installer tests.
+The full workflow enables coverage and array-index checking and runs integration tests with 1, 3 and 4 MPI ranks on all three platforms.
+
+Windows packages the Release solver before rebuilding with array checks and instrumenting the solver and unit tests with Visual Studio. The `windows` artifact includes a JUnit report for each rank count and, on full runs, a combined Cobertura report (`coverage.xml`). Both workflows test the installer on a fresh runner.
 
 **Triggers**:
 - Pushes to `main`

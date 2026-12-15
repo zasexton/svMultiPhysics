@@ -166,7 +166,11 @@ include(${VTK_USE_FILE})
 set(lib ${SV_LIB_SVFSI_NAME})
 
 # coverage
-if(ENABLE_COVERAGE)
+if(ENABLE_COVERAGE AND MSVC)
+  # Embed symbols in each object for ccache and enable native static instrumentation.
+  add_compile_options(/Z7 /Od /Ob0 /bigobj)
+  add_link_options(/PROFILE)
+elseif(ENABLE_COVERAGE)
   # set compiler flags
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O0 -coverage")
 

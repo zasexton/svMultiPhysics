@@ -60,3 +60,4 @@ jobs:
     uses: ./.github/workflows/windows-tests.yml
     with:
       test_procs: *test_procs
+      full_tests: true

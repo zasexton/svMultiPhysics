@@ -6,6 +6,9 @@ on:
       test_procs:
         type: string
         required: true
+      full_tests:
+        type: boolean
+        required: true
 
 env:
   SVMP_TEST_PROCS: ${{ inputs.test_procs }}
@@ -20,6 +23,8 @@ jobs:
     env:
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_KEY: windows-msvc-${{ inputs.full_tests && 'full' || 'fast' }}-ccache-v1
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,7 +42,7 @@ jobs:
       - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
         with:
           environment-name: svmp
-          create-args: -c conda-forge vtk-base=9.7.0 vtk-io-ffmpeg=9.7.0 tbb-devel openblas libblas=*=*openblas msmpi
+          create-args: -c conda-forge vtk-base=9.7.0 vtk-io-ffmpeg=9.7.0 tbb-devel openblas libblas=*=*openblas msmpi ccache
           init-shell: none
       - name: Use the conda-forge dependencies
         run: |
@@ -115,6 +120,19 @@ jobs:
         with:
           path: C:/petsc
           key: ${{ steps.petsc.outputs.cache-primary-key }}
+      - name: Restore compiler cache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ${{ env.CCACHE_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.CCACHE_KEY }}-
+      - name: Configure compiler cache
+        run: |
+          ccache -M 1G
+          ccache -z
+          echo "CMAKE_C_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
       - name: Build the 0D interface
         run: |
           git clone https://github.com/SimVascular/svZeroDSolver.git
@@ -123,20 +141,18 @@ jobs:
             -DCMAKE_PROJECT_svZeroDSolver_INCLUDE="$PWD/Code/ThirdParty/eigen/share/eigen3/cmake/Eigen3Config.cmake" \
             -DFETCHCONTENT_SOURCE_DIR_EIGEN="$PWD/Code/ThirdParty/eigen"
           cmake --build svZeroDSolver/build --target svzero_interface --parallel 4
-      - name: Configure
+      - name: Build the Release solver for the installer
         run: |
           cp -r /c/trilinos/licenses build/licenses/trilinos
           cp -r /c/petsc/licenses build/licenses/petsc
           cmake -S Code -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+            -DENABLE_COVERAGE=OFF -DENABLE_ARRAY_INDEX_CHECKING=OFF \
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DMPI_GUESS_LIBRARY_NAME=MSMPI -DENABLE_UNIT_TEST=ON -DSV_ENABLE_DISTRIBUTION=ON \
             -DSV_PACKAGE_RUNTIME_DIRS="$DEPENDENCY_PREFIX/bin" -DSV_PACKAGE_LICENSE_DIRS="$PWD/build/licenses/" \
             -DSV_USE_TRILINOS=ON -DTrilinos_DIR=C:/trilinos/lib/cmake/Trilinos -DSV_PETSC_DIR=C:/petsc -DBLA_VENDOR=OpenBLAS \
             -DSV_PACKAGE_EXTRA_LIBRARIES="$PWD/svZeroDSolver/build/src/interface/libsvzero_interface.dll" \
             -DSV_PACKAGE_EXTRA_LICENSES="$PWD/svZeroDSolver/LICENSE.txt"
-      - name: Build and run unit tests
-        run: |
-          cmake --build build/windows --parallel 4 -- -k 0 2>&1 | tee build/windows/build.log
-          ctest --test-dir build/windows/Source/solver --verbose 2>&1 | tee build/windows/unit-tests.log
+          cmake --build build/windows --target svmultiphysics --parallel 4 -- -k 0 2>&1 | tee build/windows/build.log
       - name: Package
         run: |
           git rev-parse HEAD > build/windows/source-revision.txt
@@ -212,13 +228,54 @@ jobs:
           end;
           EOF
           "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" build/windows/installer.iss 2>&1 | tee build/windows/installer.log
+      - name: Enable coverage and array index checking for full tests
+        if: inputs.full_tests
+        run: cmake -S Code -B build/windows -DENABLE_COVERAGE=ON -DENABLE_ARRAY_INDEX_CHECKING=ON
+      - name: Build the solver and unit tests
+        run: |
+          cmake --build build/windows --parallel 4 -- -k 0 2>&1 | tee -a build/windows/build.log
+          ccache -s
+      - name: Save compiler cache
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+      - name: Instrument the test binaries and start coverage
+        if: inputs.full_tests
+        id: coverage
+        shell: pwsh
+        run: |
+          $tool = Join-Path $env:VSINSTALLDIR 'Common7\IDE\Extensions\Microsoft\CodeCoverage.Console\Microsoft.CodeCoverage.Console.exe'
+          $session = [guid]::NewGuid().ToString()
+          # All MPI processes report to the same collector, even when launched by smpd.
+          foreach ($binary in 'svmultiphysics', 'run_all_unit_tests') {
+            & $tool instrument --session-id $session "build/windows/bin/$binary.exe"
+            if ($LASTEXITCODE) { throw "Could not instrument $binary" }
+          }
+          $runtime = Get-ChildItem (Split-Path $tool) -Recurse -Filter static_covrun64.dll | Select-Object -First 1
+          Copy-Item $runtime.FullName build/windows/bin
+          & $tool collect --server-mode --background --session-id $session --output-format cobertura --output build/windows/coverage.xml
+          if ($LASTEXITCODE) { throw 'Could not start coverage collection' }
+          "COVERAGE_TOOL=$tool" >> $env:GITHUB_ENV
+          "COVERAGE_SESSION=$session" >> $env:GITHUB_ENV
+      - name: Run unit tests
+        run: ctest --test-dir build/windows/Source/solver --verbose 2>&1 | tee build/windows/unit-tests.log
       - name: Run numerical tests
         run: |
+          source .github/actions/ci-helpers.sh
           export SVMP_BUILD_DIR="$(cygpath -w "$PWD/build/windows")"
           windows_python="$(cygpath -u "$pythonLocation")/python.exe"
-          "$windows_python" -m pip install pytest numpy meshio==5.3.5 pandas
+          "$windows_python" -m pip install pytest pytest-xdist numpy meshio==5.3.5 pandas
           cd tests
-          "$windows_python" -m pytest -v -rf --junitxml=../build/windows/integration.xml 2>&1 | tee ../build/windows/integration.log
+          SVMP_JUNIT_DIR=../build/windows ci_run_parallel_tests 2 1 "$windows_python" -m pytest 2>&1 | tee ../build/windows/integration.log
+      - name: Save coverage report
+        if: always() && steps.coverage.outcome == 'success'
+        shell: pwsh
+        run: |
+          & $env:COVERAGE_TOOL shutdown $env:COVERAGE_SESSION
+          if ($LASTEXITCODE) { throw 'Could not stop coverage collection' }
+          [xml]$report = Get-Content -Raw build/windows/coverage.xml
+          if ([int]$report.coverage.'lines-covered' -le 0) { throw 'No lines covered' }
       - uses: actions/attest@v4
         if: github.event_name == 'push' # Pull requests from forks cannot request the signing token.
         with:
