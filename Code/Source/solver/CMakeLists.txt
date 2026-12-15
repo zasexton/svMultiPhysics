@@ -167,8 +167,9 @@ set(lib ${SV_LIB_SVFSI_NAME})
 
 # coverage
 if(ENABLE_COVERAGE AND MSVC)
-  # Embed symbols in each object for ccache and enable native static instrumentation.
-  add_compile_options(/Z7 /Od /Ob0 /bigobj)
+  # Keep the build's optimization level and embed symbols in cacheable objects.
+  add_compile_options(/Z7 /bigobj)
+  # Preserve relocation data and full PDBs for native static instrumentation.
   add_link_options(/PROFILE)
 elseif(ENABLE_COVERAGE)
   # set compiler flags
