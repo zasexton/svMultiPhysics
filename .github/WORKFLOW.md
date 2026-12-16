@@ -30,7 +30,7 @@ All three platforms use separate compiler caches for fast and full builds. Both 
 
 The full workflow enables coverage and array-index checking and runs integration tests with 1, 3 and 4 MPI ranks on all three platforms.
 
-Windows builds the solver and unit tests once per run. Full runs enable array checks at configure time and use Visual Studio to instrument both executables. The `windows` artifact includes build and test logs, a JUnit report for each rank count and, on full runs, a combined Cobertura report (`coverage.xml`).
+Windows reports runner hardware and builds the solver and unit tests once per run. Full runs enable array checks, use Visual Studio to instrument both executables and verify coverage locally on the runner. The `windows` artifact includes build and test logs and a JUnit report for each rank count.
 
 **Triggers**:
 - Pushes to `main`

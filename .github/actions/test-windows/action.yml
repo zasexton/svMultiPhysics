@@ -4,6 +4,18 @@ description: 'Run tests on Windows with Trilinos and PETSc'
 runs:
   using: 'composite'
   steps:
+    - name: Report Windows runner hardware
+      shell: pwsh
+      run: |
+        $system = Get-CimInstance Win32_ComputerSystem
+        $cpus = Get-CimInstance Win32_Processor
+        "Architecture: $env:PROCESSOR_ARCHITECTURE"
+        "Hardware model: $($system.Model)"
+        "CPU model: $(($cpus.Name | Select-Object -Unique) -join ', ')"
+        "Physical cores: $(($cpus | Measure-Object NumberOfCores -Sum).Sum)"
+        "Logical CPUs: $($system.NumberOfLogicalProcessors)"
+        "Memory (bytes): $($system.TotalPhysicalMemory)"
+
     - uses: actions/setup-python@v5
       with:
         python-version: '3.12' # meshio 5.3.5 expects Base64 decoding to stop at padding.
@@ -159,7 +171,7 @@ runs:
         "$windows_python" -m pip install pytest pytest-xdist numpy meshio==5.3.5 pandas
         cd tests
         SVMP_JUNIT_DIR=../build/windows ci_run_parallel_tests 2 1 "$windows_python" -m pytest 2>&1 | tee ../build/windows/integration.log
-    - name: Save coverage report
+    - name: Stop coverage collection and verify results
       if: always() && steps.coverage.outcome == 'success'
       shell: pwsh
       run: |
@@ -174,4 +186,4 @@ runs:
         path: |
           build/windows/*.txt
           build/windows/*.log
-          build/windows/*.xml
+          build/windows/integration-*.xml
