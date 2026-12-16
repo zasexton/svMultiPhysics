@@ -69,12 +69,6 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 #-----------------------------------------------------------------------------
 # Include Initial Options
 include(SimVascularOptions)
-
-# Match the runtime of prebuilt release libraries across all targets, including tests.
-if(MSVC AND SV_MSVC_USE_RELEASE_RUNTIME)
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
-endif()
-
 include(SimVascularDependentOptions)
 include(SimVascularInstallSetup)
 

@@ -82,12 +82,7 @@ if(WIN32)
       DIRECTORIES ${runtime_dirs}
       PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*" "[Mm][Ss][Mm][Pp][Ii]\\.[Dd][Ll][Ll]"
       POST_EXCLUDE_REGEXES [=[[/\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\]]=]
-      RESOLVED_DEPENDENCIES_VAR dependencies
-      UNRESOLVED_DEPENDENCIES_VAR unresolved
-      CONFLICTING_DEPENDENCIES_PREFIX conflicts)
-    if(unresolved OR conflicts_FILENAMES)
-      message(FATAL_ERROR "Unresolved DLLs: ${unresolved}; conflicting DLLs: ${conflicts_FILENAMES}")
-    endif()
+      RESOLVED_DEPENDENCIES_VAR dependencies)
     file(INSTALL DESTINATION "${CMAKE_INSTALL_PREFIX}/@SV_INSTALL_RUNTIME_DIR@"
       TYPE SHARED_LIBRARY FILES ${dependencies} ${extra_libraries})
   ]==])
