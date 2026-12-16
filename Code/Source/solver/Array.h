@@ -404,8 +404,7 @@ class Array
 
     Vector<T> rcol(const int col) const
     {
-      Vector<T> vector_col(nrows_, &data_[col*nrows_]);
-      return vector_col;
+      return Vector<T>(nrows_, &data_[col*nrows_]);
     }
 
     /// @brief Return a pointer to the internal data for the given column.

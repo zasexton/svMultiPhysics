@@ -336,6 +336,11 @@ simvascular_add_executable(${SV_MULTIPHYSICS_EXE}
 
 target_compile_definitions(${SV_MULTIPHYSICS_EXE} PRIVATE SV_CMAKE_BUILD_TYPE="$<CONFIG>")
 
+# Unoptimized material models can exceed the default 1 MiB Windows stack.
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|IntelLLVM)$")
+  target_link_options(${SV_MULTIPHYSICS_EXE} PRIVATE "$<$<CONFIG:Debug>:LINKER:/STACK:8388608>")
+endif()
+
 target_link_libraries(${SV_MULTIPHYSICS_EXE}
   ${SVMP_ARCHITECTURE_TARGETS}
   ${GLOBAL_LIBRARIES}

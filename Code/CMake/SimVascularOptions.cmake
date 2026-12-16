@@ -83,6 +83,9 @@ set(LINEAR_SOLVER_BUILD_TYPE "Source")
 
 #-----------------------------------------------------------------------------
 # WIN32
+if(MSVC)
+  option(SV_MSVC_USE_RELEASE_RUNTIME "Use the release DLL runtime (/MD) in Debug builds with release dependencies" OFF)
+endif()
 option(SV_USE_WIN32_REGISTRY "Use Windows registry to obtain certain settings (install mode)" OFF)
 mark_as_advanced(SV_USE_WIN32_REGISTRY)
 #-----------------------------------------------------------------------------

@@ -166,10 +166,8 @@ class Array3
       #ifdef Array3_check_enabled
       check_index(0, 0, slice);
       #endif
-      
-      Array<T> array_slice(nrows_, ncols_, &data_[slice*slice_size_]);
-      
-      return array_slice;
+
+      return Array<T>(nrows_, ncols_, &data_[slice*slice_size_]);
     }
 
     T* slice_data(const int slice) { 

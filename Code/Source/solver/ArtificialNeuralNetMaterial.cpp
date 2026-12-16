@@ -150,7 +150,7 @@ std::array<Tensor<nsd>,9>& ddInv) const {
 
   Tensor<nsd> ddInv1 =
       (-1.0 / 3.0) * (dyadic_product<nsd>(dInv1, Ci) + Inv[0] * dCidC +
-                      J2d * dyadic_product(Ci, Idm));
+                      J2d * dyadic_product<nsd>(Ci, Idm));
   Tensor<nsd> ddInv2 =
       dyadic_product<nsd>(dInv1, dInv1) + Inv[0] * ddInv1 +
       (1.0 / 3.0) * C2.trace() * dCidC +
@@ -164,9 +164,9 @@ std::array<Tensor<nsd>,9>& ddInv) const {
   Matrix<nsd> sum1 = (N1 * C + C * N1);
   Tensor<nsd> ddInv5 =
       (-1.0 / 3.0) * (dyadic_product<nsd>(dInv5, Ci) + Inv[4] * dCidC +
-                      2 * J4d * dyadic_product(Ci, sum1)) +
-      J4d * (2 * symmetric_dyadic_product(N1, Idm) - dyadic_product(N1, Idm) +
-             2 * symmetric_dyadic_product(Idm, N1) - dyadic_product(Idm, N1));
+                      2 * J4d * dyadic_product<nsd>(Ci, sum1)) +
+      J4d * (2 * symmetric_dyadic_product<nsd>(N1, Idm) - dyadic_product<nsd>(N1, Idm) +
+             2 * symmetric_dyadic_product<nsd>(Idm, N1) - dyadic_product<nsd>(Idm, N1));
 
   if (nfd == 2) {
     Inv[5] = J2d * (fl.col(0).dot(C * fl.col(1)));
@@ -184,26 +184,26 @@ std::array<Tensor<nsd>,9>& ddInv) const {
     dInv9 = J4d * (N2 * C + C * N2) - Inv[8] / 3 * Ci;
 
     ddInv6 = -1.0 / 3.0 *
-             (dyadic_product(dInv6, Ci) + J2d * dyadic_product(Ci, N12) +
+             (dyadic_product<nsd>(dInv6, Ci) + J2d * dyadic_product<nsd>(Ci, N12) +
               Inv[5] * dCidC);
     Matrix<nsd> sum12 = (N12 * C + C * N12);
     ddInv7 =
         -1.0 / 3.0 *
-            (dyadic_product(dInv7, Ci) + Inv[6] * dCidC +
-             2 * J4d * dyadic_product(Ci, sum12)) +
+            (dyadic_product<nsd>(dInv7, Ci) + Inv[6] * dCidC +
+             2 * J4d * dyadic_product<nsd>(Ci, sum12)) +
         J4d *
-            (2 * symmetric_dyadic_product(N12, Idm) - dyadic_product(N12, Idm) +
-             2 * symmetric_dyadic_product(Idm, N12) - dyadic_product(Idm, N12));
+            (2 * symmetric_dyadic_product<nsd>(N12, Idm) - dyadic_product<nsd>(N12, Idm) +
+             2 * symmetric_dyadic_product<nsd>(Idm, N12) - dyadic_product<nsd>(Idm, N12));
     ddInv8 = -1.0 / 3.0 *
-             (dyadic_product(dInv8, Ci) + J2d * dyadic_product(Ci, N2) +
+             (dyadic_product<nsd>(dInv8, Ci) + J2d * dyadic_product<nsd>(Ci, N2) +
               Inv[7] * dCidC);
     Matrix<nsd> sum2 = (N2 * C + C * N2);
     ddInv9 =
         -1.0 / 3.0 *
-            (dyadic_product(dInv9, Ci) + Inv[8] * dCidC +
-             2 * J4d * dyadic_product(Ci, sum2)) +
-        J4d * (2 * symmetric_dyadic_product(N2, Idm) - dyadic_product(N2, Idm) +
-               2 * symmetric_dyadic_product(Idm, N2) - dyadic_product(Idm, N2));
+            (dyadic_product<nsd>(dInv9, Ci) + Inv[8] * dCidC +
+             2 * J4d * dyadic_product<nsd>(Ci, sum2)) +
+        J4d * (2 * symmetric_dyadic_product<nsd>(N2, Idm) - dyadic_product<nsd>(N2, Idm) +
+               2 * symmetric_dyadic_product<nsd>(Idm, N2) - dyadic_product<nsd>(Idm, N2));
   }
 
   dInv = {dInv1, dInv2, dInv3, dInv4, dInv5, dInv6, dInv7, dInv8, dInv9};
