@@ -107,7 +107,22 @@ To rebuild the program after making code changes
 
 ## Windows build
 
-svMultiPhysics builds on 64-bit Windows 10 or 11 with Visual Studio 2022. Use VTK, BLAS, and LAPACK built for the same toolchain, with 32-bit integers for BLAS and LAPACK (OpenBLAS works), install the [Microsoft MPI](https://www.microsoft.com/en-us/download/details.aspx?id=105289) runtime (`msmpisetup.exe`), and set `MSMPI_INC` and `MSMPI_LIB64` to the headers and libraries of the MS-MPI SDK or the conda-forge `msmpi` package. The Windows jobs in [.github/workflows/windows-tests.yml](.github/workflows/windows-tests.yml) show the complete setup, including Trilinos and PETSc (configured in Cygwin). From the repository root, in a Bash shell started from a Visual Studio developer prompt:
+Install the [Microsoft MPI runtime](https://www.microsoft.com/en-us/download/details.aspx?id=105289) (`msmpisetup.exe`) on 64-bit Windows. Use VTK and OpenBLAS built for your compiler, with 32-bit integers for BLAS and LAPACK.
+
+**MSYS2 UCRT64 with GCC.** In the UCRT64 shell, install the development packages and set the search paths.
+
+```bash
+pacman -S --needed mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,msmpi,vtk,openblas,exprtk,utf8cpp,nlohmann-json}
+export CC=gcc CXX=g++
+export CMAKE_PREFIX_PATH="$(cygpath -m /ucrt64)"
+export MSMPI_INC="$CMAKE_PREFIX_PATH/include" MSMPI_LIB64="$CMAKE_PREFIX_PATH/lib"
+```
+
+**Visual Studio 2022 or 2026.** Start Bash from an x64 developer prompt. Set `CMAKE_PREFIX_PATH` to the dependency prefix (for example, a conda-forge environment's `Library` directory) and add its `bin` directory to `PATH`. Set `MSMPI_INC` and `MSMPI_LIB64` to the include and x64 library directories of the MS-MPI SDK or the conda-forge `msmpi` package. The [Windows workflow](.github/workflows/windows-tests.yml) shows the dependency setup, including optional Trilinos and PETSc.
+
+For Clang or Intel oneAPI, set both `CC` and `CXX` to `clang-cl` or `icx` in the MSVC environment. Keep the Intel runtime DLLs on `PATH` when using `icx`. With MSVC-compatible compilers, use `RelWithDebInfo` to debug against Release VTK. A standard `Debug` build needs matching Debug libraries.
+
+From the repository root, use a separate build directory for each compiler and build type.
 
 ```bash
 cmake -S Code -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLA_VENDOR=OpenBLAS -DSV_ENABLE_DISTRIBUTION=ON
@@ -115,7 +130,11 @@ cmake --build build/windows --parallel
 cpack --config build/windows/CPackConfig.cmake -G ZIP -B build/windows-packages
 ```
 
-The ZIP contains `bin/svmultiphysics.exe`, the DLLs it needs, and their license notices, so it runs once the Microsoft MPI runtime is installed, for example `mpiexec -n 4 'C:\solver\bin\svmultiphysics.exe' solver.xml` with `OPENBLAS_NUM_THREADS=1`. `SV_PACKAGE_RUNTIME_DIRS` and `SV_PACKAGE_LICENSE_DIRS` list the folders with dependency DLLs and license files (by default the compiler's `bin` folder), and `SV_PACKAGE_EXTRA_LIBRARIES` and `SV_PACKAGE_EXTRA_LICENSES` add 0D and 1D interface DLLs built with the same compiler and their licenses. The integration tests use Python 3.12 with meshio 5.3.5 and need `SVMP_BUILD_DIR` set to the build folder, such as `build/windows`. Remeshing has not been validated on Windows.
+After extracting the ZIP, set `OPENBLAS_NUM_THREADS=1` and run, for example, `mpiexec -n 4 'C:\solver\bin\svmultiphysics.exe' solver.xml`.
+
+CPack searches the compiler's directory for DLLs and, with MSVC-compatible compilers, the `bin` directories under `CMAKE_PREFIX_PATH`. Set `SV_PACKAGE_RUNTIME_DIRS` to override these search paths. Use `SV_PACKAGE_LICENSE_DIRS` for dependency notices and `SV_PACKAGE_EXTRA_LIBRARIES` and `SV_PACKAGE_EXTRA_LICENSES` for optional 0D and 1D interface DLLs and their licenses.
+
+The integration tests use Python 3.12 with meshio 5.3.5 and need `SVMP_BUILD_DIR` set to the build folder, such as `build/windows`. Remeshing has not been validated on Windows.
 
 <h2 id="building_vtk"> Building Visualization Toolkit (VTK) Libraries </h2>
 

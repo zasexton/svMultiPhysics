@@ -734,16 +734,16 @@ TEST(TetrahedronDuffyValidation, PreservesCancellingFiniteWeights)
 
 TEST(TetrahedronDuffyValidation, PreservesInteriorSamplesNextToCollapsedFaces)
 {
-    const double near = std::nextafter(1.0, 0.0);
+    const double near_one = std::nextafter(1.0, 0.0);
     const auto midpoint = make_gauss_legendre_rule(1);
     // The distance to the collapsed face in unit coordinates is exactly 2^-54.
-    const auto u = make_tetrahedron_rule(0, make_cancelling_factor(1.0, near), midpoint, midpoint);
+    const auto u = make_tetrahedron_rule(0, make_cancelling_factor(1.0, near_one), midpoint, midpoint);
     EXPECT_EQ(u.point(0)[1], 0x1p-55);
     EXPECT_EQ(u.point(0)[2], 0x1p-56);
     EXPECT_EQ(u.weight(0), 0x1p-110);
 
     const QuadratureRule near_pair(svmp::CellFamily::Line, 1,
-        {{-near, 0.0, 0.0}, {near, 0.0, 0.0}}, {1.0, 1.0});
+        {{-near_one, 0.0, 0.0}, {near_one, 0.0, 0.0}}, {1.0, 1.0});
     const auto v = make_tetrahedron_rule(0, make_cancelling_factor(1.0, -1.0), near_pair, midpoint);
     EXPECT_EQ(v.point(1)[2], 0x1p-55);
     EXPECT_EQ(v.weight(1), 0x1p-56);
@@ -751,10 +751,10 @@ TEST(TetrahedronDuffyValidation, PreservesInteriorSamplesNextToCollapsedFaces)
 
 TEST(TetrahedronDuffyValidation, IntegratesSignedFactorNearEndpoint)
 {
-    const double near = std::nextafter(1.0, 0.0);
+    const double near_one = std::nextafter(1.0, 0.0);
     // The equally spaced final three nodes contribute zero to both line moments.
     const QuadratureRule factor(svmp::CellFamily::Line, 1,
-        {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {near, 0.0, 0.0}, {std::nextafter(near, 0.0), 0.0, 0.0}},
+        {{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {near_one, 0.0, 0.0}, {std::nextafter(near_one, 0.0), 0.0, 0.0}},
         {2.0, 1024.0, -2048.0, 1024.0});
     const auto rule = make_tetrahedron_rule(0, make_gauss_legendre_rule(3), factor, make_gauss_legendre_rule(1));
     EXPECT_EQ(rule.weight(1), 0.0);

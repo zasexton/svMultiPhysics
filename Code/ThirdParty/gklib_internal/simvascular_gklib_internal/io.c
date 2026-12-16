@@ -17,6 +17,9 @@ This file contains various functions that perform I/O.
 #endif
 
 #include <GKlib.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 /*************************************************************************
 * This function opens a file
