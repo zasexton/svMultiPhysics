@@ -169,8 +169,7 @@ runs:
         export SVMP_BUILD_DIR="$(cygpath -w "$PWD/build/windows")"
         windows_python="$(cygpath -u "$pythonLocation")/python.exe"
         "$windows_python" -m pip install pytest pytest-xdist numpy meshio==5.3.5 pandas
-        cd tests
-        SVMP_JUNIT_DIR=../build/windows ci_run_parallel_tests 2 1 "$windows_python" -m pytest 2>&1 | tee ../build/windows/integration.log
+        SVMP_JUNIT_DIR=../build/windows ci_run_integration_tests 2 1 "$windows_python" -m pytest 2>&1 | tee build/windows/integration.log
     - name: Stop coverage collection and verify results
       if: always() && steps.coverage.outcome == 'success'
       shell: pwsh

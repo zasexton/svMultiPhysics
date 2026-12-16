@@ -189,37 +189,44 @@ ci_build_solver() {
   )
 }
 
-ci_run_parallel_tests() {
-  local single_rank_workers="$1"
-  local multi_rank_workers="$2"
+ci_run_rank_tests() {
+  local rank="$1"
+  local workers="$2"
   shift 2
-  local rank workers
-  local ranks=() args=()
 
-  IFS=, read -r -a ranks <<< "${SVMP_TEST_PROCS-1,3,4}"
-  for rank in "${ranks[@]}"; do
-    workers="$single_rank_workers"
-    args=()
-    if [ "$rank" != 1 ]; then
-      workers="$multi_rank_workers"
-      args+=(--ignore=test_shell.py)
-    fi
-    if [ -n "${SVMP_JUNIT_DIR:-}" ]; then
-      args+=("--junitxml=$SVMP_JUNIT_DIR/integration-$rank.xml")
-    fi
-    echo "Running rank-$rank tests with $workers worker(s)"
-    SVMP_TEST_PROCS="$rank" "$@" -v -rfEP --durations=0 -n "$workers" --dist=loadfile "${args[@]}" || return 1
-  done
+  if [ -n "${SVMP_JUNIT_DIR:-}" ]; then
+    set -- "$@" "--junitxml=$SVMP_JUNIT_DIR/integration-$rank.xml"
+  fi
+  echo "Running rank-$rank tests with $workers worker(s)"
+  SVMP_TEST_PROCS="$rank" "$@" -v -rfEP --durations=0 -n "$workers" --dist=loadfile
 }
 
 ci_run_integration_tests() {
-  git lfs pull
+  local single_rank_workers="$1"
+  local multi_rank_workers="$2"
+  shift 2
+  local rank
+  local ranks=()
+
+  if [ "$#" -eq 0 ]; then
+    git lfs pull
+    if [ "${SVMP_PARALLEL_INTEGRATION_TESTS:-false}" = true ]; then
+      conda run -n svmultiphysics pip install pytest-xdist
+    fi
+    set -- conda run --no-capture-output -n svmultiphysics pytest
+  fi
   cd tests
   if [ "${SVMP_PARALLEL_INTEGRATION_TESTS:-false}" = true ]; then
-    conda run -n svmultiphysics pip install pytest-xdist
-    ci_run_parallel_tests "$1" "$2" conda run --no-capture-output -n svmultiphysics pytest
+    IFS=, read -r -a ranks <<< "${SVMP_TEST_PROCS-1,3,4}"
+    for rank in "${ranks[@]}"; do
+      if [ "$rank" = 1 ]; then
+        ci_run_rank_tests "$rank" "$single_rank_workers" "$@" || return 1
+      else
+        ci_run_rank_tests "$rank" "$multi_rank_workers" "$@" --ignore=test_shell.py || return 1
+      fi
+    done
   else
-    conda run --no-capture-output -n svmultiphysics pytest -v -rfEP --durations=0
+    "$@" -v -rfEP --durations=0
   fi
 }
 
