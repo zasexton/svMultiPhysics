@@ -8,8 +8,6 @@ This directory contains GitHub Actions workflows for tests, checks, Docker build
 
 The fast workflow validates Release builds on Ubuntu, macOS and Windows for pull requests.
 
-All three platforms use separate compiler caches for fast and full builds. In both workflows, MPI integration tests run before unit tests. The shared helper runs pytest once per rank count, with two workers for one rank and one worker for higher counts. Tests in the same file stay on the same worker.
-
 **Triggers**:
 - Pull requests
 
@@ -23,7 +21,7 @@ All three platforms use separate compiler caches for fast and full builds. In bo
 1. `check-for-changes`: Determines if fast tests should run based on file changes in important directories. Uses `dorny/paths-filter@v3` to filter directories.
 2. `test-ubuntu`: Runs tests in Ubuntu environment through `actions/test-ubuntu/action.yml`. Triggered only if `check-for-changes` returns `run_tests = true`
 3. `test-macos`: Runs tests on macOS through `actions/test-macos/action.yml`. Triggered only if `check-for-changes` returns `run_tests = true`
-4. `test-windows` calls the [Windows test action](actions/test-windows/action.yml) to build the svZeroDSolver interface and svMultiPhysics with Trilinos and PETSc. Both test suites use the executables in the build directory.
+4. `test-windows`: Runs tests on Windows through `actions/test-windows/action.yml`. Triggered only if `check-for-changes` returns `run_tests = true`
 5. `required-tests-summary` succeeds when all three platforms pass or when the change filter intentionally skips them. It fails if a required job fails or the filter result is unavailable.
 
 ### 2. Full Tests Workflow (`workflows/full-tests.yml`)
