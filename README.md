@@ -118,7 +118,7 @@ export CMAKE_PREFIX_PATH="$(cygpath -m /ucrt64)"
 export MSMPI_INC="$CMAKE_PREFIX_PATH/include" MSMPI_LIB64="$CMAKE_PREFIX_PATH/lib"
 ```
 
-**Visual Studio 2019, 2022 or 2026.** For Visual Studio 2019, use version 16.11 with the updated v142 toolset (MSVC 19.29) for C++20 support. Start Bash from an x64 developer prompt. Set `CMAKE_PREFIX_PATH` to the dependency prefix (for example, a conda-forge environment's `Library` directory) and add its `bin` directory to `PATH`. Set `MSMPI_INC` and `MSMPI_LIB64` to the include and x64 library directories of the MS-MPI SDK or the conda-forge `msmpi` package. The [Windows workflow](.github/workflows/windows-tests.yml) shows the dependency setup, including optional Trilinos and PETSc.
+**Visual Studio 2019, 2022 or 2026.** For Visual Studio 2019, use version 16.11 with the updated v142 toolset (MSVC 19.29) for C++20 support. Start Bash from an x64 developer prompt. Set `CMAKE_PREFIX_PATH` to the dependency prefix (for example, a conda-forge environment's `Library` directory) and add its `bin` directory to `PATH`. Set `MSMPI_INC` and `MSMPI_LIB64` to the include and x64 library directories of the MS-MPI SDK or the conda-forge `msmpi` package. The [Windows test action](.github/actions/test-windows/action.yml) shows the dependency setup, including optional Trilinos and PETSc.
 
 For Clang or Intel oneAPI, set both `CC` and `CXX` to `clang-cl` or `icx` in the MSVC environment. Keep the Intel runtime DLLs on `PATH` when using `icx`.
 

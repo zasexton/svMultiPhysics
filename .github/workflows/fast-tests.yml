@@ -9,7 +9,7 @@ concurrency:
 
 env:
   SVMP_PARALLEL_INTEGRATION_TESTS: 'true'
-  SVMP_TEST_PROCS: &test_procs '1,3'
+  SVMP_TEST_PROCS: '1,3'
   SVMP_OPTIMIZED_CI: 'true'
 
 jobs:
@@ -70,14 +70,19 @@ jobs:
         uses: ./.github/actions/test-macos
 
   test-windows:
+    name: Test Windows
+    runs-on: windows-2022
     needs: check-for-changes
     if: ${{ needs.check-for-changes.outputs.run_tests == 'true' }}
     permissions:
       contents: read
-    uses: ./.github/workflows/windows-tests.yml
-    with:
-      test_procs: *test_procs
-      full_tests: false
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: Run Windows tests
+        uses: ./.github/actions/test-windows
 
   # Single coordinating job for branch protection rules
   # This job succeeds if:

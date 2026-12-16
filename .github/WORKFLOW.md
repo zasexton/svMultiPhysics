@@ -23,14 +23,14 @@ All three platforms use separate compiler caches for fast and full builds. Both 
 1. `check-for-changes`: Determines if fast tests should run based on file changes in important directories. Uses `dorny/paths-filter@v3` to filter directories.
 2. `test-ubuntu`: Runs tests in Ubuntu environment through `actions/test-ubuntu/action.yml`. Triggered only if `check-for-changes` returns `run_tests = true`
 3. `test-macos`: Runs tests on macOS through `actions/test-macos/action.yml`. Triggered only if `check-for-changes` returns `run_tests = true`
-4. `test-windows` calls [Windows Tests](workflows/windows-tests.yml) to build and test the solver with Trilinos and PETSc, then test the installer on a fresh runner.
+4. `test-windows` calls [Windows test action](actions/test-windows/action.yml) to build the solver with Trilinos and PETSc and run unit and MPI integration tests directly from the build directory.
 5. `required-tests-summary` succeeds when all three platforms pass or when the change filter intentionally skips them. It fails if a required job fails or the filter result is unavailable.
 
 ### 2. Full Tests Workflow (`workflows/full-tests.yml`)
 
 The full workflow enables coverage and array-index checking and runs integration tests with 1, 3 and 4 MPI ranks on all three platforms.
 
-Windows packages the Release solver before rebuilding with array checks and instrumenting the solver and unit tests with Visual Studio. The `windows` artifact includes a JUnit report for each rank count and, on full runs, a combined Cobertura report (`coverage.xml`). Both workflows test the installer on a fresh runner.
+Windows builds the solver and unit tests once per run. Full runs enable array checks at configure time and use Visual Studio to instrument both executables. The `windows` artifact includes build and test logs, a JUnit report for each rank count and, on full runs, a combined Cobertura report (`coverage.xml`).
 
 **Triggers**:
 - Pushes to `main`
