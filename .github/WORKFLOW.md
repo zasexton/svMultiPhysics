@@ -8,7 +8,7 @@ This directory contains GitHub Actions workflows for tests, checks, Docker build
 
 The fast workflow validates Release builds on Ubuntu, macOS and Windows for pull requests.
 
-All three platforms use separate compiler caches for fast and full builds. Both workflows run pytest once per MPI rank count, with two workers for one rank and one worker for higher counts. Tests in the same file stay on the same worker.
+All three platforms use separate compiler caches for fast and full builds. In both workflows, MPI integration tests run before unit tests. The shared helper runs pytest once per rank count, with two workers for one rank and one worker for higher counts. Tests in the same file stay on the same worker.
 
 **Triggers**:
 - Pull requests
@@ -23,14 +23,14 @@ All three platforms use separate compiler caches for fast and full builds. Both 
 1. `check-for-changes`: Determines if fast tests should run based on file changes in important directories. Uses `dorny/paths-filter@v3` to filter directories.
 2. `test-ubuntu`: Runs tests in Ubuntu environment through `actions/test-ubuntu/action.yml`. Triggered only if `check-for-changes` returns `run_tests = true`
 3. `test-macos`: Runs tests on macOS through `actions/test-macos/action.yml`. Triggered only if `check-for-changes` returns `run_tests = true`
-4. `test-windows` calls [Windows test action](actions/test-windows/action.yml) to build the solver with Trilinos and PETSc and run unit and MPI integration tests directly from the build directory.
+4. `test-windows` calls the [Windows test action](actions/test-windows/action.yml) to build the svZeroDSolver interface and svMultiPhysics with Trilinos and PETSc. Both test suites use the executables in the build directory.
 5. `required-tests-summary` succeeds when all three platforms pass or when the change filter intentionally skips them. It fails if a required job fails or the filter result is unavailable.
 
 ### 2. Full Tests Workflow (`workflows/full-tests.yml`)
 
 The full workflow enables coverage and array-index checking and runs integration tests with 1, 3 and 4 MPI ranks on all three platforms.
 
-Windows reports runner hardware and builds the solver and unit tests once per run. Full runs enable array checks, use Visual Studio to instrument both executables and verify coverage locally on the runner. The `windows` artifact includes build and test logs and a JUnit report for each rank count.
+Windows reports runner hardware and streams build and test output to the console without generating XML reports or uploading artifacts. Full runs use Visual Studio to instrument the solver and unit test executable. The native coverage collector runs across both suites and shuts down even if a test fails.
 
 **Triggers**:
 - Pushes to `main`

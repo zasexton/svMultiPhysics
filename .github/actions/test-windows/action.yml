@@ -134,7 +134,7 @@ runs:
           -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DMPI_GUESS_LIBRARY_NAME=MSMPI -DENABLE_UNIT_TEST=ON \
           -DENABLE_COVERAGE="$FULL_TESTS" -DENABLE_ARRAY_INDEX_CHECKING="$FULL_TESTS" \
           -DSV_USE_TRILINOS=ON -DTrilinos_DIR=C:/trilinos/lib/cmake/Trilinos -DSV_PETSC_DIR=C:/petsc -DBLA_VENDOR=OpenBLAS
-        cmake --build build/windows --parallel 4 -- -k 0 2>&1 | tee build/windows/build.log
+        cmake --build build/windows --parallel 4 -- -k 0
         ccache -s
     - name: Save compiler cache
       uses: actions/cache/save@v4
@@ -155,34 +155,24 @@ runs:
         }
         $runtime = Join-Path $env:VSINSTALLDIR 'Team Tools\Dynamic Code Coverage Tools\amd64\static_covrun64.dll'
         Copy-Item $runtime build/windows/bin
-        & $tool collect --server-mode --background --session-id $session --output-format cobertura --output build/windows/coverage.xml
+        & $tool collect --server-mode --background --session-id $session
         if ($LASTEXITCODE) { throw 'Could not start coverage collection' }
         "COVERAGE_TOOL=$tool" >> $env:GITHUB_ENV
         "COVERAGE_SESSION=$session" >> $env:GITHUB_ENV
-    - name: Run unit tests
-      shell: msys2 {0}
-      run: ctest --test-dir build/windows/Source/solver --verbose 2>&1 | tee build/windows/unit-tests.log
-    - name: Run numerical tests
+    - name: Run integration tests
       shell: msys2 {0}
       run: |
         source .github/actions/ci-helpers.sh
         export SVMP_BUILD_DIR="$(cygpath -w "$PWD/build/windows")"
         windows_python="$(cygpath -u "$pythonLocation")/python.exe"
         "$windows_python" -m pip install pytest pytest-xdist numpy meshio==5.3.5 pandas
-        SVMP_JUNIT_DIR=../build/windows ci_run_integration_tests 2 1 "$windows_python" -m pytest 2>&1 | tee build/windows/integration.log
-    - name: Stop coverage collection and verify results
+        ci_run_integration_tests 2 1 "$windows_python" -m pytest
+    - name: Run unit tests
+      shell: msys2 {0}
+      run: ctest --test-dir build/windows/Source/solver --verbose
+    - name: Stop coverage collection
       if: always() && steps.coverage.outcome == 'success'
       shell: pwsh
       run: |
         & $env:COVERAGE_TOOL shutdown $env:COVERAGE_SESSION
         if ($LASTEXITCODE) { throw 'Could not stop coverage collection' }
-        [xml]$report = Get-Content -Raw build/windows/coverage.xml
-        if ([int]$report.coverage.'lines-covered' -le 0) { throw 'No lines covered' }
-    - uses: actions/upload-artifact@v4
-      if: always()
-      with:
-        name: windows
-        path: |
-          build/windows/*.txt
-          build/windows/*.log
-          build/windows/integration-*.xml

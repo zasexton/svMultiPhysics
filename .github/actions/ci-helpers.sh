@@ -194,9 +194,6 @@ ci_run_rank_tests() {
   local workers="$2"
   shift 2
 
-  if [ -n "${SVMP_JUNIT_DIR:-}" ]; then
-    set -- "$@" "--junitxml=$SVMP_JUNIT_DIR/integration-$rank.xml"
-  fi
   echo "Running rank-$rank tests with $workers worker(s)"
   SVMP_TEST_PROCS="$rank" "$@" -v -rfEP --durations=0 -n "$workers" --dist=loadfile
 }
