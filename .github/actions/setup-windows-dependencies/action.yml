@@ -1,0 +1,110 @@
+name: 'Set up Windows dependencies'
+description: 'Set up the Windows toolchain and restore or build Trilinos and PETSc'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12' # meshio 5.3.5 expects Base64 decoding to stop at padding.
+
+    - name: Install MSYS2 tools for genBC tests
+      uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      with:
+        msystem: UCRT64
+        update: true
+        path-type: inherit # MSYS2 provides only make, gfortran, and mpif90 for the genBC tests.
+        install: git make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gcc-fortran mingw-w64-ucrt-x86_64-msmpi
+
+    - name: Set up MSVC
+      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+    - name: Install VTK, OpenBLAS, MS-MPI and ccache
+      uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+      with:
+        environment-name: svmp
+        create-args: -c conda-forge vtk-base=9.7.0 vtk-io-ffmpeg=9.7.0 tbb-devel openblas libblas=*=*openblas msmpi ccache
+        init-shell: none
+
+    - name: Configure the Windows build environment
+      shell: msys2 {0}
+      run: |
+        echo "OPENBLAS_NUM_THREADS=1" >> "$GITHUB_ENV"
+        echo "OMP_NUM_THREADS=1" >> "$GITHUB_ENV"
+        prefix="$(cygpath -m "$MAMBA_ROOT_PREFIX")/envs/svmp/Library"
+        echo "DEPENDENCY_PREFIX=$prefix" >> "$GITHUB_ENV"
+        echo "CMAKE_PREFIX_PATH=$prefix" >> "$GITHUB_ENV"
+        echo "MSMPI_INC=$(cygpath -w "$prefix/include")" >> "$GITHUB_ENV"
+        echo "MSMPI_LIB64=$(cygpath -w "$prefix/lib")" >> "$GITHUB_ENV"
+        cygpath -w "$prefix/bin" >> "$GITHUB_PATH"
+
+    - name: Restore Trilinos cache
+      id: trilinos
+      uses: actions/cache/restore@v4
+      with:
+        path: C:/trilinos
+        key: windows-trilinos-16.2.2
+
+    - name: Build Trilinos
+      if: steps.trilinos.outputs.cache-hit != 'true'
+      shell: msys2 {0}
+      run: |
+        git -c core.symlinks=false -c core.autocrlf=false clone -q --depth 1 --branch trilinos-release-16-2-2 https://github.com/trilinos/Trilinos.git /c/t/s
+        cd /c/t/s
+        cp COPYRIGHT Copyright.txt # TriBITS reads this file, which is a symbolic link in the repository.
+        # Add the type qualifications that MSVC requires.
+        sed -i 's/^\( *\)MultiVecAdapter<Kokkos::View\(.*::node_t>\)/\1typename MultiVecAdapter<Kokkos::View\2/' packages/amesos2/src/Amesos2_KokkosMultiVecAdapter_def.hpp
+        sed -i 's/^typename Xpetra::CrsMatrix<\(.*getLocalMatrixHost() const\)/typename BlockedCrsMatrix<\1/' packages/xpetra/src/BlockedCrsMatrix/Xpetra_BlockedCrsMatrix_def.hpp
+        cmake -S . -B /c/t/b -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=C:/trilinos \
+          -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_CXX_FLAGS="-EHsc -bigobj -permissive- -DNOMINMAX" \
+          -DTrilinos_ENABLE_{Teuchos,Kokkos,KokkosKernels,Tpetra,Belos,Ifpack2,Amesos2,Xpetra,MueLu,EXPLICIT_INSTANTIATION}=ON \
+          -DTrilinos_ENABLE_{Fortran,TESTS,EXAMPLES,ALL_OPTIONAL_PACKAGES}=OFF -DTpetra_INST_INT_INT=ON -DTpetra_INST_INT_LONG_LONG=OFF \
+          -DTPL_ENABLE_MPI=ON -DMPI_GUESS_LIBRARY_NAME=MSMPI -DMPI_USE_COMPILER_WRAPPERS=OFF -DMPI_EXEC="$DEPENDENCY_PREFIX/bin/mpiexec.exe" \
+          -DTPL_ENABLE_DLlib=OFF -DTPL_{BLAS,LAPACK}_LIBRARIES="$DEPENDENCY_PREFIX/lib/openblas.lib"
+        cmake --build /c/t/b --target install --parallel 4
+
+    - name: Save Trilinos cache
+      uses: actions/cache/save@v4
+      if: steps.trilinos.outputs.cache-hit != 'true'
+      with:
+        path: C:/trilinos
+        key: ${{ steps.trilinos.outputs.cache-primary-key }}
+
+    - name: Restore PETSc cache
+      id: petsc
+      uses: actions/cache/restore@v4
+      with:
+        path: C:/petsc
+        key: windows-petsc-3.26.0
+
+    - name: Install Cygwin for PETSc
+      uses: cygwin/cygwin-install-action@3f0a3f9f988f7e96b8c18098ae05eaec175f5b52 # v6
+      if: steps.petsc.outputs.cache-hit != 'true'
+      with:
+        packages: make python3 # PETSc configures MSVC builds only in Cygwin.
+        add-to-path: false
+
+    - name: Build PETSc
+      if: steps.petsc.outputs.cache-hit != 'true'
+      shell: D:\cygwin\bin\bash.exe --noprofile --norc -eo pipefail -o igncr '{0}'
+      run: |
+        export PATH="/usr/bin:$PATH"
+        export PATH="$(dirname "$(command -v cl)"):$PATH" # MSVC's link.exe must precede Cygwin's.
+        dependencies="$(cygpath -u "$DEPENDENCY_PREFIX")"
+        curl -fsSL https://web.cels.anl.gov/projects/petsc/download/release-snapshots/petsc-3.26.0.tar.gz | tar xz -C /cygdrive/c
+        cd /cygdrive/c/petsc-3.26.0
+        ./configure --prefix=/cygdrive/c/petsc PETSC_ARCH=arch-mswin-c-opt --with-cc=cl --with-cxx=cl --with-fc=0 \
+          --with-shared-libraries=0 --with-debugging=0 --with-strict-petscerrorcode \
+          'CFLAGS=-GF -MD -wd4996 -Zc:preprocessor' 'CXXFLAGS=-GF -MD -GR -EHsc -wd4996 -Zc:preprocessor' COPTFLAGS=-O2 CXXOPTFLAGS=-O2 \
+          --with-mpi-include="$dependencies/include" --with-mpi-lib="$dependencies/lib/msmpi.lib" \
+          --with-mpiexec="$dependencies/bin/mpiexec" --with-blaslapack-lib="$dependencies/lib/openblas.lib"
+        make PETSC_DIR="$PWD" PETSC_ARCH=arch-mswin-c-opt all
+        make PETSC_DIR="$PWD" PETSC_ARCH=arch-mswin-c-opt install
+
+    - name: Save PETSc cache
+      uses: actions/cache/save@v4
+      if: steps.petsc.outputs.cache-hit != 'true'
+      with:
+        path: C:/petsc
+        key: ${{ steps.petsc.outputs.cache-primary-key }}
