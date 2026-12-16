@@ -28,8 +28,6 @@ The fast workflow validates Release builds on Ubuntu, macOS and Windows for pull
 
 The full workflow enables coverage and array-index checking and runs integration tests with 1, 3 and 4 MPI ranks on all three platforms.
 
-Windows reports runner hardware and streams build and test output to the console without generating XML reports or uploading artifacts. Full runs use Visual Studio to instrument the solver and unit test executable. The native coverage collector runs across both suites and shuts down even if a test fails.
-
 **Triggers**:
 - Pushes to `main`
 - Manual dispatch selecting `main` (jobs are skipped for other refs)
