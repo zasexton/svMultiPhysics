@@ -6,6 +6,9 @@
 
 #include "Array.h"
 
+#include <optional>
+#include <string>
+
 #ifdef _WIN32
 // Windows versions of the <dlfcn.h> functions used to load the 0D and 1D interface libraries.
 inline constexpr int RTLD_LAZY = 1;
@@ -66,6 +69,16 @@ int ibset(int value, int pos);
 bool is_zero(double value1, double value2=0.0);
 
 double mem_usage(const bool print_usage=false, const std::string& prefix="");
+
+template <typename Predicate>
+std::optional<std::string> find_shared_library(const std::string& base, Predicate accept)
+{
+  for (const auto* suffix : {".so", ".dylib", ".dll"}) {
+    auto path = base + suffix;
+    if (accept(path)) return path;
+  }
+  return std::nullopt;
+}
 
 // Run an executable with one filename argument and wait for successful completion.
 void run_process(std::string executable, std::string input_file);

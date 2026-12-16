@@ -80,28 +80,17 @@ std::vector<int> sol_IDs(2 * numCoupledSrfs);
 
 void create_svZeroD_model(std::string lpn_library_name, std::string lpn_json_file)
 {
-    // Load library
-  auto interface = new LPNSolverInterface();
-  
-  // Get correct library name based on operating system
-  std::string interface_lib_path = lpn_library_name.substr(0, lpn_library_name.find("libsvzero_interface"));
-  std::string interface_lib_so = interface_lib_path + "libsvzero_interface.so";
-  std::string interface_lib_dylib = interface_lib_path + "libsvzero_interface.dylib";
-  std::string interface_lib_dll = interface_lib_path + "libsvzero_interface.dll";
-  std::ifstream lib_so_exists(interface_lib_so);
-  std::ifstream lib_dylib_exists(interface_lib_dylib);
-  std::ifstream lib_dll_exists(interface_lib_dll);
-  if (lib_so_exists) {
-    interface->load_library(interface_lib_so);
-  } else if (lib_dylib_exists) {
-    interface->load_library(interface_lib_dylib);
-  } else if (lib_dll_exists) {
-    interface->load_library(interface_lib_dll);
-  } else {
-    throw std::runtime_error("Could not find shared libraries " + interface_lib_so + ", " + interface_lib_dylib + ", or " + interface_lib_dll);
+  const std::string name = "libsvzero_interface";
+  const auto base = lpn_library_name.substr(0, lpn_library_name.find(name)) + name;
+  const auto lib_path = utils::find_shared_library(base,
+      [](const std::string& path) { return std::ifstream(path).good(); });
+  if (!lib_path) {
+    throw std::runtime_error("Could not find shared libraries " + base + ".so, " + base + ".dylib, or " + base + ".dll");
   }
 
   // Initialize model
+  auto interface = new LPNSolverInterface();
+  interface->load_library(*lib_path);
   interface->initialize(std::string(lpn_json_file));
   model_id = interface->problem_id_;
   interfaces[model_id] = interface;
