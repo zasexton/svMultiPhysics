@@ -95,29 +95,6 @@
         "SchemeKind": 8,
         "generalized_alpha": 13
       }
-    },
-    "FE/Analysis": {
-      "comment": {
-        "generalized_alpha": 2
-      }
-    },
-    "FE/Assembly": {
-      "comment": {
-        "generalized_alpha": 1
-      }
-    },
-    "FE/Forms": {
-      "comment": {
-        "generalized_alpha": 1
-      }
-    },
-    "FE/LevelSet": {
-      "comment": {
-        "generalized_alpha": 2
-      },
-      "identifier": {
-        "generalized_alpha": 2
-      }
     }
   },
   "vocabulary": {
@@ -136,19 +113,19 @@
       "gravity": 3,
       "hydrostatic": 9,
       "incompressible": 4,
-      "inflow": 44,
+      "inflow": 38,
       "momentum": 463,
       "navier": 3,
       "outflow": 12,
       "pressure": 75,
       "stokes": 14,
-      "velocity": 2592,
+      "velocity": 2303,
       "viscosity": 12,
       "wall": 880,
       "water": 2,
       "wave": 33,
       "wet": 108
     },
-    "total": 4609
+    "total": 4314
   }
 }
