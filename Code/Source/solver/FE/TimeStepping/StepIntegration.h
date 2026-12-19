@@ -157,7 +157,7 @@ nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const T
                      Real end_time);
 
 /// The state at the stage of @p level: out = (1 - stage_fraction) start + stage_fraction end, through
-/// moving_mesh::blendStates (the expression, not an interpolant: see there).
+/// blendStates (the expression, not an interpolant: see there).
 void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& level, std::span<const Real> start,
                                std::span<const Real> end, std::span<Real> out);
 

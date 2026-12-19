@@ -128,26 +128,6 @@ computeMeshAccelerationFromCoordinates(const MovingMeshTimeHistory& history,
 computeMeshAccelerationFromDisplacements(const MovingMeshTimeHistory& history,
                                          const assembly::TimeDerivativeStencil& stencil);
 
-/**
- * @brief out[i] = (1 - w) previous[i] + w current[i] for every component, with
- *        1 - w rounded once (w = @p current_weight).
- *
- * The affine combination of two states of one layout, for example the state
- * at a stage fraction w of a step from its start and end states.  It is the
- * expression itself, not an interpolant: at w = 1 an end entry of -0 over a
- * start entry with a clear sign bit gives +0, and a non-finite start entry
- * gives NaN.
- */
-void blendStates(std::span<const Real> previous,
-                 std::span<const Real> current,
-                 Real current_weight,
-                 std::span<Real> out);
-
-[[nodiscard]] std::vector<Real>
-blendStates(std::span<const Real> previous,
-            std::span<const Real> current,
-            Real current_weight);
-
 struct GCLDiagnostic {
     Real discrete_measure_rate{0.0};
     Real supplied_mesh_measure_rate{0.0};
@@ -174,6 +154,27 @@ evaluateControlVolumeGCL(std::span<const Real> current_measures,
                          std::span<const Real> supplied_mesh_measure_rates);
 
 } // namespace moving_mesh
+
+/**
+ * @brief out[i] = (1 - w) previous[i] + w current[i] for every component, with
+ *        1 - w rounded once (w = @p current_weight).
+ *
+ * The affine combination of two states of one layout, for example the state
+ * at a stage fraction w of a step from its start and end states.  It is the
+ * expression itself, not an interpolant: at w = 1 an end entry of -0 over a
+ * start entry with a clear sign bit gives +0, and a non-finite start entry
+ * gives NaN.
+ */
+void blendStates(std::span<const Real> previous,
+                 std::span<const Real> current,
+                 Real current_weight,
+                 std::span<Real> out);
+
+[[nodiscard]] std::vector<Real>
+blendStates(std::span<const Real> previous,
+            std::span<const Real> current,
+            Real current_weight);
+
 } // namespace timestepping
 } // namespace FE
 } // namespace svmp

@@ -327,34 +327,6 @@ computeMeshAccelerationFromDisplacements(const MovingMeshTimeHistory& history,
     return computeTimeDerivative(history.currentMeshDisplacements(), asSpan(spans), stencil);
 }
 
-void blendStates(std::span<const Real> previous,
-                 std::span<const Real> current,
-                 Real current_weight,
-                 std::span<Real> out)
-{
-    FE_THROW_IF(previous.size() != current.size() ||
-                    out.size() != current.size(),
-                InvalidArgumentException,
-                "blendStates: size mismatch");
-    FE_THROW_IF(!std::isfinite(static_cast<double>(current_weight)),
-                InvalidArgumentException,
-                "blendStates: current_weight must be finite");
-    const Real previous_weight = Real(1) - current_weight;
-    for (std::size_t i = 0; i < out.size(); ++i) {
-        out[i] = previous_weight * previous[i] + current_weight * current[i];
-    }
-}
-
-std::vector<Real>
-blendStates(std::span<const Real> previous,
-            std::span<const Real> current,
-            Real current_weight)
-{
-    std::vector<Real> out(current.size(), Real(0));
-    blendStates(previous, current, current_weight, out);
-    return out;
-}
-
 GCLDiagnostic evaluateControlVolumeGCL(Real current_measure,
                                        Real previous_measure,
                                        Real dt,
@@ -402,6 +374,35 @@ evaluateControlVolumeGCL(std::span<const Real> current_measures,
 }
 
 } // namespace moving_mesh
+
+void blendStates(std::span<const Real> previous,
+                 std::span<const Real> current,
+                 Real current_weight,
+                 std::span<Real> out)
+{
+    FE_THROW_IF(previous.size() != current.size() ||
+                    out.size() != current.size(),
+                InvalidArgumentException,
+                "blendStates: size mismatch");
+    FE_THROW_IF(!std::isfinite(static_cast<double>(current_weight)),
+                InvalidArgumentException,
+                "blendStates: current_weight must be finite");
+    const Real previous_weight = Real(1) - current_weight;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = previous_weight * previous[i] + current_weight * current[i];
+    }
+}
+
+std::vector<Real>
+blendStates(std::span<const Real> previous,
+            std::span<const Real> current,
+            Real current_weight)
+{
+    std::vector<Real> out(current.size(), Real(0));
+    blendStates(previous, current, current_weight, out);
+    return out;
+}
+
 } // namespace timestepping
 } // namespace FE
 } // namespace svmp

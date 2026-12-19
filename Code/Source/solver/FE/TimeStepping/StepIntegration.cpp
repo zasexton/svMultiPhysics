@@ -227,7 +227,7 @@ nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const T
 void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& level, std::span<const Real> start,
                                std::span<const Real> end, std::span<Real> out)
 {
-    moving_mesh::blendStates(start, end, level.stage_fraction, out);
+    blendStates(start, end, level.stage_fraction, out);
 }
 
 bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level, const TimeHistory& history,
