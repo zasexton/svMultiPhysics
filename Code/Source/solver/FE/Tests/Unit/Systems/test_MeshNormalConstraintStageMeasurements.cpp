@@ -110,7 +110,7 @@ TEST(MeshNormalConstraintStageMeasurements, RecordsAreOneAttachmentOfTheSystem)
     EXPECT_FALSE(store->transaction_active);
 }
 
-TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesTheEffectiveGamma)
+TEST(MeshNormalConstraintStageMeasurements, StageConsensusIncludesEveryIssuedParameter)
 {
     namespace systems = svmp::FE::systems;
     namespace ts = svmp::FE::timestepping;
