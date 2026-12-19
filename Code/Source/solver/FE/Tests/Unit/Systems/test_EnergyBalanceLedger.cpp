@@ -1874,4 +1874,257 @@ TEST(ChannelReadout, ProducerDefectsThrowLogicError)
     EXPECT_EQ(reader_row, Row(4u)) << "nothing is written";
 }
 
+// ---------------------------------------------------------------------------
+// The ledger catalogue as one record catalogue, and the candidate builder
+// ---------------------------------------------------------------------------
+
+using systems::EnergyBalanceCandidateBuilder;
+using systems::EnergyBalanceRecordState;
+
+/// catalogue() with a stored channel without readout (reserve) and readouts: the stored energies, the rate and the
+/// pressure power, transport power (inputs) from the endpoint record; body and the domain input from the work record;
+/// stabilization has none.
+EnergyBalanceCatalogue readCatalogue()
+{
+    const auto endpoint = [](std::string channel) { return readsFrom("endpoint record", std::move(channel)); };
+    const auto work = [](std::string channel) { return readsFrom("work record", std::move(channel)); };
+    return EnergyBalanceCatalogue(
+        "test energy",
+        {{
+            {{.name = "kinetic", .nonnegative = true, .readout = endpoint("k")},
+             {.name = "potential", .readout = endpoint("p")},
+             {.name = "reserve"}},
+            {{.name = "viscous", .readout = endpoint("rate")}},
+            {{.name = "body", .readout = work("body")},
+             {.name = "pressure",
+              .identity = {.rule = Rule::StepWork, .input = "pressure_power"},
+              .readout = endpoint("pressure_power")}},
+            {{.name = "transport",
+              .identity = {.rule = Rule::StoredTransport,
+                           .operands = {"kinetic", "potential"},
+                           .input = "transport_power"},
+              .readout = endpoint("transport_power")},
+             {.name = "domain",
+              .identity = {.rule = Rule::DomainTransport,
+                           .operands = {"kinetic"},
+                           .input = "kinetic_on_endpoint_domain"},
+              .readout = work("kinetic_on_endpoint_domain")},
+             {.name = "stabilization"}},
+        }});
+}
+
+RecordCatalogue endpointRecord()
+{
+    return RecordCatalogue{
+        .subject = "endpoint record",
+        .channels = {{.name = "k"}, {.name = "p"}, {.name = "rate"}, {.name = "pressure_power"}, {.name = "transport_power"}},
+    };
+}
+
+RecordCatalogue workRecord()
+{
+    return RecordCatalogue{.subject = "work record",
+                           .channels = {{.name = "body"}, {.name = "kinetic_on_endpoint_domain"}, {.name = "loss"}}};
+}
+
+EnergyChannelSource producedBy(std::string owner)
+{
+    return EnergyChannelSource{.applicability = EnergyChannelApplicability::Produced, .owner = std::move(owner)};
+}
+
+/// The declarations of @p declared, kind by kind, as its constructor takes them.
+std::array<std::vector<ChannelDeclaration>, 4> declarationsOf(const EnergyBalanceCatalogue& declared)
+{
+    auto channels = std::array<std::vector<ChannelDeclaration>, 4>{};
+    for (const auto kind : systems::kEnergyChannelKinds) {
+        const auto declared_channels = declared.channels(kind);
+        channels[systems::energyChannelKindIndex(kind)].assign(declared_channels.begin(), declared_channels.end());
+    }
+    return channels;
+}
+
+/// The builder of readCatalogue() after reading the records of one attempt and setting every source.
+void readAttempt(EnergyBalanceCandidateBuilder& build, Row physical_endpoint, Row work)
+{
+    const std::vector<Row> before{Row{2.0, 3.0, 99.0, 98.0, 97.0}};
+    const std::vector<Row> physical{std::move(physical_endpoint)};
+    const std::vector<Row> after{Row{2.25, 3.25, 77.0, 76.0, 75.0}};
+    const std::vector<Row> works{std::move(work)};
+    build.read(EnergyBalanceRecordState::Before, endpointRecord(), before)
+        .read(EnergyBalanceRecordState::PhysicalEndpoint, endpointRecord(), physical)
+        .read(EnergyBalanceRecordState::After, endpointRecord(), after)
+        .read(EnergyBalanceRecordState::PhysicalEndpoint, workRecord(), works);
+    for (const auto kind : systems::kEnergyChannelKinds) {
+        for (const auto& channel : build.catalogue().channels(kind)) {
+            build.set(kind, channel.name, producedBy("owner." + channel.name));
+        }
+    }
+}
+
+TEST(EnergyBalanceCatalogue, HoldsItsChannelsAsOneRecordCatalogueKindByKind)
+{
+    const auto declared = readCatalogue();
+    const auto& record = declared.recordCatalogue();
+    EXPECT_EQ(record.subject, "test energy");
+    std::vector<std::string> names;
+    for (const auto& channel : record.channels) {
+        names.push_back(channel.name);
+    }
+    EXPECT_EQ(names, (std::vector<std::string>{"kinetic", "potential", "reserve", "viscous", "body", "pressure",
+                                               "transport", "domain", "stabilization"}));
+    std::size_t position = 0;
+    for (const auto kind : systems::kEnergyChannelKinds) {
+        const auto channels = declared.channels(kind);
+        ASSERT_EQ(channels.size(), declared.count(kind));
+        for (const auto& channel : channels) {
+            EXPECT_EQ(channel, record.channels[position++]) << channel.name;
+        }
+    }
+    EXPECT_EQ(position, record.channels.size());
+    EXPECT_EQ(declared.channels(EnergyChannelKind::Stored)[1].readout, readsFrom("endpoint record", "p"))
+        << "the catalogue keeps a readout";
+    EXPECT_EQ(declared.qualifiedName(EnergyChannelKind::NumericalWork, 2u), "numerical.stabilization");
+    EXPECT_THROW((void)declared.qualifiedName(EnergyChannelKind::DissipationRate, 1u), std::out_of_range);
+    EXPECT_EQ(declared, readCatalogue());
+    auto channels = declarationsOf(declared);
+    channels[0][1].readout.reset();
+    EXPECT_FALSE(declared == EnergyBalanceCatalogue("test energy", channels)) << "a readout is part of its declaration";
+}
+
+// An identity's input binds by name equality: the readout of an identity channel names the channel of the input's
+// name.  A supplied channel reads a channel of any name, an identity channel may have no readout, and the refusal
+// comes after the catalogue's other checks.
+TEST(EnergyBalanceCatalogue, AnIdentityReadsItsInputFromTheChannelOfItsName)
+{
+    const auto declare = [](std::array<std::vector<ChannelDeclaration>, 4> channels) {
+        try {
+            const EnergyBalanceCatalogue declared("test energy", std::move(channels));
+            (void)declared;
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("accepted");
+    };
+    const auto channels = declarationsOf(readCatalogue());
+    ASSERT_EQ(channels[2][1].identity.input, "pressure_power");
+    ASSERT_EQ(channels[3][1].identity.input, "kinetic_on_endpoint_domain");
+    EXPECT_EQ(declare(channels), "accepted") << "supplied channels read channels of other names";
+
+    auto external = channels;
+    external[2][1].readout = readsFrom("endpoint record", "transport_power");
+    EXPECT_EQ(declare(external),
+              "Test energy channel 'external.pressure' names the input 'pressure_power' but reads the channel "
+              "'transport_power'.");
+    auto numerical = channels;
+    numerical[3][1].readout = readsFrom("work record", "body");
+    EXPECT_EQ(declare(numerical),
+              "Test energy channel 'numerical.domain' names the input 'kinetic_on_endpoint_domain' but reads the "
+              "channel 'body'.");
+
+    auto without_readout = channels;
+    without_readout[3][1].readout.reset();
+    EXPECT_EQ(declare(without_readout), "accepted");
+
+    auto later_defect = external;
+    later_defect[3][1].identity.operands = {"absent"};
+    EXPECT_EQ(declare(later_defect),
+              "Test energy channel 'numerical.domain' names the undeclared stored channel 'absent'.")
+        << "the catalogue's other checks come first";
+}
+
+TEST(EnergyBalanceCandidateBuilder, ReportsTheMissingRequirementsSortedEachOnce)
+{
+    const auto declared = readCatalogue();
+    EnergyBalanceCandidateBuilder build(declared);
+    EXPECT_TRUE(build.complete());
+    EXPECT_TRUE(build.missingRequirements().empty());
+    EXPECT_NO_THROW((void)build.candidate(metadata(1u)));
+    build.require(true, "held").require(false, "zeta").require(false, "alpha").require(false, "zeta");
+    EXPECT_FALSE(build.complete());
+    EXPECT_EQ(build.missingRequirements(), (std::vector<std::string>{"alpha", "zeta"}));
+    EXPECT_THROW((void)build.candidate(metadata(1u)), std::logic_error);
+}
+
+TEST(EnergyBalanceCandidateBuilder, ReadsEachRecordForTheStateItDescribes)
+{
+    const auto declared = readCatalogue();
+    EnergyBalanceCandidateBuilder build(declared);
+    readAttempt(build, Row{2.5, 3.5, 0.5, 0.3, 1.7}, Row{0.125, 2.25, 55.0});
+    build.set(EnergyChannelKind::Stored, "reserve", producedBy("owner.reserve"), 0.0)
+        .set(EnergyChannelKind::NumericalWork, "stabilization", producedBy("owner.stabilization"), -0.0625);
+    const auto built = build.candidate(metadata(1u));
+
+    const auto& values = built.values;
+    EXPECT_EQ(values.stored_before, (std::vector<double>{2.0, 3.0, 0.0}));
+    EXPECT_EQ(values.stored_physical_endpoint, (std::vector<double>{2.5, 3.5, 0.0}));
+    EXPECT_EQ(values.stored_after, (std::vector<double>{2.25, 3.25, 0.0}));
+    EXPECT_EQ(values.dissipation_rate, (std::vector<double>{0.5})) << "rates are read for the physical endpoint only";
+    ASSERT_EQ(values.external_work.size(), 2u);
+    EXPECT_EQ(values.external_work[0], 0.125);
+    EXPECT_TRUE(std::isnan(values.external_work[1])) << "the ledger evaluates an identity channel";
+    ASSERT_EQ(values.numerical_work.size(), 3u);
+    EXPECT_TRUE(std::isnan(values.numerical_work[0]));
+    EXPECT_TRUE(std::isnan(values.numerical_work[1]));
+    EXPECT_TRUE(sameBits(values.numerical_work[2], -0.0625));
+
+    ASSERT_EQ(built.inputs.size(), 3u) << "one input per identity channel, in catalogue order";
+    EXPECT_EQ(built.inputs[0].name, "pressure_power");
+    EXPECT_TRUE(sameBits(built.inputs[0].value, 0.3));
+    EXPECT_EQ(built.inputs[1].name, "transport_power");
+    EXPECT_TRUE(sameBits(built.inputs[1].value, 1.7));
+    EXPECT_EQ(built.inputs[2].name, "kinetic_on_endpoint_domain");
+    EXPECT_TRUE(sameBits(built.inputs[2].value, 2.25));
+    EXPECT_EQ(built.sources[systems::energyChannelKindIndex(EnergyChannelKind::NumericalWork)][1].owner,
+              "owner.domain");
+
+    EnergyBalanceLedger ledger(declared);
+    ledger.beginAttempt(built.metadata);
+    ledger.stageBalance(built.values, built.sources, built.inputs);
+    ledger.commitAttempt();
+    ASSERT_EQ(ledger.acceptedAttempts().size(), 1u);
+    const auto& staged = ledger.acceptedAttempts().front().values;
+    EXPECT_TRUE(sameBits(staged.external_work[1], 0.25 * 0.3));
+    EXPECT_TRUE(sameBits(staged.numerical_work[1], 2.25 - 2.0));
+}
+
+TEST(EnergyBalanceCandidateBuilder, AnAbsentValueLeavesItsChannelUnavailableAndItsInputMissing)
+{
+    const auto declared = readCatalogue();
+    EnergyBalanceCandidateBuilder build(declared);
+    readAttempt(build, Row{2.5, std::nullopt, std::nullopt, std::nullopt, 1.7}, Row{std::nullopt, 2.25, 55.0});
+    const auto built = build.candidate(metadata(1u));
+    EXPECT_TRUE(std::isnan(built.values.stored_physical_endpoint[1]));
+    EXPECT_TRUE(std::isnan(built.values.dissipation_rate[0]));
+    EXPECT_TRUE(std::isnan(built.values.external_work[0]));
+    EXPECT_TRUE(std::isnan(built.values.stored_before[2])) << "a channel without readout or value stays unavailable";
+    ASSERT_EQ(built.inputs.size(), 2u);
+    EXPECT_EQ(built.inputs[0].name, "transport_power");
+    EXPECT_EQ(built.inputs[1].name, "kinetic_on_endpoint_domain");
+}
+
+TEST(EnergyBalanceCandidateBuilder, SetRefusesAValueTheReadoutOrTheLedgerGives)
+{
+    const auto declared = readCatalogue();
+    EnergyBalanceCandidateBuilder build(declared);
+    const auto refused = [&](EnergyChannelKind kind, std::string_view name) {
+        try {
+            build.set(kind, name, producedBy("owner"), 1.0);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("set");
+    };
+    EXPECT_EQ(refused(EnergyChannelKind::Stored, "kinetic"),
+              "Test energy channel 'stored.kinetic' takes its value from its readout or its identity.");
+    EXPECT_EQ(refused(EnergyChannelKind::ExternalWork, "pressure"),
+              "Test energy channel 'external.pressure' takes its value from its readout or its identity.");
+    EXPECT_EQ(refused(EnergyChannelKind::NumericalWork, "stabilization"), "set");
+    EXPECT_THROW(build.set(EnergyChannelKind::NumericalWork, "absent", producedBy("owner")), std::out_of_range);
+    EXPECT_NO_THROW(build.set(EnergyChannelKind::Stored, "kinetic", producedBy("owner.kinetic")));
+    const auto built = build.candidate(metadata(1u));
+    EXPECT_EQ(built.sources[0][0], producedBy("owner.kinetic"));
+    EXPECT_EQ(built.sources[0][1], EnergyChannelSource{}) << "a source not set stays unspecified";
+    EXPECT_EQ(built.values.numerical_work[2], 1.0);
+}
+
 } // namespace

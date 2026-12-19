@@ -35,7 +35,9 @@
  *
  * A channel may be read from a channel of another record (ChannelReadout):
  * readChannels evaluates the readouts of a reader that name one source
- * record.
+ * record, and EnergyBalanceCandidateBuilder binds the ledger's channels to
+ * their source records that way, beside the named requirements a balance
+ * needs before it is staged.
  *
  * The same model also relates the named values of one record table
  * (RecordValues): deriveChannels computes the channels whose identity is a
@@ -246,7 +248,8 @@ struct ChannelReadout {
  * finite when @p finite, not negative when @p nonnegative and greater than
  * zero when @p positive.  With a @p readout the value is read from another
  * record (readChannels).  The energy ledger evaluates name, nonnegative and
- * identity only; its catalogue refuses the other members.
+ * identity only, and the candidate builder the readout; its catalogue refuses
+ * the other members.
  */
 struct ChannelDeclaration {
     std::string name{};
@@ -300,7 +303,12 @@ void readChannels(const RecordCatalogue& reader,
  * an identity names declared stored channels and one input.  A channel that
  * sets a member the ledger does not evaluate (components, positive, finite,
  * presence, or an identity's terms, signs, tolerance, components or failure)
- * is refused, as is a vocabulary rule.
+ * is refused, as is a vocabulary rule.  A readout is the candidate builder's
+ * (EnergyBalanceCandidateBuilder): of a supplied channel it reads the value,
+ * of a channel the ledger evaluates by an identity it reads that identity's
+ * input.  An input binds by name equality: the readout of an identity
+ * channel names the channel of the input's name, and a readout of any other
+ * channel is refused.
  */
 class EnergyBalanceCatalogue {
 public:
@@ -308,9 +316,12 @@ public:
     EnergyBalanceCatalogue(std::string subject,
                            std::array<std::vector<ChannelDeclaration>, 4> channels);
 
-    [[nodiscard]] const std::string& subject() const noexcept { return subject_; }
+    [[nodiscard]] const std::string& subject() const noexcept { return channels_.subject; }
     [[nodiscard]] std::span<const ChannelDeclaration> channels(
         EnergyChannelKind kind) const noexcept;
+    /// Every channel as one record catalogue with the balance's subject: the
+    /// kinds in kEnergyChannelKinds order, each in declaration order.
+    [[nodiscard]] const RecordCatalogue& recordCatalogue() const noexcept { return channels_; }
     [[nodiscard]] std::size_t count(EnergyChannelKind kind) const noexcept;
     /// Position of channel @p name within @p kind, if declared.
     [[nodiscard]] std::optional<std::size_t> find(EnergyChannelKind kind,
@@ -323,8 +334,8 @@ public:
     bool operator==(const EnergyBalanceCatalogue&) const = default;
 
 private:
-    std::string subject_{};
-    std::array<std::vector<ChannelDeclaration>, 4> channels_{};
+    RecordCatalogue channels_{};
+    std::array<std::size_t, 4> counts_{};
 };
 
 /**
@@ -578,6 +589,80 @@ using EnergyBalanceSources = std::array<std::vector<EnergyChannelSource>, 4>;
 struct EnergyBalanceInput {
     std::string name{};
     double value{std::numeric_limits<double>::quiet_NaN()};
+};
+
+/// One complete balance ready to stage: the attempt's metadata
+/// (EnergyBalanceLedger::beginAttempt), then its values, sources and inputs
+/// (EnergyBalanceLedger::stageBalance).
+struct EnergyBalanceCandidate {
+    EnergyBalanceAttemptMetadata metadata{};
+    EnergyBalanceValues values{};
+    EnergyBalanceSources sources{};
+    std::vector<EnergyBalanceInput> inputs{};
+};
+
+/// The state of an attempt that a source record describes
+/// (EnergyBalanceCandidateBuilder::read).
+enum class EnergyBalanceRecordState : std::uint8_t {
+    Before,           ///< the preceding accepted endpoint: the stored values before
+    PhysicalEndpoint, ///< the physical endpoint: its stored values, the rates, the works and the identities' inputs
+    After             ///< the resulting accepted endpoint: the stored values after
+};
+
+/**
+ * @brief Builds one balance of a catalogue from named requirements and the
+ *        source records its channels' readouts name.
+ *
+ * A requirement is a condition with a label; the labels of those that do not
+ * hold are reported sorted, each once.  read() reads one source record
+ * (readChannels over EnergyBalanceCatalogue::recordCatalogue()) for one state
+ * of the attempt: a stored channel takes the value at that state, and a record
+ * read for the physical endpoint also gives every other supplied channel its
+ * value and every channel the ledger evaluates by an identity that identity's
+ * input (EnergyBalanceInput, named by the identity).  An absent value leaves
+ * the channel unavailable (NaN) and the input missing.  set() gives a channel
+ * its source and, for a supplied channel without a readout, its value; a
+ * channel the ledger evaluates stays NaN.  The catalogue must outlive the
+ * builder.
+ */
+class EnergyBalanceCandidateBuilder {
+public:
+    explicit EnergyBalanceCandidateBuilder(const EnergyBalanceCatalogue& catalogue);
+
+    [[nodiscard]] const EnergyBalanceCatalogue& catalogue() const noexcept { return *catalogue_; }
+
+    /// Records @p label as a missing requirement unless @p holds.
+    EnergyBalanceCandidateBuilder& require(bool holds, std::string label);
+    /// Whether every requirement holds.
+    [[nodiscard]] bool complete() const noexcept { return missing_.empty(); }
+    /// The labels of the requirements that do not hold, sorted, each once.
+    [[nodiscard]] std::vector<std::string> missingRequirements() const;
+
+    /// Reads the record @p source (@p rows, in record order) for @p state.
+    EnergyBalanceCandidateBuilder& read(EnergyBalanceRecordState state,
+                                        const RecordCatalogue& source,
+                                        std::span<const std::vector<std::optional<Real>>> rows);
+    /// Gives channel @p name of @p kind its source and, when it is supplied
+    /// and has no readout, @p value (a stored channel's value at all three
+    /// states).  Throws std::out_of_range for a channel the catalogue does
+    /// not declare and std::invalid_argument for a value of a channel that
+    /// has a readout or is evaluated by the ledger.
+    EnergyBalanceCandidateBuilder& set(EnergyChannelKind kind,
+                                       std::string_view name,
+                                       EnergyChannelSource source,
+                                       std::optional<double> value = std::nullopt);
+
+    /// The balance built so far with @p metadata, its inputs in catalogue
+    /// order; throws std::logic_error while a requirement is missing.
+    [[nodiscard]] EnergyBalanceCandidate candidate(EnergyBalanceAttemptMetadata metadata) const;
+
+private:
+    const EnergyBalanceCatalogue* catalogue_;
+    std::vector<std::string> missing_{};
+    EnergyBalanceValues values_{};
+    EnergyBalanceSources sources_{};
+    /// The input read for each channel of recordCatalogue(), at its position.
+    std::vector<std::optional<double>> inputs_{};
 };
 
 struct EnergyBalanceAttempt {

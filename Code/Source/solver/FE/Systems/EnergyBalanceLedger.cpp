@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -955,24 +956,24 @@ bool ExternalWorkCoverage::fact(std::string_view name) const noexcept
 EnergyBalanceCatalogue::EnergyBalanceCatalogue(
     std::string subject,
     std::array<std::vector<ChannelDeclaration>, 4> channels)
-    : subject_(std::move(subject)), channels_(std::move(channels))
 {
-    if (subject_.find_first_not_of(" \t\r\n") == std::string::npos) {
+    const std::string& balance = channels_.subject = std::move(subject);
+    if (balance.find_first_not_of(" \t\r\n") == std::string::npos) {
         throw std::invalid_argument("An energy balance catalogue requires a subject.");
     }
     for (const auto kind : kEnergyChannelKinds) {
-        const auto& declared = channels_[energyChannelKindIndex(kind)];
+        const auto& declared = channels[energyChannelKindIndex(kind)];
         for (std::size_t i = 0; i < declared.size(); ++i) {
             const auto& channel = declared[i];
             const auto qualified = std::string(energyChannelKindPrefix(kind)) + "." + channel.name;
             if (channel.name.empty() ||
                 channel.name.find_first_of(" \t\r\n") != std::string::npos) {
-                throw std::invalid_argument(sentence(subject_) +
+                throw std::invalid_argument(sentence(balance) +
                                             " channels require nonempty names without spaces.");
             }
             for (std::size_t j = 0; j < i; ++j) {
                 if (declared[j].name == channel.name) {
-                    throw std::invalid_argument(sentence(subject_) + " channel '" + qualified +
+                    throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                                 "' is declared twice.");
                 }
             }
@@ -981,13 +982,13 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 channel.presence != ChannelPresence::Always || !identity.terms.empty() ||
                 !identity.signs.empty() || identity.tolerance != ChannelTolerance{} ||
                 identity.components != 0u || !identity.failure.empty()) {
-                throw std::invalid_argument(sentence(subject_) + " channel '" + qualified +
+                throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares a member the ledger does not evaluate.");
             }
             using Rule = ChannelIdentity::Rule;
             if (identity.rule == Rule::Supplied) {
                 if (!identity.operands.empty() || !identity.input.empty()) {
-                    throw std::invalid_argument(sentence(subject_) + " channel '" + qualified +
+                    throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                                 "' is supplied and declares no identity terms.");
                 }
                 continue;
@@ -998,15 +999,15 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                 (identity.rule == Rule::StepWork && identity.operands.empty());
             if (kind == EnergyChannelKind::Stored || identity.input.empty() ||
                 !stored_count_valid) {
-                throw std::invalid_argument(sentence(subject_) + " channel '" + qualified +
+                throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares an incomplete identity.");
             }
         }
     }
     // Identities name declared stored channels (checked once all are known).
-    const auto& stored = channels_[energyChannelKindIndex(EnergyChannelKind::Stored)];
+    const auto& stored = channels[energyChannelKindIndex(EnergyChannelKind::Stored)];
     for (const auto kind : kEnergyChannelKinds) {
-        for (const auto& channel : channels_[energyChannelKindIndex(kind)]) {
+        for (const auto& channel : channels[energyChannelKindIndex(kind)]) {
             for (const auto& name : channel.identity.operands) {
                 const bool declared =
                     std::any_of(stored.begin(), stored.end(), [&](const auto& candidate) {
@@ -1014,30 +1015,55 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
                     });
                 if (!declared) {
                     throw std::invalid_argument(
-                        sentence(subject_) + " channel '" +
+                        sentence(balance) + " channel '" +
                         std::string(energyChannelKindPrefix(kind)) + "." + channel.name +
                         "' names the undeclared stored channel '" + name + "'.");
                 }
             }
         }
     }
+    // An identity's input binds by name: its readout reads the channel of the
+    // input's name.
+    for (const auto kind : kEnergyChannelKinds) {
+        for (const auto& channel : channels[energyChannelKindIndex(kind)]) {
+            const auto& identity = channel.identity;
+            if (identity.rule != ChannelIdentity::Rule::Supplied && channel.readout.has_value() &&
+                channel.readout->channel != identity.input) {
+                throw std::invalid_argument(
+                    sentence(balance) + " channel '" + std::string(energyChannelKindPrefix(kind)) + "." +
+                    channel.name + "' names the input '" + identity.input + "' but reads the channel '" +
+                    channel.readout->channel + "'.");
+            }
+        }
+    }
+    // One record catalogue, kind by kind.
+    for (const auto kind : kEnergyChannelKinds) {
+        auto& declared = channels[energyChannelKindIndex(kind)];
+        counts_[energyChannelKindIndex(kind)] = declared.size();
+        std::move(declared.begin(), declared.end(), std::back_inserter(channels_.channels));
+    }
 }
 
 std::span<const ChannelDeclaration> EnergyBalanceCatalogue::channels(
     EnergyChannelKind kind) const noexcept
 {
-    return channels_[energyChannelKindIndex(kind)];
+    std::size_t offset = 0;
+    for (std::size_t k = 0; k < energyChannelKindIndex(kind); ++k) {
+        offset += counts_[k];
+    }
+    return std::span<const ChannelDeclaration>(channels_.channels)
+        .subspan(offset, counts_[energyChannelKindIndex(kind)]);
 }
 
 std::size_t EnergyBalanceCatalogue::count(EnergyChannelKind kind) const noexcept
 {
-    return channels_[energyChannelKindIndex(kind)].size();
+    return counts_[energyChannelKindIndex(kind)];
 }
 
 std::optional<std::size_t> EnergyBalanceCatalogue::find(EnergyChannelKind kind,
                                                         std::string_view name) const noexcept
 {
-    const auto& declared = channels_[energyChannelKindIndex(kind)];
+    const auto declared = channels(kind);
     for (std::size_t i = 0; i < declared.size(); ++i) {
         if (declared[i].name == name) {
             return i;
@@ -1050,7 +1076,7 @@ std::size_t EnergyBalanceCatalogue::position(EnergyChannelKind kind, std::string
 {
     const auto found = find(kind, name);
     if (!found.has_value()) {
-        throw std::out_of_range(sentence(subject_) + " channel '" +
+        throw std::out_of_range(sentence(subject()) + " channel '" +
                                 std::string(energyChannelKindPrefix(kind)) + "." +
                                 std::string(name) + "' is not declared.");
     }
@@ -1060,8 +1086,13 @@ std::size_t EnergyBalanceCatalogue::position(EnergyChannelKind kind, std::string
 std::string EnergyBalanceCatalogue::qualifiedName(EnergyChannelKind kind,
                                                   std::size_t position) const
 {
-    return std::string(energyChannelKindPrefix(kind)) + "." +
-           channels_[energyChannelKindIndex(kind)].at(position).name;
+    const auto declared = channels(kind);
+    if (position >= declared.size()) {
+        throw std::out_of_range(sentence(subject()) + " declares no " +
+                                std::string(energyChannelKindPrefix(kind)) + " channel at position " +
+                                std::to_string(position) + ".");
+    }
+    return std::string(energyChannelKindPrefix(kind)) + "." + declared[position].name;
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,6 +1148,119 @@ std::vector<double>& EnergyBalanceValues::values(EnergyChannelKind kind)
 const std::vector<double>& EnergyBalanceValues::values(EnergyChannelKind kind) const
 {
     return valuesOfKind(*this, kind);
+}
+
+// ---------------------------------------------------------------------------
+// EnergyBalanceCandidateBuilder
+// ---------------------------------------------------------------------------
+
+EnergyBalanceCandidateBuilder::EnergyBalanceCandidateBuilder(const EnergyBalanceCatalogue& catalogue)
+    : catalogue_(&catalogue),
+      values_(unavailableValues(catalogue)),
+      inputs_(catalogue.recordCatalogue().channels.size())
+{
+    for (const auto kind : kEnergyChannelKinds) {
+        sources_[energyChannelKindIndex(kind)].resize(catalogue.count(kind));
+    }
+}
+
+EnergyBalanceCandidateBuilder& EnergyBalanceCandidateBuilder::require(bool holds, std::string label)
+{
+    if (!holds) {
+        missing_.push_back(std::move(label));
+    }
+    return *this;
+}
+
+std::vector<std::string> EnergyBalanceCandidateBuilder::missingRequirements() const
+{
+    auto labels = missing_;
+    std::sort(labels.begin(), labels.end());
+    labels.erase(std::unique(labels.begin(), labels.end()), labels.end());
+    return labels;
+}
+
+EnergyBalanceCandidateBuilder& EnergyBalanceCandidateBuilder::read(
+    EnergyBalanceRecordState state,
+    const RecordCatalogue& source,
+    std::span<const std::vector<std::optional<Real>>> rows)
+{
+    const auto& reader = catalogue_->recordCatalogue();
+    std::vector<std::optional<Real>> row(reader.channels.size());
+    readChannels(reader, source, rows, row);
+    const double unavailable = std::numeric_limits<double>::quiet_NaN();
+    std::size_t position = 0;
+    for (const auto kind : kEnergyChannelKinds) {
+        for (std::size_t i = 0; i < catalogue_->count(kind); ++i, ++position) {
+            const auto& channel = reader.channels[position];
+            if (!channel.readout.has_value() || channel.readout->record != source.subject) {
+                continue;
+            }
+            const auto& value = row[position];
+            if (kind == EnergyChannelKind::Stored) {
+                auto& stored = state == EnergyBalanceRecordState::Before ? values_.stored_before
+                               : state == EnergyBalanceRecordState::PhysicalEndpoint
+                                   ? values_.stored_physical_endpoint
+                                   : values_.stored_after;
+                stored[i] = value.value_or(unavailable);
+            } else if (state == EnergyBalanceRecordState::PhysicalEndpoint) {
+                if (channel.identity.rule == ChannelIdentity::Rule::Supplied) {
+                    values_.values(kind)[i] = value.value_or(unavailable);
+                } else {
+                    inputs_[position] = value;
+                }
+            }
+        }
+    }
+    return *this;
+}
+
+EnergyBalanceCandidateBuilder& EnergyBalanceCandidateBuilder::set(EnergyChannelKind kind,
+                                                                  std::string_view name,
+                                                                  EnergyChannelSource source,
+                                                                  std::optional<double> value)
+{
+    const auto position = catalogue_->position(kind, name);
+    if (value.has_value()) {
+        const auto& channel = catalogue_->channels(kind)[position];
+        if (channel.readout.has_value() || channel.identity.rule != ChannelIdentity::Rule::Supplied) {
+            throw std::invalid_argument(sentence(catalogue_->subject()) + " channel '" +
+                                        catalogue_->qualifiedName(kind, position) +
+                                        "' takes its value from its readout or its identity.");
+        }
+        if (kind == EnergyChannelKind::Stored) {
+            values_.stored_before[position] = *value;
+            values_.stored_physical_endpoint[position] = *value;
+            values_.stored_after[position] = *value;
+        } else {
+            values_.values(kind)[position] = *value;
+        }
+    }
+    sources_[energyChannelKindIndex(kind)][position] = std::move(source);
+    return *this;
+}
+
+EnergyBalanceCandidate EnergyBalanceCandidateBuilder::candidate(EnergyBalanceAttemptMetadata metadata) const
+{
+    if (!complete()) {
+        throw std::logic_error("A " + catalogue_->subject() + " candidate misses a requirement.");
+    }
+    EnergyBalanceCandidate built{
+        .metadata = std::move(metadata),
+        .values = values_,
+        .sources = sources_,
+        .inputs = {},
+    };
+    const auto& channels = catalogue_->recordCatalogue().channels;
+    for (std::size_t position = 0; position < channels.size(); ++position) {
+        if (inputs_[position].has_value()) {
+            built.inputs.push_back(EnergyBalanceInput{
+                .name = channels[position].identity.input,
+                .value = *inputs_[position],
+            });
+        }
+    }
+    return built;
 }
 
 // ---------------------------------------------------------------------------
