@@ -13546,8 +13546,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
       makeCompleteEnergyResidualDeclarations();
   const auto residual_work = makeCompleteEnergyResidualWork();
   const auto boundary = makeClosedCompleteEnergyBoundary();
+  svmp::FE::systems::EnergyBalanceCandidateBuilder build(
+      application::core::freeSurfaceEnergyBalanceCatalogue());
   const auto result = application::core::
       buildFixedTopologyOnePhaseEnergyCandidate(
+          build,
           71u,
           1u,
           true,
@@ -13563,9 +13566,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
           true,
           false);
 
-  EXPECT_TRUE(result.missing_requirements.empty());
-  ASSERT_TRUE(result.candidate.has_value());
-  const auto& candidate = *result.candidate;
+  EXPECT_TRUE(build.missingRequirements().empty());
+  ASSERT_TRUE(result.has_value());
+  const auto& candidate = *result;
   using svmp::FE::systems::EnergyChannelKind;
   const auto& catalogue =
       application::core::freeSurfaceEnergyBalanceCatalogue();
@@ -13629,6 +13632,111 @@ TEST(ApplicationDriverLevelSetWorkflows,
       1e-15);
   EXPECT_DOUBLE_EQ(value(recorded, external, "pressure"), 0.15);
   EXPECT_TRUE(std::isfinite(accepted.accepted_balance_residual));
+}
+
+// Every channel of the complete candidate takes its value from its own field
+// of its record: each field of the accepted groups, the kinetic work and the
+// residual work holds a value of its own, and each staged value, input and
+// source is compared by its bits (the identity channels stay NaN; the rates,
+// powers and works of the group before are not read).
+TEST(ApplicationDriverLevelSetWorkflows,
+     CompleteEnergyCandidateReadsEveryChannelFromItsOwnField)
+{
+  auto before = makeCompleteEnergyEndpoint(false);
+  auto after = makeCompleteEnergyEndpoint(true);
+  before.gravitational_potential_power = 91.0;
+  before.surface_wall_potential_power = 92.0;
+  before.bulk_viscous_dissipation_rate = 93.0;
+  before.external_pressure_power = 94.0;
+  before.navier_slip_dissipation_rate = 95.0;
+  before.line_friction_dissipation_rate = 96.0;
+  before.backward_euler_kinetic_work->time_discretization_loss = 97.0;
+  after.navier_slip_dissipation_rate = 0.07;
+  after.line_friction_dissipation_rate = 0.09;
+  after.contact_dissipation_applicable = true;
+  svmp::FE::systems::EnergyBalanceCandidateBuilder build(
+      application::core::freeSurfaceEnergyBalanceCatalogue());
+  const auto candidate = application::core::
+      buildFixedTopologyOnePhaseEnergyCandidate(
+          build, 71u, 1u, true, before, after, after.state_revision,
+          makeCompleteEnergyStageLevel(before, after),
+          makeCompleteEnergyResidualWork(),
+          makeCompleteEnergyResidualDeclarations(),
+          makeClosedCompleteEnergyBoundary(), true, true, true, false);
+  ASSERT_TRUE(candidate.has_value());
+  const auto bits = [](const std::vector<double>& values) {
+    std::vector<std::uint64_t> words;
+    for (const double value : values) {
+      words.push_back(std::bit_cast<std::uint64_t>(value));
+    }
+    return words;
+  };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const auto& values = candidate->values;
+  EXPECT_EQ(bits(values.stored_before), bits({2.0, 3.0, 4.0, 0.5, 0.0}));
+  EXPECT_EQ(bits(values.stored_physical_endpoint),
+            bits({2.5, 3.4, 4.6, 0.6, 0.0}));
+  EXPECT_EQ(bits(values.stored_after), bits({2.5, 3.4, 4.6, 0.6, 0.0}));
+  EXPECT_EQ(bits(values.dissipation_rate), bits({0.4, 0.07, 0.09}));
+  EXPECT_EQ(bits(values.external_work), bits({nan, 0.13, 0.0, 0.0}));
+  EXPECT_EQ(bits(values.numerical_work),
+            bits({-0.03, nan, nan, 0.11, -0.12, nan, -0.14, 0.15, -0.16,
+                  0.17, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}));
+  std::vector<std::pair<std::string, std::uint64_t>> inputs;
+  for (const auto& input : candidate->inputs) {
+    inputs.emplace_back(input.name, std::bit_cast<std::uint64_t>(input.value));
+  }
+  EXPECT_EQ(inputs,
+            (std::vector<std::pair<std::string, std::uint64_t>>{
+                {"external_pressure_power", std::bit_cast<std::uint64_t>(0.6)},
+                {"kinetic_energy_before_on_endpoint_domain",
+                 std::bit_cast<std::uint64_t>(2.2)},
+                {"gravitational_potential_power",
+                 std::bit_cast<std::uint64_t>(1.2)},
+                {"surface_wall_potential_power",
+                 std::bit_cast<std::uint64_t>(0.8)}}));
+  using Applicability = svmp::FE::systems::EnergyChannelApplicability;
+  std::vector<std::string> sources;
+  for (const auto& kind : candidate->sources) {
+    for (const auto& source : kind) {
+      sources.push_back(
+          std::string(source.applicability == Applicability::Produced
+                          ? "produced "
+                          : "not_applicable ") +
+          source.owner);
+    }
+  }
+  EXPECT_EQ(sources,
+            (std::vector<std::string>{
+                "produced FreeSurfaceGeometrySnapshot.active_volume_energy",
+                "produced FreeSurfaceGeometrySnapshot.active_volume_energy",
+                "produced FreeSurfaceGeometrySnapshot.discrete_functional",
+                "produced FreeSurfaceGeometrySnapshot.discrete_functional",
+                "not_applicable OnePhaseLiquidPrescribedExteriorPressure.gas_energy",
+                "produced FreeSurfaceGeometrySnapshot.active_volume_dissipation",
+                "produced FreeSurfaceGeometrySnapshot.contact_stage_navier_slip",
+                "produced FreeSurfaceGeometrySnapshot.contact_stage_line_friction",
+                "produced FreeSurfaceGeometrySnapshot.external_pressure_power",
+                "produced energy.body_force",
+                "not_applicable energy.closed_boundary.imposed_traction",
+                "not_applicable energy.closed_boundary.open_boundary_flux",
+                "produced FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work",
+                "produced FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work",
+                "produced FreeSurfaceGeometrySnapshot.active_volume_energy",
+                "produced energy.convection",
+                "produced energy.pressure_continuity",
+                "produced FreeSurfaceGeometrySnapshot.endpoint_functional_power",
+                "produced energy.weak_boundary",
+                "produced energy.vms_pspg",
+                "produced energy.cut_stabilization",
+                "produced energy.ghost_penalty",
+                "produced SmallCutAggregationConstraint.accepted_projection_neutrality",
+                "not_applicable LevelSetVelocityExtensionMap.direct_energy_work",
+                "not_applicable FreeSurfaceGeometrySnapshot.pruning",
+                "not_applicable LevelSetMaintenanceWorkLedger.limiting",
+                "not_applicable LevelSetMaintenanceWorkLedger.redistancing",
+                "not_applicable LevelSetMaintenanceWorkLedger.local_reconciliation",
+                "not_applicable LevelSetMaintenanceWorkLedger.global_correction"}));
 }
 
 TEST(ApplicationDriverLevelSetWorkflows,
@@ -13711,8 +13819,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
   EXPECT_DOUBLE_EQ(rejected.accepted_numerical_work, 0.0);
   EXPECT_DOUBLE_EQ(rejected.accepted_balance_residual, 0.0);
 
+  svmp::FE::systems::EnergyBalanceCandidateBuilder build(
+      application::core::freeSurfaceEnergyBalanceCatalogue());
   const auto result = application::core::
       buildFixedTopologyOnePhaseEnergyCandidate(
+          build,
           72u,
           2u,
           true,
@@ -13727,9 +13838,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
           false,
           true,
           false);
-  EXPECT_TRUE(result.missing_requirements.empty());
-  ASSERT_TRUE(result.candidate.has_value());
-  const auto& candidate = *result.candidate;
+  EXPECT_TRUE(build.missingRequirements().empty());
+  ASSERT_TRUE(result.has_value());
+  const auto& candidate = *result;
   ledger.beginAttempt(candidate.metadata);
   ledger.stageBalance(candidate.values, candidate.sources, candidate.inputs);
   ledger.commitAttempt();
@@ -13758,16 +13869,18 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto before = makeCompleteEnergyEndpoint(false);
   const auto after = makeCompleteEnergyEndpoint(true);
   const auto build = [&](const svmp::FE::systems::OperatorStageMeasurementMetadata& level) {
+    svmp::FE::systems::EnergyBalanceCandidateBuilder builder(
+        application::core::freeSurfaceEnergyBalanceCatalogue());
     return application::core::buildFixedTopologyOnePhaseEnergyCandidate(
-        71u, 1u, true, before, after, after.state_revision, level,
+        builder, 71u, 1u, true, before, after, after.state_revision, level,
         makeCompleteEnergyResidualWork(),
         makeCompleteEnergyResidualDeclarations(),
         makeClosedCompleteEnergyBoundary(), true, false, true, false);
   };
   const auto level = makeCompleteEnergyStageLevel(before, after);
   const auto staged = build(level);
-  ASSERT_TRUE(staged.candidate.has_value());
-  const auto& row = staged.candidate->metadata;
+  ASSERT_TRUE(staged.has_value());
+  const auto& row = staged->metadata;
   EXPECT_EQ(row.stage_capabilities, level.capabilities);
   EXPECT_EQ(bits(row.physical_evaluation_stage_fraction),
             bits(level.stage_fraction));
@@ -13779,9 +13892,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
     svmp::FE::systems::EnergyBalanceLedger ledger(
         application::core::freeSurfaceEnergyBalanceCatalogue());
     ledger.beginAttempt(row);
-    EXPECT_NO_THROW(ledger.stageBalance(staged.candidate->values,
-                                        staged.candidate->sources,
-                                        staged.candidate->inputs));
+    EXPECT_NO_THROW(ledger.stageBalance(staged->values,
+                                        staged->sources,
+                                        staged->inputs));
   }
 
   const auto observed_only = ts::test::issuedEndpointLevel(
@@ -13790,16 +13903,16 @@ TEST(ApplicationDriverLevelSetWorkflows,
        .start = before.accepted_time, .end = after.accepted_time,
        .dt = after.dt});
   const auto refused = build(observed_only);
-  ASSERT_TRUE(refused.candidate.has_value());
-  EXPECT_EQ(refused.candidate->metadata.stage_capabilities,
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_EQ(refused->metadata.stage_capabilities,
             observed_only.capabilities);
   {
     svmp::FE::systems::EnergyBalanceLedger ledger(
         application::core::freeSurfaceEnergyBalanceCatalogue());
-    ledger.beginAttempt(refused.candidate->metadata);
-    EXPECT_THROW(ledger.stageBalance(refused.candidate->values,
-                                     refused.candidate->sources,
-                                     refused.candidate->inputs),
+    ledger.beginAttempt(refused->metadata);
+    EXPECT_THROW(ledger.stageBalance(refused->values,
+                                     refused->sources,
+                                     refused->inputs),
                  std::invalid_argument);
   }
 
@@ -13849,8 +13962,11 @@ TEST(ApplicationDriverLevelSetWorkflows,
   boundary->facts = {{"homogeneous_velocity_data", false},
                      {"pressure_dirichlet_absent", false}};
 
+  svmp::FE::systems::EnergyBalanceCandidateBuilder build(
+      application::core::freeSurfaceEnergyBalanceCatalogue());
   const auto result = application::core::
       buildFixedTopologyOnePhaseEnergyCandidate(
+          build,
           72u,
           2u,
           false,
@@ -13865,12 +13981,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
           true,
           false,
           true);
-  EXPECT_FALSE(result.candidate.has_value());
+  EXPECT_FALSE(result.has_value());
+  const auto missing_requirements = build.missingRequirements();
   const auto has_requirement = [&](std::string_view requirement) {
     return std::find(
-               result.missing_requirements.begin(),
-               result.missing_requirements.end(),
-               requirement) != result.missing_requirements.end();
+               missing_requirements.begin(),
+               missing_requirements.end(),
+               requirement) != missing_requirements.end();
   };
   for (const std::string_view requirement : {
            "preceding_complete_energy_history",

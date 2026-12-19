@@ -1143,7 +1143,10 @@ void EnergyParticipant::publishAcceptedEnergy(
               .boolean("complete_energy_record_connected", false));
     }
 
-    FreeSurfaceCompleteEnergyBuildResult complete_energy_build;
+    svmp::FE::systems::EnergyBalanceCandidateBuilder complete_energy_build(
+        free_surface_energy_ledger.catalogue());
+    std::optional<svmp::FE::systems::EnergyBalanceCandidate>
+        complete_energy_candidate;
     const auto aggregation_prolongations =
         sim.fe_system
             ->finalizedSmallCutAggregationProlongations();
@@ -1180,10 +1183,10 @@ void EnergyParticipant::publishAcceptedEnergy(
     const bool functional_history_aligned =
         acceptedGroupCount(functional_history.size(), declaration_count)
             .value_or(0u) >= 2u;
-    if (!functional_history_aligned) {
-      complete_energy_build.missing_requirements.push_back(
-          "two_complete_accepted_functional_endpoints");
-    } else {
+    complete_energy_build.require(
+        functional_history_aligned,
+        "two_complete_accepted_functional_endpoints");
+    if (functional_history_aligned) {
       const auto previous_group_begin =
           functional_history.size() - 2u * declaration_count;
       const auto current_group_begin =
@@ -1216,8 +1219,9 @@ void EnergyParticipant::publishAcceptedEnergy(
           pending_accepted_step_maintenance_energy_account
                   ->modeled_energy_breakdown
                   .numerical_maintenance_total.row_count == 0u;
-      complete_energy_build =
+      complete_energy_candidate =
           buildFixedTopologyOnePhaseEnergyCandidate(
+              complete_energy_build,
               free_surface_energy_transaction_sequence + 1u,
               free_surface_energy_attempt,
               free_surface_energy_history_contiguous,
@@ -1234,28 +1238,18 @@ void EnergyParticipant::publishAcceptedEnergy(
               aggregation_energy.rootless);
     }
 
-    if (!complete_energy_build.candidate.has_value()) {
+    if (!complete_energy_candidate.has_value()) {
       const bool preceding_history_complete =
           free_surface_energy_history_contiguous;
       free_surface_energy_history_contiguous = false;
-      std::sort(
-          complete_energy_build.missing_requirements.begin(),
-          complete_energy_build.missing_requirements.end());
-      complete_energy_build.missing_requirements.erase(
-          std::unique(
-              complete_energy_build.missing_requirements.begin(),
-              complete_energy_build.missing_requirements.end()),
-          complete_energy_build.missing_requirements.end());
+      const auto missing =
+          complete_energy_build.missingRequirements();
       std::ostringstream missing_requirements;
-      for (std::size_t index = 0u;
-           index <
-               complete_energy_build.missing_requirements.size();
-           ++index) {
+      for (std::size_t index = 0u; index < missing.size(); ++index) {
         if (index != 0u) {
           missing_requirements << ',';
         }
-        missing_requirements
-            << complete_energy_build.missing_requirements[index];
+        missing_requirements << missing[index];
       }
       // Map entry R2.132; rank 0 prints it.
       keepConsolePrecision();
@@ -1263,15 +1257,13 @@ void EnergyParticipant::publishAcceptedEnergy(
       record_values.set("step", h.stepIndex())
           .set("attempt", free_surface_energy_attempt)
           .set("preceding_history_complete", preceding_history_complete)
-          .set("missing_requirement_count",
-               complete_energy_build.missing_requirements.size())
+          .set("missing_requirement_count", missing.size())
           .set("missing_requirements", missing_requirements.str());
       setAggregationEnergy(record_values, aggregation_energy);
       logRecord(renderRecord(energyBalanceUnpublishedRecordLayout(),
                              record_values, true));
     } else {
-      auto candidate =
-          std::move(*complete_energy_build.candidate);
+      auto candidate = std::move(*complete_energy_candidate);
       const auto transaction_id =
           candidate.metadata.transaction_id;
       free_surface_energy_ledger.beginAttempt(candidate.metadata);

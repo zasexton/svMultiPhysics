@@ -1298,6 +1298,94 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
 }
 
 // ---------------------------------------------------------------------------
+// The free-surface energy balance: the records its channels read, its channels
+// ---------------------------------------------------------------------------
+
+/// One accepted functional group's energies, powers and rates (one row per group).
+[[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceEnergyEndpointRecord()
+{
+    static const FE::systems::RecordCatalogue record{
+        .subject = "free-surface accepted energy endpoint",
+        .channels = {{.name = "kinetic_energy"}, {.name = "gravitational_energy"},
+                     {.name = "gravitational_potential_power"}, {.name = "liquid_gas_surface_energy"},
+                     {.name = "solid_liquid_wall_energy"}, {.name = "surface_wall_potential_power"},
+                     {.name = "bulk_viscous_dissipation_rate"}, {.name = "external_pressure_power"},
+                     {.name = "navier_slip_dissipation_rate"}, {.name = "line_friction_dissipation_rate"}}};
+    return record;
+}
+
+/// The backward-Euler kinetic work of the accepted endpoint (one row).
+[[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceKineticWorkRecord()
+{
+    static const FE::systems::RecordCatalogue record{
+        .subject = "free-surface backward-Euler kinetic work",
+        .channels = {{.name = "kinetic_energy_before_on_endpoint_domain"}, {.name = "time_discretization_loss"}}};
+    return record;
+}
+
+/// The step work of each residual-work channel, the channels in their order (one row).
+[[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceResidualWorkRecord()
+{
+    static const FE::systems::RecordCatalogue record{
+        .subject = "free-surface residual work",
+        .channels = {{.name = "convection"}, {.name = "pressure_continuity"}, {.name = "nonconservative_body_force"},
+                     {.name = "weak_boundary"}, {.name = "vms_pspg"}, {.name = "cut_stabilization"},
+                     {.name = "ghost_penalty"}}};
+    return record;
+}
+
+/// The channels in summation and log order (5 stored, 3 rates, 4 external and 17 numerical works), each read from a
+/// record above by its readout or supplied by the candidate.  The identities read their inputs: the exterior-pressure
+/// work dt P, the kinetic domain transport (kinetic energy before on the endpoint domain less the kinetic energy
+/// before), the gravitational and surface/wall couplings (stored-energy change less dt times the endpoint power).
+[[nodiscard]] inline std::array<std::vector<FE::systems::ChannelDeclaration>, 4> freeSurfaceEnergyChannels()
+{
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    using Readout = FE::systems::ChannelReadout;
+    const auto& endpoint = freeSurfaceEnergyEndpointRecord().subject;
+    const auto& kinetic_work = freeSurfaceKineticWorkRecord().subject;
+    const auto& residual_work = freeSurfaceResidualWorkRecord().subject;
+    return {{
+        {{.name = "kinetic", .nonnegative = true, .readout = Readout{.record = endpoint, .channel = "kinetic_energy"}},
+         {.name = "gravitational", .readout = Readout{.record = endpoint, .channel = "gravitational_energy"}},
+         {.name = "liquid_gas_surface", .nonnegative = true,
+          .readout = Readout{.record = endpoint, .channel = "liquid_gas_surface_energy"}},
+         {.name = "solid_liquid_wall", .readout = Readout{.record = endpoint, .channel = "solid_liquid_wall_energy"}},
+         {.name = "gas_or_compressibility"}},
+        {{.name = "bulk_viscous", .readout = Readout{.record = endpoint, .channel = "bulk_viscous_dissipation_rate"}},
+         {.name = "navier_slip", .readout = Readout{.record = endpoint, .channel = "navier_slip_dissipation_rate"}},
+         {.name = "line_friction",
+          .readout = Readout{.record = endpoint, .channel = "line_friction_dissipation_rate"}}},
+        {{.name = "pressure", .identity = {.rule = Rule::StepWork, .input = "external_pressure_power"},
+          .readout = Readout{.record = endpoint, .channel = "external_pressure_power"}},
+         {.name = "body_force", .readout = Readout{.record = residual_work, .channel = "nonconservative_body_force"}},
+         {.name = "imposed_traction"}, {.name = "open_boundary_flux"}},
+        {{.name = "time_discretization",
+          .readout = Readout{.record = kinetic_work, .channel = "time_discretization_loss", .negate = true}},
+         {.name = "kinetic_domain_transport",
+          .identity = {.rule = Rule::DomainTransport, .operands = {"kinetic"},
+                       .input = "kinetic_energy_before_on_endpoint_domain"},
+          .readout = Readout{.record = kinetic_work, .channel = "kinetic_energy_before_on_endpoint_domain"}},
+         {.name = "gravitational_transport_coupling",
+          .identity = {.rule = Rule::StoredTransport, .operands = {"gravitational"},
+                       .input = "gravitational_potential_power"},
+          .readout = Readout{.record = endpoint, .channel = "gravitational_potential_power"}},
+         {.name = "convection", .readout = Readout{.record = residual_work, .channel = "convection"}},
+         {.name = "pressure_continuity", .readout = Readout{.record = residual_work, .channel = "pressure_continuity"}},
+         {.name = "surface_transport_coupling",
+          .identity = {.rule = Rule::StoredTransport, .operands = {"liquid_gas_surface", "solid_liquid_wall"},
+                       .input = "surface_wall_potential_power"},
+          .readout = Readout{.record = endpoint, .channel = "surface_wall_potential_power"}},
+         {.name = "weak_boundary", .readout = Readout{.record = residual_work, .channel = "weak_boundary"}},
+         {.name = "vms_pspg", .readout = Readout{.record = residual_work, .channel = "vms_pspg"}},
+         {.name = "cut_stabilization", .readout = Readout{.record = residual_work, .channel = "cut_stabilization"}},
+         {.name = "ghost_penalty", .readout = Readout{.record = residual_work, .channel = "ghost_penalty"}},
+         {.name = "aggregation"}, {.name = "extension"}, {.name = "pruning"}, {.name = "limiting"},
+         {.name = "redistancing"}, {.name = "local_reconciliation"}, {.name = "global_correction"}},
+    }};
+}
+
+// ---------------------------------------------------------------------------
 // The physical endpoint channels of the accepted-step maintenance account
 // (map entry R2.139): the inputs they read, then the channels derived from
 // the account's post-transport endpoint ("post_transport.<member>") and the

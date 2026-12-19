@@ -49,19 +49,13 @@
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
-/**
- * The channels of the free-surface energy balance, in the order in which
- * they are summed and logged: 5 stored energies, 3 dissipation rates, 4
- * external works and 17 numerical works.  Declared identities: the external
- * pressure work (dt times the exterior-pressure power), the kinetic domain
- * transport (kinetic energy before on the endpoint domain minus the kinetic
- * energy before) and the gravitational and surface/wall transport couplings
- * (stored-energy change minus dt times the endpoint potential power).
- */
+/// The free-surface energy balance: the channels of
+/// post::freeSurfaceEnergyChannels() (NavierStokesPostProcessing.h).
 [[nodiscard]] const svmp::FE::systems::EnergyBalanceCatalogue&
 freeSurfaceEnergyBalanceCatalogue();
 
-/// The seven connected residual-work channels, in their order.
+/// The seven connected residual-work channels, in their order: the channels
+/// of post::freeSurfaceResidualWorkRecord().
 [[nodiscard]] std::span<const std::string> freeSurfaceResidualWorkChannelNames();
 
 /**
@@ -155,34 +149,21 @@ struct FreeSurfaceAcceptedEnergyGroup
   bool geometry_pruning_occurred{false};
 };
 
-/**
- * One complete record for the free-surface energy-balance ledger: values
- * and sources per channel of freeSurfaceEnergyBalanceCatalogue() (identity
- * channels NaN) and the inputs of its declared identities.
- */
-struct FreeSurfaceCompleteEnergyCandidate {
-  svmp::FE::systems::EnergyBalanceAttemptMetadata metadata{};
-  svmp::FE::systems::EnergyBalanceValues values{};
-  svmp::FE::systems::EnergyBalanceSources sources{};
-  std::vector<svmp::FE::systems::EnergyBalanceInput> inputs{};
-};
-
-struct FreeSurfaceCompleteEnergyBuildResult {
-  std::optional<FreeSurfaceCompleteEnergyCandidate> candidate{};
-  std::vector<std::string> missing_requirements{};
-};
-
 FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
     std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalHistoryRecord> records);
 
 /**
- * The complete record of the accepted step from @p before to @p after, or
- * its missing requirements.  The ledger row takes its capability row and
- * stage fraction from @p residual_work_level, the time level of the
- * residual-work stage, and its times from the accepted groups.
+ * The complete record of the accepted step from @p before to @p after on
+ * @p build (a builder of freeSurfaceEnergyBalanceCatalogue()), or std::nullopt
+ * with its missing requirements recorded there.  The channels are read from
+ * the accepted groups, the kinetic work of @p after and @p residual_work by
+ * their readouts.  The ledger row takes its capability row and stage
+ * fraction from @p residual_work_level, the time level of the residual-work
+ * stage, and its times from the accepted groups.
  */
-FreeSurfaceCompleteEnergyBuildResult
+std::optional<svmp::FE::systems::EnergyBalanceCandidate>
 buildFixedTopologyOnePhaseEnergyCandidate(
+    svmp::FE::systems::EnergyBalanceCandidateBuilder& build,
     std::uint64_t transaction_id,
     std::uint64_t attempt,
     bool preceding_history_complete,

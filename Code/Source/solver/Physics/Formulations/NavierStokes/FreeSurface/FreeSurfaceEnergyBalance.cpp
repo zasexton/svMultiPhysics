@@ -33,109 +33,28 @@ using namespace svmp::FE::level_set;
 
 using svmp::FE::systems::EnergyBalanceAttemptMetadata;
 using svmp::FE::systems::EnergyBalanceCatalogue;
-using svmp::FE::systems::EnergyBalanceInput;
 using svmp::FE::systems::EnergyChannelApplicability;
-using svmp::FE::systems::ChannelDeclaration;
-using svmp::FE::systems::ChannelIdentity;
 using svmp::FE::systems::EnergyChannelKind;
 using svmp::FE::systems::EnergyChannelSource;
 using svmp::FE::systems::OperatorStageMeasurementMetadata;
 
 const EnergyBalanceCatalogue& freeSurfaceEnergyBalanceCatalogue()
 {
-  static const EnergyBalanceCatalogue catalogue = [] {
-    using Rule = ChannelIdentity::Rule;
-    const auto supplied = [](const char* name, bool nonnegative = false) {
-      return ChannelDeclaration{
-          .name = name,
-          .nonnegative = nonnegative,
-          .identity = {},
-      };
-    };
-    const auto identity =
-        [](const char* name,
-           Rule rule,
-           std::vector<std::string> stored,
-           const char* input) {
-          return ChannelDeclaration{
-              .name = name,
-              .nonnegative = false,
-              .identity =
-                  ChannelIdentity{
-                      .rule = rule,
-                      .operands = std::move(stored),
-                      .input = input,
-                  },
-          };
-        };
-    return EnergyBalanceCatalogue(
-        "free-surface energy",
-        {{
-            {
-                supplied("kinetic", true),
-                supplied("gravitational"),
-                supplied("liquid_gas_surface", true),
-                supplied("solid_liquid_wall"),
-                supplied("gas_or_compressibility"),
-            },
-            {
-                supplied("bulk_viscous"),
-                supplied("navier_slip"),
-                supplied("line_friction"),
-            },
-            {
-                identity("pressure",
-                         Rule::StepWork,
-                         {},
-                         "external_pressure_power"),
-                supplied("body_force"),
-                supplied("imposed_traction"),
-                supplied("open_boundary_flux"),
-            },
-            {
-                supplied("time_discretization"),
-                identity("kinetic_domain_transport",
-                         Rule::DomainTransport,
-                         {"kinetic"},
-                         "kinetic_energy_before_on_endpoint_domain"),
-                identity("gravitational_transport_coupling",
-                         Rule::StoredTransport,
-                         {"gravitational"},
-                         "gravitational_potential_power"),
-                supplied("convection"),
-                supplied("pressure_continuity"),
-                identity("surface_transport_coupling",
-                         Rule::StoredTransport,
-                         {"liquid_gas_surface", "solid_liquid_wall"},
-                         "surface_wall_potential_power"),
-                supplied("weak_boundary"),
-                supplied("vms_pspg"),
-                supplied("cut_stabilization"),
-                supplied("ghost_penalty"),
-                supplied("aggregation"),
-                supplied("extension"),
-                supplied("pruning"),
-                supplied("limiting"),
-                supplied("redistancing"),
-                supplied("local_reconciliation"),
-                supplied("global_correction"),
-            },
-        }});
-  }();
+  static const EnergyBalanceCatalogue catalogue(
+      "free-surface energy", post::freeSurfaceEnergyChannels());
   return catalogue;
 }
 
 std::span<const std::string> freeSurfaceResidualWorkChannelNames()
 {
-  static const std::array<std::string, 7> names{{
-      "convection",
-      "pressure_continuity",
-      "nonconservative_body_force",
-      "weak_boundary",
-      "vms_pspg",
-      "cut_stabilization",
-      "ghost_penalty",
-  }};
+  static const std::vector<std::string> names = [] {
+    std::vector<std::string> channels;
+    for (const auto& channel :
+         post::freeSurfaceResidualWorkRecord().channels) {
+      channels.push_back(channel.name);
+    }
+    return channels;
+  }();
   return names;
 }
 
@@ -410,8 +329,33 @@ FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
   return group;
 }
 
-FreeSurfaceCompleteEnergyBuildResult
+namespace {
+
+using RecordRow = std::vector<std::optional<svmp::FE::Real>>;
+
+/// One row of post::freeSurfaceEnergyEndpointRecord(), in its channel order.
+std::array<RecordRow, 1> energyEndpointRows(
+    const FreeSurfaceAcceptedEnergyGroup& group)
+{
+  return {RecordRow{
+      group.kinetic_energy,
+      group.gravitational_energy,
+      group.gravitational_potential_power,
+      group.liquid_gas_surface_energy,
+      group.solid_liquid_wall_energy,
+      group.surface_wall_potential_power,
+      group.bulk_viscous_dissipation_rate,
+      group.external_pressure_power,
+      group.navier_slip_dissipation_rate,
+      group.line_friction_dissipation_rate,
+  }};
+}
+
+} // namespace
+
+std::optional<svmp::FE::systems::EnergyBalanceCandidate>
 buildFixedTopologyOnePhaseEnergyCandidate(
+    svmp::FE::systems::EnergyBalanceCandidateBuilder& build,
     std::uint64_t transaction_id,
     std::uint64_t attempt,
     bool preceding_history_complete,
@@ -429,13 +373,6 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     bool aggregation_neutral,
     bool aggregation_rootless)
 {
-  FreeSurfaceCompleteEnergyBuildResult result;
-  const auto require = [&](bool condition, std::string requirement) {
-    if (!condition) {
-      result.missing_requirements.push_back(
-          std::move(requirement));
-    }
-  };
   const double expected_time_before = after.accepted_time - after.dt;
   const double time_scale = std::max(
       {1.0,
@@ -443,100 +380,101 @@ buildFixedTopologyOnePhaseEnergyCandidate(
        std::abs(before.accepted_time),
        std::abs(after.accepted_time),
        std::abs(after.dt)});
-  require(transaction_id != 0u, "transaction_id");
-  require(attempt != 0u, "attempt_index");
-  require(preceding_history_complete,
-          "preceding_complete_energy_history");
-  require(after.accepted_step == before.accepted_step + 1u,
-          "consecutive_accepted_steps");
-  require(std::isfinite(after.dt) && after.dt > 0.0,
-          "positive_backward_euler_duration");
-  require(
-      std::abs(before.accepted_time - expected_time_before) <=
-          64.0 * std::numeric_limits<double>::epsilon() *
-              time_scale,
-      "consecutive_endpoint_times");
-  require(before.state_revision != 0u && after.state_revision != 0u,
-          "nonzero_algebraic_revisions");
-  require(residual_work_state_revision != 0u,
-          "accepted_operator_residual_work_stage");
-  require(
-      after.pre_maintenance_endpoint_state_revision ==
-          after.state_revision &&
-          residual_work_state_revision == after.state_revision,
-      "common_unmodified_operator_and_stored_energy_endpoint");
-  require(
-      before.mesh_topology_set_revision ==
-              after.mesh_topology_set_revision &&
-          before.cut_topology_set_revision ==
-              after.cut_topology_set_revision,
-      "fixed_mesh_and_cut_topology");
-  require(
-      !before.extension_map_revision.has_value() &&
-          !after.extension_map_revision.has_value(),
-      "extension_work_classification");
-  require(
-      !before.geometry_pruning_occurred &&
-          !after.geometry_pruning_occurred,
-      "pruning_work_classification");
-  require(numerical_maintenance_absent,
-          "zero_numerical_maintenance_substage_coverage");
-  require(!aggregation_rootless,
-          "rootless_aggregation_event_classification");
-  require(!aggregation_present || aggregation_neutral,
-          "accepted_aggregation_projection_neutrality");
-  require(after.surface_wall_potential_power.has_value(),
-          "surface_wall_endpoint_power");
-  require(after.bulk_viscous_dissipation_rate.has_value(),
-          "bulk_viscous_endpoint_dissipation");
-  require(after.external_pressure_power.has_value(),
-          "prescribed_exterior_pressure_power");
-  require(after.backward_euler_kinetic_work.has_value(),
-          "backward_euler_kinetic_identity");
-  require(after.navier_slip_dissipation_rate.has_value(),
-          "navier_slip_dissipation_classification");
-  require(after.line_friction_dissipation_rate.has_value(),
-          "line_friction_dissipation_classification");
-  require(boundary_energy.has_value(),
-          "external_boundary_energy_owner");
+  build.require(transaction_id != 0u, "transaction_id")
+      .require(attempt != 0u, "attempt_index")
+      .require(preceding_history_complete,
+               "preceding_complete_energy_history")
+      .require(after.accepted_step == before.accepted_step + 1u,
+               "consecutive_accepted_steps")
+      .require(std::isfinite(after.dt) && after.dt > 0.0,
+               "positive_backward_euler_duration")
+      .require(
+          std::abs(before.accepted_time - expected_time_before) <=
+              64.0 * std::numeric_limits<double>::epsilon() *
+                  time_scale,
+          "consecutive_endpoint_times")
+      .require(before.state_revision != 0u && after.state_revision != 0u,
+               "nonzero_algebraic_revisions")
+      .require(residual_work_state_revision != 0u,
+               "accepted_operator_residual_work_stage")
+      .require(
+          after.pre_maintenance_endpoint_state_revision ==
+                  after.state_revision &&
+              residual_work_state_revision == after.state_revision,
+          "common_unmodified_operator_and_stored_energy_endpoint")
+      .require(
+          before.mesh_topology_set_revision ==
+                  after.mesh_topology_set_revision &&
+              before.cut_topology_set_revision ==
+                  after.cut_topology_set_revision,
+          "fixed_mesh_and_cut_topology")
+      .require(
+          !before.extension_map_revision.has_value() &&
+              !after.extension_map_revision.has_value(),
+          "extension_work_classification")
+      .require(
+          !before.geometry_pruning_occurred &&
+              !after.geometry_pruning_occurred,
+          "pruning_work_classification")
+      .require(numerical_maintenance_absent,
+               "zero_numerical_maintenance_substage_coverage")
+      .require(!aggregation_rootless,
+               "rootless_aggregation_event_classification")
+      .require(!aggregation_present || aggregation_neutral,
+               "accepted_aggregation_projection_neutrality")
+      .require(after.surface_wall_potential_power.has_value(),
+               "surface_wall_endpoint_power")
+      .require(after.bulk_viscous_dissipation_rate.has_value(),
+               "bulk_viscous_endpoint_dissipation")
+      .require(after.external_pressure_power.has_value(),
+               "prescribed_exterior_pressure_power")
+      .require(after.backward_euler_kinetic_work.has_value(),
+               "backward_euler_kinetic_identity")
+      .require(after.navier_slip_dissipation_rate.has_value(),
+               "navier_slip_dissipation_classification")
+      .require(after.line_friction_dissipation_rate.has_value(),
+               "line_friction_dissipation_classification")
+      .require(boundary_energy.has_value(),
+               "external_boundary_energy_owner");
   if (boundary_energy.has_value()) {
-    require(
-        boundary_energy->applicability("imposed_traction") ==
-            EnergyChannelApplicability::NotApplicable,
-        "imposed_traction_work_producer");
-    require(
-        boundary_energy->applicability("open_boundary_flux") ==
-            EnergyChannelApplicability::NotApplicable,
-        "open_boundary_energy_flux_producer");
-    require(boundary_energy->fact("homogeneous_velocity_data"),
-            "prescribed_boundary_motion_work");
-    require(boundary_energy->fact("pressure_dirichlet_absent"),
-            "pressure_dirichlet_boundary_flux");
+    build
+        .require(
+            boundary_energy->applicability("imposed_traction") ==
+                EnergyChannelApplicability::NotApplicable,
+            "imposed_traction_work_producer")
+        .require(
+            boundary_energy->applicability("open_boundary_flux") ==
+                EnergyChannelApplicability::NotApplicable,
+            "open_boundary_energy_flux_producer")
+        .require(boundary_energy->fact("homogeneous_velocity_data"),
+                 "prescribed_boundary_motion_work")
+        .require(boundary_energy->fact("pressure_dirichlet_absent"),
+                 "pressure_dirichlet_boundary_flux");
   }
-  require(residual_declarations.size() == 7u,
-          "seven_residual_work_declarations");
+  build.require(residual_declarations.size() == 7u,
+                "seven_residual_work_declarations");
   const auto residual_value_present =
       [](const std::optional<double>& value) {
         return value.has_value() && std::isfinite(*value);
       };
-  require(residual_value_present(residual_work.convection),
-          "convection_work");
-  require(
-      residual_value_present(residual_work.pressure_continuity),
-      "pressure_continuity_work");
-  require(
-      residual_value_present(
-          residual_work.nonconservative_body_force),
-      "nonconservative_body_force_work");
-  require(residual_value_present(residual_work.weak_boundary),
-          "weak_boundary_work");
-  require(residual_value_present(residual_work.vms_pspg),
-          "vms_pspg_work");
-  require(
-      residual_value_present(residual_work.cut_stabilization),
-      "cut_stabilization_work");
-  require(residual_value_present(residual_work.ghost_penalty),
-          "ghost_penalty_work");
+  build.require(residual_value_present(residual_work.convection),
+                "convection_work")
+      .require(
+          residual_value_present(residual_work.pressure_continuity),
+          "pressure_continuity_work")
+      .require(
+          residual_value_present(
+              residual_work.nonconservative_body_force),
+          "nonconservative_body_force_work")
+      .require(residual_value_present(residual_work.weak_boundary),
+               "weak_boundary_work")
+      .require(residual_value_present(residual_work.vms_pspg),
+               "vms_pspg_work")
+      .require(
+          residual_value_present(residual_work.cut_stabilization),
+          "cut_stabilization_work")
+      .require(residual_value_present(residual_work.ghost_penalty),
+               "ghost_penalty_work");
 
   const auto find_residual = [&](auto channel) {
     return std::find_if(
@@ -547,37 +485,50 @@ buildFixedTopologyOnePhaseEnergyCandidate(
                  freeSurfaceResidualWorkChannelName(channel);
         });
   };
+  using Channel = FreeSurfaceResidualWorkChannel;
   for (const auto channel : {
-           svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-               Convection,
-           svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-               PressureContinuity,
-           svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-               NonconservativeBodyForce,
-           svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-               WeakBoundary,
-           svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-               VmsPspg,
-           svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-               CutStabilization,
-           svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-               GhostPenalty}) {
-    require(find_residual(channel) != residual_declarations.end(),
-            std::string("residual_owner_") +
-                svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(channel));
+           Channel::Convection,
+           Channel::PressureContinuity,
+           Channel::NonconservativeBodyForce,
+           Channel::WeakBoundary,
+           Channel::VmsPspg,
+           Channel::CutStabilization,
+           Channel::GhostPenalty}) {
+    build.require(find_residual(channel) != residual_declarations.end(),
+                  std::string("residual_owner_") +
+                      freeSurfaceResidualWorkChannelName(channel));
   }
-  if (!result.missing_requirements.empty()) {
-    std::sort(
-        result.missing_requirements.begin(),
-        result.missing_requirements.end());
-    result.missing_requirements.erase(
-        std::unique(
-            result.missing_requirements.begin(),
-            result.missing_requirements.end()),
-        result.missing_requirements.end());
-    return result;
+  if (!build.complete()) {
+    return std::nullopt;
   }
 
+  // The values: each channel with a readout from the record it names
+  // (NavierStokesPostProcessing.h); the identity channels stay NaN and the
+  // ledger evaluates them from the stored energies and the inputs read.
+  using State = svmp::FE::systems::EnergyBalanceRecordState;
+  const auto before_rows = energyEndpointRows(before);
+  const auto after_rows = energyEndpointRows(after);
+  const auto& kinetic_work = *after.backward_euler_kinetic_work;
+  const std::array<RecordRow, 1> kinetic_work_rows{RecordRow{
+      kinetic_work.kinetic_energy_before_on_endpoint_domain,
+      kinetic_work.time_discretization_loss,
+  }};
+  const std::array<RecordRow, 1> residual_work_rows{RecordRow{
+      residual_work.convection,
+      residual_work.pressure_continuity,
+      residual_work.nonconservative_body_force,
+      residual_work.weak_boundary,
+      residual_work.vms_pspg,
+      residual_work.cut_stabilization,
+      residual_work.ghost_penalty,
+  }};
+  build.read(State::Before, post::freeSurfaceEnergyEndpointRecord(), before_rows)
+      .read(State::PhysicalEndpoint, post::freeSurfaceEnergyEndpointRecord(), after_rows)
+      .read(State::After, post::freeSurfaceEnergyEndpointRecord(), after_rows)
+      .read(State::PhysicalEndpoint, post::freeSurfaceKineticWorkRecord(), kinetic_work_rows)
+      .read(State::PhysicalEndpoint, post::freeSurfaceResidualWorkRecord(), residual_work_rows);
+
+  // The sources, and the values of the channels without a readout.
   const auto source = [](EnergyChannelApplicability applicability,
                          std::string owner) {
     return EnergyChannelSource{
@@ -607,16 +558,91 @@ buildFixedTopologyOnePhaseEnergyCandidate(
   const auto maintenance_source = [&](std::string owner) {
     return inapplicable(std::move(owner));
   };
-  const auto& kinetic_work =
-      *after.backward_euler_kinetic_work;
+  using enum EnergyChannelKind;
+  build
+      .set(Stored, "kinetic",
+           produced("FreeSurfaceGeometrySnapshot.active_volume_energy"))
+      .set(Stored, "gravitational",
+           produced("FreeSurfaceGeometrySnapshot.active_volume_energy"))
+      .set(Stored, "liquid_gas_surface",
+           produced("FreeSurfaceGeometrySnapshot.discrete_functional"))
+      .set(Stored, "solid_liquid_wall",
+           produced("FreeSurfaceGeometrySnapshot.discrete_functional"))
+      .set(Stored, "gas_or_compressibility",
+           inapplicable(
+               "OnePhaseLiquidPrescribedExteriorPressure.gas_energy"),
+           0.0)
+      .set(DissipationRate, "bulk_viscous",
+           produced("FreeSurfaceGeometrySnapshot.active_volume_dissipation"))
+      .set(DissipationRate, "navier_slip",
+           after.contact_dissipation_applicable
+               ? produced(
+                     "FreeSurfaceGeometrySnapshot.contact_stage_navier_slip")
+               : inapplicable(
+                     "FreeSurfaceGeometrySnapshot.contact_stage_navier_slip"))
+      .set(DissipationRate, "line_friction",
+           after.contact_dissipation_applicable
+               ? produced(
+                     "FreeSurfaceGeometrySnapshot.contact_stage_line_friction")
+               : inapplicable(
+                     "FreeSurfaceGeometrySnapshot.contact_stage_line_friction"))
+      .set(ExternalWork, "pressure",
+           produced("FreeSurfaceGeometrySnapshot.external_pressure_power"))
+      .set(ExternalWork, "body_force",
+           residual_source(Channel::NonconservativeBodyForce))
+      .set(ExternalWork, "imposed_traction",
+           inapplicable(boundary_energy->owner + ".imposed_traction"),
+           0.0)
+      .set(ExternalWork, "open_boundary_flux",
+           inapplicable(boundary_energy->owner + ".open_boundary_flux"),
+           0.0)
+      .set(NumericalWork, "time_discretization",
+           produced("FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work"))
+      .set(NumericalWork, "kinetic_domain_transport",
+           produced("FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work"))
+      .set(NumericalWork, "gravitational_transport_coupling",
+           produced("FreeSurfaceGeometrySnapshot.active_volume_energy"))
+      .set(NumericalWork, "convection",
+           residual_source(Channel::Convection))
+      .set(NumericalWork, "pressure_continuity",
+           residual_source(Channel::PressureContinuity))
+      .set(NumericalWork, "surface_transport_coupling",
+           produced("FreeSurfaceGeometrySnapshot.endpoint_functional_power"))
+      .set(NumericalWork, "weak_boundary",
+           residual_source(Channel::WeakBoundary))
+      .set(NumericalWork, "vms_pspg", residual_source(Channel::VmsPspg))
+      .set(NumericalWork, "cut_stabilization",
+           residual_source(Channel::CutStabilization))
+      .set(NumericalWork, "ghost_penalty",
+           residual_source(Channel::GhostPenalty))
+      .set(NumericalWork, "aggregation",
+           aggregation_present
+               ? produced(
+                     "SmallCutAggregationConstraint.accepted_projection_neutrality")
+               : inapplicable(
+                     "SmallCutAggregationConstraint.accepted_projection"),
+           0.0)
+      .set(NumericalWork, "extension",
+           inapplicable("LevelSetVelocityExtensionMap.direct_energy_work"),
+           0.0)
+      .set(NumericalWork, "pruning",
+           inapplicable("FreeSurfaceGeometrySnapshot.pruning"), 0.0)
+      .set(NumericalWork, "limiting",
+           maintenance_source("LevelSetMaintenanceWorkLedger.limiting"),
+           0.0)
+      .set(NumericalWork, "redistancing",
+           maintenance_source("LevelSetMaintenanceWorkLedger.redistancing"),
+           0.0)
+      .set(NumericalWork, "local_reconciliation",
+           maintenance_source(
+               "LevelSetMaintenanceWorkLedger.local_reconciliation"),
+           0.0)
+      .set(NumericalWork, "global_correction",
+           maintenance_source(
+               "LevelSetMaintenanceWorkLedger.global_correction"),
+           0.0);
 
-  // The record, by channel name; the identity channels stay NaN and the
-  // ledger evaluates them from the stored energies and the inputs.
-  const auto& catalogue = freeSurfaceEnergyBalanceCatalogue();
-  const double evaluated_by_ledger =
-      std::numeric_limits<double>::quiet_NaN();
-  FreeSurfaceCompleteEnergyCandidate candidate;
-  candidate.metadata = EnergyBalanceAttemptMetadata{
+  return build.candidate(EnergyBalanceAttemptMetadata{
       .transaction_id = transaction_id,
       .step = after.accepted_step,
       .attempt = attempt,
@@ -655,202 +681,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
       .physical_endpoint_extension_map_revision =
           std::nullopt,
       .extension_map_revision_after = std::nullopt,
-  };
-  auto& values = candidate.values;
-  const auto stored_count = catalogue.count(EnergyChannelKind::Stored);
-  values.stored_before.assign(stored_count, evaluated_by_ledger);
-  values.stored_physical_endpoint.assign(stored_count, evaluated_by_ledger);
-  values.stored_after.assign(stored_count, evaluated_by_ledger);
-  for (const auto kind : svmp::FE::systems::kEnergyChannelKinds) {
-    if (kind != EnergyChannelKind::Stored) {
-      values.values(kind).assign(
-          catalogue.count(kind), evaluated_by_ledger);
-    }
-    candidate.sources[svmp::FE::systems::energyChannelKindIndex(kind)]
-        .resize(catalogue.count(kind));
-  }
-  const auto set_stored = [&](std::string_view name,
-                              double before_value,
-                              double after_value,
-                              EnergyChannelSource channel_source) {
-    const auto position =
-        catalogue.position(EnergyChannelKind::Stored, name);
-    values.stored_before[position] = before_value;
-    values.stored_physical_endpoint[position] = after_value;
-    values.stored_after[position] = after_value;
-    candidate.sources[svmp::FE::systems::energyChannelKindIndex(
-        EnergyChannelKind::Stored)][position] = std::move(channel_source);
-  };
-  const auto set = [&](EnergyChannelKind kind,
-                       std::string_view name,
-                       double value,
-                       EnergyChannelSource channel_source) {
-    const auto position = catalogue.position(kind, name);
-    values.values(kind)[position] = value;
-    candidate.sources[svmp::FE::systems::energyChannelKindIndex(kind)]
-                     [position] = std::move(channel_source);
-  };
-  using enum EnergyChannelKind;
-  set_stored("kinetic",
-             before.kinetic_energy,
-             after.kinetic_energy,
-             produced("FreeSurfaceGeometrySnapshot.active_volume_energy"));
-  set_stored("gravitational",
-             before.gravitational_energy,
-             after.gravitational_energy,
-             produced("FreeSurfaceGeometrySnapshot.active_volume_energy"));
-  set_stored("liquid_gas_surface",
-             before.liquid_gas_surface_energy,
-             after.liquid_gas_surface_energy,
-             produced("FreeSurfaceGeometrySnapshot.discrete_functional"));
-  set_stored("solid_liquid_wall",
-             before.solid_liquid_wall_energy,
-             after.solid_liquid_wall_energy,
-             produced("FreeSurfaceGeometrySnapshot.discrete_functional"));
-  set_stored("gas_or_compressibility",
-             0.0,
-             0.0,
-             inapplicable(
-                 "OnePhaseLiquidPrescribedExteriorPressure.gas_energy"));
-  set(DissipationRate,
-      "bulk_viscous",
-      *after.bulk_viscous_dissipation_rate,
-      produced("FreeSurfaceGeometrySnapshot.active_volume_dissipation"));
-  set(DissipationRate,
-      "navier_slip",
-      *after.navier_slip_dissipation_rate,
-      after.contact_dissipation_applicable
-          ? produced(
-                "FreeSurfaceGeometrySnapshot.contact_stage_navier_slip")
-          : inapplicable(
-                "FreeSurfaceGeometrySnapshot.contact_stage_navier_slip"));
-  set(DissipationRate,
-      "line_friction",
-      *after.line_friction_dissipation_rate,
-      after.contact_dissipation_applicable
-          ? produced(
-                "FreeSurfaceGeometrySnapshot.contact_stage_line_friction")
-          : inapplicable(
-                "FreeSurfaceGeometrySnapshot.contact_stage_line_friction"));
-  set(ExternalWork,
-      "pressure",
-      evaluated_by_ledger,
-      produced("FreeSurfaceGeometrySnapshot.external_pressure_power"));
-  set(ExternalWork,
-      "body_force",
-      *residual_work.nonconservative_body_force,
-      residual_source(
-          svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-              NonconservativeBodyForce));
-  set(ExternalWork,
-      "imposed_traction",
-      0.0,
-      inapplicable(boundary_energy->owner +
-                   ".imposed_traction"));
-  set(ExternalWork,
-      "open_boundary_flux",
-      0.0,
-      inapplicable(boundary_energy->owner +
-                   ".open_boundary_flux"));
-  set(NumericalWork,
-      "time_discretization",
-      -static_cast<double>(kinetic_work.time_discretization_loss),
-      produced("FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work"));
-  set(NumericalWork,
-      "kinetic_domain_transport",
-      evaluated_by_ledger,
-      produced("FreeSurfaceGeometrySnapshot.backward_euler_kinetic_work"));
-  set(NumericalWork,
-      "gravitational_transport_coupling",
-      evaluated_by_ledger,
-      produced("FreeSurfaceGeometrySnapshot.active_volume_energy"));
-  set(NumericalWork,
-      "convection",
-      *residual_work.convection,
-      residual_source(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::Convection));
-  set(NumericalWork,
-      "pressure_continuity",
-      *residual_work.pressure_continuity,
-      residual_source(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-                          PressureContinuity));
-  set(NumericalWork,
-      "surface_transport_coupling",
-      evaluated_by_ledger,
-      produced("FreeSurfaceGeometrySnapshot.endpoint_functional_power"));
-  set(NumericalWork,
-      "weak_boundary",
-      *residual_work.weak_boundary,
-      residual_source(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-                          WeakBoundary));
-  set(NumericalWork,
-      "vms_pspg",
-      *residual_work.vms_pspg,
-      residual_source(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::VmsPspg));
-  set(NumericalWork,
-      "cut_stabilization",
-      *residual_work.cut_stabilization,
-      residual_source(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-                          CutStabilization));
-  set(NumericalWork,
-      "ghost_penalty",
-      *residual_work.ghost_penalty,
-      residual_source(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::
-                          GhostPenalty));
-  set(NumericalWork,
-      "aggregation",
-      0.0,
-      aggregation_present
-          ? produced(
-                "SmallCutAggregationConstraint.accepted_projection_neutrality")
-          : inapplicable(
-                "SmallCutAggregationConstraint.accepted_projection"));
-  set(NumericalWork,
-      "extension",
-      0.0,
-      inapplicable("LevelSetVelocityExtensionMap.direct_energy_work"));
-  set(NumericalWork,
-      "pruning",
-      0.0,
-      inapplicable("FreeSurfaceGeometrySnapshot.pruning"));
-  set(NumericalWork,
-      "limiting",
-      0.0,
-      maintenance_source("LevelSetMaintenanceWorkLedger.limiting"));
-  set(NumericalWork,
-      "redistancing",
-      0.0,
-      maintenance_source("LevelSetMaintenanceWorkLedger.redistancing"));
-  set(NumericalWork,
-      "local_reconciliation",
-      0.0,
-      maintenance_source(
-          "LevelSetMaintenanceWorkLedger.local_reconciliation"));
-  set(NumericalWork,
-      "global_correction",
-      0.0,
-      maintenance_source(
-          "LevelSetMaintenanceWorkLedger.global_correction"));
-  candidate.inputs = {
-      EnergyBalanceInput{
-          .name = "external_pressure_power",
-          .value = *after.external_pressure_power,
-      },
-      EnergyBalanceInput{
-          .name = "kinetic_energy_before_on_endpoint_domain",
-          .value = static_cast<double>(
-              kinetic_work.kinetic_energy_before_on_endpoint_domain),
-      },
-      EnergyBalanceInput{
-          .name = "gravitational_potential_power",
-          .value = after.gravitational_potential_power,
-      },
-      EnergyBalanceInput{
-          .name = "surface_wall_potential_power",
-          .value = *after.surface_wall_potential_power,
-      },
-  };
-  result.candidate = std::move(candidate);
-  return result;
+  });
 }
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface
