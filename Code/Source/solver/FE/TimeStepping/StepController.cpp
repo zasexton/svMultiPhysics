@@ -39,13 +39,12 @@ std::optional<systems::EnergyBalanceRejectionReason> energyBalanceRejectionReaso
     using Reason = systems::EnergyBalanceRejectionReason;
     switch (reason) {
         case StepRejectReason::NonlinearSolveFailed:
+        case StepRejectReason::LinearSolveFailed:
             return Reason::NonlinearSolveFailure;
         case StepRejectReason::ErrorTooLarge:
             return Reason::StepControllerRejection;
         case StepRejectReason::CutTopologyChanged:
             return Reason::PreacceptRejection;
-        case StepRejectReason::LinearSolveFailed:
-            break;
     }
     return std::nullopt;
 }

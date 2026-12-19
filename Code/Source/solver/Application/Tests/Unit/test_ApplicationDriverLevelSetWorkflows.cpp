@@ -14726,6 +14726,102 @@ TEST(ApplicationDriverLevelSetWorkflows,
 #endif
 }
 
+// A step whose first attempt fails in a linear solve, in the time loop's
+// order: the attempt starts, its solve fails before any candidate stage, the
+// time loop restores the accepted state and rejects the attempt with
+// LinearSolveFailed, and the step is retried.  The energy participant records
+// the rejection (map entry R2.132) with the ledger's nonlinear_solve_failure,
+// as for a failed nonlinear iteration (the attempt failed in its solve),
+// beside the time loop's own reason; the record differs from the retry
+// golden's rejected record above only in that reason.  The retry is staged,
+// accepted and published as attempt 2 of the step.
+TEST(ApplicationDriverLevelSetWorkflows,
+     LinearSolveFailureRejectsTheEnergyAttemptAndTheStepRetries)
+{
+#if !(defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH)
+  GTEST_SKIP() << "Requires FE built with Mesh integration.";
+#else
+  namespace fs = svmp::Physics::formulations::navier_stokes::free_surface;
+  namespace ts = svmp::FE::timestepping;
+  using svmp::FE::systems::EnergyBalanceRejectionReason;
+  using energy_golden::linesFromDefaultPrecision;
+  energy_golden::CompleteEnergyGoldenRun run;
+  auto& h = run.history();
+  fs::EnergyParticipant energy(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"));
+  ASSERT_TRUE(energy.complete_free_surface_energy_connector_available);
+  fs::ContactStageParticipant contact(
+      run.context(ts::SchemeKind::BackwardEuler, "backward_euler"),
+      energy.has_dynamic_contact_stage, energy.free_surface_declarations,
+      run.sim.fe_system->dofHandler().getNumDofs());
+
+  (void)linesFromDefaultPrecision([&] { energy.recordInitialBaseline(h); });
+  energy.requireNoResidualWorkStageAtStepStart();
+  energy.beginAttempt(h);
+  std::vector<std::string> rejected;
+  ASSERT_NO_THROW(rejected = linesFromDefaultPrecision([&] {
+    energy.recordRejectedAttempt(h, ts::StepRejectReason::LinearSolveFailed);
+  }));
+  const auto& ledger = energy.free_surface_energy_ledger;
+  ASSERT_EQ(ledger.rejectedAttempts().size(), 1u);
+  const auto& row = ledger.rejectedAttempts().back();
+  EXPECT_EQ(row.rejection_reason,
+            EnergyBalanceRejectionReason::NonlinearSolveFailure);
+  EXPECT_FALSE(row.balance_staged);
+  EXPECT_EQ(row.metadata.transaction_id, 1u);
+  EXPECT_EQ(row.metadata.step, 1u);
+  EXPECT_EQ(row.metadata.attempt, 1u);
+  const std::vector<std::string> expected_rejected{
+      "[INFO] LevelSetEnergyParticipant: complete energy record "
+          "diagnostic=free_surface_complete_energy_record status=rejected transaction_id=1 step=1 attempt=1 "
+          "time_before=0 time_after=0.05 dt=0.05 temporal_scheme=backward_euler "
+          "time_loop_rejection_reason=LinearSolveFailed ledger_rejection_reason=nonlinear_solve_failure "
+          "algebraic_state_revision_before=2893168374572038224 "
+          "snapshot_set_revision_before=11989716653797592680 "
+          "mesh_topology_set_revision_before=13726351510862537522 "
+          "cut_topology_set_revision_before=17640211728268170462 extension_map_revision_before_available=false "
+          "extension_map_revision_before=0 physical_endpoint_metadata_available=false "
+          "topology_event_endpoint_metadata_available=false topology_change_mapped_to_preaccept=false "
+          "balance_staged=false trial_balance_values_available=false accepted_stored_energy_change=0 "
+          "accepted_physical_stored_energy_change=0 accepted_maintenance_stored_energy_change=0 "
+          "accepted_integrated_physical_dissipation=0 accepted_external_work=0 accepted_numerical_work=0 "
+          "accepted_balance_residual=0 accepted_history_contiguous=true complete_energy_attempt_connected=true",
+      svmp::FE::test::kConsoleLineAfterPrecisionChange,
+  };
+  EXPECT_EQ(rejected, expected_rejected);
+
+  // The retry: attempt 2 of the ledger, attempt index 1 of the time loop.
+  const auto published = linesFromDefaultPrecision([&] {
+    energy.requireNoResidualWorkStageAtStepStart();
+    energy.beginAttempt(h);
+    scatterFeOrderedSolution(h.u(), run.solution);
+    energy.onCandidateStage(energy_golden::backwardEulerObservation(
+        *run.sim.fe_system, h, 1, 1));
+    energy.requireStagedResidualWorkForAcceptance(h, 2u);
+    energy.requireStagedResidualWorkAtCommitReady(h, 2u);
+    h.acceptStep(h.dt());
+    energy.requireAcceptedResidualWorkStage(h);
+    energy.bindAcceptedEndpoint(h, contact);
+    energy.recordAcceptedStepMaintenanceAccount(
+        h, run.acceptedStepMaintenance(), 0u, 0u, 2u);
+    energy.publishAcceptedEnergy(h, {});
+  });
+  ASSERT_EQ(ledger.acceptedAttempts().size(), 1u);
+  const auto& accepted = ledger.acceptedAttempts().front();
+  EXPECT_EQ(accepted.metadata.transaction_id, 2u);
+  EXPECT_EQ(accepted.metadata.step, 1u);
+  EXPECT_EQ(accepted.metadata.attempt, 2u);
+  EXPECT_EQ(std::count_if(published.begin(), published.end(),
+                          [](const std::string& line) {
+                            return line.starts_with(
+                                "[INFO] LevelSetEnergyParticipant: complete energy record "
+                                "diagnostic=free_surface_complete_energy_record status=accepted "
+                                "transaction_id=2 step=1 attempt=2 ");
+                          }),
+            1);
+#endif
+}
+
 // Byte goldens of the energy participant's records without a complete
 // record (F0.5): a participant of a generalized-alpha run does not evaluate
 // residual work (map entry R2.133, status not_evaluated); a step published

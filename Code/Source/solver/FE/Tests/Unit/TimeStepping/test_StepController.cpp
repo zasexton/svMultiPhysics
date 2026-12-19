@@ -1234,8 +1234,9 @@ TEST(TimeLoopEdgeCases, AdaptiveNearFinalTimeDoesNotTakeTinyCleanupStep)
     EXPECT_EQ(step_accepted_calls, 1);
 }
 
-// The ledger's reason for each reason the time loop rejects an attempt with;
-// a failed linear solve and a value outside the enumeration have none.
+// The ledger's reason for each reason the time loop rejects an attempt with:
+// a failed linear solve is a failed solve of the attempt, as a failed
+// nonlinear iteration is; a value outside the enumeration has none.
 TEST(StepRejectReason, EnergyBalanceRejectionReasonMapsEachReasonTheLedgerRecords)
 {
     using svmp::FE::timestepping::StepRejectReason;
@@ -1246,6 +1247,6 @@ TEST(StepRejectReason, EnergyBalanceRejectionReasonMapsEachReasonTheLedgerRecord
     EXPECT_EQ(reason(StepRejectReason::NonlinearSolveFailed), std::optional(Reason::NonlinearSolveFailure));
     EXPECT_EQ(reason(StepRejectReason::ErrorTooLarge), std::optional(Reason::StepControllerRejection));
     EXPECT_EQ(reason(StepRejectReason::CutTopologyChanged), std::optional(Reason::PreacceptRejection));
-    EXPECT_FALSE(reason(StepRejectReason::LinearSolveFailed).has_value());
+    EXPECT_EQ(reason(StepRejectReason::LinearSolveFailed), std::optional(Reason::NonlinearSolveFailure));
     EXPECT_FALSE(reason(static_cast<StepRejectReason>(7)).has_value());
 }
