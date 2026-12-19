@@ -3,6 +3,7 @@
  */
 #include <gtest/gtest.h>
 #include <bit>
+#include <map>
 #if SVMP_FE_WITH_MESH && FE_HAS_MPI && FE_HAS_FSILS
 #include "FE/Assembly/MeshAccess.h"
 #include "FE/Geometry/CutQuadratureMapping.h"
@@ -31,6 +32,10 @@ using T = F::interfaces::PlanarMaterialTriangle;
 using Cut = F::interfaces::PlanarMaterialCut;
 constexpr double h = 1./32, rho = 2., v0 = 5./8, v1 = -3./8;
 
+/// The goldens of the traced contact runs (P1.6.1), by run, as in test_PlanarMaterialFlowStep.cpp; both ranks
+/// record the same lines.
+const F::test::StepTraceGolden& traceGolden(const std::string& name);
+
 struct Encounter {
     bool graze{};
     bool reverse{};
@@ -44,11 +49,16 @@ struct Encounter {
     bool transverse_acceleration{};
     bool extra_contact{};
     bool capped_retry{};
+    /// One geometry iteration per attempt: the correction bound while a proposal is active.
+    bool correction_bound{};
+    /// The run traced by a recording participant that declares every hook, with the controller's decisions
+    /// and the run's outcome.
+    F::test::StepTraceRecord* trace{};
 };
 
 void firstContact(double dt, Encounter options = {})
 {
-    const auto [graze, reverse, right_v, unresolved, adaptive, resume, tiny_remainder, changed_branches, moving_event, transverse_acceleration, extra_contact, capped_retry] = options;
+    const auto [graze, reverse, right_v, unresolved, adaptive, resume, tiny_remainder, changed_branches, moving_event, transverse_acceleration, extra_contact, capped_retry, correction_bound, trace] = options;
     const bool four_drops = changed_branches || extra_contact;
     const F::systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
     if (comm.size() != 2) GTEST_SKIP() << "two native owners";
@@ -196,6 +206,7 @@ void firstContact(double dt, Encounter options = {})
         std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
             .min_dt=dt/8, .max_dt=dt, .max_retries=3, .increase_factor=1.}),
         std::move(larger_first_retry));
+    controller->detail = trace;
     if (adaptive) opts.step_controller = controller;
     opts.generalized_alpha_rho_inf = 1.;
     opts.newton.abs_tolerance = 1e-11;
@@ -210,6 +221,27 @@ void firstContact(double dt, Encounter options = {})
     cb.on_step_start = [&](const auto&) {++starts; };
     cb.on_step_accepted = [&](auto&) {++accepted_steps; };
     cb.on_candidate_stage = [&](const auto&) {++stages; };
+    std::vector<std::string> trace_calls;
+    std::shared_ptr<F::test::RecordingStepParticipant> recorder;
+    if (trace) {
+        recorder = std::make_shared<F::test::RecordingStepParticipant>("swept", F::test::kAllStepHooks, trace_calls);
+        recorder->detail = trace;
+        trace->host = &history;
+    }
+    const auto observed = [&](const ts::TimeLoopCallbacks& callbacks) {
+        return recorder ? F::test::withRecorder(callbacks, recorder) : callbacks;
+    };
+    if (correction_bound) {
+        const auto result = flow::runPlanarMaterialFlow(transient,*service,history,sol.factory,sol.linear,opts,
+            1,1e-9,backend,[&](const auto&){ (void)geometry.refresh(); },observed(cb));
+        if (trace) trace->outcomes.push_back(F::test::reportOutcome(result));
+        EXPECT_FALSE(result.success);
+        EXPECT_EQ(history.time(),0.);
+        EXPECT_EQ(accepted_steps,0);
+        EXPECT_EQ(service->captureMaterialSource("swept"),accepted);
+        EXPECT_EQ(system.cutIntegrationContext(),prior_context);
+        return;
+    }
 
     if (transverse_acceleration || extra_contact) {
         int publications = 0;
@@ -254,7 +286,8 @@ void firstContact(double dt, Encounter options = {})
     }
     if (changed_branches || moving_event) {
         const auto result = flow::runPlanarMaterialFlow(transient,*service,history,sol.factory,sol.linear,opts,
-            8,1e-9,backend,[&](const auto&){ (void)geometry.refresh(); },cb);
+            8,1e-9,backend,[&](const auto&){ (void)geometry.refresh(); },observed(cb));
+        if (trace) trace->outcomes.push_back(F::test::reportOutcome(result));
         if (changed_branches) {
             // The corrected endpoint joins the upper pair at the same clock
             // where the predictor requested localization of the lower pair.
@@ -336,7 +369,8 @@ void firstContact(double dt, Encounter options = {})
         }
     };
     const auto report = flow::runPlanarMaterialFlow(transient, *service, history, sol.factory, sol.linear,
-        opts, 8, 1e-9, backend, [&](const auto&) {(void)geometry.refresh(); }, cb, record, observe);
+        opts, 8, 1e-9, backend, [&](const auto&) {(void)geometry.refresh(); }, observed(cb), record, observe);
+    if (trace) trace->outcomes.push_back(F::test::reportOutcome(report));
     if (unresolved) {
         EXPECT_FALSE(report.success);
         EXPECT_NE(report.message.find("contact"), std::string::npos) << report.message;
@@ -430,6 +464,25 @@ void firstContact(double dt, Encounter options = {})
     }
 }
 
+// The contact runs traced (P1.6.1): the proposal of the contact clock, a corrected endpoint that misses the
+// required event, and the correction bound while a proposal is active.
+void traceContact(const std::string& name, double dt, Encounter options)
+{
+    if (F::systems::CollectiveCommunicator(MPI_COMM_WORLD).size() != 2) GTEST_SKIP() << "two native owners";
+    F::test::StepTraceRecord trace;
+    options.trace = &trace;
+    firstContact(dt, options);
+    F::test::expectStepTrace(trace, traceGolden(name), name);
+}
+
+TEST(PlanarMaterialFlowMPI, TraceOfAContactProposal) { traceContact("contact_proposal", .75, {}); }
+TEST(PlanarMaterialFlowMPI, TraceOfACorrectedEndpointThatMissesTheRequiredEvent) {
+    traceContact("contact_event_mismatch", .75, {.changed_branches = true});
+}
+TEST(PlanarMaterialFlowMPI, TraceOfTheCorrectionBoundWhileAProposalIsActive) {
+    traceContact("contact_correction_bound", .75, {.transverse_acceleration = true, .correction_bound = true});
+}
+
 TEST(PlanarMaterialFlowMPI, LocalizedMaterialFacesFollowTheirCommonTransverseAcceleration) {
     firstContact(.25,{.transverse_acceleration=true});
     firstContact(.75,{.transverse_acceleration=true});
@@ -468,6 +521,79 @@ TEST(PlanarMaterialFlowMPI, PassThroughIsolatedGrazingContact) { firstContact(.7
 TEST(PlanarMaterialFlowMPI, AcceptClockImmediatelyBeforeContact) { firstContact(1./3, {.right_v = -1./8}); }
 TEST(PlanarMaterialFlowMPI, RestoreClockBracketingUnrepresentableContact) {
     firstContact(std::nextafter(1./3, 1.), {.right_v = -1./8, .unresolved = true});
+}
+
+const F::test::StepTraceGolden& traceGolden(const std::string& name)
+{
+    static const std::map<std::string, F::test::StepTraceGolden> goldens{
+        {"contact_correction_bound", {
+            .hooks = {
+                "swept.start size=18 time=0 dt=0.75 end=0.75 prev=0.75 step=0 host=1",
+                "swept.rejected size=18 time=0 dt=0.75 end=0.75 prev=0.75 step=0 host=1 reason=CutTopologyChanged report=none",
+                "swept.start size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.before_solve size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 solve_time=0.25 solve_dt=0.25",
+                "swept.nonlinear_done size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:0",
+                "swept.stage size=21 step=1 attempt=1 start=0 end=0.25 dt=0.25 state_time=0.125 fraction=0.5",
+                "swept.before_accept size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:0",
+                "swept.discarded size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.rejected size=21 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 reason=ErrorTooLarge report=converged:0",
+            },
+            .dt_updates = {
+                "swept.dt old=0.75 new=0.25 step=0 attempt=0",
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0 message=shared material contact between source parent 0, region 233860667782975959, simplex 0 and source parent 1, region 7152893791524756498, simplex 0 at time [0.25, 0.25], step duration [0.25, 0.25] in swept box [0.53124999999999989, 0.40624999999999994, 0.53125000000000011, 0.46875000000000006]: material interface did not converge within 1 geometry iterations, displacement defect 0.031250",
+            },
+        }},
+        {"contact_event_mismatch", {
+            .hooks = {
+                "swept.start size=36 time=0 dt=0.75 end=0.75 prev=0.75 step=0 host=1",
+                "swept.rejected size=36 time=0 dt=0.75 end=0.75 prev=0.75 step=0 host=1 reason=CutTopologyChanged report=none",
+                "swept.start size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.before_solve size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 solve_time=0.25 solve_dt=0.25",
+                "swept.nonlinear_done size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:1",
+                "swept.stage size=42 step=1 attempt=1 start=0 end=0.25 dt=0.25 state_time=0.125 fraction=0.5",
+                "swept.before_accept size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:1",
+                "swept.discarded size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.rejected size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 reason=ErrorTooLarge report=converged:1",
+                "swept.start size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.before_solve size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 solve_time=0.25 solve_dt=0.25",
+                "swept.nonlinear_done size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:0",
+                "swept.stage size=42 step=1 attempt=2 start=0 end=0.25 dt=0.25 state_time=0.125 fraction=0.5",
+                "swept.before_accept size=42 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:0",
+                "swept.discarded size=30 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.rejected size=36 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 reason=CutTopologyChanged report=converged:0",
+            },
+            .dt_updates = {
+                "swept.dt old=0.75 new=0.25 step=0 attempt=0",
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0 message=the corrected endpoint did not realize shared material contact between source parent 0, region 18056439478112473900, simplex 0 and source parent 1, region 7152893791524756498, simplex 0 at time [0.25, 0.25], step duration [0.25, 0.25] in swept box [0.53124999999999989, 0.40624999999999994, 0.53125000000000011, 0.46875000000000006]. The corrected event was shared material contact between source parent 0, region 233859568271347748, simplex 1 and source parent 1, region 8401221019749979215, simplex 0 at time [0.25, 0.25], step duration [0.25, 0.25] in swept box [0.53124999999999989, 0.53124999999999989, 0.53125000000000011, 0.57031250000000011]",
+            },
+        }},
+        {"contact_proposal", {
+            .hooks = {
+                "swept.start size=18 time=0 dt=0.75 end=0.75 prev=0.75 step=0 host=1",
+                "swept.rejected size=18 time=0 dt=0.75 end=0.75 prev=0.75 step=0 host=1 reason=CutTopologyChanged report=none",
+                "swept.start size=18 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.before_solve size=18 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 solve_time=0.25 solve_dt=0.25",
+                "swept.nonlinear_done size=18 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:0",
+                "swept.stage size=18 step=1 attempt=1 start=0 end=0.25 dt=0.25 state_time=0.125 fraction=0.5",
+                "swept.before_accept size=18 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:0",
+                "swept.ready size=9 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1 report=converged:0 reason=none",
+                "swept.commit_ready size=9 time=0 dt=0.25 end=0.25 prev=0.75 step=0 host=1",
+                "swept.accepted size=9 time=0.25 dt=0.25 end=0.5 prev=0.25 step=1 host=1",
+                "swept.completed size=9 time=0.25 dt=0.25 end=0.5 prev=0.25 step=1 host=1 next_dt=0.75 next_order=0 resume_step=1 dt_history=0.25,0.75",
+            },
+            .dt_updates = {
+                "swept.dt old=0.75 new=0.25 step=0 attempt=0",
+            },
+            .outcomes = {
+                "report success=0 steps=1 final_time=0.25 message=carried flow reached its step limit",
+            },
+        }},
+    };
+    return F::test::stepTraceGolden(goldens, name);
 }
 }
 }

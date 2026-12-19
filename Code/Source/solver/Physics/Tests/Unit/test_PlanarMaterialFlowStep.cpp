@@ -23,6 +23,8 @@
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Mesh.h"
 
+#include <map>
+
 namespace svmp::Physics::test {
 namespace {
 namespace ns = formulations::navier_stokes;
@@ -78,8 +80,41 @@ private:
 /// at the planar step's gate, or one step under backward Euler.
 enum class DropIntegrators { GeneralizedAlpha, Gate, BackwardEuler };
 
+/// The goldens of the traced planar runs (P1.6.1), by run: every hook call with the size, clock, host flag and
+/// state digest of the history it received, then the controller's decisions; every dt update; and the outcome
+/// of each run.  A name without an entry has empty goldens, so its test fails and prints its actual lines.
+const FE::test::StepTraceGolden& traceGolden(const std::string& name);
+
+/// A run of the accelerating drop through runPlanarMaterialFlow, traced by a recording participant that
+/// declares every hook (or every hook but the candidate gate) and compared with its three goldens: the hook
+/// calls with the clock and state each hook saw, followed by the controller's decisions; the dt updates; and
+/// the run's outcome.  The run starts from the fixture's committed clock (t = .2, step 2, previous step .035)
+/// or from t = 0 at step 0 with no previous step, and ends at t0 + steps * dt, as the driver forms it.
+struct DropTrace {
+    const char* name{};
+    bool from_zero{false};
+    double dt{.05};
+    double steps{1.};
+    int max_steps{1000000};
+    bool backward_euler{false};
+    double absorb_fraction{0.};
+    int geometry_iterations{4};
+    /// No controller; a controller that keeps dt and halves it on a rejection; the same, refusing its first
+    /// acceptance with a retry at dt / 2.
+    enum class Control : std::uint8_t { Fixed, Constant, RejectFirstAcceptance } control{Control::Fixed};
+    int max_retries{2};
+    bool constrain_endpoint{false};
+    /// The candidate gate: the recorder's (accepting), none at all, or the recorder's followed by an
+    /// observer that rejects its first call or every call (ErrorTooLarge).
+    enum class Gate : std::uint8_t { Recorded, None, RejectFirst, RejectAll } gate{Gate::Recorded};
+    bool newton_fails{false};
+    /// The end one ulp above the start: the attempt's interval is unresolved.
+    bool unresolved_end{false};
+};
+
 void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, bool rebased_clock = false,
-                           DropIntegrators integrators = DropIntegrators::GeneralizedAlpha)
+                           DropIntegrators integrators = DropIntegrators::GeneralizedAlpha,
+                           const DropTrace* trace = nullptr)
 {
     constexpr double speed = .4, acceleration = .4, dt = .05, previous_dt = .035, pressure = 1.7;
     const CellShape tri{CellFamily::Triangle, 3, 1};
@@ -168,6 +203,73 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         ts::GeneralizedAlphaFirstOrderIntegratorOptions{a.alpha_m, a.alpha_f, a.gamma, 0});
     FE::systems::TransientSystem transient(system, integrator);
     const auto refresh = [&](const ts::TimeHistory&) { (void)geometry.refresh(); };
+    if (trace) {
+        if (trace->from_zero) {
+            input.setTime(0.);
+            input.setStepIndex(0);
+            input.setAttemptInterval(0., 0.);
+            input.setDtHistory(std::vector<double>(static_cast<std::size_t>(input.historyDepth()), 0.));
+            input.setPrevDt(0.);
+        }
+        auto traced = options;
+        traced.t0 = input.time();
+        traced.dt = trace->dt;
+        traced.t_end = trace->unresolved_end ? std::nextafter(traced.t0, 1.) : traced.t0 + trace->steps * trace->dt;
+        traced.max_steps = trace->max_steps;
+        traced.last_step_absorb_fraction = trace->absorb_fraction;
+        if (trace->newton_fails) {
+            traced.newton.max_iterations = 1;
+            traced.newton.abs_tolerance = traced.newton.rel_tolerance = 1.e-300;
+        }
+        if (trace->backward_euler) traced.scheme = ts::SchemeKind::BackwardEuler;
+        std::optional<FE::systems::TransientSystem> endpoint;
+        if (trace->backward_euler)
+            endpoint.emplace(system, std::make_shared<FE::systems::BackwardDifferenceIntegrator>());
+        FE::test::StepTraceRecord record;
+        record.host = &input;
+        record.state_digest = true;
+        std::vector<std::string> calls;
+        constexpr auto all = static_cast<std::uint32_t>(FE::test::kAllStepHooks);
+        const auto hooks = static_cast<ts::StepHook>(trace->gate == DropTrace::Gate::None
+            ? all & ~static_cast<std::uint32_t>(ts::StepHook::CandidateReady) : all);
+        auto recorder = std::make_shared<FE::test::RecordingStepParticipant>("drop", hooks, calls);
+        recorder->detail = &record;
+        ts::TimeLoopCallbacks gate;
+        int gate_calls = 0;
+        if (trace->gate == DropTrace::Gate::RejectFirst || trace->gate == DropTrace::Gate::RejectAll) {
+            gate.on_step_candidate_ready = [&](ts::TimeHistory&, const ts::NewtonReport&) {
+                const bool reject = gate_calls++ == 0 || trace->gate == DropTrace::Gate::RejectAll;
+                return reject ? std::optional{ts::StepRejectReason::ErrorTooLarge} : std::nullopt;
+            };
+        }
+        if (trace->control != DropTrace::Control::Fixed) {
+            FE::test::RecordingStepController::Script script;
+            if (trace->control == DropTrace::Control::RejectFirstAcceptance) {
+                script = [first = true](const ts::StepAttemptInfo& info, std::optional<ts::StepRejectReason> why)
+                    mutable -> std::optional<ts::StepDecision> {
+                    if (why || !first) return std::nullopt;
+                    first = false;
+                    return ts::StepDecision{.accept = false, .retry = true, .next_dt = info.dt / 2};
+                };
+            }
+            auto controller = std::make_shared<FE::test::RecordingStepController>(
+                std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
+                    .min_dt = trace->dt / 8, .max_dt = trace->dt, .max_retries = trace->max_retries,
+                    .decrease_factor = .5, .increase_factor = 1., .target_newton_iterations = 100}),
+                std::move(script));
+            controller->detail = &record;
+            traced.step_controller = std::move(controller);
+        }
+        record.outcomes.push_back(FE::test::stepRunOutcome([&] {
+            return flow::runPlanarMaterialFlow(endpoint ? *endpoint : transient, *service, input,
+                initial_solvers.factory, initial_solvers.linear, traced, trace->geometry_iterations, 1.e-11,
+                make_solvers, refresh, FE::test::withRecorder(gate, recorder),
+                [](const auto&, const auto&, double, double) {},
+                [](int, std::span<const flow::PlanarMaterialFlowIntervalBalance>) {});
+        }));
+        FE::test::expectStepTrace(record, traceGolden(trace->name), trace->name);
+        return;
+    }
     if (integrators == DropIntegrators::Gate) {
         // Only an integrator whose attempts are observed (backward Euler, DG0, generalized-alpha) prepares a
         // material stage: every other one is refused before any geometry, and the three reach the stage's
@@ -462,6 +564,99 @@ TEST(PlanarMaterialFlow, MovesTheMaterialWithTheEndpointVelocityUnderBackwardEul
     checkAcceleratingDrop(false, false, false, DropIntegrators::BackwardEuler);
 }
 
+void traceAcceleratingDrop(const DropTrace& trace)
+{
+    checkAcceleratingDrop(trace.constrain_endpoint, false, false, DropIntegrators::GeneralizedAlpha, &trace);
+}
+
+// Characterization of the planar run (P1.6.1): three goldens per run (traceGolden).  The runs cover
+// generalized-alpha corrections with an endpoint transfer, backward Euler, a run without a candidate gate, a
+// gate retry at the first step with the history's dt words, decimal clocks of six and three steps from 0
+// (fixed step and under a controller), two runs stopped by their step limit, retries exhausted by nonlinear
+// failures and by a gate observer, a controller that refuses an acceptance, the correction bound with and
+// without a controller, and an unresolved attempt interval.
+TEST(PlanarMaterialFlow, TraceOfCorrectedGeneralizedAlphaStepsWithAnEndpointTransfer)
+{
+    traceAcceleratingDrop({.name = "ga_corrections_endpoint", .steps = 2., .geometry_iterations = 8,
+                           .constrain_endpoint = true});
+}
+
+TEST(PlanarMaterialFlow, TraceOfABackwardEulerStep)
+{
+    traceAcceleratingDrop({.name = "backward_euler", .backward_euler = true});
+}
+
+TEST(PlanarMaterialFlow, TraceOfAStepWithoutACandidateGate)
+{
+    traceAcceleratingDrop({.name = "no_candidate_gate", .gate = DropTrace::Gate::None});
+}
+
+TEST(PlanarMaterialFlow, TraceOfAGateRetryAtTheFirstStep)
+{
+    traceAcceleratingDrop({.name = "first_step_gate_retry", .from_zero = true, .absorb_fraction = 1.e-2,
+                           .control = DropTrace::Control::Constant, .gate = DropTrace::Gate::RejectFirst});
+}
+
+TEST(PlanarMaterialFlow, TraceOfASixStepDecimalClock)
+{
+    traceAcceleratingDrop({.name = "decimal_clock_fixed", .from_zero = true, .dt = .1, .steps = 6.});
+}
+
+TEST(PlanarMaterialFlow, TraceOfASixStepDecimalClockUnderAController)
+{
+    traceAcceleratingDrop({.name = "decimal_clock_controlled", .from_zero = true, .dt = .1, .steps = 6.,
+                           .absorb_fraction = 1.e-2, .control = DropTrace::Control::Constant});
+}
+
+TEST(PlanarMaterialFlow, TraceOfAThreeStepDecimalClockThatLandsOnItsEnd)
+{
+    traceAcceleratingDrop({.name = "decimal_clock_landing", .from_zero = true, .dt = .1, .steps = 3.});
+}
+
+TEST(PlanarMaterialFlow, TraceOfARunStoppedAWholeStepShort)
+{
+    traceAcceleratingDrop({.name = "step_limit_whole_step", .steps = 3., .max_steps = 2});
+}
+
+TEST(PlanarMaterialFlow, TraceOfARunStoppedAFractionOfAStepShort)
+{
+    traceAcceleratingDrop({.name = "step_limit_fraction", .steps = 2.3, .max_steps = 2});
+}
+
+TEST(PlanarMaterialFlow, TraceOfRetriesExhaustedByNonlinearFailures)
+{
+    traceAcceleratingDrop({.name = "retries_nonlinear_failure", .control = DropTrace::Control::Constant,
+                           .max_retries = 1, .newton_fails = true});
+}
+
+TEST(PlanarMaterialFlow, TraceOfRetriesExhaustedByAGateObserver)
+{
+    traceAcceleratingDrop({.name = "retries_gate_observer", .control = DropTrace::Control::Constant,
+                           .max_retries = 1, .gate = DropTrace::Gate::RejectAll});
+}
+
+TEST(PlanarMaterialFlow, TraceOfAControllerThatRefusesAnAcceptance)
+{
+    traceAcceleratingDrop({.name = "controller_refuses_acceptance",
+                           .control = DropTrace::Control::RejectFirstAcceptance});
+}
+
+TEST(PlanarMaterialFlow, TraceOfTheCorrectionBoundUnderAController)
+{
+    traceAcceleratingDrop({.name = "correction_bound_controlled", .geometry_iterations = 1,
+                           .control = DropTrace::Control::Constant, .max_retries = 1});
+}
+
+TEST(PlanarMaterialFlow, TraceOfTheCorrectionBoundWithoutAController)
+{
+    traceAcceleratingDrop({.name = "correction_bound_fixed", .geometry_iterations = 1});
+}
+
+TEST(PlanarMaterialFlow, TraceOfAnUnresolvedAttemptInterval)
+{
+    traceAcceleratingDrop({.name = "unresolved_interval", .unresolved_end = true});
+}
+
 /// The predictor runs' controller: @p retries retries, each at half the rejected step, and 3/2 of an accepted
 /// step next.
 std::shared_ptr<FE::test::RecordingStepController> predictorController(int retries)
@@ -477,7 +672,10 @@ std::shared_ptr<FE::test::RecordingStepController> predictorController(int retri
 
 enum class ConflictRun { Direct, Adaptive, Exhausted, Fixed, Invalid, Shortened, CompletionError, DirectEndpoint, Endpoint };
 
-void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
+/// With @p traces, every run of each mode is also traced by a recording participant that declares every
+/// hook, with the controller's decisions and the outcome of each run, into (*traces)[mode].
+void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
+                        std::map<ConflictRun, FE::test::StepTraceRecord>* traces = nullptr)
 {
     constexpr double dt = .125, start = .25, last_dt = .03125;
     using Triangle = FE::interfaces::PlanarMaterialTriangle;
@@ -635,6 +833,16 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
         options.newton.residual_op = options.newton.jacobian_op = "equations";
         const auto controller = predictorController(mode == ConflictRun::Exhausted ? 0 : 1);
         if (adaptive || mode == ConflictRun::Exhausted || mode == ConflictRun::Invalid) options.step_controller = controller;
+        auto* const trace = traces ? &(*traces)[mode] : nullptr;
+        std::vector<std::string> trace_calls;
+        std::shared_ptr<FE::test::RecordingStepParticipant> recorder;
+        if (trace) {
+            trace->host = &h;
+            trace->state_digest = !comm.isParallel();
+            recorder = std::make_shared<FE::test::RecordingStepParticipant>("drops", FE::test::kAllStepHooks, trace_calls);
+            recorder->detail = trace;
+            controller->detail = trace;
+        }
         if (adaptive) {
             EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, h, options, 4, 1.e-10,
                 solvers, [&](const auto&) { (void)geometry.refresh(); }), FE::interfaces::PlanarMaterialImageConflict);
@@ -726,8 +934,16 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             if (completion_error) throw std::runtime_error("checkpoint observer failure");
         };
         const auto run = [&] {
-            return flow::runPlanarMaterialFlow(transient, *service, h, sim.backend, linear, options, 4,
-                mode == ConflictRun::Invalid ? -1. : 1.e-10, solvers, [&](const auto&) { (void)geometry.refresh(); }, callbacks);
+            try {
+                auto report = flow::runPlanarMaterialFlow(transient, *service, h, sim.backend, linear, options, 4,
+                    mode == ConflictRun::Invalid ? -1. : 1.e-10, solvers, [&](const auto&) { (void)geometry.refresh(); },
+                    recorder ? FE::test::withRecorder(callbacks, recorder) : callbacks);
+                if (trace) trace->outcomes.push_back(FE::test::reportOutcome(report));
+                return report;
+            } catch (...) {
+                if (trace) trace->outcomes.push_back(FE::test::thrownOutcome(std::current_exception()));
+                throw;
+            }
         };
         if (mode == ConflictRun::Invalid) {
             EXPECT_THROW((void)run(), std::invalid_argument);
@@ -810,6 +1026,21 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
 TEST(PlanarMaterialFlow, RetriesOverlappingPositivePredictorFromTheCommittedState)
 {
     checkImageConflict({});
+}
+
+// The predictor and endpoint conflict runs traced (P1.6.1): every mode's runs with their goldens.
+TEST(PlanarMaterialFlow, TraceOfPredictorAndEndpointConflictRuns)
+{
+    std::map<ConflictRun, FE::test::StepTraceRecord> traces;
+    checkImageConflict({}, &traces);
+    const std::map<ConflictRun, std::string> names{
+        {ConflictRun::Direct, "conflict_direct"}, {ConflictRun::Adaptive, "conflict_adaptive"},
+        {ConflictRun::Exhausted, "conflict_exhausted"}, {ConflictRun::Fixed, "conflict_fixed"},
+        {ConflictRun::Invalid, "conflict_invalid"}, {ConflictRun::Shortened, "conflict_shortened"},
+        {ConflictRun::CompletionError, "conflict_completion_error"},
+        {ConflictRun::DirectEndpoint, "conflict_direct_endpoint"}, {ConflictRun::Endpoint, "conflict_endpoint"}};
+    ASSERT_EQ(traces.size(), names.size());
+    for (const auto& [mode, name] : names) FE::test::expectStepTrace(traces.at(mode), traceGolden(name), name);
 }
 
 
@@ -900,6 +1131,873 @@ TEST(PlanarMaterialFlow, MeasuresIndependentAffineMomentaInTheOldAndNewPhysicalA
             EXPECT_NEAR(pair.arrival[d], rho * new_area * v[d], 2.e-15);
         }
     }
+}
+
+const FE::test::StepTraceGolden& traceGolden(const std::string& name)
+{
+    static const std::map<std::string, FE::test::StepTraceGolden> goldens{
+        {"backward_euler", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fcb2bdbd06406080 report=converged:3",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.25 fraction=1",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fcb2bdbd06406080 report=converged:3",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:3",
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=a1a85a176aae8ace report=converged:3",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.25 fraction=1",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=a1a85a176aae8ace report=converged:3",
+                "drop.ready size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=a1a85a176aae8ace report=converged:3 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=a1a85a176aae8ace",
+                "drop.accepted size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a1a85a176aae8ace",
+                "drop.completed size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a1a85a176aae8ace next_dt=0.05 next_order=0 resume_step=3 dt_history=0.04999999999999999,0.035",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=1 final_time=0.25 message=",
+            },
+        }},
+        {"conflict_adaptive", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.rejected size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd reason=CutTopologyChanged report=none",
+                "drops.start size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.before_solve size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd solve_time=0.3125 solve_dt=0.0625",
+                "drops.nonlinear_done size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.stage size=18 step=4 attempt=1 start=0.25 end=0.3125 dt=0.0625 state_time=0.3125 fraction=1",
+                "drops.before_accept size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0 reason=none",
+                "drops.commit_ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.accepted size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd",
+                "drops.completed size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd next_dt=0.09375 next_order=0 resume_step=4 dt_history=0.0625,0.03125",
+                "controller.rejected time=0.25 t_end=0.3125 dt=0.125 prev=0.03125 attempt=0 converged=0 reason=CutTopologyChanged -> accept=0 retry=1 next_dt=0.0625",
+                "controller.accepted time=0.25 t_end=0.3125 dt=0.0625 prev=0.03125 attempt=1 converged=1 -> accept=1 retry=0 next_dt=0.09375",
+            },
+            .dt_updates = {
+                "drops.dt old=0.125 new=0.0625 step=3 attempt=0",
+                "drops.dt old=0.0625 new=0.09375 step=3 attempt=1",
+            },
+            .outcomes = {
+                "report success=1 steps=1 final_time=0.3125 message=",
+            },
+        }},
+        {"conflict_completion_error", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.before_solve size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd solve_time=0.3125 solve_dt=0.0625",
+                "drops.nonlinear_done size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.stage size=18 step=4 attempt=0 start=0.25 end=0.3125 dt=0.0625 state_time=0.3125 fraction=1",
+                "drops.before_accept size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0 reason=none",
+                "drops.commit_ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.accepted size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd",
+                "drops.completed size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd next_dt=0.0625 next_order=0 resume_step=4 dt_history=0.0625,0.03125",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "throw runtime_error what=checkpoint observer failure",
+            },
+        }},
+        {"conflict_direct", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.before_solve size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd solve_time=0.3125 solve_dt=0.0625",
+                "drops.nonlinear_done size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.stage size=18 step=4 attempt=0 start=0.25 end=0.3125 dt=0.0625 state_time=0.3125 fraction=1",
+                "drops.before_accept size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0 reason=none",
+                "drops.commit_ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.accepted size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd",
+                "drops.completed size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd next_dt=0.0625 next_order=0 resume_step=4 dt_history=0.0625,0.03125",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=1 final_time=0.3125 message=",
+            },
+        }},
+        {"conflict_direct_endpoint", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.before_solve size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd solve_time=0.3125 solve_dt=0.0625",
+                "drops.nonlinear_done size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.stage size=18 step=4 attempt=0 start=0.25 end=0.3125 dt=0.0625 state_time=0.28125 fraction=0.5",
+                "drops.before_accept size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0 reason=none",
+                "drops.commit_ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.accepted size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd",
+                "drops.completed size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd next_dt=0.0625 next_order=0 resume_step=4 dt_history=0.0625,0.03125",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=1 final_time=0.3125 message=",
+            },
+        }},
+        {"conflict_endpoint", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.before_solve size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd solve_time=0.375 solve_dt=0.125",
+                "drops.nonlinear_done size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.stage size=18 step=4 attempt=0 start=0.25 end=0.375 dt=0.125 state_time=0.3125 fraction=0.5",
+                "drops.before_accept size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.discarded size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.rejected size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd reason=CutTopologyChanged report=converged:0",
+                "drops.start size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.before_solve size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd solve_time=0.3125 solve_dt=0.0625",
+                "drops.nonlinear_done size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.stage size=18 step=4 attempt=1 start=0.25 end=0.3125 dt=0.0625 state_time=0.28125 fraction=0.5",
+                "drops.before_accept size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0 reason=none",
+                "drops.commit_ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.accepted size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd",
+                "drops.completed size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd next_dt=0.09375 next_order=0 resume_step=4 dt_history=0.0625,0.03125",
+                "controller.rejected time=0.25 t_end=0.3125 dt=0.125 prev=0.03125 attempt=0 converged=1 reason=CutTopologyChanged -> accept=0 retry=1 next_dt=0.0625",
+                "controller.accepted time=0.25 t_end=0.3125 dt=0.0625 prev=0.03125 attempt=1 converged=1 -> accept=1 retry=0 next_dt=0.09375",
+            },
+            .dt_updates = {
+                "drops.dt old=0.125 new=0.0625 step=3 attempt=0",
+                "drops.dt old=0.0625 new=0.09375 step=3 attempt=1",
+            },
+            .outcomes = {
+                "report success=1 steps=1 final_time=0.3125 message=",
+            },
+        }},
+        {"conflict_exhausted", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.rejected size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd reason=CutTopologyChanged report=none",
+                "controller.rejected time=0.25 t_end=0.3125 dt=0.125 prev=0.03125 attempt=0 converged=0 reason=CutTopologyChanged -> accept=0 retry=1 next_dt=0.0625",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0.25 message=unresolved material contact between source parent 0, region 4000488723843716376, simplex 0 and source parent 0, region 4624653987223770051, simplex 0 at time [0.33333333333333331, 0.33333333333333337], step duration [0.083333333333333329, 0.083333333333333343] in swept box [0.31249999999999994, 0.12499999999999999, 0.31250000000000006, 0.12500000000000003]",
+            },
+        }},
+        {"conflict_fixed", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.rejected size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd reason=CutTopologyChanged report=none",
+                "drops.start size=18 time=0.25 dt=0.125 end=0.375 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0.25 message=unresolved material contact between source parent 0, region 4000488723843716376, simplex 0 and source parent 0, region 4624653987223770051, simplex 0 at time [0.33333333333333331, 0.33333333333333337], step duration [0.083333333333333329, 0.083333333333333343] in swept box [0.31249999999999994, 0.12499999999999999, 0.31250000000000006, 0.12500000000000003]",
+                "throw runtime_error what=rejection observer failure",
+            },
+        }},
+        {"conflict_invalid", {
+            .hooks = {
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "throw invalid_argument what=invalid first-order planar material fluid step",
+            },
+        }},
+        {"conflict_shortened", {
+            .hooks = {
+                "drops.start size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.before_solve size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd solve_time=0.3125 solve_dt=0.0625",
+                "drops.nonlinear_done size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.stage size=18 step=4 attempt=0 start=0.25 end=0.3125 dt=0.0625 state_time=0.3125 fraction=1",
+                "drops.before_accept size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0",
+                "drops.ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd report=converged:0 reason=none",
+                "drops.commit_ready size=18 time=0.25 dt=0.0625 end=0.3125 prev=0.03125 step=3 host=1 state=99a2b0f2a9e157cd",
+                "drops.accepted size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd",
+                "drops.completed size=18 time=0.3125 dt=0.0625 end=0.375 prev=0.0625 step=4 host=1 state=99a2b0f2a9e157cd next_dt=0.125 next_order=0 resume_step=4 dt_history=0.0625,0.03125",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=1 final_time=0.3125 message=",
+            },
+        }},
+        {"controller_refuses_acceptance", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78 report=converged:1 reason=none",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.225 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=34f072402a864e78 report=converged:1",
+                "drop.stage size=9 step=3 attempt=2 start=0.2 end=0.225 dt=0.024999999999999994 state_time=0.21666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=34f072402a864e78 report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.225 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=fdacc3884bdcc33f report=converged:1",
+                "drop.stage size=9 step=3 attempt=3 start=0.2 end=0.225 dt=0.024999999999999994 state_time=0.21666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=fdacc3884bdcc33f report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=a90aed60f5c65704 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=a90aed60f5c65704",
+                "drop.accepted size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=a90aed60f5c65704",
+                "drop.completed size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=a90aed60f5c65704 next_dt=0.024999999999999994 next_order=0 resume_step=3 dt_history=0.024999999999999994,0.035",
+                "drop.start size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=74584fa67c98025b",
+                "drop.before_solve size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=74584fa67c98025b solve_time=0.25 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=5d14b46da05edbe7 report=converged:1",
+                "drop.stage size=9 step=4 attempt=0 start=0.225 end=0.25 dt=0.024999999999999994 state_time=0.24166666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=5d14b46da05edbe7 report=converged:1",
+                "drop.discarded size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=74584fa67c98025b",
+                "drop.rejected size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=74584fa67c98025b reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=fecbdf21bb5ffc8d",
+                "drop.before_solve size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=fecbdf21bb5ffc8d solve_time=0.25 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=b4033ca5fee90ed8 report=converged:1",
+                "drop.stage size=9 step=4 attempt=1 start=0.225 end=0.25 dt=0.024999999999999994 state_time=0.24166666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=b4033ca5fee90ed8 report=converged:1",
+                "drop.ready size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=3df657e77346e9bd report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.225 dt=0.024999999999999994 end=0.25 prev=0.024999999999999994 step=3 host=1 state=3df657e77346e9bd",
+                "drop.accepted size=9 time=0.25 dt=0.024999999999999994 end=0.275 prev=0.024999999999999994 step=4 host=1 state=3df657e77346e9bd",
+                "drop.completed size=9 time=0.25 dt=0.024999999999999994 end=0.275 prev=0.024999999999999994 step=4 host=1 state=3df657e77346e9bd next_dt=0.024999999999999994 next_order=0 resume_step=4 dt_history=0.024999999999999994,0.024999999999999994",
+                "controller.accepted time=0.2 t_end=0.25 dt=0.04999999999999999 prev=0.035 attempt=0 converged=1 -> accept=0 retry=1 next_dt=0.024999999999999994",
+                "controller.accepted time=0.2 t_end=0.25 dt=0.024999999999999994 prev=0.035 attempt=1 converged=1 -> accept=1 retry=0 next_dt=0.024999999999999994",
+                "controller.accepted time=0.225 t_end=0.25 dt=0.024999999999999994 prev=0.024999999999999994 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.024999999999999994",
+            },
+            .dt_updates = {
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+            },
+            .outcomes = {
+                "report success=1 steps=2 final_time=0.25 message=",
+            },
+        }},
+        {"correction_bound_controlled", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.225 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=34f072402a864e78 report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.225 dt=0.024999999999999994 state_time=0.21666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=34f072402a864e78 report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "controller.rejected time=0.2 t_end=0.25 dt=0.04999999999999999 prev=0.035 attempt=0 converged=1 reason=ErrorTooLarge -> accept=0 retry=1 next_dt=0.024999999999999994",
+                "controller.rejected time=0.2 t_end=0.25 dt=0.024999999999999994 prev=0.035 attempt=1 converged=1 reason=ErrorTooLarge -> accept=0 retry=1 next_dt=0.012499999999999997",
+            },
+            .dt_updates = {
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0.2 message=material interface did not converge within 1 geometry iterations, displacement defect 0.000167: rejected: error too large",
+            },
+        }},
+        {"correction_bound_fixed", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "throw runtime_error what=material interface did not converge within 1 geometry iterations, displacement defect 0.000667",
+            },
+        }},
+        {"decimal_clock_controlled", {
+            .hooks = {
+                "drop.start size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 solve_time=0.1 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=eb5a69b12d672041 report=converged:1",
+                "drop.stage size=9 step=1 attempt=0 start=0 end=0.1 dt=0.1 state_time=0.06666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=eb5a69b12d672041 report=converged:1",
+                "drop.discarded size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 solve_time=0.1 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=2d66c3907f36eedc report=converged:1",
+                "drop.stage size=9 step=1 attempt=1 start=0 end=0.1 dt=0.1 state_time=0.06666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=2d66c3907f36eedc report=converged:1",
+                "drop.ready size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a",
+                "drop.accepted size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=5f21d1a1886bc24a",
+                "drop.completed size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=5f21d1a1886bc24a next_dt=0.1 next_order=0 resume_step=1 dt_history=0.1,0.1",
+                "drop.start size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.before_solve size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad solve_time=0.2 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=349d0def6802ab2e report=converged:1",
+                "drop.stage size=9 step=2 attempt=0 start=0.1 end=0.2 dt=0.1 state_time=0.16666666666666669 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=349d0def6802ab2e report=converged:1",
+                "drop.discarded size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.rejected size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a",
+                "drop.before_solve size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a solve_time=0.2 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=b91c199825a9ab75 report=converged:1",
+                "drop.stage size=9 step=2 attempt=1 start=0.1 end=0.2 dt=0.1 state_time=0.16666666666666669 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=b91c199825a9ab75 report=converged:1",
+                "drop.ready size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de",
+                "drop.accepted size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a26ada42519621de",
+                "drop.completed size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a26ada42519621de next_dt=0.1 next_order=0 resume_step=2 dt_history=0.1,0.1",
+                "drop.start size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.before_solve size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933 solve_time=0.30000000000000004 solve_dt=0.10000000000000003",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a7946db52e221a79 report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.30000000000000004 dt=0.10000000000000003 state_time=0.2666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a7946db52e221a79 report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.rejected size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc",
+                "drop.before_solve size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc solve_time=0.30000000000000004 solve_dt=0.10000000000000003",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=d97eade4d8e05c09 report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.30000000000000004 dt=0.10000000000000003 state_time=0.2666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=d97eade4d8e05c09 report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=50683bf1a4fa1e66 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=50683bf1a4fa1e66",
+                "drop.accepted size=9 time=0.30000000000000004 dt=0.10000000000000003 end=0.4000000000000001 prev=0.10000000000000003 step=3 host=1 state=50683bf1a4fa1e66",
+                "drop.completed size=9 time=0.30000000000000004 dt=0.10000000000000003 end=0.4000000000000001 prev=0.10000000000000003 step=3 host=1 state=50683bf1a4fa1e66 next_dt=0.1 next_order=0 resume_step=3 dt_history=0.10000000000000003,0.1",
+                "drop.start size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=21abe8ae4510699e",
+                "drop.before_solve size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=21abe8ae4510699e solve_time=0.4 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=71edf4a23c877dae report=converged:1",
+                "drop.stage size=9 step=4 attempt=0 start=0.30000000000000004 end=0.4 dt=0.09999999999999998 state_time=0.3666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=71edf4a23c877dae report=converged:1",
+                "drop.discarded size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=21abe8ae4510699e",
+                "drop.rejected size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=21abe8ae4510699e reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=48509c717e1e651e",
+                "drop.before_solve size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=48509c717e1e651e solve_time=0.4 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=7e7bc447006699df report=converged:1",
+                "drop.stage size=9 step=4 attempt=1 start=0.30000000000000004 end=0.4 dt=0.09999999999999998 state_time=0.3666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.10000000000000003 step=3 host=1 state=7e7bc447006699df report=converged:1",
+                "drop.ready size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.10000000000000003 step=3 host=1 state=0c99ba3782a6aeab report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.10000000000000003 step=3 host=1 state=0c99ba3782a6aeab",
+                "drop.accepted size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0c99ba3782a6aeab",
+                "drop.completed size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0c99ba3782a6aeab next_dt=0.09999999999999998 next_order=0 resume_step=4 dt_history=0.09999999999999998,0.10000000000000003",
+                "drop.start size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=1408fc17d34ec817",
+                "drop.before_solve size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=1408fc17d34ec817 solve_time=0.5 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=37d11a380287ba0b report=converged:1",
+                "drop.stage size=9 step=5 attempt=0 start=0.4 end=0.5 dt=0.09999999999999998 state_time=0.4666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=37d11a380287ba0b report=converged:1",
+                "drop.discarded size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=1408fc17d34ec817",
+                "drop.rejected size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=1408fc17d34ec817 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=5076bdd6ac41e962",
+                "drop.before_solve size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=5076bdd6ac41e962 solve_time=0.5 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=5e6c5e974347d14c report=converged:1",
+                "drop.stage size=9 step=5 attempt=1 start=0.4 end=0.5 dt=0.09999999999999998 state_time=0.4666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=5e6c5e974347d14c report=converged:1",
+                "drop.ready size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=a5e3f0cf540fa837 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=a5e3f0cf540fa837",
+                "drop.accepted size=9 time=0.5 dt=0.09999999999999998 end=0.6 prev=0.09999999999999998 step=5 host=1 state=a5e3f0cf540fa837",
+                "drop.completed size=9 time=0.5 dt=0.09999999999999998 end=0.6 prev=0.09999999999999998 step=5 host=1 state=a5e3f0cf540fa837 next_dt=0.09999999999999998 next_order=0 resume_step=5 dt_history=0.09999999999999998,0.09999999999999998",
+                "drop.start size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=3bec3b9c7d45a68d",
+                "drop.before_solve size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=3bec3b9c7d45a68d solve_time=0.6000000000000001 solve_dt=0.10000000000000009",
+                "drop.nonlinear_done size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=6ac9a84d296ecf19 report=converged:1",
+                "drop.stage size=9 step=6 attempt=0 start=0.5 end=0.6000000000000001 dt=0.10000000000000009 state_time=0.5666666666666668 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=6ac9a84d296ecf19 report=converged:1",
+                "drop.discarded size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=3bec3b9c7d45a68d",
+                "drop.rejected size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=3bec3b9c7d45a68d reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=bd9b2ab4c2f0d5e3",
+                "drop.before_solve size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=bd9b2ab4c2f0d5e3 solve_time=0.6000000000000001 solve_dt=0.10000000000000009",
+                "drop.nonlinear_done size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=d3bdbe841e4efac4 report=converged:1",
+                "drop.stage size=9 step=6 attempt=1 start=0.5 end=0.6000000000000001 dt=0.10000000000000009 state_time=0.5666666666666668 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=d3bdbe841e4efac4 report=converged:1",
+                "drop.ready size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=349f77522d630424 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=349f77522d630424",
+                "drop.accepted size=9 time=0.6000000000000001 dt=0.10000000000000009 end=0.7000000000000002 prev=0.10000000000000009 step=6 host=1 state=349f77522d630424",
+                "drop.completed size=9 time=0.6000000000000001 dt=0.10000000000000009 end=0.7000000000000002 prev=0.10000000000000009 step=6 host=1 state=349f77522d630424 next_dt=0.1 next_order=0 resume_step=6 dt_history=0.10000000000000009,0.09999999999999998",
+                "controller.accepted time=0 t_end=0.6000000000000001 dt=0.1 prev=0.1 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.1",
+                "controller.accepted time=0.1 t_end=0.6000000000000001 dt=0.1 prev=0.1 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.1",
+                "controller.accepted time=0.2 t_end=0.6000000000000001 dt=0.10000000000000003 prev=0.1 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.1",
+                "controller.accepted time=0.30000000000000004 t_end=0.6000000000000001 dt=0.09999999999999998 prev=0.10000000000000003 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.09999999999999998",
+                "controller.accepted time=0.4 t_end=0.6000000000000001 dt=0.09999999999999998 prev=0.09999999999999998 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.09999999999999998",
+                "controller.accepted time=0.5 t_end=0.6000000000000001 dt=0.10000000000000009 prev=0.09999999999999998 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.1",
+            },
+            .dt_updates = {
+                "drop.dt old=0.1 new=0.09999999999999998 step=3 attempt=0",
+                "drop.dt old=0.10000000000000009 new=0.1 step=5 attempt=0",
+            },
+            .outcomes = {
+                "report success=1 steps=6 final_time=0.6000000000000001 message=",
+            },
+        }},
+        {"decimal_clock_fixed", {
+            .hooks = {
+                "drop.start size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 solve_time=0.1 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=eb5a69b12d672041 report=converged:1",
+                "drop.stage size=9 step=1 attempt=0 start=0 end=0.1 dt=0.1 state_time=0.06666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=eb5a69b12d672041 report=converged:1",
+                "drop.discarded size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 solve_time=0.1 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=2d66c3907f36eedc report=converged:1",
+                "drop.stage size=9 step=1 attempt=1 start=0 end=0.1 dt=0.1 state_time=0.06666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=2d66c3907f36eedc report=converged:1",
+                "drop.ready size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a",
+                "drop.accepted size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=5f21d1a1886bc24a",
+                "drop.completed size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=5f21d1a1886bc24a next_dt=0.1 next_order=0 resume_step=1 dt_history=0.1,0.1",
+                "drop.start size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.before_solve size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad solve_time=0.2 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=349d0def6802ab2e report=converged:1",
+                "drop.stage size=9 step=2 attempt=0 start=0.1 end=0.2 dt=0.1 state_time=0.16666666666666669 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=349d0def6802ab2e report=converged:1",
+                "drop.discarded size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.rejected size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a",
+                "drop.before_solve size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a solve_time=0.2 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=b91c199825a9ab75 report=converged:1",
+                "drop.stage size=9 step=2 attempt=1 start=0.1 end=0.2 dt=0.1 state_time=0.16666666666666669 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=b91c199825a9ab75 report=converged:1",
+                "drop.ready size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de",
+                "drop.accepted size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a26ada42519621de",
+                "drop.completed size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a26ada42519621de next_dt=0.1 next_order=0 resume_step=2 dt_history=0.1,0.1",
+                "drop.start size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.before_solve size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933 solve_time=0.30000000000000004 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=099b85a1bb914c89 report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.30000000000000004 dt=0.1 state_time=0.26666666666666666 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=099b85a1bb914c89 report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.rejected size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc",
+                "drop.before_solve size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc solve_time=0.30000000000000004 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a84d08f13975c914 report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.30000000000000004 dt=0.1 state_time=0.26666666666666666 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a84d08f13975c914 report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=0ade06f4c209033c report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=0ade06f4c209033c",
+                "drop.accepted size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.1 step=3 host=1 state=0ade06f4c209033c",
+                "drop.completed size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.1 step=3 host=1 state=0ade06f4c209033c next_dt=0.1 next_order=0 resume_step=3 dt_history=0.1,0.1",
+                "drop.start size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=e182695d0071b957",
+                "drop.before_solve size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=e182695d0071b957 solve_time=0.4 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=ccd79459b111f270 report=converged:1",
+                "drop.stage size=9 step=4 attempt=0 start=0.30000000000000004 end=0.4 dt=0.09999999999999998 state_time=0.3666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=ccd79459b111f270 report=converged:1",
+                "drop.discarded size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=e182695d0071b957",
+                "drop.rejected size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=e182695d0071b957 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=c64ecd3cfc647996",
+                "drop.before_solve size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=c64ecd3cfc647996 solve_time=0.4 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=6150769c0b41f29c report=converged:1",
+                "drop.stage size=9 step=4 attempt=1 start=0.30000000000000004 end=0.4 dt=0.09999999999999998 state_time=0.3666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.30000000000000004 dt=0.09999999999999998 end=0.4 prev=0.1 step=3 host=1 state=6150769c0b41f29c report=converged:1",
+                "drop.ready size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.1 step=3 host=1 state=0ce6639b94816285 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.30000000000000004 dt=0.1 end=0.4 prev=0.1 step=3 host=1 state=0ce6639b94816285",
+                "drop.accepted size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0ce6639b94816285",
+                "drop.completed size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0ce6639b94816285 next_dt=0.1 next_order=0 resume_step=4 dt_history=0.09999999999999998,0.1",
+                "drop.start size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=bda3e94ec4eb4279",
+                "drop.before_solve size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=bda3e94ec4eb4279 solve_time=0.5 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=4443cfb722bfea40 report=converged:1",
+                "drop.stage size=9 step=5 attempt=0 start=0.4 end=0.5 dt=0.09999999999999998 state_time=0.4666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=4443cfb722bfea40 report=converged:1",
+                "drop.discarded size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=bda3e94ec4eb4279",
+                "drop.rejected size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=bda3e94ec4eb4279 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0a7ae16fd53275d3",
+                "drop.before_solve size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0a7ae16fd53275d3 solve_time=0.5 solve_dt=0.09999999999999998",
+                "drop.nonlinear_done size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=4fa7b474faaf4aa2 report=converged:1",
+                "drop.stage size=9 step=5 attempt=1 start=0.4 end=0.5 dt=0.09999999999999998 state_time=0.4666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.4 dt=0.09999999999999998 end=0.5 prev=0.09999999999999998 step=4 host=1 state=4fa7b474faaf4aa2 report=converged:1",
+                "drop.ready size=9 time=0.4 dt=0.1 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0f2f7987a4f15b71 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.4 dt=0.1 end=0.5 prev=0.09999999999999998 step=4 host=1 state=0f2f7987a4f15b71",
+                "drop.accepted size=9 time=0.5 dt=0.09999999999999998 end=0.6 prev=0.09999999999999998 step=5 host=1 state=0f2f7987a4f15b71",
+                "drop.completed size=9 time=0.5 dt=0.09999999999999998 end=0.6 prev=0.09999999999999998 step=5 host=1 state=0f2f7987a4f15b71 next_dt=0.1 next_order=0 resume_step=5 dt_history=0.09999999999999998,0.09999999999999998",
+                "drop.start size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=f8a84e8e7af5e206",
+                "drop.before_solve size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=f8a84e8e7af5e206 solve_time=0.6000000000000001 solve_dt=0.10000000000000009",
+                "drop.nonlinear_done size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=40aec4d0af90599b report=converged:1",
+                "drop.stage size=9 step=6 attempt=0 start=0.5 end=0.6000000000000001 dt=0.10000000000000009 state_time=0.5666666666666668 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=40aec4d0af90599b report=converged:1",
+                "drop.discarded size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=f8a84e8e7af5e206",
+                "drop.rejected size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=f8a84e8e7af5e206 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=67685d49f879dfe6",
+                "drop.before_solve size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=67685d49f879dfe6 solve_time=0.6000000000000001 solve_dt=0.10000000000000009",
+                "drop.nonlinear_done size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=5f11207bc3e42e26 report=converged:1",
+                "drop.stage size=9 step=6 attempt=1 start=0.5 end=0.6000000000000001 dt=0.10000000000000009 state_time=0.5666666666666668 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=5f11207bc3e42e26 report=converged:1",
+                "drop.ready size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=bb76037f527c9a65 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.5 dt=0.10000000000000009 end=0.6000000000000001 prev=0.09999999999999998 step=5 host=1 state=bb76037f527c9a65",
+                "drop.accepted size=9 time=0.6000000000000001 dt=0.10000000000000009 end=0.7000000000000002 prev=0.10000000000000009 step=6 host=1 state=bb76037f527c9a65",
+                "drop.completed size=9 time=0.6000000000000001 dt=0.10000000000000009 end=0.7000000000000002 prev=0.10000000000000009 step=6 host=1 state=bb76037f527c9a65 next_dt=0.1 next_order=0 resume_step=6 dt_history=0.10000000000000009,0.09999999999999998",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=6 final_time=0.6000000000000001 message=",
+            },
+        }},
+        {"decimal_clock_landing", {
+            .hooks = {
+                "drop.start size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 solve_time=0.1 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=eb5a69b12d672041 report=converged:1",
+                "drop.stage size=9 step=1 attempt=0 start=0 end=0.1 dt=0.1 state_time=0.06666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=eb5a69b12d672041 report=converged:1",
+                "drop.discarded size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=aabccfacf6938a11 solve_time=0.1 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=2d66c3907f36eedc report=converged:1",
+                "drop.stage size=9 step=1 attempt=1 start=0 end=0.1 dt=0.1 state_time=0.06666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=2d66c3907f36eedc report=converged:1",
+                "drop.ready size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0 dt=0.1 end=0.1 prev=0.1 step=0 host=1 state=5f21d1a1886bc24a",
+                "drop.accepted size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=5f21d1a1886bc24a",
+                "drop.completed size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=5f21d1a1886bc24a next_dt=0.1 next_order=0 resume_step=1 dt_history=0.1,0.1",
+                "drop.start size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.before_solve size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad solve_time=0.2 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=349d0def6802ab2e report=converged:1",
+                "drop.stage size=9 step=2 attempt=0 start=0.1 end=0.2 dt=0.1 state_time=0.16666666666666669 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=349d0def6802ab2e report=converged:1",
+                "drop.discarded size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad",
+                "drop.rejected size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=eed5aae4eb01b8ad reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a",
+                "drop.before_solve size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=6ee701d46e9ac65a solve_time=0.2 solve_dt=0.1",
+                "drop.nonlinear_done size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=b91c199825a9ab75 report=converged:1",
+                "drop.stage size=9 step=2 attempt=1 start=0.1 end=0.2 dt=0.1 state_time=0.16666666666666669 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=b91c199825a9ab75 report=converged:1",
+                "drop.ready size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.1 dt=0.1 end=0.2 prev=0.1 step=1 host=1 state=a26ada42519621de",
+                "drop.accepted size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a26ada42519621de",
+                "drop.completed size=9 time=0.2 dt=0.1 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a26ada42519621de next_dt=0.1 next_order=0 resume_step=2 dt_history=0.1,0.1",
+                "drop.start size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.before_solve size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933 solve_time=0.30000000000000004 solve_dt=0.10000000000000003",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a7946db52e221a79 report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.30000000000000004 dt=0.10000000000000003 state_time=0.2666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=a7946db52e221a79 report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933",
+                "drop.rejected size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=40be518299e47933 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc",
+                "drop.before_solve size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=eb4e40846cff6dfc solve_time=0.30000000000000004 solve_dt=0.10000000000000003",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=d97eade4d8e05c09 report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.30000000000000004 dt=0.10000000000000003 state_time=0.2666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=d97eade4d8e05c09 report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=50683bf1a4fa1e66 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.10000000000000003 end=0.30000000000000004 prev=0.1 step=2 host=1 state=50683bf1a4fa1e66",
+                "drop.accepted size=9 time=0.30000000000000004 dt=0.10000000000000003 end=0.4000000000000001 prev=0.10000000000000003 step=3 host=1 state=50683bf1a4fa1e66",
+                "drop.completed size=9 time=0.30000000000000004 dt=0.10000000000000003 end=0.4000000000000001 prev=0.10000000000000003 step=3 host=1 state=50683bf1a4fa1e66 next_dt=0.1 next_order=0 resume_step=3 dt_history=0.10000000000000003,0.1",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=3 final_time=0.30000000000000004 message=",
+            },
+        }},
+        {"first_step_gate_retry", {
+            .hooks = {
+                "drop.start size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11 solve_time=0.05 solve_dt=0.05",
+                "drop.nonlinear_done size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=7c8788fd5285afb4 report=converged:1",
+                "drop.stage size=9 step=1 attempt=0 start=0 end=0.05 dt=0.05 state_time=0.03333333333333333 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=7c8788fd5285afb4 report=converged:1",
+                "drop.discarded size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11 solve_time=0.05 solve_dt=0.05",
+                "drop.nonlinear_done size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=b575cf404a8f5126 report=converged:1",
+                "drop.stage size=9 step=1 attempt=1 start=0 end=0.05 dt=0.05 state_time=0.03333333333333333 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=b575cf404a8f5126 report=converged:1",
+                "drop.ready size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=370e7732508c4b83 report=converged:1 reason=none",
+                "drop.discarded size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=370e7732508c4b83",
+                "drop.rejected size=9 time=0 dt=0.05 end=0.05 prev=0.05 step=0 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11 solve_time=0.025 solve_dt=0.025",
+                "drop.nonlinear_done size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=5172575de88cf302 report=converged:1",
+                "drop.stage size=9 step=1 attempt=2 start=0 end=0.025 dt=0.025 state_time=0.016666666666666666 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=5172575de88cf302 report=converged:1",
+                "drop.discarded size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=aabccfacf6938a11 solve_time=0.025 solve_dt=0.025",
+                "drop.nonlinear_done size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=a81cf348b90a0f58 report=converged:1",
+                "drop.stage size=9 step=1 attempt=3 start=0 end=0.025 dt=0.025 state_time=0.016666666666666666 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=a81cf348b90a0f58 report=converged:1",
+                "drop.ready size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=df431a41d4a3b5f9 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0 dt=0.025 end=0.025 prev=0.025 step=0 host=1 state=df431a41d4a3b5f9",
+                "drop.accepted size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=df431a41d4a3b5f9",
+                "drop.completed size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=df431a41d4a3b5f9 next_dt=0.025 next_order=0 resume_step=1 dt_history=0.025,0.025",
+                "drop.start size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d0facaa632525a82",
+                "drop.before_solve size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d0facaa632525a82 solve_time=0.05 solve_dt=0.025",
+                "drop.nonlinear_done size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=09807be5a5ba2b29 report=converged:1",
+                "drop.stage size=9 step=2 attempt=0 start=0.025 end=0.05 dt=0.025 state_time=0.04166666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=09807be5a5ba2b29 report=converged:1",
+                "drop.discarded size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d0facaa632525a82",
+                "drop.rejected size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d0facaa632525a82 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d7134c3403f376dd",
+                "drop.before_solve size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=d7134c3403f376dd solve_time=0.05 solve_dt=0.025",
+                "drop.nonlinear_done size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=a518464fc19dc2bd report=converged:1",
+                "drop.stage size=9 step=2 attempt=1 start=0.025 end=0.05 dt=0.025 state_time=0.04166666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=a518464fc19dc2bd report=converged:1",
+                "drop.ready size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=553335b6d91205cf report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.025 dt=0.025 end=0.05 prev=0.025 step=1 host=1 state=553335b6d91205cf",
+                "drop.accepted size=9 time=0.05 dt=0.025 end=0.07500000000000001 prev=0.025 step=2 host=1 state=553335b6d91205cf",
+                "drop.completed size=9 time=0.05 dt=0.025 end=0.07500000000000001 prev=0.025 step=2 host=1 state=553335b6d91205cf next_dt=0.025 next_order=0 resume_step=2 dt_history=0.025,0.025",
+                "controller.rejected time=0 t_end=0.05 dt=0.05 prev=0.05 attempt=0 converged=1 reason=ErrorTooLarge -> accept=0 retry=1 next_dt=0.025",
+                "controller.accepted time=0 t_end=0.05 dt=0.025 prev=0.025 attempt=1 converged=1 -> accept=1 retry=0 next_dt=0.025",
+                "controller.accepted time=0.025 t_end=0.05 dt=0.025 prev=0.025 attempt=0 converged=1 -> accept=1 retry=0 next_dt=0.025",
+            },
+            .dt_updates = {
+                "drop.dt old=0.05 new=0.025 step=0 attempt=0",
+            },
+            .outcomes = {
+                "report success=1 steps=2 final_time=0.05 message=",
+            },
+        }},
+        {"ga_corrections_endpoint", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=7b8fac2ebeae56e4 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=7b8fac2ebeae56e4",
+                "drop.accepted size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=7b8fac2ebeae56e4",
+                "drop.completed size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=7b8fac2ebeae56e4 next_dt=0.05 next_order=0 resume_step=3 dt_history=0.04999999999999999,0.035",
+                "drop.start size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=bd02c4578b45bd70",
+                "drop.before_solve size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=bd02c4578b45bd70 solve_time=0.30000000000000004 solve_dt=0.050000000000000044",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=da3f0aec776662b5 report=converged:4",
+                "drop.stage size=9 step=4 attempt=0 start=0.25 end=0.30000000000000004 dt=0.050000000000000044 state_time=0.2833333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=da3f0aec776662b5 report=converged:4",
+                "drop.discarded size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=bd02c4578b45bd70",
+                "drop.rejected size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=4170532abbfbe816 reason=ErrorTooLarge report=converged:4",
+                "drop.start size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=5a518ac2c5f95685",
+                "drop.before_solve size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=5a518ac2c5f95685 solve_time=0.30000000000000004 solve_dt=0.050000000000000044",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=3c15d41083b76e72 report=converged:4",
+                "drop.stage size=9 step=4 attempt=1 start=0.25 end=0.30000000000000004 dt=0.050000000000000044 state_time=0.2833333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=3c15d41083b76e72 report=converged:4",
+                "drop.discarded size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=5a518ac2c5f95685",
+                "drop.rejected size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=90f5c59ce46ed185 reason=ErrorTooLarge report=converged:4",
+                "drop.start size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=d32b424d43f7b831",
+                "drop.before_solve size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=d32b424d43f7b831 solve_time=0.30000000000000004 solve_dt=0.050000000000000044",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=f973a863cede1bee report=converged:4",
+                "drop.stage size=9 step=4 attempt=2 start=0.25 end=0.30000000000000004 dt=0.050000000000000044 state_time=0.2833333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=f973a863cede1bee report=converged:4",
+                "drop.discarded size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=d32b424d43f7b831",
+                "drop.rejected size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=34ddb2ba00e06abb reason=ErrorTooLarge report=converged:4",
+                "drop.start size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=fe49b898803ef450",
+                "drop.before_solve size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=fe49b898803ef450 solve_time=0.30000000000000004 solve_dt=0.050000000000000044",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=6acde9b4665adf85 report=converged:4",
+                "drop.stage size=9 step=4 attempt=3 start=0.25 end=0.30000000000000004 dt=0.050000000000000044 state_time=0.2833333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=6acde9b4665adf85 report=converged:4",
+                "drop.discarded size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=fe49b898803ef450",
+                "drop.rejected size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=b74af49e1352244c reason=ErrorTooLarge report=converged:4",
+                "drop.start size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=80cb07e78edbc711",
+                "drop.before_solve size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=80cb07e78edbc711 solve_time=0.30000000000000004 solve_dt=0.050000000000000044",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=af2981e535c3f615 report=converged:4",
+                "drop.stage size=9 step=4 attempt=4 start=0.25 end=0.30000000000000004 dt=0.050000000000000044 state_time=0.2833333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=af2981e535c3f615 report=converged:4",
+                "drop.ready size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=7286a2b1765c2b83 report=converged:4 reason=none",
+                "drop.commit_ready size=9 time=0.25 dt=0.050000000000000044 end=0.30000000000000004 prev=0.04999999999999999 step=3 host=1 state=7286a2b1765c2b83",
+                "drop.accepted size=9 time=0.30000000000000004 dt=0.050000000000000044 end=0.3500000000000001 prev=0.050000000000000044 step=4 host=1 state=7286a2b1765c2b83",
+                "drop.completed size=9 time=0.30000000000000004 dt=0.050000000000000044 end=0.3500000000000001 prev=0.050000000000000044 step=4 host=1 state=7286a2b1765c2b83 next_dt=0.05 next_order=0 resume_step=4 dt_history=0.050000000000000044,0.04999999999999999",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=2 final_time=0.30000000000000004 message=",
+            },
+        }},
+        {"no_candidate_gate", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.commit_ready size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.accepted size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=fe1fdf3592bbca78",
+                "drop.completed size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=fe1fdf3592bbca78 next_dt=0.05 next_order=0 resume_step=3 dt_history=0.04999999999999999,0.035",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=1 steps=1 final_time=0.25 message=",
+            },
+        }},
+        {"retries_gate_observer", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78 report=converged:1 reason=none",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.225 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=34f072402a864e78 report=converged:1",
+                "drop.stage size=9 step=3 attempt=2 start=0.2 end=0.225 dt=0.024999999999999994 state_time=0.21666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=34f072402a864e78 report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.225 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=fdacc3884bdcc33f report=converged:1",
+                "drop.stage size=9 step=3 attempt=3 start=0.2 end=0.225 dt=0.024999999999999994 state_time=0.21666666666666667 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=fdacc3884bdcc33f report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=a90aed60f5c65704 report=converged:1 reason=none",
+                "drop.discarded size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=a90aed60f5c65704",
+                "drop.rejected size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "controller.rejected time=0.2 t_end=0.25 dt=0.04999999999999999 prev=0.035 attempt=0 converged=1 reason=ErrorTooLarge -> accept=0 retry=1 next_dt=0.024999999999999994",
+                "controller.rejected time=0.2 t_end=0.25 dt=0.024999999999999994 prev=0.035 attempt=1 converged=1 reason=ErrorTooLarge -> accept=0 retry=1 next_dt=0.012499999999999997",
+            },
+            .dt_updates = {
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0.2 message=TimeLoop: projected candidate rejected by the final acceptance gate (dt=0.025000, order=0): rejected: error too large",
+            },
+        }},
+        {"retries_nonlinear_failure", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1ba5fa7dab59d3c1 report=failed:1",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=NonlinearSolveFailed report=failed:1",
+                "drop.start size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.225 solve_dt=0.024999999999999994",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=8970def9e794e446 report=failed:1",
+                "drop.rejected size=9 time=0.2 dt=0.024999999999999994 end=0.225 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=NonlinearSolveFailed report=failed:1",
+                "controller.rejected time=0.2 t_end=0.25 dt=0.04999999999999999 prev=0.035 attempt=0 converged=0 reason=NonlinearSolveFailed -> accept=0 retry=1 next_dt=0.024999999999999994",
+                "controller.rejected time=0.2 t_end=0.25 dt=0.024999999999999994 prev=0.035 attempt=1 converged=0 reason=NonlinearSolveFailed -> accept=0 retry=1 next_dt=0.012499999999999997",
+            },
+            .dt_updates = {
+                "drop.dt old=0.04999999999999999 new=0.024999999999999994 step=2 attempt=0",
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0.2 message=TimeLoop: step rejected: rejected: nonlinear solve failed",
+            },
+        }},
+        {"step_limit_fraction", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.accepted size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=fe1fdf3592bbca78",
+                "drop.completed size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=fe1fdf3592bbca78 next_dt=0.05 next_order=0 resume_step=3 dt_history=0.04999999999999999,0.035",
+                "drop.start size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9",
+                "drop.before_solve size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9 solve_time=0.3 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=7bac2088e174140d report=converged:1",
+                "drop.stage size=9 step=4 attempt=0 start=0.25 end=0.3 dt=0.04999999999999999 state_time=0.2833333333333333 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=7bac2088e174140d report=converged:1",
+                "drop.discarded size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9",
+                "drop.rejected size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=3c15cb1bbb32a9e1",
+                "drop.before_solve size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=3c15cb1bbb32a9e1 solve_time=0.3 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=64ec05c3da2961ad report=converged:1",
+                "drop.stage size=9 step=4 attempt=1 start=0.25 end=0.3 dt=0.04999999999999999 state_time=0.2833333333333333 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=64ec05c3da2961ad report=converged:1",
+                "drop.ready size=9 time=0.25 dt=0.05 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a9e1cf41cf1fcafc report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.25 dt=0.05 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a9e1cf41cf1fcafc",
+                "drop.accepted size=9 time=0.3 dt=0.04999999999999999 end=0.35 prev=0.04999999999999999 step=4 host=1 state=a9e1cf41cf1fcafc",
+                "drop.completed size=9 time=0.3 dt=0.04999999999999999 end=0.35 prev=0.04999999999999999 step=4 host=1 state=a9e1cf41cf1fcafc next_dt=0.05 next_order=0 resume_step=4 dt_history=0.04999999999999999,0.04999999999999999",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=0 steps=2 final_time=0.3 message=carried flow reached its step limit",
+            },
+        }},
+        {"step_limit_whole_step", {
+            .hooks = {
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.stage size=9 step=3 attempt=0 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=6d453337c12babfb report=converged:1",
+                "drop.discarded size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.rejected size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11",
+                "drop.before_solve size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=aabccfacf6938a11 solve_time=0.25 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.stage size=9 step=3 attempt=1 start=0.2 end=0.25 dt=0.04999999999999999 state_time=0.23333333333333334 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.2 dt=0.04999999999999999 end=0.25 prev=0.035 step=2 host=1 state=1a85eab60f8e140e report=converged:1",
+                "drop.ready size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78 report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.2 dt=0.05 end=0.25 prev=0.035 step=2 host=1 state=fe1fdf3592bbca78",
+                "drop.accepted size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=fe1fdf3592bbca78",
+                "drop.completed size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=fe1fdf3592bbca78 next_dt=0.05 next_order=0 resume_step=3 dt_history=0.04999999999999999,0.035",
+                "drop.start size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9",
+                "drop.before_solve size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9 solve_time=0.3 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=7bac2088e174140d report=converged:1",
+                "drop.stage size=9 step=4 attempt=0 start=0.25 end=0.3 dt=0.04999999999999999 state_time=0.2833333333333333 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=7bac2088e174140d report=converged:1",
+                "drop.discarded size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9",
+                "drop.rejected size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=6613242da4f308b9 reason=ErrorTooLarge report=converged:1",
+                "drop.start size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=3c15cb1bbb32a9e1",
+                "drop.before_solve size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=3c15cb1bbb32a9e1 solve_time=0.3 solve_dt=0.04999999999999999",
+                "drop.nonlinear_done size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=64ec05c3da2961ad report=converged:1",
+                "drop.stage size=9 step=4 attempt=1 start=0.25 end=0.3 dt=0.04999999999999999 state_time=0.2833333333333333 fraction=0.6666666666666666",
+                "drop.before_accept size=9 time=0.25 dt=0.04999999999999999 end=0.3 prev=0.04999999999999999 step=3 host=1 state=64ec05c3da2961ad report=converged:1",
+                "drop.ready size=9 time=0.25 dt=0.05 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a9e1cf41cf1fcafc report=converged:1 reason=none",
+                "drop.commit_ready size=9 time=0.25 dt=0.05 end=0.3 prev=0.04999999999999999 step=3 host=1 state=a9e1cf41cf1fcafc",
+                "drop.accepted size=9 time=0.3 dt=0.04999999999999999 end=0.35 prev=0.04999999999999999 step=4 host=1 state=a9e1cf41cf1fcafc",
+                "drop.completed size=9 time=0.3 dt=0.04999999999999999 end=0.35 prev=0.04999999999999999 step=4 host=1 state=a9e1cf41cf1fcafc next_dt=0.05 next_order=0 resume_step=4 dt_history=0.04999999999999999,0.04999999999999999",
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=0 steps=2 final_time=0.3 message=carried flow reached its step limit",
+            },
+        }},
+        {"unresolved_interval", {
+            .hooks = {
+            },
+            .dt_updates = {
+            },
+            .outcomes = {
+                "report success=0 steps=0 final_time=0.2 message=unresolved native flow clock from 0.20000000000000001 to 0.20000000000000004",
+            },
+        }},
+    };
+    return FE::test::stepTraceGolden(goldens, name);
 }
 } // namespace
 } // namespace svmp::Physics::test

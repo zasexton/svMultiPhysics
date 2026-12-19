@@ -28,6 +28,9 @@
  * console precision and appends the console line that follows it, so a
  * golden also shows the precision the code leaves on the console stream.
  * withoutDiagnostics drops the records of host measurements.
+ * expectSameLines compares lines with their golden and, on a difference,
+ * names the first differing line and prints the actual lines as the string
+ * literals of a golden.
  *
  * The goldens assume the CTest environment: FE_LOG_LEVEL at INFO or lower and
  * FE_LOG_CONSOLE not disabled, so that the INFO records reach standard
@@ -169,6 +172,43 @@ std::vector<std::string> capturedLogLinesAfterPrecisionChange(Emit&& emit, int p
     auto lines = capturedLogLines(::testing::internal::GetCapturedStdout());
     std::cout.precision(saved);
     return lines;
+}
+
+/**
+ * @brief Expects @p actual to equal @p expected line for line.
+ *
+ * On a difference it reports @p what, both line counts, the first differing
+ * line of each, and every line of @p actual as a quoted string literal, one per
+ * line, so that the whole actual text is shown (gtest prints at most 32
+ * elements of a container) and can be read as a golden.
+ */
+inline void expectSameLines(const std::vector<std::string>& actual, const std::vector<std::string>& expected,
+                            const std::string& what)
+{
+    if (actual == expected) {
+        return;
+    }
+    std::size_t first = 0;
+    while (first < actual.size() && first < expected.size() && actual[first] == expected[first]) {
+        ++first;
+    }
+    std::string listing;
+    for (const auto& line : actual) {
+        listing += "    \"";
+        for (const char c : line) {
+            if (c == '"' || c == '\\') {
+                listing += '\\';
+            }
+            listing += c;
+        }
+        listing += "\",\n";
+    }
+    ADD_FAILURE() << what << ": " << actual.size() << " lines, expected " << expected.size()
+                  << "; first difference at line " << first << ":\n  actual:   "
+                  << (first < actual.size() ? actual[first] : std::string("<none>"))
+                  << "\n  expected: " << (first < expected.size() ? expected[first] : std::string("<none>"))
+                  << "\nactual lines:\n"
+                  << listing;
 }
 
 } // namespace svmp::FE::test
