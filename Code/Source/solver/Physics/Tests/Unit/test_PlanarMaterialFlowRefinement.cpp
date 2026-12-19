@@ -6,21 +6,21 @@
 #include <bit>
 #include <map>
 #if SVMP_FE_WITH_MESH
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowRefinement.h"
 #include "FE/Assembly/MeshAccess.h"
 #include "FE/Interfaces/detail/PlanarMaterialBalanceGeometry.h"
+#include "FE/Systems/PlanarMaterialP1VertexTrace.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "Mesh/Mesh.h"
 
 namespace svmp::Physics::test {
 namespace {
-namespace flow = formulations::navier_stokes::free_surface;
 namespace I = FE::interfaces;
 namespace S = FE::systems;
 using Coordinates = I::PlanarTriangleCoordinates;
 using Triangle = I::PlanarMaterialTriangle;
 using CutBuilder = I::detail::PlanarMaterialCutBuilder;
 using Words = std::vector<std::uint64_t>;
+using RefitStatus = S::PlanarMaterialTrajectoryRefit::Status;
 
 std::shared_ptr<Mesh> twoReceivers(const S::CollectiveCommunicator& comm)
 {
@@ -162,8 +162,8 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
 
     // Only the original region with the folded sibling should conform to the
     // kink. The third sibling is broad enough to remain injective across it.
-    const auto fitted = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, field, 1, demand, nullptr, comm);
-    ASSERT_EQ(fitted.status, flow::PlanarMaterialFlowRefit::Updated);
+    const auto fitted = S::refitPlanarMaterialTrajectories(roots, frozen, layout, mesh, field, 1, demand, nullptr, comm);
+    ASSERT_EQ(fitted.status, RefitStatus::Updated);
     const auto accepted = build(fitted.trajectories);
     EXPECT_EQ(S::collectiveMaxDouble(accepted.maximumP1TrajectoryVelocityMismatch(1, velocity), comm), 0.);
     const auto final_layout = FE::dofs::buildPlanarMaterialP1Layout(accepted, mesh, comm);
@@ -249,8 +249,8 @@ TEST(PlanarMaterialFlow, RejectsOverlappingCorrectedImagesWithoutASourceFold)
     ASSERT_TRUE(proposal.owned_folded_sources.empty());
     EXPECT_THROW((void)S::buildDistributedPlanarMaterialCut(request(), mesh, proposal.trajectories, {}),
                  I::PlanarMaterialImageConflict);
-    const auto fit = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, velocity, 1, {}, &proposal, {});
-    EXPECT_EQ(fit.status, flow::PlanarMaterialFlowRefit::Rejected);
+    const auto fit = S::refitPlanarMaterialTrajectories(roots, frozen, layout, mesh, velocity, 1, {}, &proposal, {});
+    EXPECT_EQ(fit.status, RefitStatus::Rejected);
     EXPECT_TRUE(fit.trajectories.empty());
 }
 
@@ -284,11 +284,11 @@ TEST(PlanarMaterialFlow, RejectsAnIntrinsicMidstageFoldAfterFittingItsOriginalGr
     ASSERT_EQ(update.status, S::PlanarMaterialCorrectionStatus::Folded);
     ASSERT_FALSE(update.folded_facet_knots.empty());
     const auto demand = CutBuilder::correctionFacets(frozen, Words{0,71,0});
-    const auto from_demand = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, field, 1, demand, nullptr, {});
-    EXPECT_EQ(from_demand.status, flow::PlanarMaterialFlowRefit::Rejected);
+    const auto from_demand = S::refitPlanarMaterialTrajectories(roots, frozen, layout, mesh, field, 1, demand, nullptr, {});
+    EXPECT_EQ(from_demand.status, RefitStatus::Rejected);
     EXPECT_TRUE(from_demand.trajectories.empty());
-    const auto fit = flow::refitPlanarMaterialFlowStage(roots, frozen, layout, mesh, field, 1, {}, &update, {});
-    EXPECT_EQ(fit.status, flow::PlanarMaterialFlowRefit::Rejected);
+    const auto fit = S::refitPlanarMaterialTrajectories(roots, frozen, layout, mesh, field, 1, {}, &update, {});
+    EXPECT_EQ(fit.status, RefitStatus::Rejected);
     EXPECT_TRUE(fit.trajectories.empty());
 }
 } // namespace
