@@ -13900,7 +13900,7 @@ AssemblyResult StandardAssembler::assembleCellsFused(
                     : "StandardAssembler::assembleCellsFused: monolithic exact fallback for one-sided request");
         }
 
-        // The generalized-alpha initial-rate solve selects the differential
+        // The integrator's initial-rate solve selects the differential
         // and algebraic parts of a residual independently.  Per-block LLVM
         // kernels implement and test those exact-zero term weights directly.
         // Keep the separately optimized, opt-in monolithic entry point out of

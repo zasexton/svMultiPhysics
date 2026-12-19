@@ -764,7 +764,7 @@ public:
      * rates are kept apart.  commitTimeStep() shifts the slots and commits
      * the rates of the accepted step; beginTimeStep(reset_auxiliary_state)
      * and the rollbacks of a rejected step drop the iterate and the rates of
-     * the step.  While the integrator's stage keeps the rate of the field
+     * the step.  While a stage keeps the rate of the field
      * DOFs in history slot 2 (setBorderedGlobalRateInSecondSlot), slot 2 of
      * the bordered DOFs is their rate, as the time loop does with the fields.
      */

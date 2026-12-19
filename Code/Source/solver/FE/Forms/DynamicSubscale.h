@@ -67,9 +67,9 @@
  * own top-level integral and holds nothing but rho, the derivative and the
  * test function, and the coarse rate term must be written the same way: the
  * compiler classifies a whole integral term that holds dt() as a rate term,
- * which sets its weight in the Crank-Nicolson start of BDF2 and its place in
- * the generalized-alpha start-up rate solve.  Both fields use the integrator
- * of the system: the same stage, carried rate and endpoint map.
+ * which sets its weight in a multistep integrator's start-up step and its
+ * place in a stage integrator's start-up rate solve.  Both fields use the
+ * integrator of the system: the same stage, carried rate and endpoint map.
  *
  * The combined rate mass (u_h + z, v + w) is singular whenever the subscale
  * space contains the resolved space on each cell (every (v, -v) is in its

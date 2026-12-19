@@ -104,10 +104,10 @@ public:
     /// let the caller assemble the updates explicitly into the matrix.
     virtual void setReducedFieldUpdates(std::span<const ReducedFieldUpdate> /*updates*/) {}
 
-    /// Provide an "effective" time step size for the current nonlinear stage (e.g. α_f*dt for
-    /// generalized-α). Backends may use this to scale equation rows internally for improved
-    /// conditioning and to match legacy solver conventions for coupled boundary-condition
-    /// linearization.
+    /// Provide an "effective" time step size for the current nonlinear stage (the stage's
+    /// effective step, as the time integrator defines it). Backends may use this to scale
+    /// equation rows internally for improved conditioning and to match legacy solver
+    /// conventions for coupled boundary-condition linearization.
     ///
     /// Default is a no-op.
     virtual void setEffectiveTimeStep(double /*dt_eff*/) {}

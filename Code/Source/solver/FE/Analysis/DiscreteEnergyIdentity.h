@@ -24,7 +24,7 @@
  * - left_side = E_{n+1} - E_n + D_n,
  * - rate_pairing = P_n from the recorded levels (the identity itself: it holds
  *   to round-off exactly when the levels obey the integrator's update, e.g.
- *   the carried-rate recursion of generalized-alpha),
+ *   the carried-rate recursion of a stage integrator),
  * - right_side = the caller's supplied work minus dissipation of the spatial
  *   terms at the stages, sum_t w_t [W(R_t) - D(R_t)] (the energy balance of
  *   the discrete equation tested with its stage state), when supplied,

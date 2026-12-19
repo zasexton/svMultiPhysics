@@ -1484,9 +1484,9 @@ SolverReport FsilsLinearSolver::solveOnOperatorLayout(const GenericMatrix& A_in,
 
     // Optional scaling used for the BlockSchur solver path.
     //
-    // The legacy solver scales resistance-type coupled BC tangent contributions by (gamma*dt),
-    // where gamma is the generalized-α parameter. The OOP solver provides the effective stage
-    // dt via LinearSolver::setEffectiveTimeStep().
+    // The legacy solver scales resistance-type coupled BC tangent contributions by the stage's
+    // effective step (an integrator parameter times dt). The OOP solver provides the effective
+    // stage dt via LinearSolver::setEffectiveTimeStep().
     //
     // That transform is currently not robust for the distributed native BlockSchur path on the
     // coupled outlet application cases. Keep the algebra unscaled by default and leave the old

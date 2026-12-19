@@ -16,7 +16,7 @@
  * discrete row.  For a solution that the space and the time stencil represent
  * exactly (in the FE space at every time, and polynomial in time of a degree
  * the integrator differentiates exactly, e.g. linear in t for the carried-rate
- * generalized-alpha step), every row of the assembled residual is then zero up
+ * stage step), every row of the assembled residual is then zero up
  * to round-off.  checkRowConsistency inserts such a solution into the current
  * state and into every history slot the integrator's stencil reads, assembles
  * the residual through `systems::TransientSystem` (so the integrator's own

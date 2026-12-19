@@ -126,7 +126,7 @@ struct ActiveCutContextRefreshReport {
 // in the epoch it was solved in.  An attempt is tainted only by a topology
 // that the solve did not acknowledge.
 //
-// For a stage scheme (generalized-alpha) the nonlinear solve converges at the
+// For a stage scheme the nonlinear solve converges at the
 // operator stage, and the time loop then finalizes the endpoint
 // (endpoint_candidate refresh).  From that point the endpoint may lie in a
 // different topology than the solved stage, for example when the interface
