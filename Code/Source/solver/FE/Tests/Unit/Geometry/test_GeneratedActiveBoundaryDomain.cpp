@@ -6,6 +6,7 @@
 #include "Dofs/DofMap.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
+#include "Interfaces/SnapshotFieldEvaluator.h"
 #include "Interfaces/LevelSetInterfaceBuilder.h"
 #include "Interfaces/PlanarMaterialCut.h"
 #if SVMP_FE_WITH_MESH
@@ -15,6 +16,7 @@
 #include "LevelSet/LevelSetImplicitCutQuadratureBackend.h"
 #include "Quadrature/QuadratureFactory.h"
 #include "Spaces/H1Space.h"
+#include "Systems/SystemCollectives.h"
 
 #include <gtest/gtest.h>
 
@@ -8454,4 +8456,382 @@ TEST(SnapshotRuleTraversal, InterfaceNormalLengthIsTwiceTheCellOverTheInterfaceM
         });
         EXPECT_EQ(interface_rules, 1u);
     });
+}
+
+namespace {
+
+// The test law: at a BoundarySubset point coefficient 0 times the conormal
+// component; at an ExteriorBoundary point the tag word times |u_t|^2.  It
+// counts its calls and checks that the field values are the frame's.
+std::size_t g_test_law_calls = 0u;
+bool g_test_law_fields_match = true;
+
+void testPointLaw(const interfaces::SnapshotPointFrame& frame,
+                  const interfaces::SnapshotLawInputs& inputs,
+                  std::span<FE::Real> outputs)
+{
+    ++g_test_law_calls;
+    if (frame.kind == interfaces::SnapshotFrameKind::BoundarySubset) {
+        g_test_law_fields_match =
+            g_test_law_fields_match && frame.exterior_boundary == nullptr &&
+            std::equal(inputs.fields.begin(), inputs.fields.end(),
+                       frame.boundary_subset->field_value.begin(),
+                       frame.boundary_subset->field_value.end());
+        outputs[0] = inputs.coefficients[0] * frame.boundary_subset->conormal_component;
+        return;
+    }
+    g_test_law_fields_match =
+        g_test_law_fields_match && frame.boundary_subset == nullptr &&
+        std::equal(inputs.fields.begin(), inputs.fields.end(),
+                   frame.exterior_boundary->field_value.begin(),
+                   frame.exterior_boundary->field_value.end());
+    outputs[1] = static_cast<FE::Real>(inputs.tags) * frame.exterior_boundary->tangential_squared;
+}
+
+constexpr interfaces::SnapshotSampleTexts kTestSampleTexts{
+    .incomplete_revision = "incomplete revision",
+    .inactive_side = "inactive side",
+    .missing_field = "missing field",
+    .mismatched_rule_points = "mismatched rule points",
+    .invalid_exterior_boundary_geometry = "invalid exterior geometry",
+    .degenerate_exterior_boundary_normal = "degenerate exterior normal",
+    .nonfinite_exterior_boundary_field = "nonfinite exterior field",
+    .nonfinite_tangential_part = "nonfinite tangential part",
+    .invalid_boundary_subset_geometry = "invalid subset geometry",
+    .degenerate_boundary_subset_normal = "degenerate subset normal",
+    .degenerate_conormal = "degenerate conormal",
+    .degenerate_tangent = "degenerate tangent",
+    .nonfinite_boundary_subset_field = "nonfinite subset field",
+};
+
+/// Every frame quantity of both frames, a squared norm, the law outputs and
+/// their absolute value, with the conormal component as census quantity.
+interfaces::SnapshotSampleSpec testSampleSpec(Side side,
+                                              int wall_marker,
+                                              const interfaces::SnapshotVectorEvaluator& field)
+{
+    using Q = interfaces::SnapshotFrameQuantity;
+    using K = interfaces::SampleMomentKind;
+    constexpr auto subset = interfaces::SnapshotFrameKind::BoundarySubset;
+    constexpr auto exterior = interfaces::SnapshotFrameKind::ExteriorBoundary;
+    interfaces::SnapshotSampleSpec spec;
+    spec.active_side = side;
+    spec.markers = {{.marker = wall_marker - 1, .tags = 5u, .coefficients = {7.0}},
+                    {.marker = wall_marker, .tags = 3u, .coefficients = {-2.0}}};
+    spec.field = &field;
+    for (const auto quantity : {Q::Point, Q::Normal, Q::BoundaryNormal, Q::Cosine,
+                                Q::InteriorCosine, Q::InteriorAngle, Q::Conormal, Q::Tangent,
+                                Q::FieldValue, Q::ConormalComponent}) {
+        spec.moments.push_back({subset, interfaces::frameQuantity(quantity), K::Integral});
+    }
+    spec.moments.push_back({subset, interfaces::frameQuantity(Q::ConormalComponent), K::SquaredNorm});
+    spec.moments.push_back({subset, interfaces::lawOutput(0), K::Integral});
+    spec.moments.push_back({subset, interfaces::lawOutput(0), K::AbsoluteIntegral});
+    for (const auto quantity : {Q::Point, Q::BoundaryNormal, Q::FieldValue, Q::NormalComponent,
+                                Q::TangentialPart, Q::TangentialSquared, Q::TangentialMagnitude}) {
+        spec.moments.push_back({exterior, interfaces::frameQuantity(quantity), K::Integral});
+    }
+    spec.moments.push_back({exterior, interfaces::frameQuantity(Q::FieldValue), K::SquaredNorm});
+    spec.moments.push_back({exterior, interfaces::lawOutput(1), K::Integral});
+    spec.census_quantity = interfaces::frameQuantity(Q::ConormalComponent);
+    spec.law = &testPointLaw;
+    spec.law_output_count = 2u;
+    spec.texts = kTestSampleTexts;
+    return spec;
+}
+
+/// The expected means of testSampleSpec at a uniform field: the contact
+/// point's frame and the (measure-weighted) exterior-boundary means.
+struct ExpectedSampleMeans {
+    std::array<FE::Real, 3> point{};
+    std::array<FE::Real, 3> normal{};
+    std::array<FE::Real, 3> boundary_normal{};
+    std::array<FE::Real, 3> tangent{};
+    FE::Real conormal_component{0.0};
+    FE::Real exterior_measure{0.0};
+    std::array<FE::Real, 3> exterior_boundary_normal{};
+    FE::Real normal_component{0.0};
+    std::array<FE::Real, 3> tangential_part{};
+    FE::Real tangential_squared{0.0};
+    FE::Real tangential_magnitude{0.0};
+    interfaces::SignCensus census{interfaces::SignCensus::Absent};
+};
+
+void expectSampleMeans(const interfaces::SnapshotSampleSummary::Marker& marker,
+                       const ExpectedSampleMeans& expected,
+                       const std::array<FE::Real, 3>& field,
+                       std::size_t exterior_points)
+{
+    constexpr FE::Real tolerance = 1.0e-14;
+    std::size_t index = 0u;
+    const auto next = [&]() {
+        EXPECT_TRUE(marker.means.at(index).has_value()) << "mean " << index;
+        return marker.means.at(index++).value_or(std::numeric_limits<FE::Real>::quiet_NaN());
+    };
+    const auto expect_vector = [&](const std::array<FE::Real, 3>& value) {
+        for (const auto component : value) {
+            EXPECT_NEAR(next(), component, tolerance) << "mean " << index - 1u;
+        }
+    };
+    EXPECT_EQ(marker.point_counts[0], 1u);
+    EXPECT_NEAR(marker.measures[0], 1.0, tolerance);
+    EXPECT_EQ(marker.point_counts[1], exterior_points);
+    EXPECT_NEAR(marker.measures[1], expected.exterior_measure, tolerance);
+    const std::array<FE::Real, 3> conormal = expected.normal;  // c = 0 here
+    expect_vector(expected.point);
+    expect_vector(expected.normal);
+    expect_vector(expected.boundary_normal);
+    EXPECT_NEAR(next(), 0.0, tolerance);                       // c
+    EXPECT_NEAR(next(), 0.0, tolerance);                       // -c
+    EXPECT_NEAR(next(), std::numbers::pi_v<FE::Real> / 2.0, tolerance);
+    expect_vector(conormal);
+    expect_vector(expected.tangent);
+    expect_vector(field);
+    EXPECT_NEAR(next(), expected.conormal_component, tolerance);
+    EXPECT_NEAR(next(), expected.conormal_component * expected.conormal_component, tolerance);
+    EXPECT_NEAR(next(), -2.0 * expected.conormal_component, tolerance);
+    EXPECT_NEAR(next(), 2.0 * std::abs(expected.conormal_component), tolerance);
+    index += 3u;  // the mean exterior point depends on the quadrature
+    expect_vector(expected.exterior_boundary_normal);
+    expect_vector(field);
+    EXPECT_NEAR(next(), expected.normal_component, tolerance);
+    expect_vector(expected.tangential_part);
+    EXPECT_NEAR(next(), expected.tangential_squared, tolerance);
+    EXPECT_NEAR(next(), expected.tangential_magnitude, tolerance);
+    EXPECT_NEAR(next(), field[0] * field[0] + field[1] * field[1], tolerance);
+    EXPECT_NEAR(next(), 3.0 * expected.tangential_squared, tolerance);
+    EXPECT_EQ(index, marker.means.size());
+    EXPECT_EQ(marker.census, expected.census);
+}
+
+} // namespace
+
+TEST(SnapshotSampling, BuildsFramesMomentsAndTheCensusOnBothSidesOfBothCellKinds)
+{
+    constexpr int wall_marker = 27;
+    const std::array<FE::Real, 3> u{{0.25, 0.5, 0.0}};
+    interfaces::SnapshotVectorEvaluator field;
+    field.value = [u](FE::GlobalIndex, const std::array<FE::Real, 3>&,
+                      const FE::geometry::CutQuadratureProvenance&) { return u; };
+    const SingleQuadBoundaryMesh quad_mesh(wall_marker);
+    const SingleQuadBoundaryMesh triangle_mesh = triangleWallMesh(wall_marker);
+    const auto quad = verticalCutSnapshot(quad_mesh, 191, wall_marker);
+    const auto triangle = triangleCutSnapshot(triangle_mesh, 193, wall_marker, {{-0.5, -0.5, 0.5}});
+    ASSERT_NE(quad, nullptr);
+    ASSERT_NE(triangle, nullptr);
+    const FE::Real third = FE::Real{1.0} / FE::Real{3.0};
+    struct Case {
+        const char* name;
+        const interfaces::LevelSetGeometrySnapshot* snapshot;
+        Side side;
+        Role exterior_role;
+        ExpectedSampleMeans expected;
+    };
+    // Quad: the bottom wall (n_b = -e_y) of the unit square, the interface
+    // x = 1/2 with its normal +e_x.  Triangle: the walls y = 0 and x = 0 of
+    // the reference triangle, the interface y = 1/2 with its normal +e_y.
+    const std::vector<Case> cases{
+        {"Quad4 Negative", quad.get(), Side::Negative, Role::NegativeExteriorBoundary,
+         {{{0.5, 0, 0}}, {{1, 0, 0}}, {{0, -1, 0}}, {{0, 0, 1}}, 0.25, 0.5, {{0, -1, 0}}, -0.5,
+          {{0.25, 0, 0}}, 0.0625, 0.25, interfaces::SignCensus::Positive}},
+        {"Quad4 Positive", quad.get(), Side::Positive, Role::PositiveExteriorBoundary,
+         {{{0.5, 0, 0}}, {{-1, 0, 0}}, {{0, -1, 0}}, {{0, 0, -1}}, -0.25, 0.5, {{0, -1, 0}}, -0.5,
+          {{0.25, 0, 0}}, 0.0625, 0.25, interfaces::SignCensus::Negative}},
+        {"Triangle3 Negative", triangle.get(), Side::Negative, Role::NegativeExteriorBoundary,
+         {{{0, 0.5, 0}}, {{0, 1, 0}}, {{-1, 0, 0}}, {{0, 0, -1}}, 0.5, 1.5,
+          {{-third, -2.0 * third, 0}}, -0.625 / 1.5, {{0.25 / 1.5, 0.25 / 1.5, 0}},
+          0.1875 / 1.5, third, interfaces::SignCensus::Positive}},
+        {"Triangle3 Positive", triangle.get(), Side::Positive, Role::PositiveExteriorBoundary,
+         {{{0, 0.5, 0}}, {{0, -1, 0}}, {{-1, 0, 0}}, {{0, 0, 1}}, -0.5, 0.5, {{-1, 0, 0}}, -0.25,
+          {{0, 0.5, 0}}, 0.25, 0.5, interfaces::SignCensus::Negative}},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        g_test_law_calls = 0u;
+        g_test_law_fields_match = true;
+        const auto spec = testSampleSpec(c.side, wall_marker, field);
+        auto samples = interfaces::sampleSnapshot(*c.snapshot, spec);
+        const std::size_t exterior_points =
+            interfaces::ownedSnapshotRulePointCount(*c.snapshot, c.exterior_role);
+        EXPECT_EQ(g_test_law_calls, 1u + exterior_points);
+        EXPECT_TRUE(g_test_law_fields_match);
+        ASSERT_EQ(samples.markers.size(), 2u);
+        EXPECT_EQ(samples.moments.size(), spec.moments.size());
+        ASSERT_TRUE(samples.census_frame.has_value());
+        // The marker the snapshot does not touch has empty samples.
+        const auto& untouched = samples.markers.front();
+        EXPECT_EQ(untouched.marker, wall_marker - 1);
+        EXPECT_EQ(untouched.point_counts, (std::array<std::uint64_t, 2>{}));
+        EXPECT_TRUE(std::all_of(untouched.sums.begin(), untouched.sums.end(),
+                                [](FE::Real sum) { return sum == 0.0; }));
+        EXPECT_EQ(samples.markers.back().census_above + samples.markers.back().census_below, 1u);
+        // One rank: the reduction changes no bit.
+        const auto local = samples;
+        interfaces::reduceSnapshotSamples(samples, FE::systems::CollectiveCommunicator{});
+        for (std::size_t m = 0u; m < samples.markers.size(); ++m) {
+            EXPECT_EQ(samples.markers[m].point_counts, local.markers[m].point_counts);
+            EXPECT_EQ(samples.markers[m].census_above, local.markers[m].census_above);
+            EXPECT_EQ(samples.markers[m].census_below, local.markers[m].census_below);
+            for (std::size_t k = 0u; k < samples.markers[m].sums.size(); ++k) {
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(samples.markers[m].sums[k]),
+                          std::bit_cast<std::uint64_t>(local.markers[m].sums[k]));
+            }
+        }
+        const auto summary = interfaces::finalizeSnapshotSamples(samples);
+        ASSERT_EQ(summary.markers.size(), 2u);
+        EXPECT_TRUE(std::all_of(summary.markers.front().means.begin(),
+                                summary.markers.front().means.end(),
+                                [](const auto& mean) { return !mean.has_value(); }));
+        EXPECT_EQ(summary.markers.front().census, interfaces::SignCensus::Absent);
+        expectSampleMeans(summary.markers.back(), c.expected, u, exterior_points);
+
+        // A zero field: every conormal component is zero, so no point is
+        // above or below and the census is Zero.
+        interfaces::SnapshotVectorEvaluator zero;
+        zero.value = [](FE::GlobalIndex, const std::array<FE::Real, 3>&,
+                        const FE::geometry::CutQuadratureProvenance&) {
+            return std::array<FE::Real, 3>{};
+        };
+        const auto still = interfaces::sampleSnapshot(
+            *c.snapshot, testSampleSpec(c.side, wall_marker, zero));
+        EXPECT_EQ(still.markers.back().census_above, 0u);
+        EXPECT_EQ(still.markers.back().census_below, 0u);
+        EXPECT_EQ(interfaces::finalizeSnapshotSamples(still).markers.back().census,
+                  interfaces::SignCensus::Zero);
+    }
+}
+
+TEST(SnapshotSampling, ThrowsTheCallersTextsAndRejectsMalformedSpecifications)
+{
+    constexpr int wall_marker = 29;
+    const SingleQuadBoundaryMesh mesh(wall_marker);
+    const auto snapshot = verticalCutSnapshot(mesh, 195, wall_marker);
+    ASSERT_NE(snapshot, nullptr);
+    interfaces::SnapshotVectorEvaluator field;
+    field.value = [](FE::GlobalIndex, const std::array<FE::Real, 3>&,
+                     const FE::geometry::CutQuadratureProvenance&) {
+        return std::array<FE::Real, 3>{{0.25, 0.0, 0.0}};
+    };
+    const auto text_of = [&](const interfaces::SnapshotSampleSpec& spec) {
+        try {
+            (void)interfaces::sampleSnapshot(*snapshot, spec);
+        } catch (const std::invalid_argument& error) {
+            return std::string(error.what());
+        }
+        return std::string("no exception");
+    };
+    auto spec = testSampleSpec(Side::Negative, wall_marker, field);
+    EXPECT_EQ(text_of(spec), "no exception");
+    spec.active_side = Side::Interface;
+    EXPECT_EQ(text_of(spec), "inactive side");
+    spec = testSampleSpec(Side::Negative, wall_marker, field);
+    spec.field = nullptr;
+    EXPECT_EQ(text_of(spec), "missing field");
+    const interfaces::SnapshotVectorEvaluator no_value;
+    spec.field = &no_value;
+    EXPECT_EQ(text_of(spec), "missing field");
+    spec.markers.clear();  // no marker needs the field
+    EXPECT_EQ(text_of(spec), "no exception");
+
+    interfaces::SnapshotVectorEvaluator nonfinite;
+    nonfinite.value = [](FE::GlobalIndex, const std::array<FE::Real, 3>&,
+                         const FE::geometry::CutQuadratureProvenance&) {
+        return std::array<FE::Real, 3>{{std::numeric_limits<FE::Real>::infinity(), 0.0, 0.0}};
+    };
+    spec = testSampleSpec(Side::Negative, wall_marker, nonfinite);
+    const auto first_role = [&]() {
+        for (const auto& record : snapshot->rules()) {
+            if (record.role == Role::Contact || record.role == Role::NegativeExteriorBoundary) {
+                return record.role;
+            }
+        }
+        return Role::Interface;
+    }();
+    EXPECT_EQ(text_of(spec), first_role == Role::Contact ? "nonfinite subset field"
+                                                         : "nonfinite exterior field");
+
+    spec = testSampleSpec(Side::Negative, wall_marker, field);
+    std::swap(spec.markers.front(), spec.markers.back());
+    EXPECT_THROW((void)interfaces::sampleSnapshot(*snapshot, spec), std::invalid_argument);
+    spec = testSampleSpec(Side::Negative, wall_marker, field);
+    spec.moments.push_back({interfaces::SnapshotFrameKind::ExteriorBoundary,
+                            interfaces::frameQuantity(interfaces::SnapshotFrameQuantity::Conormal),
+                            interfaces::SampleMomentKind::Integral});
+    EXPECT_THROW((void)interfaces::sampleSnapshot(*snapshot, spec), std::invalid_argument);
+    spec = testSampleSpec(Side::Negative, wall_marker, field);
+    spec.moments.push_back({interfaces::SnapshotFrameKind::BoundarySubset,
+                            interfaces::lawOutput(2), interfaces::SampleMomentKind::Integral});
+    EXPECT_THROW((void)interfaces::sampleSnapshot(*snapshot, spec), std::invalid_argument);
+    spec = testSampleSpec(Side::Negative, wall_marker, field);
+    spec.moments.push_back({interfaces::SnapshotFrameKind::BoundarySubset,
+                            interfaces::frameQuantity(interfaces::SnapshotFrameQuantity::Tangent),
+                            interfaces::SampleMomentKind::AbsoluteIntegral});
+    EXPECT_THROW((void)interfaces::sampleSnapshot(*snapshot, spec), std::invalid_argument);
+    spec = testSampleSpec(Side::Negative, wall_marker, field);
+    spec.law = nullptr;
+    EXPECT_THROW((void)interfaces::sampleSnapshot(*snapshot, spec), std::invalid_argument);
+}
+
+TEST(SnapshotSampling, FinalisesMeansWithTheReciprocalMeasureAndEveryCensusOutcome)
+{
+    using interfaces::SignCensus;
+    interfaces::SnapshotSampleAccumulators samples;
+    samples.moments = {
+        {interfaces::SnapshotFrameKind::BoundarySubset,
+         interfaces::frameQuantity(interfaces::SnapshotFrameQuantity::Point),
+         interfaces::SampleMomentKind::Integral},
+        {interfaces::SnapshotFrameKind::ExteriorBoundary,
+         interfaces::frameQuantity(interfaces::SnapshotFrameQuantity::TangentialPart),
+         interfaces::SampleMomentKind::SquaredNorm}};
+    samples.census_frame = interfaces::SnapshotFrameKind::BoundarySubset;
+    // Measures and sums for which the reciprocal product and the quotient
+    // differ in the last bit, so the means show which one is taken.
+    const FE::Real measure = 0.7;
+    ASSERT_NE(std::bit_cast<std::uint64_t>(1.103 * (FE::Real{1.0} / measure)),
+              std::bit_cast<std::uint64_t>(1.103 / measure));
+    ASSERT_NE(std::bit_cast<std::uint64_t>(0.303 * (FE::Real{1.0} / 1.3)),
+              std::bit_cast<std::uint64_t>(0.303 / 1.3));
+    const auto marker = [&](int id, FE::Real subset_measure, std::uint64_t above,
+                            std::uint64_t below) {
+        interfaces::SnapshotSampleAccumulators::Marker entry;
+        entry.marker = id;
+        entry.point_counts = {{above + below + 2u, 4u}};
+        entry.measures = {{subset_measure, 1.3}};
+        entry.sums = {1.103, -0.234, 0.164, 0.303};
+        entry.census_above = above;
+        entry.census_below = below;
+        return entry;
+    };
+    samples.markers = {marker(1, measure, 2, 1), marker(2, measure, 2, 0), marker(3, measure, 0, 3),
+                       marker(4, measure, 0, 0), marker(5, 0.0, 2, 1),
+                       marker(6, std::numeric_limits<FE::Real>::quiet_NaN(), 2, 0)};
+    const auto summary = interfaces::finalizeSnapshotSamples(samples);
+    ASSERT_EQ(summary.markers.size(), 6u);
+    const std::array<SignCensus, 6> census{{SignCensus::Mixed, SignCensus::Positive,
+                                            SignCensus::Negative, SignCensus::Zero,
+                                            SignCensus::Absent, SignCensus::Absent}};
+    for (std::size_t m = 0u; m < summary.markers.size(); ++m) {
+        SCOPED_TRACE(m);
+        const auto& entry = summary.markers[m];
+        EXPECT_EQ(entry.marker, samples.markers[m].marker);
+        EXPECT_EQ(entry.census, census[m]);
+        ASSERT_EQ(entry.means.size(), 4u);
+        const FE::Real inverse = FE::Real{1.0} / samples.markers[m].measures[0];
+        for (std::size_t k = 0u; k < 3u; ++k) {
+            if (m < 4u) {
+                ASSERT_TRUE(entry.means[k].has_value());
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(*entry.means[k]),
+                          std::bit_cast<std::uint64_t>(samples.markers[m].sums[k] * inverse));
+            } else {
+                EXPECT_FALSE(entry.means[k].has_value());
+            }
+        }
+        ASSERT_TRUE(entry.means[3].has_value());
+        EXPECT_EQ(*entry.means[3], 0.303 * (FE::Real{1.0} / 1.3));
+    }
+    // Without a census every marker's census is Absent.
+    samples.census_frame.reset();
+    for (const auto& entry : interfaces::finalizeSnapshotSamples(samples).markers) {
+        EXPECT_EQ(entry.census, SignCensus::Absent);
+    }
 }

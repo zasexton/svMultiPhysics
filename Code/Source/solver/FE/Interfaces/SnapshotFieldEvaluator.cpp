@@ -7,6 +7,9 @@
 
 #include "Interfaces/SnapshotFieldEvaluator.h"
 
+#include "PostProcessing/Reduction.h"
+#include "Systems/SystemCollectives.h"
+
 #include "Assembly/Assembler.h"
 #include "Basis/BasisFunction.h"
 #include "Elements/Element.h"
@@ -25,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -392,6 +396,512 @@ makeSnapshotScalarFieldEvaluator(
             gradient[0], gradient[1], gradient[2]};
       };
   return evaluator;
+}
+
+
+namespace {
+
+[[nodiscard]] bool finitePoint(const std::array<svmp::FE::Real, 3>& point) noexcept
+{
+  return std::isfinite(point[0]) && std::isfinite(point[1]) &&
+         std::isfinite(point[2]);
+}
+
+[[nodiscard]] svmp::FE::Real dot(const std::array<svmp::FE::Real, 3>& a,
+                                 const std::array<svmp::FE::Real, 3>& b) noexcept
+{
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+[[nodiscard]] std::array<svmp::FE::Real, 3> crossPoint(
+    const std::array<svmp::FE::Real, 3>& a,
+    const std::array<svmp::FE::Real, 3>& b) noexcept
+{
+  return {{
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0],
+  }};
+}
+
+[[nodiscard]] svmp::FE::Real norm(const std::array<svmp::FE::Real, 3>& point) noexcept
+{
+  return std::sqrt(dot(point, point));
+}
+
+[[noreturn]] void throwText(std::string_view text)
+{
+  throw std::invalid_argument(std::string(text));
+}
+
+// The frame of point @p point_index of the BoundarySubset rule @p record.
+BoundarySubsetPointFrame boundarySubsetFrame(
+    const LevelSetGeometryRuleRecord& record,
+    std::size_t point_index,
+    svmp::FE::geometry::CutIntegrationSide active_side,
+    const SnapshotVectorEvaluator& field,
+    const SnapshotSampleTexts& texts)
+{
+  using svmp::FE::Real;
+  const auto& physical = record.physical_rule.points[point_index];
+  const auto& reference = record.reference_rule.points[point_index];
+  BoundarySubsetPointFrame frame;
+  frame.weight = physical.physical_weight;
+  if (!std::isfinite(frame.weight) || !(frame.weight > Real{0.0}) ||
+      !finitePoint(physical.normal) ||
+      !finitePoint(physical.boundary_normal)) {
+    throwText(texts.invalid_boundary_subset_geometry);
+  }
+  frame.point = physical.physical_point;
+  auto normal = physical.normal;
+  if (active_side == svmp::FE::geometry::CutIntegrationSide::Positive) {
+    for (auto& component : normal) {
+      component = -component;
+    }
+  }
+  const auto boundary_normal = physical.boundary_normal;
+  const Real normal_norm = norm(normal);
+  const Real boundary_normal_norm = norm(boundary_normal);
+  if (!(normal_norm > Real{0.0}) || !(boundary_normal_norm > Real{0.0}) ||
+      !std::isfinite(normal_norm) || !std::isfinite(boundary_normal_norm)) {
+    throwText(texts.degenerate_boundary_subset_normal);
+  }
+  for (auto& component : normal) {
+    component /= normal_norm;
+  }
+  std::array<Real, 3> unit_boundary_normal = boundary_normal;
+  for (auto& component : unit_boundary_normal) {
+    component /= boundary_normal_norm;
+  }
+  frame.normal = normal;
+  frame.boundary_normal = unit_boundary_normal;
+  frame.cosine = std::clamp(dot(normal, unit_boundary_normal), Real{-1.0}, Real{1.0});
+  frame.interior_cosine = -frame.cosine;
+  frame.interior_angle =
+      std::acos(std::clamp(frame.interior_cosine, Real{-1.0}, Real{1.0}));
+  std::array<Real, 3> conormal{};
+  for (std::size_t component = 0; component < 3u; ++component) {
+    conormal[component] =
+        normal[component] - frame.cosine * unit_boundary_normal[component];
+  }
+  const Real conormal_norm = norm(conormal);
+  if (!(conormal_norm > Real{0.0}) || !std::isfinite(conormal_norm)) {
+    throwText(texts.degenerate_conormal);
+  }
+  for (auto& component : conormal) {
+    component /= conormal_norm;
+  }
+  auto tangent = crossPoint(unit_boundary_normal, conormal);
+  const Real tangent_norm = norm(tangent);
+  if (!(tangent_norm > Real{0.0}) || !std::isfinite(tangent_norm)) {
+    throwText(texts.degenerate_tangent);
+  }
+  for (auto& component : tangent) {
+    component /= tangent_norm;
+  }
+  frame.conormal = conormal;
+  frame.tangent = tangent;
+  frame.field_value = field.value(record.reference_rule.provenance.parent_entity,
+                                  reference.parent_coordinate,
+                                  record.reference_rule.provenance);
+  if (!finitePoint(frame.field_value)) {
+    throwText(texts.nonfinite_boundary_subset_field);
+  }
+  frame.conormal_component = dot(frame.field_value, conormal);
+  return frame;
+}
+
+// The frame of point @p point_index of the ExteriorBoundary rule @p record.
+ExteriorBoundaryPointFrame exteriorBoundaryFrame(
+    const LevelSetGeometryRuleRecord& record,
+    std::size_t point_index,
+    const SnapshotVectorEvaluator& field,
+    const SnapshotSampleTexts& texts)
+{
+  using svmp::FE::Real;
+  const auto& physical = record.physical_rule.points[point_index];
+  const auto& reference = record.reference_rule.points[point_index];
+  ExteriorBoundaryPointFrame frame;
+  frame.weight = physical.physical_weight;
+  if (!std::isfinite(frame.weight) || !(frame.weight > Real{0.0}) ||
+      !finitePoint(physical.boundary_normal)) {
+    throwText(texts.invalid_exterior_boundary_geometry);
+  }
+  frame.point = physical.physical_point;
+  auto boundary_normal = physical.boundary_normal;
+  const Real boundary_normal_norm = norm(boundary_normal);
+  if (!(boundary_normal_norm > Real{0.0}) || !std::isfinite(boundary_normal_norm)) {
+    throwText(texts.degenerate_exterior_boundary_normal);
+  }
+  for (auto& component : boundary_normal) {
+    component /= boundary_normal_norm;
+  }
+  frame.boundary_normal = boundary_normal;
+  frame.field_value = field.value(record.reference_rule.provenance.parent_entity,
+                                  reference.parent_coordinate,
+                                  record.reference_rule.provenance);
+  if (!finitePoint(frame.field_value)) {
+    throwText(texts.nonfinite_exterior_boundary_field);
+  }
+  frame.normal_component = dot(frame.field_value, boundary_normal);
+  Real tangential_squared = Real{0.0};
+  for (std::size_t component = 0; component < 3u; ++component) {
+    frame.tangential_part[component] =
+        frame.field_value[component] -
+        frame.normal_component * boundary_normal[component];
+    tangential_squared +=
+        frame.tangential_part[component] * frame.tangential_part[component];
+  }
+  if (!std::isfinite(tangential_squared) || tangential_squared < Real{0.0}) {
+    throwText(texts.nonfinite_tangential_part);
+  }
+  frame.tangential_squared = tangential_squared;
+  frame.tangential_magnitude = std::sqrt(tangential_squared);
+  return frame;
+}
+
+// The frame kinds a frame quantity belongs to (bit 0: BoundarySubset, bit 1:
+// ExteriorBoundary) and its component count.
+struct FrameQuantityShape {
+  std::uint8_t frames{0};
+  std::uint8_t components{1};
+};
+
+[[nodiscard]] std::optional<FrameQuantityShape> frameQuantityShape(std::uint16_t index) noexcept
+{
+  constexpr std::uint8_t kSubset = 1u;
+  constexpr std::uint8_t kExterior = 2u;
+  switch (static_cast<SnapshotFrameQuantity>(index)) {
+  case SnapshotFrameQuantity::Point:
+  case SnapshotFrameQuantity::BoundaryNormal:
+  case SnapshotFrameQuantity::FieldValue:
+    return FrameQuantityShape{kSubset | kExterior, 3u};
+  case SnapshotFrameQuantity::Normal:
+  case SnapshotFrameQuantity::Conormal:
+  case SnapshotFrameQuantity::Tangent:
+    return FrameQuantityShape{kSubset, 3u};
+  case SnapshotFrameQuantity::Cosine:
+  case SnapshotFrameQuantity::InteriorCosine:
+  case SnapshotFrameQuantity::InteriorAngle:
+  case SnapshotFrameQuantity::ConormalComponent:
+    return FrameQuantityShape{kSubset, 1u};
+  case SnapshotFrameQuantity::TangentialPart:
+    return FrameQuantityShape{kExterior, 3u};
+  case SnapshotFrameQuantity::NormalComponent:
+  case SnapshotFrameQuantity::TangentialSquared:
+  case SnapshotFrameQuantity::TangentialMagnitude:
+    return FrameQuantityShape{kExterior, 1u};
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::size_t frameIndex(SnapshotFrameKind kind) noexcept
+{
+  return static_cast<std::size_t>(kind);
+}
+
+// The values of @p quantity at a point of @p frame (law outputs in
+// @p law_outputs).
+[[nodiscard]] std::span<const svmp::FE::Real> quantityValues(
+    const SnapshotPointFrame& frame,
+    const SampleQuantity& quantity,
+    std::span<const svmp::FE::Real> law_outputs) noexcept
+{
+  using Q = SnapshotFrameQuantity;
+  if (quantity.source == SampleQuantity::Source::Law) {
+    return law_outputs.subspan(quantity.index, 1u);
+  }
+  const auto q = static_cast<Q>(quantity.index);
+  if (frame.kind == SnapshotFrameKind::BoundarySubset) {
+    const auto& f = *frame.boundary_subset;
+    switch (q) {
+    case Q::Point: return f.point;
+    case Q::BoundaryNormal: return f.boundary_normal;
+    case Q::FieldValue: return f.field_value;
+    case Q::Normal: return f.normal;
+    case Q::Cosine: return {&f.cosine, 1u};
+    case Q::InteriorCosine: return {&f.interior_cosine, 1u};
+    case Q::InteriorAngle: return {&f.interior_angle, 1u};
+    case Q::Conormal: return f.conormal;
+    case Q::Tangent: return f.tangent;
+    case Q::ConormalComponent: return {&f.conormal_component, 1u};
+    default: return {};
+    }
+  }
+  const auto& f = *frame.exterior_boundary;
+  switch (q) {
+  case Q::Point: return f.point;
+  case Q::BoundaryNormal: return f.boundary_normal;
+  case Q::FieldValue: return f.field_value;
+  case Q::NormalComponent: return {&f.normal_component, 1u};
+  case Q::TangentialPart: return f.tangential_part;
+  case Q::TangentialSquared: return {&f.tangential_squared, 1u};
+  case Q::TangentialMagnitude: return {&f.tangential_magnitude, 1u};
+  default: return {};
+  }
+}
+
+[[nodiscard]] bool quantityInFrame(const SampleQuantity& quantity,
+                                   SnapshotFrameKind frame,
+                                   std::size_t law_output_count,
+                                   bool has_law) noexcept
+{
+  if (quantity.source == SampleQuantity::Source::Law) {
+    return has_law && quantity.components == 1u &&
+           quantity.index < law_output_count;
+  }
+  const auto shape = frameQuantityShape(quantity.index);
+  return shape.has_value() && shape->components == quantity.components &&
+         (shape->frames & (1u << frameIndex(frame))) != 0u;
+}
+
+// Structural checks of a sample specification (a caller's programming error).
+void requireWellFormed(const SnapshotSampleSpec& spec)
+{
+  for (std::size_t index = 1; index < spec.markers.size(); ++index) {
+    if (!(spec.markers[index - 1].marker < spec.markers[index].marker)) {
+      throw std::invalid_argument(
+          "snapshot sample specification requires strictly ascending boundary markers");
+    }
+  }
+  const bool has_law = spec.law != nullptr;
+  for (const auto& moment : spec.moments) {
+    if (!quantityInFrame(moment.quantity, moment.frame, spec.law_output_count, has_law) ||
+        (moment.kind == SampleMomentKind::AbsoluteIntegral &&
+         moment.quantity.components != 1u)) {
+      throw std::invalid_argument(
+          "snapshot sample specification has a moment whose quantity its frame or law does not provide");
+    }
+  }
+  if (spec.census_quantity.has_value() &&
+      (!quantityInFrame(*spec.census_quantity, spec.census_frame, spec.law_output_count, has_law) ||
+       spec.census_quantity->components != 1u)) {
+    throw std::invalid_argument(
+        "snapshot sample specification has a census quantity that is not one component of its frame or law");
+  }
+}
+
+} // namespace
+
+SampleQuantity frameQuantity(SnapshotFrameQuantity quantity) noexcept
+{
+  const auto index = static_cast<std::uint16_t>(quantity);
+  const auto shape = frameQuantityShape(index);
+  return SampleQuantity{SampleQuantity::Source::Frame, index,
+                        shape.has_value() ? shape->components : std::uint8_t{0}};
+}
+
+SnapshotSampleAccumulators sampleSnapshot(
+    const LevelSetGeometrySnapshot& snapshot,
+    const SnapshotSampleSpec& spec)
+{
+  using svmp::FE::Real;
+  const auto& texts = spec.texts;
+  if (!snapshot.revision().complete()) {
+    throwText(texts.incomplete_revision);
+  }
+  if (spec.active_side != svmp::FE::geometry::CutIntegrationSide::Negative &&
+      spec.active_side != svmp::FE::geometry::CutIntegrationSide::Positive) {
+    throwText(texts.inactive_side);
+  }
+  if (!spec.markers.empty() &&
+      (spec.field == nullptr || !spec.field->canEvaluateValue())) {
+    throwText(texts.missing_field);
+  }
+  requireWellFormed(spec);
+
+  std::size_t width = 0u;
+  for (const auto& moment : spec.moments) {
+    width += sampleMomentWidth(moment);
+  }
+  SnapshotSampleAccumulators samples;
+  samples.moments = spec.moments;
+  if (spec.census_quantity.has_value()) {
+    samples.census_frame = spec.census_frame;
+  }
+  samples.markers.reserve(spec.markers.size());
+  for (const auto& marker : spec.markers) {
+    SnapshotSampleAccumulators::Marker entry;
+    entry.marker = marker.marker;
+    entry.sums.assign(width, Real{0.0});
+    samples.markers.push_back(std::move(entry));
+  }
+
+  // The census counts are threshold counts of the census quantity at zero
+  // (unweighted): above, below, and the remainder (zero or NaN) as zero.
+  post::ThresholdReductionDefinition above_zero;
+  above_zero.sense = post::ThresholdSense::Above;
+  above_zero.threshold = Real{0.0};
+  above_zero.weighted = false;
+  auto below_zero = above_zero;
+  below_zero.sense = post::ThresholdSense::Below;
+  std::vector<post::ThresholdReductionResult> above(spec.markers.size());
+  std::vector<post::ThresholdReductionResult> below(spec.markers.size());
+
+  std::vector<Real> law_outputs(spec.law_output_count, Real{0.0});
+  const auto add_point = [&](std::size_t marker_index,
+                             const SnapshotPointFrame& frame,
+                             Real weight) {
+    const auto& marker = spec.markers[marker_index];
+    if (spec.law != nullptr) {
+      std::fill(law_outputs.begin(), law_outputs.end(), Real{0.0});
+      const std::span<const Real> field_values =
+          frame.kind == SnapshotFrameKind::BoundarySubset
+              ? std::span<const Real>(frame.boundary_subset->field_value)
+              : std::span<const Real>(frame.exterior_boundary->field_value);
+      spec.law(frame,
+               SnapshotLawInputs{marker.tags, field_values, marker.coefficients},
+               law_outputs);
+    }
+    auto& entry = samples.markers[marker_index];
+    const auto kind = frameIndex(frame.kind);
+    ++entry.point_counts[kind];
+    entry.measures[kind] += weight;
+    std::size_t offset = 0u;
+    for (const auto& moment : spec.moments) {
+      if (moment.frame == frame.kind) {
+        const auto values = quantityValues(frame, moment.quantity, law_outputs);
+        switch (moment.kind) {
+        case SampleMomentKind::Integral:
+          for (std::size_t component = 0u; component < values.size(); ++component) {
+            entry.sums[offset + component] += values[component] * weight;
+          }
+          break;
+        case SampleMomentKind::SquaredNorm: {
+          Real squared = values[0] * values[0];
+          for (std::size_t component = 1u; component < values.size(); ++component) {
+            squared += values[component] * values[component];
+          }
+          entry.sums[offset] += squared * weight;
+          break;
+        }
+        case SampleMomentKind::AbsoluteIntegral:
+          entry.sums[offset] += std::abs(values[0]) * weight;
+          break;
+        }
+      }
+      offset += sampleMomentWidth(moment);
+    }
+    if (spec.census_quantity.has_value() && spec.census_frame == frame.kind) {
+      post::ReductionSample sample;
+      sample.value = quantityValues(frame, *spec.census_quantity, law_outputs)[0];
+      sample.weight = weight;
+      post::ReductionEvaluator::accumulateThreshold(above_zero, sample, above[marker_index]);
+      post::ReductionEvaluator::accumulateThreshold(below_zero, sample, below[marker_index]);
+    }
+  };
+
+  const auto exterior_role = activeExteriorBoundaryRole(spec.active_side);
+  forEachOwnedRetainedRule(snapshot, [&](const LevelSetGeometryRuleRecord& record) {
+    if (record.role != LevelSetGeometryRuleRole::Contact &&
+        record.role != exterior_role) {
+      return;
+    }
+    const auto found = std::lower_bound(
+        spec.markers.begin(), spec.markers.end(), record.physical_boundary_marker,
+        [](const SnapshotSampleMarker& marker, int value) { return marker.marker < value; });
+    if (found == spec.markers.end() ||
+        found->marker != record.physical_boundary_marker) {
+      return;
+    }
+    const auto marker_index =
+        static_cast<std::size_t>(std::distance(spec.markers.begin(), found));
+    if (record.reference_rule.points.size() != record.physical_rule.points.size()) {
+      throwText(texts.mismatched_rule_points);
+    }
+    if (record.role == exterior_role) {
+      for (std::size_t point_index = 0; point_index < record.physical_rule.points.size();
+           ++point_index) {
+        const auto point = exteriorBoundaryFrame(record, point_index, *spec.field, texts);
+        add_point(marker_index,
+                  SnapshotPointFrame{SnapshotFrameKind::ExteriorBoundary, nullptr, &point},
+                  point.weight);
+      }
+      return;
+    }
+    for (std::size_t point_index = 0; point_index < record.physical_rule.points.size();
+         ++point_index) {
+      const auto point = boundarySubsetFrame(record, point_index, spec.active_side,
+                                             *spec.field, texts);
+      add_point(marker_index,
+                SnapshotPointFrame{SnapshotFrameKind::BoundarySubset, &point, nullptr},
+                point.weight);
+    }
+  });
+  for (std::size_t index = 0; index < samples.markers.size(); ++index) {
+    samples.markers[index].census_above = above[index].matching_count;
+    samples.markers[index].census_below = below[index].matching_count;
+  }
+  return samples;
+}
+
+void reduceSnapshotSamples(SnapshotSampleAccumulators& samples,
+                           const systems::CollectiveCommunicator& comm)
+{
+  const auto sum_count = [&comm](std::uint64_t local) {
+    return static_cast<std::uint64_t>(
+        systems::collectiveSumSize(static_cast<std::size_t>(local), comm));
+  };
+  const auto sum_real = [&comm](svmp::FE::Real local) {
+    return static_cast<svmp::FE::Real>(
+        systems::collectiveSumDouble(static_cast<double>(local), comm));
+  };
+  for (auto& marker : samples.markers) {
+    for (auto& count : marker.point_counts) {
+      count = sum_count(count);
+    }
+    for (auto& measure : marker.measures) {
+      measure = sum_real(measure);
+    }
+    for (auto& sum : marker.sums) {
+      sum = sum_real(sum);
+    }
+    marker.census_above = sum_count(marker.census_above);
+    marker.census_below = sum_count(marker.census_below);
+  }
+}
+
+SnapshotSampleSummary finalizeSnapshotSamples(
+    const SnapshotSampleAccumulators& samples)
+{
+  using svmp::FE::Real;
+  SnapshotSampleSummary summary;
+  summary.markers.reserve(samples.markers.size());
+  for (const auto& marker : samples.markers) {
+    SnapshotSampleSummary::Marker entry;
+    entry.marker = marker.marker;
+    entry.point_counts = marker.point_counts;
+    entry.measures = marker.measures;
+    entry.means.reserve(marker.sums.size());
+    std::size_t offset = 0u;
+    for (const auto& moment : samples.moments) {
+      const Real measure = marker.measures[frameIndex(moment.frame)];
+      const auto width = sampleMomentWidth(moment);
+      if (measure > Real{0.0}) {
+        const Real inverse_measure = Real{1.0} / measure;
+        for (std::size_t component = 0u; component < width; ++component) {
+          entry.means.emplace_back(marker.sums.at(offset + component) * inverse_measure);
+        }
+      } else {
+        entry.means.insert(entry.means.end(), width, std::nullopt);
+      }
+      offset += width;
+    }
+    if (samples.census_frame.has_value() &&
+        marker.measures[frameIndex(*samples.census_frame)] > Real{0.0}) {
+      if (marker.census_above != 0u && marker.census_below != 0u) {
+        entry.census = SignCensus::Mixed;
+      } else if (marker.census_above != 0u) {
+        entry.census = SignCensus::Positive;
+      } else if (marker.census_below != 0u) {
+        entry.census = SignCensus::Negative;
+      } else {
+        entry.census = SignCensus::Zero;
+      }
+    }
+    summary.markers.push_back(std::move(entry));
+  }
+  return summary;
 }
 
 } // namespace interfaces

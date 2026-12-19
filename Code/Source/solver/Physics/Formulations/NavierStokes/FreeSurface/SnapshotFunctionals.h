@@ -14,6 +14,10 @@
 #include <optional>
 #include <vector>
 
+namespace svmp::FE::systems {
+class CollectiveCommunicator;
+} // namespace svmp::FE::systems
+
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
 /**
@@ -323,15 +327,33 @@ struct FreeSurfaceBackwardEulerKineticWorkState {
     FE::Real identity_residual{0.0};
 };
 
-/** Recompute non-additive mean and motion fields after rank reduction. */
+/**
+ * Recompute non-additive mean and motion fields after rank reduction: the
+ * means and the motion are the wall samples' (FE::interfaces::
+ * finalizeSnapshotSamples), the checks, dissipations and totals the law's.
+ */
 void finalizeFreeSurfaceDynamicContactState(
     FreeSurfaceDynamicContactState& state);
 
+/**
+ * The rank-owned contact state of the snapshot: the contact and wetted-wall
+ * samples of every wall with a dynamic-contact coefficient
+ * (FE::interfaces::sampleSnapshot with the contact law), finalised locally.
+ */
 [[nodiscard]] FreeSurfaceDynamicContactState
 evaluateFreeSurfaceDynamicContactState(
     const FE::interfaces::LevelSetGeometrySnapshot& snapshot,
     const FreeSurfaceDiscreteFunctionalParameters& parameters,
     const FE::interfaces::SnapshotVectorEvaluator& velocity);
+
+/**
+ * Sum the additive fields of every wall over the ranks of @p comm
+ * (FE::interfaces::reduceSnapshotSamples); finalizeFreeSurfaceDynamicContactState
+ * then recomputes the means and motion.  Collective.
+ */
+void reduceFreeSurfaceDynamicContactState(
+    FreeSurfaceDynamicContactState& state,
+    const FE::systems::CollectiveCommunicator& comm);
 
 /**
  * The walls and parameters of the snapshot's capillary functional, every

@@ -44,8 +44,6 @@ using svmp::FE::systems::collectiveAnyTrue;
 using svmp::FE::systems::collectiveMaxDouble;
 using svmp::FE::systems::collectiveMinDouble;
 using svmp::FE::systems::collectiveMinMaxUint64;
-using svmp::FE::systems::collectiveSumDouble;
-using svmp::FE::systems::collectiveSumSize;
 using svmp::FE::systems::requireCollectivePhasePreparation;
 using svmp::FE::systems::snapshotFieldAccess;
 
@@ -292,59 +290,7 @@ evaluateAcceptedFreeSurfaceContactStages(
           std::to_string(declaration.interface_marker) + ".");
     }
 
-    const auto global_sum = [&comm](svmp::FE::Real local) {
-      return static_cast<svmp::FE::Real>(
-          collectiveSumDouble(static_cast<double>(local), comm));
-    };
-    for (auto& wall : state.walls) {
-      wall.owned_quadrature_point_count = collectiveSumSize(
-          wall.owned_quadrature_point_count, comm);
-      wall.owned_advancing_point_count = collectiveSumSize(
-          wall.owned_advancing_point_count, comm);
-      wall.owned_receding_point_count = collectiveSumSize(
-          wall.owned_receding_point_count, comm);
-      wall.owned_stationary_point_count = collectiveSumSize(
-          wall.owned_stationary_point_count, comm);
-      wall.owned_contact_measure =
-          global_sum(wall.owned_contact_measure);
-      wall.dynamic_angle_integral =
-          global_sum(wall.dynamic_angle_integral);
-      wall.dynamic_cosine_integral =
-          global_sum(wall.dynamic_cosine_integral);
-      wall.contact_speed_integral =
-          global_sum(wall.contact_speed_integral);
-      wall.contact_speed_squared_integral =
-          global_sum(wall.contact_speed_squared_integral);
-      wall.constitutive_residual_integral =
-          global_sum(wall.constitutive_residual_integral);
-      wall.absolute_constitutive_residual_integral =
-          global_sum(wall.absolute_constitutive_residual_integral);
-      wall.line_friction_dissipation =
-          global_sum(wall.line_friction_dissipation);
-      wall.owned_wetted_wall_quadrature_point_count = collectiveSumSize(
-          wall.owned_wetted_wall_quadrature_point_count, comm);
-      wall.owned_wetted_wall_measure =
-          global_sum(wall.owned_wetted_wall_measure);
-      wall.wall_slip_speed_integral =
-          global_sum(wall.wall_slip_speed_integral);
-      wall.wall_slip_speed_squared_integral =
-          global_sum(wall.wall_slip_speed_squared_integral);
-      wall.wall_slip_dissipation =
-          global_sum(wall.wall_slip_dissipation);
-      for (std::size_t component = 0; component < 3u; ++component) {
-        wall.wall_tangential_velocity_integral[component] =
-            global_sum(
-                wall.wall_tangential_velocity_integral[component]);
-        wall.contact_position_integral[component] =
-            global_sum(wall.contact_position_integral[component]);
-        wall.wall_normal_integral[component] =
-            global_sum(wall.wall_normal_integral[component]);
-        wall.footprint_direction_integral[component] =
-            global_sum(wall.footprint_direction_integral[component]);
-        wall.contact_line_tangent_integral[component] =
-            global_sum(wall.contact_line_tangent_integral[component]);
-      }
-    }
+    reduceFreeSurfaceDynamicContactState(state, comm);
     std::exception_ptr local_completion_failure;
     try {
       finalizeFreeSurfaceDynamicContactState(state);

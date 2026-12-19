@@ -7,10 +7,14 @@
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
+#include "FE/Interfaces/SnapshotFieldEvaluator.h"
+
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <numbers>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -22,34 +26,6 @@ using namespace svmp::FE::interfaces;
 
 namespace {
 
-[[nodiscard]] bool finitePoint(const std::array<Real, 3>& point) noexcept
-{
-    return std::isfinite(point[0]) && std::isfinite(point[1]) &&
-           std::isfinite(point[2]);
-}
-
-[[nodiscard]] Real dot(const std::array<Real, 3>& a,
-                       const std::array<Real, 3>& b) noexcept
-{
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-[[nodiscard]] std::array<Real, 3> crossPoint(
-    const std::array<Real, 3>& a,
-    const std::array<Real, 3>& b) noexcept
-{
-    return {{
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    }};
-}
-
-[[nodiscard]] Real norm(const std::array<Real, 3>& point) noexcept
-{
-    return std::sqrt(dot(point, point));
-}
-
 // The texts of the layout's boundary markers (activeSideBoundaryMarkers).
 constexpr SnapshotMarkerTexts kLayoutMarkerTexts{
     .exterior_boundary_rule_without_marker =
@@ -57,6 +33,243 @@ constexpr SnapshotMarkerTexts kLayoutMarkerTexts{
     .contact_rule_without_marker =
         "free-surface functional encountered contact geometry without a physical marker",
 };
+
+// The texts of the contact samples (sampleSnapshot).
+constexpr SnapshotSampleTexts kContactSampleTexts{
+    .incomplete_revision =
+        "free-surface dynamic-contact evaluation requires a revision-complete snapshot",
+    .inactive_side =
+        "free-surface dynamic-contact evaluation requires a physical liquid side",
+    .missing_field =
+        "free-surface dynamic-contact evaluation requires a velocity evaluator",
+    .mismatched_rule_points =
+        "free-surface dynamic-contact rule has inconsistent reference and physical point counts",
+    .invalid_exterior_boundary_geometry =
+        "free-surface dynamic-contact wall rule has invalid physical geometry",
+    .degenerate_exterior_boundary_normal =
+        "free-surface dynamic-contact wall rule has a degenerate normal",
+    .nonfinite_exterior_boundary_field =
+        "free-surface dynamic-contact wall velocity evaluator returned a non-finite value",
+    .nonfinite_tangential_part =
+        "free-surface dynamic-contact wall slip is non-finite",
+    .invalid_boundary_subset_geometry =
+        "free-surface dynamic-contact rule has invalid physical geometry",
+    .degenerate_boundary_subset_normal =
+        "free-surface dynamic-contact rule has a degenerate normal",
+    .degenerate_conormal =
+        "free-surface dynamic-contact rule has no wall-tangential footprint direction",
+    .degenerate_tangent =
+        "free-surface dynamic-contact rule has no oriented contact-line tangent",
+    .nonfinite_boundary_subset_field =
+        "free-surface dynamic-contact velocity evaluator returned a non-finite value",
+};
+
+// The coefficient slots of a wall's contact law, in declared order: the
+// group's surface tension, then the wall's coefficients.
+enum ContactCoefficient : std::size_t {
+    kSurfaceTension,
+    kEquilibriumAngle,
+    kMobility,
+    kSlipLength,
+    kDynamicViscosity,
+};
+
+// The outputs of the contact law.
+enum ContactLawOutput : std::uint16_t {
+    kConstitutiveResidual,
+    kLineFrictionDensity,
+    kSlipDissipationDensity,
+    kContactLawOutputCount,
+};
+
+// The contact law at a point.  At a contact point (frame BoundarySubset, s
+// the conormal component of the velocity, cos theta_d the interior cosine)
+// the constitutive residual L s - gamma (cos theta_e - cos theta_d) and the
+// line-friction density L s s, with L = 1 / M for the dynamic Ren-E law and
+// 0 for a prescribed angle; at a wetted-wall point (frame ExteriorBoundary)
+// the Navier slip density (mu / l) |u_t|^2.
+void contactPointLaw(const SnapshotPointFrame& frame,
+                     const SnapshotLawInputs& inputs,
+                     std::span<Real> outputs)
+{
+    const auto& coefficients = inputs.coefficients;
+    if (frame.kind == SnapshotFrameKind::ExteriorBoundary) {
+        outputs[kSlipDissipationDensity] =
+            coefficients[kDynamicViscosity] / coefficients[kSlipLength] *
+            frame.exterior_boundary->tangential_squared;
+        return;
+    }
+    const Real line_friction =
+        static_cast<FreeSurfaceContactLaw>(inputs.tags) ==
+                FreeSurfaceContactLaw::DynamicRenE
+            ? Real{1.0} / coefficients[kMobility]
+            : Real{0.0};
+    const Real equilibrium_cosine =
+        std::cos(coefficients[kEquilibriumAngle]);
+    const Real contact_speed = frame.boundary_subset->conormal_component;
+    outputs[kConstitutiveResidual] =
+        line_friction * contact_speed -
+        coefficients[kSurfaceTension] *
+            (equilibrium_cosine - frame.boundary_subset->interior_cosine);
+    outputs[kLineFrictionDensity] =
+        line_friction * contact_speed * contact_speed;
+}
+
+using WallState = FreeSurfaceDynamicContactWallState;
+
+// One moment of the contact samples and the wall-state fields it fills: its
+// sum (or three sums) and, when the record keeps one, its mean (a vector mean
+// absent on a wall without measure is zero).
+struct ContactMoment {
+    SampleMoment moment{};
+    Real WallState::* sum{nullptr};
+    std::array<Real, 3> WallState::* sums{nullptr};
+    std::optional<Real> WallState::* mean{nullptr};
+    std::array<Real, 3> WallState::* means{nullptr};
+};
+
+const std::vector<ContactMoment>& contactMoments()
+{
+    constexpr auto subset = SnapshotFrameKind::BoundarySubset;
+    constexpr auto exterior = SnapshotFrameKind::ExteriorBoundary;
+    using Q = SnapshotFrameQuantity;
+    using K = SampleMomentKind;
+    static const std::vector<ContactMoment> moments{
+        {{subset, frameQuantity(Q::InteriorAngle), K::Integral},
+         &WallState::dynamic_angle_integral, nullptr,
+         &WallState::mean_dynamic_angle_radians, nullptr},
+        {{subset, frameQuantity(Q::InteriorCosine), K::Integral},
+         &WallState::dynamic_cosine_integral, nullptr,
+         &WallState::mean_dynamic_cosine, nullptr},
+        {{subset, frameQuantity(Q::ConormalComponent), K::Integral},
+         &WallState::contact_speed_integral, nullptr,
+         &WallState::mean_contact_speed, nullptr},
+        {{subset, frameQuantity(Q::ConormalComponent), K::SquaredNorm},
+         &WallState::contact_speed_squared_integral, nullptr, nullptr, nullptr},
+        {{subset, lawOutput(kConstitutiveResidual), K::Integral},
+         &WallState::constitutive_residual_integral, nullptr,
+         &WallState::mean_constitutive_residual, nullptr},
+        {{subset, lawOutput(kConstitutiveResidual), K::AbsoluteIntegral},
+         &WallState::absolute_constitutive_residual_integral, nullptr,
+         &WallState::mean_absolute_constitutive_residual, nullptr},
+        {{subset, lawOutput(kLineFrictionDensity), K::Integral},
+         &WallState::line_friction_dissipation, nullptr, nullptr, nullptr},
+        {{subset, frameQuantity(Q::Point), K::Integral},
+         nullptr, &WallState::contact_position_integral,
+         nullptr, &WallState::mean_contact_position},
+        {{subset, frameQuantity(Q::BoundaryNormal), K::Integral},
+         nullptr, &WallState::wall_normal_integral,
+         nullptr, &WallState::mean_wall_normal},
+        {{subset, frameQuantity(Q::Conormal), K::Integral},
+         nullptr, &WallState::footprint_direction_integral,
+         nullptr, &WallState::mean_footprint_direction},
+        {{subset, frameQuantity(Q::Tangent), K::Integral},
+         nullptr, &WallState::contact_line_tangent_integral,
+         nullptr, &WallState::mean_contact_line_tangent},
+        {{exterior, frameQuantity(Q::TangentialMagnitude), K::Integral},
+         &WallState::wall_slip_speed_integral, nullptr,
+         &WallState::mean_wall_slip_speed, nullptr},
+        {{exterior, frameQuantity(Q::TangentialSquared), K::Integral},
+         &WallState::wall_slip_speed_squared_integral, nullptr, nullptr, nullptr},
+        {{exterior, lawOutput(kSlipDissipationDensity), K::Integral},
+         &WallState::wall_slip_dissipation, nullptr, nullptr, nullptr},
+        {{exterior, frameQuantity(Q::TangentialPart), K::Integral},
+         nullptr, &WallState::wall_tangential_velocity_integral,
+         nullptr, &WallState::mean_wall_tangential_velocity},
+    };
+    return moments;
+}
+
+constexpr auto kContactFrame =
+    static_cast<std::size_t>(SnapshotFrameKind::BoundarySubset);
+constexpr auto kWettedWallFrame =
+    static_cast<std::size_t>(SnapshotFrameKind::ExteriorBoundary);
+
+// The samples of the walls of @p state (its additive fields).
+SnapshotSampleAccumulators contactSamples(
+    const FreeSurfaceDynamicContactState& state)
+{
+    SnapshotSampleAccumulators samples;
+    for (const auto& row : contactMoments()) {
+        samples.moments.push_back(row.moment);
+    }
+    samples.census_frame = SnapshotFrameKind::BoundarySubset;
+    samples.markers.reserve(state.walls.size());
+    for (const auto& wall : state.walls) {
+        SnapshotSampleAccumulators::Marker marker;
+        marker.marker = wall.boundary_marker;
+        marker.point_counts[kContactFrame] = wall.owned_quadrature_point_count;
+        marker.point_counts[kWettedWallFrame] =
+            wall.owned_wetted_wall_quadrature_point_count;
+        marker.measures[kContactFrame] = wall.owned_contact_measure;
+        marker.measures[kWettedWallFrame] = wall.owned_wetted_wall_measure;
+        for (const auto& row : contactMoments()) {
+            if (row.sum != nullptr) {
+                marker.sums.push_back(wall.*row.sum);
+            } else {
+                const auto& sums = wall.*row.sums;
+                marker.sums.insert(marker.sums.end(), sums.begin(), sums.end());
+            }
+        }
+        marker.census_above = wall.owned_advancing_point_count;
+        marker.census_below = wall.owned_receding_point_count;
+        samples.markers.push_back(std::move(marker));
+    }
+    return samples;
+}
+
+// The additive fields of @p wall from its samples; the stationary count is
+// the census remainder.
+void assignContactSamples(const SnapshotSampleAccumulators::Marker& samples,
+                          WallState& wall)
+{
+    wall.owned_quadrature_point_count = samples.point_counts[kContactFrame];
+    wall.owned_advancing_point_count = samples.census_above;
+    wall.owned_receding_point_count = samples.census_below;
+    wall.owned_stationary_point_count = samples.point_counts[kContactFrame] -
+                                        samples.census_above -
+                                        samples.census_below;
+    wall.owned_contact_measure = samples.measures[kContactFrame];
+    wall.owned_wetted_wall_quadrature_point_count =
+        samples.point_counts[kWettedWallFrame];
+    wall.owned_wetted_wall_measure = samples.measures[kWettedWallFrame];
+    std::size_t offset = 0u;
+    for (const auto& row : contactMoments()) {
+        if (row.sum != nullptr) {
+            wall.*row.sum = samples.sums.at(offset);
+        } else {
+            for (std::size_t component = 0u; component < 3u; ++component) {
+                (wall.*row.sums)[component] = samples.sums.at(offset + component);
+            }
+        }
+        offset += sampleMomentWidth(row.moment);
+    }
+}
+
+// The means and motion of @p wall from its finalised samples.
+void assignContactMeans(const SnapshotSampleSummary::Marker& summary,
+                        WallState& wall)
+{
+    std::size_t offset = 0u;
+    for (const auto& row : contactMoments()) {
+        if (row.mean != nullptr) {
+            wall.*row.mean = summary.means.at(offset);
+        } else if (row.means != nullptr) {
+            for (std::size_t component = 0u; component < 3u; ++component) {
+                (wall.*row.means)[component] =
+                    summary.means.at(offset + component).value_or(Real{0.0});
+            }
+        }
+        offset += sampleMomentWidth(row.moment);
+    }
+    switch (summary.census) {
+    case SignCensus::Absent: wall.motion = FreeSurfaceContactMotion::Absent; break;
+    case SignCensus::Zero: wall.motion = FreeSurfaceContactMotion::Stationary; break;
+    case SignCensus::Positive: wall.motion = FreeSurfaceContactMotion::Advancing; break;
+    case SignCensus::Negative: wall.motion = FreeSurfaceContactMotion::Receding; break;
+    case SignCensus::Mixed: wall.motion = FreeSurfaceContactMotion::Mixed; break;
+    }
+}
 
 } // namespace
 
@@ -155,12 +368,17 @@ freeSurfaceDiscreteFunctionalVariationLayout(
 void finalizeFreeSurfaceDynamicContactState(
     FreeSurfaceDynamicContactState& state)
 {
+    // The means and sign census of every wall (FE::interfaces::
+    // finalizeSnapshotSamples); the checks, dissipations and totals stay here.
+    const auto summary = finalizeSnapshotSamples(contactSamples(state));
     state.owned_contact_measure = Real{0.0};
     state.owned_wetted_wall_measure = Real{0.0};
     state.line_friction_dissipation = Real{0.0};
     state.wall_slip_dissipation = Real{0.0};
     state.total_dissipation = Real{0.0};
-    for (auto& wall : state.walls) {
+    for (std::size_t wall_index = 0u; wall_index < state.walls.size();
+         ++wall_index) {
+        auto& wall = state.walls[wall_index];
         const bool prescribed_angle =
             wall.law == FreeSurfaceContactLaw::PrescribedAngle;
         const bool dynamic_ren_e =
@@ -258,68 +476,7 @@ void finalizeFreeSurfaceDynamicContactState(
         state.line_friction_dissipation +=
             wall.line_friction_dissipation;
         state.wall_slip_dissipation += wall.wall_slip_dissipation;
-        if (wall.owned_wetted_wall_measure > Real{0.0}) {
-            const Real inverse_wall_measure =
-                Real{1.0} / wall.owned_wetted_wall_measure;
-            wall.mean_wall_slip_speed =
-                wall.wall_slip_speed_integral * inverse_wall_measure;
-            for (std::size_t component = 0; component < 3u; ++component) {
-                wall.mean_wall_tangential_velocity[component] =
-                    wall.wall_tangential_velocity_integral[component] *
-                    inverse_wall_measure;
-            }
-        } else {
-            wall.mean_wall_slip_speed.reset();
-            wall.mean_wall_tangential_velocity = {{0.0, 0.0, 0.0}};
-        }
-        if (!(wall.owned_contact_measure > Real{0.0})) {
-            wall.mean_dynamic_angle_radians.reset();
-            wall.mean_dynamic_cosine.reset();
-            wall.mean_contact_speed.reset();
-            wall.mean_constitutive_residual.reset();
-            wall.mean_absolute_constitutive_residual.reset();
-            wall.mean_contact_position = {{0.0, 0.0, 0.0}};
-            wall.mean_wall_normal = {{0.0, 0.0, 0.0}};
-            wall.mean_footprint_direction = {{0.0, 0.0, 0.0}};
-            wall.mean_contact_line_tangent = {{0.0, 0.0, 0.0}};
-            wall.motion = FreeSurfaceContactMotion::Absent;
-            continue;
-        }
-        const Real inverse_measure =
-            Real{1.0} / wall.owned_contact_measure;
-        wall.mean_dynamic_angle_radians =
-            wall.dynamic_angle_integral * inverse_measure;
-        wall.mean_dynamic_cosine =
-            wall.dynamic_cosine_integral * inverse_measure;
-        wall.mean_contact_speed =
-            wall.contact_speed_integral * inverse_measure;
-        wall.mean_constitutive_residual =
-            wall.constitutive_residual_integral * inverse_measure;
-        wall.mean_absolute_constitutive_residual =
-            wall.absolute_constitutive_residual_integral * inverse_measure;
-        for (std::size_t component = 0; component < 3u; ++component) {
-            wall.mean_contact_position[component] =
-                wall.contact_position_integral[component] *
-                inverse_measure;
-            wall.mean_wall_normal[component] =
-                wall.wall_normal_integral[component] * inverse_measure;
-            wall.mean_footprint_direction[component] =
-                wall.footprint_direction_integral[component] *
-                inverse_measure;
-            wall.mean_contact_line_tangent[component] =
-                wall.contact_line_tangent_integral[component] *
-                inverse_measure;
-        }
-        if (wall.owned_advancing_point_count != 0u &&
-            wall.owned_receding_point_count != 0u) {
-            wall.motion = FreeSurfaceContactMotion::Mixed;
-        } else if (wall.owned_advancing_point_count != 0u) {
-            wall.motion = FreeSurfaceContactMotion::Advancing;
-        } else if (wall.owned_receding_point_count != 0u) {
-            wall.motion = FreeSurfaceContactMotion::Receding;
-        } else {
-            wall.motion = FreeSurfaceContactMotion::Stationary;
-        }
+        assignContactMeans(summary.markers.at(wall_index), wall);
     }
     state.total_dissipation = state.line_friction_dissipation +
                               state.wall_slip_dissipation;
@@ -338,24 +495,12 @@ FreeSurfaceDynamicContactState evaluateFreeSurfaceDynamicContactState(
     const FreeSurfaceDiscreteFunctionalParameters& parameters,
     const SnapshotVectorEvaluator& velocity)
 {
-    if (!snapshot.revision().complete()) {
-        throw std::invalid_argument(
-            "free-surface dynamic-contact evaluation requires a revision-complete snapshot");
-    }
-    if (parameters.active_side != geometry::CutIntegrationSide::Negative &&
-        parameters.active_side != geometry::CutIntegrationSide::Positive) {
-        throw std::invalid_argument(
-            "free-surface dynamic-contact evaluation requires a physical liquid side");
-    }
+    // The snapshot, side and evaluator checks are sampleSnapshot's
+    // (kContactSampleTexts); the coefficient checks are the law's.
     if (!std::isfinite(parameters.surface_tension) ||
         parameters.surface_tension < Real{0.0}) {
         throw std::invalid_argument(
             "free-surface dynamic-contact evaluation requires finite nonnegative surface tension");
-    }
-    if (!parameters.dynamic_contact_coefficients.empty() &&
-        !velocity.canEvaluateValue()) {
-        throw std::invalid_argument(
-            "free-surface dynamic-contact evaluation requires a velocity evaluator");
     }
 
     std::map<int, FreeSurfaceDynamicContactWallState> walls;
@@ -409,230 +554,59 @@ FreeSurfaceDynamicContactState evaluateFreeSurfaceDynamicContactState(
         }
     }
 
+    SnapshotSampleSpec spec;
+    spec.active_side = parameters.active_side;
+    spec.markers.reserve(walls.size());
+    for (const auto& [boundary_marker, wall] : walls) {
+        spec.markers.push_back(SnapshotSampleMarker{
+            .marker = boundary_marker,
+            .tags = static_cast<std::uint32_t>(wall.law),
+            .coefficients = {parameters.surface_tension,
+                             wall.equilibrium_contact_angle_radians,
+                             wall.mobility,
+                             wall.slip_length,
+                             wall.dynamic_viscosity},
+        });
+    }
+    spec.field = &velocity;
+    for (const auto& row : contactMoments()) {
+        spec.moments.push_back(row.moment);
+    }
+    spec.census_quantity =
+        frameQuantity(SnapshotFrameQuantity::ConormalComponent);
+    spec.census_frame = SnapshotFrameKind::BoundarySubset;
+    spec.law = &contactPointLaw;
+    spec.law_output_count = kContactLawOutputCount;
+    spec.texts = kContactSampleTexts;
+    const auto samples = sampleSnapshot(snapshot, spec);
+
     FreeSurfaceDynamicContactState state;
     state.snapshot_revision_key =
         snapshot.revision().snapshot_revision_key;
     state.active_side = parameters.active_side;
     state.surface_tension = parameters.surface_tension;
-    const auto wall_role =
-        parameters.active_side == geometry::CutIntegrationSide::Negative
-            ? LevelSetGeometryRuleRole::NegativeExteriorBoundary
-            : LevelSetGeometryRuleRole::PositiveExteriorBoundary;
-    for (const auto& record : snapshot.rules()) {
-        if (!record.locally_owned ||
-            record.retention != LevelSetGeometryRetention::Retained ||
-            (record.role != LevelSetGeometryRuleRole::Contact &&
-             record.role != wall_role)) {
-            continue;
-        }
-        const auto found = walls.find(record.physical_boundary_marker);
-        if (found == walls.end()) {
-            continue;
-        }
-        auto& wall = found->second;
-        if (record.reference_rule.points.size() !=
-            record.physical_rule.points.size()) {
-            throw std::invalid_argument(
-                "free-surface dynamic-contact rule has inconsistent reference and physical point counts");
-        }
-        if (record.role == wall_role) {
-            for (std::size_t point_index = 0;
-                 point_index < record.physical_rule.points.size();
-                 ++point_index) {
-                const auto& physical =
-                    record.physical_rule.points[point_index];
-                const auto& reference =
-                    record.reference_rule.points[point_index];
-                const Real weight = physical.physical_weight;
-                if (!std::isfinite(weight) || !(weight > Real{0.0}) ||
-                    !finitePoint(physical.boundary_normal)) {
-                    throw std::invalid_argument(
-                        "free-surface dynamic-contact wall rule has invalid physical geometry");
-                }
-                auto wall_normal = physical.boundary_normal;
-                const Real wall_normal_norm = norm(wall_normal);
-                if (!(wall_normal_norm > Real{0.0}) ||
-                    !std::isfinite(wall_normal_norm)) {
-                    throw std::invalid_argument(
-                        "free-surface dynamic-contact wall rule has a degenerate normal");
-                }
-                for (auto& component : wall_normal) {
-                    component /= wall_normal_norm;
-                }
-                const auto value = velocity.value(
-                    record.reference_rule.provenance.parent_entity,
-                    reference.parent_coordinate,
-                    record.reference_rule.provenance);
-                if (!finitePoint(value)) {
-                    throw std::invalid_argument(
-                        "free-surface dynamic-contact wall velocity evaluator returned a non-finite value");
-                }
-                std::array<Real, 3> tangential_velocity{};
-                const Real normal_velocity = dot(value, wall_normal);
-                Real tangential_speed_squared = Real{0.0};
-                for (std::size_t component = 0; component < 3u;
-                     ++component) {
-                    tangential_velocity[component] =
-                        value[component] -
-                        normal_velocity * wall_normal[component];
-                    tangential_speed_squared +=
-                        tangential_velocity[component] *
-                        tangential_velocity[component];
-                }
-                if (!std::isfinite(tangential_speed_squared) ||
-                    tangential_speed_squared < Real{0.0}) {
-                    throw std::invalid_argument(
-                        "free-surface dynamic-contact wall slip is non-finite");
-                }
-                const Real tangential_speed =
-                    std::sqrt(tangential_speed_squared);
-                ++wall.owned_wetted_wall_quadrature_point_count;
-                wall.owned_wetted_wall_measure += weight;
-                wall.wall_slip_speed_integral +=
-                    tangential_speed * weight;
-                wall.wall_slip_speed_squared_integral +=
-                    tangential_speed_squared * weight;
-                wall.wall_slip_dissipation +=
-                    wall.dynamic_viscosity / wall.slip_length *
-                    tangential_speed_squared * weight;
-                for (std::size_t component = 0; component < 3u;
-                     ++component) {
-                    wall.wall_tangential_velocity_integral[component] +=
-                        tangential_velocity[component] * weight;
-                }
-            }
-            continue;
-        }
-        const Real line_friction =
-            wall.law == FreeSurfaceContactLaw::DynamicRenE
-                ? Real{1.0} / wall.mobility
-                : Real{0.0};
-        const Real equilibrium_cosine =
-            std::cos(wall.equilibrium_contact_angle_radians);
-        for (std::size_t point_index = 0;
-             point_index < record.physical_rule.points.size();
-             ++point_index) {
-            const auto& physical =
-                record.physical_rule.points[point_index];
-            const auto& reference =
-                record.reference_rule.points[point_index];
-            const Real weight = physical.physical_weight;
-            if (!std::isfinite(weight) || !(weight > Real{0.0}) ||
-                !finitePoint(physical.normal) ||
-                !finitePoint(physical.boundary_normal)) {
-                throw std::invalid_argument(
-                    "free-surface dynamic-contact rule has invalid physical geometry");
-            }
-            auto liquid_normal = physical.normal;
-            if (parameters.active_side ==
-                geometry::CutIntegrationSide::Positive) {
-                for (auto& component : liquid_normal) {
-                    component = -component;
-                }
-            }
-            const auto wall_normal = physical.boundary_normal;
-            const Real liquid_normal_norm = norm(liquid_normal);
-            const Real wall_normal_norm = norm(wall_normal);
-            if (!(liquid_normal_norm > Real{0.0}) ||
-                !(wall_normal_norm > Real{0.0}) ||
-                !std::isfinite(liquid_normal_norm) ||
-                !std::isfinite(wall_normal_norm)) {
-                throw std::invalid_argument(
-                    "free-surface dynamic-contact rule has a degenerate normal");
-            }
-            for (auto& component : liquid_normal) {
-                component /= liquid_normal_norm;
-            }
-            std::array<Real, 3> unit_wall_normal = wall_normal;
-            for (auto& component : unit_wall_normal) {
-                component /= wall_normal_norm;
-            }
-            const Real normal_dot =
-                std::clamp(dot(liquid_normal, unit_wall_normal),
-                           Real{-1.0}, Real{1.0});
-            const Real dynamic_cosine = -normal_dot;
-            const Real dynamic_angle =
-                std::acos(std::clamp(dynamic_cosine,
-                                     Real{-1.0}, Real{1.0}));
-            std::array<Real, 3> footprint_direction{};
-            for (std::size_t component = 0; component < 3u; ++component) {
-                footprint_direction[component] =
-                    liquid_normal[component] -
-                    normal_dot * unit_wall_normal[component];
-            }
-            const Real footprint_norm = norm(footprint_direction);
-            if (!(footprint_norm > Real{0.0}) ||
-                !std::isfinite(footprint_norm)) {
-                throw std::invalid_argument(
-                    "free-surface dynamic-contact rule has no wall-tangential footprint direction");
-            }
-            for (auto& component : footprint_direction) {
-                component /= footprint_norm;
-            }
-            auto contact_line_tangent =
-                crossPoint(unit_wall_normal, footprint_direction);
-            const Real tangent_norm = norm(contact_line_tangent);
-            if (!(tangent_norm > Real{0.0}) ||
-                !std::isfinite(tangent_norm)) {
-                throw std::invalid_argument(
-                    "free-surface dynamic-contact rule has no oriented contact-line tangent");
-            }
-            for (auto& component : contact_line_tangent) {
-                component /= tangent_norm;
-            }
-            const auto value = velocity.value(
-                record.reference_rule.provenance.parent_entity,
-                reference.parent_coordinate,
-                record.reference_rule.provenance);
-            if (!finitePoint(value)) {
-                throw std::invalid_argument(
-                    "free-surface dynamic-contact velocity evaluator returned a non-finite value");
-            }
-            const Real contact_speed = dot(value, footprint_direction);
-            const Real constitutive_residual =
-                line_friction * contact_speed -
-                parameters.surface_tension *
-                    (equilibrium_cosine - dynamic_cosine);
-
-            ++wall.owned_quadrature_point_count;
-            if (contact_speed > Real{0.0}) {
-                ++wall.owned_advancing_point_count;
-            } else if (contact_speed < Real{0.0}) {
-                ++wall.owned_receding_point_count;
-            } else {
-                ++wall.owned_stationary_point_count;
-            }
-            wall.owned_contact_measure += weight;
-            wall.dynamic_angle_integral += dynamic_angle * weight;
-            wall.dynamic_cosine_integral += dynamic_cosine * weight;
-            wall.contact_speed_integral += contact_speed * weight;
-            wall.contact_speed_squared_integral +=
-                contact_speed * contact_speed * weight;
-            wall.constitutive_residual_integral +=
-                constitutive_residual * weight;
-            wall.absolute_constitutive_residual_integral +=
-                std::abs(constitutive_residual) * weight;
-            wall.line_friction_dissipation +=
-                line_friction * contact_speed * contact_speed * weight;
-            for (std::size_t component = 0; component < 3u; ++component) {
-                wall.contact_position_integral[component] +=
-                    physical.physical_point[component] * weight;
-                wall.wall_normal_integral[component] +=
-                    unit_wall_normal[component] * weight;
-                wall.footprint_direction_integral[component] +=
-                    footprint_direction[component] * weight;
-                wall.contact_line_tangent_integral[component] +=
-                    contact_line_tangent[component] * weight;
-            }
-        }
-    }
     state.walls.reserve(walls.size());
-    for (auto& [marker, wall] : walls) {
-        (void)marker;
+    std::size_t wall_index = 0u;
+    for (auto& [boundary_marker, wall] : walls) {
+        (void)boundary_marker;
+        assignContactSamples(samples.markers.at(wall_index++), wall);
         state.walls.push_back(std::move(wall));
     }
     finalizeFreeSurfaceDynamicContactState(state);
     return state;
+}
+
+void reduceFreeSurfaceDynamicContactState(
+    FreeSurfaceDynamicContactState& state,
+    const FE::systems::CollectiveCommunicator& comm)
+{
+    auto samples = contactSamples(state);
+    reduceSnapshotSamples(samples, comm);
+    for (std::size_t wall_index = 0u; wall_index < state.walls.size();
+         ++wall_index) {
+        assignContactSamples(samples.markers.at(wall_index),
+                             state.walls[wall_index]);
+    }
 }
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface
