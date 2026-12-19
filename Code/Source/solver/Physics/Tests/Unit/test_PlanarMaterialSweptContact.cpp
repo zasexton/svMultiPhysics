@@ -12,6 +12,7 @@
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
+#include "FE/Tests/Support/RecordingStepParticipant.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Mesh.h"
@@ -181,23 +182,20 @@ void firstContact(double dt, Encounter options = {})
     opts.dt = opts.t_end = dt;
     opts.max_steps = 1;
     opts.scheme = ts::SchemeKind::GeneralizedAlpha;
-    struct ObservedController final : ts::StepController {
-        explicit ObservedController(double proposed) : policy(ts::SimpleStepControllerOptions{
-            .min_dt=proposed/8, .max_dt=proposed, .max_retries=3, .increase_factor=1.}) {}
-        ts::SimpleStepController policy;
-        bool request_larger_retry{};
-        std::vector<std::pair<double,ts::StepRejectReason>> rejected;
-        int maxRetries() const noexcept override { return policy.maxRetries(); }
-        ts::StepDecision onAccepted(const ts::StepAttemptInfo& info) override { return policy.onAccepted(info); }
-        ts::StepDecision onRejected(const ts::StepAttemptInfo& info, ts::StepRejectReason reason) override
-        {
-            rejected.emplace_back(info.dt,reason);
-            if (request_larger_retry && rejected.size()==1) return {.accept=false,.retry=true,.next_dt=.5};
-            return policy.onRejected(info,reason);
-        }
-    };
-    auto controller = std::make_shared<ObservedController>(dt);
-    controller->request_larger_retry = capped_retry;
+    // A capped retry asks for a larger first retry than the contact cap.
+    F::test::RecordingStepController::Script larger_first_retry;
+    if (capped_retry) {
+        larger_first_retry = [first = true](const ts::StepAttemptInfo&, std::optional<ts::StepRejectReason> reason)
+            mutable -> std::optional<ts::StepDecision> {
+            if (!reason || !first) return std::nullopt;
+            first = false;
+            return ts::StepDecision{.accept=false,.retry=true,.next_dt=.5};
+        };
+    }
+    auto controller = std::make_shared<F::test::RecordingStepController>(
+        std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{
+            .min_dt=dt/8, .max_dt=dt, .max_retries=3, .increase_factor=1.}),
+        std::move(larger_first_retry));
     if (adaptive) opts.step_controller = controller;
     opts.generalized_alpha_rho_inf = 1.;
     opts.newton.abs_tolerance = 1e-11;
@@ -277,9 +275,9 @@ void firstContact(double dt, Encounter options = {})
                 EXPECT_EQ(attempts.back(),.125);
                 EXPECT_EQ(std::count(attempts.begin(),attempts.end(),.5),0);
             }
-            ASSERT_EQ(controller->rejected.size(),capped_retry ? 2u : 1u);
-            EXPECT_EQ(controller->rejected.front().first,.25);
-            EXPECT_EQ(controller->rejected.front().second,ts::StepRejectReason::CutTopologyChanged);
+            ASSERT_EQ(controller->rejections().size(),capped_retry ? 2u : 1u);
+            EXPECT_EQ(controller->rejections().front().info.dt,.25);
+            EXPECT_EQ(controller->rejections().front().reason,ts::StepRejectReason::CutTopologyChanged);
             EXPECT_EQ(history.time(),.125);
             EXPECT_EQ(accepted_steps,1);
         }

@@ -16,6 +16,7 @@
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
+#include "FE/Tests/Support/RecordingStepParticipant.h"
 #include "FE/Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
 #include "FE/TimeStepping/StepIntegration.h"
@@ -461,26 +462,18 @@ TEST(PlanarMaterialFlow, MovesTheMaterialWithTheEndpointVelocityUnderBackwardEul
     checkAcceleratingDrop(false, false, false, DropIntegrators::BackwardEuler);
 }
 
-class PredictorController final : public ts::StepController {
-public:
-    explicit PredictorController(int retries) : retries_(retries) {}
-    int maxRetries() const noexcept override { return retries_; }
-    ts::StepDecision onRejected(const ts::StepAttemptInfo& info, ts::StepRejectReason reason) override
-    {
-        rejected.push_back(info);
-        EXPECT_EQ(reason, ts::StepRejectReason::CutTopologyChanged);
-        return {.accept = false, .retry = true, .next_dt = info.dt/2};
-    }
-    ts::StepDecision onAccepted(const ts::StepAttemptInfo& info) override
-    {
-        accepted.push_back(info);
-        return {.accept = true, .next_dt = 3*info.dt/2};
-    }
-    std::vector<ts::StepAttemptInfo> rejected, accepted;
-
-private:
-    int retries_;
-};
+/// The predictor runs' controller: @p retries retries, each at half the rejected step, and 3/2 of an accepted
+/// step next.
+std::shared_ptr<FE::test::RecordingStepController> predictorController(int retries)
+{
+    return std::make_shared<FE::test::RecordingStepController>(
+        std::make_shared<ts::SimpleStepController>(ts::SimpleStepControllerOptions{.max_retries = retries}),
+        [](const ts::StepAttemptInfo& info, std::optional<ts::StepRejectReason> reason) {
+            if (!reason) return ts::StepDecision{.accept = true, .next_dt = 3*info.dt/2};
+            EXPECT_EQ(*reason, ts::StepRejectReason::CutTopologyChanged);
+            return ts::StepDecision{.accept = false, .retry = true, .next_dt = info.dt/2};
+        });
+}
 
 enum class ConflictRun { Direct, Adaptive, Exhausted, Fixed, Invalid, Shortened, CompletionError, DirectEndpoint, Endpoint };
 
@@ -640,7 +633,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
         options.scheme = endpoint ? ts::SchemeKind::GeneralizedAlpha : ts::SchemeKind::BackwardEuler;
         options.generalized_alpha_rho_inf = 1.;
         options.newton.residual_op = options.newton.jacobian_op = "equations";
-        const auto controller = std::make_shared<PredictorController>(mode == ConflictRun::Exhausted ? 0 : 1);
+        const auto controller = predictorController(mode == ConflictRun::Exhausted ? 0 : 1);
         if (adaptive || mode == ConflictRun::Exhausted || mode == ConflictRun::Invalid) options.step_controller = controller;
         if (adaptive) {
             EXPECT_THROW((void)flow::advancePlanarMaterialFlow(transient, *service, h, options, 4, 1.e-10,
@@ -742,7 +735,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
                 options.max_steps += comm.rank();
                 EXPECT_THROW((void)run(), std::invalid_argument);
             }
-            EXPECT_TRUE(controller->rejected.empty());
+            EXPECT_TRUE(controller->rejections().empty());
             EXPECT_TRUE(starts.empty());
             EXPECT_EQ(rejected, 0);
             EXPECT_EQ(completed, 0);
@@ -775,8 +768,8 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             EXPECT_EQ(metadata.dt, dt);
         }
         if (adaptive || mode == ConflictRun::Exhausted) {
-            ASSERT_EQ(controller->rejected.size(), 1u);
-            const auto& info = controller->rejected.front();
+            ASSERT_EQ(controller->rejections().size(), 1u);
+            const auto info = controller->rejections().front().info;
             EXPECT_EQ(info.step_index, 3);
             EXPECT_EQ(info.attempt_index, 0);
             EXPECT_EQ(info.time, start);
@@ -789,8 +782,8 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm)
             reference_state = FE::systems::captureFeOrderedVectorCollectively(h.uPrev(), comm);
             reference_geometry = service->captureMaterialSource("drops")->trajectorySourceDigest();
         } else if (adaptive) {
-            ASSERT_EQ(controller->accepted.size(), 1u);
-            EXPECT_EQ(controller->accepted.front().attempt_index, 1);
+            ASSERT_EQ(controller->acceptances().size(), 1u);
+            EXPECT_EQ(controller->acceptances().front().info.attempt_index, 1);
             EXPECT_EQ(FE::systems::captureFeOrderedVectorCollectively(h.uPrev(), comm), reference_state);
             EXPECT_EQ(service->captureMaterialSource("drops")->trajectorySourceDigest(), reference_geometry);
         } else if (!shortened) {
