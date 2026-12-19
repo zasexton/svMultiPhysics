@@ -169,6 +169,47 @@ void forEachNodeThroughLawBodies(
     const forms::FormExpr& expr,
     const std::function<void(const forms::FormExprNode& node, const forms::FormExprNode* law_call)>& visit);
 
+/// The caller's texts of requireFieldNotReadTransitively.  Every refusal
+/// starts with @p prefix; the other three complete the two refusals the
+/// caller words itself.
+struct FieldReadAuditTexts {
+    std::string prefix;
+    /// After the prefix when the field is read, followed by " through <source>"
+    /// for a read inside a dependency and then by @p field_read_reason.
+    std::string field_read;
+    std::string field_read_reason;
+    /// After the prefix when a dependency's reads cannot be established,
+    /// followed by the dependency ("auxiliary input 'name'", "auxiliary output
+    /// 'instance/name'" or "auxiliary state 'instance/name'").
+    std::string independence;
+};
+
+/**
+ * @brief Refuses @p expression if it reads @p field, directly or through what
+ * it depends on in @p system
+ *
+ * Walks @p expression with forEachNodeThroughLawBodies, so the bodies of
+ * inlinable laws are read as well, and follows every dependency the system
+ * can resolve: the producer expression of each auxiliary input (once per
+ * input; a cycle is refused), the lowered expression of each auxiliary output
+ * read by name, and the current fields, inputs and coupled expressions of
+ * each auxiliary model output or state.  A scalar producer, lowered output or
+ * coupled expression is walked multiplied by @p carrier_test, which gives the
+ * spaces a law body needs to be expanded.  The node @p exempt_node (may be
+ * null) is not counted as a read.  An unbound field, an unresolved input,
+ * output or state slot, a producer that is neither an expression nor direct
+ * user data, and a boundary functional, auxiliary output or state reached
+ * inside an input's producer (it has no system binding there) are refused as
+ * well.  Every refusal is a std::invalid_argument whose text starts with
+ * texts.prefix; rank-local and non-collective.
+ */
+void requireFieldNotReadTransitively(const FESystem& system,
+                                     const forms::FormExpr& expression,
+                                     const forms::FormExpr& carrier_test,
+                                     FieldId field,
+                                     const forms::FormExprNode* exempt_node,
+                                     const FieldReadAuditTexts& texts);
+
 /**
  * @brief Unified formulation installer — auto-selects single or multi-field path
  *

@@ -265,163 +265,17 @@ private:
     using StageRevisions = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>;
     mutable std::optional<StageRevisions> certified_stage_;
 };
-class CarriedPressureDependencies {
-public:
-    using FormExpr = FE::forms::FormExpr;
-    using Kind = FE::forms::FormExprType;
-    using ModelValue = fs::FESystem::AuxiliaryModelValueKind;
-
-    CarriedPressureDependencies(const fs::FESystem& system, const FormExpr& pressure_test,
-        FE::FieldId pressure, std::string_view subject, const FE::forms::FormExprNode* intrinsic_pressure)
-        : system_(system), inputs_(system.auxiliaryInputRegistryIfPresent()), pressure_test_(pressure_test),
-          pressure_(pressure), prefix_("IncompressibleNavierStokesVMSModule: carried " + std::string(subject)),
-          intrinsic_pressure_(intrinsic_pressure) {}
-
-    void check(const FormExpr& expression, std::string_view source = {}, bool input_producer = false)
-    {
-        fs::forEachNodeThroughLawBodies(expression, [&](const auto& node, const auto*) {
-            const auto slot = node.slotIndex();
-            const auto symbol = node.symbolName();
-            switch (node.type()) {
-            case Kind::AuxiliaryInputSymbol:
-            case Kind::AuxiliaryInputRef: {
-                const auto name = node.type() == Kind::AuxiliaryInputSymbol ? symbol
-                    : (slot && inputs_ ? inputs_->inputNameAtSlot(*slot) : std::nullopt);
-                checkInput(name.value_or(""));
-                break;
-            }
-            case Kind::AuxiliaryOutputSymbol:
-            case Kind::AuxiliaryOutputRef:
-                requireSystemBinding(input_producer, source);
-                checkOutput(symbol, slot);
-                break;
-            case Kind::AuxiliaryStateSymbol:
-            case Kind::AuxiliaryStateRef: {
-                requireSystemBinding(input_producer, source);
-                if (symbol) {
-                    checkModel(*symbol, ModelValue::State);
-                    break;
-                }
-                const auto& states = system_.auxiliaryStateReferences();
-                if (!slot || *slot >= states.size())
-                    throw std::invalid_argument(prefix_ + " has an unresolved auxiliary state slot");
-                const auto& state = states[*slot];
-                checkModel(state.instance_name + "/" + state.state_name, ModelValue::State);
-                break;
-            }
-            case Kind::BoundaryFunctionalSymbol:
-            case Kind::BoundaryIntegralRef:
-                requireSystemBinding(input_producer, source);
-                break;
-            case Kind::StateField:
-            case Kind::DiscreteField:
-                if (&node != intrinsic_pressure_)
-                    checkField(node.fieldId().value_or(FE::INVALID_FIELD_ID), source);
-                break;
-            default:
-                break;
-            }
-        });
-    }
-
-private:
-    void checkField(FE::FieldId field, std::string_view source) const
-    {
-        if (!system_.hasField(field))
-            throw std::invalid_argument(prefix_ + " requires bound FE field reads");
-        // A frozen read still uses current coefficients in the physical residual.
-        if (field == pressure_) {
-            const auto dependency = source.empty() ? std::string{} : " through " + std::string(source);
-            throw std::invalid_argument(prefix_ + " reads the current liquid pressure" + dependency +
-                                        "; absolute pressure certification requires independent coefficients");
-        }
-    }
-
-    void requireSystemBinding(bool input_producer, std::string_view source) const
-    {
-        if (input_producer)
-            throw std::invalid_argument(prefix_ + " has an unresolved producer dependency in " + std::string(source));
-    }
-
-    void checkInput(std::string_view name)
-    {
-        if (name.empty() || !inputs_ || !inputs_->hasInput(name))
-            throw std::invalid_argument(prefix_ + " has an unresolved auxiliary input '" +
-                                        std::string(name.empty() ? "<slot>" : name) + "'");
-        const auto [entry, added] = input_visits_.try_emplace(std::string(name), Visit::Active);
-        if (!added) {
-            if (entry->second == Visit::Active)
-                throw std::invalid_argument(prefix_ + " has a cyclic auxiliary input '" + std::string(name) + "'");
-            return;
-        }
-        const auto source = "auxiliary input '" + std::string(name) + "'";
-        if (const auto* producer = inputs_->producerExpression(name)) {
-            // Scalar law bodies without space terminals need the carried dimension.
-            check(*producer * pressure_test_, source, true);
-        } else if (!inputs_->isDirectUserData(name)) {
-            throw std::invalid_argument(prefix_ + " cannot establish pressure independence of " + source);
-        }
-        entry->second = Visit::Checked;
-    }
-
-    void checkOutput(std::optional<std::string_view> name, std::optional<std::uint32_t> slot)
-    {
-        const auto id = name ? system_.auxiliaryOutputIdOf(*name)
-                             : slot.value_or(std::numeric_limits<std::uint32_t>::max());
-        // A bound reference stores the stable output ID, rather than a
-        // position in the runtime output buffer.
-        const auto* output = system_.auxiliaryOutputDescriptor(id);
-        if (!output)
-            throw std::invalid_argument(prefix_ + " has an unresolved auxiliary output '" +
-                                        std::string(name.value_or("<slot>")) + "'");
-        checkModel(output->instance_name + "/" + output->output_name, ModelValue::Output);
-        // Only output symbols are substituted by name in the installed residual.
-        // A coefficient can also read the same deployed output by stable ID.
-        if (name && checked_output_symbols_.emplace(*name).second) {
-            if (const auto lowered = system_.loweredAuxiliaryOutputExpr(*name))
-                check(*lowered * pressure_test_, "auxiliary output '" + std::string(*name) + "'");
-        }
-    }
-
-    void checkModel(std::string_view qualified_name, ModelValue kind)
-    {
-        if (!checked_models_.emplace(kind, qualified_name).second)
-            return;
-        const auto source = (kind == ModelValue::Output ? "auxiliary output '" : "auxiliary state '") +
-                            std::string(qualified_name) + "'";
-        fs::FESystem::AuxiliaryModelDependencies dependencies;
-        try {
-            dependencies = system_.auxiliaryModelDependencies(qualified_name, kind);
-        } catch (const std::invalid_argument& error) {
-            throw std::invalid_argument(prefix_ + " cannot establish pressure independence of " + source +
-                                        " (" + error.what() + ")");
-        }
-        for (const auto field : dependencies.current_fields)
-            checkField(field, source);
-        for (const auto& input : dependencies.inputs)
-            checkInput(input);
-        for (const auto& expression : dependencies.coupled_expressions)
-            check(expression * pressure_test_, source);
-    }
-
-    enum class Visit { Active, Checked };
-    const fs::FESystem& system_;
-    const fs::AuxiliaryInputRegistry* inputs_;
-    const FormExpr& pressure_test_;
-    FE::FieldId pressure_;
-    const std::string prefix_;
-    const FE::forms::FormExprNode* intrinsic_pressure_;
-    std::map<std::string, Visit> input_visits_;
-    std::set<std::pair<ModelValue, std::string>> checked_models_;
-    std::set<std::string> checked_output_symbols_;
-};
 } // namespace
 
 void requireCarriedPressureIndependent(const fs::FESystem& system, const FE::forms::FormExpr& expression,
     const FE::forms::FormExpr& pressure_test, FE::FieldId pressure, std::string_view subject,
     const FE::forms::FormExprNode* intrinsic_pressure)
 {
-    CarriedPressureDependencies(system, pressure_test, pressure, subject, intrinsic_pressure).check(expression);
+    fs::requireFieldNotReadTransitively(system, expression, pressure_test, pressure, intrinsic_pressure, {
+        .prefix = "IncompressibleNavierStokesVMSModule: carried " + std::string(subject),
+        .field_read = " reads the current liquid pressure",
+        .field_read_reason = "; absolute pressure certification requires independent coefficients",
+        .independence = " cannot establish pressure independence of "});
 }
 
 void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& operator_tag,

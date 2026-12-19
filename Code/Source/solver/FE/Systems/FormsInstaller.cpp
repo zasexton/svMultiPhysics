@@ -48,9 +48,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace svmp {
 namespace FE {
@@ -133,6 +138,171 @@ void forEachNodeThroughLawBodies(
         }
     };
     walk(walk, *expr.node(), nullptr, std::span<const forms::FormExpr>{});
+}
+
+namespace {
+
+/// The walk of requireFieldNotReadTransitively: each auxiliary input is
+/// followed once (an input met again while it is being followed is a cycle),
+/// each model value and each output symbol once.
+class FieldReadAudit {
+public:
+    using Kind = forms::FormExprType;
+    using ModelValue = FESystem::AuxiliaryModelValueKind;
+
+    FieldReadAudit(const FESystem& system, const forms::FormExpr& carrier_test, FieldId field,
+                   const forms::FormExprNode* exempt_node, const FieldReadAuditTexts& texts)
+        : system_(system), inputs_(system.auxiliaryInputRegistryIfPresent()), carrier_test_(carrier_test),
+          field_(field), exempt_node_(exempt_node), texts_(texts) {}
+
+    void check(const forms::FormExpr& expression, std::string_view source = {}, bool input_producer = false)
+    {
+        forEachNodeThroughLawBodies(expression, [&](const auto& node, const auto*) {
+            const auto slot = node.slotIndex();
+            const auto symbol = node.symbolName();
+            switch (node.type()) {
+            case Kind::AuxiliaryInputSymbol:
+            case Kind::AuxiliaryInputRef: {
+                const auto name = node.type() == Kind::AuxiliaryInputSymbol ? symbol
+                    : (slot && inputs_ ? inputs_->inputNameAtSlot(*slot) : std::nullopt);
+                checkInput(name.value_or(""));
+                break;
+            }
+            case Kind::AuxiliaryOutputSymbol:
+            case Kind::AuxiliaryOutputRef:
+                requireSystemBinding(input_producer, source);
+                checkOutput(symbol, slot);
+                break;
+            case Kind::AuxiliaryStateSymbol:
+            case Kind::AuxiliaryStateRef: {
+                requireSystemBinding(input_producer, source);
+                if (symbol) {
+                    checkModel(*symbol, ModelValue::State);
+                    break;
+                }
+                const auto& states = system_.auxiliaryStateReferences();
+                if (!slot || *slot >= states.size())
+                    throw std::invalid_argument(texts_.prefix + " has an unresolved auxiliary state slot");
+                const auto& state = states[*slot];
+                checkModel(state.instance_name + "/" + state.state_name, ModelValue::State);
+                break;
+            }
+            case Kind::BoundaryFunctionalSymbol:
+            case Kind::BoundaryIntegralRef:
+                requireSystemBinding(input_producer, source);
+                break;
+            case Kind::StateField:
+            case Kind::DiscreteField:
+                if (&node != exempt_node_)
+                    checkField(node.fieldId().value_or(INVALID_FIELD_ID), source);
+                break;
+            default:
+                break;
+            }
+        });
+    }
+
+private:
+    void checkField(FieldId field, std::string_view source) const
+    {
+        if (!system_.hasField(field))
+            throw std::invalid_argument(texts_.prefix + " requires bound FE field reads");
+        if (field == field_) {
+            const auto dependency = source.empty() ? std::string{} : " through " + std::string(source);
+            throw std::invalid_argument(texts_.prefix + texts_.field_read + dependency + texts_.field_read_reason);
+        }
+    }
+
+    void requireSystemBinding(bool input_producer, std::string_view source) const
+    {
+        if (input_producer)
+            throw std::invalid_argument(texts_.prefix + " has an unresolved producer dependency in " +
+                                        std::string(source));
+    }
+
+    void checkInput(std::string_view name)
+    {
+        if (name.empty() || !inputs_ || !inputs_->hasInput(name))
+            throw std::invalid_argument(texts_.prefix + " has an unresolved auxiliary input '" +
+                                        std::string(name.empty() ? "<slot>" : name) + "'");
+        const auto [entry, added] = input_visits_.try_emplace(std::string(name), Visit::Active);
+        if (!added) {
+            if (entry->second == Visit::Active)
+                throw std::invalid_argument(texts_.prefix + " has a cyclic auxiliary input '" + std::string(name) +
+                                            "'");
+            return;
+        }
+        const auto source = "auxiliary input '" + std::string(name) + "'";
+        if (const auto* producer = inputs_->producerExpression(name)) {
+            // A scalar law body with no space terminal needs the carrier's dimension.
+            check(*producer * carrier_test_, source, true);
+        } else if (!inputs_->isDirectUserData(name)) {
+            throw std::invalid_argument(texts_.prefix + texts_.independence + source);
+        }
+        entry->second = Visit::Checked;
+    }
+
+    void checkOutput(std::optional<std::string_view> name, std::optional<std::uint32_t> slot)
+    {
+        const auto id = name ? system_.auxiliaryOutputIdOf(*name)
+                             : slot.value_or(std::numeric_limits<std::uint32_t>::max());
+        // A bound reference stores the stable output id, not a position in
+        // the runtime output buffer.
+        const auto* output = system_.auxiliaryOutputDescriptor(id);
+        if (!output)
+            throw std::invalid_argument(texts_.prefix + " has an unresolved auxiliary output '" +
+                                        std::string(name.value_or("<slot>")) + "'");
+        checkModel(output->instance_name + "/" + output->output_name, ModelValue::Output);
+        // Only output symbols are substituted by name in an installed
+        // residual; a coefficient can also read the same output by its id.
+        if (name && checked_output_symbols_.emplace(*name).second) {
+            if (const auto lowered = system_.loweredAuxiliaryOutputExpr(*name))
+                check(*lowered * carrier_test_, "auxiliary output '" + std::string(*name) + "'");
+        }
+    }
+
+    void checkModel(std::string_view qualified_name, ModelValue kind)
+    {
+        if (!checked_models_.emplace(kind, qualified_name).second)
+            return;
+        const auto source = (kind == ModelValue::Output ? "auxiliary output '" : "auxiliary state '") +
+                            std::string(qualified_name) + "'";
+        FESystem::AuxiliaryModelDependencies dependencies;
+        try {
+            dependencies = system_.auxiliaryModelDependencies(qualified_name, kind);
+        } catch (const std::invalid_argument& error) {
+            throw std::invalid_argument(texts_.prefix + texts_.independence + source + " (" + error.what() + ")");
+        }
+        for (const auto dependency : dependencies.current_fields)
+            checkField(dependency, source);
+        for (const auto& input : dependencies.inputs)
+            checkInput(input);
+        for (const auto& expression : dependencies.coupled_expressions)
+            check(expression * carrier_test_, source);
+    }
+
+    enum class Visit { Active, Checked };
+    const FESystem& system_;
+    const AuxiliaryInputRegistry* inputs_;
+    const forms::FormExpr& carrier_test_;
+    FieldId field_;
+    const forms::FormExprNode* exempt_node_;
+    const FieldReadAuditTexts& texts_;
+    std::map<std::string, Visit> input_visits_;
+    std::set<std::pair<ModelValue, std::string>> checked_models_;
+    std::set<std::string> checked_output_symbols_;
+};
+
+} // namespace
+
+void requireFieldNotReadTransitively(const FESystem& system,
+                                     const forms::FormExpr& expression,
+                                     const forms::FormExpr& carrier_test,
+                                     FieldId field,
+                                     const forms::FormExprNode* exempt_node,
+                                     const FieldReadAuditTexts& texts)
+{
+    FieldReadAudit(system, carrier_test, field, exempt_node, texts).check(expression);
 }
 
 namespace {

@@ -23,6 +23,7 @@
 #include "Auxiliary/AuxiliaryBindings.h"
 #include "Auxiliary/AuxiliaryInputRegistry.h"
 #include "Auxiliary/AuxiliaryOperatorBuilder.h"
+#include "Constitutive/ExpressionLaw.h"
 #include "Auxiliary/AuxiliaryStateManager.h"
 
 #include "Assembly/GlobalSystemView.h"
@@ -8849,4 +8850,170 @@ TEST(CrossTermReuse, AValueIsReusedOnlyForTheSameSubtree)
     const auto compiled = twoExponentialRows(true, b1, b2);
     svmp::FE::forms::jit::setUniformStructuralHashesForTesting(false);
     expectSameExponentialRows(compiled, twoExponentialRows(false, b1, b2));
+}
+
+namespace {
+
+// The caller's texts of requireFieldNotReadTransitively in the tests below.
+svmp::FE::systems::FieldReadAuditTexts fieldReadAuditTexts()
+{
+    return {.prefix = "audit: coefficient",
+            .field_read = " reads the guarded field",
+            .field_read_reason = "; the certificate needs independent coefficients",
+            .independence = " cannot establish independence of "};
+}
+
+const std::string kFieldReadRefusal =
+    "audit: coefficient reads the guarded field; the certificate needs independent coefficients";
+
+std::string fieldReadRefusalThrough(const std::string& source)
+{
+    return "audit: coefficient reads the guarded field through " + source +
+           "; the certificate needs independent coefficients";
+}
+
+/// Two scalar fields on one tetrahedron with a marked face; the audit guards
+/// the second.
+struct FieldReadAuditSystem {
+    static constexpr int marker = 42;
+    std::shared_ptr<svmp::FE::spaces::H1Space> space =
+        std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, /*order=*/1);
+    std::unique_ptr<svmp::FE::systems::FESystem> system = std::make_unique<svmp::FE::systems::FESystem>(
+        std::make_shared<svmp::FE::forms::test::SingleTetraOneBoundaryFaceMeshAccess>(marker));
+    FieldId free_field = system->addField(svmp::FE::systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    FieldId guarded_field =
+        system->addField(svmp::FE::systems::FieldSpec{.name = "g", .space = space, .components = 1});
+    svmp::FE::forms::FormExpr free = svmp::FE::forms::FormExpr::stateField(free_field, *space, "u");
+    svmp::FE::forms::FormExpr guarded = svmp::FE::forms::FormExpr::stateField(guarded_field, *space, "g");
+    svmp::FE::forms::FormExpr carrier = svmp::FE::forms::FormExpr::testFunction(*space, "v");
+
+    /// The refusal text, empty when @p expression passes.
+    [[nodiscard]] std::string audit(const svmp::FE::forms::FormExpr& expression,
+                                    const svmp::FE::forms::FormExprNode* exempt_node = nullptr) const
+    {
+        try {
+            svmp::FE::systems::requireFieldNotReadTransitively(*system, expression * carrier, carrier, guarded_field,
+                                                               exempt_node, fieldReadAuditTexts());
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return {};
+    }
+};
+
+} // namespace
+
+TEST(FieldReadAudit, RefusesADirectReadOutsideTheExemptNodeAndAReadInALawBody)
+{
+    using svmp::FE::forms::FormExpr;
+    FieldReadAuditSystem s;
+
+    EXPECT_EQ(s.audit(s.free), "");
+    EXPECT_EQ(s.audit(s.free + s.guarded), kFieldReadRefusal);
+    // A frozen value of the field is a read as well.
+    EXPECT_EQ(s.audit(FormExpr::discreteField(s.guarded_field, *s.space, "g")), kFieldReadRefusal);
+
+    // The exempt node, and only that node, is not counted.
+    EXPECT_EQ(s.audit(s.free + s.guarded, s.guarded.node()), "");
+    const auto second = FormExpr::stateField(s.guarded_field, *s.space, "g");
+    EXPECT_EQ(s.audit(s.guarded + second, s.guarded.node()), kFieldReadRefusal);
+
+    // A law whose body reads the field without taking it as an argument.
+    using Kind = svmp::FE::forms::Value<Real>::Kind;
+    const auto hidden = svmp::FE::forms::law("test::hidden_field_read", Kind::Scalar, Kind::Scalar,
+                                             [g = s.guarded](const FormExpr& x, int) { return g * x; });
+    const auto open = svmp::FE::forms::law("test::open_field_read", Kind::Scalar, Kind::Scalar,
+                                           [](const FormExpr& x, int) { return x * x; });
+    EXPECT_EQ(s.audit(open(s.free)), "");
+    EXPECT_EQ(s.audit(hidden(s.free)), kFieldReadRefusal);
+
+    // A field the system does not hold.
+    EXPECT_EQ(s.audit(FormExpr::stateField(FieldId{99}, *s.space, "x")),
+              "audit: coefficient requires bound FE field reads");
+}
+
+TEST(FieldReadAudit, FollowsEachAuxiliaryInputProducerOnceAndRefusesACycle)
+{
+    using svmp::FE::forms::FormExpr;
+    using svmp::FE::systems::AuxiliaryInputProducer;
+    FieldReadAuditSystem s;
+    auto& sys = *s.system;
+    sys.registerBoundaryIntegralInput("guarded_mean", s.guarded, FieldReadAuditSystem::marker);
+    sys.registerBoundaryIntegralInput("free_mean", s.free, FieldReadAuditSystem::marker);
+    (void)sys.derivedInput("via_guarded", FormExpr::constant(2.0) * FormExpr::auxiliaryInput("guarded_mean"));
+    (void)sys.derivedInput("via_free",
+                           FormExpr::auxiliaryInput("free_mean") * FormExpr::auxiliaryInput("free_mean"));
+
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("via_free")), "");
+    const auto through_mean = fieldReadRefusalThrough("auxiliary input 'guarded_mean'");
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("guarded_mean")), through_mean);
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("via_guarded")), through_mean);
+    const auto slot = static_cast<std::uint32_t>(sys.auxiliaryInputRegistry().slotOf("guarded_mean"));
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInputRef(slot)), through_mean);
+
+    (void)sys.derivedInput("first", FormExpr::auxiliaryInput("second"));
+    (void)sys.derivedInput("second", FormExpr::auxiliaryInput("first"));
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("first")), "audit: coefficient has a cyclic auxiliary input 'first'");
+
+    // Data the user sets passes; a callback without an expression cannot be
+    // followed and is refused with the caller's text.
+    auto& registry = sys.auxiliaryInputRegistry();
+    (void)registry.registerInput({.name = "datum"});
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("datum")), "");
+    (void)registry.registerInput({.name = "opaque", .producer = AuxiliaryInputProducer::FormulationCallback},
+                                 [](Real, Real, std::span<Real> out) {
+                                     for (auto& value : out) value = 0.0;
+                                 });
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("opaque")),
+              "audit: coefficient cannot establish independence of auxiliary input 'opaque'");
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("missing")),
+              "audit: coefficient has an unresolved auxiliary input 'missing'");
+
+    // A producer has no system binding for a model state.
+    (void)sys.derivedInput("stateful", FormExpr::constant(1.0) + FormExpr::auxiliaryStateRef(0));
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput("stateful")),
+              "audit: coefficient has an unresolved producer dependency in auxiliary input 'stateful'");
+}
+
+TEST(FieldReadAudit, FollowsDeployedModelValuesAndRefusesUnresolvedOnes)
+{
+    using namespace svmp::FE;
+    using namespace svmp::FE::systems;
+    using forms::FormExpr;
+    FieldReadAuditSystem s;
+    auto& sys = *s.system;
+    auto guarded_flux = sys.boundaryIntegral(s.guarded, FieldReadAuditSystem::marker);
+    auto free_flux = sys.boundaryIntegral(s.free, FieldReadAuditSystem::marker);
+    auto model = AuxiliaryModelBuilder("relay")
+        .input("Q")
+        .state("X")
+        .param("C")
+        .ode("X", (modelInput("Q") - modelState("X")) / modelParam("C"))
+        .output("Y", modelState("X") + modelInput("Q"))
+        .build();
+    auto deploy = [&](const std::string& name, const auto& flux) {
+        return sys.deploy(use(model).name(name).boundary(FieldReadAuditSystem::marker).monolithic()
+                              .params({{"C", 1.0}}).bind("Q", flux).initialState({{"X", 0.0}}));
+    };
+    auto free_relay = deploy("free_relay", free_flux);
+    auto guarded_relay = deploy("guarded_relay", guarded_flux);
+
+    // The model's dependencies name the field its bound input reads, so the
+    // refusal names the output, by name or by id.
+    EXPECT_EQ(s.audit(free_relay.output("Y")), "");
+    const auto through_output = fieldReadRefusalThrough("auxiliary output 'guarded_relay/Y'");
+    EXPECT_EQ(s.audit(guarded_relay.output("Y")), through_output);
+    const auto id = sys.auxiliaryOutputIdOf("guarded_relay", "Y");
+    ASSERT_NE(id, static_cast<std::size_t>(-1));
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryOutputRef(static_cast<std::uint32_t>(id))), through_output);
+    // The bound input itself is followed to its producer.
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryInput(guarded_flux.registryName())),
+              fieldReadRefusalThrough("auxiliary input '" + guarded_flux.registryName() + "'"));
+
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryOutput("nobody/Y")),
+              "audit: coefficient has an unresolved auxiliary output 'nobody/Y'");
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryOutputRef(1000u)),
+              "audit: coefficient has an unresolved auxiliary output '<slot>'");
+    EXPECT_EQ(s.audit(FormExpr::auxiliaryStateRef(1000u)),
+              "audit: coefficient has an unresolved auxiliary state slot");
 }
