@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "Systems/PlanarMaterialP1VertexTrace.h"
+#include "Systems/PlanarMaterialTransport.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
@@ -13,6 +14,7 @@
 #include <bit>
 #include <cmath>
 #include <limits>
+#include <tuple>
 
 namespace svmp::FE::systems
 {
@@ -40,6 +42,30 @@ PlanarMaterialTriangle patch(LocalIndex ordinal, PlanarTriangleCoordinates verti
     t.source_coordinates = t.departure = t.arrival = vertices;
     t.interface_edges = {101 + 3u * ordinal, 102 + 3u * ordinal, 103 + 3u * ordinal};
     return t;
+}
+
+void expectSameTrajectories(std::span<const PlanarMaterialTriangle> actual,
+                            std::span<const PlanarMaterialTriangle> expected)
+{
+    ASSERT_EQ(actual.size(), expected.size());
+    const auto words = [](const PlanarMaterialTriangle& t) {
+        return std::tie(t.source_parent_global_id, t.source_region, t.source_simplex, t.source_coordinates,
+                        t.departure, t.arrival, t.interface_edges, t.source_chart_words);
+    };
+    for (std::size_t i = 0; i < actual.size(); ++i)
+        EXPECT_EQ(words(actual[i]), words(expected[i])) << "trajectory " << i;
+}
+
+// The corrected trajectories of trial, subdivided at knots, on the cut that
+// the refit itself builds for a proposal.
+PlanarMaterialP1Correction correctSubdivided(std::span<const PlanarMaterialTriangle> trial,
+                                             std::span<const std::uint64_t> knots, const assembly::IMeshAccess& mesh,
+                                             std::span<const Real> field)
+{
+    const auto children = interfaces::refinePlanarMaterialTrajectories(trial, knots);
+    const auto cut = buildDistributedPlanarMaterialCut(traceRequest(), mesh, children, {});
+    return correctPlanarMaterialP1Trajectories(children, cut, dofs::buildPlanarMaterialP1Layout(cut, mesh), mesh,
+                                               field, 1., {});
 }
 
 TEST(PlanarMaterialP1VertexTrace, ChecksRangeOfTheMaximumVelocityChange)
@@ -282,6 +308,44 @@ TEST(PlanarMaterialP1VertexTrace, RejectsAnOutsideVertexEvenWhenItRoundsOntoTheR
     }
 }
 
+TEST(PlanarMaterialP1VertexTrace, RefitRejectsAnUnsupportedSubdivisionAndIsUnchangedWithoutAProposal)
+{
+    forms::test::SingleTriangleMeshAccess mesh;
+    PlanarTriangleCoordinates displacements{};
+    displacements[1][0] = std::ldexp(1., -55);
+    // Vertex 1 leaves the receiving face by 2^-55, so every child that keeps
+    // it has no receiving trace: no subdivision folds or gives a partition.
+    const auto moved = patch(17, {{{.25, .125, 0}, {.5, .5, 0}, {.25, .375, 0}}}).withVertexDisplacements(displacements);
+    const auto arriving = buildDistributedPlanarMaterialCut(traceRequest(), mesh, {&moved, 1}, {});
+    const auto layout = dofs::buildPlanarMaterialP1Layout(arriving, mesh);
+    const std::vector<Real> field(6);
+    const std::vector<std::uint64_t> inside{0, 2, 5, 2, 16, 2, 1, 2, 4}, outside{0, 2, 1, 2, 1024, 2, 1, 2, 1024};
+    ASSERT_EQ(interfaces::refinePlanarMaterialTrajectories({&moved, 1}, inside).size(), 3u);
+    ASSERT_EQ(interfaces::refinePlanarMaterialTrajectories({&moved, 1}, outside).size(), 1u);
+    ASSERT_EQ(correctSubdivided({&moved, 1}, inside, mesh, field).status, PlanarMaterialCorrectionStatus::MissingTrace);
+    const auto refit = [&](std::vector<std::uint64_t> demand, PlanarMaterialP1Correction* update) {
+        return refitPlanarMaterialTrajectories({&moved, 1}, arriving, layout, mesh, field, 1., std::move(demand),
+                                               update, {});
+    };
+    using Status = PlanarMaterialTrajectoryRefit::Status;
+    for (const auto& demand : {std::vector<std::uint64_t>{}, outside}) {
+        const auto unchanged = refit(demand, nullptr);
+        EXPECT_EQ(unchanged.status, Status::Unchanged);
+        EXPECT_TRUE(unchanged.trajectories.empty());
+    }
+    const auto rejected = refit(inside, nullptr);
+    EXPECT_EQ(rejected.status, Status::Rejected);
+    EXPECT_TRUE(rejected.trajectories.empty());
+    auto update = correctPlanarMaterialP1Trajectories({&moved, 1}, arriving, layout, mesh, field, 1., {});
+    ASSERT_EQ(update.status, PlanarMaterialCorrectionStatus::MissingTrace);
+    for (const auto& demand : {std::vector<std::uint64_t>{}, outside, inside}) {
+        auto copy = update;
+        const auto result = refit(demand, &copy);
+        EXPECT_EQ(result.status, Status::Rejected);
+        EXPECT_TRUE(result.trajectories.empty());
+    }
+}
+
 TEST(PlanarMaterialP1VertexTrace, RetainsANonzeroBasisWeightWhichRoundsOntoTheReceivingFace)
 {
     forms::test::SingleTriangleMeshAccess mesh;
@@ -299,32 +363,60 @@ TEST(PlanarMaterialP1VertexTrace, RetainsANonzeroBasisWeightWhichRoundsOntoTheRe
 }
 
 #if SVMP_FE_WITH_MESH
-TEST(PlanarMaterialP1VertexTrace, CorrectsExactChildTrajectoriesAcrossAffineAndKinkedFields)
+// The unit square as two receiving triangles that share the facet x + y = 1.
+std::shared_ptr<svmp::Mesh> unitSquareOfTwoTriangles()
 {
     const svmp::CellShape tri{svmp::CellFamily::Triangle, 3, 1};
     auto base = std::make_shared<svmp::MeshBase>();
     base->build_from_arrays(2, {0,0,1,0,0,1,1,1}, {0,3,6}, {0,1,2,1,3,2}, {tri,tri});
     base->finalize();
-    auto native = svmp::create_mesh(std::move(base));
-    assembly::MeshAccess mesh(*native);
+    return svmp::create_mesh(std::move(base));
+}
+
+// One source translated by (1/8, 1/8) across the shared facet.
+PlanarMaterialTriangle translatedAcrossTheSharedFacet()
+{
     auto seed = patch(17, {{{.125,.375,0}, {.625,.375,0}, {.375,.625,0}}});
     PlanarTriangleCoordinates drift{};
     drift.fill({.125,.125,0});
-    const auto trial = seed.withLinearVelocityInTime(1., drift, drift);
+    return seed.withLinearVelocityInTime(1., drift, drift);
+}
+
+// Knots inside the translated source: one where the kinked field below folds
+// its children, and one that keeps every child valid under the affine field.
+const std::vector<std::uint64_t> kAffineKnot{0, 2, (3ull << 52) + 1, 2, 1ull << 55, 2, (3ull << 59) + 1, 2, 1ull << 62};
+const std::vector<std::uint64_t> kKinkedKnot{0, 2, 383, 2, 1024, 2, 385, 2, 1024};
+
+// The y component's addition per receiving vertex: affine (x/8) across both
+// triangles, or kinked at the shared facet ((x + y - 1)^+ / 32).
+constexpr std::array<Real, 4> kAffineY{0, .125, 0, .125};
+constexpr std::array<Real, 4> kKinkedY{0, 0, 0, .03125};
+
+// A two-component P1 field (1/8, 1/8 + y_extra) per receiving vertex.
+std::vector<Real> receivingField(const dofs::PlanarMaterialP1Layout& layout, const std::array<Real, 4>& y_extra)
+{
+    const auto rows = static_cast<std::size_t>(layout.numRows());
+    std::vector<Real> field(2 * rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto vertex = layout.key(static_cast<GlobalIndex>(row)).vertex_global_id;
+        field[2 * row] = .125;
+        field[2 * row + 1] = .125 + y_extra.at(static_cast<std::size_t>(vertex));
+    }
+    return field;
+}
+
+TEST(PlanarMaterialP1VertexTrace, CorrectsExactChildTrajectoriesAcrossAffineAndKinkedFields)
+{
+    auto native = unitSquareOfTwoTriangles();
+    assembly::MeshAccess mesh(*native);
+    const auto trial = translatedAcrossTheSharedFacet();
     for (bool affine : {true, false}) {
-        const std::vector<std::uint64_t> knot = affine
-            ? std::vector<std::uint64_t>{0,2,(3ull<<52)+1,2,1ull<<55,2,(3ull<<59)+1,2,1ull<<62}
-            : std::vector<std::uint64_t>{0,2,383,2,1024,2,385,2,1024};
+        const auto& knot = affine ? kAffineKnot : kKinkedKnot;
         auto children = interfaces::refinePlanarMaterialTrajectories({&trial, 1}, knot);
         ASSERT_EQ(children.size(), 3u);
         const auto frozen = interfaces::buildPlanarMaterialCut(traceRequest(), mesh, children);
         const auto layout = dofs::buildPlanarMaterialP1Layout(frozen, mesh);
-        std::vector<Real> field(2 * layout.numRows());
-        for (GlobalIndex row = 0; row < layout.numRows(); ++row) {
-            const auto id = layout.key(row).vertex_global_id;
-            field[2 * row] = .125;
-            field[2 * row + 1] = .125 + (affine ? ((id == 1 || id == 3) ? .125 : 0.) : (id == 3 ? .03125 : 0.));
-        }
+        const auto field = receivingField(layout, affine ? kAffineY : kKinkedY);
         const auto update = correctPlanarMaterialP1Trajectories(children, frozen, layout, mesh, field, 1., {});
         if (affine) {
             ASSERT_EQ(update.status, PlanarMaterialCorrectionStatus::Ready);
@@ -376,6 +468,97 @@ TEST(PlanarMaterialP1VertexTrace, CorrectsExactChildTrajectoriesAcrossAffineAndK
             EXPECT_EQ(correctPlanarMaterialP1Trajectories(fitted, fitted_cut, fitted_layout, mesh,
                       field, 1., {}).status, PlanarMaterialCorrectionStatus::Ready);
         }
+    }
+}
+
+// The refit's ordered search on the translated source, with the affine,
+// kinked and uniform (y = 1/8) fields. The uniform field's vertex update is
+// valid on its own, and its trajectories differ from every other proposal's.
+struct RefitFixture {
+    std::shared_ptr<svmp::Mesh> native = unitSquareOfTwoTriangles();
+    assembly::MeshAccess mesh{*native};
+    PlanarMaterialTriangle trial = translatedAcrossTheSharedFacet();
+    interfaces::PlanarMaterialCut arriving = buildDistributedPlanarMaterialCut(traceRequest(), mesh, {&trial, 1}, {});
+    dofs::PlanarMaterialP1Layout layout = dofs::buildPlanarMaterialP1Layout(arriving, mesh);
+    std::vector<Real> affine = receivingField(layout, kAffineY);
+    std::vector<Real> kinked = receivingField(layout, kKinkedY);
+    std::vector<Real> uniform = receivingField(layout, {});
+    std::vector<std::uint64_t> outside_knot{0, 2, 1, 2, 1024, 2, 1, 2, 1024}; // (1/1024, 1/1024), off the source
+
+    [[nodiscard]] PlanarMaterialP1Correction uniformUpdate() const
+    {
+        return correctPlanarMaterialP1Trajectories({&trial, 1}, arriving, layout, mesh, uniform, 1., {});
+    }
+    [[nodiscard]] PlanarMaterialTrajectoryRefit refit(std::span<const Real> field, std::vector<std::uint64_t> demand,
+                                                      PlanarMaterialP1Correction* update) const
+    {
+        return refitPlanarMaterialTrajectories({&trial, 1}, arriving, layout, mesh, field, 1., std::move(demand),
+                                               update, {});
+    }
+};
+
+TEST(PlanarMaterialP1VertexTrace, RefitAdoptsTheDemandedSubdivisionBeforeTheVertexUpdate)
+{
+    const RefitFixture f{};
+    const auto expected = correctSubdivided({&f.trial, 1}, kAffineKnot, f.mesh, f.affine);
+    ASSERT_EQ(expected.status, PlanarMaterialCorrectionStatus::Ready);
+    ASSERT_EQ(expected.trajectories.size(), 3u);
+    const auto valid_update = f.uniformUpdate();
+    ASSERT_EQ(valid_update.status, PlanarMaterialCorrectionStatus::Ready);
+    for (const bool with_update : {false, true}) {
+        auto update = valid_update;
+        const auto result = f.refit(f.affine, kAffineKnot, with_update ? &update : nullptr);
+        ASSERT_EQ(result.status, PlanarMaterialTrajectoryRefit::Status::Updated);
+        expectSameTrajectories(result.trajectories, expected.trajectories);
+        // An adopted subdivision leaves the vertex update untried and intact.
+        expectSameTrajectories(update.trajectories, valid_update.trajectories);
+    }
+}
+
+TEST(PlanarMaterialP1VertexTrace, RefitAdoptsTheVertexUpdateWhenTheDemandRefinesNothing)
+{
+    const RefitFixture f{};
+    ASSERT_EQ(interfaces::refinePlanarMaterialTrajectories({&f.trial, 1}, f.outside_knot).size(), 1u);
+    const auto valid_update = f.uniformUpdate();
+    ASSERT_EQ(valid_update.status, PlanarMaterialCorrectionStatus::Ready);
+    // The affine field's own correction differs, so only the update can match.
+    const auto own = correctPlanarMaterialP1Trajectories({&f.trial, 1}, f.arriving, f.layout, f.mesh, f.affine, 1., {});
+    ASSERT_EQ(own.status, PlanarMaterialCorrectionStatus::Ready);
+    ASSERT_NE(own.trajectories.front().arrival, valid_update.trajectories.front().arrival);
+    for (const auto& demand : {std::vector<std::uint64_t>{}, f.outside_knot}) {
+        auto update = valid_update;
+        const auto result = f.refit(f.affine, demand, &update);
+        ASSERT_EQ(result.status, PlanarMaterialTrajectoryRefit::Status::Updated);
+        expectSameTrajectories(result.trajectories, valid_update.trajectories);
+        const auto unchanged = f.refit(f.affine, demand, nullptr);
+        EXPECT_EQ(unchanged.status, PlanarMaterialTrajectoryRefit::Status::Unchanged);
+        EXPECT_TRUE(unchanged.trajectories.empty());
+    }
+}
+
+TEST(PlanarMaterialP1VertexTrace, RefitRetainsTheFoldedGroupWithoutTryingTheVertexUpdate)
+{
+    const RefitFixture f{};
+    const auto folded = correctSubdivided({&f.trial, 1}, kKinkedKnot, f.mesh, f.kinked);
+    ASSERT_EQ(folded.status, PlanarMaterialCorrectionStatus::Folded);
+    // The retained group is the original source with its receiving facets.
+    const std::vector<interfaces::PlanarMaterialSourceId> group{
+        {f.trial.source_parent_global_id, f.trial.source_region, f.trial.source_simplex}};
+    auto demand = kKinkedKnot;
+    const auto facets = gatherPlanarMaterialSourceFacets(f.arriving, group, {});
+    ASSERT_FALSE(facets.empty());
+    demand.insert(demand.end(), facets.begin(), facets.end());
+    const auto expected = correctSubdivided({&f.trial, 1}, demand, f.mesh, f.kinked);
+    ASSERT_EQ(expected.status, PlanarMaterialCorrectionStatus::Ready);
+    ASSERT_GT(expected.trajectories.size(), 3u);
+    const auto valid_update = f.uniformUpdate();
+    ASSERT_EQ(valid_update.status, PlanarMaterialCorrectionStatus::Ready);
+    for (const bool with_update : {false, true}) {
+        auto update = valid_update;
+        const auto result = f.refit(f.kinked, kKinkedKnot, with_update ? &update : nullptr);
+        ASSERT_EQ(result.status, PlanarMaterialTrajectoryRefit::Status::Updated);
+        expectSameTrajectories(result.trajectories, expected.trajectories);
+        expectSameTrajectories(update.trajectories, valid_update.trajectories);
     }
 }
 

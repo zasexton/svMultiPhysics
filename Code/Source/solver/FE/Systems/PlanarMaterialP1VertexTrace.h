@@ -68,5 +68,34 @@ enum class PlanarMaterialFoldDetail { SourceIds, CrossingFacets };
 [[nodiscard]] std::vector<std::uint64_t> gatherPlanarMaterialSourceFacets(
     const interfaces::PlanarMaterialCut& arriving, std::span<const interfaces::PlanarMaterialSourceId> owned,
     const CollectiveCommunicator& comm);
+
+/// The outcome of refitPlanarMaterialTrajectories, the same on every rank.
+/// Unchanged: there was no proposal to try. Updated: trajectories hold the
+/// adopted proposal's complete owner-local trajectories. Rejected: no proposal
+/// gave a valid partition, and trajectories are empty.
+struct PlanarMaterialTrajectoryRefit {
+    enum class Status { Unchanged, Updated, Rejected };
+    Status status{Status::Unchanged};
+    std::vector<interfaces::PlanarMaterialTriangle> trajectories;
+};
+
+/// Correct a frozen trajectory map against its solved receiving field by
+/// ordered proposals, and adopt the first whose complete set of images gives
+/// a valid partition: (1) the trial subdivided at the demanded knots and
+/// corrected; (2) unless that proposal folded, the supplied vertex update;
+/// (3) while a proposal folds, the subdivision extended by the receiving
+/// facets of every original group with a folded source, corrected again.
+/// arriving is the frozen cut of trial, layout its P1 layout, and coefficients
+/// the receiving field on that layout over the interval elapsed. The demand
+/// knots refer to the supplied trial and must agree across ranks. A vertex
+/// update from that same trial, when supplied on every rank, can be consumed.
+/// Updated carries the complete owner-local proposals. An exhausted group or an
+/// inadmissible correction returns Rejected on every rank. Collective on comm;
+/// the trajectories map onto the family's fixed Triangle3 background.
+[[nodiscard]] PlanarMaterialTrajectoryRefit refitPlanarMaterialTrajectories(
+    std::span<const interfaces::PlanarMaterialTriangle> trial, const interfaces::PlanarMaterialCut& arriving,
+    const dofs::PlanarMaterialP1Layout& layout, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, std::vector<std::uint64_t> demand,
+    PlanarMaterialP1Correction* vertex_update, const CollectiveCommunicator& comm);
 } // namespace svmp::FE::systems
 #endif

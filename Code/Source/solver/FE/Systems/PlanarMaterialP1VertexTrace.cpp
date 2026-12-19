@@ -2,6 +2,7 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #include "Systems/PlanarMaterialP1VertexTrace.h"
+#include "Systems/PlanarMaterialTransport.h"
 #include "Systems/detail/PlanarMaterialProducerEpoch.h"
 
 #include "Assembly/Assembler.h"
@@ -12,6 +13,10 @@
 #include <bit>
 #include <cmath>
 #include <map>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <utility>
 
 namespace svmp::FE::systems
 {
@@ -274,6 +279,91 @@ PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
             result.folded_facet_knots = gatherPlanarMaterialSourceFacets(cut, result.owned_folded_sources, comm);
     }
     if (result.status != Status::Ready) result.trajectories.clear();
+    return result;
+}
+
+PlanarMaterialTrajectoryRefit refitPlanarMaterialTrajectories(
+    std::span<const Triangle> trial, const interfaces::PlanarMaterialCut& arriving,
+    const dofs::PlanarMaterialP1Layout& layout, const assembly::IMeshAccess& mesh,
+    std::span<const Real> coefficients, Real elapsed, std::vector<std::uint64_t> demand,
+    PlanarMaterialP1Correction* vertex_update, const CollectiveCommunicator& comm)
+{
+    using CorrectionStatus = PlanarMaterialCorrectionStatus;
+    using RefitStatus = PlanarMaterialTrajectoryRefit::Status;
+    PlanarMaterialTrajectoryRefit result;
+    // A proposal must be locally nonfolding throughout the stage
+    // and its complete set of images must give a valid partition.
+    const auto adopt = [&](PlanarMaterialP1Correction& update) {
+        if (update.status != CorrectionStatus::Ready) return false;
+        try {
+            (void)buildDistributedPlanarMaterialCut(arriving.domain.request(), mesh, update.trajectories, comm);
+        } catch (const interfaces::PlanarMaterialImageConflict&) {
+            return false;
+        }
+        result.trajectories = std::move(update.trajectories);
+        result.status = RefitStatus::Updated;
+        return true;
+    };
+    // Each restriction uses the same original charts, source IDs and solved
+    // field. A generated simplex number belongs only to its own subdivision.
+    const auto correctSubdivision = [&]() -> std::optional<PlanarMaterialP1Correction> {
+        std::vector<Triangle> children;
+        runCollectivePreparation(comm, "subdivide the frozen material map", [&] {
+            children = interfaces::refinePlanarMaterialTrajectories(trial, demand);
+        });
+        if (!collectiveAnyTrue(children.size() > trial.size(), comm)) return std::nullopt;
+        const auto frozen = buildDistributedPlanarMaterialCut(arriving.domain.request(), mesh, children, comm);
+        const auto frozen_layout = dofs::buildPlanarMaterialP1Layout(frozen, mesh, comm);
+        runCollectivePreparation(comm, "bind the lagged regional field after subdivision", [&] {
+            if (frozen_layout.canonicalVolumeWords() != layout.canonicalVolumeWords())
+                throw std::logic_error("material subdivision changed regional field rows");
+        });
+        return correctPlanarMaterialP1Trajectories(children, frozen, frozen_layout, mesh, coefficients, elapsed, comm,
+                                                   PlanarMaterialFoldDetail::SourceIds);
+    };
+
+    try {
+        std::optional<PlanarMaterialP1Correction> proposal;
+        if (!demand.empty()) {
+            proposal = correctSubdivision();
+            if (proposal && adopt(*proposal)) return result;
+        }
+        if (!proposal || proposal->status != CorrectionStatus::Folded) {
+            if (!vertex_update)
+                return {proposal ? RefitStatus::Rejected : RefitStatus::Unchanged, {}};
+            if (adopt(*vertex_update)) return result;
+            proposal = std::move(*vertex_update);
+        }
+
+        using Group = std::pair<GlobalIndex, std::uint64_t>;
+        std::set<Group> fitted;
+        while (proposal && proposal->status == CorrectionStatus::Folded) {
+            std::vector<SourceId> selected;
+            runCollectivePreparation(comm, "select original material groups with folded children", [&] {
+                std::set<Group> new_groups;
+                for (const auto& id : proposal->owned_folded_sources) {
+                    const Group group{id.parent, id.region};
+                    if (fitted.insert(group).second) new_groups.insert(group);
+                }
+                // All original roots of a parent belong to its source owner.
+                // Only newly selected roots need to reach the receiving owners.
+                if (new_groups.empty()) return;
+                for (const auto& root : trial)
+                    if (new_groups.contains({root.source_parent_global_id, root.source_region}))
+                        selected.push_back({root.source_parent_global_id, root.source_region, root.source_simplex});
+            });
+            const auto facets = gatherPlanarMaterialSourceFacets(arriving, selected, comm);
+            if (facets.empty()) break;
+            runCollectivePreparation(comm, "retain all selected original material facets", [&] {
+                demand.insert(demand.end(), facets.begin(), facets.end());
+            });
+            proposal = correctSubdivision();
+            if (proposal && adopt(*proposal)) return result;
+        }
+    } catch (const interfaces::PlanarMaterialImageConflict&) {
+        // A frozen restriction must still cover an admissible regional partition.
+    }
+    result.status = RefitStatus::Rejected;
     return result;
 }
 } // namespace svmp::FE::systems
