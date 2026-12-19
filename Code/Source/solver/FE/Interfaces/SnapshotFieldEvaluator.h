@@ -21,7 +21,8 @@
  *
  * The file also holds what is evaluated with them on the boundary rules of a
  * snapshot: the point frames, a declared per-point law and declared moments
- * (sampleSnapshot), their reduction and finalisation.
+ * (sampleSnapshot), their reduction and finalisation, and the centroid-secant
+ * kinematics of finalised means.
  */
 
 #include "Core/Types.h"
@@ -349,6 +350,76 @@ void reduceSnapshotSamples(SnapshotSampleAccumulators& samples,
 /// The means and sign census of @p samples.
 [[nodiscard]] SnapshotSampleSummary finalizeSnapshotSamples(
     const SnapshotSampleAccumulators& samples);
+
+// ---------------------------------------------------------------------------
+// Centroid-secant kinematics: the secant speed of a marker's measure-weighted
+// mean position between two finalised samples, projected on their mean
+// direction.
+// ---------------------------------------------------------------------------
+
+/// The finalised mean position, mean direction and mean field speed of one
+/// marker, with its measure.
+struct CentroidSample {
+    int marker{-1};
+    Real measure{0.0};
+    std::array<Real, 3> mean_position{};
+    std::array<Real, 3> mean_direction{};
+    std::optional<Real> mean_field_speed{};
+};
+
+/// The earlier endpoint: its accepted step and time, its stage time, stage
+/// state revision and snapshot revision key, and its samples.
+struct CentroidSecantEndpoint {
+    std::uint64_t accepted_step{0};
+    Real accepted_time{0.0};
+    Real stage_time{0.0};
+    std::uint64_t stage_state_revision{0};
+    std::uint64_t snapshot_revision_key{0};
+    std::span<const CentroidSample> samples{};
+};
+
+/**
+ * The centroid-secant kinematics of one marker between two endpoints: the
+ * earlier endpoint's words, the stage time interval, the earlier mean
+ * position, the unit projection direction (the normalised sum of the two
+ * unit mean directions), the projected centroid speed (the projected
+ * displacement of the mean position over the interval), the current mean
+ * field speed and their difference.
+ */
+struct CentroidSecantKinematics {
+    int boundary_marker{-1};
+    std::uint64_t previous_accepted_step{0};
+    Real previous_accepted_time{0.0};
+    Real previous_stage_time{0.0};
+    std::uint64_t previous_stage_state_revision{0};
+    std::uint64_t previous_snapshot_revision_key{0};
+    Real stage_time_interval{0.0};
+    std::array<Real, 3> previous_mean_position{};
+    std::array<Real, 3> projection_direction{};
+    Real projected_centroid_speed{0.0};
+    Real mean_field_speed{0.0};
+    Real field_minus_geometric_speed{0.0};
+
+    [[nodiscard]] friend bool operator==(const CentroidSecantKinematics&,
+                                         const CentroidSecantKinematics&) = default;
+};
+
+/**
+ * The kinematics of every current sample with a positive measure, a mean
+ * field speed and finite means whose marker has such a sample at
+ * @p previous too, in the order of @p current.  Empty unless
+ * @p current_step > previous.accepted_step and the earlier accepted time,
+ * both stage times and their interval are finite, the interval is positive
+ * and the earlier stage state revision and snapshot key are nonzero.  A
+ * marker is skipped when a mean direction has a norm not above 64 eps, the
+ * two unit directions do not have a positive dot product, their sum has a
+ * norm not above 64 eps, or a speed is not finite.
+ */
+[[nodiscard]] std::vector<CentroidSecantKinematics> deriveCentroidSecantKinematics(
+    const CentroidSecantEndpoint& previous,
+    std::uint64_t current_step,
+    Real current_stage_time,
+    std::span<const CentroidSample> current);
 
 } // namespace interfaces
 } // namespace FE

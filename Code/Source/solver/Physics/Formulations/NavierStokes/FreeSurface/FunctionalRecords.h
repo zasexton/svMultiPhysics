@@ -187,8 +187,10 @@ private:
     const FE::systems::FESystem& system) noexcept;
 
 /// Accepted-stage contact-centroid kinematics from two consecutive history
-/// records (see FreeSurfaceAcceptedContactLineKinematics).
-[[nodiscard]] std::vector<FreeSurfaceAcceptedContactLineKinematics>
+/// records: FE::interfaces::deriveCentroidSecantKinematics on the walls'
+/// contact measures, mean contact positions, mean footprint directions and
+/// mean contact speeds; empty when @p previous has no contact stage.
+[[nodiscard]] std::vector<FE::interfaces::CentroidSecantKinematics>
 deriveAcceptedContactLineKinematics(
     const FreeSurfaceDiscreteFunctionalHistoryRecord& previous,
     std::uint64_t accepted_step,

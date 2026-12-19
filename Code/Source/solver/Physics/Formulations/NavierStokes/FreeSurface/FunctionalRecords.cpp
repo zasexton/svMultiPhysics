@@ -442,46 +442,6 @@ bool sameFreeSurfaceAcceptedContactStageState(
     return true;
 }
 
-bool sameFreeSurfaceAcceptedContactLineKinematics(
-    const FreeSurfaceAcceptedContactLineKinematics& lhs,
-    const FreeSurfaceAcceptedContactLineKinematics& rhs) noexcept
-{
-    return lhs.boundary_marker == rhs.boundary_marker &&
-           lhs.previous_accepted_step == rhs.previous_accepted_step &&
-           lhs.previous_accepted_time == rhs.previous_accepted_time &&
-           lhs.previous_stage_time == rhs.previous_stage_time &&
-           lhs.previous_stage_state_revision ==
-               rhs.previous_stage_state_revision &&
-           lhs.previous_snapshot_revision_key ==
-               rhs.previous_snapshot_revision_key &&
-           lhs.stage_time_interval == rhs.stage_time_interval &&
-           lhs.previous_mean_contact_position ==
-               rhs.previous_mean_contact_position &&
-           lhs.projection_direction == rhs.projection_direction &&
-           lhs.projected_contact_centroid_speed ==
-               rhs.projected_contact_centroid_speed &&
-           lhs.mean_fluid_contact_speed ==
-               rhs.mean_fluid_contact_speed &&
-           lhs.fluid_minus_geometric_contact_speed ==
-               rhs.fluid_minus_geometric_contact_speed;
-}
-
-bool sameFreeSurfaceAcceptedContactLineKinematics(
-    std::span<const FreeSurfaceAcceptedContactLineKinematics> lhs,
-    std::span<const FreeSurfaceAcceptedContactLineKinematics> rhs) noexcept
-{
-    if (lhs.size() != rhs.size()) {
-        return false;
-    }
-    for (std::size_t index = 0u; index < lhs.size(); ++index) {
-        if (!sameFreeSurfaceAcceptedContactLineKinematics(
-                lhs[index], rhs[index])) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Identities between a few scalar operations, and sums whose term count is
 // not carried by the accepted state (rule counts, MPI rank counts), keep this
 // fixed bound.  Sums of the same terms with known counts use the derived
@@ -763,10 +723,10 @@ RecordValues functionalHistoryRecordValues(const FreeSurfaceDiscreteFunctionalHi
                 .set("contact_geometric_previous_stage_state_revision", kinematics->previous_stage_state_revision)
                 .set("contact_geometric_previous_snapshot_revision", kinematics->previous_snapshot_revision_key)
                 .set("contact_geometric_stage_time_interval", kinematics->stage_time_interval)
-                .set("contact_projected_centroid_speed", kinematics->projected_contact_centroid_speed)
-                .set("contact_geometric_mean_fluid_speed", kinematics->mean_fluid_contact_speed)
-                .set("contact_fluid_minus_geometric_speed", kinematics->fluid_minus_geometric_contact_speed)
-                .set("contact_geometric_previous_mean_position", kinematics->previous_mean_contact_position)
+                .set("contact_projected_centroid_speed", kinematics->projected_centroid_speed)
+                .set("contact_geometric_mean_fluid_speed", kinematics->mean_field_speed)
+                .set("contact_fluid_minus_geometric_speed", kinematics->field_minus_geometric_speed)
+                .set("contact_geometric_previous_mean_position", kinematics->previous_mean_position)
                 .set("contact_geometric_projection_direction", kinematics->projection_direction);
         } else {
             row.setAbsent("contact_geometric_previous_accepted_step");
@@ -791,134 +751,45 @@ RecordValues functionalHistoryRecordValues(const FreeSurfaceDiscreteFunctionalHi
 
 } // namespace
 
-std::vector<FreeSurfaceAcceptedContactLineKinematics>
+std::vector<FE::interfaces::CentroidSecantKinematics>
 deriveAcceptedContactLineKinematics(
     const FreeSurfaceDiscreteFunctionalHistoryRecord& previous,
     std::uint64_t accepted_step,
     const FreeSurfaceAcceptedContactStageState& current)
 {
-    std::vector<FreeSurfaceAcceptedContactLineKinematics> result;
-    if (accepted_step <= previous.accepted_step ||
-        !previous.contact_stage.has_value()) {
-        return result;
+    if (!previous.contact_stage.has_value()) {
+        return {};
     }
+    const auto samples_of = [](const FreeSurfaceDynamicContactState& state) {
+        std::vector<FE::interfaces::CentroidSample> samples;
+        samples.reserve(state.walls.size());
+        for (const auto& wall : state.walls) {
+            samples.push_back(FE::interfaces::CentroidSample{
+                .marker = wall.boundary_marker,
+                .measure = wall.owned_contact_measure,
+                .mean_position = wall.mean_contact_position,
+                .mean_direction = wall.mean_footprint_direction,
+                .mean_field_speed = wall.mean_contact_speed,
+            });
+        }
+        return samples;
+    };
     const auto& prior = *previous.contact_stage;
-    const Real stage_time_interval =
-        current.stage_level.state_time - prior.stage_level.state_time;
-    if (!std::isfinite(previous.accepted_time) ||
-        !std::isfinite(prior.stage_level.state_time) ||
-        !std::isfinite(current.stage_level.state_time) ||
-        !std::isfinite(stage_time_interval) ||
-        !(stage_time_interval > Real{0.0}) ||
-        prior.stage_state_revision == 0u ||
-        prior.geometry_revision.snapshot_revision_key == 0u) {
-        return result;
-    }
-
-    const auto finite_array = [](const auto& values) {
-        return std::all_of(values.begin(), values.end(), [](Real value) {
-            return std::isfinite(value);
-        });
-    };
-    const auto vector_norm = [](const auto& values) {
-        Real norm_squared = Real{0.0};
-        for (const auto value : values) {
-            norm_squared += value * value;
-        }
-        return std::sqrt(norm_squared);
-    };
-    const Real direction_tolerance =
-        Real{64.0} * std::numeric_limits<Real>::epsilon();
-    result.reserve(current.state.walls.size());
-    for (const auto& wall : current.state.walls) {
-        const auto previous_wall = std::find_if(
-            prior.state.walls.begin(),
-            prior.state.walls.end(),
-            [&](const auto& candidate) {
-                return candidate.boundary_marker == wall.boundary_marker;
-            });
-        if (previous_wall == prior.state.walls.end() ||
-            !(wall.owned_contact_measure > Real{0.0}) ||
-            !(previous_wall->owned_contact_measure > Real{0.0}) ||
-            !wall.mean_contact_speed.has_value() ||
-            !previous_wall->mean_contact_speed.has_value() ||
-            !finite_array(wall.mean_contact_position) ||
-            !finite_array(previous_wall->mean_contact_position) ||
-            !finite_array(wall.mean_footprint_direction) ||
-            !finite_array(previous_wall->mean_footprint_direction)) {
-            continue;
-        }
-        const Real current_direction_norm =
-            vector_norm(wall.mean_footprint_direction);
-        const Real previous_direction_norm =
-            vector_norm(previous_wall->mean_footprint_direction);
-        if (!std::isfinite(current_direction_norm) ||
-            !std::isfinite(previous_direction_norm) ||
-            !(current_direction_norm > direction_tolerance) ||
-            !(previous_direction_norm > direction_tolerance)) {
-            continue;
-        }
-        Real direction_alignment = Real{0.0};
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            direction_alignment +=
-                wall.mean_footprint_direction[component] /
-                    current_direction_norm *
-                previous_wall->mean_footprint_direction[component] /
-                    previous_direction_norm;
-        }
-        if (!std::isfinite(direction_alignment) ||
-            !(direction_alignment > Real{0.0})) {
-            continue;
-        }
-        std::array<Real, 3> projection_direction{};
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            projection_direction[component] =
-                wall.mean_footprint_direction[component] /
-                    current_direction_norm +
-                previous_wall->mean_footprint_direction[component] /
-                    previous_direction_norm;
-        }
-        const Real projection_norm = vector_norm(projection_direction);
-        if (!std::isfinite(projection_norm) ||
-            !(projection_norm > direction_tolerance)) {
-            continue;
-        }
-        Real projected_displacement = Real{0.0};
-        for (std::size_t component = 0u; component < 3u; ++component) {
-            projection_direction[component] /= projection_norm;
-            projected_displacement +=
-                (wall.mean_contact_position[component] -
-                 previous_wall->mean_contact_position[component]) *
-                projection_direction[component];
-        }
-        const Real geometric_speed =
-            projected_displacement / stage_time_interval;
-        const Real fluid_speed = *wall.mean_contact_speed;
-        const Real mismatch = fluid_speed - geometric_speed;
-        if (!std::isfinite(geometric_speed) ||
-            !std::isfinite(fluid_speed) || !std::isfinite(mismatch)) {
-            continue;
-        }
-        result.push_back(
-            FreeSurfaceAcceptedContactLineKinematics{
-                .boundary_marker = wall.boundary_marker,
-                .previous_accepted_step = previous.accepted_step,
-                .previous_accepted_time = previous.accepted_time,
-                .previous_stage_time = prior.stage_level.state_time,
-                .previous_stage_state_revision =
-                    prior.stage_state_revision,
-                .previous_snapshot_revision_key =
-                    prior.geometry_revision.snapshot_revision_key,
-                .stage_time_interval = stage_time_interval,
-                .previous_mean_contact_position =
-                    previous_wall->mean_contact_position,
-                .projection_direction = projection_direction,
-                .projected_contact_centroid_speed = geometric_speed,
-                .mean_fluid_contact_speed = fluid_speed,
-                .fluid_minus_geometric_contact_speed = mismatch,
-            });
-    }
-    return result;
+    const auto previous_samples = samples_of(prior.state);
+    const auto current_samples = samples_of(current.state);
+    return FE::interfaces::deriveCentroidSecantKinematics(
+        FE::interfaces::CentroidSecantEndpoint{
+            .accepted_step = previous.accepted_step,
+            .accepted_time = previous.accepted_time,
+            .stage_time = prior.stage_level.state_time,
+            .stage_state_revision = prior.stage_state_revision,
+            .snapshot_revision_key =
+                prior.geometry_revision.snapshot_revision_key,
+            .samples = previous_samples,
+        },
+        accepted_step,
+        current.stage_level.state_time,
+        current_samples);
 }
 
 FunctionalRecords::FunctionalRecords(FESystem& system)
@@ -2456,15 +2327,15 @@ void FunctionalRecords::recordAcceptedFunctionals(
                             kinematics.stage_time_interval) ||
                         !(kinematics.stage_time_interval > Real{0.0}) ||
                         !finite_array(
-                            kinematics.previous_mean_contact_position) ||
+                            kinematics.previous_mean_position) ||
                         !finite_array(
                             kinematics.projection_direction) ||
                         !std::isfinite(
-                            kinematics.projected_contact_centroid_speed) ||
+                            kinematics.projected_centroid_speed) ||
                         !std::isfinite(
-                            kinematics.mean_fluid_contact_speed) ||
+                            kinematics.mean_field_speed) ||
                         !std::isfinite(
-                            kinematics.fluid_minus_geometric_contact_speed),
+                            kinematics.field_minus_geometric_speed),
                     InvalidArgumentException,
                     "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                     "contact-line geometric kinematics are incomplete or "
@@ -2479,7 +2350,7 @@ void FunctionalRecords::recordAcceptedFunctionals(
                     projected_displacement +=
                         (wall->mean_contact_position[component] -
                          kinematics
-                             .previous_mean_contact_position[component]) *
+                             .previous_mean_position[component]) *
                         kinematics.projection_direction[component];
                 }
                 require_near(
@@ -2492,18 +2363,18 @@ void FunctionalRecords::recordAcceptedFunctionals(
                         kinematics.previous_stage_time,
                     "contact-line kinematics stage interval");
                 require_near(
-                    kinematics.projected_contact_centroid_speed,
+                    kinematics.projected_centroid_speed,
                     projected_displacement /
                         kinematics.stage_time_interval,
                     "projected contact-centroid speed");
                 require_near(
-                    kinematics.mean_fluid_contact_speed,
+                    kinematics.mean_field_speed,
                     *wall->mean_contact_speed,
                     "contact-line kinematics fluid speed");
                 require_near(
-                    kinematics.fluid_minus_geometric_contact_speed,
-                    kinematics.mean_fluid_contact_speed -
-                        kinematics.projected_contact_centroid_speed,
+                    kinematics.field_minus_geometric_speed,
+                    kinematics.mean_field_speed -
+                        kinematics.projected_centroid_speed,
                     "fluid/geometric contact-speed mismatch");
             }
         }
@@ -2573,10 +2444,9 @@ void FunctionalRecords::recordAcceptedFunctionals(
                           accepted_step,
                           *states[i].contact_stage)
                     : std::vector<
-                          FreeSurfaceAcceptedContactLineKinematics>{};
+                          FE::interfaces::CentroidSecantKinematics>{};
                 FE_THROW_IF(
-                    !sameFreeSurfaceAcceptedContactLineKinematics(
-                        states[i].contact_line_kinematics, expected),
+                    states[i].contact_line_kinematics != expected,
                     InvalidArgumentException,
                     "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
                     "contact-line kinematics do not bind to the latest "
@@ -2730,9 +2600,8 @@ void FunctionalRecords::recordAcceptedFunctionals(
                          !sameFreeSurfaceAcceptedContactStageState(
                              *record.contact_stage,
                              *states[i].contact_stage)) ||
-                        !sameFreeSurfaceAcceptedContactLineKinematics(
-                            record.contact_line_kinematics,
-                            states[i].contact_line_kinematics));
+                        record.contact_line_kinematics !=
+                            states[i].contact_line_kinematics);
             };
             requireIdenticalReplay(
                 declaration_count,

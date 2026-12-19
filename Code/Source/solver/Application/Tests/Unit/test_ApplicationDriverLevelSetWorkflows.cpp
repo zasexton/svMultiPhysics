@@ -9739,7 +9739,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
   svmp::FE::Real projection_norm_squared = 0.0;
   for (std::size_t component = 0u; component < 3u; ++component) {
     EXPECT_DOUBLE_EQ(
-        kinematics.previous_mean_contact_position[component],
+        kinematics.previous_mean_position[component],
         previous_contact_wall.mean_contact_position[component]);
     expected_projected_displacement +=
         (current_contact_wall.mean_contact_position[component] -
@@ -9751,18 +9751,18 @@ TEST(ApplicationDriverLevelSetWorkflows,
   }
   EXPECT_NEAR(std::sqrt(projection_norm_squared), 1.0, 1.0e-13);
   EXPECT_NEAR(
-      kinematics.projected_contact_centroid_speed,
+      kinematics.projected_centroid_speed,
       expected_projected_displacement /
           kinematics.stage_time_interval,
       1.0e-12);
   ASSERT_TRUE(current_contact_wall.mean_contact_speed.has_value());
   EXPECT_DOUBLE_EQ(
-      kinematics.mean_fluid_contact_speed,
+      kinematics.mean_field_speed,
       *current_contact_wall.mean_contact_speed);
   EXPECT_NEAR(
-      kinematics.fluid_minus_geometric_contact_speed,
-      kinematics.mean_fluid_contact_speed -
-          kinematics.projected_contact_centroid_speed,
+      kinematics.field_minus_geometric_speed,
+      kinematics.mean_field_speed -
+          kinematics.projected_centroid_speed,
       1.0e-12);
   ASSERT_NO_THROW(recordAcceptedFunctionals(
       sim,

@@ -904,6 +904,107 @@ SnapshotSampleSummary finalizeSnapshotSamples(
   return summary;
 }
 
+std::vector<CentroidSecantKinematics> deriveCentroidSecantKinematics(
+    const CentroidSecantEndpoint& previous,
+    std::uint64_t current_step,
+    svmp::FE::Real current_stage_time,
+    std::span<const CentroidSample> current)
+{
+  using svmp::FE::Real;
+  std::vector<CentroidSecantKinematics> result;
+  if (current_step <= previous.accepted_step) {
+    return result;
+  }
+  const Real stage_time_interval = current_stage_time - previous.stage_time;
+  if (!std::isfinite(previous.accepted_time) ||
+      !std::isfinite(previous.stage_time) ||
+      !std::isfinite(current_stage_time) ||
+      !std::isfinite(stage_time_interval) ||
+      !(stage_time_interval > Real{0.0}) ||
+      previous.stage_state_revision == 0u ||
+      previous.snapshot_revision_key == 0u) {
+    return result;
+  }
+
+  const Real direction_tolerance =
+      Real{64.0} * std::numeric_limits<Real>::epsilon();
+  result.reserve(current.size());
+  for (const auto& sample : current) {
+    const auto earlier = std::find_if(
+        previous.samples.begin(), previous.samples.end(),
+        [&](const CentroidSample& candidate) { return candidate.marker == sample.marker; });
+    if (earlier == previous.samples.end() ||
+        !(sample.measure > Real{0.0}) ||
+        !(earlier->measure > Real{0.0}) ||
+        !sample.mean_field_speed.has_value() ||
+        !earlier->mean_field_speed.has_value() ||
+        !finitePoint(sample.mean_position) ||
+        !finitePoint(earlier->mean_position) ||
+        !finitePoint(sample.mean_direction) ||
+        !finitePoint(earlier->mean_direction)) {
+      continue;
+    }
+    const Real current_direction_norm = norm(sample.mean_direction);
+    const Real previous_direction_norm = norm(earlier->mean_direction);
+    if (!std::isfinite(current_direction_norm) ||
+        !std::isfinite(previous_direction_norm) ||
+        !(current_direction_norm > direction_tolerance) ||
+        !(previous_direction_norm > direction_tolerance)) {
+      continue;
+    }
+    Real direction_alignment = Real{0.0};
+    for (std::size_t component = 0u; component < 3u; ++component) {
+      direction_alignment +=
+          sample.mean_direction[component] / current_direction_norm *
+          earlier->mean_direction[component] / previous_direction_norm;
+    }
+    if (!std::isfinite(direction_alignment) ||
+        !(direction_alignment > Real{0.0})) {
+      continue;
+    }
+    std::array<Real, 3> projection_direction{};
+    for (std::size_t component = 0u; component < 3u; ++component) {
+      projection_direction[component] =
+          sample.mean_direction[component] / current_direction_norm +
+          earlier->mean_direction[component] / previous_direction_norm;
+    }
+    const Real projection_norm = norm(projection_direction);
+    if (!std::isfinite(projection_norm) ||
+        !(projection_norm > direction_tolerance)) {
+      continue;
+    }
+    Real projected_displacement = Real{0.0};
+    for (std::size_t component = 0u; component < 3u; ++component) {
+      projection_direction[component] /= projection_norm;
+      projected_displacement +=
+          (sample.mean_position[component] - earlier->mean_position[component]) *
+          projection_direction[component];
+    }
+    const Real geometric_speed = projected_displacement / stage_time_interval;
+    const Real field_speed = *sample.mean_field_speed;
+    const Real mismatch = field_speed - geometric_speed;
+    if (!std::isfinite(geometric_speed) || !std::isfinite(field_speed) ||
+        !std::isfinite(mismatch)) {
+      continue;
+    }
+    result.push_back(CentroidSecantKinematics{
+        .boundary_marker = sample.marker,
+        .previous_accepted_step = previous.accepted_step,
+        .previous_accepted_time = previous.accepted_time,
+        .previous_stage_time = previous.stage_time,
+        .previous_stage_state_revision = previous.stage_state_revision,
+        .previous_snapshot_revision_key = previous.snapshot_revision_key,
+        .stage_time_interval = stage_time_interval,
+        .previous_mean_position = earlier->mean_position,
+        .projection_direction = projection_direction,
+        .projected_centroid_speed = geometric_speed,
+        .mean_field_speed = field_speed,
+        .field_minus_geometric_speed = mismatch,
+    });
+  }
+  return result;
+}
+
 } // namespace interfaces
 } // namespace FE
 } // namespace svmp

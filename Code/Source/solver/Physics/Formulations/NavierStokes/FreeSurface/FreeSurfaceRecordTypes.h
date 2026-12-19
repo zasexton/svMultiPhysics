@@ -21,6 +21,7 @@
 
 #include "FE/Core/Types.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
+#include "FE/Interfaces/SnapshotFieldEvaluator.h"
 #include "FE/Systems/AcceptedStageRecords.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 
@@ -116,32 +117,6 @@ struct FreeSurfaceAcceptedContactStageState
     std::vector<std::pair<std::string, FE::Real>> declared_functional_masses{};
 };
 
-/**
- * Accepted-stage contact-centroid kinematics derived from two consecutive
- * history records.
- *
- * This is a secant velocity of the measure-weighted contact-position
- * centroid projected onto a common oriented footprint direction.  It is not
- * a pointwise contact-line velocity.  The previous accepted record and stage
- * revisions make the comparison with the instantaneous fluid-trace speed
- * reproducible.
- */
-struct FreeSurfaceAcceptedContactLineKinematics {
-    int boundary_marker{-1};
-    std::uint64_t previous_accepted_step{0};
-    FE::Real previous_accepted_time{0.0};
-    FE::Real previous_stage_time{0.0};
-    std::uint64_t previous_stage_state_revision{0};
-    std::uint64_t previous_snapshot_revision_key{0};
-    FE::Real stage_time_interval{0.0};
-    std::array<FE::Real, 3> previous_mean_contact_position{
-        {0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> projection_direction{{0.0, 0.0, 0.0}};
-    FE::Real projected_contact_centroid_speed{0.0};
-    FE::Real mean_fluid_contact_speed{0.0};
-    FE::Real fluid_minus_geometric_contact_speed{0.0};
-};
-
 struct AcceptedFreeSurfaceDiscreteFunctionalState {
     int interface_marker{-1};
     FE::interfaces::LevelSetGeometryRevision geometry_revision{};
@@ -167,7 +142,12 @@ struct AcceptedFreeSurfaceDiscreteFunctionalState {
         FreeSurfaceBackwardEulerKineticWorkState>
         backward_euler_kinetic_work{};
     std::optional<FreeSurfaceAcceptedContactStageState> contact_stage{};
-    std::vector<FreeSurfaceAcceptedContactLineKinematics>
+    // Accepted-stage contact-centroid kinematics from two consecutive
+    // history records (deriveAcceptedContactLineKinematics): the secant
+    // speed of each wall's measure-weighted contact-position centroid,
+    // projected on a common oriented footprint direction, not a pointwise
+    // contact-line velocity.
+    std::vector<FE::interfaces::CentroidSecantKinematics>
         contact_line_kinematics{};
 };
 
@@ -199,7 +179,8 @@ struct FreeSurfaceDiscreteFunctionalHistoryRecord {
         FreeSurfaceBackwardEulerKineticWorkState>
         backward_euler_kinetic_work{};
     std::optional<FreeSurfaceAcceptedContactStageState> contact_stage{};
-    std::vector<FreeSurfaceAcceptedContactLineKinematics>
+    // As in AcceptedFreeSurfaceDiscreteFunctionalState.
+    std::vector<FE::interfaces::CentroidSecantKinematics>
         contact_line_kinematics{};
 };
 

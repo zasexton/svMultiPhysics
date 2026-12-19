@@ -8835,3 +8835,124 @@ TEST(SnapshotSampling, FinalisesMeansWithTheReciprocalMeasureAndEveryCensusOutco
         EXPECT_EQ(entry.census, SignCensus::Absent);
     }
 }
+
+TEST(CentroidSecantKinematics, ProjectsTheCentroidDisplacementOnTheMeanDirectionIn2DAnd3D)
+{
+    // Values of the function this replaces (the contact-centroid kinematics
+    // of the accepted functional records), pinned before its deletion.
+    const std::vector<interfaces::CentroidSample> previous_2d{
+        {.marker = 5, .measure = 0.5, .mean_position = {{0.25, 0.0, 0.0}},
+         .mean_direction = {{0.8, 0.1, 0.0}}, .mean_field_speed = 0.3}};
+    const std::vector<interfaces::CentroidSample> current_2d{
+        {.marker = 5, .measure = 0.75, .mean_position = {{0.3125, 0.01, 0.0}},
+         .mean_direction = {{0.9, -0.05, 0.0}}, .mean_field_speed = 0.35}};
+    const interfaces::CentroidSecantEndpoint endpoint_2d{
+        .accepted_step = 3, .accepted_time = 0.1, .stage_time = 0.095,
+        .stage_state_revision = 11, .snapshot_revision_key = 13, .samples = previous_2d};
+    const auto planar = interfaces::deriveCentroidSecantKinematics(endpoint_2d, 4, 0.145, current_2d);
+    ASSERT_EQ(planar.size(), 1u);
+    EXPECT_EQ(planar.front(),
+              (interfaces::CentroidSecantKinematics{
+                  .boundary_marker = 5, .previous_accepted_step = 3, .previous_accepted_time = 0.1,
+                  .previous_stage_time = 0.095, .previous_stage_state_revision = 11,
+                  .previous_snapshot_revision_key = 13, .stage_time_interval = 0.04999999999999999,
+                  .previous_mean_position = {{0.25, 0.0, 0.0}},
+                  .projection_direction = {{0.9994074065222307, 0.0344214437307393, 0.0}},
+                  .projected_centroid_speed = 1.2561435468989366, .mean_field_speed = 0.35,
+                  .field_minus_geometric_speed = -0.9061435468989366}));
+
+    const std::vector<interfaces::CentroidSample> previous_3d{
+        {.marker = 7, .measure = 2.0, .mean_position = {{0.1, 0.2, 0.3}},
+         .mean_direction = {{0.0, 0.6, 0.8}}, .mean_field_speed = -0.2},
+        {.marker = 8, .measure = 1.0, .mean_position = {}, .mean_direction = {{1.0, 0.0, 0.0}},
+         .mean_field_speed = 0.1},
+        {.marker = 9, .measure = 1.0, .mean_position = {}, .mean_direction = {{1.0, 0.0, 0.0}},
+         .mean_field_speed = 0.1}};
+    // Marker 9 has no current speed, marker 8 no current measure and marker
+    // 10 no earlier sample: only marker 7 has kinematics.
+    const std::vector<interfaces::CentroidSample> current_3d{
+        {.marker = 9, .measure = 1.0, .mean_position = {}, .mean_direction = {{1.0, 0.0, 0.0}},
+         .mean_field_speed = std::nullopt},
+        {.marker = 8, .measure = 0.0, .mean_position = {}, .mean_direction = {{1.0, 0.0, 0.0}},
+         .mean_field_speed = 0.2},
+        {.marker = 7, .measure = 1.5, .mean_position = {{0.1, 0.18, 0.27}},
+         .mean_direction = {{0.1, 0.5, 0.9}}, .mean_field_speed = -0.25},
+        {.marker = 10, .measure = 1.0, .mean_position = {}, .mean_direction = {{1.0, 0.0, 0.0}},
+         .mean_field_speed = 0.3}};
+    const interfaces::CentroidSecantEndpoint endpoint_3d{
+        .accepted_step = 6, .accepted_time = 1.5, .stage_time = 1.25,
+        .stage_state_revision = 21, .snapshot_revision_key = 23, .samples = previous_3d};
+    const auto spatial = interfaces::deriveCentroidSecantKinematics(endpoint_3d, 9, 1.3, current_3d);
+    ASSERT_EQ(spatial.size(), 1u);
+    EXPECT_EQ(spatial.front(),
+              (interfaces::CentroidSecantKinematics{
+                  .boundary_marker = 7, .previous_accepted_step = 6, .previous_accepted_time = 1.5,
+                  .previous_stage_time = 1.25, .previous_stage_state_revision = 21,
+                  .previous_snapshot_revision_key = 23, .stage_time_interval = 0.050000000000000044,
+                  .previous_mean_position = {{0.1, 0.2, 0.3}},
+                  .projection_direction = {{0.04850602702420418, 0.5435802821290523,
+                                            0.8379544392285461}},
+                  .projected_centroid_speed = -0.7202047763887476, .mean_field_speed = -0.25,
+                  .field_minus_geometric_speed = 0.4702047763887476}));
+}
+
+TEST(CentroidSecantKinematics, ReturnsNothingForAnInvalidEndpointAndSkipsInvalidSamples)
+{
+    const std::vector<interfaces::CentroidSample> previous{
+        {.marker = 5, .measure = 0.5, .mean_position = {{0.25, 0.0, 0.0}},
+         .mean_direction = {{0.8, 0.1, 0.0}}, .mean_field_speed = 0.3}};
+    const std::vector<interfaces::CentroidSample> current{
+        {.marker = 5, .measure = 0.75, .mean_position = {{0.3125, 0.01, 0.0}},
+         .mean_direction = {{0.9, -0.05, 0.0}}, .mean_field_speed = 0.35}};
+    const interfaces::CentroidSecantEndpoint valid{
+        .accepted_step = 3, .accepted_time = 0.1, .stage_time = 0.095,
+        .stage_state_revision = 11, .snapshot_revision_key = 13, .samples = previous};
+    ASSERT_EQ(interfaces::deriveCentroidSecantKinematics(valid, 4, 0.145, current).size(), 1u);
+    const FE::Real nan = std::numeric_limits<FE::Real>::quiet_NaN();
+    const FE::Real inf = std::numeric_limits<FE::Real>::infinity();
+    // The endpoint conditions: a later step, finite times, a positive
+    // interval, a stage revision and a snapshot key.
+    EXPECT_TRUE(interfaces::deriveCentroidSecantKinematics(valid, 3, 0.145, current).empty());
+    EXPECT_TRUE(interfaces::deriveCentroidSecantKinematics(valid, 4, 0.095, current).empty());
+    EXPECT_TRUE(interfaces::deriveCentroidSecantKinematics(valid, 4, 0.09, current).empty());
+    EXPECT_TRUE(interfaces::deriveCentroidSecantKinematics(valid, 4, nan, current).empty());
+    EXPECT_TRUE(interfaces::deriveCentroidSecantKinematics(valid, 4, inf, current).empty());
+    for (int variant = 0; variant < 4; ++variant) {
+        auto endpoint = valid;
+        if (variant == 0) endpoint.accepted_time = nan;
+        if (variant == 1) endpoint.stage_time = -inf;
+        if (variant == 2) endpoint.stage_state_revision = 0u;
+        if (variant == 3) endpoint.snapshot_revision_key = 0u;
+        EXPECT_TRUE(interfaces::deriveCentroidSecantKinematics(endpoint, 4, 0.145, current).empty())
+            << "endpoint variant " << variant;
+    }
+    // The sample conditions, each on the current and on the earlier sample.
+    const auto skipped = [&](const auto& change_current, const auto& change_previous) {
+        auto changed_current = current;
+        auto changed_previous = previous;
+        change_current(changed_current.front());
+        change_previous(changed_previous.front());
+        auto endpoint = valid;
+        endpoint.samples = changed_previous;
+        return interfaces::deriveCentroidSecantKinematics(endpoint, 4, 0.145, changed_current).empty();
+    };
+    const auto keep = [](interfaces::CentroidSample&) {};
+    const std::vector<std::function<void(interfaces::CentroidSample&)>> changes{
+        [](auto& sample) { sample.marker = 6; },
+        [](auto& sample) { sample.measure = 0.0; },
+        [&](auto& sample) { sample.measure = nan; },
+        [](auto& sample) { sample.mean_field_speed.reset(); },
+        [&](auto& sample) { sample.mean_position[1] = inf; },
+        [&](auto& sample) { sample.mean_direction[2] = nan; },
+        [](auto& sample) { sample.mean_direction = {{1.0e-15, 0.0, 0.0}}; },
+        [](auto& sample) { sample.mean_direction = {{-0.8, -0.1, 0.0}}; }};
+    for (std::size_t k = 0u; k < changes.size(); ++k) {
+        EXPECT_TRUE(skipped(changes[k], keep)) << "current change " << k;
+        EXPECT_TRUE(skipped(keep, changes[k])) << "earlier change " << k;
+    }
+    // A non-finite current speed gives non-finite speeds and is skipped.
+    EXPECT_TRUE(skipped([&](auto& sample) { sample.mean_field_speed = inf; }, keep));
+    // Opposite unit directions whose sum is not above 64 eps: skipped by
+    // the alignment test before the projection test.
+    EXPECT_TRUE(skipped([](auto& sample) { sample.mean_direction = {{-0.8, -0.1, 0.0}}; }, keep));
+}
