@@ -2733,7 +2733,7 @@ const char* levelSetP1PhaseSplitSchemeName(
         case LevelSetP1PhaseSplitScheme::
             BackwardEulerExplicitIndicatorEndpointVelocity:
             return "backward_euler_explicit_indicator_endpoint_velocity";
-        case LevelSetP1PhaseSplitScheme::GeneralizedAlphaUnsupported:
+        case LevelSetP1PhaseSplitScheme::StageParametersUnsupported:
             return "generalized_alpha_unsupported";
     }
     return "unknown";

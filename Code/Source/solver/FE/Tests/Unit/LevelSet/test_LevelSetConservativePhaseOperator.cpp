@@ -726,7 +726,7 @@ TEST(LevelSetConservativePhaseOperator,
     expect_invalid(
         [](auto& provenance) {
             provenance.scheme = level_set::LevelSetP1PhaseSplitScheme::
-                GeneralizedAlphaUnsupported;
+                StageParametersUnsupported;
         },
         "only the Backward-Euler");
     expect_invalid(

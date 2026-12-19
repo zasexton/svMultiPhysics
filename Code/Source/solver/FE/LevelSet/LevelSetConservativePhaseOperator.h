@@ -223,13 +223,13 @@ struct LevelSetP1PhaseTransportStageResult {
  * @brief Supported identifier for an explicit-indicator split stage.
  *
  * The Backward-Euler entry advances q^n explicitly over dt while sampling the
- * converged operator velocity u^{n+1}. It does not describe an implicit solve
- * for q^{n+1}. Generalized-alpha is named for fail-closed diagnostics only and
- * is not supported by this contract.
+ * converged operator advection field u^{n+1}. It does not describe an implicit
+ * solve for q^{n+1}. The entry of a stage with integrator parameters is named
+ * for fail-closed diagnostics only and is not supported by this contract.
  */
 enum class LevelSetP1PhaseSplitScheme : std::uint8_t {
     BackwardEulerExplicitIndicatorEndpointVelocity = 1u,
-    GeneralizedAlphaUnsupported = 2u,
+    StageParametersUnsupported = 2u,
 };
 
 [[nodiscard]] const char* levelSetP1PhaseSplitSchemeName(
