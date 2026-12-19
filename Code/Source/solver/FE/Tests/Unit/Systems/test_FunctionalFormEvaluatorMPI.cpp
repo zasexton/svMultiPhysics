@@ -26,7 +26,9 @@
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/FunctionalForms.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
+#include "Systems/SystemState.h"
 #include "Tests/Unit/Systems/FunctionalFormEvaluatorFixtures.h"
 
 #include <algorithm>
@@ -41,7 +43,9 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -699,6 +703,101 @@ TEST(FunctionalFormEvaluatorMPI, ExactBoundaryFaceSumIsTheSameAtEveryRankCount)
     MPI_Allreduce(MPI_IN_PLACE, &low, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
     MPI_Allreduce(MPI_IN_PLACE, &high, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
     EXPECT_EQ(low, high);
+}
+
+namespace {
+
+/// A level whose other clock words differ from its state time and from the
+/// step the tests pass.
+[[nodiscard]] systems::OperatorStageMeasurementMetadata issuedLevel()
+{
+    systems::OperatorStageMeasurementMetadata level;
+    level.step_start_time = Real{1.25};
+    level.state_time = Real{1.75};
+    level.rate_time = Real{2.5};
+    level.step_end_time = Real{3.0};
+    level.dt = Real{1.75};
+    return level;
+}
+
+} // namespace
+
+TEST(FunctionalFormEvaluatorMPI, AtAnIssuedLevelTheValuesAreTheSameAtEveryRankCount)
+{
+    auto distributed = stripSystem(MPI_COMM_WORLD);
+    auto one_rank = stripSystem(MPI_COMM_SELF);
+    const auto level = issuedLevel();
+    constexpr Real step_length = Real{0.375};
+    const auto forms_of = [](const StripSystem& strip) {
+        const auto u = FormExpr::discreteField(strip.u, *strip.system->fieldRecord(strip.u).space, "u");
+        const auto x = FormExpr::coordinate().component(0);
+        return std::vector<FormExpr>{(FormExpr::time() * u).dx(),
+                                     (FormExpr::timeStep() * u * u).ds(fixture::kWallMarker),
+                                     (u * x - FormExpr::time() * FormExpr::timeStep()).dx()};
+    };
+    const auto distributed_forms = forms_of(distributed);
+    const auto one_rank_forms = forms_of(one_rank);
+    const auto values = systems::evaluateFunctionalFormsAtLevel(
+        *distributed.system, distributed_forms, distributed.u_values, level, step_length,
+        systems::CollectiveCommunicator(MPI_COMM_WORLD), "unused");
+    const auto reference = systems::evaluateFunctionalFormsAtLevel(
+        *one_rank.system, one_rank_forms, one_rank.u_values, level, step_length, systems::CollectiveCommunicator{},
+        "unused");
+    systems::SystemStateView view;
+    view.u = one_rank.u_values;
+    view.time = level.state_time;
+    view.dt = step_length;
+    const auto direct =
+        systems::evaluateFunctionalForms(*one_rank.system, one_rank_forms, view, systems::CollectiveCommunicator{});
+    ASSERT_EQ(values.size(), one_rank_forms.size());
+    ASSERT_EQ(reference.size(), one_rank_forms.size());
+    ASSERT_EQ(direct.size(), one_rank_forms.size());
+    for (std::size_t i = 0; i < one_rank_forms.size(); ++i) {
+        SCOPED_TRACE("form " + std::to_string(i));
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(values[i].value), std::bit_cast<std::uint64_t>(reference[i].value));
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(values[i].absolute_mass),
+                  std::bit_cast<std::uint64_t>(reference[i].absolute_mass));
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(reference[i].value), std::bit_cast<std::uint64_t>(direct[i].value));
+        EXPECT_GT(std::abs(values[i].value), Real{0.0});
+        double low = values[i].value;
+        double high = values[i].value;
+        MPI_Allreduce(MPI_IN_PLACE, &low, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &high, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        EXPECT_EQ(low, high);
+    }
+}
+
+TEST(FunctionalFormEvaluatorMPI, AFormCountThatDiffersAcrossRanksThrowsTheCallersTextOnEveryRank)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    if (size < 2) {
+        GTEST_SKIP() << "needs two ranks";
+    }
+    auto distributed = stripSystem(MPI_COMM_WORLD);
+    const auto u = FormExpr::discreteField(distributed.u, *distributed.system->fieldRecord(distributed.u).space, "u");
+    // Rank 0 states two forms, every other rank one; the empty list on the
+    // last rank checks that a count of zero is agreed too.
+    std::vector<FormExpr> forms;
+    if (rank == 0) {
+        forms = {u.dx(), (u * u).dx()};
+    } else if (rank + 1 < size) {
+        forms = {u.dx()};
+    }
+    constexpr std::string_view text = "The forms of this level differ across the communicator.";
+    int thrown_here = 0;
+    try {
+        (void)systems::evaluateFunctionalFormsAtLevel(*distributed.system, forms, distributed.u_values, issuedLevel(),
+                                                      Real{0.5}, systems::CollectiveCommunicator(MPI_COMM_WORLD),
+                                                      text);
+    } catch (const std::runtime_error& error) {
+        thrown_here = std::string_view(error.what()) == text ? 1 : 0;
+    }
+    int everywhere = 0;
+    MPI_Allreduce(&thrown_here, &everywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    EXPECT_EQ(everywhere, 1);
 }
 
 TEST(ScalarHistoryMPI, TheFileIsTheSameAtEveryRankCount)

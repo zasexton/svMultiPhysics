@@ -48,6 +48,7 @@
 #include "Forms/FormExpr.h"
 
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace svmp {
@@ -61,6 +62,7 @@ namespace systems {
 
 class CollectiveCommunicator;
 class FESystem;
+struct OperatorStageMeasurementMetadata;
 struct SystemStateView;
 
 /// The value of one measured 0-form.
@@ -129,6 +131,28 @@ struct FunctionalFormValue {
     const SystemStateView& state,
     const CollectiveCommunicator& comm,
     const assembly::CutIntegrationContext* cut_context = nullptr);
+
+/**
+ * @brief evaluateFunctionalForms at a time level the integrator issued.
+ *
+ * The clock is the state time of @p level and the length @p step_length of
+ * the step it belongs to (the caller states the step: a level issued without
+ * an attempt has no step of its own); the state is @p state, and no other
+ * member of the view is set.  First every rank agrees on the number of forms:
+ * a count that differs across @p comm throws std::runtime_error(@p count_text)
+ * on every rank, before any evaluation (requireWordConsensus).  With no form
+ * on any rank nothing is evaluated and the result is empty.  Otherwise the
+ * values of evaluateFunctionalForms, in the order of @p forms, with the
+ * system's published cut integration context.  Collective over @p comm.
+ */
+[[nodiscard]] std::vector<FunctionalFormValue> evaluateFunctionalFormsAtLevel(
+    const FESystem& system,
+    std::span<const forms::FormExpr> forms,
+    std::span<const Real> state,
+    const OperatorStageMeasurementMetadata& level,
+    Real step_length,
+    const CollectiveCommunicator& comm,
+    std::string_view count_text);
 
 } // namespace systems
 } // namespace FE

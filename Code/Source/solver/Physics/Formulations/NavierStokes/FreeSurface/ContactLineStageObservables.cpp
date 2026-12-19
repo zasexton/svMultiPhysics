@@ -19,7 +19,6 @@
 #include "FE/Systems/FunctionalFormEvaluator.h"
 #include "FE/Systems/FunctionalForms.h"
 #include "FE/Systems/SnapshotFieldAccess.h"
-#include "FE/Systems/SystemState.h"
 #include "FE/TimeStepping/StepIntegration.h"
 
 #include <algorithm>
@@ -77,28 +76,19 @@ void applyDeclaredStageWallSlipDissipation(
   const auto declared = FE::systems::declaredWallFunctionalForms(
       system, prefix, snapshot, walls, declaration.parameters.active_side,
       std::span<const std::string_view>(&kWallSlip, 1u));
-  const auto [minimum_count, maximum_count] = collectiveMinMaxUint64(
-      static_cast<std::uint64_t>(declared.size()), comm);
-  if (minimum_count != maximum_count) {
-    throw std::runtime_error(
-        "[svMultiPhysics::Application] The declared contact-stage wall functionals of interface " +
-        std::to_string(declaration.interface_marker) +
-        " differ across the FE communicator.");
-  }
-  if (declared.empty()) {
-    return;
-  }
   std::vector<svmp::FE::forms::FormExpr> forms;
   forms.reserve(declared.size());
   for (const auto& entry : declared) {
     forms.push_back(entry.form);
   }
-  svmp::FE::systems::SystemStateView view;
-  view.u = stage_solution;
-  view.time = stage.stage_level.state_time;
-  view.dt = step_length;
-  const auto values =
-      svmp::FE::systems::evaluateFunctionalForms(system, forms, view, comm);
+  const auto values = svmp::FE::systems::evaluateFunctionalFormsAtLevel(
+      system, forms, stage_solution, stage.stage_level, step_length, comm,
+      "[svMultiPhysics::Application] The declared contact-stage wall functionals of interface " +
+          std::to_string(declaration.interface_marker) +
+          " differ across the FE communicator.");
+  if (declared.empty()) {
+    return;
+  }
   for (std::size_t k = 0; k < declared.size(); ++k) {
     for (auto& wall : state.walls) {
       if (wall.boundary_marker == declared[k].wall) {

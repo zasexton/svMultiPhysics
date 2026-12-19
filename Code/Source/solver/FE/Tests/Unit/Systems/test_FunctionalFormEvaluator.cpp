@@ -17,15 +17,21 @@
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/FunctionalForms.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
 #include "Tests/Unit/Systems/FunctionalFormEvaluatorFixtures.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -82,6 +88,57 @@ struct PlanarCut {
 [[nodiscard]] forms::ContactLineDomain contactLine()
 {
     return forms::ContactLineDomain(fixture::kContactMarker, fixture::kWallMarker);
+}
+
+/// Sets up @p sys on one rank over the cells of @p mesh, whose vertices are
+/// 0, ..., @p vertex_count - 1, and fills @p values with @p field
+/// interpolated from @p f at the vertices.
+void setUpOnOneRank(systems::FESystem& sys,
+                    const svmp::FE::assembly::IMeshAccess& mesh,
+                    GlobalIndex vertex_count,
+                    svmp::FE::FieldId field,
+                    const fixture::PlaneFunction& f,
+                    std::vector<Real>& values)
+{
+    svmp::FE::dofs::MeshTopologyInfo topology;
+    topology.n_cells = mesh.numCells();
+    topology.n_vertices = vertex_count;
+    topology.dim = mesh.dimension();
+    using Offset = decltype(topology.cell2vertex_offsets)::value_type;
+    using Vertex = decltype(topology.cell2vertex_data)::value_type;
+    using Gid = decltype(topology.vertex_gids)::value_type;
+    for (GlobalIndex cell = 0; cell < mesh.numCells(); ++cell) {
+        std::vector<GlobalIndex> nodes;
+        mesh.getCellNodes(cell, nodes);
+        topology.cell2vertex_offsets.push_back(static_cast<Offset>(topology.cell2vertex_data.size()));
+        for (const auto node : nodes) {
+            topology.cell2vertex_data.push_back(static_cast<Vertex>(node));
+        }
+        topology.cell_gids.push_back(static_cast<Gid>(mesh.getCellGlobalId(cell)));
+        topology.cell_owner_ranks.push_back(0);
+    }
+    topology.cell2vertex_offsets.push_back(static_cast<Offset>(topology.cell2vertex_data.size()));
+    for (GlobalIndex vertex = 0; vertex < vertex_count; ++vertex) {
+        topology.vertex_gids.push_back(static_cast<Gid>(vertex));
+    }
+    systems::SetupInputs inputs;
+    inputs.topology_override = topology;
+    sys.setup({}, inputs);
+
+    values.assign(static_cast<std::size_t>(sys.dofHandler().getNumDofs()), Real{0.0});
+    const auto* vertex_dofs = sys.fieldDofHandler(field).getEntityDofMap();
+    ASSERT_NE(vertex_dofs, nullptr);
+    for (GlobalIndex vertex = 0; vertex < vertex_count; ++vertex) {
+        const auto p = mesh.getNodeCoordinates(vertex);
+        for (const auto dof : vertex_dofs->getVertexDofs(vertex)) {
+            values[static_cast<std::size_t>(sys.fieldDofOffset(field) + dof)] = f(p[0], p[1]);
+        }
+    }
+}
+
+[[nodiscard]] Real planeU(Real x, Real y)
+{
+    return Real{1.0} + Real{2.0} * x + Real{3.0} * y;
 }
 
 void expectRejected(PlanarCut& cut,
@@ -266,42 +323,9 @@ TEST(FunctionalFormEvaluator, EvaluatesTheDeclaredFunctionalsOfASystemInOrder)
     rejects({.prefix = "t.", .quantity = "none", .owner = "t"}, "no integrand");
     ASSERT_EQ(systems::wallFunctionalForms(sys).size(), 2u);
 
-    svmp::FE::dofs::MeshTopologyInfo topology;
-    topology.n_cells = kCellCount;
-    topology.n_vertices = mesh->numVertices();
-    topology.dim = 2;
-    using Offset = decltype(topology.cell2vertex_offsets)::value_type;
-    using Vertex = decltype(topology.cell2vertex_data)::value_type;
-    using Gid = decltype(topology.vertex_gids)::value_type;
-    for (GlobalIndex cell = 0; cell < kCellCount; ++cell) {
-        std::vector<GlobalIndex> nodes;
-        mesh->getCellNodes(cell, nodes);
-        topology.cell2vertex_offsets.push_back(static_cast<Offset>(topology.cell2vertex_data.size()));
-        for (const auto node : nodes) {
-            topology.cell2vertex_data.push_back(static_cast<Vertex>(node));
-        }
-        topology.cell_gids.push_back(static_cast<Gid>(mesh->getCellGlobalId(cell)));
-        topology.cell_owner_ranks.push_back(0);
-    }
-    topology.cell2vertex_offsets.push_back(static_cast<Offset>(topology.cell2vertex_data.size()));
-    for (GlobalIndex vertex = 0; vertex < mesh->numVertices(); ++vertex) {
-        topology.vertex_gids.push_back(static_cast<Gid>(vertex));
-    }
-    systems::SetupInputs inputs;
-    inputs.topology_override = topology;
-    sys.setup({}, inputs);
-
     // u = 1 + 2x + 3y at the vertex DOFs.
-    std::vector<Real> u_values(static_cast<std::size_t>(sys.dofHandler().getNumDofs()), Real{0.0});
-    const auto* vertex_dofs = sys.fieldDofHandler(u_field).getEntityDofMap();
-    ASSERT_NE(vertex_dofs, nullptr);
-    for (GlobalIndex vertex = 0; vertex < mesh->numVertices(); ++vertex) {
-        const auto p = mesh->getNodeCoordinates(vertex);
-        for (const auto dof : vertex_dofs->getVertexDofs(vertex)) {
-            u_values[static_cast<std::size_t>(sys.fieldDofOffset(u_field) + dof)] =
-                Real{1.0} + Real{2.0} * p[0] + Real{3.0} * p[1];
-        }
-    }
+    std::vector<Real> u_values;
+    ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, mesh->numVertices(), u_field, planeU, u_values));
     sys.setCutIntegrationContext(
         fixture::quadStripCutContext(*mesh, [](Real x, Real) { return x - kInterfaceX; }));
 
@@ -392,6 +416,115 @@ TEST(FunctionalFormEvaluator, LooksUpADeclaredFunctionalByPrefixAndName)
         {"", ""},        {"t.", "Energy"},  {"tt.", "energy_rate"}, {"t.", per_marker}};
     for (const auto& [prefix, name] : misses) {
         EXPECT_FALSE(systems::functionalForm(sys, prefix, name).has_value()) << prefix << name;
+    }
+}
+
+TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuadSnapshots)
+{
+    // A level whose other clock words differ from its state time and from the
+    // caller's step: only the state time and the step reach the forms.
+    systems::OperatorStageMeasurementMetadata level;
+    level.step_start_time = Real{1.5};
+    level.state_time = Real{2.0};
+    level.rate_time = Real{5.0};
+    level.step_end_time = Real{7.0};
+    level.dt = Real{3.0};
+    constexpr Real step_length = Real{0.5};
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+
+    const auto check = [&](const std::shared_ptr<const svmp::FE::assembly::IMeshAccess>& mesh,
+                           GlobalIndex vertex_count,
+                           svmp::FE::ElementType type,
+                           const std::shared_ptr<const svmp::FE::interfaces::LevelSetGeometrySnapshot>& snapshot,
+                           int boundary_marker,
+                           Real expected_point_u,
+                           Real expected_subset_measure) {
+        auto space = std::make_shared<svmp::FE::spaces::H1Space>(type, 1);
+        systems::FESystem sys(mesh);
+        const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+        const auto u = FormExpr::discreteField(u_field, *space, "u");
+        using Measure = systems::WallMeasure;
+        const auto declare = [&](const char* quantity, Measure measure, FormExpr integrand) {
+            systems::declareWallFunctionalForm(sys, {.prefix = "t.",
+                                                     .quantity = quantity,
+                                                     .kind = systems::FunctionalKind::Integral,
+                                                     .measure = measure,
+                                                     .integrand = std::move(integrand),
+                                                     .owner = "t"});
+        };
+        declare("clock", Measure::ContactLines, FormExpr::time());
+        declare("points", Measure::ContactLines, one());
+        declare("u", Measure::ContactLines, u);
+        declare("step", Measure::ActiveBoundarySubset, FormExpr::timeStep());
+        declare("subset", Measure::ActiveBoundarySubset, one());
+        std::vector<Real> u_values;
+        ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, vertex_count, u_field, planeU, u_values));
+        auto context = std::make_shared<svmp::FE::assembly::CutIntegrationContext>();
+        context->addLevelSetGeometrySnapshot(snapshot);
+        sys.setCutIntegrationContext(context);
+
+        const std::vector<int> markers{boundary_marker};
+        const std::vector<std::string_view> quantities{"clock", "points", "u", "step", "subset"};
+        const auto declared =
+            systems::declaredWallFunctionalForms(sys, "t.", *snapshot, markers, negative, quantities);
+        ASSERT_EQ(declared.size(), quantities.size());
+        std::vector<FormExpr> forms;
+        for (const auto& entry : declared) {
+            forms.push_back(entry.form);
+        }
+
+        const systems::CollectiveCommunicator comm{};
+        const auto values =
+            systems::evaluateFunctionalFormsAtLevel(sys, forms, u_values, level, step_length, comm, "unused");
+        ASSERT_EQ(values.size(), forms.size());
+        // The view of the state at the state time and the step, bit for bit.
+        systems::SystemStateView view;
+        view.u = u_values;
+        view.time = level.state_time;
+        view.dt = step_length;
+        const auto direct = systems::evaluateFunctionalForms(sys, forms, view, comm);
+        ASSERT_EQ(direct.size(), forms.size());
+        for (std::size_t i = 0; i < forms.size(); ++i) {
+            SCOPED_TRACE(quantities[i]);
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(values[i].value), std::bit_cast<std::uint64_t>(direct[i].value));
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(values[i].absolute_mass),
+                      std::bit_cast<std::uint64_t>(direct[i].absolute_mass));
+        }
+        // The clock is the state time and the step (powers of two scale the
+        // exact sums exactly).
+        EXPECT_EQ(values[0].value, level.state_time * values[1].value);
+        EXPECT_EQ(values[3].value, step_length * values[4].value);
+        EXPECT_NEAR(values[1].value, Real{1.0}, Real{1.0e-12});
+        EXPECT_NEAR(values[2].value, expected_point_u, Real{1.0e-12});
+        EXPECT_NEAR(values[4].value, expected_subset_measure, Real{1.0e-12});
+        // No form on any rank: nothing is evaluated.
+        EXPECT_TRUE(
+            systems::evaluateFunctionalFormsAtLevel(sys, {}, u_values, level, step_length, comm, "unused").empty());
+    };
+
+    {
+        SCOPED_TRACE("Quad4");
+        // The vertical line x = kInterfaceX meets the boundary y = 0 at one
+        // point; its negative part is [0, kInterfaceX].
+        auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+        const auto snapshot =
+            fixture::buildQuadStripSnapshot(*mesh, [](Real x, Real) { return x - kInterfaceX; }, {});
+        check(mesh, mesh->numVertices(), svmp::FE::ElementType::Quad4, snapshot, fixture::kWallMarker,
+              planeU(kInterfaceX, Real{0.0}), kInterfaceX);
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        namespace quad_cut = svmp::FE::testing::quad_cut;
+        constexpr int boundary_marker = 17;
+        auto mesh = std::make_shared<quad_cut::SingleQuadBoundaryMesh>(
+            boundary_marker, 0, 1, 0, true, svmp::FE::ElementType::Triangle3,
+            std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+            /*expose_opposite_face=*/true);
+        // phi = y - 1/2 meets the boundary x = 0 at (0, 1/2); the negative part
+        // of the boundary is y = 0 and x = 0 below that point.
+        const auto snapshot = quad_cut::triangleCutSnapshot(*mesh, 151, boundary_marker, {{-0.5, -0.5, 0.5}});
+        check(mesh, 3, svmp::FE::ElementType::Triangle3, snapshot, boundary_marker, planeU(Real{0.0}, Real{0.5}),
+              Real{1.5});
     }
 }
 

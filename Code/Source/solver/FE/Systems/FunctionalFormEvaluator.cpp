@@ -22,6 +22,7 @@
 #include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
 #include "Systems/FunctionalForms.h"
+#include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemState.h"
 #include "Systems/SystemsExceptions.h"
@@ -700,6 +701,27 @@ std::vector<FunctionalFormValue> evaluateDeclaredFunctionalForms(
         forms.push_back(declaration.form);
     }
     return evaluateFunctionalForms(system, forms, state, comm, cut_context);
+}
+
+std::vector<FunctionalFormValue> evaluateFunctionalFormsAtLevel(
+    const FESystem& system,
+    std::span<const forms::FormExpr> forms,
+    std::span<const Real> state,
+    const OperatorStageMeasurementMetadata& level,
+    Real step_length,
+    const CollectiveCommunicator& comm,
+    std::string_view count_text)
+{
+    const auto count = static_cast<std::uint64_t>(forms.size());
+    requireWordConsensus(std::span<const std::uint64_t>(&count, 1u), comm, count_text);
+    if (forms.empty()) {
+        return {};
+    }
+    SystemStateView view;
+    view.u = state;
+    view.time = level.state_time;
+    view.dt = step_length;
+    return evaluateFunctionalForms(system, forms, view, comm);
 }
 
 } // namespace systems
