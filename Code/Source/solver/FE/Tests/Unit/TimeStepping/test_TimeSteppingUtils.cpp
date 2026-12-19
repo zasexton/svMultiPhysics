@@ -828,6 +828,59 @@ TEST(TimeLevel, MembershipChecksTheAttemptInterval)
     EXPECT_FALSE(ts::timeLevelBelongsToAttempt(non_finite, history, 1));
 }
 
+// An endpoint-work level: of the levels the integrators issue, only the
+// endpoint level of the one that certifies endpoint work is one, and no
+// parameter level is.  Each term refuses on its own; the start time, the rate
+// time and the fractions are not read; the state time equals the step's end
+// under ==, so +0 and -0 agree.
+TEST(TimeLevel, EndpointWorkLevelIsTheEligibleEndpointOfAFinitePositiveStep)
+{
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto level = ts_test::issuedEndpointLevel(scheme);
+        EXPECT_EQ(ts::timeLevelCertifiesEndpointWork(level), scheme == ts::SchemeKind::BackwardEuler)
+            << static_cast<int>(scheme);
+    }
+    for (const double rho_inf : {1.0, 0.5, 0.0}) {
+        EXPECT_FALSE(ts::timeLevelCertifiesEndpointWork(ts_test::issuedParameterLevel(rho_inf))) << rho_inf;
+    }
+
+    const auto eligible = ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler);
+    ASSERT_TRUE(ts::timeLevelCertifiesEndpointWork(eligible));
+    const auto certifies = [&](auto change) {
+        auto level = eligible;
+        change(level);
+        return ts::timeLevelCertifiesEndpointWork(level);
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(certifies([](Level& l) { l.capabilities.endpoint_work_eligible = false; }));
+    EXPECT_FALSE(certifies([](Level& l) { l.temporal_order = 0; }));
+    EXPECT_FALSE(certifies([](Level& l) { l.temporal_order = 2; }));
+    EXPECT_FALSE(certifies([](Level& l) { l.integrator_parameters.emplace_back("dt", l.dt); }));
+    EXPECT_FALSE(certifies([](Level& l) { l.dt = 0.0; }));
+    EXPECT_FALSE(certifies([](Level& l) { l.dt = -0.1; }));
+    EXPECT_FALSE(certifies([&](Level& l) { l.dt = inf; }));
+    EXPECT_FALSE(certifies([&](Level& l) { l.dt = nan; }));
+    EXPECT_FALSE(certifies([&](Level& l) { l.state_time = l.step_end_time = inf; }));
+    EXPECT_FALSE(certifies([&](Level& l) { l.state_time = l.step_end_time = nan; }));
+    EXPECT_FALSE(certifies([](Level& l) { l.state_time = std::nextafter(l.step_end_time, 0.0); }));
+    EXPECT_TRUE(certifies([&](Level& l) {
+        l.step_start_time = nan;
+        l.rate_time = nan;
+        l.stage_fraction = nan;
+        l.rate_fraction = nan;
+        l.rate_stencil_time = nan;
+    }));
+    EXPECT_TRUE(certifies([](Level& l) {
+        l.state_time = 0.0;
+        l.step_end_time = -0.0;
+    }));
+    EXPECT_TRUE(certifies([](Level& l) {
+        l.state_time = -0.0;
+        l.step_end_time = 0.0;
+    }));
+}
+
 // Resolution of the current attempt's level from the capabilities: an
 // endpoint stage resolves to the attempt interval's endpoint level and refuses
 // a captured level; exact capture resolves to the captured level when it

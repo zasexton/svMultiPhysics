@@ -240,6 +240,13 @@ bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& 
            systems::finiteValuesAgree(level.step_end_time, static_cast<Real>(history.attemptEndTime()), Real{512.0});
 }
 
+bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept
+{
+    return level.capabilities.endpoint_work_eligible && level.temporal_order == 1 &&
+           level.integrator_parameters.empty() && std::isfinite(level.dt) && level.dt > 0.0 &&
+           std::isfinite(level.state_time) && level.state_time == level.step_end_time;
+}
+
 AttemptTimeLevel resolveAttemptTimeLevel(const systems::OperatorStageCapabilities& capabilities,
                                          std::string_view record_name, int temporal_order, const TimeHistory& history,
                                          int attempt, const systems::OperatorStageMeasurementMetadata* captured)

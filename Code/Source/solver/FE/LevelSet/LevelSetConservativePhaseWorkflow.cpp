@@ -24,6 +24,7 @@
 #include "LevelSet/LevelSetConservativePhaseArtifact.h"
 #include "LevelSet/LevelSetConservativePhaseState.h"
 #include "Systems/SystemState.h"
+#include "TimeStepping/StepIntegration.h"
 #include "TimeStepping/StepParticipants.h"
 #include "TimeStepping/TimeHistory.h"
 #include "TimeStepping/TimeLoop.h"
@@ -1365,9 +1366,9 @@ buildConservativePhaseCandidateStageSnapshot(
       comm,
       "candidate_stage_fixed_background_preflight");
 
-  // The split stage is the endpoint of an attempt of a temporal-order-one
-  // integrator eligible for endpoint work, with no integrator parameters, for
-  // the history's next step; its times are the history's own words.
+  // The split stage is an endpoint-work level
+  // (timestepping::timeLevelCertifiesEndpointWork) of the history's next
+  // step; its times are the history's own words.
   const auto& level = observation.time_level;
   bool local_observation_ready = false;
   std::exception_ptr local_observation_failure;
@@ -1375,19 +1376,15 @@ buildConservativePhaseCandidateStageSnapshot(
     const auto& mesh = host.fe_system->meshAccess();
     const auto expected_end_time = history.attemptEndTime();
     local_observation_ready =
-        level.capabilities.endpoint_work_eligible &&
-        level.temporal_order == 1 &&
+        svmp::FE::timestepping::timeLevelCertifiesEndpointWork(level) &&
         level.prospective_accepted_step ==
             static_cast<std::uint64_t>(history.stepIndex() + 1) &&
         svmp::FE::timestepping::candidateStageStateReady(
             observation, host.fe_system->dofHandler().getNumDofs()) &&
         level.prospective_attempt <
             static_cast<std::uint64_t>(std::numeric_limits<int>::max()) &&
-        level.integrator_parameters.empty() &&
         std::isfinite(level.step_start_time) &&
         std::isfinite(level.step_end_time) &&
-        std::isfinite(level.state_time) &&
-        std::isfinite(level.dt) && level.dt > 0.0 &&
         sameConservativePhaseStageRealBits(
             level.step_start_time, history.time()) &&
         sameConservativePhaseStageRealBits(

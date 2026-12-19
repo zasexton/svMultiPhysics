@@ -166,6 +166,10 @@ void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& 
 [[nodiscard]] bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level,
                                              const TimeHistory& history, int attempt) noexcept;
 
+/// Whether @p level is an endpoint-work level: its integrator certifies endpoint work, at temporal order one, with
+/// no parameters, over a finite positive step, with the state at the step's end (state_time == step_end_time).
+[[nodiscard]] bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
 /// The outcome of resolveAttemptTimeLevel.
 enum class AttemptTimeLevelStatus : std::uint8_t {
     Resolved,           ///< level holds the attempt's level

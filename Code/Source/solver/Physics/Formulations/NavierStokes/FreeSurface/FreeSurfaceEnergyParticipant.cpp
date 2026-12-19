@@ -254,13 +254,7 @@ void EnergyParticipant::onCandidateStage(
   // step; the observation holds the state and its stage stamp.
   const auto& level = observation.time_level;
   const bool local_stage_ready =
-      level.capabilities.endpoint_work_eligible &&
-      level.temporal_order == 1 &&
-      std::isfinite(level.state_time) &&
-      std::isfinite(level.dt) &&
-      level.dt > 0.0 &&
-      level.state_time == level.step_end_time &&
-      level.integrator_parameters.empty() &&
+      svmp::FE::timestepping::timeLevelCertifiesEndpointWork(level) &&
       svmp::FE::timestepping::candidateStageStateReady(
           observation, expected_size) &&
       svmp::FE::systems::record_support::operatorStageBaseGeometryMatches(
