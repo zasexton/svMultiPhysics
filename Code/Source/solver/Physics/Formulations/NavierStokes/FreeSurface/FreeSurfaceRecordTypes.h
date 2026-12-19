@@ -11,9 +11,8 @@
 /**
  * @file FreeSurfaceRecordTypes.h
  * @brief Data types of the free-surface accepted-step records: functional
- *        and exterior-boundary energy declarations, residual-work channel
- *        names, accepted functional states, contact stages and history
- *        records.
+ *        declarations, residual-work channel names, accepted functional
+ *        states, contact stages and history records.
  *
  * The Navier–Stokes formulation declares these records and publishes them on step acceptance.
  */
@@ -75,35 +74,6 @@ enum class FreeSurfaceResidualWorkChannel : std::uint8_t {
 /// FE::systems::ResidualWorkDeclaration with this name).
 [[nodiscard]] const char* freeSurfaceResidualWorkChannelName(
     FreeSurfaceResidualWorkChannel channel) noexcept;
-
-enum class FreeSurfaceExternalBoundaryEnergyApplicability : std::uint8_t {
-    Unresolved,
-    NotApplicable
-};
-
-/**
- * Setup-time proof boundary for external work not represented by the
- * prescribed exterior-pressure or residual-work producers.
- *
- * NotApplicable is allowed only when the owning physics module found no
- * configured route for the channel. Unresolved keeps the complete energy
- * record fail closed until a distinct accepted-stage work producer exists.
- * Homogeneous velocity data are recorded separately because prescribed wall
- * motion can inject energy even on a geometrically closed boundary.
- */
-struct FreeSurfaceExternalBoundaryEnergyDeclaration {
-    FreeSurfaceExternalBoundaryEnergyApplicability imposed_traction{
-        FreeSurfaceExternalBoundaryEnergyApplicability::Unresolved};
-    FreeSurfaceExternalBoundaryEnergyApplicability open_boundary_flux{
-        FreeSurfaceExternalBoundaryEnergyApplicability::Unresolved};
-    bool homogeneous_velocity_data{false};
-    bool pressure_dirichlet_absent{false};
-    std::string owner_component{};
-
-    friend bool operator==(
-        const FreeSurfaceExternalBoundaryEnergyDeclaration&,
-        const FreeSurfaceExternalBoundaryEnergyDeclaration&) = default;
-};
 
 struct FreeSurfaceDiscreteFunctionalDeclaration {
     int interface_marker{-1};

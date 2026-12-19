@@ -809,6 +809,26 @@ std::vector<double> evaluateResidualStepWork(std::span<const ResidualWorkPairing
     return values;
 }
 
+EnergyChannelApplicability ExternalWorkCoverage::applicability(std::string_view name) const noexcept
+{
+    for (const auto& [listed, value] : channels) {
+        if (listed == name) {
+            return value;
+        }
+    }
+    return EnergyChannelApplicability::Unspecified;
+}
+
+bool ExternalWorkCoverage::fact(std::string_view name) const noexcept
+{
+    for (const auto& [listed, value] : facts) {
+        if (listed == name) {
+            return value;
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // EnergyBalanceCatalogue
 // ---------------------------------------------------------------------------

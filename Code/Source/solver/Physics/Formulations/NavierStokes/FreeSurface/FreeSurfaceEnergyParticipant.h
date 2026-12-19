@@ -147,8 +147,7 @@ public:
   bool has_dynamic_contact_stage{false};
   std::span<const svmp::FE::systems::ResidualWorkDeclaration>
       free_surface_residual_work_declarations{};
-  const std::optional<
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration>&
+  const std::optional<svmp::FE::systems::ExternalWorkCoverage>&
       free_surface_boundary_energy_declaration;
   bool evaluate_free_surface_residual_work{false};
   bool complete_free_surface_energy_connector_available{false};

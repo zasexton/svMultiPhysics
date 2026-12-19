@@ -200,7 +200,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     const FreeSurfaceResidualWorkChannels& residual_work,
     std::span<const svmp::FE::systems::ResidualWorkDeclaration>
         residual_declarations,
-    const std::optional<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration>&
+    const std::optional<svmp::FE::systems::ExternalWorkCoverage>&
         boundary_energy,
     bool numerical_maintenance_absent,
     bool aggregation_present,

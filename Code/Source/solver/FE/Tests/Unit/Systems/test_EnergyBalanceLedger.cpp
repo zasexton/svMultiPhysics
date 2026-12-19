@@ -768,6 +768,42 @@ TEST(EnergyBalanceLedger, ResidualStepWorkRefusalsKeepTheirTexts)
     EXPECT_EQ(refusal(rows, 0.25), "Test work contains a duplicate channel 'convection'.");
 }
 
+// The coverage answers by name and fails closed: a channel it does not list
+// is Unspecified and a fact it does not list is false; the first row of a
+// name answers.
+TEST(EnergyBalanceLedger, ExternalWorkCoverageAnswersByNameAndFailsClosed)
+{
+    const systems::ExternalWorkCoverage coverage{
+        .channels = {{"traction", EnergyChannelApplicability::NotApplicable},
+                     {"flux", EnergyChannelApplicability::Unspecified},
+                     {"traction", EnergyChannelApplicability::Produced}},
+        .facts = {{"closed", true}, {"fixed", false}, {"closed", false}},
+        .owner = "owner.coverage"};
+    EXPECT_EQ(coverage.applicability("traction"), EnergyChannelApplicability::NotApplicable);
+    EXPECT_EQ(coverage.applicability("flux"), EnergyChannelApplicability::Unspecified);
+    EXPECT_EQ(coverage.applicability("source"), EnergyChannelApplicability::Unspecified);
+    EXPECT_EQ(coverage.applicability(""), EnergyChannelApplicability::Unspecified);
+    EXPECT_TRUE(coverage.fact("closed"));
+    EXPECT_FALSE(coverage.fact("fixed"));
+    EXPECT_FALSE(coverage.fact("open"));
+
+    const systems::ExternalWorkCoverage empty{};
+    EXPECT_EQ(empty.applicability("traction"), EnergyChannelApplicability::Unspecified);
+    EXPECT_FALSE(empty.fact("closed"));
+    EXPECT_TRUE(empty.owner.empty());
+
+    EXPECT_EQ(coverage, coverage);
+    auto other = coverage;
+    other.channels.front().second = EnergyChannelApplicability::Unspecified;
+    EXPECT_NE(other, coverage);
+    other = coverage;
+    other.facts.pop_back();
+    EXPECT_NE(other, coverage);
+    other = coverage;
+    other.owner = "owner.other";
+    EXPECT_NE(other, coverage);
+}
+
 // The ledger catalogue refuses each member of the channel model it does not
 // evaluate, one at a time; a vocabulary rule with default members is still an
 // incomplete identity there.

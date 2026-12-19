@@ -167,31 +167,30 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
     throw std::runtime_error(
         "[svMultiPhysics::Application] Free-surface external-boundary energy declaration presence differs across the active FE communicator.");
   }
+  // The words of the declaration: 1 for each of the two channels that is
+  // NotApplicable and 0 otherwise, the two facts and the owner.
   std::uint64_t boundary_energy_declaration_fingerprint =
       14695981039346656037ull;
   if (free_surface_boundary_energy_declaration.has_value()) {
+    const auto& coverage = *free_surface_boundary_energy_declaration;
+    for (const char* channel : {"imposed_traction", "open_boundary_flux"}) {
+      mixConservativePhaseArtifactFingerprint(
+          boundary_energy_declaration_fingerprint,
+          static_cast<std::uint8_t>(
+              coverage.applicability(channel) ==
+                      svmp::FE::systems::EnergyChannelApplicability::NotApplicable
+                  ? 1u
+                  : 0u));
+    }
     mixConservativePhaseArtifactFingerprint(
         boundary_energy_declaration_fingerprint,
-        static_cast<std::uint8_t>(
-            free_surface_boundary_energy_declaration
-                ->imposed_traction));
+        coverage.fact("homogeneous_velocity_data"));
     mixConservativePhaseArtifactFingerprint(
         boundary_energy_declaration_fingerprint,
-        static_cast<std::uint8_t>(
-            free_surface_boundary_energy_declaration
-                ->open_boundary_flux));
+        coverage.fact("pressure_dirichlet_absent"));
     mixConservativePhaseArtifactFingerprint(
         boundary_energy_declaration_fingerprint,
-        free_surface_boundary_energy_declaration
-            ->homogeneous_velocity_data);
-    mixConservativePhaseArtifactFingerprint(
-        boundary_energy_declaration_fingerprint,
-        free_surface_boundary_energy_declaration
-            ->pressure_dirichlet_absent);
-    mixConservativePhaseArtifactFingerprint(
-        boundary_energy_declaration_fingerprint,
-        free_surface_boundary_energy_declaration
-            ->owner_component);
+        coverage.owner);
   }
   const auto [minimum_boundary_energy_declaration_fingerprint,
               maximum_boundary_energy_declaration_fingerprint] =

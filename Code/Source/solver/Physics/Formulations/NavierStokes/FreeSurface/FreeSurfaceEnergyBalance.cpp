@@ -422,7 +422,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     const FreeSurfaceResidualWorkChannels& residual_work,
     std::span<const svmp::FE::systems::ResidualWorkDeclaration>
         residual_declarations,
-    const std::optional<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration>&
+    const std::optional<svmp::FE::systems::ExternalWorkCoverage>&
         boundary_energy,
     bool numerical_maintenance_absent,
     bool aggregation_present,
@@ -501,18 +501,16 @@ buildFixedTopologyOnePhaseEnergyCandidate(
           "external_boundary_energy_owner");
   if (boundary_energy.has_value()) {
     require(
-        boundary_energy->imposed_traction ==
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                    NotApplicable,
+        boundary_energy->applicability("imposed_traction") ==
+            EnergyChannelApplicability::NotApplicable,
         "imposed_traction_work_producer");
     require(
-        boundary_energy->open_boundary_flux ==
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                    NotApplicable,
+        boundary_energy->applicability("open_boundary_flux") ==
+            EnergyChannelApplicability::NotApplicable,
         "open_boundary_energy_flux_producer");
-    require(boundary_energy->homogeneous_velocity_data,
+    require(boundary_energy->fact("homogeneous_velocity_data"),
             "prescribed_boundary_motion_work");
-    require(boundary_energy->pressure_dirichlet_absent,
+    require(boundary_energy->fact("pressure_dirichlet_absent"),
             "pressure_dirichlet_boundary_flux");
   }
   require(residual_declarations.size() == 7u,
@@ -747,12 +745,12 @@ buildFixedTopologyOnePhaseEnergyCandidate(
   set(ExternalWork,
       "imposed_traction",
       0.0,
-      inapplicable(boundary_energy->owner_component +
+      inapplicable(boundary_energy->owner +
                    ".imposed_traction"));
   set(ExternalWork,
       "open_boundary_flux",
       0.0,
-      inapplicable(boundary_energy->owner_component +
+      inapplicable(boundary_energy->owner +
                    ".open_boundary_flux"));
   set(NumericalWork,
       "time_discretization",

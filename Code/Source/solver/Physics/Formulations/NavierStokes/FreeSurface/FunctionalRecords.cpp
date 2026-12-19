@@ -952,11 +952,11 @@ ConstFunctionalRecords::workChannelDeclarations() const noexcept
   return store_->work_channels;
 }
 
-const std::optional<FreeSurfaceExternalBoundaryEnergyDeclaration>&
+const std::optional<ExternalWorkCoverage>&
 ConstFunctionalRecords::externalBoundaryEnergyDeclaration()
     const noexcept
 {
-  static const std::optional<FreeSurfaceExternalBoundaryEnergyDeclaration>
+  static const std::optional<ExternalWorkCoverage>
       none{};
   if (store_ == nullptr) {
     return none;
@@ -1050,7 +1050,7 @@ void FunctionalRecords::declareWorkChannel(
 }
 
 void FunctionalRecords::declareExternalBoundaryEnergy(
-    FreeSurfaceExternalBoundaryEnergyDeclaration declaration)
+    ExternalWorkCoverage declaration)
 {
     FE_THROW_IF(
         isSetup(),
@@ -1061,21 +1061,21 @@ void FunctionalRecords::declareExternalBoundaryEnergy(
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceExternalBoundaryEnergy: the system already has an external-boundary energy owner");
     FE_THROW_IF(
-        declaration.owner_component.find_first_not_of(" \t\r\n") ==
+        declaration.owner.find_first_not_of(" \t\r\n") ==
             std::string::npos,
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceExternalBoundaryEnergy: owner component must be nonempty");
-    const auto valid_applicability = [](auto applicability) {
-        return applicability ==
-                   FreeSurfaceExternalBoundaryEnergyApplicability::
-                       Unresolved ||
-            applicability ==
-                   FreeSurfaceExternalBoundaryEnergyApplicability::
-                       NotApplicable;
+    // No channel has a producer: each is Unspecified or NotApplicable.
+    const auto valid_applicability = [](const auto& channel) {
+        return channel.second ==
+                   EnergyChannelApplicability::Unspecified ||
+            channel.second ==
+                   EnergyChannelApplicability::NotApplicable;
     };
     FE_THROW_IF(
-        !valid_applicability(declaration.imposed_traction) ||
-            !valid_applicability(declaration.open_boundary_flux),
+        !std::all_of(declaration.channels.begin(),
+                     declaration.channels.end(),
+                     valid_applicability),
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceExternalBoundaryEnergy: channel applicability is invalid");
     external_boundary_energy_declaration_ =

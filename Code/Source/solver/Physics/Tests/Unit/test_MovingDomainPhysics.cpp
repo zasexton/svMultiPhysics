@@ -7252,17 +7252,15 @@ TEST(MovingDomainPhysics, NavierStokesUnfittedFreeSurfaceAddsCutCellStabilizatio
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).externalBoundaryEnergyDeclaration();
     ASSERT_TRUE(boundary_energy.has_value());
     EXPECT_EQ(
-        boundary_energy->imposed_traction,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                NotApplicable);
+        boundary_energy->applicability("imposed_traction"),
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_EQ(
-        boundary_energy->open_boundary_flux,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                NotApplicable);
-    EXPECT_TRUE(boundary_energy->homogeneous_velocity_data);
-    EXPECT_TRUE(boundary_energy->pressure_dirichlet_absent);
+        boundary_energy->applicability("open_boundary_flux"),
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
+    EXPECT_TRUE(boundary_energy->fact("homogeneous_velocity_data"));
+    EXPECT_TRUE(boundary_energy->fact("pressure_dirichlet_absent"));
     EXPECT_EQ(
-        boundary_energy->owner_component,
+        boundary_energy->owner,
         "IncompressibleNavierStokesVMSModule.boundary_energy_coverage");
     const auto find_residual_work =
         [&](svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel channel) {
@@ -7675,18 +7673,26 @@ TEST(MovingDomainPhysics,
      FreeSurfaceExternalBoundaryEnergyRequiresOneValidOwner)
 {
     FE::systems::FESystem system(makeMesh());
-    using Applicability = svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability;
-    using Declaration = svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration;
+    using Applicability = svmp::FE::systems::EnergyChannelApplicability;
+    using Declaration = svmp::FE::systems::ExternalWorkCoverage;
     EXPECT_THROW(
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
             Declaration{
-                .imposed_traction =
-                    static_cast<Applicability>(255),
-                .open_boundary_flux =
-                    Applicability::NotApplicable,
-                .homogeneous_velocity_data = true,
-                .pressure_dirichlet_absent = true,
-                .owner_component = "invalid.fixture",
+                .channels = {{"imposed_traction", static_cast<Applicability>(255)},
+                             {"open_boundary_flux", Applicability::NotApplicable}},
+                .facts = {{"homogeneous_velocity_data", true},
+                          {"pressure_dirichlet_absent", true}},
+                .owner = "invalid.fixture",
+            }),
+        FE::InvalidArgumentException);
+    EXPECT_THROW(
+        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
+            Declaration{
+                .channels = {{"imposed_traction", Applicability::NotApplicable},
+                             {"open_boundary_flux", Applicability::Produced}},
+                .facts = {{"homogeneous_velocity_data", true},
+                          {"pressure_dirichlet_absent", true}},
+                .owner = "invalid.fixture",
             }),
         FE::InvalidArgumentException);
     EXPECT_FALSE(
@@ -7695,11 +7701,11 @@ TEST(MovingDomainPhysics,
 
     svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
         Declaration{
-            .imposed_traction = Applicability::NotApplicable,
-            .open_boundary_flux = Applicability::Unresolved,
-            .homogeneous_velocity_data = false,
-            .pressure_dirichlet_absent = true,
-            .owner_component = "boundary.energy.fixture",
+            .channels = {{"imposed_traction", Applicability::NotApplicable},
+                         {"open_boundary_flux", Applicability::Unspecified}},
+            .facts = {{"homogeneous_velocity_data", false},
+                      {"pressure_dirichlet_absent", true}},
+            .owner = "boundary.energy.fixture",
         });
     ASSERT_TRUE(
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).externalBoundaryEnergyDeclaration()
@@ -7707,12 +7713,11 @@ TEST(MovingDomainPhysics,
     EXPECT_THROW(
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
             Declaration{
-                .imposed_traction = Applicability::NotApplicable,
-                .open_boundary_flux =
-                    Applicability::NotApplicable,
-                .homogeneous_velocity_data = true,
-                .pressure_dirichlet_absent = true,
-                .owner_component = "duplicate.fixture",
+                .channels = {{"imposed_traction", Applicability::NotApplicable},
+                             {"open_boundary_flux", Applicability::NotApplicable}},
+                .facts = {{"homogeneous_velocity_data", true},
+                          {"pressure_dirichlet_absent", true}},
+                .owner = "duplicate.fixture",
             }),
         FE::InvalidArgumentException);
 }
@@ -7775,15 +7780,13 @@ TEST(MovingDomainPhysics,
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).externalBoundaryEnergyDeclaration();
     ASSERT_TRUE(declaration.has_value());
     EXPECT_EQ(
-        declaration->imposed_traction,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                Unresolved);
+        declaration->applicability("imposed_traction"),
+        svmp::FE::systems::EnergyChannelApplicability::Unspecified);
     EXPECT_EQ(
-        declaration->open_boundary_flux,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                Unresolved);
-    EXPECT_FALSE(declaration->homogeneous_velocity_data);
-    EXPECT_FALSE(declaration->pressure_dirichlet_absent);
+        declaration->applicability("open_boundary_flux"),
+        svmp::FE::systems::EnergyChannelApplicability::Unspecified);
+    EXPECT_FALSE(declaration->fact("homogeneous_velocity_data"));
+    EXPECT_FALSE(declaration->fact("pressure_dirichlet_absent"));
 }
 
 TEST(MovingDomainPhysics, NavierStokesActiveDomainInstallsCutVolumeKernels)

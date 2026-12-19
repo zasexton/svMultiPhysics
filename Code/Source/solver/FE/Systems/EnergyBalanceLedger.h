@@ -52,6 +52,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace svmp {
@@ -349,6 +350,29 @@ struct ResidualWorkPairing {
     std::span<const std::string> channels,
     double dt,
     std::string_view subject);
+
+/**
+ * @brief What one owner declares about the external work a balance's
+ *        boundary may add: an applicability per named channel and a truth
+ *        value per named fact.
+ *
+ * One owner covers every row.  A reader asks by name and fails closed: a
+ * channel that is not listed is Unspecified, and a fact that is not listed is
+ * false.
+ */
+struct ExternalWorkCoverage {
+    std::vector<std::pair<std::string, EnergyChannelApplicability>> channels{};
+    std::vector<std::pair<std::string, bool>> facts{};
+    std::string owner{};
+
+    /// The applicability of the first channel named @p name; Unspecified when
+    /// none is.
+    [[nodiscard]] EnergyChannelApplicability applicability(std::string_view name) const noexcept;
+    /// The value of the first fact named @p name; false when none is.
+    [[nodiscard]] bool fact(std::string_view name) const noexcept;
+
+    bool operator==(const ExternalWorkCoverage&) const = default;
+};
 
 enum class EnergyBalanceAttemptStatus : std::uint8_t { Trial, Accepted, Rejected };
 

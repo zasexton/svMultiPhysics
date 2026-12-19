@@ -13509,17 +13509,17 @@ makeCompleteEnergyResidualWork()
   };
 }
 
-std::optional<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration>
+std::optional<svmp::FE::systems::ExternalWorkCoverage>
 makeClosedCompleteEnergyBoundary()
 {
-  using Applicability = svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability;
-  return svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration{
-          .imposed_traction = Applicability::NotApplicable,
-          .open_boundary_flux = Applicability::NotApplicable,
-          .homogeneous_velocity_data = true,
-          .pressure_dirichlet_absent = true,
-          .owner_component = "energy.closed_boundary",
-      };
+  using Applicability = svmp::FE::systems::EnergyChannelApplicability;
+  return svmp::FE::systems::ExternalWorkCoverage{
+      .channels = {{"imposed_traction", Applicability::NotApplicable},
+                   {"open_boundary_flux", Applicability::NotApplicable}},
+      .facts = {{"homogeneous_velocity_data", true},
+                {"pressure_dirichlet_absent", true}},
+      .owner = "energy.closed_boundary",
+  };
 }
 
 /// The backward-Euler time level of the step from @p before to @p after, as
@@ -13844,10 +13844,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
   residual_work.ghost_penalty.reset();
   auto boundary = makeClosedCompleteEnergyBoundary();
   ASSERT_TRUE(boundary.has_value());
-  boundary->imposed_traction = svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::Unresolved;
-  boundary->open_boundary_flux = svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::Unresolved;
-  boundary->homogeneous_velocity_data = false;
-  boundary->pressure_dirichlet_absent = false;
+  boundary->channels = {
+      {"imposed_traction",
+       svmp::FE::systems::EnergyChannelApplicability::Unspecified},
+      {"open_boundary_flux",
+       svmp::FE::systems::EnergyChannelApplicability::Unspecified}};
+  boundary->facts = {{"homogeneous_velocity_data", false},
+                     {"pressure_dirichlet_absent", false}};
 
   const auto result = application::core::
       buildFixedTopologyOnePhaseEnergyCandidate(

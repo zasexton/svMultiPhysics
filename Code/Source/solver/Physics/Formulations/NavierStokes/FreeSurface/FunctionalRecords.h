@@ -47,7 +47,7 @@ using FunctionalHistoryStore =
 struct FunctionalRecordStore {
     FunctionalHistoryStore functionals{};
     std::vector<FE::systems::ResidualWorkDeclaration> work_channels{};
-    std::optional<FreeSurfaceExternalBoundaryEnergyDeclaration>
+    std::optional<FE::systems::ExternalWorkCoverage>
         external_boundary_energy{};
 };
 
@@ -67,9 +67,17 @@ public:
     /// Declare the owner of one residual-work channel (a name of
     /// freeSurfaceResidualWorkChannelNames()).
     void declareWorkChannel(FE::systems::ResidualWorkDeclaration declaration);
-    /// Declare the exterior-boundary energy proof (at most once).
+    /// Declare the exterior-boundary energy proof (at most once): the external
+    /// work that the prescribed exterior-pressure and residual-work producers
+    /// do not represent.  The channels imposed_traction and open_boundary_flux
+    /// are NotApplicable only when the owning module found no configured
+    /// route for them; Unspecified keeps the complete energy record fail
+    /// closed until a distinct accepted-stage work producer exists.  The facts
+    /// homogeneous_velocity_data (prescribed wall motion can add energy even
+    /// on a closed boundary) and pressure_dirichlet_absent are kept beside
+    /// them.
     void declareExternalBoundaryEnergy(
-        FreeSurfaceExternalBoundaryEnergyDeclaration declaration);
+        FE::systems::ExternalWorkCoverage declaration);
 
     [[nodiscard]] std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
     functionalDeclarations() const noexcept
@@ -82,7 +90,7 @@ public:
         return work_channel_declarations_;
     }
     [[nodiscard]] const std::optional<
-        FreeSurfaceExternalBoundaryEnergyDeclaration>&
+        FE::systems::ExternalWorkCoverage>&
     externalBoundaryEnergyDeclaration() const noexcept
     {
         return external_boundary_energy_declaration_;
@@ -145,7 +153,7 @@ private:
     std::vector<FreeSurfaceDiscreteFunctionalDeclaration>&
         functional_declarations_;
     std::vector<FE::systems::ResidualWorkDeclaration>& work_channel_declarations_;
-    std::optional<FreeSurfaceExternalBoundaryEnergyDeclaration>&
+    std::optional<FE::systems::ExternalWorkCoverage>&
         external_boundary_energy_declaration_;
     std::vector<FreeSurfaceDiscreteFunctionalHistoryRecord>& functional_history_;
     FieldRegistryAccess field_registry_;
@@ -162,7 +170,7 @@ public:
     [[nodiscard]] std::span<const FE::systems::ResidualWorkDeclaration>
     workChannelDeclarations() const noexcept;
     [[nodiscard]] const std::optional<
-        FreeSurfaceExternalBoundaryEnergyDeclaration>&
+        FE::systems::ExternalWorkCoverage>&
     externalBoundaryEnergyDeclaration() const noexcept;
     [[nodiscard]] std::span<const FreeSurfaceDiscreteFunctionalHistoryRecord>
     acceptedFunctionalHistory() const noexcept;

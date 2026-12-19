@@ -347,27 +347,15 @@ inline void declareFreeSurfaceExternalBoundaryEnergy(
         options.pressure_outflow.empty() &&
         options.coupled_outflow_rcr.empty() &&
         options.coupled_outflow_rcrcr.empty();
-    svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration{
-                .imposed_traction =
-                    imposed_traction_absent
-                        ? svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                                  NotApplicable
-                        : svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                                  Unresolved,
-                .open_boundary_flux =
-                    open_boundary_flux_absent
-                        ? svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                                  NotApplicable
-                        : svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyApplicability::
-                                  Unresolved,
-                .homogeneous_velocity_data =
-                    homogeneous_velocity_data,
-                .pressure_dirichlet_absent =
-                    options.pressure_dirichlet.empty(),
-                .owner_component =
-                    "IncompressibleNavierStokesVMSModule.boundary_energy_coverage",
-            });
+    svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(FE::systems::ExternalWorkCoverage{
+        .channels = {{"imposed_traction", imposed_traction_absent ? FE::systems::EnergyChannelApplicability::NotApplicable
+                                                                  : FE::systems::EnergyChannelApplicability::Unspecified},
+                     {"open_boundary_flux", open_boundary_flux_absent ? FE::systems::EnergyChannelApplicability::NotApplicable
+                                                                      : FE::systems::EnergyChannelApplicability::Unspecified}},
+        .facts = {{"homogeneous_velocity_data", homogeneous_velocity_data},
+                  {"pressure_dirichlet_absent", options.pressure_dirichlet.empty()}},
+        .owner = "IncompressibleNavierStokesVMSModule.boundary_energy_coverage",
+    });
 }
 
 // ---------------------------------------------------------------------------
