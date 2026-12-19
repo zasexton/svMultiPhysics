@@ -34,7 +34,6 @@ using namespace svmp::FE::level_set;
 using svmp::FE::systems::EnergyBalanceAttemptMetadata;
 using svmp::FE::systems::EnergyBalanceCatalogue;
 using svmp::FE::systems::EnergyBalanceInput;
-using svmp::FE::systems::EnergyBalanceRejectionReason;
 using svmp::FE::systems::EnergyChannelApplicability;
 using svmp::FE::systems::ChannelDeclaration;
 using svmp::FE::systems::ChannelIdentity;
@@ -852,30 +851,6 @@ buildFixedTopologyOnePhaseEnergyCandidate(
   };
   result.candidate = std::move(candidate);
   return result;
-}
-
-EnergyBalanceRejectionReason
-freeSurfaceEnergyRejectionReasonForStepReject(
-    svmp::FE::timestepping::StepRejectReason reason)
-{
-  using StepRejectReason =
-      svmp::FE::timestepping::StepRejectReason;
-  switch (reason) {
-    case StepRejectReason::NonlinearSolveFailed:
-      return EnergyBalanceRejectionReason::
-          NonlinearSolveFailure;
-    case StepRejectReason::ErrorTooLarge:
-      return EnergyBalanceRejectionReason::
-          StepControllerRejection;
-    case StepRejectReason::CutTopologyChanged:
-      // The restored callback state has no rejected physical endpoint
-      // revision tuple, so this is a preaccept rejection rather than a
-      // claimed topology-jump energy record.
-      return EnergyBalanceRejectionReason::
-          PreacceptRejection;
-  }
-  throw std::invalid_argument(
-      "Free-surface energy rejection received an unknown time-loop reason.");
 }
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

@@ -8,6 +8,7 @@
 #include "TimeStepping/StepController.h"
 
 #include "Core/FEException.h"
+#include "Systems/EnergyBalanceLedger.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,22 @@ std::string stepRejectReasonName(StepRejectReason reason)
             return "LinearSolveFailed";
     }
     return std::to_string(static_cast<int>(reason));
+}
+
+std::optional<systems::EnergyBalanceRejectionReason> energyBalanceRejectionReason(StepRejectReason reason) noexcept
+{
+    using Reason = systems::EnergyBalanceRejectionReason;
+    switch (reason) {
+        case StepRejectReason::NonlinearSolveFailed:
+            return Reason::NonlinearSolveFailure;
+        case StepRejectReason::ErrorTooLarge:
+            return Reason::StepControllerRejection;
+        case StepRejectReason::CutTopologyChanged:
+            return Reason::PreacceptRejection;
+        case StepRejectReason::LinearSolveFailed:
+            break;
+    }
+    return std::nullopt;
 }
 
 SimpleStepController::SimpleStepController(SimpleStepControllerOptions options)

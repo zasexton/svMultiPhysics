@@ -21,6 +21,7 @@
 
 #include "Spaces/H1Space.h"
 
+#include "Systems/EnergyBalanceLedger.h"
 #include "Systems/FESystem.h"
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
@@ -1231,4 +1232,20 @@ TEST(TimeLoopEdgeCases, AdaptiveNearFinalTimeDoesNotTakeTinyCleanupStep)
     EXPECT_NEAR(history.time(), 1.0, 1e-12);
     EXPECT_EQ(step_start_calls, 1);
     EXPECT_EQ(step_accepted_calls, 1);
+}
+
+// The ledger's reason for each reason the time loop rejects an attempt with;
+// a failed linear solve and a value outside the enumeration have none.
+TEST(StepRejectReason, EnergyBalanceRejectionReasonMapsEachReasonTheLedgerRecords)
+{
+    using svmp::FE::timestepping::StepRejectReason;
+    using Reason = svmp::FE::systems::EnergyBalanceRejectionReason;
+    const auto reason = [](StepRejectReason rejected) {
+        return svmp::FE::timestepping::energyBalanceRejectionReason(rejected);
+    };
+    EXPECT_EQ(reason(StepRejectReason::NonlinearSolveFailed), std::optional(Reason::NonlinearSolveFailure));
+    EXPECT_EQ(reason(StepRejectReason::ErrorTooLarge), std::optional(Reason::StepControllerRejection));
+    EXPECT_EQ(reason(StepRejectReason::CutTopologyChanged), std::optional(Reason::PreacceptRejection));
+    EXPECT_FALSE(reason(StepRejectReason::LinearSolveFailed).has_value());
+    EXPECT_FALSE(reason(static_cast<StepRejectReason>(7)).has_value());
 }

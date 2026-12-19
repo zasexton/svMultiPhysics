@@ -1395,7 +1395,11 @@ void EnergyParticipant::recordRejectedAttempt(
           "[svMultiPhysics::Application] Free-surface energy transaction identifier overflowed.");
     }
     const auto ledger_reason =
-        freeSurfaceEnergyRejectionReasonForStepReject(reason);
+        svmp::FE::timestepping::energyBalanceRejectionReason(reason);
+    if (!ledger_reason.has_value()) {
+      throw std::invalid_argument(
+          "Free-surface energy rejection received an unknown time-loop reason.");
+    }
     // The time level of the rejected attempt; the time loop numbers the
     // attempts of a step from zero, the ledger from one.
     const auto attempt_level =
@@ -1416,7 +1420,7 @@ void EnergyParticipant::recordRejectedAttempt(
     free_surface_energy_ledger.beginAttempt(
         std::move(metadata));
     free_surface_energy_ledger.rejectUnstagedAttempt(
-        ledger_reason);
+        *ledger_reason);
     free_surface_energy_transaction_sequence = transaction_id;
     const auto& record =
         free_surface_energy_ledger.rejectedAttempts().back();

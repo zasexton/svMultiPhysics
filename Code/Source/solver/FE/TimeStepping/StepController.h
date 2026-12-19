@@ -11,12 +11,17 @@
 #include "TimeStepping/NewtonSolver.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace svmp {
 namespace FE {
+namespace systems {
+enum class EnergyBalanceRejectionReason : std::uint8_t;  // Systems/EnergyBalanceLedger.h
+} // namespace systems
+
 namespace timestepping {
 
 enum class StepRejectReason : std::uint8_t {
@@ -31,6 +36,19 @@ enum class StepRejectReason : std::uint8_t {
 /// The enumerator name of @p reason ("NonlinearSolveFailed", ...); the
 /// number for a value outside the enumeration.
 [[nodiscard]] std::string stepRejectReasonName(StepRejectReason reason);
+
+/**
+ * @brief The energy-balance ledger's reason for an attempt the time loop
+ *        rejected with @p reason
+ *
+ * NonlinearSolveFailed: NonlinearSolveFailure; ErrorTooLarge:
+ * StepControllerRejection; CutTopologyChanged: PreacceptRejection (the
+ * restored state holds no revisions of a rejected endpoint, so no balance
+ * across a topology change is claimed).  std::nullopt for LinearSolveFailed
+ * and for a value outside the enumeration: the ledger has no reason for them.
+ */
+[[nodiscard]] std::optional<systems::EnergyBalanceRejectionReason>
+energyBalanceRejectionReason(StepRejectReason reason) noexcept;
 
 struct StepAttemptInfo {
     double time{0.0};

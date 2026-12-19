@@ -15,7 +15,7 @@
  *        *        the channels of the free-surface energy balance (data for the FE
  *        energy-balance ledger, FE/Systems/EnergyBalanceLedger.h), accepted
  *        functional groups, the energy candidate and its ledger metadata,
- *        rejection reasons, aggregation classification, the residual-work
+ *        aggregation classification, the residual-work
  *        channels and the physical endpoint channels of the accepted-step
  *        maintenance account.
  *
@@ -200,10 +200,6 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     bool aggregation_present,
     bool aggregation_neutral,
     bool aggregation_rootless);
-
-svmp::FE::systems::EnergyBalanceRejectionReason
-freeSurfaceEnergyRejectionReasonForStepReject(
-    svmp::FE::timestepping::StepRejectReason reason);
 
 /// The texts of the aggregation classification of the accepted state
 /// (svmp::FE::constraints::classifyAcceptedAggregationProjection).

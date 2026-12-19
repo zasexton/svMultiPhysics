@@ -13678,19 +13678,16 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .physical_endpoint_algebraic_state_revision,
       0u);
   EXPECT_EQ(
-      application::core::
-          freeSurfaceEnergyRejectionReasonForStepReject(
-              StepReason::NonlinearSolveFailed),
+      svmp::FE::timestepping::energyBalanceRejectionReason(
+          StepReason::NonlinearSolveFailed),
       EnergyReason::NonlinearSolveFailure);
   EXPECT_EQ(
-      application::core::
-          freeSurfaceEnergyRejectionReasonForStepReject(
-              StepReason::ErrorTooLarge),
+      svmp::FE::timestepping::energyBalanceRejectionReason(
+          StepReason::ErrorTooLarge),
       EnergyReason::StepControllerRejection);
   EXPECT_EQ(
-      application::core::
-          freeSurfaceEnergyRejectionReasonForStepReject(
-              StepReason::CutTopologyChanged),
+      svmp::FE::timestepping::energyBalanceRejectionReason(
+          StepReason::CutTopologyChanged),
       EnergyReason::PreacceptRejection);
 
   svmp::FE::systems::EnergyBalanceLedger ledger(
