@@ -135,16 +135,10 @@ void logLevelSetMaintenancePhysicalEndpointChannels(
     std::optional<double> preceding_gravitational_energy,
     std::optional<int> active_volume_owner_interface_marker);
 
-struct FreeSurfaceAcceptedEnergyGroup {
-  std::uint64_t accepted_step{0u};
-  double accepted_time{0.0};
-  double dt{0.0};
-  std::uint64_t pre_maintenance_endpoint_state_revision{0u};
-  std::uint64_t state_revision{0u};
-  std::uint64_t snapshot_set_revision{0u};
-  std::uint64_t mesh_topology_set_revision{0u};
-  std::uint64_t cut_topology_set_revision{0u};
-  std::optional<std::uint64_t> extension_map_revision{};
+/// One accepted group's endpoint (svmp::FE::systems::EnergyBalanceEndpoint)
+/// and the energies, powers and rates of its functionals.
+struct FreeSurfaceAcceptedEnergyGroup
+    : svmp::FE::systems::EnergyBalanceEndpoint {
   double kinetic_energy{0.0};
   double gravitational_energy{0.0};
   double gravitational_potential_power{0.0};
@@ -206,18 +200,6 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     bool aggregation_present,
     bool aggregation_neutral,
     bool aggregation_rootless);
-
-/**
- * The ledger row of attempt @p attempt (the ledger's numbering, from one)
- * rejected before a balance is staged: its step, interval and capability
- * row are those of @p level, the time level of the attempt, which starts at
- * the accepted endpoint @p before.
- */
-svmp::FE::systems::EnergyBalanceAttemptMetadata
-buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-    std::uint64_t transaction_id, std::uint64_t attempt,
-    const svmp::FE::systems::OperatorStageMeasurementMetadata& level,
-    const FreeSurfaceAcceptedEnergyGroup& before);
 
 svmp::FE::systems::EnergyBalanceRejectionReason
 freeSurfaceEnergyRejectionReasonForStepReject(

@@ -804,6 +804,137 @@ TEST(EnergyBalanceLedger, ExternalWorkCoverageAnswersByNameAndFailsClosed)
     EXPECT_NE(other, coverage);
 }
 
+// An attempt rejected before a balance is staged takes its step, interval and
+// capability row from its issued level and its "before" revisions from the
+// accepted endpoint it starts from; every refusal names the catalogue's
+// subject.
+TEST(EnergyBalanceLedger, UnstagedAttemptMetadataTakesTheLevelAndTheStartingEndpoint)
+{
+    const auto ledger_catalogue = catalogue();
+    const systems::EnergyBalanceEndpoint before{
+        .accepted_step = 4u,
+        .accepted_time = 1.0,
+        .dt = 0.25,
+        .pre_maintenance_endpoint_state_revision = 500u,
+        .state_revision = 501u,
+        .snapshot_set_revision = 601u,
+        .mesh_topology_set_revision = 701u,
+        .cut_topology_set_revision = 801u,
+        .extension_map_revision = 901u};
+    const auto level = ts::test::issuedEndpointLevel(
+        ts::SchemeKind::BackwardEuler, {.step = 5u, .attempt = 1u, .start = 1.0, .end = 1.25, .dt = 0.25});
+    const auto metadata = systems::unstagedAttemptMetadata(ledger_catalogue, 71u, 2u, level, before);
+    EXPECT_EQ(metadata.transaction_id, 71u);
+    EXPECT_EQ(metadata.step, 5u);
+    EXPECT_EQ(metadata.attempt, 2u);
+    EXPECT_TRUE(sameBits(metadata.time_before, 1.0));
+    EXPECT_TRUE(sameBits(metadata.time_after, 1.25));
+    EXPECT_TRUE(sameBits(metadata.dt, 0.25));
+    EXPECT_EQ(metadata.stage_capabilities, level.capabilities);
+    EXPECT_TRUE(std::isnan(metadata.physical_evaluation_time));
+    EXPECT_TRUE(std::isnan(metadata.physical_evaluation_stage_fraction));
+    EXPECT_EQ(metadata.algebraic_state_revision_before, 501u);
+    EXPECT_EQ(metadata.snapshot_set_revision_before, 601u);
+    EXPECT_EQ(metadata.mesh_topology_set_revision_before, 701u);
+    EXPECT_EQ(metadata.cut_topology_set_revision_before, 801u);
+    EXPECT_EQ(metadata.extension_map_revision_before, std::optional<std::uint64_t>(901u));
+    EXPECT_EQ(metadata.physical_endpoint_algebraic_state_revision, 0u);
+    EXPECT_EQ(metadata.algebraic_state_revision_after, 0u);
+    EXPECT_EQ(metadata.snapshot_set_revision_after, 0u);
+    EXPECT_FALSE(metadata.physical_endpoint_extension_map_revision.has_value());
+    EXPECT_FALSE(metadata.extension_map_revision_after.has_value());
+
+    const std::string endpoint =
+        "An unstaged test energy attempt requires one complete matching accepted starting endpoint.";
+    const std::string interval = "An unstaged test energy attempt requires one finite positive time interval.";
+    const auto text = [&](std::uint64_t transaction,
+                          std::uint64_t attempt,
+                          const systems::OperatorStageMeasurementMetadata& attempt_level,
+                          const systems::EnergyBalanceEndpoint& start) {
+        return ts::test::thrownText([&] {
+            (void)systems::unstagedAttemptMetadata(ledger_catalogue, transaction, attempt, attempt_level, start);
+        });
+    };
+    EXPECT_EQ(text(71u, 2u, level, before), "none");
+    EXPECT_EQ(text(0u, 2u, level, before), endpoint);
+    EXPECT_EQ(text(71u, 0u, level, before), endpoint);
+    const auto level_with = [&](auto change) {
+        auto changed = level;
+        change(changed);
+        return changed;
+    };
+    using Level = systems::OperatorStageMeasurementMetadata;
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.prospective_accepted_step = 0u; }), before), endpoint);
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.prospective_accepted_step = 6u; }), before), endpoint);
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.step_start_time = kNaN; }), before), endpoint);
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.dt = 0.0; }), before), endpoint);
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.dt = -0.25; }), before), endpoint);
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.dt = std::numeric_limits<double>::infinity(); }), before),
+              endpoint);
+    const auto endpoint_with = [&](auto change) {
+        auto changed = before;
+        change(changed);
+        return changed;
+    };
+    using Endpoint = systems::EnergyBalanceEndpoint;
+    EXPECT_EQ(text(71u, 2u, level,
+                   endpoint_with([](Endpoint& e) { e.accepted_step = std::numeric_limits<std::uint64_t>::max(); })),
+              endpoint);
+    EXPECT_EQ(text(71u, 2u, level, endpoint_with([](Endpoint& e) { e.accepted_time = kNaN; })), endpoint);
+    EXPECT_EQ(text(71u, 2u, level, endpoint_with([](Endpoint& e) { e.state_revision = 0u; })), endpoint);
+    EXPECT_EQ(text(71u, 2u, level, endpoint_with([](Endpoint& e) { e.snapshot_set_revision = 0u; })), endpoint);
+    EXPECT_EQ(text(71u, 2u, level, endpoint_with([](Endpoint& e) { e.mesh_topology_set_revision = 0u; })),
+              endpoint);
+    EXPECT_EQ(text(71u, 2u, level, endpoint_with([](Endpoint& e) { e.cut_topology_set_revision = 0u; })), endpoint);
+    EXPECT_EQ(text(71u, 2u, level, endpoint_with([](Endpoint& e) { e.extension_map_revision = 0u; })), endpoint);
+    // Unread: the endpoint's own step length and its revision before maintenance.
+    EXPECT_EQ(text(71u, 2u, level, endpoint_with([](Endpoint& e) {
+                  e.extension_map_revision.reset();
+                  e.dt = kNaN;
+                  e.pre_maintenance_endpoint_state_revision = 0u;
+              })),
+              "none");
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.step_end_time = kNaN; }), before), interval);
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.step_end_time = l.step_start_time; }), before), interval);
+    EXPECT_EQ(text(71u, 2u, level_with([](Level& l) { l.step_end_time = std::nextafter(1.25, 2.0); }), before),
+              interval);
+}
+
+// The level's start time agrees with the endpoint's time within 64 epsilon of
+// their scale (finiteValuesAgree), on both sides, and not one step beyond.
+TEST(EnergyBalanceLedger, UnstagedAttemptMetadataStartAgreesWithinSixtyFourEpsilon)
+{
+    const auto ledger_catalogue = catalogue();
+    const systems::EnergyBalanceEndpoint before{.accepted_step = 4u,
+                                                .accepted_time = 1.0,
+                                                .dt = 0.25,
+                                                .state_revision = 501u,
+                                                .snapshot_set_revision = 601u,
+                                                .mesh_topology_set_revision = 701u,
+                                                .cut_topology_set_revision = 801u};
+    const double eps = std::numeric_limits<double>::epsilon();
+    const auto starting_at = [&](double start) {
+        return ts::test::thrownText([&] {
+            (void)systems::unstagedAttemptMetadata(
+                ledger_catalogue, 71u, 1u,
+                ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+                                              {.step = 5u, .attempt = 0u, .start = start, .end = start + 0.25,
+                                               .dt = 0.25}),
+                before);
+        });
+    };
+    const std::string endpoint =
+        "An unstaged test energy attempt requires one complete matching accepted starting endpoint.";
+    const double above = 1.0 + 64.0 * eps;  // scale 1 + 64 eps
+    const double below = 1.0 - 64.0 * eps;  // scale 1
+    EXPECT_TRUE(systems::finiteValuesAgree(1.0, above, 64.0));
+    EXPECT_TRUE(systems::finiteValuesAgree(1.0, below, 64.0));
+    EXPECT_EQ(starting_at(above), "none");
+    EXPECT_EQ(starting_at(below), "none");
+    EXPECT_EQ(starting_at(std::nextafter(above, 2.0)), endpoint);
+    EXPECT_EQ(starting_at(std::nextafter(below, 0.0)), endpoint);
+}
+
 // The ledger catalogue refuses each member of the channel model it does not
 // evaluate, one at a time; a vocabulary rule with default members is still an
 // incomplete identity there.

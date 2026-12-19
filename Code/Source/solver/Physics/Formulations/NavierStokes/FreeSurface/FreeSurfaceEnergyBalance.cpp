@@ -236,7 +236,8 @@ FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
     throw std::invalid_argument(
         "A free-surface energy endpoint requires one nonempty accepted functional group.");
   }
-  FreeSurfaceAcceptedEnergyGroup group{
+  FreeSurfaceAcceptedEnergyGroup group;
+  static_cast<svmp::FE::systems::EnergyBalanceEndpoint&>(group) = {
       .accepted_step = records.front().accepted_step,
       .accepted_time = static_cast<double>(
           records.front().accepted_time),
@@ -851,62 +852,6 @@ buildFixedTopologyOnePhaseEnergyCandidate(
   };
   result.candidate = std::move(candidate);
   return result;
-}
-
-EnergyBalanceAttemptMetadata
-buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-    std::uint64_t transaction_id, std::uint64_t attempt,
-    const OperatorStageMeasurementMetadata& level,
-    const FreeSurfaceAcceptedEnergyGroup& before)
-{
-  const std::uint64_t prospective_step = level.prospective_accepted_step;
-  const double time_before = level.step_start_time;
-  const double dt = level.dt;
-  const double time_after = level.step_end_time;
-  const double time_scale = std::max(
-      {1.0, std::abs(time_before), std::abs(before.accepted_time)});
-  const double time_tolerance =
-      64.0 * std::numeric_limits<double>::epsilon() * time_scale;
-  if (transaction_id == 0u || prospective_step == 0u ||
-      attempt == 0u || !std::isfinite(time_before) ||
-      !std::isfinite(dt) || dt <= 0.0 ||
-      before.accepted_step ==
-          std::numeric_limits<std::uint64_t>::max() ||
-      prospective_step != before.accepted_step + 1u ||
-      !std::isfinite(before.accepted_time) ||
-      std::abs(before.accepted_time - time_before) >
-          time_tolerance ||
-      before.state_revision == 0u ||
-      before.snapshot_set_revision == 0u ||
-      before.mesh_topology_set_revision == 0u ||
-      before.cut_topology_set_revision == 0u ||
-      (before.extension_map_revision.has_value() &&
-       *before.extension_map_revision == 0u)) {
-    throw std::invalid_argument(
-        "An unstaged free-surface energy attempt requires one complete matching accepted starting endpoint.");
-  }
-  if (!std::isfinite(time_after) || time_after <= time_before ||
-      (time_after != time_before + dt && time_after - time_before != dt)) {
-    throw std::invalid_argument(
-        "An unstaged free-surface energy attempt requires one finite positive time interval.");
-  }
-  return EnergyBalanceAttemptMetadata{
-      .transaction_id = transaction_id,
-      .step = prospective_step,
-      .attempt = attempt,
-      .time_before = time_before,
-      .time_after = time_after,
-      .dt = dt,
-      .stage_capabilities = level.capabilities,
-      .algebraic_state_revision_before = before.state_revision,
-      .snapshot_set_revision_before = before.snapshot_set_revision,
-      .mesh_topology_set_revision_before =
-          before.mesh_topology_set_revision,
-      .cut_topology_set_revision_before =
-          before.cut_topology_set_revision,
-      .extension_map_revision_before =
-          before.extension_map_revision,
-  };
 }
 
 EnergyBalanceRejectionReason

@@ -1406,7 +1406,8 @@ void EnergyParticipant::recordRejectedAttempt(
             h,
             static_cast<int>(free_surface_energy_attempt - 1u));
     auto metadata =
-        buildUnstagedFreeSurfaceEnergyAttemptMetadata(
+        svmp::FE::systems::unstagedAttemptMetadata(
+            free_surface_energy_ledger.catalogue(),
             free_surface_energy_transaction_sequence + 1u,
             free_surface_energy_attempt,
             attempt_level,

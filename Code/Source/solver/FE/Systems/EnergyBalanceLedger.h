@@ -39,6 +39,13 @@
  * difference identities and presence conditions) and returns the text of the
  * first failure.  energyBalanceRecordValues names the values of one balance
  * attempt in such a table, so that a record layout prints them.
+ *
+ * A formulation also declares, as data, its residual-work channels
+ * (ResidualWorkDeclaration; ResidualWorkPairing pairs each with the converged
+ * state) and what one owner states about the external work of its boundary
+ * (ExternalWorkCoverage).  An attempt rejected before a balance is staged
+ * takes its metadata from its issued time level and the accepted endpoint it
+ * starts from (unstagedAttemptMetadata, EnergyBalanceEndpoint).
  */
 
 #include "Core/LogRecord.h"
@@ -434,6 +441,49 @@ struct EnergyBalanceAttemptMetadata {
     std::optional<std::uint64_t> physical_endpoint_extension_map_revision{};
     std::optional<std::uint64_t> extension_map_revision_after{};
 };
+
+/**
+ * @brief One accepted endpoint of a balance history, as an attempt that
+ *        starts or ends there records it.
+ *
+ * The accepted step, its time and length; the algebraic state revision at
+ * the physical endpoint before maintenance and after it (the state the next
+ * attempt starts from); and the snapshot, mesh topology and cut topology set
+ * revisions and the optional extension map revision after maintenance.
+ */
+struct EnergyBalanceEndpoint {
+    std::uint64_t accepted_step{0u};
+    double accepted_time{0.0};
+    double dt{0.0};
+    std::uint64_t pre_maintenance_endpoint_state_revision{0u};
+    std::uint64_t state_revision{0u};
+    std::uint64_t snapshot_set_revision{0u};
+    std::uint64_t mesh_topology_set_revision{0u};
+    std::uint64_t cut_topology_set_revision{0u};
+    std::optional<std::uint64_t> extension_map_revision{};
+};
+
+/**
+ * @brief The metadata of attempt @p attempt (counted from one) of
+ *        transaction @p transaction, rejected before a balance is staged.
+ *
+ * Its step, interval and capability row are those of @p level, the time
+ * level the integrator issued for the attempt; its "before" revisions are
+ * those of @p before, the accepted endpoint it starts from.  Throws
+ * std::invalid_argument, its text naming the subject of @p catalogue, when a
+ * transaction, step or attempt number is zero, when the level's start time
+ * and step are not finite with a positive step, when the level's step is not
+ * the one after the endpoint's or its start time does not agree with the
+ * endpoint's time (finiteValuesAgree, factor 64), when an endpoint revision
+ * is zero, or when the level's end time is not one finite positive step
+ * after its start.
+ */
+[[nodiscard]] EnergyBalanceAttemptMetadata unstagedAttemptMetadata(
+    const EnergyBalanceCatalogue& catalogue,
+    std::uint64_t transaction,
+    std::uint64_t attempt,
+    const OperatorStageMeasurementMetadata& level,
+    const EnergyBalanceEndpoint& before);
 
 /**
  * @brief The staged values of one balance, one per declared channel of each

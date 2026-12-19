@@ -13406,15 +13406,6 @@ makeCompleteEnergyEndpoint(bool endpoint)
 {
   const std::uint64_t state_revision = endpoint ? 502u : 501u;
   application::core::FreeSurfaceAcceptedEnergyGroup group{
-      .accepted_step = endpoint ? 5u : 4u,
-      .accepted_time = endpoint ? 1.25 : 1.0,
-      .dt = 0.25,
-      .pre_maintenance_endpoint_state_revision = state_revision,
-      .state_revision = state_revision,
-      .snapshot_set_revision = endpoint ? 602u : 601u,
-      .mesh_topology_set_revision = 701u,
-      .cut_topology_set_revision = 801u,
-      .extension_map_revision = std::nullopt,
       .kinetic_energy = endpoint ? 2.5 : 2.0,
       .gravitational_energy = endpoint ? 3.4 : 3.0,
       .gravitational_potential_power = 1.2,
@@ -13449,6 +13440,17 @@ makeCompleteEnergyEndpoint(bool endpoint)
       .navier_slip_dissipation_rate = 0.0,
       .line_friction_dissipation_rate = 0.0,
       .geometry_pruning_occurred = false,
+  };
+  static_cast<svmp::FE::systems::EnergyBalanceEndpoint&>(group) = {
+      .accepted_step = endpoint ? 5u : 4u,
+      .accepted_time = endpoint ? 1.25 : 1.0,
+      .dt = 0.25,
+      .pre_maintenance_endpoint_state_revision = state_revision,
+      .state_revision = state_revision,
+      .snapshot_set_revision = endpoint ? 602u : 601u,
+      .mesh_topology_set_revision = 701u,
+      .cut_topology_set_revision = 801u,
+      .extension_map_revision = std::nullopt,
   };
   return group;
 }
@@ -13641,8 +13643,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto before = makeCompleteEnergyEndpoint(false);
   const auto after = makeCompleteEnergyEndpoint(true);
   // Attempt 1 of the ledger is attempt 0 of the time loop.
-  auto rejected_metadata = application::core::
-      buildUnstagedFreeSurfaceEnergyAttemptMetadata(
+  auto rejected_metadata =
+      svmp::FE::systems::unstagedAttemptMetadata(
+          application::core::freeSurfaceEnergyBalanceCatalogue(),
           71u,
           1u,
           svmp::FE::timestepping::test::issuedEndpointLevel(
@@ -13816,9 +13819,9 @@ TEST(ApplicationDriverLevelSetWorkflows,
       ts::SchemeKind::BackwardEuler,
       {.step = 5u, .attempt = 1u, .start = start.accepted_time, .end = end,
        .dt = dt});
-  const auto unstaged =
-      application::core::buildUnstagedFreeSurfaceEnergyAttemptMetadata(
-          72u, 2u, attempt_level, start);
+  const auto unstaged = svmp::FE::systems::unstagedAttemptMetadata(
+      application::core::freeSurfaceEnergyBalanceCatalogue(), 72u, 2u,
+      attempt_level, start);
   EXPECT_EQ(unstaged.step, 5u);
   EXPECT_EQ(unstaged.attempt, 2u);
   EXPECT_EQ(bits(unstaged.time_before), bits(start.accepted_time));

@@ -809,6 +809,48 @@ std::vector<double> evaluateResidualStepWork(std::span<const ResidualWorkPairing
     return values;
 }
 
+EnergyBalanceAttemptMetadata unstagedAttemptMetadata(const EnergyBalanceCatalogue& catalogue,
+                                                     std::uint64_t transaction,
+                                                     std::uint64_t attempt,
+                                                     const OperatorStageMeasurementMetadata& level,
+                                                     const EnergyBalanceEndpoint& before)
+{
+    const std::uint64_t step = level.prospective_accepted_step;
+    const double time_before = level.step_start_time;
+    const double dt = level.dt;
+    const double time_after = level.step_end_time;
+    // The time agreement is reached only with both times finite.
+    if (transaction == 0u || step == 0u || attempt == 0u || !finite(time_before) || !finite(dt) ||
+        dt <= 0.0 || before.accepted_step == std::numeric_limits<std::uint64_t>::max() ||
+        step != before.accepted_step + 1u || !finite(before.accepted_time) ||
+        !finiteValuesAgree(before.accepted_time, time_before, 64.0) || before.state_revision == 0u ||
+        before.snapshot_set_revision == 0u || before.mesh_topology_set_revision == 0u ||
+        before.cut_topology_set_revision == 0u ||
+        (before.extension_map_revision.has_value() && *before.extension_map_revision == 0u)) {
+        throw std::invalid_argument("An unstaged " + catalogue.subject() +
+                                    " attempt requires one complete matching accepted starting endpoint.");
+    }
+    if (!finite(time_after) || time_after <= time_before ||
+        (time_after != time_before + dt && time_after - time_before != dt)) {
+        throw std::invalid_argument("An unstaged " + catalogue.subject() +
+                                    " attempt requires one finite positive time interval.");
+    }
+    return EnergyBalanceAttemptMetadata{
+        .transaction_id = transaction,
+        .step = step,
+        .attempt = attempt,
+        .time_before = time_before,
+        .time_after = time_after,
+        .dt = dt,
+        .stage_capabilities = level.capabilities,
+        .algebraic_state_revision_before = before.state_revision,
+        .snapshot_set_revision_before = before.snapshot_set_revision,
+        .mesh_topology_set_revision_before = before.mesh_topology_set_revision,
+        .cut_topology_set_revision_before = before.cut_topology_set_revision,
+        .extension_map_revision_before = before.extension_map_revision,
+    };
+}
+
 EnergyChannelApplicability ExternalWorkCoverage::applicability(std::string_view name) const noexcept
 {
     for (const auto& [listed, value] : channels) {
