@@ -116,22 +116,34 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
     throw std::runtime_error(
         "[svMultiPhysics::Application] The connected free-surface residual-work set must contain exactly seven channel declarations.");
   }
+  // The words of each declaration: its position in the channel-name table,
+  // 0 when produced and 1 otherwise, its operator tag and its owner.
   std::uint64_t residual_work_declaration_fingerprint =
       14695981039346656037ull;
+  const auto residual_work_channel_names =
+      freeSurfaceResidualWorkChannelNames();
   for (const auto& declaration :
        free_surface_residual_work_declarations) {
     mixConservativePhaseArtifactFingerprint(
         residual_work_declaration_fingerprint,
-        static_cast<std::uint8_t>(declaration.channel));
+        static_cast<std::uint8_t>(
+            std::find(residual_work_channel_names.begin(),
+                      residual_work_channel_names.end(),
+                      declaration.channel) -
+            residual_work_channel_names.begin()));
     mixConservativePhaseArtifactFingerprint(
         residual_work_declaration_fingerprint,
-        static_cast<std::uint8_t>(declaration.applicability));
+        static_cast<std::uint8_t>(
+            declaration.source.applicability ==
+                    svmp::FE::systems::EnergyChannelApplicability::Produced
+                ? 0u
+                : 1u));
     mixConservativePhaseArtifactFingerprint(
         residual_work_declaration_fingerprint,
         declaration.operator_tag);
     mixConservativePhaseArtifactFingerprint(
         residual_work_declaration_fingerprint,
-        declaration.owner_component);
+        declaration.source.owner);
   }
   const auto [minimum_residual_work_declaration_fingerprint,
               maximum_residual_work_declaration_fingerprint] =
@@ -294,8 +306,8 @@ void EnergyParticipant::onCandidateStage(
   for (const auto& declaration :
        free_surface_residual_work_declarations) {
     const bool produced =
-        declaration.applicability ==
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::Produced;
+        declaration.source.applicability ==
+        svmp::FE::systems::EnergyChannelApplicability::Produced;
     double residual_state_pairing = 0.0;
     if (produced) {
       std::exception_ptr local_assembly_failure;
@@ -377,15 +389,9 @@ void EnergyParticipant::onCandidateStage(
     }
     pairings.push_back(
         svmp::FE::systems::ResidualWorkPairing{
-                .channel = svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(
-                        declaration.channel),
-                .produced = produced,
-                .owner_component =
-                    declaration.owner_component,
-                .operator_tag = declaration.operator_tag,
-                .residual_state_pairing =
-                    residual_state_pairing,
-            });
+            .declaration = declaration,
+            .residual_state_pairing = residual_state_pairing,
+        });
   }
 
   const auto candidate_solution =

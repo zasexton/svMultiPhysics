@@ -303,6 +303,23 @@ void deriveChannels(std::span<const ChannelDeclaration> channels, RecordValues& 
     std::span<const std::string_view> instances = {});
 
 /**
+ * @brief One declared residual-work channel: its name, its applicability and
+ *        owner, and the operator whose assembled residual is the channel.
+ *
+ * A produced channel names an installed operator (an OperatorTag) holding
+ * exactly that residual component; an inapplicable one names none.  Its step
+ * work is -dt R(x)[x], the residual paired with the converged state x
+ * (ResidualWorkPairing, evaluateResidualStepWork).
+ */
+struct ResidualWorkDeclaration {
+    std::string channel{};
+    EnergyChannelSource source{};
+    std::string operator_tag{};
+
+    bool operator==(const ResidualWorkDeclaration&) const = default;
+};
+
+/**
  * @brief The pairing R(x)[x] of one declared work channel's residual with the
  *        converged state x.
  *
@@ -310,11 +327,14 @@ void deriveChannels(std::span<const ChannelDeclaration> channels, RecordValues& 
  * inapplicable one has no operator and an exact-zero pairing.
  */
 struct ResidualWorkPairing {
-    std::string channel{};
-    bool produced{false};
-    std::string owner_component{};
-    std::string operator_tag{};
+    ResidualWorkDeclaration declaration{};
     double residual_state_pairing{0.0};
+
+    /// Whether the declared channel is Produced.
+    [[nodiscard]] bool produced() const noexcept
+    {
+        return declaration.source.applicability == EnergyChannelApplicability::Produced;
+    }
 };
 
 /**

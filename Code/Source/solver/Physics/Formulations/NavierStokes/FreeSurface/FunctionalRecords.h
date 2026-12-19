@@ -27,6 +27,7 @@
 #include "FE/Assembly/Assembler.h"
 #include "FE/Core/Types.h"
 #include "FE/Systems/AcceptedStageRecords.h"
+#include "FE/Systems/EnergyBalanceLedger.h"
 #include "FE/Systems/FESystem.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
 
@@ -45,7 +46,7 @@ using FunctionalHistoryStore =
 /// The functional records of one FE system (its attachment).
 struct FunctionalRecordStore {
     FunctionalHistoryStore functionals{};
-    std::vector<FreeSurfaceResidualWorkDeclaration> work_channels{};
+    std::vector<FE::systems::ResidualWorkDeclaration> work_channels{};
     std::optional<FreeSurfaceExternalBoundaryEnergyDeclaration>
         external_boundary_energy{};
 };
@@ -63,8 +64,9 @@ public:
 
     /// Declare one discrete functional (kept sorted by interface marker).
     void declareFunctional(FreeSurfaceDiscreteFunctionalDeclaration declaration);
-    /// Declare the owner of one residual-work channel.
-    void declareWorkChannel(FreeSurfaceResidualWorkDeclaration declaration);
+    /// Declare the owner of one residual-work channel (a name of
+    /// freeSurfaceResidualWorkChannelNames()).
+    void declareWorkChannel(FE::systems::ResidualWorkDeclaration declaration);
     /// Declare the exterior-boundary energy proof (at most once).
     void declareExternalBoundaryEnergy(
         FreeSurfaceExternalBoundaryEnergyDeclaration declaration);
@@ -74,7 +76,7 @@ public:
     {
         return functional_declarations_;
     }
-    [[nodiscard]] std::span<const FreeSurfaceResidualWorkDeclaration>
+    [[nodiscard]] std::span<const FE::systems::ResidualWorkDeclaration>
     workChannelDeclarations() const noexcept
     {
         return work_channel_declarations_;
@@ -142,7 +144,7 @@ private:
     FE::systems::AcceptedStageRecords<FunctionalHistoryStore> functionals_;
     std::vector<FreeSurfaceDiscreteFunctionalDeclaration>&
         functional_declarations_;
-    std::vector<FreeSurfaceResidualWorkDeclaration>& work_channel_declarations_;
+    std::vector<FE::systems::ResidualWorkDeclaration>& work_channel_declarations_;
     std::optional<FreeSurfaceExternalBoundaryEnergyDeclaration>&
         external_boundary_energy_declaration_;
     std::vector<FreeSurfaceDiscreteFunctionalHistoryRecord>& functional_history_;
@@ -157,7 +159,7 @@ public:
 
     [[nodiscard]] std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
     functionalDeclarations() const noexcept;
-    [[nodiscard]] std::span<const FreeSurfaceResidualWorkDeclaration>
+    [[nodiscard]] std::span<const FE::systems::ResidualWorkDeclaration>
     workChannelDeclarations() const noexcept;
     [[nodiscard]] const std::optional<
         FreeSurfaceExternalBoundaryEnergyDeclaration>&

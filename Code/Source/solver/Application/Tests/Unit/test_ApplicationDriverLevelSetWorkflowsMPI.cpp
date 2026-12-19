@@ -6154,10 +6154,12 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
          {Channel::Convection, Channel::PressureContinuity,
           Channel::NonconservativeBodyForce, Channel::WeakBoundary,
           Channel::VmsPspg, Channel::CutStabilization, Channel::GhostPenalty}) {
-      records.declareWorkChannel(fs::FreeSurfaceResidualWorkDeclaration{
-          .channel = channel,
-          .owner_component = std::string("EnergyScope.") +
-                             fs::freeSurfaceResidualWorkChannelName(channel),
+      records.declareWorkChannel(svmp::FE::systems::ResidualWorkDeclaration{
+          .channel = fs::freeSurfaceResidualWorkChannelName(channel),
+          .source = {.applicability =
+                         svmp::FE::systems::EnergyChannelApplicability::NotApplicable,
+                     .owner = std::string("EnergyScope.") +
+                              fs::freeSurfaceResidualWorkChannelName(channel)},
       });
     }
   }

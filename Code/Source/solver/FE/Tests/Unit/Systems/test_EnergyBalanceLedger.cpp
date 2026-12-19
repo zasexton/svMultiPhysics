@@ -638,17 +638,18 @@ TEST(EnergyBalanceLedger, SourceLogEntriesNameApplicabilityAndQuotedOwner)
 TEST(EnergyBalanceLedger, ResidualStepWorkIsMinusDtTimesThePairingInDeclaredOrder)
 {
     const std::vector<std::string> channels{"convection", "weak_boundary", "ghost_penalty"};
+    const auto produced = EnergyChannelApplicability::Produced;
     const std::vector<systems::ResidualWorkPairing> pairings{
-        {.channel = "ghost_penalty", .produced = false, .owner_component = "owner.ghost"},
-        {.channel = "convection",
-         .produced = true,
-         .owner_component = "owner.convection",
-         .operator_tag = "residual",
+        {.declaration = {.channel = "ghost_penalty",
+                         .source = {.applicability = EnergyChannelApplicability::NotApplicable,
+                                    .owner = "owner.ghost"}}},
+        {.declaration = {.channel = "convection",
+                         .source = {.applicability = produced, .owner = "owner.convection"},
+                         .operator_tag = "residual"},
          .residual_state_pairing = 0.3},
-        {.channel = "weak_boundary",
-         .produced = true,
-         .owner_component = "owner.boundary",
-         .operator_tag = "residual",
+        {.declaration = {.channel = "weak_boundary",
+                         .source = {.applicability = produced, .owner = "owner.boundary"},
+                         .operator_tag = "residual"},
          .residual_state_pairing = -1.1},
     };
     const auto works = systems::evaluateResidualStepWork(pairings, channels, 0.25, "test work");
@@ -658,15 +659,15 @@ TEST(EnergyBalanceLedger, ResidualStepWorkIsMinusDtTimesThePairingInDeclaredOrde
     EXPECT_TRUE(sameBits(works[2], 0.0));
 
     auto duplicate = pairings;
-    duplicate[0].channel = "convection";
+    duplicate[0].declaration.channel = "convection";
     EXPECT_THROW((void)systems::evaluateResidualStepWork(duplicate, channels, 0.25, "test work"),
                  std::invalid_argument);
     auto unknown = pairings;
-    unknown[0].channel = "pruning";
+    unknown[0].declaration.channel = "pruning";
     EXPECT_THROW((void)systems::evaluateResidualStepWork(unknown, channels, 0.25, "test work"),
                  std::invalid_argument);
     auto untagged = pairings;
-    untagged[1].operator_tag.clear();
+    untagged[1].declaration.operator_tag.clear();
     EXPECT_THROW((void)systems::evaluateResidualStepWork(untagged, channels, 0.25, "test work"),
                  std::invalid_argument);
     auto nonzero = pairings;
@@ -679,6 +680,92 @@ TEST(EnergyBalanceLedger, ResidualStepWorkIsMinusDtTimesThePairingInDeclaredOrde
         (void)systems::evaluateResidualStepWork(
             std::span(pairings).first(2), channels, 0.25, "test work"),
         std::invalid_argument);
+}
+
+// A residual-work declaration is one value: equality compares every member,
+// and a pairing that holds it is produced only when its applicability is.
+TEST(EnergyBalanceLedger, ResidualWorkDeclarationIsOneValueAndThePairingReadsItsApplicability)
+{
+    const systems::ResidualWorkDeclaration declared{
+        .channel = "convection",
+        .source = {.applicability = EnergyChannelApplicability::Produced, .owner = "owner.convection"},
+        .operator_tag = "residual"};
+    EXPECT_EQ(declared, declared);
+    auto other = declared;
+    other.channel = "weak_boundary";
+    EXPECT_NE(other, declared);
+    other = declared;
+    other.source.applicability = EnergyChannelApplicability::NotApplicable;
+    EXPECT_NE(other, declared);
+    other = declared;
+    other.source.owner = "owner.other";
+    EXPECT_NE(other, declared);
+    other = declared;
+    other.operator_tag = "other";
+    EXPECT_NE(other, declared);
+
+    const std::array<std::pair<EnergyChannelApplicability, bool>, 3> rows{{
+        {EnergyChannelApplicability::Unspecified, false},
+        {EnergyChannelApplicability::Produced, true},
+        {EnergyChannelApplicability::NotApplicable, false},
+    }};
+    for (const auto& [applicability, produced] : rows) {
+        systems::ResidualWorkPairing pairing{.declaration = declared, .residual_state_pairing = 0.5};
+        pairing.declaration.source.applicability = applicability;
+        EXPECT_EQ(pairing.produced(), produced) << systems::energyChannelApplicabilityName(applicability);
+    }
+}
+
+// Each refusal of evaluateResidualStepWork reads the declaration the pairing
+// holds and keeps its text; an unspecified applicability is read as
+// inapplicable.
+TEST(EnergyBalanceLedger, ResidualStepWorkRefusalsKeepTheirTexts)
+{
+    const std::vector<std::string> channels{"convection", "ghost_penalty"};
+    const std::vector<systems::ResidualWorkPairing> pairings{
+        {.declaration = {.channel = "convection",
+                         .source = {.applicability = EnergyChannelApplicability::Produced,
+                                    .owner = "owner.convection"},
+                         .operator_tag = "residual"},
+         .residual_state_pairing = 0.3},
+        {.declaration = {.channel = "ghost_penalty",
+                         .source = {.applicability = EnergyChannelApplicability::NotApplicable,
+                                    .owner = "owner.ghost"}}},
+    };
+    const auto refusal = [&](const std::vector<systems::ResidualWorkPairing>& rows, double dt) {
+        return ts::test::thrownText(
+            [&] { (void)systems::evaluateResidualStepWork(rows, channels, dt, "test work"); });
+    };
+    EXPECT_EQ(refusal(pairings, 0.25), "none");
+    EXPECT_EQ(refusal(pairings, 0.0), "Test work requires a finite positive duration.");
+    EXPECT_EQ(refusal({pairings[0]}, 0.25), "Test work requires exactly 2 connected channel rows.");
+    auto rows = pairings;
+    rows[1].declaration.source.owner = " \t";
+    EXPECT_EQ(refusal(rows, 0.25), "Test work requires one named channel owner.");
+    rows = pairings;
+    rows[0].residual_state_pairing = kNaN;
+    EXPECT_EQ(refusal(rows, 0.25), "Test work requires a finite residual/state pairing.");
+    rows = pairings;
+    rows[0].declaration.operator_tag.clear();
+    EXPECT_EQ(refusal(rows, 0.25), "A produced test work channel requires an operator tag.");
+    rows = pairings;
+    rows[1].declaration.operator_tag = "residual";
+    EXPECT_EQ(refusal(rows, 0.25),
+              "An inapplicable test work channel requires an empty operator and exact-zero pairing.");
+    rows = pairings;
+    rows[1].declaration.source.applicability = EnergyChannelApplicability::Unspecified;
+    rows[1].residual_state_pairing = 1.0;
+    EXPECT_EQ(refusal(rows, 0.25),
+              "An inapplicable test work channel requires an empty operator and exact-zero pairing.");
+    rows = pairings;
+    rows[0].residual_state_pairing = std::numeric_limits<double>::max();
+    EXPECT_EQ(refusal(rows, 4.0), "Test work step work is not finite.");
+    rows = pairings;
+    rows[1].declaration.channel = "pruning";
+    EXPECT_EQ(refusal(rows, 0.25), "Test work contains an unknown connected channel 'pruning'.");
+    rows = pairings;
+    rows[1].declaration.channel = "convection";
+    EXPECT_EQ(refusal(rows, 0.25), "Test work contains a duplicate channel 'convection'.");
 }
 
 // The ledger catalogue refuses each member of the channel model it does not

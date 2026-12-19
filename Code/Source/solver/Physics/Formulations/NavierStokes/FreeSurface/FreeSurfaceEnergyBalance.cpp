@@ -420,7 +420,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     std::uint64_t residual_work_state_revision,
     const OperatorStageMeasurementMetadata& residual_work_level,
     const FreeSurfaceResidualWorkChannels& residual_work,
-    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkDeclaration>
+    std::span<const svmp::FE::systems::ResidualWorkDeclaration>
         residual_declarations,
     const std::optional<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration>&
         boundary_energy,
@@ -545,7 +545,8 @@ buildFixedTopologyOnePhaseEnergyCandidate(
         residual_declarations.begin(),
         residual_declarations.end(),
         [&](const auto& declaration) {
-          return declaration.channel == channel;
+          return declaration.channel ==
+                 freeSurfaceResidualWorkChannelName(channel);
         });
   };
   for (const auto channel : {
@@ -599,11 +600,11 @@ buildFixedTopologyOnePhaseEnergyCandidate(
   const auto residual_source = [&](auto channel) {
     const auto declaration = find_residual(channel);
     return source(
-        declaration->applicability ==
-                svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::Produced
+        declaration->source.applicability ==
+                EnergyChannelApplicability::Produced
             ? EnergyChannelApplicability::Produced
             : EnergyChannelApplicability::NotApplicable,
-        declaration->owner_component);
+        declaration->source.owner);
   };
   const auto maintenance_source = [&](std::string owner) {
     return inapplicable(std::move(owner));

@@ -198,7 +198,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
     const svmp::FE::systems::OperatorStageMeasurementMetadata&
         residual_work_level,
     const FreeSurfaceResidualWorkChannels& residual_work,
-    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkDeclaration>
+    std::span<const svmp::FE::systems::ResidualWorkDeclaration>
         residual_declarations,
     const std::optional<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalBoundaryEnergyDeclaration>&
         boundary_energy,

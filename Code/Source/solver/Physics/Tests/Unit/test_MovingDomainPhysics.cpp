@@ -7270,7 +7270,8 @@ TEST(MovingDomainPhysics, NavierStokesUnfittedFreeSurfaceAddsCutCellStabilizatio
                 residual_work.begin(),
                 residual_work.end(),
                 [&](const auto& declaration) {
-                    return declaration.channel == channel;
+                    return declaration.channel ==
+                           svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(channel);
                 });
         };
     const auto weak_boundary_work = find_residual_work(
@@ -7283,14 +7284,14 @@ TEST(MovingDomainPhysics, NavierStokesUnfittedFreeSurfaceAddsCutCellStabilizatio
     ASSERT_NE(cut_stabilization_work, residual_work.end());
     ASSERT_NE(ghost_penalty_work, residual_work.end());
     EXPECT_EQ(
-        weak_boundary_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::NotApplicable);
+        weak_boundary_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_EQ(
-        cut_stabilization_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::NotApplicable);
+        cut_stabilization_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_EQ(
-        ghost_penalty_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::Produced);
+        ghost_penalty_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::Produced);
     ASSERT_FALSE(ghost_penalty_work->operator_tag.empty());
     EXPECT_TRUE(system.hasOperator(ghost_penalty_work->operator_tag));
     const auto ghost_penalty_formulation = std::find_if(
@@ -7660,12 +7661,11 @@ TEST(MovingDomainPhysics,
     FE::systems::FESystem system(makeMesh());
     EXPECT_THROW(
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareWorkChannel(
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkDeclaration{
-                .channel = static_cast<
-                    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel>(255),
-                .applicability = svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::NotApplicable,
+            svmp::FE::systems::ResidualWorkDeclaration{
+                .channel = "unknown_channel",
+                .source = {.applicability = svmp::FE::systems::EnergyChannelApplicability::NotApplicable,
+                           .owner = "invalid.channel.fixture"},
                 .operator_tag = {},
-                .owner_component = "invalid.channel.fixture",
             }),
         FE::InvalidArgumentException);
     EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).workChannelDeclarations().empty());
@@ -8387,7 +8387,8 @@ TEST(MovingDomainPhysics,
                 residual_work.begin(),
                 residual_work.end(),
                 [&](const auto& declaration) {
-                    return declaration.channel == channel;
+                    return declaration.channel ==
+                           svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(channel);
                 });
         };
     const auto convection_work = find_residual_work(
@@ -8414,39 +8415,33 @@ TEST(MovingDomainPhysics,
     ASSERT_NE(cut_stabilization_work, residual_work.end());
     ASSERT_NE(ghost_penalty_work, residual_work.end());
     EXPECT_EQ(
-        convection_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::
-            NotApplicable);
+        convection_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_TRUE(convection_work->operator_tag.empty());
     EXPECT_EQ(
-        pressure_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::Produced);
+        pressure_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::Produced);
     EXPECT_FALSE(pressure_work->operator_tag.empty());
     EXPECT_TRUE(system.hasOperator(pressure_work->operator_tag));
     EXPECT_EQ(
-        body_force_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::
-            NotApplicable);
+        body_force_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_TRUE(body_force_work->operator_tag.empty());
     EXPECT_EQ(
-        weak_boundary_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::
-            NotApplicable);
+        weak_boundary_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_TRUE(weak_boundary_work->operator_tag.empty());
     EXPECT_EQ(
-        stabilization_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::
-            NotApplicable);
+        stabilization_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_TRUE(stabilization_work->operator_tag.empty());
     EXPECT_EQ(
-        cut_stabilization_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::
-            NotApplicable);
+        cut_stabilization_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_TRUE(cut_stabilization_work->operator_tag.empty());
     EXPECT_EQ(
-        ghost_penalty_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::
-            NotApplicable);
+        ghost_penalty_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_TRUE(ghost_penalty_work->operator_tag.empty());
     ASSERT_EQ(
         declarations.front().parameters.young_wall_coefficients.size(),
@@ -11406,12 +11401,13 @@ TEST(MovingDomainPhysics,
         residual_work.end(),
         [](const auto& declaration) {
             return declaration.channel ==
-                svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::WeakBoundary;
+                svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(
+                    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::WeakBoundary);
         });
     ASSERT_NE(weak_boundary_work, residual_work.end());
     EXPECT_EQ(
-        weak_boundary_work->applicability,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability::Produced);
+        weak_boundary_work->source.applicability,
+        svmp::FE::systems::EnergyChannelApplicability::Produced);
     ASSERT_FALSE(weak_boundary_work->operator_tag.empty());
     EXPECT_TRUE(system.hasOperator(weak_boundary_work->operator_tag));
     const auto policies =

@@ -9,6 +9,7 @@
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyBalance.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include "FE/Core/FEException.h"
@@ -942,7 +943,7 @@ ConstFunctionalRecords::ConstFunctionalRecords(
 {
 }
 
-std::span<const FreeSurfaceResidualWorkDeclaration>
+std::span<const ResidualWorkDeclaration>
 ConstFunctionalRecords::workChannelDeclarations() const noexcept
 {
   if (store_ == nullptr) {
@@ -993,29 +994,29 @@ ConstFunctionalRecords functionalRecords(const FESystem& system) noexcept
 }
 
 void FunctionalRecords::declareWorkChannel(
-    FreeSurfaceResidualWorkDeclaration declaration)
+    ResidualWorkDeclaration declaration)
 {
     FE_THROW_IF(
         isSetup(),
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceResidualWork: declarations cannot change after setup");
+    const auto names = freeSurfaceResidualWorkChannelNames();
     FE_THROW_IF(
-        std::string_view(
-            freeSurfaceResidualWorkChannelName(declaration.channel)) ==
-            "unknown",
+        std::find(names.begin(), names.end(), declaration.channel) ==
+            names.end(),
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceResidualWork: channel is invalid");
     FE_THROW_IF(
-        declaration.owner_component.find_first_not_of(" \t\r\n") ==
+        declaration.source.owner.find_first_not_of(" \t\r\n") ==
             std::string::npos,
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceResidualWork: owner component must be nonempty");
     const bool produced =
-        declaration.applicability ==
-        FreeSurfaceResidualWorkApplicability::Produced;
+        declaration.source.applicability ==
+        EnergyChannelApplicability::Produced;
     const bool inapplicable =
-        declaration.applicability ==
-        FreeSurfaceResidualWorkApplicability::NotApplicable;
+        declaration.source.applicability ==
+        EnergyChannelApplicability::NotApplicable;
     FE_THROW_IF(
         !produced && !inapplicable,
         InvalidArgumentException,
@@ -1043,9 +1044,7 @@ void FunctionalRecords::declareWorkChannel(
         duplicate != work_channel_declarations_.end(),
         InvalidArgumentException,
         "FESystem::declareFreeSurfaceResidualWork: channel '" +
-            std::string(freeSurfaceResidualWorkChannelName(
-                declaration.channel)) +
-            "' already has an owner");
+            declaration.channel + "' already has an owner");
     work_channel_declarations_.push_back(
         std::move(declaration));
 }

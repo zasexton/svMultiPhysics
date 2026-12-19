@@ -10,9 +10,10 @@
 
 /**
  * @file FreeSurfaceRecordTypes.h
- * @brief Data types of the free-surface accepted-step records: functional,
- *        residual-work and exterior-boundary energy declarations, accepted
- *        functional states, contact stages and history records.
+ * @brief Data types of the free-surface accepted-step records: functional
+ *        and exterior-boundary energy declarations, residual-work channel
+ *        names, accepted functional states, contact stages and history
+ *        records.
  *
  * The Navier–Stokes formulation declares these records and publishes them on step acceptance.
  */
@@ -22,7 +23,6 @@
 #include "FE/Core/Types.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/Systems/AcceptedStageRecords.h"
-#include "FE/Systems/OperatorRegistry.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 
 #include <array>
@@ -71,35 +71,10 @@ enum class FreeSurfaceResidualWorkChannel : std::uint8_t {
     GhostPenalty
 };
 
+/// The channel's name (a declared channel is
+/// FE::systems::ResidualWorkDeclaration with this name).
 [[nodiscard]] const char* freeSurfaceResidualWorkChannelName(
     FreeSurfaceResidualWorkChannel channel) noexcept;
-
-enum class FreeSurfaceResidualWorkApplicability : std::uint8_t {
-    Produced,
-    NotApplicable
-};
-
-/**
- * One setup-time owner for an accepted-stage residual-work channel.
- *
- * A produced channel names an installed operator containing exactly that
- * residual component.  A channel that is not active in the effective
- * formulation remains explicit through NotApplicable and carries no operator
- * tag.  The signed step work is evaluated later as minus dt times the
- * constrained residual paired with the converged operator-stage state.
- */
-struct FreeSurfaceResidualWorkDeclaration {
-    FreeSurfaceResidualWorkChannel channel{
-        FreeSurfaceResidualWorkChannel::Convection};
-    FreeSurfaceResidualWorkApplicability applicability{
-        FreeSurfaceResidualWorkApplicability::NotApplicable};
-    FE::systems::OperatorTag operator_tag{};
-    std::string owner_component{};
-
-    friend bool operator==(
-        const FreeSurfaceResidualWorkDeclaration&,
-        const FreeSurfaceResidualWorkDeclaration&) = default;
-};
 
 enum class FreeSurfaceExternalBoundaryEnergyApplicability : std::uint8_t {
     Unresolved,

@@ -763,36 +763,38 @@ std::vector<double> evaluateResidualStepWork(std::span<const ResidualWorkPairing
     }
     std::vector<std::optional<double>> works(channels.size());
     for (const auto& pairing : pairings) {
-        if (pairing.owner_component.find_first_not_of(" \t\r\n") == std::string::npos) {
+        const auto& declaration = pairing.declaration;
+        const bool produced = pairing.produced();
+        if (declaration.source.owner.find_first_not_of(" \t\r\n") == std::string::npos) {
             throw std::invalid_argument(sentence(name) + " requires one named channel owner.");
         }
         if (!finite(pairing.residual_state_pairing)) {
             throw std::invalid_argument(sentence(name) +
                                         " requires a finite residual/state pairing.");
         }
-        if (pairing.produced && pairing.operator_tag.empty()) {
+        if (produced && declaration.operator_tag.empty()) {
             throw std::invalid_argument("A produced " + name +
                                         " channel requires an operator tag.");
         }
-        if (!pairing.produced &&
-            (!pairing.operator_tag.empty() || pairing.residual_state_pairing != 0.0)) {
+        if (!produced &&
+            (!declaration.operator_tag.empty() || pairing.residual_state_pairing != 0.0)) {
             throw std::invalid_argument(
                 "An inapplicable " + name +
                 " channel requires an empty operator and exact-zero pairing.");
         }
-        const double signed_work = pairing.produced ? -dt * pairing.residual_state_pairing : 0.0;
+        const double signed_work = produced ? -dt * pairing.residual_state_pairing : 0.0;
         if (!finite(signed_work)) {
             throw std::overflow_error(sentence(name) + " step work is not finite.");
         }
-        const auto declared = std::find(channels.begin(), channels.end(), pairing.channel);
+        const auto declared = std::find(channels.begin(), channels.end(), declaration.channel);
         if (declared == channels.end()) {
             throw std::invalid_argument(sentence(name) + " contains an unknown connected channel '" +
-                                        pairing.channel + "'.");
+                                        declaration.channel + "'.");
         }
         auto& destination = works[static_cast<std::size_t>(declared - channels.begin())];
         if (destination.has_value()) {
             throw std::invalid_argument(sentence(name) + " contains a duplicate channel '" +
-                                        pairing.channel + "'.");
+                                        declaration.channel + "'.");
         }
         destination = signed_work;
     }

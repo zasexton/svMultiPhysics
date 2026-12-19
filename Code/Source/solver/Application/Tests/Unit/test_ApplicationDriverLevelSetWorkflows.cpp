@@ -13306,42 +13306,51 @@ TEST(ApplicationDriverLevelSetWorkflows,
 TEST(ApplicationDriverLevelSetWorkflows,
      ResidualWorkChannelsUseSignedOperatorStagePairingsAndFailClosed)
 {
+  using Applicability =
+      svmp::FE::systems::EnergyChannelApplicability;
   std::vector<svmp::FE::systems::ResidualWorkPairing>
       pairings{
-          {.channel = "pressure_continuity",
-           .produced = true,
-           .owner_component = "flow.pressure_continuity",
-           .operator_tag = "pressure_operator",
+          {.declaration =
+               {.channel = "pressure_continuity",
+                .source = {.applicability = Applicability::Produced,
+                           .owner = "flow.pressure_continuity"},
+                .operator_tag = "pressure_operator"},
            .residual_state_pairing = -3.0},
-          {.channel = "convection",
-           .produced = true,
-           .owner_component = "flow.convection",
-           .operator_tag = "convection_operator",
+          {.declaration =
+               {.channel = "convection",
+                .source = {.applicability = Applicability::Produced,
+                           .owner = "flow.convection"},
+                .operator_tag = "convection_operator"},
            .residual_state_pairing = 2.0},
-          {.channel = "vms_pspg",
-           .produced = true,
-           .owner_component = "flow.vms_pspg",
-           .operator_tag = "stabilization_operator",
+          {.declaration =
+               {.channel = "vms_pspg",
+                .source = {.applicability = Applicability::Produced,
+                           .owner = "flow.vms_pspg"},
+                .operator_tag = "stabilization_operator"},
            .residual_state_pairing = 4.0},
-          {.channel = "nonconservative_body_force",
-           .produced = false,
-           .owner_component = "flow.nonconservative_body_force",
-           .operator_tag = {},
+          {.declaration =
+               {.channel = "nonconservative_body_force",
+                .source = {.applicability = Applicability::NotApplicable,
+                           .owner = "flow.nonconservative_body_force"},
+                .operator_tag = {}},
            .residual_state_pairing = 0.0},
-          {.channel = "weak_boundary",
-           .produced = true,
-           .owner_component = "flow.weak_boundary",
-           .operator_tag = "weak_boundary_operator",
+          {.declaration =
+               {.channel = "weak_boundary",
+                .source = {.applicability = Applicability::Produced,
+                           .owner = "flow.weak_boundary"},
+                .operator_tag = "weak_boundary_operator"},
            .residual_state_pairing = 1.0},
-          {.channel = "cut_stabilization",
-           .produced = false,
-           .owner_component = "flow.cut_stabilization",
-           .operator_tag = {},
+          {.declaration =
+               {.channel = "cut_stabilization",
+                .source = {.applicability = Applicability::NotApplicable,
+                           .owner = "flow.cut_stabilization"},
+                .operator_tag = {}},
            .residual_state_pairing = 0.0},
-          {.channel = "ghost_penalty",
-           .produced = true,
-           .owner_component = "flow.ghost_penalty",
-           .operator_tag = "ghost_penalty_operator",
+          {.declaration =
+               {.channel = "ghost_penalty",
+                .source = {.applicability = Applicability::Produced,
+                           .owner = "flow.ghost_penalty"},
+                .operator_tag = "ghost_penalty_operator"},
            .residual_state_pairing = -2.0},
       };
   const auto channels = application::core::
@@ -13368,13 +13377,13 @@ TEST(ApplicationDriverLevelSetWorkflows,
           malformed, 0.25),
       std::invalid_argument);
   malformed = pairings;
-  malformed.back().owner_component.clear();
+  malformed.back().declaration.source.owner.clear();
   EXPECT_THROW(
       application::core::evaluateFreeSurfaceResidualWorkChannels(
           malformed, 0.25),
       std::invalid_argument);
   malformed = pairings;
-  malformed.back().channel = "convection";
+  malformed.back().declaration.channel = "convection";
   EXPECT_THROW(
       application::core::evaluateFreeSurfaceResidualWorkChannels(
           malformed, 0.25),
@@ -13444,41 +13453,45 @@ makeCompleteEnergyEndpoint(bool endpoint)
   return group;
 }
 
-std::vector<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkDeclaration>
+std::vector<svmp::FE::systems::ResidualWorkDeclaration>
 makeCompleteEnergyResidualDeclarations()
 {
-  using Applicability = svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkApplicability;
+  using Applicability = svmp::FE::systems::EnergyChannelApplicability;
   using Channel =
       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel;
+  const auto name = [](Channel channel) {
+    return std::string(
+        svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(channel));
+  };
   return {
-      {.channel = Channel::Convection,
-       .applicability = Applicability::Produced,
-       .operator_tag = "energy_convection",
-       .owner_component = "energy.convection"},
-      {.channel = Channel::PressureContinuity,
-       .applicability = Applicability::Produced,
-       .operator_tag = "energy_pressure_continuity",
-       .owner_component = "energy.pressure_continuity"},
-      {.channel = Channel::NonconservativeBodyForce,
-       .applicability = Applicability::Produced,
-       .operator_tag = "energy_body_force",
-       .owner_component = "energy.body_force"},
-      {.channel = Channel::WeakBoundary,
-       .applicability = Applicability::Produced,
-       .operator_tag = "energy_weak_boundary",
-       .owner_component = "energy.weak_boundary"},
-      {.channel = Channel::VmsPspg,
-       .applicability = Applicability::Produced,
-       .operator_tag = "energy_vms_pspg",
-       .owner_component = "energy.vms_pspg"},
-      {.channel = Channel::CutStabilization,
-       .applicability = Applicability::Produced,
-       .operator_tag = "energy_cut_stabilization",
-       .owner_component = "energy.cut_stabilization"},
-      {.channel = Channel::GhostPenalty,
-       .applicability = Applicability::Produced,
-       .operator_tag = "energy_ghost_penalty",
-       .owner_component = "energy.ghost_penalty"},
+      {.channel = name(Channel::Convection),
+       .source = {.applicability = Applicability::Produced,
+                  .owner = "energy.convection"},
+       .operator_tag = "energy_convection"},
+      {.channel = name(Channel::PressureContinuity),
+       .source = {.applicability = Applicability::Produced,
+                  .owner = "energy.pressure_continuity"},
+       .operator_tag = "energy_pressure_continuity"},
+      {.channel = name(Channel::NonconservativeBodyForce),
+       .source = {.applicability = Applicability::Produced,
+                  .owner = "energy.body_force"},
+       .operator_tag = "energy_body_force"},
+      {.channel = name(Channel::WeakBoundary),
+       .source = {.applicability = Applicability::Produced,
+                  .owner = "energy.weak_boundary"},
+       .operator_tag = "energy_weak_boundary"},
+      {.channel = name(Channel::VmsPspg),
+       .source = {.applicability = Applicability::Produced,
+                  .owner = "energy.vms_pspg"},
+       .operator_tag = "energy_vms_pspg"},
+      {.channel = name(Channel::CutStabilization),
+       .source = {.applicability = Applicability::Produced,
+                  .owner = "energy.cut_stabilization"},
+       .operator_tag = "energy_cut_stabilization"},
+      {.channel = name(Channel::GhostPenalty),
+       .source = {.applicability = Applicability::Produced,
+                  .owner = "energy.ghost_penalty"},
+       .operator_tag = "energy_ghost_penalty"},
   };
 }
 
@@ -13915,11 +13928,13 @@ void declareWorkAndBoundaryEnergy(
       options);
   auto records = fs::functionalRecords(system);
   for (auto declaration : makeCompleteEnergyResidualDeclarations()) {
-    if (declaration.channel == fs::FreeSurfaceResidualWorkChannel::Convection) {
+    if (declaration.channel ==
+        fs::freeSurfaceResidualWorkChannelName(
+            fs::FreeSurfaceResidualWorkChannel::Convection)) {
       declaration.operator_tag = kWorkOperator;
     } else {
-      declaration.applicability =
-          fs::FreeSurfaceResidualWorkApplicability::NotApplicable;
+      declaration.source.applicability =
+          svmp::FE::systems::EnergyChannelApplicability::NotApplicable;
       declaration.operator_tag.clear();
     }
     records.declareWorkChannel(declaration);

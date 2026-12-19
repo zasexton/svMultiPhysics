@@ -426,13 +426,13 @@ inline void installResidualWork(FE::systems::FormulationBuilder& F,
     using FE::forms::FormExpr;
     const auto declare = [&](Channel channel, fs::OperatorTag operator_tag) {
         const bool produced = !operator_tag.empty();
-        free_surface::functionalRecords(F.system()).declareWorkChannel(free_surface::FreeSurfaceResidualWorkDeclaration{
-            .channel = channel,
-            .applicability = produced ? free_surface::FreeSurfaceResidualWorkApplicability::Produced
-                                      : free_surface::FreeSurfaceResidualWorkApplicability::NotApplicable,
+        free_surface::functionalRecords(F.system()).declareWorkChannel(fs::ResidualWorkDeclaration{
+            .channel = free_surface::freeSurfaceResidualWorkChannelName(channel),
+            .source = {.applicability = produced ? fs::EnergyChannelApplicability::Produced
+                                                 : fs::EnergyChannelApplicability::NotApplicable,
+                       .owner = "IncompressibleNavierStokesVMSModule." +
+                                std::string(free_surface::freeSurfaceResidualWorkChannelName(channel))},
             .operator_tag = std::move(operator_tag),
-            .owner_component = "IncompressibleNavierStokesVMSModule." +
-                               std::string(free_surface::freeSurfaceResidualWorkChannelName(channel)),
         });
     };
     const auto produce = [&](Channel channel, std::string_view suffix, const FormExpr& momentum,
