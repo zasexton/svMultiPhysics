@@ -29,8 +29,13 @@
  *
  * The channel model is generic; the energy ledger is one catalogue of it.
  * ChannelDeclaration is the one channel model.  EnergyBalanceCatalogue holds
- * the energy ledger's channels grouped by its four kinds.  Add no other
- * container of ChannelDeclaration.
+ * the energy ledger's channels grouped by its four kinds; every other record
+ * family uses the flat RecordCatalogue.  Add no other container of
+ * ChannelDeclaration.
+ *
+ * A channel may be read from a channel of another record (ChannelReadout):
+ * readChannels evaluates the readouts of a reader that name one source
+ * record.
  *
  * The same model also relates the named values of one record table
  * (RecordValues): deriveChannels computes the channels whose identity is a
@@ -210,12 +215,37 @@ struct ChannelIdentity {
 };
 
 /**
+ * @brief Where a channel's value is read: channel @p channel of the record
+ *        whose catalogue has the subject @p record.
+ *
+ * Single reads a record of exactly one row and copies that row's value (an
+ * absent value stays absent); @p negate then turns a present value v into -v
+ * (an exact sign flip: +0.0 becomes -0.0).  When the rows violate the
+ * reduction, readChannels throws std::invalid_argument with @p failure (empty:
+ * a text naming the reader, the channel and the record).
+ */
+struct ChannelReadout {
+    enum class Reduction : std::uint8_t {
+        Single ///< the record has exactly one row: its value, copied
+    };
+
+    std::string record{};
+    std::string channel{};
+    Reduction reduction{Reduction::Single};
+    bool negate{false};
+    std::string failure{};
+
+    bool operator==(const ChannelReadout&) const = default;
+};
+
+/**
  * @brief One named channel: the flags of its value and how it is evaluated.
  *
  * A present value has @p components components (a real or an integer for one
  * component, a real array of that length otherwise); each component must be
  * finite when @p finite, not negative when @p nonnegative and greater than
- * zero when @p positive.  The energy ledger evaluates name, nonnegative and
+ * zero when @p positive.  With a @p readout the value is read from another
+ * record (readChannels).  The energy ledger evaluates name, nonnegative and
  * identity only; its catalogue refuses the other members.
  */
 struct ChannelDeclaration {
@@ -227,9 +257,40 @@ struct ChannelDeclaration {
     bool positive{false};
     bool finite{true};
     ChannelPresence presence{ChannelPresence::Always};
+    std::optional<ChannelReadout> readout{};
 
     bool operator==(const ChannelDeclaration&) const = default;
 };
+
+/// A record family's channels in declared order, the order of its rows'
+/// entries; @p subject names the record in messages and in readouts.
+struct RecordCatalogue {
+    std::string subject{};
+    std::vector<ChannelDeclaration> channels{};
+
+    bool operator==(const RecordCatalogue&) const = default;
+};
+
+/**
+ * @brief Writes into @p reader_row (one entry per channel of @p reader) the
+ *        value of every channel of @p reader whose readout names
+ *        @p source.subject, read from @p rows, the rows of that record in
+ *        record order (one entry per channel of @p source); the other
+ *        entries are left as they are.
+ *
+ * The declarations are checked first, before any row is read: it throws
+ * std::invalid_argument, naming the reader, the channel and the record, when
+ * no readout of @p reader names the record, or a readout names a channel the
+ * record does not declare (the first of that name is read) or either channel
+ * has more than one component.  Then, in reader order, a Single readout throws
+ * its failure text (std::invalid_argument) unless the record has exactly one
+ * row.  Last, each value is written, negated when the readout says so.
+ * Throws std::logic_error when @p reader_row or a row has the wrong size.
+ */
+void readChannels(const RecordCatalogue& reader,
+                  const RecordCatalogue& source,
+                  std::span<const std::vector<std::optional<Real>>> rows,
+                  std::span<std::optional<Real>> reader_row);
 
 /**
  * @brief The declared channels of one energy balance.

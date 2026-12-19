@@ -746,6 +746,83 @@ std::optional<std::string_view> firstChannelCheckFailure(std::span<const Channel
     return std::nullopt;
 }
 
+// ---------------------------------------------------------------------------
+// Readouts: the channels of a reader read from the rows of a source record
+// ---------------------------------------------------------------------------
+
+void readChannels(const RecordCatalogue& reader,
+                  const RecordCatalogue& source,
+                  std::span<const std::vector<std::optional<Real>>> rows,
+                  std::span<std::optional<Real>> reader_row)
+{
+    struct Read {
+        std::size_t reader_position;
+        std::size_t source_position;
+        const ChannelDeclaration* channel;
+    };
+    // The declarations, before any row is read.
+    std::vector<Read> named_reads;
+    for (std::size_t i = 0; i < reader.channels.size(); ++i) {
+        const auto& channel = reader.channels[i];
+        if (!channel.readout.has_value() || channel.readout->record != source.subject) {
+            continue;
+        }
+        const auto& readout = *channel.readout;
+        const auto named = std::find_if(source.channels.begin(), source.channels.end(),
+                                        [&](const ChannelDeclaration& candidate) {
+                                            return candidate.name == readout.channel;
+                                        });
+        const auto reads = [&] {
+            return sentence(reader.subject) + " channel '" + channel.name + "' reads '" + readout.channel + "'";
+        };
+        if (named == source.channels.end()) {
+            throw std::invalid_argument(reads() + ", which '" + source.subject + "' does not declare.");
+        }
+        if (channel.components != 1u || named->components != 1u) {
+            throw std::invalid_argument(reads() + " of '" + source.subject +
+                                        "', and one of the two has more than one component.");
+        }
+        named_reads.push_back(Read{i, static_cast<std::size_t>(named - source.channels.begin()), &channel});
+    }
+    if (named_reads.empty()) {
+        throw std::invalid_argument(sentence(reader.subject) + " reads no channel of '" + source.subject + "'.");
+    }
+    if (reader_row.size() != reader.channels.size()) {
+        throw std::logic_error("A row of " + reader.subject + " holds " + std::to_string(reader_row.size()) +
+                               " entries for " + std::to_string(reader.channels.size()) + " channels.");
+    }
+    // The row counts each reduction takes, in reader order.
+    for (const auto& read : named_reads) {
+        const auto& readout = *read.channel->readout;
+        switch (readout.reduction) {
+            case ChannelReadout::Reduction::Single:
+                if (rows.size() != 1u) {
+                    throw std::invalid_argument(
+                        !readout.failure.empty()
+                            ? readout.failure
+                            : sentence(reader.subject) + " channel '" + read.channel->name +
+                                  "' reads one row of '" + source.subject + "', which has " +
+                                  std::to_string(rows.size()) + ".");
+                }
+                break;
+        }
+    }
+    for (const auto& row : rows) {
+        if (row.size() != source.channels.size()) {
+            throw std::logic_error("A row of " + source.subject + " holds " + std::to_string(row.size()) +
+                                   " entries for " + std::to_string(source.channels.size()) + " channels.");
+        }
+    }
+    // The results.
+    for (const auto& read : named_reads) {
+        std::optional<Real> value = rows.front()[read.source_position];
+        if (read.channel->readout->negate && value.has_value()) {
+            value = -*value;
+        }
+        reader_row[read.reader_position] = value;
+    }
+}
+
 // Evaluate the residual-work channels in declaration order.
 std::vector<double> evaluateResidualStepWork(std::span<const ResidualWorkPairing> pairings,
                                              std::span<const std::string> channels,

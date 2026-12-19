@@ -1740,4 +1740,138 @@ TEST(ChannelModel, DeclarationDefectsThrowInvalidArgument)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Readouts: the channels of a reader read from the rows of a source record
+// (readChannels)
+// ---------------------------------------------------------------------------
+
+using systems::ChannelReadout;
+using systems::RecordCatalogue;
+using Row = std::vector<std::optional<Real>>;
+
+ChannelReadout readsFrom(std::string record, std::string channel, bool negate = false, std::string failure = {})
+{
+    return ChannelReadout{
+        .record = std::move(record), .channel = std::move(channel), .negate = negate, .failure = std::move(failure)};
+}
+
+/// A source record of three one-component channels.
+RecordCatalogue sourceRecord()
+{
+    return RecordCatalogue{.subject = "source record", .channels = {{.name = "a"}, {.name = "b"}, {.name = "c"}}};
+}
+
+/// x reads b (with its own failure text), y reads a negated, z reads nothing and w reads another record.
+RecordCatalogue readerRecord()
+{
+    return RecordCatalogue{
+        .subject = "reader record",
+        .channels = {{.name = "x", .readout = readsFrom("source record", "b", false, "x reads one row")},
+                     {.name = "y", .readout = readsFrom("source record", "a", true)},
+                     {.name = "z"},
+                     {.name = "w", .readout = readsFrom("other record", "q")}},
+    };
+}
+
+constexpr Real kUntouched = 42.0;
+
+/// The reader row after reading @p rows of sourceRecord() into a row of untouched entries.
+Row readRows(const RecordCatalogue& reader, std::vector<Row> rows)
+{
+    Row reader_row(reader.channels.size(), kUntouched);
+    systems::readChannels(reader, sourceRecord(), rows, reader_row);
+    return reader_row;
+}
+
+/// The text of the std::invalid_argument readChannels throws, or "read".
+std::string refusal(const RecordCatalogue& reader, const RecordCatalogue& source, std::vector<Row> rows)
+{
+    Row reader_row(reader.channels.size(), kUntouched);
+    try {
+        systems::readChannels(reader, source, rows, reader_row);
+    } catch (const std::invalid_argument& error) {
+        EXPECT_EQ(reader_row, Row(reader.channels.size(), kUntouched)) << "no entry is written before a refusal";
+        return error.what();
+    }
+    return "read";
+}
+
+TEST(ChannelReadout, SingleCopiesTheOneRowAndNegateFlipsItsSign)
+{
+    const auto read = readRows(readerRecord(), {Row{1.5, -0.0, 7.0}});
+    ASSERT_EQ(read.size(), 4u);
+    ASSERT_TRUE(read[0].has_value());
+    EXPECT_TRUE(sameBits(*read[0], -0.0)) << "-0.0 is copied bit for bit";
+    ASSERT_TRUE(read[1].has_value());
+    EXPECT_TRUE(sameBits(*read[1], -1.5));
+    EXPECT_EQ(read[2], kUntouched) << "a channel without a readout is left as it is";
+    EXPECT_EQ(read[3], kUntouched) << "a readout of another record is left as it is";
+
+    const auto zero = readRows(readerRecord(), {Row{+0.0, 2.0, 7.0}});
+    ASSERT_TRUE(zero[1].has_value());
+    EXPECT_TRUE(sameBits(*zero[1], -0.0)) << "negating +0.0 gives -0.0";
+    EXPECT_TRUE(sameBits(*zero[0], 2.0));
+
+    const auto absent = readRows(readerRecord(), {Row{std::nullopt, std::nullopt, 7.0}});
+    EXPECT_FALSE(absent[0].has_value()) << "an absent value stays absent";
+    EXPECT_FALSE(absent[1].has_value()) << "an absent value stays absent when negated";
+    EXPECT_EQ(absent[2], kUntouched);
+}
+
+TEST(ChannelReadout, SingleRefusesZeroOrSeveralRowsWithItsFailureText)
+{
+    EXPECT_EQ(refusal(readerRecord(), sourceRecord(), {}), "x reads one row");
+    EXPECT_EQ(refusal(readerRecord(), sourceRecord(), {Row{1.0, 2.0, 3.0}, Row{4.0, 5.0, 6.0}}), "x reads one row");
+    const RecordCatalogue unnamed_failure{
+        .subject = "reader record", .channels = {{.name = "z"}, {.name = "y", .readout = readsFrom("source record", "a")}}};
+    EXPECT_EQ(refusal(unnamed_failure, sourceRecord(), {Row{1.0, 2.0, 3.0}, Row{4.0, 5.0, 6.0}}),
+              "Reader record channel 'y' reads one row of 'source record', which has 2.");
+    EXPECT_EQ(refusal(unnamed_failure, sourceRecord(), {}),
+              "Reader record channel 'y' reads one row of 'source record', which has 0.");
+}
+
+TEST(ChannelReadout, DeclarationsAreRefusedBeforeAnyRowIsRead)
+{
+    const auto reader = [](ChannelDeclaration channel) {
+        return RecordCatalogue{.subject = "reader record", .channels = {{.name = "z"}, std::move(channel)}};
+    };
+    auto two_components = sourceRecord();
+    two_components.channels[0].components = 2u;
+    const RecordCatalogue other{.subject = "other record", .channels = {{.name = "r"}}};
+    const std::vector<std::vector<Row>> row_sets{{}, {Row{1.0, 2.0, 3.0}}, {Row{1.0, 2.0, 3.0}, Row{4.0, 5.0, 6.0}}};
+    for (const auto& rows : row_sets) {
+        EXPECT_EQ(refusal(reader({.name = "x", .readout = readsFrom("source record", "missing", false, "rows")}),
+                          sourceRecord(), rows),
+                  "Reader record channel 'x' reads 'missing', which 'source record' does not declare.")
+            << rows.size() << " rows";
+        EXPECT_EQ(refusal(reader({.name = "x", .readout = readsFrom("source record", "a", false, "rows")}),
+                          two_components, rows),
+                  "Reader record channel 'x' reads 'a' of 'source record', and one of the two has more than one "
+                  "component.")
+            << rows.size() << " rows";
+        EXPECT_EQ(refusal(reader({.name = "x", .components = 3u, .readout = readsFrom("source record", "a")}),
+                          sourceRecord(), rows),
+                  "Reader record channel 'x' reads 'a' of 'source record', and one of the two has more than one "
+                  "component.")
+            << rows.size() << " rows";
+        EXPECT_EQ(refusal(readerRecord(), other, rows), "Reader record channel 'w' reads 'q', which 'other record' "
+                                                        "does not declare.")
+            << rows.size() << " rows";
+        EXPECT_EQ(refusal(reader({.name = "x"}), sourceRecord(), rows),
+                  "Reader record reads no channel of 'source record'.")
+            << rows.size() << " rows";
+    }
+}
+
+TEST(ChannelReadout, ProducerDefectsThrowLogicError)
+{
+    Row short_reader_row(3u);
+    const std::vector<Row> one_row{Row{1.0, 2.0, 3.0}};
+    EXPECT_THROW(systems::readChannels(readerRecord(), sourceRecord(), one_row, short_reader_row), std::logic_error);
+    Row reader_row(4u);
+    const std::vector<Row> short_row{Row{1.0, 2.0}};
+    EXPECT_THROW(systems::readChannels(readerRecord(), sourceRecord(), short_row, reader_row), std::logic_error);
+    EXPECT_EQ(reader_row, Row(4u)) << "nothing is written";
+}
+
 } // namespace
