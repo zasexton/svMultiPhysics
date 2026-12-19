@@ -6,6 +6,7 @@
 #include <cctype>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace svmp {
 namespace FE {
@@ -22,22 +23,24 @@ namespace {
            type == FT::InterfaceIntegral;
 }
 
-void collectReferencedFieldsImpl(const forms::FormExprNode& node,
-                                 std::vector<FieldId>& fields)
+void collectFieldReadsImpl(const forms::FormExprNode& node, FieldReads& reads)
 {
     using FT = forms::FormExprType;
     if (node.type() == FT::StateField || node.type() == FT::DiscreteField) {
-        const auto fid = node.fieldId();
-        FE_THROW_IF(!fid, InvalidArgumentException,
-                    "Derived result expression contains a field node without FieldId");
-        if (std::find(fields.begin(), fields.end(), *fid) == fields.end()) {
-            fields.push_back(*fid);
+        if (const auto fid = node.fieldId()) {
+            if (std::find(reads.fields.begin(), reads.fields.end(), *fid) == reads.fields.end()) {
+                reads.fields.push_back(*fid);
+            }
+        } else {
+            reads.unidentified_field = true;
         }
+    } else if (node.type() == FT::PreviousSolutionRef) {
+        reads.previous_solution = true;
     }
 
     for (const auto* child : node.children()) {
         if (child != nullptr) {
-            collectReferencedFieldsImpl(*child, fields);
+            collectFieldReadsImpl(*child, reads);
         }
     }
 }
@@ -110,13 +113,21 @@ void validateExpressionImpl(const forms::FormExprNode& node,
 
 } // namespace
 
+FieldReads collectFieldReads(const forms::FormExprNode& root)
+{
+    FieldReads reads;
+    collectFieldReadsImpl(root, reads);
+    return reads;
+}
+
 std::vector<FieldId> collectReferencedFields(const forms::FormExpr& expr)
 {
-    std::vector<FieldId> fields;
     FE_THROW_IF(!expr.isValid(), InvalidArgumentException,
                 "collectReferencedFields: invalid expression");
-    collectReferencedFieldsImpl(*expr.node(), fields);
-    return fields;
+    auto reads = collectFieldReads(*expr.node());
+    FE_THROW_IF(reads.unidentified_field, InvalidArgumentException,
+                "Derived result expression contains a field node without FieldId");
+    return std::move(reads.fields);
 }
 
 void validateDerivedResultDefinition(DerivedResultDefinition& def)

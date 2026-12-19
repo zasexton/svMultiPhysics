@@ -25,6 +25,7 @@
 #include "FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 #include "FE/Math/Matrix.h"
 #include "FE/Math/Vector.h"
+#include "FE/PostProcessing/DerivedResultRegistry.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
@@ -1051,23 +1052,6 @@ struct MassQuantity {
   return {.quantity = name};
 }
 
-[[nodiscard]] bool formReadsFields(const svmp::FE::forms::FormExprNode& node)
-{
-  using svmp::FE::forms::FormExprType;
-  const auto type = node.type();
-  if (type == FormExprType::DiscreteField ||
-      type == FormExprType::StateField ||
-      type == FormExprType::PreviousSolutionRef) {
-    return true;
-  }
-  for (const auto& child : node.childrenShared()) {
-    if (child && formReadsFields(*child)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /// Flags of the channels replaced in one record (for the totals).
 struct ReplacedChannels {
   bool volume{false};
@@ -1400,7 +1384,7 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
       if (ends_with("contact_line_friction_dissipation") || ends_with("wall_slip_dissipation")) {
         continue;  // evaluated on the contact stage
       }
-      if (solution.empty() && formReadsFields(*declaration.form.node())) {
+      if (solution.empty() && post::collectFieldReads(*declaration.form.node()).any()) {
         continue;
       }
       if (quantity == "kinetic_energy") {

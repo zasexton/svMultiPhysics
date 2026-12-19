@@ -8,6 +8,7 @@
 #include "Assembly/AssemblyKernel.h"
 #include "Assembly/StandardAssembler.h"
 #include "Assembly/TimeIntegrationContext.h"
+#include "Constitutive/ExpressionLaw.h"
 #include "Core/FEException.h"
 #include "Dofs/EntityDofMap.h"
 #include "Forms/FormExpr.h"
@@ -23,7 +24,9 @@
 #include "Systems/FESystem.h"
 
 #include <memory>
+#include <set>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -41,7 +44,12 @@ using svmp::FE::InvalidArgumentException;
 using svmp::FE::NotImplementedException;
 using svmp::FE::Real;
 using svmp::FE::forms::FormExpr;
+using svmp::FE::forms::FormExprNode;
+using svmp::FE::forms::FormExprType;
+using svmp::FE::post::collectFieldReads;
+using svmp::FE::post::collectReferencedFields;
 using svmp::FE::post::DerivedResultBuilder;
+using svmp::FE::post::FieldReads;
 using svmp::FE::post::DerivedResultDefinition;
 using svmp::FE::post::DerivedResultOverwritePolicy;
 using svmp::FE::post::DerivedResultPolicy;
@@ -110,6 +118,31 @@ void setVertexValue(FESystem& system,
     ASSERT_GE(dof, 0);
     ASSERT_LT(static_cast<std::size_t>(dof), u.size());
     u[static_cast<std::size_t>(dof)] = value;
+}
+
+/// A StateField node that names no field id.
+class UnidentifiedStateFieldNode final : public FormExprNode {
+public:
+    [[nodiscard]] FormExprType type() const noexcept override { return FormExprType::StateField; }
+    [[nodiscard]] std::string toString() const override { return "unidentified"; }
+    [[nodiscard]] bool hasTest() const noexcept override { return false; }
+    [[nodiscard]] bool hasTrial() const noexcept override { return false; }
+};
+
+/// Whether children() and childrenShared() of every node under @p node name
+/// the same children in the same order.
+void expectChildListsAgree(const FormExprNode& node, std::set<FormExprType>& types)
+{
+    types.insert(node.type());
+    const auto raw = node.children();
+    const auto shared = node.childrenShared();
+    ASSERT_EQ(raw.size(), shared.size()) << node.toString();
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        EXPECT_EQ(raw[i], shared[i].get()) << node.toString() << " child " << i;
+        if (shared[i]) {
+            expectChildListsAgree(*shared[i], types);
+        }
+    }
 }
 
 } // namespace
@@ -245,6 +278,133 @@ TEST(DerivedResultValidation, AllowsFutureScopesButEvaluatorCanRejectThem)
     EXPECT_NO_THROW(registry.registerDefinition(std::move(face_result)));
     ASSERT_EQ(registry.all().size(), 1u);
     EXPECT_EQ(registry.all()[0].scope, DerivedResultScope::Face);
+}
+
+TEST(FieldReadQuery, ReportsFieldIdsInFirstOccurrenceOrderAndTheReadsThatNameNoId)
+{
+    auto space = quadH1Space();
+    const auto a = FormExpr::stateField(FieldId{7}, *space, "a");
+    const auto b = FormExpr::discreteField(FieldId{3}, *space, "b");
+    const auto form = (a * b + a + FormExpr::previousSolution(1) * b).dx();
+
+    const auto reads = collectFieldReads(*form.node());
+    EXPECT_EQ(reads.fields, (std::vector<FieldId>{7, 3}));
+    EXPECT_TRUE(reads.previous_solution);
+    EXPECT_FALSE(reads.unidentified_field);
+    EXPECT_TRUE(reads.any());
+    // The id list leaves the previous-solution read out.
+    EXPECT_EQ(collectReferencedFields(form), reads.fields);
+
+    // A read of the previous solution alone is a read, with no field id.
+    const auto previous = FormExpr::constant(2.0) * FormExpr::previousSolution(2);
+    const auto previous_reads = collectFieldReads(*previous.node());
+    EXPECT_TRUE(previous_reads.fields.empty());
+    EXPECT_TRUE(previous_reads.previous_solution);
+    EXPECT_FALSE(previous_reads.unidentified_field);
+    EXPECT_TRUE(previous_reads.any());
+    EXPECT_TRUE(collectReferencedFields(previous).empty());
+
+    // Test and trial functions, constants, time and coordinates are no reads.
+    const auto none = FormExpr::testFunction(*space, "v") * FormExpr::trialFunction(*space, "u") +
+                      FormExpr::constant(1.0) + FormExpr::time() * FormExpr::coordinate().component(0);
+    const auto no_reads = collectFieldReads(*none.node());
+    EXPECT_TRUE(no_reads.fields.empty());
+    EXPECT_FALSE(no_reads.previous_solution);
+    EXPECT_FALSE(no_reads.unidentified_field);
+    EXPECT_FALSE(no_reads.any());
+}
+
+TEST(FieldReadQuery, AFieldNodeWithoutAnIdIsReportedAndOnlyTheIdListRefusesIt)
+{
+    auto space = quadH1Space();
+    const FormExpr unidentified(std::make_shared<UnidentifiedStateFieldNode>());
+    const auto form = FormExpr::constant(2.0) * unidentified + FormExpr::stateField(FieldId{4}, *space, "c");
+
+    FieldReads reads;
+    ASSERT_NO_THROW(reads = collectFieldReads(*form.node()));
+    EXPECT_TRUE(reads.unidentified_field);
+    EXPECT_EQ(reads.fields, (std::vector<FieldId>{4}));
+    EXPECT_FALSE(reads.previous_solution);
+    EXPECT_TRUE(reads.any());
+    EXPECT_TRUE(collectFieldReads(*unidentified.node()).any());
+
+    try {
+        (void)collectReferencedFields(form);
+        ADD_FAILURE() << "an unidentified field node was listed";
+    } catch (const InvalidArgumentException& error) {
+        EXPECT_NE(std::string(error.what()).find("Derived result expression contains a field node without FieldId"),
+                  std::string::npos)
+            << error.what();
+    }
+    EXPECT_THROW((void)collectReferencedFields(FormExpr{}), InvalidArgumentException);
+
+    auto definition = DerivedResultBuilder("unidentified")
+        .scope(DerivedResultScope::Cell)
+        .policy(DerivedResultPolicy::CellAverage)
+        .shape(FEQuantityShape::scalar())
+        .expression(form)
+        .build();
+    EXPECT_THROW(validateDerivedResultDefinition(definition), InvalidArgumentException);
+}
+
+TEST(FieldReadQuery, ChildrenAndSharedChildrenAgreeOnEveryNodeClassThatHasChildren)
+{
+    // One form for each node class of FormExpr.cpp that overrides children()
+    // and childrenShared(), each holding its own field: the walk through
+    // children() must find the field, and both lists must agree at every node.
+    using Kind = svmp::FE::forms::Value<Real>::Kind;
+    using svmp::FE::forms::GeometryConfiguration;
+    auto space = quadH1Space();
+    const auto field = [&](int id) { return FormExpr::stateField(static_cast<FieldId>(id), *space, "f"); };
+    const auto c = FormExpr::constant(0.5);
+    const auto matrix = [&](int id) { return FormExpr::asTensor({{field(id), c}, {c, field(id)}}); };
+    const auto scale = svmp::FE::forms::law("test::field_read_scale", Kind::Scalar, Kind::Scalar,
+                                            [](const FormExpr& x, int) { return 2.0 * x; });
+    const std::vector<std::pair<FormExprType, FormExpr>> forms{
+        {FormExprType::BoundaryFunctionalSymbol, FormExpr::boundaryIntegral(field(1), 3, "q")},
+        {FormExprType::Pullback,
+         FormExpr::pullback(field(2), GeometryConfiguration::Current, GeometryConfiguration::Reference)},
+        {FormExprType::Gradient, field(3).grad()},
+        {FormExprType::SmoothMin, field(4).smoothMin(c, c)},
+        {FormExprType::SmoothMax, c.smoothMax(field(5), c)},
+        {FormExprType::SymmetricEigenvectorDirectionalDerivative,
+         FormExpr::symmetricEigenvectorDirectionalDerivative(matrix(6), matrix(6), 0)},
+        {FormExprType::HistoryWeightedSum, FormExpr::historyWeightedSum({c, field(7)})},
+        {FormExprType::HistoryConvolution, FormExpr::historyConvolution({field(8)})},
+        {FormExprType::SymmetricEigenvalueDirectionalDerivative,
+         FormExpr::symmetricEigenvalueDirectionalDerivative(matrix(9), matrix(9), 1)},
+        {FormExprType::SymmetricEigenvalueDirectionalDerivativeWrtA,
+         FormExpr::symmetricEigenvalueDirectionalDerivativeWrtA(c, c, matrix(10), 0)},
+        {FormExprType::Add, c + field(11)},
+        {FormExprType::MatrixPowerDirectionalDerivative,
+         FormExpr::matrixPowDirectionalDerivative(c, c, field(12))},
+        {FormExprType::Conditional, c.lt(field(13)).conditional(c, c)},
+        {FormExprType::AsVector, FormExpr::asVector({c, field(14)})},
+        {FormExprType::AsTensor, matrix(15)},
+        {FormExprType::Constitutive, scale(field(16))},
+    };
+    ASSERT_EQ(forms.size(), 16u);
+    FormExpr every = c;
+    for (std::size_t i = 0; i < forms.size(); ++i) {
+        const auto& [type, form] = forms[i];
+        SCOPED_TRACE(form.toString());
+        ASSERT_TRUE(form.isValid());
+        EXPECT_EQ(form.node()->type(), type);
+        std::set<FormExprType> types;
+        expectChildListsAgree(*form.node(), types);
+        EXPECT_EQ(collectFieldReads(*form.node()).fields, (std::vector<FieldId>{static_cast<FieldId>(i + 1)}));
+        every = every + form;
+    }
+    std::set<FormExprType> types;
+    expectChildListsAgree(*every.node(), types);
+    for (const auto& [type, form] : forms) {
+        EXPECT_EQ(types.count(type), 1u) << form.toString();
+    }
+    const auto reads = collectFieldReads(*every.node());
+    ASSERT_EQ(reads.fields.size(), forms.size());
+    for (std::size_t i = 0; i < forms.size(); ++i) {
+        EXPECT_EQ(reads.fields[i], static_cast<FieldId>(i + 1));
+    }
 }
 
 TEST(DerivedResultTypes, MapsDirectMeshFieldScopes)
