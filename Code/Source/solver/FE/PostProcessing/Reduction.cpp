@@ -63,20 +63,28 @@ Real ReductionEvaluator::sampleWeight(const ReductionSample& sample, bool weight
     return sample.weight;
 }
 
+void ReductionEvaluator::accumulateThreshold(
+    const ThresholdReductionDefinition& definition,
+    const ReductionSample& sample,
+    ThresholdReductionResult& result)
+{
+    ++result.sample_count;
+    if (!sampleInRegion(definition.region, sample)) {
+        return;
+    }
+    if (matchesThreshold(sample.value, definition.sense, definition.threshold)) {
+        ++result.matching_count;
+        result.measure += sampleWeight(sample, definition.weighted);
+    }
+}
+
 ThresholdReductionResult ReductionEvaluator::thresholdMeasure(
     const ThresholdReductionDefinition& definition,
     std::span<const ReductionSample> samples)
 {
     ThresholdReductionResult result;
-    result.sample_count = static_cast<std::uint64_t>(samples.size());
     for (const auto& sample : samples) {
-        if (!sampleInRegion(definition.region, sample)) {
-            continue;
-        }
-        if (matchesThreshold(sample.value, definition.sense, definition.threshold)) {
-            ++result.matching_count;
-            result.measure += sampleWeight(sample, definition.weighted);
-        }
+        accumulateThreshold(definition, sample, result);
     }
     return result;
 }

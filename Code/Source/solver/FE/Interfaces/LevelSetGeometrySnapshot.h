@@ -26,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -45,6 +46,27 @@ enum class LevelSetGeometryRuleRole : std::uint8_t {
     PositiveExteriorBoundary,
     Contact
 };
+
+/// The volume role of the active side @p side: NegativeVolume for the
+/// Negative side, PositiveVolume otherwise.
+[[nodiscard]] constexpr LevelSetGeometryRuleRole activeVolumeRole(
+    geometry::CutIntegrationSide side) noexcept
+{
+    return side == geometry::CutIntegrationSide::Negative
+               ? LevelSetGeometryRuleRole::NegativeVolume
+               : LevelSetGeometryRuleRole::PositiveVolume;
+}
+
+/// The exterior-boundary role of the active side @p side:
+/// NegativeExteriorBoundary for the Negative side, PositiveExteriorBoundary
+/// otherwise.
+[[nodiscard]] constexpr LevelSetGeometryRuleRole activeExteriorBoundaryRole(
+    geometry::CutIntegrationSide side) noexcept
+{
+    return side == geometry::CutIntegrationSide::Negative
+               ? LevelSetGeometryRuleRole::NegativeExteriorBoundary
+               : LevelSetGeometryRuleRole::PositiveExteriorBoundary;
+}
 
 enum class LevelSetGeometryRetention : std::uint8_t {
     Retained,
@@ -408,14 +430,69 @@ private:
 };
 
 /**
+ * Calls @p visit(record) for every retained, rank-owned rule record of
+ * @p snapshot (locally_owned set, retention Retained), in rules() order.
+ */
+template <class Visit>
+void forEachOwnedRetainedRule(const LevelSetGeometrySnapshot& snapshot,
+                              Visit&& visit)
+{
+    for (const auto& record : snapshot.rules()) {
+        if (!record.locally_owned ||
+            record.retention != LevelSetGeometryRetention::Retained) {
+            continue;
+        }
+        visit(record);
+    }
+}
+
+/**
  * The number of quadrature points of the retained, rank-owned rules of
  * @p role (classification-only volume records are rematerialized, which
- * needs @p mesh).
+ * needs @p mesh): a fold over forEachOwnedRetainedRule.
  */
 [[nodiscard]] std::size_t ownedSnapshotRulePointCount(
     const LevelSetGeometrySnapshot& snapshot,
     LevelSetGeometryRuleRole role,
     const assembly::IMeshAccess* mesh = nullptr);
+
+/// The boundary markers of the contact and active-boundary domains of
+/// @p snapshot, ascending and unique.
+[[nodiscard]] std::vector<int> snapshotBoundaryMarkers(
+    const LevelSetGeometrySnapshot& snapshot);
+
+/// The texts activeSideBoundaryMarkers throws (std::invalid_argument) for a
+/// retained, rank-owned rule without a boundary marker, by its role.
+struct SnapshotMarkerTexts {
+    std::string_view exterior_boundary_rule_without_marker{};
+    std::string_view contact_rule_without_marker{};
+};
+
+/**
+ * The boundary markers of the active side @p side of @p snapshot, ascending
+ * and unique: the @p declared markers, snapshotBoundaryMarkers, and the boundary marker of
+ * every retained, rank-owned rule of role activeExteriorBoundaryRole(side)
+ * or Contact (visited by forEachOwnedRetainedRule).  Throws
+ * std::invalid_argument with the text of @p texts for the rule's role when
+ * such a rule has a negative marker.  Rank-local.
+ */
+[[nodiscard]] std::vector<int> activeSideBoundaryMarkers(
+    const LevelSetGeometrySnapshot& snapshot,
+    geometry::CutIntegrationSide side,
+    std::span<const int> declared,
+    const SnapshotMarkerTexts& texts);
+
+/**
+ * The normal length h_n = 2 |K| / |G| of the rule @p record in its parent
+ * cell K of measure @p parent_measure, where |G| is the rule's physical
+ * measure (for an interface rule, the measure of the interface in K).
+ */
+[[nodiscard]] inline Real interfaceNormalLength(
+    Real parent_measure,
+    const LevelSetGeometryRuleRecord& record) noexcept
+{
+    return Real{2.0} * parent_measure / record.physical_rule.physical_measure;
+}
 
 [[nodiscard]] std::shared_ptr<const LevelSetGeometrySnapshot>
 buildLevelSetGeometrySnapshot(

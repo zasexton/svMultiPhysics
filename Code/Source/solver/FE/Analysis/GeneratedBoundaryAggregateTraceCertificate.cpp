@@ -1943,12 +1943,7 @@ struct LocalData {
                     "fragment");
             }
             const auto role =
-                report.active_side ==
-                        geometry::CutIntegrationSide::Negative
-                    ? interfaces::LevelSetGeometryRuleRole::
-                          NegativeExteriorBoundary
-                    : interfaces::LevelSetGeometryRuleRole::
-                          PositiveExteriorBoundary;
+                interfaces::activeExteriorBoundaryRole(report.active_side);
             const auto record = std::find_if(
                 selected.snapshot->rules().begin(),
                 selected.snapshot->rules().end(),

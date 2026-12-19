@@ -4308,11 +4308,9 @@ std::size_t ownedSnapshotRulePointCount(
     const assembly::IMeshAccess* mesh)
 {
     std::size_t count = 0u;
-    for (const auto& stored_record : snapshot.rules()) {
-        if (!stored_record.locally_owned ||
-            stored_record.retention != LevelSetGeometryRetention::Retained ||
-            stored_record.role != role) {
-            continue;
+    forEachOwnedRetainedRule(snapshot, [&](const LevelSetGeometryRuleRecord& stored_record) {
+        if (stored_record.role != role) {
+            return;
         }
         std::optional<LevelSetGeometryRuleRecord> rematerialized;
         const auto& record = integrationRecord(
@@ -4323,8 +4321,53 @@ std::size_t ownedSnapshotRulePointCount(
                 "level-set snapshot quadrature-point count found mismatched reference and physical rule points");
         }
         count += record.physical_rule.points.size();
-    }
+    });
     return count;
+}
+
+std::vector<int> snapshotBoundaryMarkers(const LevelSetGeometrySnapshot& snapshot)
+{
+    std::vector<int> markers;
+    markers.reserve(snapshot.contactDomains().size() +
+                    snapshot.activeBoundaryDomains().size());
+    for (const auto& contact : snapshot.contactDomains()) {
+        markers.push_back(contact.boundaryMarker());
+    }
+    for (const auto& active : snapshot.activeBoundaryDomains()) {
+        markers.push_back(active.request().boundary_marker);
+    }
+    std::sort(markers.begin(), markers.end());
+    markers.erase(std::unique(markers.begin(), markers.end()), markers.end());
+    return markers;
+}
+
+std::vector<int> activeSideBoundaryMarkers(
+    const LevelSetGeometrySnapshot& snapshot,
+    geometry::CutIntegrationSide side,
+    std::span<const int> declared,
+    const SnapshotMarkerTexts& texts)
+{
+    std::vector<int> markers = snapshotBoundaryMarkers(snapshot);
+    markers.insert(markers.end(), declared.begin(), declared.end());
+    const auto exterior_role = activeExteriorBoundaryRole(side);
+    forEachOwnedRetainedRule(snapshot, [&](const LevelSetGeometryRuleRecord& record) {
+        if (record.role == exterior_role) {
+            if (record.physical_boundary_marker < 0) {
+                throw std::invalid_argument(
+                    std::string(texts.exterior_boundary_rule_without_marker));
+            }
+            markers.push_back(record.physical_boundary_marker);
+        } else if (record.role == LevelSetGeometryRuleRole::Contact) {
+            if (record.physical_boundary_marker < 0) {
+                throw std::invalid_argument(
+                    std::string(texts.contact_rule_without_marker));
+            }
+            markers.push_back(record.physical_boundary_marker);
+        }
+    });
+    std::sort(markers.begin(), markers.end());
+    markers.erase(std::unique(markers.begin(), markers.end()), markers.end());
+    return markers;
 }
 
 LevelSetGeometryRuleRecord materializeLevelSetGeometryRuleRecord(
@@ -5077,17 +5120,8 @@ buildLevelSetGeometrySnapshot(
                 throw std::invalid_argument(
                     "level-set active-boundary rule has no authoritative source fragment");
             }
-            const auto role = active.request().side ==
-                                      geometry::CutIntegrationSide::Negative
-                                  ? LevelSetGeometryRuleRole::
-                                        NegativeExteriorBoundary
-                                  : LevelSetGeometryRuleRole::
-                                        PositiveExteriorBoundary;
-            const auto volume_role =
-                active.request().side ==
-                        geometry::CutIntegrationSide::Negative
-                    ? LevelSetGeometryRuleRole::NegativeVolume
-                    : LevelSetGeometryRuleRole::PositiveVolume;
+            const auto role = activeExteriorBoundaryRole(active.request().side);
+            const auto volume_role = activeVolumeRole(active.request().side);
             const auto parent_cell_global_id =
                 rule.provenance.parent_entity_global_id;
             bool has_retained_parent_volume;

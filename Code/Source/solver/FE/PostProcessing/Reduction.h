@@ -123,6 +123,18 @@ public:
 
     static Real sampleWeight(const ReductionSample& sample, bool weighted);
 
+    /**
+     * Adds one sample to @p result as thresholdMeasure counts it: the sample
+     * counts in sample_count; when it lies in the region and passes the
+     * threshold, it also counts in matching_count and its weight is added to
+     * measure.  A NaN value passes no threshold.
+     */
+    static void accumulateThreshold(
+        const ThresholdReductionDefinition& definition,
+        const ReductionSample& sample,
+        ThresholdReductionResult& result);
+
+    /// accumulateThreshold over @p samples in order, from an empty result.
     static ThresholdReductionResult thresholdMeasure(
         const ThresholdReductionDefinition& definition,
         std::span<const ReductionSample> samples);

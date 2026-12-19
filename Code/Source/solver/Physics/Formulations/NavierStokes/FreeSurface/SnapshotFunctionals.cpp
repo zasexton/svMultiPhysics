@@ -13,6 +13,7 @@
 #include <numbers>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
@@ -49,6 +50,14 @@ namespace {
     return std::sqrt(dot(point, point));
 }
 
+// The texts of the layout's boundary markers (activeSideBoundaryMarkers).
+constexpr SnapshotMarkerTexts kLayoutMarkerTexts{
+    .exterior_boundary_rule_without_marker =
+        "free-surface functional encountered exterior-boundary geometry without a physical marker",
+    .contact_rule_without_marker =
+        "free-surface functional encountered contact geometry without a physical marker",
+};
+
 } // namespace
 
 FreeSurfaceDiscreteFunctionalState freeSurfaceDiscreteFunctionalLayout(
@@ -69,6 +78,7 @@ FreeSurfaceDiscreteFunctionalState freeSurfaceDiscreteFunctionalLayout(
             "free-surface functional requires a finite volume multiplier");
     }
     std::map<int, FreeSurfaceDiscreteWallFunctionalState> walls;
+    std::vector<int> declared_walls;
     for (const auto& coefficient : parameters.young_wall_coefficients) {
         if (coefficient.boundary_marker < 0 ||
             !std::isfinite(
@@ -87,22 +97,8 @@ FreeSurfaceDiscreteFunctionalState freeSurfaceDiscreteFunctionalLayout(
             throw std::invalid_argument(
                 "free-surface functional has duplicate coefficients for one physical boundary");
         }
+        declared_walls.push_back(coefficient.boundary_marker);
     }
-    const auto ensure_geometry_wall = [&walls](int boundary_marker) {
-        auto& wall = walls[boundary_marker];
-        wall.boundary_marker = boundary_marker;
-    };
-    for (const auto& contact : snapshot.contactDomains()) {
-        ensure_geometry_wall(contact.boundaryMarker());
-    }
-    for (const auto& active : snapshot.activeBoundaryDomains()) {
-        ensure_geometry_wall(active.request().boundary_marker);
-    }
-
-    const auto wall_role =
-        parameters.active_side == geometry::CutIntegrationSide::Negative
-            ? LevelSetGeometryRuleRole::NegativeExteriorBoundary
-            : LevelSetGeometryRuleRole::PositiveExteriorBoundary;
 
     FreeSurfaceDiscreteFunctionalState state;
     state.snapshot_revision_key =
@@ -111,30 +107,14 @@ FreeSurfaceDiscreteFunctionalState freeSurfaceDiscreteFunctionalLayout(
     state.surface_tension = parameters.surface_tension;
     state.volume_multiplier = parameters.volume_multiplier;
 
-    // Every wall the owned retained rules touch is a wall of the layout.
-    for (const auto& record : snapshot.rules()) {
-        if (!record.locally_owned ||
-            record.retention != LevelSetGeometryRetention::Retained) {
-            continue;
-        }
-        if (record.role == wall_role) {
-            if (record.physical_boundary_marker < 0) {
-                throw std::invalid_argument(
-                    "free-surface functional encountered exterior-boundary geometry without a physical marker");
-            }
-            ensure_geometry_wall(record.physical_boundary_marker);
-        } else if (record.role == LevelSetGeometryRuleRole::Contact) {
-            if (record.physical_boundary_marker < 0) {
-                throw std::invalid_argument(
-                    "free-surface functional encountered contact geometry without a physical marker");
-            }
-            ensure_geometry_wall(record.physical_boundary_marker);
-        }
-    }
-
-    state.walls.reserve(walls.size());
-    for (auto& [boundary_marker, wall] : walls) {
-        (void)boundary_marker;
+    // The walls with a coefficient and every wall the snapshot's domains or
+    // its owned retained rules of the liquid side touch.
+    const auto boundary_markers = activeSideBoundaryMarkers(
+        snapshot, parameters.active_side, declared_walls, kLayoutMarkerTexts);
+    state.walls.reserve(boundary_markers.size());
+    for (const int boundary_marker : boundary_markers) {
+        auto& wall = walls[boundary_marker];
+        wall.boundary_marker = boundary_marker;
         state.walls.push_back(wall);
     }
     return state;

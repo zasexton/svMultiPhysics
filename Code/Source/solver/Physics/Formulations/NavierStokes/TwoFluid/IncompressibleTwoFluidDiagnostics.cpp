@@ -335,11 +335,7 @@ evaluateLocalIncompressibleTwoFluidDiagnostics(
         state.prescribed_viscous_traction_jump_error_squared = Real{0.0};
     }
 
-    for (const auto& record : snapshot.rules()) {
-        if (!record.locally_owned ||
-            record.retention != LevelSetGeometryRetention::Retained) {
-            continue;
-        }
+    forEachOwnedRetainedRule(snapshot, [&](const LevelSetGeometryRuleRecord& record) {
         const bool negative_volume =
             record.role == LevelSetGeometryRuleRole::NegativeVolume;
         const bool positive_volume =
@@ -385,10 +381,10 @@ evaluateLocalIncompressibleTwoFluidDiagnostics(
                     point_index,
                     weight);
             }
-            continue;
+            return;
         }
         if (record.role != LevelSetGeometryRuleRole::Interface) {
-            continue;
+            return;
         }
         if (record.reference_rule.kind !=
                 geometry::CutQuadratureKind::Interface ||
@@ -403,9 +399,7 @@ evaluateLocalIncompressibleTwoFluidDiagnostics(
         }
         const auto parent = record.reference_rule.provenance.parent_entity;
         const Real parent_measure = cell_measure.physical_cell_measure(parent);
-        const Real h_normal =
-            Real{2.0} * parent_measure /
-            record.physical_rule.physical_measure;
+        const Real h_normal = interfaceNormalLength(parent_measure, record);
         if (!std::isfinite(parent_measure) || !(parent_measure > Real{0.0}) ||
             !std::isfinite(h_normal) || !(h_normal > Real{0.0})) {
             throw std::invalid_argument(
@@ -621,7 +615,7 @@ evaluateLocalIncompressibleTwoFluidDiagnostics(
                     dot(stress_residual, stress_residual) * weight;
             }
         }
-    }
+    });
     requireFiniteAccumulator(state);
     return state;
 }

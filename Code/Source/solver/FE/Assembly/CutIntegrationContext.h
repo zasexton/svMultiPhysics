@@ -1821,13 +1821,8 @@ public:
                     !volume_side_filter.has_value() ||
                     *volume_side_filter == active.request().side;
                 for (const auto& fragment : active.fragments()) {
-                    const auto role =
-                        active.request().side ==
-                                geometry::CutIntegrationSide::Negative
-                            ? interfaces::LevelSetGeometryRuleRole::
-                                  NegativeExteriorBoundary
-                            : interfaces::LevelSetGeometryRuleRole::
-                                  PositiveExteriorBoundary;
+                    const auto role = interfaces::activeExteriorBoundaryRole(
+                        active.request().side);
                     const auto found = first_active_boundary_records.find(
                         ActiveBoundaryRecordKey{
                             role,

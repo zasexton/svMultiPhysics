@@ -316,14 +316,13 @@ resolveLevelSetWallContactConstraints(
       bool local_parent_ids_valid = true;
       bool local_rules_valid = true;
       std::string local_rule_diagnostic;
-      for (const auto& record : snapshot.rules()) {
+      svmp::FE::interfaces::forEachOwnedRetainedRule(
+          snapshot,
+          [&](const svmp::FE::interfaces::LevelSetGeometryRuleRecord& record) {
         if (record.role != svmp::FE::interfaces::
                                LevelSetGeometryRuleRole::Contact ||
-            record.retention != svmp::FE::interfaces::
-                                    LevelSetGeometryRetention::Retained ||
-            record.physical_boundary_marker != boundary_marker ||
-            !record.locally_owned) {
-          continue;
+            record.physical_boundary_marker != boundary_marker) {
+          return;
         }
         const auto parent =
             record.reference_rule.provenance.parent_entity_global_id;
@@ -331,7 +330,7 @@ resolveLevelSetWallContactConstraints(
             parent != svmp::FE::INVALID_GLOBAL_INDEX &&
             local_parent_ids_valid;
         if (parent == svmp::FE::INVALID_GLOBAL_INDEX) {
-          continue;
+          return;
         }
         try {
           wall_constraints.push_back(makeAcceptedSnapshotWallConstraint(
@@ -342,7 +341,7 @@ resolveLevelSetWallContactConstraints(
           local_rules_valid = false;
           local_rule_diagnostic = error.what();
         }
-      }
+      });
       if (globalMinDouble(local_parent_ids_valid ? 1.0 : 0.0, comm) != 1.0) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Wall-aware level-set maintenance found a contact rule without a partition-independent parent identity.");

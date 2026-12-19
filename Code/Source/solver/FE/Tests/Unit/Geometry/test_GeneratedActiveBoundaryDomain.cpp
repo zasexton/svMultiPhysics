@@ -8320,3 +8320,138 @@ TEST(CutIntegrationSnapshotLookup, RefusesASecondSnapshotOfOneRevisionKeyAndKeep
                   first);
     });
 }
+
+namespace {
+
+using Side = FE::geometry::CutIntegrationSide;
+using Role = interfaces::LevelSetGeometryRuleRole;
+
+/// A reference triangle with its two wall faces y = 0 and x = 0 (marker
+/// @p wall_marker), cut by phi = y - 1/2, which meets the wall x = 0.
+SingleQuadBoundaryMesh triangleWallMesh(int wall_marker)
+{
+    return SingleQuadBoundaryMesh(
+        wall_marker, 0, 1, 0, true, FE::ElementType::Triangle3,
+        {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}},
+        /*expose_opposite_face=*/true);
+}
+
+/// The retained, rank-owned rule records of @p snapshot, by a plain filter.
+std::vector<const interfaces::LevelSetGeometryRuleRecord*> ownedRetainedRecords(
+    const interfaces::LevelSetGeometrySnapshot& snapshot)
+{
+    std::vector<const interfaces::LevelSetGeometryRuleRecord*> records;
+    for (const auto& record : snapshot.rules()) {
+        if (record.locally_owned &&
+            record.retention == interfaces::LevelSetGeometryRetention::Retained) {
+            records.push_back(&record);
+        }
+    }
+    return records;
+}
+
+} // namespace
+
+TEST(SnapshotRuleTraversal, ActiveSideRolesFollowTheSide)
+{
+    static_assert(interfaces::activeVolumeRole(Side::Negative) == Role::NegativeVolume);
+    static_assert(interfaces::activeVolumeRole(Side::Positive) == Role::PositiveVolume);
+    static_assert(interfaces::activeExteriorBoundaryRole(Side::Negative) ==
+                  Role::NegativeExteriorBoundary);
+    static_assert(interfaces::activeExteriorBoundaryRole(Side::Positive) ==
+                  Role::PositiveExteriorBoundary);
+    // Any side other than Negative selects the positive roles, as every
+    // adopted ternary did.
+    EXPECT_EQ(interfaces::activeVolumeRole(Side::Interface), Role::PositiveVolume);
+    EXPECT_EQ(interfaces::activeExteriorBoundaryRole(Side::Interface),
+              Role::PositiveExteriorBoundary);
+}
+
+TEST(SnapshotRuleTraversal, VisitsTheOwnedRetainedRulesInRuleOrderOnBothCellKinds)
+{
+    forSimplexAndQuadSnapshots(/*wall_marker=*/21, [](const auto& build) {
+        const auto snapshot = build(171);
+        ASSERT_NE(snapshot, nullptr);
+        std::vector<const interfaces::LevelSetGeometryRuleRecord*> visited;
+        interfaces::forEachOwnedRetainedRule(
+            *snapshot,
+            [&](const interfaces::LevelSetGeometryRuleRecord& record) { visited.push_back(&record); });
+        EXPECT_EQ(visited, ownedRetainedRecords(*snapshot));
+        EXPECT_FALSE(visited.empty());
+        for (const auto role : {Role::NegativeVolume, Role::PositiveVolume, Role::Interface,
+                                Role::NegativeExteriorBoundary, Role::PositiveExteriorBoundary,
+                                Role::Contact}) {
+            std::size_t points = 0u;
+            for (const auto* record : visited) {
+                points += record->role == role ? record->physical_rule.points.size() : 0u;
+            }
+            EXPECT_EQ(interfaces::ownedSnapshotRulePointCount(*snapshot, role), points);
+        }
+    });
+
+    // Pruned rules are skipped: the liquid phi = y - 2^-29 < 0 of the unit
+    // triangle is pruned with its interface, contact and wall rules.
+    const SingleQuadBoundaryMesh mesh = triangleWallMesh(13);
+    const FE::Real delta = std::ldexp(FE::Real{1.0}, -29);
+    interfaces::LevelSetGeometrySnapshotPolicy policy;
+    policy.minimum_retained_volume_fraction =
+        FE::assembly::CutIntegrationContext::minGeneratedCutVolumeFraction();
+    policy.interface_retention_side = Side::Negative;
+    const auto pruned = triangleCutSnapshot(mesh, 181, 13, {{-delta, -delta, 1.0 - delta}}, policy);
+    ASSERT_NE(pruned, nullptr);
+    std::size_t pruned_count = 0u;
+    for (const auto& record : pruned->rules()) {
+        pruned_count +=
+            record.retention == interfaces::LevelSetGeometryRetention::PrunedSmallVolume ? 1u : 0u;
+    }
+    EXPECT_GT(pruned_count, 0u);
+    std::vector<const interfaces::LevelSetGeometryRuleRecord*> visited;
+    interfaces::forEachOwnedRetainedRule(
+        *pruned, [&](const auto& record) { visited.push_back(&record); });
+    EXPECT_EQ(visited, ownedRetainedRecords(*pruned));
+    EXPECT_EQ(visited.size() + pruned_count, pruned->rules().size());
+}
+
+TEST(SnapshotRuleTraversal, ListsTheBoundaryMarkersOfTheActiveSide)
+{
+    constexpr int wall_marker = 23;
+    forSimplexAndQuadSnapshots(wall_marker, [](const auto& build) {
+        const auto snapshot = build(173);
+        ASSERT_NE(snapshot, nullptr);
+        EXPECT_EQ(interfaces::snapshotBoundaryMarkers(*snapshot), std::vector<int>{wall_marker});
+        const interfaces::SnapshotMarkerTexts texts{
+            .exterior_boundary_rule_without_marker = "exterior rule without marker",
+            .contact_rule_without_marker = "contact rule without marker"};
+        for (const auto side : {Side::Negative, Side::Positive}) {
+            EXPECT_EQ(interfaces::activeSideBoundaryMarkers(*snapshot, side, {}, texts),
+                      std::vector<int>{wall_marker});
+            const std::vector<int> declared{40, wall_marker, 3, 40};
+            EXPECT_EQ(interfaces::activeSideBoundaryMarkers(*snapshot, side, declared, texts),
+                      (std::vector<int>{3, wall_marker, 40}));
+        }
+    });
+}
+
+TEST(SnapshotRuleTraversal, InterfaceNormalLengthIsTwiceTheCellOverTheInterfaceMeasure)
+{
+    // The unit square cut by x = 1/2 (|K| = 1, |G| = 1) and the reference
+    // triangle cut by y = 1/2 (|K| = 1/2, |G| = 1/2): h_n = 2 |K| / |G| = 2.
+    forSimplexAndQuadSnapshots(/*wall_marker=*/25, [](const auto& build) {
+        const auto snapshot = build(175);
+        ASSERT_NE(snapshot, nullptr);
+        // One cell: its measure is the sum of its two phase volumes.
+        const FE::Real cell_measure = snapshot->ledger().unpruned_negative_physical_volume +
+                                      snapshot->ledger().unpruned_positive_physical_volume;
+        std::size_t interface_rules = 0u;
+        interfaces::forEachOwnedRetainedRule(*snapshot, [&](const auto& record) {
+            if (record.role != Role::Interface) {
+                return;
+            }
+            ++interface_rules;
+            const FE::Real length = interfaces::interfaceNormalLength(cell_measure, record);
+            EXPECT_EQ(length, FE::Real{2.0} * cell_measure / record.physical_rule.physical_measure);
+            EXPECT_NEAR(length, 2.0, 1.0e-14);
+        });
+        EXPECT_EQ(interface_rules, 1u);
+    });
+}

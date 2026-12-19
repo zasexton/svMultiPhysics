@@ -449,11 +449,9 @@ void appendCutStructureFingerprints(
                               std::uint64_t, std::uint64_t, std::uint64_t,
                               std::uint64_t>;
   std::map<svmp::FE::GlobalIndex, std::set<RuleKind>> rules_by_cell;
-  for (const auto& rule : binding.snapshot->rules()) {
-    if (!rule.locally_owned ||
-        rule.retention != svmp::FE::interfaces::LevelSetGeometryRetention::Retained) {
-      continue;
-    }
+  svmp::FE::interfaces::forEachOwnedRetainedRule(
+      *binding.snapshot,
+      [&](const svmp::FE::interfaces::LevelSetGeometryRuleRecord& rule) {
     const auto& reference = rule.reference_rule;
     const auto& provenance = reference.provenance;
     if (provenance.parent_entity_global_id ==
@@ -471,7 +469,7 @@ void appendCutStructureFingerprints(
         static_cast<std::uint64_t>(reference.kind),
         static_cast<std::uint64_t>(reference.side),
         reference.full_cell_equivalent ? 1u : 0u});
-  }
+  });
   for (const auto& [gid, structure_key] : *binding.cell_structure_keys) {
     std::uint64_t fingerprint = kCutContextHashOffset;
     constexpr std::uint64_t cell_identity_tag =

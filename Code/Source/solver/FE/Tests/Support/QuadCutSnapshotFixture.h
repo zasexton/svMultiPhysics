@@ -22,15 +22,14 @@ inline FE::Real ownedRuleMeasure(const interfaces::LevelSetGeometrySnapshot& sna
                           int boundary_marker = -1)
 {
     FE::Real measure{0.0};
-    for (const auto& record : snapshot.rules()) {
-        if (!record.locally_owned ||
-            record.retention != interfaces::LevelSetGeometryRetention::Retained ||
-            record.role != role ||
-            (boundary_marker >= 0 && record.physical_boundary_marker != boundary_marker)) {
-            continue;
-        }
-        measure += record.physical_rule.physical_measure;
-    }
+    interfaces::forEachOwnedRetainedRule(
+        snapshot, [&](const interfaces::LevelSetGeometryRuleRecord& record) {
+            if (record.role != role ||
+                (boundary_marker >= 0 && record.physical_boundary_marker != boundary_marker)) {
+                return;
+            }
+            measure += record.physical_rule.physical_measure;
+        });
     return measure;
 }
 

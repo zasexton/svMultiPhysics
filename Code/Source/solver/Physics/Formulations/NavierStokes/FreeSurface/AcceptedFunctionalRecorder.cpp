@@ -375,15 +375,6 @@ currentAcceptedFunctionalLayouts(
 
 namespace {
 
-/// The snapshot rule role of the active-side measure on @p side.
-[[nodiscard]] svmp::FE::interfaces::LevelSetGeometryRuleRole liquidVolumeRole(
-    svmp::FE::geometry::CutIntegrationSide side) noexcept
-{
-  return side == svmp::FE::geometry::CutIntegrationSide::Negative
-             ? svmp::FE::interfaces::LevelSetGeometryRuleRole::NegativeVolume
-             : svmp::FE::interfaces::LevelSetGeometryRuleRole::PositiveVolume;
-}
-
 void attachAcceptedFreeSurfaceEndpointFunctionalPowers(
     const FESystemHandle& sim,
     std::span<const svmp::FE::Real> accepted_solution,
@@ -607,7 +598,7 @@ void attachAcceptedActiveVolumeEnergies(
       energy.gravitational_reference_point = parameters.gravitational_reference_point;
       energy.owned_quadrature_point_count =
           svmp::FE::interfaces::ownedSnapshotRulePointCount(
-              *found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
+              *found, svmp::FE::interfaces::activeVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
       local_energy = std::move(energy);
     } catch (...) {
       local_failure = std::current_exception();
@@ -702,7 +693,7 @@ void attachAcceptedFreeSurfaceActiveVolumeDissipation(
       dissipation.dynamic_viscosity = parameters.dynamic_viscosity;
       dissipation.owned_quadrature_point_count =
           svmp::FE::interfaces::ownedSnapshotRulePointCount(
-              *found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
+              *found, svmp::FE::interfaces::activeVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
       local_dissipation = std::move(dissipation);
     } catch (...) {
       local_failure = std::current_exception();
@@ -948,7 +939,7 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
       work.density = parameters.density;
       work.owned_quadrature_point_count =
           svmp::FE::interfaces::ownedSnapshotRulePointCount(
-              *found, liquidVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
+              *found, svmp::FE::interfaces::activeVolumeRole(parameters.active_side), &sim.fe_system->meshAccess());
       local_work = std::move(work);
     } catch (...) {
       local_failure = std::current_exception();
@@ -1621,15 +1612,7 @@ std::optional<svmp::FE::forms::FormExpr> freeSurfaceFunctionalForm(
     return std::nullopt;
   }
   // A sum over the walls of the snapshot (zero when it has no wall domain).
-  std::vector<int> walls;
-  for (const auto& active : snapshot->activeBoundaryDomains()) {
-    walls.push_back(active.request().boundary_marker);
-  }
-  for (const auto& contact : snapshot->contactDomains()) {
-    walls.push_back(contact.boundaryMarker());
-  }
-  std::sort(walls.begin(), walls.end());
-  walls.erase(std::unique(walls.begin(), walls.end()), walls.end());
+  const auto walls = svmp::FE::interfaces::snapshotBoundaryMarkers(*snapshot);
   svmp::FE::forms::FormExpr sum{};
   for (const int boundary_marker : walls) {
     auto wall = wallFunctionalForms(*snapshot, *record, boundary_marker, angle_of(boundary_marker));

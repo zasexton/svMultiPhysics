@@ -472,17 +472,11 @@ captureAcceptedContactStageWallConstraints(
     std::string local_rule_diagnostic;
     std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
         declaration_constraints;
-    for (const auto& record : snapshot.rules()) {
-      if (record.role != svmp::FE::interfaces::
-                             LevelSetGeometryRuleRole::Contact ||
-          record.retention != svmp::FE::interfaces::
-                                  LevelSetGeometryRetention::Retained ||
-          !record.locally_owned) {
-        continue;
-      }
-      if (dynamic_contact_walls.find(record.physical_boundary_marker) ==
-          dynamic_contact_walls.end()) {
-        continue;
+    forEachOwnedRetainedRule(snapshot, [&](const LevelSetGeometryRuleRecord& record) {
+      if (record.role != LevelSetGeometryRuleRole::Contact ||
+          dynamic_contact_walls.find(record.physical_boundary_marker) ==
+              dynamic_contact_walls.end()) {
+        return;
       }
       const auto parent =
           record.reference_rule.provenance.parent_entity_global_id;
@@ -490,7 +484,7 @@ captureAcceptedContactStageWallConstraints(
           parent != svmp::FE::INVALID_GLOBAL_INDEX &&
           local_parent_ids_valid;
       if (parent == svmp::FE::INVALID_GLOBAL_INDEX) {
-        continue;
+        return;
       }
       try {
         declaration_constraints.push_back(svmp::FE::level_set::makeAcceptedSnapshotWallConstraint(
@@ -501,7 +495,7 @@ captureAcceptedContactStageWallConstraints(
         local_rules_valid = false;
         local_rule_diagnostic = error.what();
       }
-    }
+    });
     if (collectiveMinDouble(local_parent_ids_valid ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage constraint capture found a rule without a partition-independent parent identity.");
