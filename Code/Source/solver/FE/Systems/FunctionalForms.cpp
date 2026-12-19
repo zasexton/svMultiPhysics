@@ -12,6 +12,7 @@
 #include "Systems/FESystem.h"
 
 #include <algorithm>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -209,6 +210,18 @@ std::span<const FunctionalFormDeclaration> functionalForms(const FESystem& syste
         return {};
     }
     return store->declarations;
+}
+
+std::optional<forms::FormExpr> functionalForm(const FESystem& system, std::string_view prefix, std::string_view name)
+{
+    for (const auto& declaration : functionalForms(system)) {
+        const std::string_view declared(declaration.name);
+        if (declared.size() == prefix.size() + name.size() && declared.substr(0, prefix.size()) == prefix &&
+            declared.substr(prefix.size()) == name) {
+            return declaration.form;
+        }
+    }
+    return std::nullopt;
 }
 
 void declareWallFunctionalForm(FESystem& system, WallFunctionalFormDeclaration declaration)

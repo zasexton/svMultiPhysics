@@ -6569,22 +6569,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
     namespace systems = svmp::FE::systems;
     const systems::CollectiveCommunicator comm(
         activeFESystemCommunicator(*sim.fe_system));
-    const auto declared = systems::functionalForms(*sim.fe_system);
+    const std::string prefix =
+        "free_surface." + std::to_string(interface_marker) + ".";
     const auto declared_value = [&](std::string_view quantity,
                                     std::span<const svmp::FE::Real> u) {
-      const std::string name = "free_surface." +
-                               std::to_string(interface_marker) + "." +
-                               std::string(quantity);
-      const auto found = std::find_if(
-          declared.begin(), declared.end(),
-          [&](const auto& declaration) { return declaration.name == name; });
-      EXPECT_NE(found, declared.end()) << name;
-      if (found == declared.end()) {
+      const auto found =
+          systems::functionalForm(*sim.fe_system, prefix, quantity);
+      EXPECT_TRUE(found.has_value()) << prefix << quantity;
+      if (!found.has_value()) {
         return std::numeric_limits<svmp::FE::Real>::quiet_NaN();
       }
       systems::SystemStateView view;
       view.u = u;
-      const std::vector<svmp::FE::forms::FormExpr> forms{found->form};
+      const std::vector<svmp::FE::forms::FormExpr> forms{*found};
       return systems::evaluateFunctionalForms(
                  *sim.fe_system, forms, view, comm)
           .front()

@@ -346,6 +346,55 @@ TEST(FunctionalFormEvaluator, EvaluatesTheDeclaredFunctionalsOfASystemInOrder)
     }
 }
 
+TEST(FunctionalFormEvaluator, LooksUpADeclaredFunctionalByPrefixAndName)
+{
+    auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+    auto space = std::make_shared<svmp::FE::spaces::H1Space>(svmp::FE::ElementType::Quad4, 1);
+    systems::FESystem sys(mesh);
+    const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+    const auto u = FormExpr::discreteField(u_field, *space, "u");
+    // Nothing declared yet: no form.
+    EXPECT_FALSE(systems::functionalForm(sys, "t.", "energy").has_value());
+
+    const auto energy = (Real{0.5} * u * u).dx();
+    const auto rate = u.ds(fixture::kWallMarker);
+    const auto other = one().dx();
+    systems::declareFunctionalForm(
+        sys, {.name = "t.energy", .kind = systems::FunctionalKind::Stored, .form = energy, .owner = "t"});
+    systems::declareFunctionalForm(
+        sys, {.name = "t.energy_rate", .kind = systems::FunctionalKind::Power, .form = rate, .owner = "t"});
+    systems::declareFunctionalForm(
+        sys, {.name = "tt.energy", .kind = systems::FunctionalKind::Measure, .form = other, .owner = "t"});
+    // A per-marker functional is not a declared functional.
+    systems::declareWallFunctionalForm(sys, {.prefix = "t.",
+                                             .quantity = "points",
+                                             .kind = systems::FunctionalKind::Measure,
+                                             .measure = systems::WallMeasure::ContactLines,
+                                             .integrand = one(),
+                                             .owner = "t"});
+
+    const auto expect_form = [&](std::string_view prefix, std::string_view name, const FormExpr& expected) {
+        const auto found = systems::functionalForm(sys, prefix, name);
+        ASSERT_TRUE(found.has_value()) << prefix << name;
+        EXPECT_EQ(found->node(), expected.node()); // the declared form itself
+    };
+    expect_form("t.", "energy", energy);
+    expect_form("t.", "energy_rate", rate);
+    expect_form("tt.", "energy", other);
+    // The declared name is the concatenation, however it is split.
+    expect_form("t", ".energy", energy);
+    expect_form("", "t.energy", energy);
+    expect_form("t.energy", "", energy);
+
+    const std::string per_marker = "wall." + std::to_string(fixture::kWallMarker) + ".points";
+    const std::vector<std::pair<std::string_view, std::string_view>> misses{
+        {"t.", "energ"}, {"t.", "energy_"}, {"t.", "power"}, {"u.", "energy"}, {"t.", ""},
+        {"", ""},        {"t.", "Energy"},  {"tt.", "energy_rate"}, {"t.", per_marker}};
+    for (const auto& [prefix, name] : misses) {
+        EXPECT_FALSE(systems::functionalForm(sys, prefix, name).has_value()) << prefix << name;
+    }
+}
+
 TEST(FunctionalFormEvaluator, ReadsTheBoundaryNormalOfAFlatWall)
 {
     // The wall y = 0: its rules' boundary normal is the configured wall normal (0, -1).

@@ -37,8 +37,10 @@
 #include "Forms/IntegrationDomain.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -88,6 +90,18 @@ void declareFunctionalForm(FESystem& system, FunctionalFormDeclaration declarati
 
 /// The functionals declared on @p system, in declaration order (empty when none).
 [[nodiscard]] std::span<const FunctionalFormDeclaration> functionalForms(const FESystem& system) noexcept;
+
+/**
+ * @brief The form of the functional declared on @p system as @p prefix
+ * followed by @p name.
+ *
+ * The first declaration, in declaration order, whose name is the
+ * concatenation of @p prefix and @p name (names are unique, so the only
+ * one); none when no such functional is declared.  Not collective.
+ */
+[[nodiscard]] std::optional<forms::FormExpr> functionalForm(const FESystem& system,
+                                                            std::string_view prefix,
+                                                            std::string_view name);
 
 /// Whether @p form is a sum (+, -, unary -) of integrals.
 [[nodiscard]] bool isSumOfIntegrals(const forms::FormExpr& form);

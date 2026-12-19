@@ -1554,12 +1554,8 @@ std::optional<svmp::FE::forms::FormExpr> freeSurfaceFunctionalForm(
   }
   const auto& system = *sim.fe_system;
   const std::string prefix = "free_surface." + std::to_string(interface_marker) + ".";
-  for (const auto& declaration : systems::functionalForms(system)) {
-    if (declaration.name.size() == prefix.size() + quantity.size() &&
-        declaration.name.compare(0, prefix.size(), prefix) == 0 &&
-        std::string_view(declaration.name).substr(prefix.size()) == quantity) {
-      return declaration.form;
-    }
+  if (auto declared = systems::functionalForm(system, prefix, quantity)) {
+    return declared;
   }
   // The wall quantities: the recorder states them on the current snapshot
   // with the coefficients of the discrete-functional declaration.
