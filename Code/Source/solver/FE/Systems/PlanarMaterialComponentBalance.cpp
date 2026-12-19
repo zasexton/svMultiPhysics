@@ -6,9 +6,11 @@
 #include "Assembly/Assembler.h"
 #include "Interfaces/detail/PlanarMaterialIntegralSum.h"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace svmp::FE::systems
 {
@@ -376,6 +378,27 @@ PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
     }
     requireCollectivePhasePreparation(failure, comm, "planar component field integrals");
     return ledger;
+}
+
+PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
+    const Cut& accepted, const Layout& source, const Cut& arriving, const Layout& target,
+    std::span<const interfaces::PlanarMaterialTriangle> owned_motion, const assembly::IMeshAccess& source_mesh,
+    const assembly::IMeshAccess& target_mesh, Real start, Real end, Real elapsed,
+    const PlanarMaterialTransferFields& fields, const PlanarMaterialFieldBalanceTexts& texts,
+    const CollectiveCommunicator& comm)
+{
+    // The agreement comes first, so every rank evaluates the checks on the same words.
+    const std::array parameters{std::bit_cast<std::uint64_t>(start), std::bit_cast<std::uint64_t>(end),
+                                std::bit_cast<std::uint64_t>(elapsed), std::bit_cast<std::uint64_t>(fields.scale)};
+    if (!collectiveCanonicalWordsAgree(parameters, comm, texts.agreement) || !std::isfinite(start) ||
+        !std::isfinite(end) || end < start || !std::isfinite(fields.scale) || fields.scale <= 0)
+        throw std::invalid_argument(std::string(texts.inconsistent));
+    auto balance = measurePlanarMaterialFieldBalance(accepted, source, arriving, target, owned_motion, source_mesh,
+                                                     target_mesh, elapsed, fields, comm);
+    balance.start_time = start;
+    balance.end_time = end;
+    balance.map_elapsed = elapsed;
+    return balance;
 }
 
 PlanarMaterialComponentBalance measurePlanarMaterialComponentBalance(

@@ -3,7 +3,10 @@
  */
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 #if SVMP_FE_WITH_MESH
 #include "Assembly/MeshAccess.h"
@@ -545,14 +548,11 @@ TEST(PlanarMaterialComponentBalance, ReportsRepresentableSubnormalLossAndRejects
     }
 }
 
-TEST(PlanarMaterialComponentBalance, SumsBothOwnersBeforeConvertingAFieldIntegral)
+/// The two owner triangles of the square, joined across the shared diagonal into one
+/// component, mapped onto themselves. Calls run(old, source, now, target, motion, mesh).
+template<class Run>
+void mapTwoOwnersOntoThemselves(const CollectiveCommunicator& comm, Run run)
 {
-#if FE_HAS_MPI
-    const CollectiveCommunicator comm(MPI_COMM_WORLD);
-#else
-    const CollectiveCommunicator comm;
-#endif
-    if (comm.size() > 2) GTEST_SKIP();
     const auto native = square(comm, 0, false);
     const assembly::MeshAccess mesh(*native);
     std::vector<Triangle> seeds;
@@ -568,25 +568,124 @@ TEST(PlanarMaterialComponentBalance, SumsBothOwnersBeforeConvertingAFieldIntegra
     const auto motion = old.mapVertices(mesh, [](const auto&, const Point&, const Point& x) { return x; });
     const auto now = buildDistributedPlanarMaterialCut(epoch(2), mesh, motion, comm);
     const auto target = dofs::buildPlanarMaterialP1Layout(now, mesh, comm);
-    const Real least = std::numeric_limits<Real>::denorm_min();
-    const auto constant = [=](GlobalIndex, std::size_t) { return least; };
-    const auto measure = [&](const PlanarMaterialTransferFields& fields) {
-        return measurePlanarMaterialFieldBalance(old, source, now, target, motion, mesh, mesh, 1., fields, comm);
-    };
-    // The two parent cells each cover 1/2. Separately rounded, both
-    // contributions would equal zero by the even tie rule.
-    const auto balance = measure({1, 1, constant, constant});
-    ASSERT_EQ(balance.integrals.size(), 1u);
-    EXPECT_EQ(balance.geometry.targets.begin()->second.area, 1.);
-    EXPECT_EQ(balance.integrals.begin()->second.front(), (std::array<Real, 2>{least, least}));
-    EXPECT_THROW((void)measure({1, .5, constant, constant}), std::range_error);
-    const auto invalid = [&](GlobalIndex, std::size_t) {
-        return comm.rank() == 0 ? std::numeric_limits<Real>::infinity() : 0.;
-    };
-    EXPECT_ANY_THROW((void)measure({1, 1, constant, invalid}));
-    if (comm.isParallel()) {
-        EXPECT_ANY_THROW((void)measure({1, Real(1 + comm.rank()), constant, constant}));
-    }
+    run(old, source, now, target, motion, mesh);
+}
+
+TEST(PlanarMaterialComponentBalance, SumsBothOwnersBeforeConvertingAFieldIntegral)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    mapTwoOwnersOntoThemselves(comm, [&](const auto& old, const auto& source, const auto& now, const auto& target,
+                                         const auto& motion, const auto& mesh) {
+        const Real least = std::numeric_limits<Real>::denorm_min();
+        const auto constant = [=](GlobalIndex, std::size_t) { return least; };
+        const auto measure = [&](const PlanarMaterialTransferFields& fields) {
+            return measurePlanarMaterialFieldBalance(old, source, now, target, motion, mesh, mesh, 1., fields, comm);
+        };
+        // The two parent cells each cover 1/2. Separately rounded, both
+        // contributions would equal zero by the even tie rule.
+        const auto balance = measure({1, 1, constant, constant});
+        ASSERT_EQ(balance.integrals.size(), 1u);
+        EXPECT_EQ(balance.geometry.targets.begin()->second.area, 1.);
+        EXPECT_EQ(balance.integrals.begin()->second.front(), (std::array<Real, 2>{least, least}));
+        EXPECT_THROW((void)measure({1, .5, constant, constant}), std::range_error);
+        const auto invalid = [&](GlobalIndex, std::size_t) {
+            return comm.rank() == 0 ? std::numeric_limits<Real>::infinity() : 0.;
+        };
+        EXPECT_ANY_THROW((void)measure({1, 1, constant, invalid}));
+        if (comm.isParallel()) {
+            EXPECT_ANY_THROW((void)measure({1, Real(1 + comm.rank()), constant, constant}));
+        }
+    });
+}
+
+// Neutral texts of the interval overload.
+constexpr PlanarMaterialFieldBalanceTexts kIntervalTexts{"interval words", "interval refused"};
+
+TEST(PlanarMaterialComponentBalance, TheIntervalOverloadStampsTheBalanceOfItsMap)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    mapTwoOwnersOntoThemselves(comm, [&](const auto& old, const auto& source, const auto& now, const auto& target,
+                                         const auto& motion, const auto& mesh) {
+        const PlanarMaterialTransferFields fields{2, 2.5,
+            [](GlobalIndex row, std::size_t c) { return static_cast<Real>(row) + static_cast<Real>(c); },
+            [](GlobalIndex row, std::size_t c) { return static_cast<Real>(2 * c) - static_cast<Real>(row); }};
+        // The map's duration need not equal the difference of the two rounded stamps.
+        const Real start = .5, end = .75, elapsed = std::nextafter(.25, 1.);
+        const auto bare =
+            measurePlanarMaterialFieldBalance(old, source, now, target, motion, mesh, mesh, elapsed, fields, comm);
+        const auto stamped = measurePlanarMaterialFieldBalance(old, source, now, target, motion, mesh, mesh, start,
+                                                               end, elapsed, fields, kIntervalTexts, comm);
+        EXPECT_EQ(bare.start_time, 0.);
+        EXPECT_EQ(bare.end_time, 0.);
+        EXPECT_EQ(bare.map_elapsed, 0.);
+        EXPECT_EQ(stamped.start_time, start);
+        EXPECT_EQ(stamped.end_time, end);
+        EXPECT_EQ(stamped.map_elapsed, elapsed);
+        // The same doubles: integrals[channel][0 | 1] are the channel's departure and arrival.
+        EXPECT_EQ(stamped.geometry, bare.geometry);
+        EXPECT_EQ(stamped.integrals, bare.integrals);
+        ASSERT_EQ(stamped.integrals.size(), 1u);
+        EXPECT_EQ(stamped.integrals.begin()->second.size(), 2u);
+    });
+}
+
+TEST(PlanarMaterialComponentBalance, TheIntervalOverloadRefusesDisagreeingOrInvalidWordsWithTheCallersText)
+{
+#if FE_HAS_MPI
+    const CollectiveCommunicator comm(MPI_COMM_WORLD);
+#else
+    const CollectiveCommunicator comm;
+#endif
+    if (comm.size() > 2) GTEST_SKIP();
+    mapTwoOwnersOntoThemselves(comm, [&](const auto& old, const auto& source, const auto& now, const auto& target,
+                                         const auto& motion, const auto& mesh) {
+        const auto one = [](GlobalIndex, std::size_t) { return Real(1); };
+        // words = {start, end, elapsed, scale}
+        const auto outcome = [&](const std::array<Real, 4>& words) -> std::string {
+            try {
+                const auto balance = measurePlanarMaterialFieldBalance(
+                    old, source, now, target, motion, mesh, mesh, words[0], words[1], words[2],
+                    {1, words[3], one, one}, kIntervalTexts, comm);
+                return "measured " + std::to_string(balance.integrals.size());
+            } catch (const std::invalid_argument& refusal) {
+                return refusal.what();
+            }
+        };
+        const Real infinity = std::numeric_limits<Real>::infinity();
+        const Real nan = std::numeric_limits<Real>::quiet_NaN();
+        EXPECT_EQ(outcome({.5, .75, .25, 1.}), "measured 1");
+        EXPECT_EQ(outcome({.5, .5, .25, 2.}), "measured 1");
+        for (const auto& words : std::vector<std::array<Real, 4>>{
+                 {.75, .5, .25, 1.}, {nan, .75, .25, 1.}, {.5, nan, .25, 1.}, {-infinity, .75, .25, 1.},
+                 {.5, infinity, .25, 1.}, {.5, .75, .25, 0.}, {.5, .75, .25, -1.}, {.5, .75, .25, nan},
+                 {.5, .75, .25, infinity}})
+            EXPECT_EQ(outcome(words), "interval refused")
+                << words[0] << ' ' << words[1] << ' ' << words[2] << ' ' << words[3];
+        if (comm.isParallel()) {
+            // One word at a time differs between the ranks: the report names the agreement
+            // text and every rank throws the caller's text.
+            const Real rank = comm.rank();
+            for (std::size_t i = 0; i < 4; ++i) {
+                std::array<Real, 4> words{.5, .75, .25, 1.};
+                words[i] += rank;
+                testing::internal::CaptureStderr();
+                const auto refused = outcome(words);
+                const auto report = testing::internal::GetCapturedStderr();
+                EXPECT_EQ(refused, "interval refused") << i;
+                EXPECT_NE(report.find("context='interval words'"), std::string::npos) << report;
+            }
+        }
+    });
 }
 
 TEST(PlanarMaterialComponentBalance, CurvedClippingIsInvariantUnderReorderedOwnerCorners)

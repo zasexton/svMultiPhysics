@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <map>
+#include <string_view>
 
 namespace svmp::FE::systems
 {
@@ -50,10 +51,19 @@ struct PlanarMaterialTransferFields {
 };
 
 struct PlanarMaterialFieldBalance {
+    // The interval [start_time, end_time] and the duration of its material map, which can
+    // differ from end_time - start_time. Set by the interval overload; zero otherwise.
+    Real start_time{}, end_time{}, map_elapsed{};
     PlanarMaterialComponentBalance geometry;
     // Each channel integrates its source and receiving field in the corresponding
     // physical area on the same retained material, in that order.
     std::map<std::pair<GlobalIndex, GlobalIndex>, std::vector<std::array<Real, 2>>> integrals;
+};
+
+/// The caller's texts of the interval overload of measurePlanarMaterialFieldBalance.
+struct PlanarMaterialFieldBalanceTexts {
+    std::string_view agreement;    ///< context of the rank agreement of the interval and scale words
+    std::string_view inconsistent; ///< std::invalid_argument: the words differ between ranks or are invalid
 };
 
 /// Collective over the fixed planar Triangle3 mesh. Every rank receives the same ledger
@@ -92,5 +102,18 @@ struct PlanarMaterialFieldBalance {
     std::span<const interfaces::PlanarMaterialTriangle> owned_motion,
     const assembly::IMeshAccess& source_mesh, const assembly::IMeshAccess& target_mesh,
     Real elapsed, const PlanarMaterialTransferFields& fields, const CollectiveCommunicator& comm = {});
+
+/// The same balance of the interval [start, end], stamped with start, end and the
+/// map duration elapsed. Every rank first agrees on the bits of start, end, elapsed
+/// and fields.scale (texts.agreement names the disagreement report). The interval
+/// must be finite and ordered and the scale finite and positive. Otherwise every
+/// rank throws std::invalid_argument with texts.inconsistent before measuring.
+[[nodiscard]] PlanarMaterialFieldBalance measurePlanarMaterialFieldBalance(
+    const interfaces::PlanarMaterialCut& accepted, const dofs::PlanarMaterialP1Layout& source,
+    const interfaces::PlanarMaterialCut& arriving, const dofs::PlanarMaterialP1Layout& target,
+    std::span<const interfaces::PlanarMaterialTriangle> owned_motion,
+    const assembly::IMeshAccess& source_mesh, const assembly::IMeshAccess& target_mesh,
+    Real start, Real end, Real elapsed, const PlanarMaterialTransferFields& fields,
+    const PlanarMaterialFieldBalanceTexts& texts, const CollectiveCommunicator& comm = {});
 } // namespace svmp::FE::systems
 #endif
