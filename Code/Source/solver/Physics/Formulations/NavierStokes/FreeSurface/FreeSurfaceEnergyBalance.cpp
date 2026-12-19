@@ -20,7 +20,6 @@
 #include <iostream>
 #include <limits>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -933,80 +932,6 @@ freeSurfaceEnergyRejectionReasonForStepReject(
   }
   throw std::invalid_argument(
       "Free-surface energy rejection received an unknown time-loop reason.");
-}
-
-FreeSurfaceAggregationEnergyClassification
-classifyAcceptedAggregationEnergy(
-    std::span<const std::shared_ptr<const svmp::FE::constraints::
-                        SmallCutAggregationProlongationReport>> reports,
-    std::span<const svmp::FE::constraints::
-                  SmallCutAggregationRefreshReport> refresh_reports,
-    std::span<const svmp::FE::Real> accepted_solution)
-{
-  FreeSurfaceAggregationEnergyClassification classification;
-  using svmp::FE::constraints::SmallCutAggregationFinalRowKind;
-  using svmp::FE::constraints::SmallCutAggregationProvisionalRowKind;
-  std::set<svmp::FE::GlobalIndex> installed_pins;
-  classification.rootless = std::any_of(
-      refresh_reports.begin(),
-      refresh_reports.end(),
-      [](const auto& report) {
-        return report.canonical_rootless_active_feature_count != 0u ||
-            report.canonical_owned_pinned_dofs != 0u;
-      });
-  for (const auto& report : reports) {
-    if (!report) {
-      throw std::invalid_argument(
-          "Accepted aggregation energy classification received a null prolongation report.");
-    }
-    for (const auto& row : report->rows) {
-      if (row.provisional_kind == SmallCutAggregationProvisionalRowKind::RootlessHomogeneousPin) {
-        classification.rootless = true;
-        if (row.preconstrained_at_apply || row.final_kind != SmallCutAggregationFinalRowKind::HomogeneousPin) {
-          continue;
-        }
-        installed_pins.insert(row.slave_dof);
-      } else if (row.provisional_kind == SmallCutAggregationProvisionalRowKind::RootedExtension) {
-        ++classification.rooted_row_count;
-      } else {
-        continue;
-      }
-      classification.present = true;
-      if (row.slave_dof >= accepted_solution.size()) {
-        throw std::out_of_range(
-            "Accepted aggregation energy classification has a slave outside the FE-ordered state.");
-      }
-      double expected = static_cast<double>(
-          row.final_inhomogeneity);
-      for (const auto& entry : row.final_entries) {
-        if (entry.master_dof >= accepted_solution.size()) {
-          throw std::out_of_range(
-              "Accepted aggregation energy classification has a master outside the FE-ordered state.");
-        }
-        expected += entry.weight * static_cast<double>(
-            accepted_solution[entry.master_dof]);
-      }
-      const double actual = static_cast<double>(
-          accepted_solution[row.slave_dof]);
-      const double residual = actual - expected;
-      const double scale =
-          std::max({1.0, std::abs(actual), std::abs(expected)});
-      if (!std::isfinite(residual)) {
-        throw std::overflow_error(
-            "Accepted aggregation constraint residual is not finite.");
-      }
-      classification.maximum_constraint_residual = std::max(
-          classification.maximum_constraint_residual,
-          std::abs(residual));
-      classification.neutral =
-          classification.neutral &&
-          std::abs(residual) <=
-              64.0 * std::numeric_limits<double>::epsilon() *
-                  scale;
-    }
-  }
-  classification.installed_pin_count = installed_pins.size();
-  return classification;
 }
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

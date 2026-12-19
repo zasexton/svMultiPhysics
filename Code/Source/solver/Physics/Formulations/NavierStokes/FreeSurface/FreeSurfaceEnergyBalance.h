@@ -178,16 +178,6 @@ struct FreeSurfaceCompleteEnergyBuildResult {
   std::vector<std::string> missing_requirements{};
 };
 
-struct FreeSurfaceAggregationEnergyClassification {
-  bool present{false};
-  bool neutral{true};
-  bool rootless{false};
-  std::size_t rooted_row_count{0u};
-  double maximum_constraint_residual{0.0};
-  /// Distinct algebraic DOFs with an installed homogeneous aggregation pin.
-  std::size_t installed_pin_count{0u};
-};
-
 FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
     std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalHistoryRecord> records);
 
@@ -233,13 +223,19 @@ svmp::FE::systems::EnergyBalanceRejectionReason
 freeSurfaceEnergyRejectionReasonForStepReject(
     svmp::FE::timestepping::StepRejectReason reason);
 
-FreeSurfaceAggregationEnergyClassification
-classifyAcceptedAggregationEnergy(
-    std::span<const std::shared_ptr<const svmp::FE::constraints::
-                        SmallCutAggregationProlongationReport>> reports,
-    std::span<const svmp::FE::constraints::
-                  SmallCutAggregationRefreshReport> refresh_reports,
-    std::span<const svmp::FE::Real> accepted_solution);
+/// The texts of the aggregation classification of the accepted state
+/// (svmp::FE::constraints::classifyAcceptedAggregationProjection).
+inline constexpr svmp::FE::constraints::AcceptedAggregationProjectionTexts
+    kAcceptedAggregationProjectionTexts{
+        .null_report =
+            "Accepted aggregation energy classification received a null prolongation report.",
+        .slave_outside =
+            "Accepted aggregation energy classification has a slave outside the FE-ordered state.",
+        .master_outside =
+            "Accepted aggregation energy classification has a master outside the FE-ordered state.",
+        .residual_not_finite =
+            "Accepted aggregation constraint residual is not finite.",
+    };
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface
 

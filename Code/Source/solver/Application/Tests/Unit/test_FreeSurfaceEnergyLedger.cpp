@@ -425,7 +425,8 @@ TEST(FreeSurfaceEnergyLedger, ChecksInstalledRootlessPinsOnTheAcceptedState)
 {
   namespace fe = svmp::FE;
   namespace ag = svmp::FE::constraints;
-  using svmp::Physics::formulations::navier_stokes::free_surface::classifyAcceptedAggregationEnergy;
+  using svmp::FE::constraints::classifyAcceptedAggregationProjection;
+  const auto& texts = svmp::Physics::formulations::navier_stokes::free_surface::kAcceptedAggregationProjectionTexts;
   auto report = std::make_shared<ag::SmallCutAggregationProlongationReport>();
   report->rows.push_back({
       .slave_dof = 1,
@@ -433,7 +434,7 @@ TEST(FreeSurfaceEnergyLedger, ChecksInstalledRootlessPinsOnTheAcceptedState)
       .final_kind = ag::SmallCutAggregationFinalRowKind::HomogeneousPin});
   const std::array<std::shared_ptr<const ag::SmallCutAggregationProlongationReport>, 1> reports{report};
   std::array<fe::Real, 3> state{7, 2.5, -11};
-  const auto violated = classifyAcceptedAggregationEnergy(reports, {}, state);
+  const auto violated = classifyAcceptedAggregationProjection(reports, {}, state, texts);
   EXPECT_TRUE(violated.present);
   EXPECT_TRUE(violated.rootless);
   EXPECT_FALSE(violated.neutral);
@@ -442,7 +443,7 @@ TEST(FreeSurfaceEnergyLedger, ChecksInstalledRootlessPinsOnTheAcceptedState)
   EXPECT_DOUBLE_EQ(violated.maximum_constraint_residual, 2.5);
 
   state[1] = 0;
-  const auto satisfied = classifyAcceptedAggregationEnergy(reports, {}, state);
+  const auto satisfied = classifyAcceptedAggregationProjection(reports, {}, state, texts);
   EXPECT_TRUE(satisfied.present);
   EXPECT_TRUE(satisfied.neutral);
   EXPECT_EQ(satisfied.installed_pin_count, 1u);
@@ -450,7 +451,7 @@ TEST(FreeSurfaceEnergyLedger, ChecksInstalledRootlessPinsOnTheAcceptedState)
 
   report->rows.front().preconstrained_at_apply = true;
   state[1] = 7;
-  const auto prescribed = classifyAcceptedAggregationEnergy(reports, {}, state);
+  const auto prescribed = classifyAcceptedAggregationProjection(reports, {}, state, texts);
   EXPECT_FALSE(prescribed.present);
   EXPECT_TRUE(prescribed.neutral);
   EXPECT_EQ(prescribed.installed_pin_count, 0u);
@@ -459,7 +460,7 @@ TEST(FreeSurfaceEnergyLedger, ChecksInstalledRootlessPinsOnTheAcceptedState)
   report->rows.front().preconstrained_at_apply = false;
   report->rows.front().final_kind = ag::SmallCutAggregationFinalRowKind::FixedValue;
   report->rows.front().final_inhomogeneity = 7;
-  const auto overridden = classifyAcceptedAggregationEnergy(reports, {}, state);
+  const auto overridden = classifyAcceptedAggregationProjection(reports, {}, state, texts);
   EXPECT_FALSE(overridden.present);
   EXPECT_EQ(overridden.installed_pin_count, 0u);
 
@@ -470,7 +471,7 @@ TEST(FreeSurfaceEnergyLedger, ChecksInstalledRootlessPinsOnTheAcceptedState)
   another_pin.slave_dof = 2;
   second->rows.push_back(another_pin);
   const std::array<std::shared_ptr<const ag::SmallCutAggregationProlongationReport>, 2> overlapping{report, second};
-  const auto combined = classifyAcceptedAggregationEnergy(overlapping, {}, state);
+  const auto combined = classifyAcceptedAggregationProjection(overlapping, {}, state, texts);
   EXPECT_EQ(combined.installed_pin_count, 2u);
   EXPECT_DOUBLE_EQ(combined.maximum_constraint_residual, 11);
 }

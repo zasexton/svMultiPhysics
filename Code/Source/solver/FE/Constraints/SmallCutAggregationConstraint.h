@@ -147,6 +147,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -810,6 +811,46 @@ struct SmallCutAggregationProlongationReport {
 [[nodiscard]] bool smallCutAggregationProlongationReportsBitwiseEqual(
     const SmallCutAggregationProlongationReport& lhs,
     const SmallCutAggregationProlongationReport& rhs) noexcept;
+
+/**
+ * How an accepted state meets the installed aggregation rows.
+ *
+ * `present` when a rooted extension row or an installed homogeneous pin was
+ * checked; `rootless` when a refresh reports a rootless feature or a pinned
+ * DOF, or a row is a rootless homogeneous pin; `neutral` when every checked
+ * row holds on the state within 64 epsilons of its scale
+ * (Systems/SummationRounding.h finiteValuesAgree).
+ */
+struct AcceptedAggregationProjection {
+    bool present{false};
+    bool neutral{true};
+    bool rootless{false};
+    std::size_t rooted_row_count{0u};
+    double maximum_constraint_residual{0.0};
+    /// Distinct algebraic DOFs with an installed homogeneous aggregation pin.
+    std::size_t installed_pin_count{0u};
+};
+
+/// The texts classifyAcceptedAggregationProjection raises: data of its caller.
+struct AcceptedAggregationProjectionTexts {
+    std::string_view null_report{};          ///< std::invalid_argument: a report pointer is null
+    std::string_view slave_outside{};        ///< std::out_of_range: a slave is not a row of the state
+    std::string_view master_outside{};       ///< std::out_of_range: a master is not a row of the state
+    std::string_view residual_not_finite{};  ///< std::overflow_error: a row residual is not finite
+};
+
+/**
+ * Checks every rooted extension row and every installed homogeneous pin
+ * (a rootless pin row not constrained before the aggregation and closed as a
+ * homogeneous pin) of @p reports on @p accepted_solution, an FE-ordered state:
+ * the residual of a row is the slave's value minus its closed inhomogeneity
+ * and weighted masters.  Other rows are skipped.
+ */
+[[nodiscard]] AcceptedAggregationProjection classifyAcceptedAggregationProjection(
+    std::span<const std::shared_ptr<const SmallCutAggregationProlongationReport>> reports,
+    std::span<const SmallCutAggregationRefreshReport> refresh_reports,
+    std::span<const Real> accepted_solution,
+    const AcceptedAggregationProjectionTexts& texts);
 
 /**
  * Verification aid for tests, off by default. When on, every constraint

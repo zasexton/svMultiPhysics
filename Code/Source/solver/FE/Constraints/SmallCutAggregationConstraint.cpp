@@ -12665,6 +12665,71 @@ void appendSmallCutAggregationEvidenceTokens(
         appendTransitionEvidenceTokens);
 }
 
+AcceptedAggregationProjection classifyAcceptedAggregationProjection(
+    std::span<const std::shared_ptr<const SmallCutAggregationProlongationReport>> reports,
+    std::span<const SmallCutAggregationRefreshReport> refresh_reports,
+    std::span<const Real> accepted_solution,
+    const AcceptedAggregationProjectionTexts& texts)
+{
+    AcceptedAggregationProjection projection;
+    std::set<GlobalIndex> installed_pins;
+    projection.rootless = std::any_of(
+        refresh_reports.begin(),
+        refresh_reports.end(),
+        [](const auto& report) {
+            return report.canonical_rootless_active_feature_count != 0u ||
+                   report.canonical_owned_pinned_dofs != 0u;
+        });
+    for (const auto& report : reports) {
+        if (!report) {
+            throw std::invalid_argument(std::string(texts.null_report));
+        }
+        for (const auto& row : report->rows) {
+            if (row.provisional_kind ==
+                SmallCutAggregationProvisionalRowKind::RootlessHomogeneousPin) {
+                projection.rootless = true;
+                if (row.preconstrained_at_apply ||
+                    row.final_kind != SmallCutAggregationFinalRowKind::HomogeneousPin) {
+                    continue;
+                }
+                installed_pins.insert(row.slave_dof);
+            } else if (row.provisional_kind ==
+                       SmallCutAggregationProvisionalRowKind::RootedExtension) {
+                ++projection.rooted_row_count;
+            } else {
+                continue;
+            }
+            projection.present = true;
+            // A negative index converts to a size beyond every state.
+            const auto slave = static_cast<std::size_t>(row.slave_dof);
+            if (slave >= accepted_solution.size()) {
+                throw std::out_of_range(std::string(texts.slave_outside));
+            }
+            double expected = static_cast<double>(row.final_inhomogeneity);
+            for (const auto& entry : row.final_entries) {
+                const auto master = static_cast<std::size_t>(entry.master_dof);
+                if (master >= accepted_solution.size()) {
+                    throw std::out_of_range(std::string(texts.master_outside));
+                }
+                expected += entry.weight *
+                            static_cast<double>(accepted_solution[master]);
+            }
+            const double actual = static_cast<double>(accepted_solution[slave]);
+            const double residual = actual - expected;
+            if (!std::isfinite(residual)) {
+                throw std::overflow_error(std::string(texts.residual_not_finite));
+            }
+            projection.maximum_constraint_residual = std::max(
+                projection.maximum_constraint_residual, std::abs(residual));
+            projection.neutral =
+                projection.neutral &&
+                systems::finiteValuesAgree(actual, expected, Real{64.0});
+        }
+    }
+    projection.installed_pin_count = installed_pins.size();
+    return projection;
+}
+
 void setSmallCutAggregationLazyReportVerificationForTesting(
     bool enabled) noexcept
 {

@@ -169,8 +169,6 @@ using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCompl
 using svmp::Physics::formulations::navier_stokes::free_surface::buildFixedTopologyOnePhaseEnergyCandidate;
 using svmp::Physics::formulations::navier_stokes::free_surface::buildUnstagedFreeSurfaceEnergyAttemptMetadata;
 using svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceEnergyRejectionReasonForStepReject;
-using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAggregationEnergyClassification;
-using svmp::Physics::formulations::navier_stokes::free_surface::classifyAcceptedAggregationEnergy;
 using svmp::Physics::formulations::navier_stokes::free_surface::logLevelSetMaintenanceWorkPublishedSince;
 using svmp::Physics::formulations::navier_stokes::free_surface::logLevelSetMaintenancePhysicalEndpointChannels;
 

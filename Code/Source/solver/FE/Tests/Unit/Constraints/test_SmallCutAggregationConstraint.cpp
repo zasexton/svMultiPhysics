@@ -5876,6 +5876,257 @@ TEST(SmallCutAggregationEvidence, GeneratedRefreshOfAQuadStripCompactsWithItsTra
 }
 
 // ============================================================================
+// Accepted state against the installed aggregation rows
+// ============================================================================
+
+namespace {
+
+constexpr AcceptedAggregationProjectionTexts kProjectionTexts{
+    .null_report = "null report",
+    .slave_outside = "slave outside the state",
+    .master_outside = "master outside the state",
+    .residual_not_finite = "row residual not finite",
+};
+
+using ProlongationReports =
+    std::vector<std::shared_ptr<const SmallCutAggregationProlongationReport>>;
+
+SmallCutAggregationProlongationRow projectionRow(
+    SmallCutAggregationProvisionalRowKind provisional,
+    SmallCutAggregationFinalRowKind final_kind,
+    GlobalIndex slave,
+    std::vector<ConstraintEntry> entries = {},
+    Real inhomogeneity = Real{0})
+{
+    SmallCutAggregationProlongationRow row;
+    row.slave_dof = slave;
+    row.provisional_kind = provisional;
+    row.final_kind = final_kind;
+    row.final_entries = std::move(entries);
+    row.final_inhomogeneity = inhomogeneity;
+    return row;
+}
+
+std::shared_ptr<const SmallCutAggregationProlongationReport> prolongationReport(
+    std::vector<SmallCutAggregationProlongationRow> rows)
+{
+    auto report = std::make_shared<SmallCutAggregationProlongationReport>();
+    report->rows = std::move(rows);
+    return report;
+}
+
+/// The text of the exception of @p call: "<type>: <what>", or "accepted".
+template <class Call>
+std::string projectionOutcome(const Call& call)
+{
+    try {
+        (void)call();
+    } catch (const std::invalid_argument& error) {
+        return std::string("invalid_argument: ") + error.what();
+    } catch (const std::out_of_range& error) {
+        return std::string("out_of_range: ") + error.what();
+    } catch (const std::overflow_error& error) {
+        return std::string("overflow_error: ") + error.what();
+    }
+    return "accepted";
+}
+
+} // namespace
+
+TEST(SmallCutAggregationProjection, ChecksRootedRowsAndInstalledPinsOnTheState)
+{
+    using Provisional = SmallCutAggregationProvisionalRowKind;
+    using Final = SmallCutAggregationFinalRowKind;
+    // Row 0 extends from masters 3 and 4 with an inhomogeneity: 1 + 0.5 * 2 + 2 * 3 = 8.
+    const auto rooted = projectionRow(Provisional::RootedExtension, Final::MasterBearing, 0,
+                                      {{.master_dof = 3, .weight = 0.5}, {.master_dof = 4, .weight = 2}},
+                                      Real{1});
+    const auto pin = projectionRow(Provisional::RootlessHomogeneousPin, Final::HomogeneousPin, 1);
+    auto preconstrained = pin;
+    preconstrained.slave_dof = 2;
+    preconstrained.preconstrained_at_apply = true;
+    auto overridden = projectionRow(Provisional::RootlessHomogeneousPin, Final::FixedValue, 5, {}, Real{9});
+    const auto supported = projectionRow(Provisional::SupportedFreeIdentity, Final::Identity, 6);
+    const ProlongationReports reports{
+        prolongationReport({rooted, pin, preconstrained, overridden, supported}),
+        prolongationReport({pin})};
+    std::vector<Real> state{8, 0, 7, 2, 3, 4, 5};
+
+    auto projection = classifyAcceptedAggregationProjection(reports, {}, state, kProjectionTexts);
+    EXPECT_TRUE(projection.present);
+    EXPECT_TRUE(projection.neutral);
+    EXPECT_TRUE(projection.rootless);
+    EXPECT_EQ(projection.rooted_row_count, 1u);
+    EXPECT_EQ(projection.installed_pin_count, 1u);  // the pin of both reports counts once
+    EXPECT_EQ(projection.maximum_constraint_residual, 0.0);
+
+    // The largest residual over the checked rows; rows that are skipped hold
+    // any value.
+    state[0] = 8.25;
+    state[1] = -0.5;
+    projection = classifyAcceptedAggregationProjection(reports, {}, state, kProjectionTexts);
+    EXPECT_FALSE(projection.neutral);
+    EXPECT_EQ(projection.maximum_constraint_residual, 0.5);
+    state[2] = std::numeric_limits<Real>::infinity();
+    state[5] = std::numeric_limits<Real>::quiet_NaN();
+    state[6] = std::numeric_limits<Real>::quiet_NaN();
+    EXPECT_EQ(projectionOutcome([&] {
+                  return classifyAcceptedAggregationProjection(reports, {}, state, kProjectionTexts);
+              }),
+              "accepted");
+
+    // Without rows the state is not checked; a refresh with a rootless
+    // feature or a pinned DOF still marks it rootless.
+    std::vector<SmallCutAggregationRefreshReport> refreshes(2u);
+    projection = classifyAcceptedAggregationProjection({}, refreshes, state, kProjectionTexts);
+    EXPECT_FALSE(projection.present);
+    EXPECT_TRUE(projection.neutral);
+    EXPECT_FALSE(projection.rootless);
+    refreshes[1].canonical_rootless_active_feature_count = 1u;
+    EXPECT_TRUE(classifyAcceptedAggregationProjection({}, refreshes, state, kProjectionTexts).rootless);
+    refreshes[1].canonical_rootless_active_feature_count = 0u;
+    refreshes[0].canonical_owned_pinned_dofs = 2u;
+    EXPECT_TRUE(classifyAcceptedAggregationProjection({}, refreshes, state, kProjectionTexts).rootless);
+}
+
+TEST(SmallCutAggregationProjection, NeutralWithin64EpsilonsOfTheScale)
+{
+    using Provisional = SmallCutAggregationProvisionalRowKind;
+    using Final = SmallCutAggregationFinalRowKind;
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    // The row expects 1: a slave value of 1 + 64 eps holds (the scale is the
+    // slave value), 1 + 65 eps does not; below 1 the scale is 1, so 1 - 64 eps
+    // holds and 1 - 64.5 eps does not.
+    const ProlongationReports reports{prolongationReport(
+        {projectionRow(Provisional::RootedExtension, Final::MasterBearing, 0, {{.master_dof = 1, .weight = 1}})})};
+    struct Case {
+        Real slave;
+        bool neutral;
+    };
+    const Case cases[] = {
+        {Real{1} + Real{64} * eps, true},
+        {Real{1} + Real{65} * eps, false},
+        {Real{1} - Real{64} * eps, true},
+        {Real{1} - Real{64.5} * eps, false},
+        {Real{1}, true},
+    };
+    for (const auto& c : cases) {
+        const std::vector<Real> state{c.slave, Real{1}};
+        const auto projection = classifyAcceptedAggregationProjection(reports, {}, state, kProjectionTexts);
+        EXPECT_EQ(projection.neutral, c.neutral) << std::hexfloat << c.slave;
+        EXPECT_EQ(projection.maximum_constraint_residual, std::abs(c.slave - Real{1}));
+    }
+    // Large values: the bound scales with them.
+    const std::vector<Real> large{Real{1.0e6} * (Real{1} + Real{64} * eps), Real{1.0e6}};
+    EXPECT_TRUE(classifyAcceptedAggregationProjection(reports, {}, large, kProjectionTexts).neutral);
+}
+
+TEST(SmallCutAggregationProjection, RefusesWithTheCallersTexts)
+{
+    using Provisional = SmallCutAggregationProvisionalRowKind;
+    using Final = SmallCutAggregationFinalRowKind;
+    const std::vector<Real> state{1, 2, 3};
+    const auto run = [&](const ProlongationReports& reports, const std::vector<Real>& values) {
+        return projectionOutcome([&] {
+            return classifyAcceptedAggregationProjection(reports, {}, values, kProjectionTexts);
+        });
+    };
+    EXPECT_EQ(run({nullptr}, state), "invalid_argument: null report");
+    EXPECT_EQ(run({prolongationReport({projectionRow(Provisional::RootedExtension, Final::MasterBearing, 3)})},
+                  state),
+              "out_of_range: slave outside the state");
+    EXPECT_EQ(run({prolongationReport({projectionRow(Provisional::RootedExtension, Final::MasterBearing, -1)})},
+                  state),
+              "out_of_range: slave outside the state");
+    EXPECT_EQ(run({prolongationReport({projectionRow(Provisional::RootlessHomogeneousPin, Final::HomogeneousPin,
+                                                     3)})},
+                  state),
+              "out_of_range: slave outside the state");
+    EXPECT_EQ(run({prolongationReport({projectionRow(Provisional::RootedExtension, Final::MasterBearing, 0,
+                                                     {{.master_dof = 3, .weight = 1}})})},
+                  state),
+              "out_of_range: master outside the state");
+    EXPECT_EQ(run({prolongationReport({projectionRow(Provisional::RootedExtension, Final::MasterBearing, 0,
+                                                     {{.master_dof = -2, .weight = 1}})})},
+                  state),
+              "out_of_range: master outside the state");
+    const ProlongationReports rooted{prolongationReport(
+        {projectionRow(Provisional::RootedExtension, Final::MasterBearing, 0, {{.master_dof = 1, .weight = 2}})})};
+    EXPECT_EQ(run(rooted, {std::numeric_limits<Real>::infinity(), 2, 3}),
+              "overflow_error: row residual not finite");
+    EXPECT_EQ(run(rooted, {1, std::numeric_limits<Real>::quiet_NaN(), 3}),
+              "overflow_error: row residual not finite");
+    EXPECT_EQ(run(rooted, {1, std::numeric_limits<Real>::max(), 3}),
+              "overflow_error: row residual not finite");
+    // A skipped row is not checked.
+    EXPECT_EQ(run({prolongationReport({projectionRow(Provisional::UnaggregatedFreeIdentity, Final::Identity, 9)})},
+                  state),
+              "accepted");
+}
+
+TEST(SmallCutAggregationProjection, InstalledRowsHoldOnADistributedStateOfSimplexAndQuadColumns)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    struct Case {
+        ElementType type;
+        std::shared_ptr<Mesh> mesh;
+        Real delta;
+    };
+    constexpr int rows = 6;
+    const std::array<Case, 2> cases{{
+        {ElementType::Triangle3, buildTriangleColumn(rows), Real{3} / Real{7}},
+        {ElementType::Quad4, buildQuadColumn(rows), Real{0.05}},
+    }};
+    constexpr auto side = geometry::CutIntegrationSide::Negative;
+    for (const auto& c : cases) {
+        SCOPED_TRACE("element type " + std::to_string(static_cast<int>(c.type)));
+        systems::FESystem system(c.mesh);
+        const auto space = std::make_shared<spaces::H1Space>(c.type, 1);
+        const auto trace = system.addField({.name = "trace", .space = space});
+        const auto phi = system.addField({.name = "phi", .space = space});
+        system.addOperator("trace");
+        SmallCutAggregationGuardOptions guards;
+        guards.maximum_root_path_length = 2;
+        system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+            trace, side, kInterfaceMarker, std::vector<int>{}, std::vector<GlobalIndex>{}, guards));
+        system.setup();
+        level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+        publishLinearCornerBand(system, phi, activeColumnValues(system.meshAccess(), c.delta, rows),
+                                lifecycle, side, kInterfaceMarker);
+        ASSERT_NO_THROW(system.rebuildConstraintState());
+        const auto reports = system.finalizedSmallCutAggregationProlongations();
+        ASSERT_EQ(reports.size(), 1u);
+        const auto refreshes = system.completedSmallCutAggregationRefreshReports();
+
+        // A state whose constrained values the closed constraints distribute.
+        std::vector<double> state(static_cast<std::size_t>(system.dofHandler().getNumDofs()));
+        for (std::size_t i = 0; i < state.size(); ++i) {
+            state[i] = std::sin(Real{0.7} * static_cast<Real>(i) + Real{0.3});
+        }
+        system.constraints().distribute(state);
+        const auto projection = classifyAcceptedAggregationProjection(reports, refreshes, state, kProjectionTexts);
+        EXPECT_TRUE(projection.present);
+        EXPECT_TRUE(projection.neutral);
+        EXPECT_GT(projection.rooted_row_count, 0u);
+        EXPECT_LE(projection.maximum_constraint_residual, 1.0e-14);
+
+        // A slave moved off its row.
+        const auto row = std::find_if(reports.front()->rows.begin(), reports.front()->rows.end(),
+                                      [](const auto& r) {
+                                          return r.provisional_kind ==
+                                                 SmallCutAggregationProvisionalRowKind::RootedExtension;
+                                      });
+        ASSERT_NE(row, reports.front()->rows.end());
+        state[static_cast<std::size_t>(row->slave_dof)] += 0.5;
+        const auto moved = classifyAcceptedAggregationProjection(reports, refreshes, state, kProjectionTexts);
+        EXPECT_FALSE(moved.neutral);
+        EXPECT_NEAR(moved.maximum_constraint_residual, 0.5, 1.0e-14);
+    }
+#endif
+}
+
+// ============================================================================
 // Sorted cell-key tables of one aggregation refresh
 // ============================================================================
 

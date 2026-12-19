@@ -59,7 +59,7 @@ namespace {
 // The aggregation classification under the names the complete energy
 // record layouts read.
 void setAggregationEnergy(RecordValues& values,
-                          const FreeSurfaceAggregationEnergyClassification& aggregation)
+                          const svmp::FE::constraints::AcceptedAggregationProjection& aggregation)
 {
   values.set("aggregation_present", aggregation.present)
       .set("aggregation_neutral", aggregation.neutral)
@@ -1151,12 +1151,14 @@ void EnergyParticipant::publishAcceptedEnergy(
     const auto aggregation_refresh_reports =
         sim.fe_system
             ->completedSmallCutAggregationRefreshReports();
-    const auto aggregation_energy = classifyAcceptedAggregationEnergy(
-        aggregation_prolongations,
-        aggregation_refresh_reports,
-        std::span<const svmp::FE::Real>(
-            accepted_state_solution.data(),
-            accepted_state_solution.size()));
+    const auto aggregation_energy =
+        svmp::FE::constraints::classifyAcceptedAggregationProjection(
+            aggregation_prolongations,
+            aggregation_refresh_reports,
+            std::span<const svmp::FE::Real>(
+                accepted_state_solution.data(),
+                accepted_state_solution.size()),
+            kAcceptedAggregationProjectionTexts);
     const char* const aggregation_text =
         "[svMultiPhysics::Application] Accepted aggregation energy classification differs across the active FE communicator.";
     const std::array<std::uint64_t, 5> aggregation_words{
