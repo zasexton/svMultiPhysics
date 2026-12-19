@@ -5,9 +5,12 @@
 
 #include <gtest/gtest.h>
 
+#include "Analysis/ConstraintRangeCertificate.h"
 #include "Assembly/GlobalSystemView.h"
 #include "Constraints/AffineConstraints.h"
 #include "Constraints/ConstraintPlan.h"
+#include "Constraints/DirichletBC.h"
+#include "Constraints/MultiPointConstraint.h"
 #include "Core/FEConfig.h"
 #include "Forms/FormExpr.h"
 #include "Forms/IntegrationDomain.h"
@@ -39,10 +42,13 @@
 #include <Eigen/SparseLU>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1485,6 +1491,364 @@ TEST(CutGeometry, CutVolumeAssemblyIntegratesQuadraticConvectionExactly)
             work += test[static_cast<std::size_t>(i)] * residual.data()[static_cast<std::size_t>(i)];
         }
         EXPECT_NEAR(work, exact, 1e-14);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The constant-mode work certificate (analysis::certifyConstantModeWork) on
+// cut regions of every linear element family.
+// ---------------------------------------------------------------------------
+
+constexpr int kConstantModeMarker = 77;
+/// The boundary faces on x = 0 and on y = 0, weak boundaries in some cases
+/// (not labelled on hexahedra, whose implicit cut backend clips no labelled
+/// boundary).
+constexpr int kConstantModeLeft = 8;
+constexpr int kConstantModeBottom = 9;
+
+constexpr analysis::ConstantModeWorkTexts kConstantModeTexts{
+    .kernel_name = "ConstantModeWork",
+    .manifest_type_name = "unit::ConstantModeWork",
+    .component = "component ",
+    .unbound_stage = "unbound stage",
+    .missing_trajectory = "missing trajectory",
+    .invalid_rule = "invalid rule",
+    .basis_rows = "basis rows",
+    .preparation_phase = "preparation",
+    .support_gather = "supports",
+    .no_component = "no component",
+    .primary_line = "primary line",
+    .nonfinite_action = "nonfinite action",
+    .constraint_line = "constraint line",
+    .action_phase = "actions",
+    .datum_union = "data",
+    .action_gather = "action terms",
+    .nonfinite_reduced = "nonfinite reduced",
+    .zero_action = "zero action"};
+
+/// The text of a refusal of the component named by @p root.
+std::string constantModeRefusal(GlobalIndex root, std::string_view reason)
+{
+    return "component " + std::to_string(root) + " (interface marker " + std::to_string(kConstantModeMarker) +
+           "): " + std::string(reason);
+}
+
+/// A scalar constraint field q and a componentwise primary field v of degree 1
+/// on unitBoxMesh(family, n), active on the negative side of a level set
+/// (ConstraintPlan::activeOn, no aggregation).  Its DOFs are listed by mesh
+/// vertex: the q DOF and the global v rows of each vertex, by coordinates.
+struct ConstantModeSystem {
+    std::shared_ptr<svmp::Mesh> mesh;
+    std::unique_ptr<systems::FESystem> system;
+    std::optional<CutGeometry> cut;
+    FieldId phi{INVALID_FIELD_ID};
+    FieldId q{INVALID_FIELD_ID};
+    FieldId v{INVALID_FIELD_ID};
+    int dim{0};
+
+    struct Node {
+        std::array<Real, 3> x{};
+        GlobalIndex q_dof{INVALID_GLOBAL_INDEX};   ///< field-local
+        std::vector<GlobalIndex> v_rows{};         ///< monolithic, by component
+    };
+    std::vector<Node> nodes;
+
+    /// The declaration, with the weak normal traces of the boundary markers @p weak.
+    [[nodiscard]] analysis::ConstantModeWorkDeclaration declaration(std::vector<int> weak = {}) const
+    {
+        analysis::ConstantModeWorkDeclaration out{.constraint_field = q, .primary_field = v,
+                                                  .interface_marker = kConstantModeMarker,
+                                                  .side = geometry::CutIntegrationSide::Negative};
+        for (const int marker : weak)
+            out.weak_boundaries.push_back(forms::ExteriorBoundaryMeasure::fullPhysical(marker));
+        return out;
+    }
+
+    /// The text of the certificate's refusal, empty when it certifies.
+    [[nodiscard]] std::string certify(std::vector<int> weak = {}) const
+    {
+        try {
+            analysis::certifyConstantModeWork(*system, *system->cutIntegrationContext(), declaration(std::move(weak)),
+                                              kConstantModeTexts);
+        } catch (const std::exception& error) {
+            return error.what();
+        }
+        return {};
+    }
+
+    /// The vertex at @p x.
+    [[nodiscard]] const Node& at(std::array<Real, 3> x) const
+    {
+        for (const auto& node : nodes) {
+            bool same = true;
+            for (std::size_t d = 0; d < 3; ++d) same = same && std::abs(node.x[d] - x[d]) < 1e-12;
+            if (same) return node;
+        }
+        throw std::logic_error("no vertex at the point");
+    }
+};
+
+/// @p constrain adds constraints, in the numbering of the first setup, once
+/// the level set is set and the cut refreshed; the system is then set up and
+/// the cut refreshed again (so that the active-side constraints see the cut).
+ConstantModeSystem buildConstantModeSystem(svmp::CellFamily family, int n,
+                                           const std::function<Real(const std::array<Real, 3>&)>& level_set,
+                                           const std::function<void(ConstantModeSystem&)>& constrain = {})
+{
+    ConstantModeSystem s;
+    s.mesh = unitBoxMesh(family, n);
+    s.dim = s.mesh->dim();
+    for (svmp::index_t face = 0; family != svmp::CellFamily::Hex &&
+                                 face < static_cast<svmp::index_t>(s.mesh->n_faces()); ++face) {
+        const auto [vertices, count] = s.mesh->face_vertices_span(face);
+        bool left = count > 0, bottom = count > 0;
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto x = s.mesh->get_vertex_coords(vertices[k]);
+            left = left && std::abs(x[0]) < 1e-14;
+            bottom = bottom && std::abs(x[1]) < 1e-14;
+        }
+        if (left) s.mesh->set_boundary_label(face, kConstantModeLeft);
+        if (bottom) s.mesh->set_boundary_label(face, kConstantModeBottom);
+    }
+    const auto scalar_space = std::make_shared<spaces::H1Space>(linearElement(family), 1);
+    const auto vector_space = std::make_shared<spaces::ProductSpace>(scalar_space, s.dim);
+    s.system = std::make_unique<systems::FESystem>(s.mesh);
+    auto& system = *s.system;
+    s.phi = system.addField(systems::FieldSpec{
+        .name = "phi", .space = scalar_space, .source_kind = systems::FieldSourceKind::PrescribedData});
+    s.q = system.addField(systems::FieldSpec{.name = "q", .space = scalar_space});
+    s.v = system.addField(systems::FieldSpec{.name = "v", .space = vector_space, .components = s.dim});
+    system.addOperator("op");
+    CutGeometryPolicy policy;
+    if (family == svmp::CellFamily::Hex) {
+        policy.geometry_mode = GeneratedInterfaceGeometryMode::HighOrderImplicit;
+        policy.implicit_cut_backend = ImplicitCutQuadratureBackend::SayeHyperrectangle;
+        policy.implicit_cut_fallback_policy = ImplicitCutFallbackPolicy::LinearCorner;
+    }
+    s.cut.emplace(cutGeometry(system, *s.mesh,
+                              {.level_set_field_name = "phi", .domain_id = "region",
+                               .interface_marker = kConstantModeMarker},
+                              policy));
+    constraints::ConstraintPlan plan(system);
+    plan.activeOn({s.q, s.v}, s.cut->side(CutVolumeSide::Negative), {.aggregate = false});
+    plan.commit();
+    system.setup();
+
+    std::vector<Real> values(s.mesh->n_vertices());
+    for (std::size_t vertex = 0; vertex < values.size(); ++vertex) {
+        std::array<Real, 3> x{0.0, 0.0, 0.0};
+        for (int d = 0; d < s.dim; ++d)
+            x[static_cast<std::size_t>(d)] = static_cast<Real>(
+                s.mesh->X_ref()[vertex * static_cast<std::size_t>(s.dim) + static_cast<std::size_t>(d)]);
+        values[vertex] = level_set(x);
+    }
+    std::vector<Real> coefficients(static_cast<std::size_t>(system.fieldDofHandler(s.phi).getNumDofs()), 0.0);
+    (void)system.projectMeshVertexValuesToFieldCoefficients(s.phi, values, 1u, coefficients);
+    system.setPrescribedFieldCoefficients(s.phi, coefficients);
+    (void)s.cut->refresh();
+
+    std::vector<std::array<Real, 3>> coordinates;
+    const auto v_offset = system.fieldDofOffset(s.v);
+    std::map<GlobalIndex, std::size_t> node_of_q_dof;
+    for (GlobalIndex cell = 0; cell < system.meshAccess().numCells(); ++cell) {
+        system.meshAccess().getCellCoordinates(cell, coordinates);
+        const auto q_dofs = system.fieldDofHandler(s.q).getCellDofs(cell);
+        const auto v_dofs = system.fieldDofHandler(s.v).getCellDofs(cell);
+        for (std::size_t k = 0; k < q_dofs.size(); ++k) {
+            const auto [it, added] = node_of_q_dof.try_emplace(q_dofs[k], s.nodes.size());
+            if (!added) continue;
+            auto& node = s.nodes.emplace_back();
+            node.x = coordinates[k];
+            node.q_dof = q_dofs[k];
+            for (int c = 0; c < s.dim; ++c)
+                node.v_rows.push_back(v_offset + v_dofs[static_cast<std::size_t>(c) * q_dofs.size() + k]);
+        }
+    }
+    if (constrain) {
+        constrain(s);
+        system.setup();
+        (void)s.cut->refresh();
+    }
+    return s;
+}
+
+/// Clamps every v row of the nodes @p keep rejects.
+void clampPrimaryRows(ConstantModeSystem& s, const std::function<bool(const ConstantModeSystem::Node&)>& keep = {})
+{
+    std::vector<GlobalIndex> rows;
+    for (const auto& node : s.nodes)
+        if (!keep || !keep(node)) rows.insert(rows.end(), node.v_rows.begin(), node.v_rows.end());
+    s.system->addConstraint(std::make_unique<constraints::DirichletBC>(std::move(rows), 0.0));
+}
+
+TEST(ConstantModeWork, EveryLinearFamilyCertifiesAFreeRegionAndRefusesAClampedOneWithoutADatum)
+{
+    const auto vertical = [](const std::array<Real, 3>& x) { return x[0] - 0.6; };
+    for (const auto family : {svmp::CellFamily::Triangle, svmp::CellFamily::Quad, svmp::CellFamily::Tetra,
+                              svmp::CellFamily::Hex}) {
+        SCOPED_TRACE(static_cast<int>(family));
+        // One cut cell (or the cut cells of one box): every q DOF is in one
+        // component, named 0.
+        EXPECT_EQ(buildConstantModeSystem(family, 1, vertical).certify(), "");
+        const auto clamped = buildConstantModeSystem(family, 1, vertical, [](auto& s) { clampPrimaryRows(s); });
+        EXPECT_EQ(clamped.certify(), constantModeRefusal(0, "zero action"));
+        // A datum of q on the component excludes its constant directly.
+        const auto datum = buildConstantModeSystem(family, 1, vertical, [](auto& s) {
+            clampPrimaryRows(s);
+            s.system->addConstraint(std::make_unique<constraints::DirichletBC>(
+                s.system->fieldDofOffset(s.q) + s.nodes.front().q_dof, 1.0));
+        });
+        EXPECT_EQ(datum.certify(), "");
+    }
+}
+
+// The region x < 0.6 of the unit quad.  The bilinear basis functions of the
+// vertices (0,0) and (0,1) are (1-x)(1-y) and (1-x)y, so the constant's
+// actions on their y components are -(1, d_y psi) = 0.42 and -0.42: a test
+// direction that moves both together has none, one that moves the second by
+// half of the first has 0.21.  The action reaches the free row through the
+// line of the tied one.  A weak normal trace on y = 0 adds the moment
+// (psi, n_y) = -1/2 of the first, which certifies the joint direction.
+TEST(ConstantModeWork, TheActionIsTheDivergencePairingProlongedThroughTheConstraintLines)
+{
+    for (const Real weight : {1.0, 0.5}) {
+        SCOPED_TRACE(weight);
+        const auto tied_case = buildConstantModeSystem(svmp::CellFamily::Quad, 1,
+            [](const std::array<Real, 3>& x) { return x[0] - 0.6; }, [weight](auto& s) {
+                const auto moving = s.at({0.0, 0.0, 0.0}).v_rows[1];
+                const auto tied = s.at({0.0, 1.0, 0.0}).v_rows[1];
+                clampPrimaryRows(s, [&](const auto& node) {
+                    return node.v_rows[1] == moving || node.v_rows[1] == tied;
+                });
+                std::vector<GlobalIndex> x_rows{s.at({0.0, 0.0, 0.0}).v_rows[0], s.at({0.0, 1.0, 0.0}).v_rows[0]};
+                s.system->addConstraint(std::make_unique<constraints::DirichletBC>(std::move(x_rows), 0.0));
+                auto tie = std::make_unique<constraints::MultiPointConstraint>();
+                tie->addConstraint(tied, moving, weight);
+                s.system->addConstraint(std::move(tie));
+            });
+        EXPECT_EQ(tied_case.certify(), weight == 1.0 ? constantModeRefusal(0, "zero action") : "");
+        EXPECT_EQ(tied_case.certify({kConstantModeBottom}), "");
+    }
+}
+
+// The affine field v = (x - 0.6) e_x vanishes on the interface x = 0.6, so its
+// action is its normal flux through x = 0: -(1, div v)_R = -0.6 and
+// (v.n, 1)_{x=0} = 0.6.  Every x row follows the row of the vertex at the
+// origin as v does (the other components are clamped): the free direction has
+// a volume action and, with x = 0 a weak boundary, none.  Every family's
+// basis gradients and mapping enter, with sheared Jacobians on the simplices.
+TEST(ConstantModeWork, TheActionOfAnAffineFieldIsItsWeakBoundaryFluxOnEveryLinearFamily)
+{
+    for (const auto family : {svmp::CellFamily::Triangle, svmp::CellFamily::Quad, svmp::CellFamily::Tetra,
+                              svmp::CellFamily::Hex}) {
+        SCOPED_TRACE(static_cast<int>(family));
+        const auto affine = buildConstantModeSystem(family, 1, [](const std::array<Real, 3>& x) { return x[0] - 0.6; },
+            [](auto& s) {
+                const auto master = s.at({0.0, 0.0, 0.0}).v_rows[0];
+                std::vector<GlobalIndex> clamped;
+                auto lines = std::make_unique<constraints::MultiPointConstraint>();
+                for (const auto& node : s.nodes) {
+                    clamped.insert(clamped.end(), node.v_rows.begin() + 1, node.v_rows.end());
+                    if (node.v_rows[0] != master)
+                        lines->addConstraint(node.v_rows[0], master, (node.x[0] - 0.6) / -0.6);
+                }
+                s.system->addConstraint(std::make_unique<constraints::DirichletBC>(std::move(clamped), 0.0));
+                s.system->addConstraint(std::move(lines));
+            });
+        EXPECT_EQ(affine.certify(), "");
+        if (family == svmp::CellFamily::Hex) continue;   // no labelled boundary
+        EXPECT_EQ(affine.certify({kConstantModeLeft}), constantModeRefusal(0, "zero action"));
+        EXPECT_EQ(affine.certify({kConstantModeBottom}), "");
+    }
+}
+
+// The two strips x < 0.217 and x > 0.783 of a 5 x 5 quad mesh share no
+// vertex: two components, named by their least q DOF.
+TEST(ConstantModeWork, EachComponentNeedsItsOwnActionOrDatumAndLinesMustNotCoupleTwo)
+{
+    const auto strips = [](const std::array<Real, 3>& x) { return 0.08 - (x[0] - 0.5) * (x[0] - 0.5); };
+    const auto in_right = [](const ConstantModeSystem::Node& node) { return node.x[0] > 0.5; };
+    const auto root_of = [&](const ConstantModeSystem& s, bool right) {
+        GlobalIndex root = std::numeric_limits<GlobalIndex>::max();
+        for (const auto& node : s.nodes)
+            if (in_right(node) == right) root = std::min(root, node.q_dof);
+        return root;
+    };
+    EXPECT_EQ(buildConstantModeSystem(svmp::CellFamily::Quad, 5, strips).certify(), "");
+
+    const auto right_clamped = buildConstantModeSystem(svmp::CellFamily::Quad, 5, strips, [&](auto& s) {
+        clampPrimaryRows(s, [&](const auto& node) { return !in_right(node); });
+    });
+    EXPECT_EQ(right_clamped.certify(), constantModeRefusal(root_of(right_clamped, true), "zero action"));
+
+    const auto right_datum = buildConstantModeSystem(svmp::CellFamily::Quad, 5, strips, [&](auto& s) {
+        clampPrimaryRows(s, [&](const auto& node) { return !in_right(node); });
+        s.system->addConstraint(std::make_unique<constraints::DirichletBC>(
+            s.system->fieldDofOffset(s.q) + s.at({1.0, 1.0, 0.0}).q_dof, 2.0));
+    });
+    EXPECT_EQ(right_datum.certify(), "");
+
+    // A v line of the left strip whose master is a row of the right one.
+    const auto primary_coupled = buildConstantModeSystem(svmp::CellFamily::Quad, 5, strips, [&](auto& s) {
+        auto line = std::make_unique<constraints::MultiPointConstraint>();
+        line->addConstraint(s.at({0.0, 0.0, 0.0}).v_rows[0], s.at({1.0, 0.0, 0.0}).v_rows[0]);
+        s.system->addConstraint(std::move(line));
+    });
+    EXPECT_EQ(primary_coupled.certify(), constantModeRefusal(root_of(primary_coupled, false), "primary line"));
+
+    // A q line of the left strip whose master is a DOF of the right one.
+    const auto constraint_coupled = buildConstantModeSystem(svmp::CellFamily::Quad, 5, strips, [&](auto& s) {
+        const auto q_offset = s.system->fieldDofOffset(s.q);
+        auto line = std::make_unique<constraints::MultiPointConstraint>();
+        line->addConstraint(q_offset + s.at({0.0, 0.0, 0.0}).q_dof, q_offset + s.at({1.0, 0.0, 0.0}).q_dof);
+        s.system->addConstraint(std::move(line));
+    });
+    EXPECT_EQ(constraint_coupled.certify(),
+              constantModeRefusal(root_of(constraint_coupled, false), "constraint line"));
+}
+
+TEST(ConstantModeWork, FieldsOutsideTheCertificatesSpacesAreRefused)
+{
+    auto s = buildConstantModeSystem(svmp::CellFamily::Quad, 1, [](const std::array<Real, 3>& x) { return x[0] - 0.6; });
+    // A scalar primary field on a 2D mesh has no divergence pairing.
+    auto scalar_primary = s.declaration();
+    scalar_primary.primary_field = s.q;
+    try {
+        analysis::certifyConstantModeWork(*s.system, *s.system->cutIntegrationContext(), scalar_primary,
+                                          kConstantModeTexts);
+        ADD_FAILURE() << "a scalar primary field was accepted";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_EQ(std::string(error.what()),
+                  "constant-mode work requires a componentwise Lagrange primary field with one component per "
+                  "mesh dimension");
+    }
+}
+
+TEST(ConstantModeWork, TheKernelCertifiesBoundStagesOnlyAndCarriesTheOwnersNames)
+{
+    auto s = buildConstantModeSystem(svmp::CellFamily::Quad, 1, [](const std::array<Real, 3>& x) { return x[0] - 0.6; });
+    auto& system = *s.system;
+    analysis::addConstantModeWorkCertificate(system, "op", s.declaration(), kConstantModeTexts);
+    // Setup without a material trajectory bound to the marker passes.
+    system.setup();
+    (void)s.cut->refresh();
+    const auto manifest = systems::kernelManifestLines(system);
+    EXPECT_EQ(std::count_if(manifest.begin(), manifest.end(), [](const std::string& line) {
+        return line.find(" type=unit::ConstantModeWork name=ConstantModeWork:77") != std::string::npos;
+    }), 1);
+    // An assembly is refused without a bound stage.
+    systems::SystemStateView view;
+    const std::vector<Real> state(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
+    view.u = state;
+    systems::AssemblyRequest request;
+    request.op = "op";
+    request.want_vector = true;
+    assembly::DenseVectorView residual(system.dofHandler().getNumDofs());
+    try {
+        (void)system.assemble(request, view, nullptr, &residual);
+        ADD_FAILURE() << "an unbound stage was assembled";
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(std::string(error.what()), "unbound stage");
     }
 }
 

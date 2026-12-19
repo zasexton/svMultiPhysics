@@ -46,12 +46,22 @@
  * solve in one step, from the declarations of the system's formulations and
  * a resolved NewtonAnalysisMethod: the residual observers and the
  * certificate.
+ *
+ * certifyConstantModeWork is the static certificate of the constant mode on
+ * each connected component of the constraint field's support on a cut region,
+ * for a field whose constants the gauge registry delegates: the action G 1_C of
+ * each component's unit field on the primary test functions, element by
+ * element, projected through the constraint prolongation.
+ * addConstantModeWorkCertificate checks it at setup and at every assembly of
+ * a new stage.
  */
 
 #include "Analysis/ConstraintRangeRecordVocabulary.h"
 #include "Analysis/RowContributionObserver.h"
 #include "Core/EnvironmentNames.h"
 #include "Core/Types.h"
+#include "Forms/FormExpr.h"
+#include "Geometry/CutQuadrature.h"
 #include "Systems/DiagnosticRegistry.h"
 #include "TimeStepping/NewtonSolver.h"
 
@@ -69,6 +79,9 @@
 
 namespace svmp {
 namespace FE {
+namespace assembly {
+class CutIntegrationContext;
+} // namespace assembly
 namespace backends {
 class BackendFactory;
 class GenericMatrix;
@@ -532,6 +545,124 @@ struct NewtonAnalysisExtensions {
 [[nodiscard]] timestepping::NewtonOptions constraintRangeProbeOptions(
     const systems::OperatorTag& op,
     const NewtonAnalysisExtensions& analysis);
+
+/**
+ * What a formulation declares for the constant-mode work certificate of a
+ * scalar constraint field whose constants it checks itself
+ * (gauge::GaugeRegistry::delegateScalarConstants): the constraint field, the
+ * primary field coupled to it through the divergence pairing -(q, div v), the
+ * generated volume marker and side of the cut region that carries both, and
+ * the boundaries on which the primary field's normal trace is weak (their
+ * normal-flux moments, constraints::boundaryNormalFluxMoments, are part of the
+ * action).
+ */
+struct ConstantModeWorkDeclaration {
+    FieldId constraint_field{INVALID_FIELD_ID};
+    FieldId primary_field{INVALID_FIELD_ID};
+    int interface_marker{-1};
+    geometry::CutIntegrationSide side{geometry::CutIntegrationSide::Negative};
+    std::vector<forms::ExteriorBoundaryMeasure> weak_boundaries{};
+};
+
+/**
+ * The owner's texts of a constant-mode work certificate, as data (the
+ * precedent of InterfaceMeasureGaugeAnchorTexts).  The views must outlive the
+ * certificate.  A refused component reads
+ * "<component><root> (interface marker <marker>): <reason>", where <root> is
+ * the component's least constraint-field DOF and <reason> one of the five
+ * reasons below or an FE text.
+ */
+struct ConstantModeWorkTexts {
+    /// "<kernel_name>:<marker>" names the global kernel and its cut-context callback.
+    std::string_view kernel_name{};
+    /// The kernel's type label in the system manifest (empty: the FE type).
+    std::string_view manifest_type_name{};
+    /// The refusal of one component, before its root.
+    std::string_view component{};
+    /// An assembly while the marker is bound to no material trajectory.
+    std::string_view unbound_stage{};
+    /// A region rule of a bound marker without its trajectory quadrature.
+    std::string_view missing_trajectory{};
+    /// A region rule without a positive, finite physical measure.
+    std::string_view invalid_rule{};
+    /// A region cell whose DOFs do not match the fields' spaces.
+    std::string_view basis_rows{};
+    /// The agreement on the region's cells, and the gather of their DOFs.
+    std::string_view preparation_phase{};
+    std::string_view support_gather{};
+    /// No region cell on any rank.
+    std::string_view no_component{};
+    /// Reason: a line of the primary field's constraints leaves the component.
+    std::string_view primary_line{};
+    /// Reason: a nonfinite action of one cell.
+    std::string_view nonfinite_action{};
+    /// Reason: a line of the constraint field's constraints leaves the component.
+    std::string_view constraint_line{};
+    /// The agreement on the prolonged actions, the union of the components an
+    /// affine datum fixes, and the gather of the actions.
+    std::string_view action_phase{};
+    std::string_view datum_union{};
+    std::string_view action_gather{};
+    /// Reason: a nonfinite action after the reduction over the ranks.
+    std::string_view nonfinite_reduced{};
+    /// Reason: the component acts on no admissible test direction.
+    std::string_view zero_action{};
+};
+
+/**
+ * @brief Certifies that no connected component of the constraint field's
+ * support on the declared cut region carries a free constant mode
+ *
+ * The components are the connected components of the constraint field's DOFs
+ * that the region's cells of positive measure join (every DOF of a cell joins
+ * one component; a DOF of no such cell is a component of its own), named by
+ * their least DOF.  A component C is excluded when
+ * - an affine line of the constraint field on C changes under a unit shift of
+ *   C (1 - sum of its weights is significant): an affine datum, or
+ * - the action of C's unit field on some admissible primary test direction is
+ *   significant.  The action is -(1_C, div v_k) on the region's rules, plus
+ *   the declared weak-boundary moments, projected through the closed
+ *   homogeneous prolongation of the primary field's constraints; its scale is
+ *   the integral of |grad v_k|.  The sums are exact over all terms, so the
+ *   verdict does not depend on the rank count.
+ *
+ * Significant means |action| > 64 eps scale.  The region's rule of a cell is
+ * its trajectory quadrature when the marker is bound to a material trajectory
+ * (a missing one is refused) and the volume rule otherwise; the cell's DOFs are
+ * those the context's restricted field maps select for the rule's source.
+ * The constraint field's unit coefficients must represent the constant, and
+ * the primary field must be componentwise Lagrange with one component per
+ * mesh dimension; any element type.  A primary test function that spans two
+ * components, a primary constraint line whose master lies outside its row's
+ * component and a constraint-field line that couples two components are
+ * refused, as each makes the components dependent.  A weak-boundary moment of
+ * a row outside every component acts on none.
+ *
+ * Every refusal is a std::runtime_error with the owner's texts; failures of a
+ * rank-local phase are agreed collectively (requireCollectivePhasePreparation).
+ * Collective on the active communicator of @p system.
+ */
+void certifyConstantModeWork(const systems::FESystem& system,
+                             const assembly::CutIntegrationContext& context,
+                             const ConstantModeWorkDeclaration& declaration,
+                             const ConstantModeWorkTexts& texts);
+
+/**
+ * @brief Delegates the constants of the declared constraint field and checks
+ * them with certifyConstantModeWork
+ *
+ * Adds a global kernel to @p operator_tag that certifies the installed cut
+ * context at setup and at every assembly of a new stage (cut-context content,
+ * DOF layout, constraint layout or mesh geometry revision), once the marker is
+ * bound to a material trajectory: setup without a bound marker passes, an
+ * assembly without one is refused with texts.unbound_stage.  A cut-context
+ * update forgets the last certified stage, so a retry that reaches the same
+ * revisions with other affine rows is certified again.
+ */
+void addConstantModeWorkCertificate(systems::FESystem& system,
+                                    const std::string& operator_tag,
+                                    ConstantModeWorkDeclaration declaration,
+                                    const ConstantModeWorkTexts& texts);
 
 /// Controls of the numerical certificate. A formulation may supply ordered
 /// aliases for these settings when it configures Newton analysis.

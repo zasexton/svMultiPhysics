@@ -9,19 +9,29 @@
 
 #include "Analysis/RowContributionObserver.h"
 
+#include "Assembly/CutFieldDofMaps.h"
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/GlobalSystemView.h"
 #include "Backends/Interfaces/BackendFactory.h"
 #include "Backends/Interfaces/GenericMatrix.h"
 #include "Backends/Interfaces/GenericVector.h"
+#include "Basis/BasisFunction.h"
 #include "Constraints/AffineConstraints.h"
+#include "Constraints/GaugeRegistry.h"
+#include "Constraints/NormalComponentConstraint.h"
 #include "Constraints/SmallCutAggregationConstraint.h"
 #include "Core/FEException.h"
 #include "Dofs/DofIndexSet.h"
+#include "Dofs/DofMap.h"
+#include "Elements/Element.h"
 #include "Geometry/CutQuadrature.h"
+#include "Geometry/CutQuadratureMapping.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Spaces/FunctionSpace.h"
+#include "Spaces/ProductSpace.h"
+#include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
+#include "Systems/GlobalKernel.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
 #include "Systems/TransientSystem.h"
@@ -39,7 +49,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <numeric>
+#include <optional>
+#include <set>
+#include <span>
+#include <stdexcept>
 #include <string_view>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #if FE_HAS_MPI
@@ -2779,6 +2795,370 @@ timestepping::NewtonOptions constraintRangeProbeOptions(
     options.external_state_fixed_point.enabled = false;
     options.extensions = analysis.extensions;
     return options;
+}
+
+namespace {
+
+/// True when @p action is distinguishable from the cancellation error of a
+/// sum whose terms have the absolute sum @p scale.
+[[nodiscard]] bool significantAction(Real action, Real scale) noexcept
+{
+    return std::abs(action) > 64 * std::numeric_limits<Real>::epsilon() * scale;
+}
+
+[[noreturn]] void refuseComponent(const ConstantModeWorkTexts& texts, int marker, GlobalIndex root,
+                                  std::string_view reason)
+{
+    throw std::runtime_error(std::string(texts.component) + std::to_string(root) + " (interface marker " +
+                             std::to_string(marker) + "): " + std::string(reason));
+}
+
+/// The unit constraint field's action on the primary test functions of one
+/// owned cell of the region, node by node: entry c * nodes + i is the test
+/// function of node i in component c.
+struct RegionCellAction {
+    std::vector<GlobalIndex> constraint_dofs{};
+    std::vector<GlobalIndex> primary_rows{};
+    std::vector<Real> action{};
+    std::vector<Real> scale{};
+    std::size_t nodes{0};
+};
+
+/// The global kernel of addConstantModeWorkCertificate.
+class ConstantModeWorkKernel final : public systems::GlobalKernel {
+public:
+    ConstantModeWorkKernel(ConstantModeWorkDeclaration declaration, const ConstantModeWorkTexts& texts)
+        : declaration_(std::move(declaration)), texts_(texts)
+    {}
+
+    [[nodiscard]] std::string name() const override
+    {
+        return std::string(texts_.kernel_name) + ":" + std::to_string(declaration_.interface_marker);
+    }
+
+    [[nodiscard]] std::string manifestTypeName() const override { return std::string(texts_.manifest_type_name); }
+
+    void invalidateCertificate() noexcept { certified_stage_.reset(); }
+
+    void addSparsityCouplings(const systems::FESystem& system, sparsity::SparsityPattern&) const override
+    {
+        validate(system, false);
+    }
+
+    [[nodiscard]] assembly::AssemblyResult assemble(const systems::FESystem& system,
+                                                    const systems::AssemblyRequest&,
+                                                    const systems::SystemStateView&,
+                                                    assembly::GlobalSystemView*,
+                                                    assembly::GlobalSystemView*) override
+    {
+        validate(system, true);
+        return {};
+    }
+
+private:
+    void validate(const systems::FESystem& system, bool assembly) const
+    {
+        const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+        const auto* context = system.cutIntegrationContext();
+        if (!context || !context->materialTrajectoryBinding(declaration_.interface_marker)) {
+            // A setup before the first stage (which may allocate the stage's
+            // own inputs) has nothing to certify.
+            if (assembly)
+                throw std::runtime_error(std::string(texts_.unbound_stage));
+            return;
+        }
+        const auto layout = system.feLayoutRevisionState();
+        const auto stage = std::tuple{context->contentRevision(), layout.dof_layout, layout.constraint_layout,
+                                      system.meshAccess().geometryRevision()};
+        if (assembly && !systems::collectiveAnyTrue(certified_stage_ != stage, comm))
+            return;
+        certifyConstantModeWork(system, *context, declaration_, texts_);
+        certified_stage_ = stage;
+    }
+
+    ConstantModeWorkDeclaration declaration_;
+    ConstantModeWorkTexts texts_;
+    using StageRevisions = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>;
+    mutable std::optional<StageRevisions> certified_stage_;
+};
+
+} // namespace
+
+void certifyConstantModeWork(const systems::FESystem& system,
+                             const assembly::CutIntegrationContext& context,
+                             const ConstantModeWorkDeclaration& declaration,
+                             const ConstantModeWorkTexts& texts)
+{
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    const auto& mesh = system.meshAccess();
+    const int marker = declaration.interface_marker;
+    const auto& constraint_map = system.fieldDofHandler(declaration.constraint_field).getDofMap();
+    const auto& primary_map = system.fieldDofHandler(declaration.primary_field).getDofMap();
+    const auto constraint_count = constraint_map.getNumDofs();
+    const auto constraint_begin = system.fieldDofOffset(declaration.constraint_field);
+    const auto primary_begin = system.fieldDofOffset(declaration.primary_field);
+    const auto primary_end = primary_begin + primary_map.getNumDofs();
+    const auto& affine = system.constraints();
+
+    // Each owned cell of the region: its constraint-field DOFs and the action
+    // of the unit constraint field on its primary test functions.
+    std::vector<RegionCellAction> cells;
+    std::vector<std::uint64_t> local_incidence;
+    std::exception_ptr failure;
+    try {
+        const auto& constraint_space = *system.fieldRecord(declaration.constraint_field).space;
+        const auto& primary_space = *system.fieldRecord(declaration.primary_field).space;
+        if (!unitCoefficientsRepresentConstant(constraint_space))
+            throw std::invalid_argument(
+                "constant-mode work requires a constraint field whose unit coefficients represent the constant");
+        const auto* product = dynamic_cast<const spaces::ProductSpace*>(&primary_space);
+        const auto& primary_base = product ? *product->base_space() : primary_space;
+        const int dim = mesh.dimension();
+        if ((!product && dim != 1) || primary_space.value_dimension() != dim ||
+            primary_base.value_dimension() != 1 || primary_base.continuity() != Continuity::C0 ||
+            primary_base.element().basis().is_vector_valued())
+            throw std::invalid_argument(
+                "constant-mode work requires a componentwise Lagrange primary field with one component per "
+                "mesh dimension");
+        const auto components = static_cast<std::size_t>(dim);
+        const auto* maps = context.fieldDofMaps().get();
+        const bool bound = context.materialTrajectoryBinding(marker) != nullptr;
+        std::vector<basis::Gradient> gradients;
+        for (const auto index : context.generatedVolumeRuleIndexSpanForMarkerAndSide(marker, declaration.side)) {
+            const auto& volume = context.volumeRules().at(index);
+            const auto cell = static_cast<GlobalIndex>(volume.provenance.parent_entity);
+            if (!mesh.isOwnedCell(cell))
+                continue;
+            const auto* trajectory = context.materialTrajectory(index);
+            if (bound && !trajectory)
+                throw std::runtime_error(std::string(texts.missing_trajectory));
+            std::optional<geometry::CutQuadratureRule> materialized;
+            if (!trajectory)
+                materialized.emplace(context.materializedVolumeRule(index));
+            const auto mapped = geometry::mapCutQuadratureRuleToPhysical(
+                mesh, trajectory ? trajectory->rule : *materialized);
+            if (!(mapped.physical_measure > 0) || !std::isfinite(mapped.physical_measure))
+                throw std::runtime_error(std::string(texts.invalid_rule));
+            const auto source = volume.provenance.source_stable_id;
+            const auto constraint_dofs =
+                (maps ? maps->select(&constraint_map, source) : &constraint_map)->getCellDofs(cell);
+            const auto primary_dofs = (maps ? maps->select(&primary_map, source) : &primary_map)->getCellDofs(cell);
+            const auto cell_type = mesh.getCellType(cell);
+            const auto& element = primary_base.getElement(cell_type, cell);
+            const auto nodes = element.num_dofs();
+            if (constraint_dofs.empty() ||
+                constraint_dofs.size() != constraint_space.getElement(cell_type, cell).num_dofs() ||
+                primary_dofs.size() != nodes * components)
+                throw std::runtime_error(std::string(texts.basis_rows));
+
+            auto& entry = cells.emplace_back();
+            entry.nodes = nodes;
+            entry.constraint_dofs.assign(constraint_dofs.begin(), constraint_dofs.end());
+            entry.primary_rows.reserve(primary_dofs.size());
+            for (const auto dof : primary_dofs)
+                entry.primary_rows.push_back(primary_begin + dof);
+            entry.action.assign(primary_dofs.size(), Real{0});
+            entry.scale.assign(primary_dofs.size(), Real{0});
+            for (const auto& point : mapped.points) {
+                const auto& xi = point.reference_point;
+                element.basis().evaluate_gradients(math::Vector<Real, 3>{xi[0], xi[1], xi[2]}, gradients);
+                for (std::size_t i = 0; i < nodes; ++i) {
+                    // The physical gradient J^{-T} grad_xi of node i's basis function.
+                    std::array<Real, 3> gradient{};
+                    for (std::size_t a = 0; a < 3u; ++a)
+                        for (std::size_t b = 0; b < 3u; ++b)
+                            gradient[a] += point.inverse_jacobian[b][a] * gradients[i][b];
+                    Real norm{0};
+                    for (std::size_t c = 0; c < components; ++c)
+                        norm += gradient[c] * gradient[c];
+                    norm = std::sqrt(norm);
+                    for (std::size_t c = 0; c < components; ++c) {
+                        entry.action[c * nodes + i] -= point.physical_weight * gradient[c];
+                        entry.scale[c * nodes + i] += point.physical_weight * norm;
+                    }
+                }
+            }
+            local_incidence.push_back(static_cast<std::uint64_t>(entry.constraint_dofs.size()));
+            for (const auto dof : entry.constraint_dofs)
+                local_incidence.push_back(static_cast<std::uint64_t>(dof));
+            local_incidence.push_back(static_cast<std::uint64_t>(entry.primary_rows.size()));
+            for (const auto row : entry.primary_rows)
+                local_incidence.push_back(static_cast<std::uint64_t>(row));
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    systems::requireCollectivePhasePreparation(failure, comm, texts.preparation_phase);
+
+    const auto incidence = systems::collectiveGatherWords(local_incidence, comm, texts.support_gather);
+    if (incidence.empty())
+        throw std::runtime_error(std::string(texts.no_component));
+    std::vector<GlobalIndex> parents(static_cast<std::size_t>(constraint_count));
+    std::iota(parents.begin(), parents.end(), GlobalIndex{0});
+    const auto root = [&](GlobalIndex dof) {
+        auto i = static_cast<std::size_t>(dof);
+        while (parents[i] != static_cast<GlobalIndex>(i)) {
+            parents[i] = parents[static_cast<std::size_t>(parents[i])];
+            i = static_cast<std::size_t>(parents[i]);
+        }
+        return static_cast<GlobalIndex>(i);
+    };
+    // Every cell joins its constraint-field DOFs, so DOFs that cells share
+    // join their neighbours, across owners too.  The least DOF names the root.
+    const auto for_each_cell = [&](const auto& visit) {
+        for (std::size_t i = 0; i < incidence.size();) {
+            const auto dofs = static_cast<std::size_t>(incidence[i]);
+            const auto rows = static_cast<std::size_t>(incidence[i + 1 + dofs]);
+            visit(std::span<const std::uint64_t>(incidence.data() + i + 1, dofs),
+                  std::span<const std::uint64_t>(incidence.data() + i + 2 + dofs, rows));
+            i += 2 + dofs + rows;
+        }
+    };
+    for_each_cell([&](std::span<const std::uint64_t> dofs, std::span<const std::uint64_t>) {
+        for (std::size_t j = 1; j < dofs.size(); ++j) {
+            const auto a = root(static_cast<GlobalIndex>(dofs[0]));
+            const auto b = root(static_cast<GlobalIndex>(dofs[j]));
+            parents[static_cast<std::size_t>(std::max(a, b))] = std::min(a, b);
+        }
+    });
+    std::set<GlobalIndex> components;
+    for (GlobalIndex i = 0; i < constraint_count; ++i)
+        components.insert(root(i));
+    // The component of each primary row the region's cells hold; a row of
+    // cells of two components spans both.
+    constexpr GlobalIndex spans_two = -1;
+    std::unordered_map<GlobalIndex, GlobalIndex> row_components;
+    for_each_cell([&](std::span<const std::uint64_t> dofs, std::span<const std::uint64_t> rows) {
+        const auto component = root(static_cast<GlobalIndex>(dofs[0]));
+        for (const auto row : rows) {
+            const auto [it, added] = row_components.try_emplace(static_cast<GlobalIndex>(row), component);
+            if (!added && it->second != component)
+                it->second = spans_two;
+        }
+    });
+
+    // The prolonged actions: each term of a row is moved onto the masters of
+    // the row's closed homogeneous constraint line, each with its weight.
+    std::vector<std::uint64_t> terms;
+    std::vector<std::size_t> prescribed;
+    failure = {};
+    try {
+        const auto add = [&](GlobalIndex component, GlobalIndex row, Real action, Real scale) {
+            const auto add_master = [&](GlobalIndex master, Real weight) {
+                const auto it = row_components.find(master);
+                if (master < primary_begin || master >= primary_end || it == row_components.end() ||
+                    it->second != component)
+                    refuseComponent(texts, marker, component, texts.primary_line);
+                terms.insert(terms.end(), {static_cast<std::uint64_t>(component), static_cast<std::uint64_t>(master),
+                                           std::bit_cast<std::uint64_t>(weight * action),
+                                           std::bit_cast<std::uint64_t>(std::abs(weight) * scale)});
+            };
+            if (const auto line = affine.getConstraint(row)) {
+                for (const auto& master : line->entries)
+                    add_master(master.master_dof, master.weight);
+            } else {
+                add_master(row, 1.);
+            }
+        };
+        for (const auto& cell : cells) {
+            const auto component = root(cell.constraint_dofs.front());
+            const auto components_per_node = cell.primary_rows.size() / cell.nodes;
+            for (std::size_t i = 0; i < cell.nodes; ++i) {
+                for (std::size_t c = 0; c < components_per_node; ++c) {
+                    const auto k = c * cell.nodes + i;
+                    if (!std::isfinite(cell.action[k]) || !std::isfinite(cell.scale[k]))
+                        refuseComponent(texts, marker, component, texts.nonfinite_action);
+                    if (row_components.at(cell.primary_rows[k]) != component)
+                        refuseComponent(texts, marker, component,
+                                        "a primary test function spans two components");
+                }
+                for (std::size_t c = 0; c < components_per_node; ++c) {
+                    const auto k = c * cell.nodes + i;
+                    add(component, cell.primary_rows[k], cell.action[k], cell.scale[k]);
+                }
+            }
+        }
+        // A weak normal trace adds q (v.n) on its boundary.  A row outside
+        // every component has no unit field there; a row that spans two is
+        // refused by the owners of its cells above.
+        if (!declaration.weak_boundaries.empty()) {
+            for (const auto& moment : constraints::boundaryNormalFluxMoments(system, declaration.primary_field,
+                                                                             declaration.weak_boundaries)) {
+                const auto it = row_components.find(moment.row);
+                if (it != row_components.end() && it->second != spans_two)
+                    add(it->second, moment.row, moment.value, moment.scale);
+            }
+        }
+        // An affine line of the constraint field that changes under a unit
+        // shift of its component excludes the component's constant directly.
+        const auto& owned = system.dofHandler().getPartition().locallyOwned();
+        affine.forEach([&](const auto& line) {
+            const auto row = line.slave_dof;
+            if (row < constraint_begin || row >= constraint_begin + constraint_count || !owned.contains(row))
+                return;
+            const auto component = root(row - constraint_begin);
+            Real change = 1., scale = 1.;
+            for (const auto& entry : line.entries) {
+                const auto master = entry.master_dof;
+                if (master < constraint_begin || master >= constraint_begin + constraint_count ||
+                    root(master - constraint_begin) != component)
+                    refuseComponent(texts, marker, component, texts.constraint_line);
+                change -= entry.weight;
+                scale += std::abs(entry.weight);
+            }
+            if (significantAction(change, scale))
+                prescribed.push_back(static_cast<std::size_t>(component));
+        });
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    systems::requireCollectivePhasePreparation(failure, comm, texts.action_phase);
+    const auto fixed = systems::collectiveIndexUnion(std::move(prescribed), static_cast<std::size_t>(constraint_count),
+                                                     comm, texts.datum_union);
+    for (const auto component : fixed)
+        components.erase(static_cast<GlobalIndex>(component));
+
+    // Every rank sums the same terms exactly, key by key, in the order of the
+    // keys: the verdict is the same at any rank count.
+    const auto all = systems::collectiveGatherWords(terms, comm, texts.action_gather);
+    std::vector<std::size_t> order(all.size() / 4u);
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    const auto key = [&](std::size_t term) { return std::pair{all[4 * term], all[4 * term + 1]}; };
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return key(a) < key(b); });
+    for (std::size_t first = 0; first < order.size();) {
+        auto last = first;
+        systems::ExactAccumulator action, scale;
+        while (last < order.size() && key(order[last]) == key(order[first])) {
+            action.add(std::bit_cast<Real>(all[4 * order[last] + 2]));
+            scale.add(std::bit_cast<Real>(all[4 * order[last] + 3]));
+            ++last;
+        }
+        const auto component = static_cast<GlobalIndex>(key(order[first]).first);
+        const auto value = action.value(), bound = scale.value();
+        if (!std::isfinite(value) || !std::isfinite(bound))
+            refuseComponent(texts, marker, component, texts.nonfinite_reduced);
+        if (significantAction(value, bound))
+            components.erase(component);
+        first = last;
+    }
+    if (!components.empty())
+        refuseComponent(texts, marker, *components.begin(), texts.zero_action);
+}
+
+void addConstantModeWorkCertificate(systems::FESystem& system,
+                                    const std::string& operator_tag,
+                                    ConstantModeWorkDeclaration declaration,
+                                    const ConstantModeWorkTexts& texts)
+{
+    system.gaugeRegistry().delegateScalarConstants(declaration.constraint_field);
+    const auto kernel = std::make_shared<ConstantModeWorkKernel>(std::move(declaration), texts);
+    system.addGlobalKernel(operator_tag, kernel);
+    // A rollback restores the earlier constraint revisions, so a retry can
+    // reach the same revisions with other affine rows, even with the same
+    // context.
+    system.addCutIntegrationContextUpdateCallback(
+        {.name = kernel->name(),
+         .callback = [kernel](const assembly::CutIntegrationContext*) { kernel->invalidateCertificate(); }});
 }
 
 } // namespace analysis
