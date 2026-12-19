@@ -9,7 +9,6 @@
 #include "Physics/Options/NavierStokesOptionRules.h"
 
 #include "Physics/Options/NavierStokesOptionSchema.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
@@ -1712,7 +1711,8 @@ NavierStokesPreflight preflightNavierStokes(
             const auto test = FE::forms::FormExpr::testFunction(*pressure_space, "coefficient_test");
             const auto check = [&](const auto& value, std::string_view subject) {
                 if (const auto* input = std::get_if<FE::forms::FormExpr>(&value))
-                    free_surface::requireCarriedPressureIndependent(system, *input * test, test, liquid_pressure, subject);
+                    FE::systems::requireFieldNotReadTransitively(system, *input * test, test, liquid_pressure, nullptr,
+                                                                 free_surface::carriedPressureReadAuditTexts, subject);
             };
             const auto check_vector = [&](const auto& values, std::string_view subject) {
                 for (int axis = 0; axis < dim; ++axis)

@@ -170,8 +170,8 @@ void forEachNodeThroughLawBodies(
     const std::function<void(const forms::FormExprNode& node, const forms::FormExprNode* law_call)>& visit);
 
 /// The caller's texts of requireFieldNotReadTransitively.  Every refusal
-/// starts with @p prefix; the other three complete the two refusals the
-/// caller words itself.
+/// starts with @p prefix and the audited subject; the other three complete
+/// the two refusals the caller words itself.
 struct FieldReadAuditTexts {
     std::string prefix;
     /// After the prefix when the field is read, followed by " through <source>"
@@ -201,14 +201,16 @@ struct FieldReadAuditTexts {
  * user data, and a boundary functional, auxiliary output or state reached
  * inside an input's producer (it has no system binding there) are refused as
  * well.  Every refusal is a std::invalid_argument whose text starts with
- * texts.prefix; rank-local and non-collective.
+ * texts.prefix followed by @p subject, which names what the caller audits
+ * (one set of texts serves several subjects); rank-local and non-collective.
  */
 void requireFieldNotReadTransitively(const FESystem& system,
                                      const forms::FormExpr& expression,
                                      const forms::FormExpr& carrier_test,
                                      FieldId field,
                                      const forms::FormExprNode* exempt_node,
-                                     const FieldReadAuditTexts& texts);
+                                     const FieldReadAuditTexts& texts,
+                                     std::string_view subject);
 
 /**
  * @brief Unified formulation installer — auto-selects single or multi-field path

@@ -8854,10 +8854,11 @@ TEST(CrossTermReuse, AValueIsReusedOnlyForTheSameSubtree)
 
 namespace {
 
-// The caller's texts of requireFieldNotReadTransitively in the tests below.
+// The caller's texts of requireFieldNotReadTransitively in the tests below;
+// the audits name their subject "coefficient" unless a test names another.
 svmp::FE::systems::FieldReadAuditTexts fieldReadAuditTexts()
 {
-    return {.prefix = "audit: coefficient",
+    return {.prefix = "audit: ",
             .field_read = " reads the guarded field",
             .field_read_reason = "; the certificate needs independent coefficients",
             .independence = " cannot establish independence of "};
@@ -8889,11 +8890,12 @@ struct FieldReadAuditSystem {
 
     /// The refusal text, empty when @p expression passes.
     [[nodiscard]] std::string audit(const svmp::FE::forms::FormExpr& expression,
-                                    const svmp::FE::forms::FormExprNode* exempt_node = nullptr) const
+                                    const svmp::FE::forms::FormExprNode* exempt_node = nullptr,
+                                    std::string_view subject = "coefficient") const
     {
         try {
             svmp::FE::systems::requireFieldNotReadTransitively(*system, expression * carrier, carrier, guarded_field,
-                                                               exempt_node, fieldReadAuditTexts());
+                                                               exempt_node, fieldReadAuditTexts(), subject);
         } catch (const std::invalid_argument& error) {
             return error.what();
         }
@@ -8930,6 +8932,13 @@ TEST(FieldReadAudit, RefusesADirectReadOutsideTheExemptNodeAndAReadInALawBody)
     // A field the system does not hold.
     EXPECT_EQ(s.audit(FormExpr::stateField(FieldId{99}, *s.space, "x")),
               "audit: coefficient requires bound FE field reads");
+
+    // One set of texts serves every subject: each refusal names its own
+    // after the prefix, and an empty subject leaves the prefix alone.
+    EXPECT_EQ(s.audit(s.guarded, nullptr, "exterior load"),
+              "audit: exterior load reads the guarded field; the certificate needs independent coefficients");
+    EXPECT_EQ(s.audit(FormExpr::stateField(FieldId{99}, *s.space, "x"), nullptr, ""),
+              "audit:  requires bound FE field reads");
 }
 
 TEST(FieldReadAudit, FollowsEachAuxiliaryInputProducerOnceAndRefusesACycle)

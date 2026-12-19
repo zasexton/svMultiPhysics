@@ -25,7 +25,6 @@
 
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "FE/Basis/BasisTraits.h"
 #include "FE/Spaces/ProductSpace.h"
 
@@ -829,14 +828,14 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
         // pressure symbol in its volume, stabilization and Nitsche forms.
         // Any separate current-pressure read in the finished operator changes
         // the physical work and lies outside that check's assumptions.
-        free_surface::requireCarriedPressureIndependent(system, sumOf(residual, pspg_grad_p),
-                                                        q, p_id, "residual coefficient", p.node());
+        fs::requireFieldNotReadTransitively(system, sumOf(residual, pspg_grad_p), q, p_id, p.node(),
+                                            free_surface::carriedPressureReadAuditTexts, "residual coefficient");
         std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls;
         for (const auto& boundary : preflight.prepared_weak_velocity_boundaries)
             weak_walls.push_back(boundary.target.exteriorMeasure().value_or(
                 FE::forms::ExteriorBoundaryMeasure::fullPhysical(boundary.target.marker())));
-        free_surface::requirePlanarMaterialPressureWork(system, o.operator_tag, u_id, p_id, liquid->interface_marker,
-                                                        std::move(weak_walls));
+        FE::analysis::addConstantModeWorkCertificate(system, o.operator_tag, {p_id, u_id, liquid->interface_marker,
+            FE::geometry::CutIntegrationSide::Negative, std::move(weak_walls)}, free_surface::constantModeWorkTexts);
     }
     std::vector<FieldId> install_fields{u_id, p_id};
     if (Z) {

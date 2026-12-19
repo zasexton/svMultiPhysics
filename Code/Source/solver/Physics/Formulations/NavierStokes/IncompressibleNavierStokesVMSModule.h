@@ -51,6 +51,7 @@
 #include "FE/LevelSet/ConservativePhaseRecordSchema.h"
 #include "FE/LevelSet/LevelSetRecordLabels.h"
 #include "FE/Spaces/FunctionSpace.h"
+#include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/TimeSeries.h"
@@ -2039,6 +2040,37 @@ inline constexpr FE::systems::PlanarMaterialRegionTexts planarMaterialRegionText
     .layout_agreement = "material flow layout",
     .stage_agreement = "material flow stage",
     .field_family = "planar flow history requires component-wise Triangle3 P1 unknowns"};
+
+/// The texts of the carried liquid's pressure-constant certificate (FE::analysis::addConstantModeWorkCertificate).
+inline constexpr FE::analysis::ConstantModeWorkTexts constantModeWorkTexts{
+    .kernel_name = "PlanarMaterialPressureWork",
+    // The type label the kernel manifest has always shown for this certificate.
+    .manifest_type_name =
+        "svmp::Physics::formulations::navier_stokes::free_surface::(anonymous namespace)::PlanarMaterialPressureWork",
+    .component = "carried wet component at pressure support row ",
+    .unbound_stage = "carried pressure solve requires a frozen material stage",
+    .missing_trajectory = "missing trajectory quadrature for carried pressure work",
+    .invalid_rule = "invalid positive-area rule for carried pressure work",
+    .basis_rows = "carried pressure work requires P1 basis rows on each wet region",
+    .preparation_phase = "carried pressure support",
+    .support_gather = "carried pressure supports",
+    .no_component = "carried pressure solve has no positive-area wet component",
+    .primary_line = "a velocity constraint couples different wet supports",
+    .nonfinite_action = "nonfinite volume pressure work",
+    .constraint_line = "a pressure constraint couples different wet supports",
+    .action_phase = "carried pressure work",
+    .datum_union = "carried pressure data",
+    .action_gather = "carried reduced pressure work",
+    .nonfinite_reduced = "nonfinite reduced pressure work",
+    .zero_action = "constant pressure has zero work on all admissible test directions"};
+
+/// The texts of the carried liquid's field-read audit (FE::systems::requireFieldNotReadTransitively); each
+/// caller names the coefficient it audits as the subject.
+inline const FE::systems::FieldReadAuditTexts carriedPressureReadAuditTexts{
+    .prefix = "IncompressibleNavierStokesVMSModule: carried ",
+    .field_read = " reads the current liquid pressure",
+    .field_read_reason = "; absolute pressure certification requires independent coefficients",
+    .independence = " cannot establish pressure independence of "};
 
 inline constexpr char wetVolumeDriftWarningControl[] = "SVMP_WET_VOLUME_DRIFT_WARNING";
 /// Second spelling of SVMP_KEEP_FULL_CELL_POINTS (FE::level_set::fullCellPointsRequested).
