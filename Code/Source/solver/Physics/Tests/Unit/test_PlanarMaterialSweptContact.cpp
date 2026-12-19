@@ -329,7 +329,7 @@ void firstContact(double dt, Encounter options = {})
         EXPECT_EQ(service->captureMaterialSource("swept"), accepted);
         EXPECT_EQ(system.cutIntegrationContext(), prior_context);
     };
-    const auto observe = [&](int step, std::span<const flow::PlanarMaterialFlowIntervalBalance> records) {
+    const auto observe = [&](int step, std::span<const F::systems::PlanarMaterialFieldBalance> records) {
         EXPECT_EQ(step, 1);
         ASSERT_EQ(records.size(), 2);
         for (const auto& leg : records) {
@@ -344,10 +344,10 @@ void firstContact(double dt, Encounter options = {})
             for (const auto& [id, measure] : g.transfers) {
                 EXPECT_DOUBLE_EQ(measure.departure.area, 1./1024);
                 EXPECT_DOUBLE_EQ(measure.arrival.area, 1./1024);
-                const auto& momentum = leg.momentum.at(id);
-                incoming.push_back(momentum.departure[0]);
-                px += momentum.arrival[0];
-                py += momentum.arrival[1];
+                const auto& integrals = leg.integrals.at(id);
+                incoming.push_back(integrals[0][0]);
+                px += integrals[0][1];
+                py += integrals[1][1];
             }
             std::sort(incoming.begin(), incoming.end());
             EXPECT_NEAR(incoming.front(), right_v/512, 2e-15);

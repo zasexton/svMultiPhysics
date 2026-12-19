@@ -3,7 +3,7 @@
  */
 #pragma once
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowBalance.h"
+#include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/TimeStepping/TimeLoop.h"
 
 namespace svmp::FE::level_set { class LevelSetGeometryService; }
@@ -18,7 +18,8 @@ struct PlanarMaterialFlowSolvers {
 
 /// Connections between incoming and outgoing components on each accepted map.
 /// The observer can be installed on just the rank that needs the measurements.
-using PlanarMaterialFlowBalanceObserver = std::function<void(int, std::span<const PlanarMaterialFlowIntervalBalance>)>;
+using PlanarMaterialFlowBalanceObserver =
+    std::function<void(int, std::span<const FE::systems::PlanarMaterialFieldBalance>)>;
 
 struct PlanarMaterialFlowStep {
     PlanarMaterialFlowSolvers solvers;

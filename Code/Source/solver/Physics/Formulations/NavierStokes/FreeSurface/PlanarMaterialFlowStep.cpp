@@ -127,7 +127,7 @@ struct RunAttempt {
     std::shared_ptr<PhysicalAttempt> policy;
     int& next_observation_attempt;
     const LocalizedContact* required_contact;
-    std::vector<PlanarMaterialFlowIntervalBalance>* balances;
+    std::vector<FE::systems::PlanarMaterialFieldBalance>* balances;
 
     int startObservation(const ts::TimeHistory& history)
     {
@@ -488,14 +488,14 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     const auto from_source = [&](auto row, auto d) { return saved.velocity(row, d); };
                     const auto from_first = [&](auto row, auto d) { return first.at(2 * row + d); };
                     const auto first_end = stage_elapsed == dt ? end_time : start_time + stage_elapsed;
-                    balances.push_back(measurePlanarMaterialFlowInterval(start_time, first_end,
-                        stage_elapsed, fluid->density, *source, source_layout, *arriving, *stage.layout,
-                        trial, mesh, from_source, from_first, comm));
+                    balances.push_back(FE::systems::measurePlanarMaterialFieldBalance(*source, source_layout,
+                        *arriving, *stage.layout, trial, mesh, mesh, start_time, first_end, stage_elapsed,
+                        {2, fluid->density, from_source, from_first}, fluid->balance_texts, comm));
                     if (transferred) {
                         const auto at_end = [&](auto row, auto d) { return endpoint.at(2 * row + d); };
-                        balances.push_back(measurePlanarMaterialFlowInterval(first_end, end_time,
-                            dt - stage_elapsed, fluid->density, *arriving, *stage.layout, *result.material, *result.layout,
-                            endpoint_motion, mesh, from_first, at_end, comm));
+                        balances.push_back(FE::systems::measurePlanarMaterialFieldBalance(*arriving, *stage.layout,
+                            *result.material, *result.layout, endpoint_motion, mesh, mesh, first_end, end_time,
+                            dt - stage_elapsed, {2, fluid->density, from_first, at_end}, fluid->balance_texts, comm));
                     }
                 }
                 if (transferred) pending = std::move(*transferred);
@@ -729,7 +729,7 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             options.t_end = terminal ? schedule.t_end : committed.time() + dt;
             auto policy = schedule.step_controller
                 ? std::make_shared<PhysicalAttempt>(schedule, physical_step, attempt) : nullptr;
-            std::vector<PlanarMaterialFlowIntervalBalance> balances;
+            std::vector<FE::systems::PlanarMaterialFieldBalance> balances;
             if (measure_components)
                 FE::systems::runCollectivePreparation(comm, "allocate accepted material interval balances", [&] { balances.reserve(2); });
             RunAttempt run{{committed, factory, linear}, observers, policy, next_observation_attempt,

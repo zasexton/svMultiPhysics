@@ -7,6 +7,7 @@
 #include "Application/Core/LevelSetEquationInputSnapshot.h"
 #include "Application/Core/ApplicationDriver.h"
 #include "Application/Core/PlanarMaterialRestart.h"
+#include "Application/Core/PlanarMaterialResults.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "Application/Translators/EquationTranslator.h"
@@ -16,6 +17,7 @@
 #include "FE/Interfaces/LevelSetInterfaceDomain.h"
 #include "FE/Spaces/SpaceFactory.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/TimeHistory.h"
 #include "Mesh/Core/MeshBase.h"
@@ -2803,6 +2805,32 @@ TEST(OpenVesselExamples,
       EXPECT_THROW(writePlanarMaterialRestart(temp/"disabled", true, resumed, {}), std::invalid_argument);
     }
   }
+}
+
+// The carried decks record zero integrals, so the record's channel and side order is pinned here: each
+// channel's integrals are its departure, then its arrival, and the channels are x, then y.
+TEST(OpenVesselExamples, MaterialComponentBalanceRecordPrintsEachChannelsDepartureAndArrival)
+{
+  svmp::FE::systems::PlanarMaterialFieldBalance interval;
+  interval.start_time = .5;
+  interval.end_time = .75;
+  interval.map_elapsed = .25;
+  interval.geometry.transfers[{3, 4}] = {};
+  interval.integrals[{3, 4}] = {{1., 2.}, {3., 4.}};
+  testing::internal::CaptureStdout();
+  application::core::logPlanarMaterialComponentBalances("drops", 7, std::span(&interval, 1));
+  std::istringstream log(testing::internal::GetCapturedStdout());
+  std::string line;
+  int transfers = 0;
+  while (std::getline(log, line)) {
+    if (line.find("diagnostic=material_component_transfer ") == std::string::npos) continue;
+    EXPECT_NE(line.find(" domain='drops' step=7 start_time=0.5 end_time=0.75 map_elapsed=0.25 source=3 target=4 "),
+              std::string::npos) << line;
+    EXPECT_NE(line.find(" departure_momentum_x=1 departure_momentum_y=3 arrival_momentum_x=2 arrival_momentum_y=4"),
+              std::string::npos) << line;
+    ++transfers;
+  }
+  EXPECT_EQ(transfers, 1);
 }
 
 TEST(OpenVesselExamples, MaterialRestartFileWordsKeepTheirBytes)

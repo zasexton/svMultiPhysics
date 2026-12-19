@@ -51,6 +51,7 @@
 #include "FE/LevelSet/ConservativePhaseRecordSchema.h"
 #include "FE/LevelSet/LevelSetRecordLabels.h"
 #include "FE/Spaces/FunctionSpace.h"
+#include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/TimeSeries.h"
 
 #include <algorithm>
@@ -2023,6 +2024,11 @@ inline constexpr FE::level_set::ConservativePhaseRecordSchema conservativePhaseR
     .measure = "liquid_measure",
     .indicator = "liquid_indicator",
     .nonprimary_component = "resolved_satellite"};
+
+/// The texts of the carried material's interval balance (FE::systems::measurePlanarMaterialFieldBalance).
+inline constexpr FE::systems::PlanarMaterialFieldBalanceTexts planarMaterialBalanceTexts{
+    .agreement = "material flow measurement parameters",
+    .inconsistent = "inconsistent material flow measurement parameters"};
 
 inline constexpr char wetVolumeDriftWarningControl[] = "SVMP_WET_VOLUME_DRIFT_WARNING";
 /// Second spelling of SVMP_KEEP_FULL_CELL_POINTS (FE::level_set::fullCellPointsRequested).

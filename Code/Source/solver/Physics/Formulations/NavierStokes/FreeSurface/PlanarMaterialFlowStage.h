@@ -4,6 +4,7 @@
 #pragma once
 #include "FE/Core/Types.h"
 #include "FE/Forms/FormExpr.h"
+#include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,6 +26,7 @@ struct PlanarMaterialFlowDomain {
     std::string domain_id;
     FE::Real density{};
     FE::Real displacement_tolerance{1.e-9};
+    FE::systems::PlanarMaterialFieldBalanceTexts balance_texts{};
 };
 struct PlanarMaterialFlowStage {
     std::shared_ptr<const FE::dofs::PlanarMaterialP1Layout> layout;

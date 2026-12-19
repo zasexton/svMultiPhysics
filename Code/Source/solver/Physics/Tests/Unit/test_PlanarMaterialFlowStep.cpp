@@ -265,7 +265,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
                 initial_solvers.factory, initial_solvers.linear, traced, trace->geometry_iterations, 1.e-11,
                 make_solvers, refresh, FE::test::withRecorder(gate, recorder),
                 [](const auto&, const auto&, double, double) {},
-                [](int, std::span<const flow::PlanarMaterialFlowIntervalBalance>) {});
+                [](int, std::span<const FE::systems::PlanarMaterialFieldBalance>) {});
         }));
         FE::test::expectStepTrace(record, traceGolden(trace->name), trace->name);
         return;
@@ -349,7 +349,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
             EXPECT_EQ(pending.attemptEndTime(), end);
             return {};
         };
-        const auto balances = [&](int, std::span<const flow::PlanarMaterialFlowIntervalBalance> stages) {
+        const auto balances = [&](int, std::span<const FE::systems::PlanarMaterialFieldBalance> stages) {
             ASSERT_FALSE(stages.empty());
             EXPECT_EQ(stages.front().start_time, start);
             EXPECT_EQ(stages.back().end_time, end);
@@ -459,7 +459,7 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         };
         int measured = 0;
         std::array<double, 2> preceding_momentum{physics.density * .02 * speed, 0.};
-        const auto measure = [&](int step, std::span<const flow::PlanarMaterialFlowIntervalBalance> intervals) {
+        const auto measure = [&](int step, std::span<const FE::systems::PlanarMaterialFieldBalance> intervals) {
             ++measured;
             EXPECT_EQ(step, input.stepIndex());
             EXPECT_EQ(step, 2 + measured);
@@ -472,11 +472,11 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
                 const auto& balance = interval.geometry;
                 ASSERT_EQ(balance.transfers.size(), 1u);
                 const auto& [ids, transfer] = *balance.transfers.begin();
-                ASSERT_EQ(interval.momentum.size(), 1u);
-                const auto& momentum = interval.momentum.at(ids);
+                ASSERT_EQ(interval.integrals.size(), 1u);
+                const auto& integrals = interval.integrals.at(ids);
                 for (std::size_t d = 0; d < 2; ++d)
-                    EXPECT_NEAR(momentum.departure[d], preceding_momentum[d], 2.e-12);
-                preceding_momentum = momentum.arrival;
+                    EXPECT_NEAR(integrals[d][0], preceding_momentum[d], 2.e-12);
+                preceding_momentum = {integrals[0][1], integrals[1][1]};
                 EXPECT_NEAR(balance.sources.at(ids.first).accepted.area, .02, 1.e-12);
                 EXPECT_NEAR(balance.targets.at(ids.second).area, transfer.arrival.area, 1.e-14);
                 EXPECT_GT(transfer.arrival.first[0], transfer.departure.first[0]);
@@ -1114,10 +1114,12 @@ TEST(PlanarMaterialFlow, MeasuresIndependentAffineMomentaInTheOldAndNewPhysicalA
     };
     const auto old = coefficients(source, old_layout, false), now = coefficients(target, new_layout, true);
     constexpr double rho = 2.5, old_area = .125 * .125 / 2;
-    const auto measured = flow::measurePlanarMaterialFlowInterval(1.,2.,1.,rho,source,old_layout,target,new_layout,
-        motion,mesh,[&](auto row, auto d) { return old.at(row)[d]; },[&](auto row, auto d) { return now.at(row)[d]; },comm);
-    ASSERT_EQ(measured.momentum.size(), 2u);
-    for (const auto& [ids, pair] : measured.momentum) {
+    constexpr FE::systems::PlanarMaterialFieldBalanceTexts texts{"interval words", "interval refused"};
+    const auto measured = FE::systems::measurePlanarMaterialFieldBalance(source,old_layout,target,new_layout,
+        motion,mesh,mesh,1.,2.,1.,{2,rho,[&](auto row, auto d) { return old.at(row)[d]; },
+        [&](auto row, auto d) { return now.at(row)[d]; }},texts,comm);
+    ASSERT_EQ(measured.integrals.size(), 2u);
+    for (const auto& [ids, integrals] : measured.integrals) {
         const auto& geometry = measured.geometry.transfers.at(ids);
         const bool left = geometry.departure.first[0] < .4 * old_area;
         const double x = (left ? .125 : .5) + .125/3, y = .125 + .125/3;
@@ -1127,8 +1129,8 @@ TEST(PlanarMaterialFlow, MeasuresIndependentAffineMomentaInTheOldAndNewPhysicalA
         EXPECT_DOUBLE_EQ(geometry.departure.area, old_area);
         EXPECT_DOUBLE_EQ(geometry.arrival.area, new_area);
         for (std::size_t d = 0; d < 2; ++d) {
-            EXPECT_NEAR(pair.departure[d], rho * old_area * u[d], 2.e-15);
-            EXPECT_NEAR(pair.arrival[d], rho * new_area * v[d], 2.e-15);
+            EXPECT_NEAR(integrals[d][0], rho * old_area * u[d], 2.e-15);
+            EXPECT_NEAR(integrals[d][1], rho * new_area * v[d], 2.e-15);
         }
     }
 }

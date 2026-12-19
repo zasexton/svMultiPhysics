@@ -8,6 +8,7 @@
 #include "FE/Core/LogRecord.h"
 #include "FE/Dofs/EntityDofMap.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
@@ -72,7 +73,7 @@ std::vector<Real> phaseIndicators(const Cut& cut, const dofs::DofHandler& field,
 }
 
 void logPlanarMaterialComponentBalances(std::string_view domain, int step,
-    std::span<const flow::PlanarMaterialFlowIntervalBalance> intervals)
+    std::span<const systems::PlanarMaterialFieldBalance> intervals)
 {
     for (const auto& interval : intervals) {
         const auto& geometry = interval.geometry;
@@ -100,9 +101,10 @@ void logPlanarMaterialComponentBalances(std::string_view domain, int step,
             appendMoments(line, "departure", transfer.departure);
             appendMoments(line, "arrival", transfer.arrival);
             line.real("integrated_area_change", transfer.integrated_area_change);
-            const auto& momentum = interval.momentum.at(ids);
-            line.real("departure_momentum_x", momentum.departure[0]).real("departure_momentum_y", momentum.departure[1])
-                .real("arrival_momentum_x", momentum.arrival[0]).real("arrival_momentum_y", momentum.arrival[1]);
+            // Channels x and y; each integrates its departure, then its arrival.
+            const auto& integrals = interval.integrals.at(ids);
+            line.real("departure_momentum_x", integrals[0][0]).real("departure_momentum_y", integrals[1][0])
+                .real("arrival_momentum_x", integrals[0][1]).real("arrival_momentum_y", integrals[1][1]);
         }
         logRecord(record);
     }
