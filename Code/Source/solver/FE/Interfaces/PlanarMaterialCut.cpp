@@ -17,12 +17,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <tuple>
 
@@ -1678,6 +1680,20 @@ std::string PlanarMaterialSourceId::description() const
 {
     return "source parent " + std::to_string(parent) + ", region " + std::to_string(region) +
            ", simplex " + std::to_string(simplex);
+}
+
+std::string PlanarMaterialContact::description() const
+{
+    std::ostringstream message;
+    message << std::setprecision(std::numeric_limits<Real>::max_digits10)
+            << (positive_span && time[0] == time[1] && step_elapsed[0] == step_elapsed[1]
+                    ? "shared material contact"
+                    : "unresolved material contact")
+            << " between " << sources[0].description() << " and " << sources[1].description() << " at time ["
+            << time[0] << ", " << time[1] << "], step duration [" << step_elapsed[0] << ", " << step_elapsed[1]
+            << "] in swept box [" << bounds[0] << ", " << bounds[1] << ", " << bounds[2] << ", " << bounds[3]
+            << "]";
+    return message.str();
 }
 
 std::shared_ptr<const void> detail::PlanarMaterialCutBuilder::producer(const PlanarMaterialCut& cut)

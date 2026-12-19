@@ -6,6 +6,9 @@
 #include "../Forms/FormsTestHelpers.h"
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <string>
+
 namespace svmp::FE::systems
 {
 namespace
@@ -49,6 +52,42 @@ TEST(PlanarMaterialSweep, AcceleratedBranchTouchesAlthoughTheEndpointChordIsStat
     EXPECT_NE(hit->sources[0].simplex, hit->sources[1].simplex);
     EXPECT_EQ(hit->time, (std::array<Real, 2>{3.5, 3.5}));
     EXPECT_EQ(hit->step_elapsed, (std::array<Real, 2>{.5, .5}));
+}
+
+TEST(PlanarMaterialSweep, ContactDescriptionClassifiesTheEventAndPrintsEveryEnclosureExactly)
+{
+    interfaces::PlanarMaterialContact event{};
+    event.positive_span = true;
+    event.time = {.1, .1};
+    event.step_elapsed = {.25, .25};
+    event.sources = {{{13, 29, 0}, {14, 7, 2}}};
+    event.bounds = {-.125, .5, 1, 2};
+    const std::string rest = " between source parent 13, region 29, simplex 0 and source parent 14, region 7, "
+                             "simplex 2 at time [0.10000000000000001, 0.10000000000000001], step duration "
+                             "[0.25, 0.25] in swept box [-0.125, 0.5, 1, 2]";
+    EXPECT_EQ(event.description(), "shared material contact" + rest);
+    event.positive_span = false;
+    EXPECT_EQ(event.description(), "unresolved material contact" + rest);
+    // An enclosure of two adjacent Reals leaves the contact unresolved, and both bounds print in full.
+    event.positive_span = true;
+    event.time = {0x1.6a09e667f3bccp-2, 0x1.6a09e667f3bcdp-2};
+    EXPECT_EQ(event.description(),
+              "unresolved material contact between source parent 13, region 29, simplex 0 and source parent 14, "
+              "region 7, simplex 2 at time [0.35355339059327373, 0.35355339059327379], step duration [0.25, 0.25] "
+              "in swept box [-0.125, 0.5, 1, 2]");
+    event.time = {.1, .1};
+    event.step_elapsed = {.25, std::nextafter(.25, 1.)};
+    EXPECT_EQ(event.description().rfind("unresolved material contact", 0), 0u);
+    EXPECT_NE(event.description().find("step duration [0.25, 0.25000000000000006]"), std::string::npos);
+
+    // A located event describes its sources, clocks and swept box.
+    const std::array t{branch(true, 1), move(branch(false, 1), 1, 4, -4)};
+    const auto hit = firstDistributedPlanarMaterialContact(t, 3, 0, 1, {});
+    ASSERT_TRUE(hit);
+    EXPECT_EQ(hit->description().rfind("shared material contact between source parent 13, region 29, simplex 0 and "
+                                       "source parent 13, region 29, simplex 1 at time [3.5, 3.5], step duration "
+                                       "[0.5, 0.5] in swept box [", 0), 0u)
+        << hit->description();
 }
 
 TEST(PlanarMaterialSweep, BracketsIrrationalQuadraticContactWithAdjacentPhysicalClocks)

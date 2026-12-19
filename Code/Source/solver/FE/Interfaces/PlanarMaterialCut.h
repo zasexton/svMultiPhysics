@@ -56,6 +56,10 @@ struct PlanarMaterialContact {
     [[nodiscard]] bool intersectsEachMaterialSpan(const PlanarMaterialContact& required) const;
     /// Equal paired material intervals, independent of their new physical position.
     [[nodiscard]] bool sameMaterialEvent(const PlanarMaterialContact& other) const;
+    /// "shared material contact" when the span is positive and both enclosures are
+    /// one Real, else "unresolved material contact"; then both sources, the clock and
+    /// step-duration enclosures and the swept box, each Real with max_digits10 digits.
+    [[nodiscard]] std::string description() const;
 };
 
 /// One affine trajectory of a material triangle. The three arrays use the

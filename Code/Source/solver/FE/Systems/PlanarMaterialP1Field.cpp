@@ -4,12 +4,18 @@
 #include "Systems/PlanarMaterialP1Field.h"
 
 #include "Assembly/Assembler.h"
+#include "Assembly/CutIntegrationContext.h"
 #include "Interfaces/PlanarMaterialCut.h"
+#include "Spaces/FunctionSpace.h"
+#include "Systems/FESystem.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <exception>
 #include <limits>
 #include <map>
 #include <set>
+#include <stdexcept>
 
 namespace svmp::FE::systems
 {
@@ -144,5 +150,93 @@ PlanarMaterialP1Field buildPlanarMaterialP1Field(std::shared_ptr<const dofs::Pla
     }
     requireCollectivePhasePreparation(failure, comm, "planar material field");
     return field;
+}
+
+PlanarMaterialStage preparePlanarMaterialStage(const FESystem& system, const interfaces::PlanarMaterialCut& cut,
+                                               Real map_elapsed, Real assembly_elapsed)
+{
+    const auto comm = activeCollectiveCommunicator(system);
+    const auto* region = system.findAttachment<PlanarMaterialRegion>();
+    const auto* frozen = system.cutIntegrationContext();
+    const auto& mesh = system.meshAccess();
+    PlanarMaterialStage stage;
+    std::exception_ptr failure;
+    try {
+        if (!region)
+            throw std::invalid_argument("planar material stage requires the system's material region");
+        if (!frozen || region->interface_marker != cut.domain.marker() ||
+            region->generated_domain_id != cut.domain.request().generated_domain_id)
+            throw std::invalid_argument(std::string(region->texts.stage_refusal));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    requireCollectivePhasePreparation(failure, comm,
+                                      region ? region->texts.region_agreement : "planar material region");
+    auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
+    try {
+        stage.layout = std::make_shared<dofs::PlanarMaterialP1Layout>(std::move(layout));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    requireCollectivePhasePreparation(failure, comm, region->texts.layout_agreement);
+    std::vector<PlanarMaterialP1Field> restricted;
+    for (const auto& field : region->fields)
+        restricted.push_back(buildPlanarMaterialP1Field(stage.layout, cut, mesh, field.components, comm));
+    try {
+        auto maps = frozen->fieldDofMaps() ? std::make_shared<assembly::CutFieldDofMaps>(*frozen->fieldDofMaps())
+                                           : std::make_shared<assembly::CutFieldDofMaps>();
+        // Every previous binding goes before the first new map is registered.
+        for (const auto& field : region->fields)
+            maps->removeBinding(field.field);
+        for (std::size_t i = 0; i < restricted.size(); ++i)
+            restricted[i].registerMaps(*maps, region->fields[i].field);
+        stage.context = frozen->withPlanarMaterialTrajectory(cut, map_elapsed, assembly_elapsed, std::move(maps));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    requireCollectivePhasePreparation(failure, comm, region->texts.stage_agreement);
+    return stage;
+}
+
+std::vector<Real> restrictedFieldComponentValues(const FESystem& system, const backends::GenericVector* vector,
+                                                 FieldId field, const dofs::PlanarMaterialP1Layout& layout,
+                                                 const CollectiveCommunicator& comm)
+{
+    SystemStateView state;
+    state.u_vector = vector;
+    const auto values = captureFeOrderedVectorCollectively(state, comm);
+    std::vector<Real> result;
+    runCollectivePreparation(comm, "read regional Newton stage", [&] {
+        const PlanarMaterialRestrictedField* listed = nullptr;
+        if (const auto* region = system.findAttachment<PlanarMaterialRegion>())
+            for (const auto& entry : region->fields)
+                if (!listed && entry.field == field)
+                    listed = &entry;
+        if (!listed)
+            throw std::invalid_argument("restricted field values require a field of the system's material region");
+        const auto components = static_cast<std::size_t>(listed->components);
+        const auto rows = static_cast<std::size_t>(layout.numRows());
+        result.resize(components * rows);
+        const auto& map = system.fieldMap();
+        const auto index = static_cast<std::size_t>(map.getFieldIndex(system.fieldRecord(field).name));
+        for (std::size_t row = 0; row < rows; ++row)
+            for (std::size_t c = 0; c < components; ++c)
+                result[components * row + c] = values.at(static_cast<std::size_t>(
+                    map.componentToGlobal(index, static_cast<LocalIndex>(c), static_cast<GlobalIndex>(row))));
+    });
+    return result;
+}
+
+const dofs::DofMap& planarMaterialFieldCellMap(const FESystem& system, FieldId field, LocalIndex components,
+                                               std::string_view refusal)
+{
+    const auto& record = system.fieldRecord(field);
+    const auto count = static_cast<std::int64_t>(components);
+    if (record.source_kind != FieldSourceKind::Unknown || record.scope != FieldScope::VolumeCell || !record.space ||
+        record.space->element_type() != ElementType::Triangle3 || record.space->continuity() != Continuity::C0 ||
+        record.space->polynomial_order() != 1 || record.space->value_dimension() != count ||
+        record.components != count || record.space->dofs_per_element() != 3 * static_cast<std::size_t>(components))
+        throw std::invalid_argument(std::string(refusal));
+    return system.fieldDofHandler(field).getDofMap();
 }
 } // namespace svmp::FE::systems

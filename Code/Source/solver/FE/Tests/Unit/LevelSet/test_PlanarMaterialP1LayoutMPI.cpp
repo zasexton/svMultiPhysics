@@ -24,6 +24,11 @@
 #include "Systems/PlanarMaterialP1Field.h"
 #include "Systems/PlanarMaterialTransport.h"
 
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
 namespace svmp::FE::dofs
 {
 namespace
@@ -347,6 +352,85 @@ TEST(PlanarMaterialP1LayoutMPI, BackendRowsFollowMaterialOwnersWithAndWithoutABa
             EXPECT_EQ(perm->inverse[be], fe);
             EXPECT_EQ(perm->owner_rank[be], system.dofHandler().getDofMap().getDofOwner(fe));
         }
+    }
+}
+
+TEST(PlanarMaterialP1LayoutMPI, RegionStagePreparationMatchesTheDirectFieldsAndEveryRankRefusesTogether)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two cell owners";
+    auto native = partitionedSquare(1);
+    systems::FESystem system(native);
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    const auto u = system.addField(
+        {.name = "u", .space = std::make_shared<spaces::ProductSpace>(space, 2), .components = 2});
+    const auto p = system.addField({.name = "p", .space = space, .components = 1});
+    system.addOperator("mass");
+    system.addCutVolumeKernel("mass", request().interface_marker, geometry::CutIntegrationSide::Negative,
+                              p, std::make_shared<assembly::MassKernel>(1.));
+    system.setup();
+    const auto& mesh = system.meshAccess();
+    auto req = request();
+    req.mesh_geometry_revision = mesh.geometryRevision();
+    req.mesh_topology_revision = mesh.topologyRevision();
+    req.ownership_revision = mesh.ownershipRevision();
+    std::vector<interfaces::PlanarMaterialTriangle> sources;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        if (mesh.getCellGlobalId(cell) == 0)
+            sources.push_back(crossing());
+    });
+    const auto cut = systems::buildDistributedPlanarMaterialCut(req, mesh, sources, comm);
+    auto context = std::make_shared<assembly::CutIntegrationContext>();
+    context->addLevelSetGeometrySnapshot(interfaces::buildLevelSetGeometrySnapshot(
+        cut.domain, {}, {}, mesh, {}, cut.evaluator, req.generated_domain_id, systems::ownershipCollective(comm)));
+    system.setCutIntegrationContext(context);
+    constexpr systems::PlanarMaterialRegionTexts texts{
+        .balance = {.agreement = "balance words", .inconsistent = "balance refusal"},
+        .stage_refusal = "stage refusal",
+        .region_agreement = "region words",
+        .layout_agreement = "layout words",
+        .stage_agreement = "stage words",
+        .field_family = "family refusal"};
+    auto& region = system.attachment<systems::PlanarMaterialRegion>();
+    region = {INVALID_FIELD_ID, req.interface_marker, req.generated_domain_id, {{u, 2}, {p, 1}}, u, 1., 1.e-9, texts};
+
+    const auto stage = systems::preparePlanarMaterialStage(system, cut, .25, .25);
+    ASSERT_TRUE(stage.layout);
+    ASSERT_TRUE(stage.context);
+    EXPECT_EQ(stage.layout->numRows(), 4);
+    EXPECT_TRUE(stage.context->materialTrajectoryBinding(req.interface_marker));
+    for (const auto& [field, components] : {std::pair{u, 2u}, std::pair{p, 1u}}) {
+        SCOPED_TRACE(components);
+        const auto& bound = stage.context->fieldDofMaps()->bindings().at(field);
+        const auto direct = systems::buildPlanarMaterialP1Field(stage.layout, cut, mesh, components, comm);
+        EXPECT_EQ(bound.components, components);
+        const auto& got = bound.handler->getDofMap();
+        const auto& want = direct.handler->getDofMap();
+        ASSERT_EQ(got.getNumDofs(), want.getNumDofs());
+        EXPECT_EQ(bound.handler->getNumLocalDofs(), direct.handler->getNumLocalDofs());
+        for (GlobalIndex dof = 0; dof < got.getNumDofs(); ++dof)
+            EXPECT_EQ(got.getDofOwner(dof), want.getDofOwner(dof));
+        for (GlobalIndex cell = 0; cell < mesh.numCells(); ++cell) {
+            const auto a = got.getCellDofs(cell);
+            const auto b = want.getCellDofs(cell);
+            EXPECT_TRUE(std::equal(a.begin(), a.end(), b.begin(), b.end()));
+        }
+    }
+
+    // One rank's region names another domain: that rank refuses with the
+    // region's text, the other with the agreement's label.
+    if (comm.rank() == 1)
+        region.generated_domain_id = "another";
+    try {
+        (void)systems::preparePlanarMaterialStage(system, cut, .25, .25);
+        ADD_FAILURE() << "accepted";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_EQ(comm.rank(), 1);
+        EXPECT_STREQ(error.what(), "stage refusal");
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(comm.rank(), 0);
+        EXPECT_NE(std::string(error.what()).find("'region words'"), std::string::npos) << error.what();
     }
 }
 

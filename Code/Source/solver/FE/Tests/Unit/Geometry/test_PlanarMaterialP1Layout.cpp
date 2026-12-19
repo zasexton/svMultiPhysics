@@ -8,6 +8,8 @@
 #include "Assembly/CutIntegrationContext.h"
 #include "Assembly/MeshAccess.h"
 #include "Assembly/StandardAssembler.h"
+#include "Backends/Interfaces/BackendFactory.h"
+#include "Backends/Interfaces/GenericVector.h"
 #include "Constraints/NormalComponentConstraint.h"
 #include "Constraints/StrongDirichletConstraint.h"
 #include "Dofs/PlanarMaterialP1Layout.h"
@@ -22,6 +24,11 @@
 #include "Spaces/ProductSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/PlanarMaterialP1Field.h"
+
+#include <algorithm>
+#include <functional>
+#include <string>
+#include <utility>
 
 namespace svmp::FE::dofs
 {
@@ -601,6 +608,224 @@ TEST(PlanarMaterialP1Layout, KeysSurviveARevisedAndReorderedSourceAtAPointContac
     const auto empty = buildPlanarMaterialP1Layout(dry, mesh);
     EXPECT_EQ(empty.numRows(), 0);
     EXPECT_THROW((void)empty.volumeRows(0, dry.domain.volumeRegions().front().stable_id), std::out_of_range);
+}
+
+constexpr systems::PlanarMaterialRegionTexts kRegionTexts{
+    .balance = {.agreement = "balance words", .inconsistent = "balance refusal"},
+    .stage_refusal = "stage refusal",
+    .region_agreement = "region words",
+    .layout_agreement = "layout words",
+    .stage_agreement = "stage words",
+    .field_family = "family refusal"};
+
+/// One triangle with a one-component and a three-component restricted field, a
+/// background unknown and a prescribed field, set up on their nodal maps. The
+/// cut holds two regions of the parent; the current context binds its geometry
+/// and a background map, and no field.
+struct RegionSystem {
+    std::shared_ptr<svmp::Mesh> native = meshOf({0, 0, 1, 0, 0, 1}, {0, 1, 2});
+    systems::FESystem system{native};
+    std::shared_ptr<spaces::H1Space> space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    FieldId scalar = system.addField({.name = "s", .space = space, .components = 1});
+    FieldId triple = system.addField(
+        {.name = "w", .space = std::make_shared<spaces::ProductSpace>(space, 3), .components = 3});
+    FieldId background = system.addField({.name = "phi", .space = space, .components = 1});
+    FieldId data = system.addField(
+        {.name = "data", .space = space, .components = 1, .source_kind = systems::FieldSourceKind::PrescribedData});
+    PlanarMaterialCut cut = interfaces::buildPlanarMaterialCut(
+        request(), system.meshAccess(),
+        std::array{material(11, {{{.0625, .125, 0}, {.3125, .125, 0}, {.0625, .375, 0}}}),
+                   material(12, {{{.5, .125, 0}, {.75, .125, 0}, {.5, .375, 0}}})});
+    std::shared_ptr<dofs::DofMap> other = std::make_shared<dofs::DofMap>(1, 0, 0);
+
+    RegionSystem()
+    {
+        system.addOperator("mass");
+        system.addCutVolumeKernel("mass", request().interface_marker, geometry::CutIntegrationSide::Negative,
+                                  scalar, std::make_shared<assembly::MassKernel>(1.));
+        system.addCellKernel("mass", background, std::make_shared<assembly::MassKernel>(1.));
+        system.setup();
+        const auto& mesh = system.meshAccess();
+        other->setCellDofs(0, std::span<const GlobalIndex>{});
+        other->finalize();
+        auto maps = std::make_shared<assembly::CutFieldDofMaps>();
+        maps->addField(other, {});
+        auto context = std::make_shared<assembly::CutIntegrationContext>();
+        context->addLevelSetGeometrySnapshot(
+            interfaces::buildLevelSetGeometrySnapshot(cut.domain, {}, {}, mesh, {}, cut.evaluator));
+        context->setFieldDofMaps(maps);
+        system.setCutIntegrationContext(context);
+    }
+
+    systems::PlanarMaterialRegion& attachRegion(std::vector<systems::PlanarMaterialRestrictedField> fields)
+    {
+        auto& region = system.attachment<systems::PlanarMaterialRegion>();
+        region = {background, request().interface_marker, request().generated_domain_id, std::move(fields),
+                  triple, 2., 1.e-9, kRegionTexts};
+        return region;
+    }
+};
+
+std::string thrownText(const std::function<void()>& call)
+{
+    try {
+        call();
+    } catch (const std::invalid_argument& error) {
+        return error.what();
+    }
+    return "no std::invalid_argument";
+}
+
+TEST(PlanarMaterialRegion, StagePreparationBindsEveryListedFieldOnTheTrajectoryAndKeepsOtherMaps)
+{
+    RegionSystem r;
+    r.attachRegion({{r.scalar, 1}, {r.triple, 3}});
+    const auto& mesh = r.system.meshAccess();
+    const auto* frozen = r.system.cutIntegrationContext();
+    const auto marker = request().interface_marker;
+    auto stage = systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5);
+    ASSERT_TRUE(stage.layout);
+    ASSERT_TRUE(stage.context);
+    EXPECT_TRUE(stage.layout->matchesCut(r.cut));
+    const auto n = stage.layout->numRows();
+    EXPECT_EQ(n, buildPlanarMaterialP1Layout(r.cut, mesh).numRows());
+    EXPECT_EQ(n, 6);
+    // The trajectory is bound on the new context only.
+    ASSERT_TRUE(stage.context->materialTrajectoryBinding(marker));
+    EXPECT_EQ(stage.context->materialTrajectoryBinding(marker)->elapsed, .5);
+    EXPECT_FALSE(frozen->materialTrajectoryBinding(marker));
+    const auto check = [&](const systems::PlanarMaterialStage& prepared) {
+        const auto& maps = *prepared.context->fieldDofMaps();
+        EXPECT_TRUE(maps.contains(r.other.get()));
+        EXPECT_EQ(maps.bindings().size(), 2u);
+        EXPECT_FALSE(maps.bindings().contains(r.background));
+        for (const auto& [field, components] : {std::pair{r.scalar, 1u}, std::pair{r.triple, 3u}}) {
+            SCOPED_TRACE(components);
+            const auto& bound = maps.bindings().at(field);
+            EXPECT_EQ(bound.components, components);
+            EXPECT_EQ(bound.handler->getNumDofs(), static_cast<GlobalIndex>(components) * n);
+            EXPECT_EQ(bound.scalar_support.get(), prepared.layout.get());
+            // The same maps as the field built directly on the stage's layout.
+            const auto direct = systems::buildPlanarMaterialP1Field(prepared.layout, r.cut, mesh, components);
+            const auto& base = bound.handler->getDofMap();
+            const auto cell = base.getCellDofs(0);
+            const auto expected = direct.handler->getDofMap().getCellDofs(0);
+            EXPECT_TRUE(std::equal(cell.begin(), cell.end(), expected.begin(), expected.end()));
+            assembly::CutFieldDofMaps own;
+            direct.registerMaps(own);
+            for (const auto& region : r.cut.domain.volumeRegions()) {
+                if (region.side != geometry::CutIntegrationSide::Negative || !region.active())
+                    continue;
+                const auto got = maps.select(&base, region.stable_id)->getCellDofs(0);
+                const auto want = own.select(&direct.handler->getDofMap(), region.stable_id)->getCellDofs(0);
+                EXPECT_EQ(got.size(), 3u * components);
+                EXPECT_TRUE(std::equal(got.begin(), got.end(), want.begin(), want.end()));
+            }
+        }
+    };
+    check(stage);
+    // Preparing again from the installed stage replaces both bindings.
+    r.system.setCutIntegrationContext(stage.context);
+    stage = systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5);
+    check(stage);
+    r.system.setCutIntegrationContext(stage.context);
+    EXPECT_TRUE(r.system.rebindCutFieldLayout());
+    EXPECT_EQ(r.system.fieldDofHandler(r.scalar).getNumDofs(), n);
+    EXPECT_EQ(r.system.fieldDofHandler(r.triple).getNumDofs(), 3 * n);
+}
+
+TEST(PlanarMaterialRegion, StagePreparationTakesTheFieldListInItsOrderAndRefusesAnotherCut)
+{
+    RegionSystem r;
+    auto& region = r.attachRegion({{r.triple, 3}});
+    auto stage = systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5);
+    EXPECT_EQ(stage.context->fieldDofMaps()->bindings().size(), 1u);
+    EXPECT_EQ(stage.context->fieldDofMaps()->bindings().at(r.triple).components, 3u);
+    region.fields = {{r.triple, 3}, {r.scalar, 1}};
+    stage = systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5);
+    EXPECT_EQ(stage.context->fieldDofMaps()->bindings().at(r.scalar).components, 1u);
+
+    // The region's texts refuse a cut of another domain or marker, and a system without a cut context.
+    const auto prepare = [&] { (void)systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5); };
+    region.generated_domain_id = "another";
+    EXPECT_EQ(thrownText(prepare), "stage refusal");
+    region.generated_domain_id = request().generated_domain_id;
+    ++region.interface_marker;
+    EXPECT_EQ(thrownText(prepare), "stage refusal");
+    --region.interface_marker;
+    const auto installed = r.system.cutIntegrationContext();
+    r.system.setCutIntegrationContext(nullptr);
+    EXPECT_EQ(thrownText(prepare), "stage refusal");
+    ASSERT_NE(installed, nullptr);
+
+    systems::FESystem bare(r.native);
+    bare.addField({.name = "s", .space = r.space, .components = 1});
+    EXPECT_EQ(thrownText([&] { (void)systems::preparePlanarMaterialStage(bare, r.cut, .5, .5); }),
+              "planar material stage requires the system's material region");
+}
+
+TEST(PlanarMaterialRegion, RestrictedFieldComponentValuesReadEachRowsComponentsOfAListedField)
+{
+    RegionSystem r;
+    r.attachRegion({{r.scalar, 1}, {r.triple, 3}});
+    const auto stage = systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5);
+    r.system.setCutIntegrationContext(stage.context);
+    ASSERT_TRUE(r.system.rebindCutFieldLayout());
+    const auto n = static_cast<std::size_t>(stage.layout->numRows());
+    auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    ASSERT_TRUE(factory);
+    auto vector = factory->createVector(r.system.dofHandler().getNumDofs());
+    vector->set(-1.);
+    const auto& map = r.system.fieldMap();
+    const auto index = [&](FieldId field) { return static_cast<std::size_t>(map.getFieldIndex(r.system.fieldRecord(field).name)); };
+    const auto value = [](FieldId field, std::size_t row, std::size_t c) { return 1000. * field + 10. * row + c; };
+    auto values = vector->localSpan();
+    for (const auto& [field, components] : {std::pair{r.scalar, 1u}, std::pair{r.triple, 3u}})
+        for (std::size_t row = 0; row < n; ++row)
+            for (LocalIndex c = 0; c < components; ++c)
+                values[static_cast<std::size_t>(map.componentToGlobal(index(field), c, static_cast<GlobalIndex>(row)))] =
+                    value(field, row, c);
+    const systems::CollectiveCommunicator serial;
+    for (const auto& [field, components] : {std::pair{r.scalar, 1u}, std::pair{r.triple, 3u}}) {
+        const auto read = systems::restrictedFieldComponentValues(r.system, vector.get(), field, *stage.layout, serial);
+        ASSERT_EQ(read.size(), components * n);
+        for (std::size_t row = 0; row < n; ++row)
+            for (std::size_t c = 0; c < components; ++c)
+                EXPECT_EQ(read[components * row + c], value(field, row, c));
+    }
+    const auto refusal = "restricted field values require a field of the system's material region";
+    EXPECT_EQ(thrownText([&] {
+        (void)systems::restrictedFieldComponentValues(r.system, vector.get(), r.background, *stage.layout, serial);
+    }), refusal);
+    r.system.attachment<systems::PlanarMaterialRegion>().fields.clear();
+    EXPECT_EQ(thrownText([&] {
+        (void)systems::restrictedFieldComponentValues(r.system, vector.get(), r.scalar, *stage.layout, serial);
+    }), refusal);
+}
+
+TEST(PlanarMaterialRegion, FieldFamilyCheckAcceptsComponentwiseTriangleP1UnknownsOnly)
+{
+    RegionSystem r;
+    EXPECT_EQ(&systems::planarMaterialFieldCellMap(r.system, r.scalar, 1, "family refusal"),
+              &r.system.fieldDofHandler(r.scalar).getDofMap());
+    EXPECT_EQ(&systems::planarMaterialFieldCellMap(r.system, r.triple, 3, "family refusal"),
+              &r.system.fieldDofHandler(r.triple).getDofMap());
+    EXPECT_EQ(&systems::planarMaterialFieldCellMap(r.system, r.background, 1, "family refusal"),
+              &r.system.fieldDofHandler(r.background).getDofMap());
+    for (const auto& [field, components] : {std::pair{r.scalar, 3u}, std::pair{r.triple, 1u},
+                                            std::pair{r.triple, 2u}, std::pair{r.data, 1u}}) {
+        SCOPED_TRACE(field);
+        EXPECT_EQ(thrownText([&] { (void)systems::planarMaterialFieldCellMap(r.system, field, components, "family refusal"); }),
+                  "family refusal");
+    }
+    systems::FESystem quadratic(r.native);
+    const auto p2 = quadratic.addField(
+        {.name = "q", .space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 2), .components = 1});
+    quadratic.addOperator("mass");
+    quadratic.addCellKernel("mass", p2, std::make_shared<assembly::MassKernel>(1.));
+    quadratic.setup();
+    EXPECT_EQ(thrownText([&] { (void)systems::planarMaterialFieldCellMap(quadratic, p2, 1, "family refusal"); }),
+              "family refusal");
 }
 } // namespace
 } // namespace svmp::FE::dofs
