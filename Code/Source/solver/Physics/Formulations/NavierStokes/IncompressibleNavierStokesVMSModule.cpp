@@ -638,10 +638,10 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     const bool cut_liquid = liquid != nullptr;
     const bool carried = cut_liquid && liquid->carry_material_interface;
     if (carried) {
-        system.attachment<free_surface::PlanarMaterialFlowDomain>() = {
-            u_id, p_id, system.findFieldByName(liquid->level_set_field_name), liquid->interface_marker,
-            liquid->generated_interface_domain_id, o.density, liquid->material_interface_displacement_tolerance,
-            free_surface::planarMaterialBalanceTexts};
+        system.attachment<FE::systems::PlanarMaterialRegion>() = {
+            system.findFieldByName(liquid->level_set_field_name), liquid->interface_marker,
+            liquid->generated_interface_domain_id, {{u_id, 2}, {p_id, 1}}, u_id, o.density,
+            liquid->material_interface_displacement_tolerance, free_surface::planarMaterialRegionTexts};
     }
     if (cut_liquid && !carried && isExteriorOnePhaseBoundary(*liquid)) {
         plan.anchorGauge(o.operator_tag, Factories::freeSurfacePressureAnchor(p_id, *liquid));
@@ -835,8 +835,8 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
         for (const auto& boundary : preflight.prepared_weak_velocity_boundaries)
             weak_walls.push_back(boundary.target.exteriorMeasure().value_or(
                 FE::forms::ExteriorBoundaryMeasure::fullPhysical(boundary.target.marker())));
-        free_surface::requirePlanarMaterialPressureWork(system, o.operator_tag,
-            *system.findAttachment<free_surface::PlanarMaterialFlowDomain>(), std::move(weak_walls));
+        free_surface::requirePlanarMaterialPressureWork(system, o.operator_tag, u_id, p_id, liquid->interface_marker,
+                                                        std::move(weak_walls));
     }
     std::vector<FieldId> install_fields{u_id, p_id};
     if (Z) {

@@ -11,7 +11,7 @@
 #include "Physics/Options/NavierStokesOptionSchema.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/Analysis/GeneratedBoundaryAggregateTraceCertificate.h"
 #include "FE/Assembly/Assembler.h"
@@ -1684,7 +1684,7 @@ NavierStokesPreflight preflightNavierStokes(
         };
         const auto* velocity_product = dynamic_cast<const FE::spaces::ProductSpace*>(velocity_space.get());
         if (effective_bc.carry_material_interface) {
-            if (system.findAttachment<free_surface::PlanarMaterialFlowDomain>())
+            if (system.findAttachment<FE::systems::PlanarMaterialRegion>())
                 throw std::invalid_argument("Carry_material_interface supports one carried liquid per FE system");
             if (!options.node_pressure_constraints.values.empty())
                 throw std::invalid_argument("A background node pressure constraint cannot identify a carried liquid region");

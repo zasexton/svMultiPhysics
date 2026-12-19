@@ -32,6 +32,7 @@
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/Assembly/MeshAccess.h"
 #include "Application/Core/PlanarMaterialResults.h"
@@ -6853,7 +6854,7 @@ void ApplicationDriver::runWithParameters(const Parameters& params, RunMode mode
   if (mode != RunMode::ResolveOnly && sim.fe_system &&
       (general.increment_in_saving_restart_files.value() > 0 ||
        (general.continue_previous_simulation.defined() && general.continue_previous_simulation.value())) &&
-      sim.fe_system->findAttachment<svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>()) {
+      sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>()) {
     std::exception_ptr failure;
     try {
       if (const auto* aux = sim.fe_system->auxiliaryStateManagerIfPresent()) {
@@ -6868,7 +6869,7 @@ void ApplicationDriver::runWithParameters(const Parameters& params, RunMode mode
   }
   if (mode != RunMode::ResolveOnly && general.increment_in_saving_restart_files.value() > 0 &&
       general.save_results_in_folder.defined() && sim.fe_system &&
-      sim.fe_system->findAttachment<svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>())
+      sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>())
     prepareMaterialRestartDirectory(general.save_results_in_folder.value(), comm);
   writeEffectiveConfigurationArtifact(sim, params, comm);
   if (mode == RunMode::ResolveOnly) {
@@ -7256,7 +7257,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   }
 
   namespace material_flow = svmp::Physics::formulations::navier_stokes::free_surface;
-  const auto* carried_flow = sim.fe_system->findAttachment<material_flow::PlanarMaterialFlowDomain>();
+  const auto* carried_flow = sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>();
   const auto& restart_options = params.general_simulation_parameters;
   const bool continuing = restart_options.continue_previous_simulation.defined() &&
                           restart_options.continue_previous_simulation.value();
@@ -7651,22 +7652,22 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   (void)cut_geometry->refreshCached(sim.time_history->u(), "initial");
   if (restart) {
     if (!svmp::FE::timestepping::integratorWordsMatch(opts, restart->scheme, restart->spectral_radius) ||
-        restart->density != carried_flow->density)
+        restart->density != carried_flow->transfer_weight)
       throw std::invalid_argument("Carried material checkpoint has a different time scheme or density");
     auto& system = *sim.fe_system;
-    const auto seed = cut_geometry->captureMaterialSource(carried_flow->domain_id);
+    const auto seed = cut_geometry->captureMaterialSource(carried_flow->generated_domain_id);
     const svmp::FE::assembly::MeshAccess mesh(*sim.primary_mesh);
     const auto cut = std::make_shared<svmp::FE::interfaces::PlanarMaterialCut>(
         svmp::FE::systems::restorePlanarMaterialCheckpoint(seed->domain.request(), mesh, restart->geometry, material_comm));
     restoreMaterialBackgroundField(sim, carried_flow->level_set, restart->background);
-    cut_geometry->setMaterialSource(carried_flow->domain_id, cut);
+    cut_geometry->setMaterialSource(carried_flow->generated_domain_id, cut);
     (void)cut_geometry->refreshCached(sim.time_history->u(), "material_restart");
-    const auto stage = material_flow::preparePlanarMaterialFlowStage(system, *cut, restart->map_elapsed, restart->map_elapsed);
+    const auto stage = svmp::FE::systems::preparePlanarMaterialStage(system, *cut, restart->map_elapsed, restart->map_elapsed);
     system.setCutIntegrationContext(stage.context);
     system.rebindCutFieldLayout();
     auto solvers = createSimulationSolvers(params, system, false);
-    auto restored = material_flow::restorePlanarMaterialTimeHistory(system, *solvers.backend, carried_flow->velocity,
-        carried_flow->pressure, *stage.layout, *cut, restart->history);
+    auto restored = material_flow::restorePlanarMaterialTimeHistory(system, *solvers.backend,
+        carried_flow->fields.at(0).field, carried_flow->fields.at(1).field, *stage.layout, *cut, restart->history);
     const double time_tolerance = 1000 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(opts.t_end));
     if (restored.stepIndex() != restart->accepted_step || restored.time() < opts.t0 ||
         (restart->policy && restart->policy->accepted_time != restored.time()) ||
@@ -7748,7 +7749,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   }
   auto transported_cut_requests = transient_active_cut_requests;
   if (carried_flow) {
-    std::erase_if(transported_cut_requests, [&](const auto& r) { return r.domain_id == carried_flow->domain_id; });
+    std::erase_if(transported_cut_requests, [&](const auto& r) { return r.domain_id == carried_flow->generated_domain_id; });
   }
   logLevelSetMaintenanceCoverageDiagnostics(transported_cut_requests, level_set_maintenance);
   logWetVolumeDiagnostics(
@@ -8641,7 +8642,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           // itself immediately before deciding.
           if (carried_flow) {
             const auto* installed = sim.fe_system->cutIntegrationContext();
-            if (!installed || !installed->materialTrajectoryBinding(carried_flow->marker))
+            if (!installed || !installed->materialTrajectoryBinding(carried_flow->interface_marker))
               throw std::logic_error("The carried candidate gate requires its solved endpoint geometry.");
             two_fluid_stage.bindCandidateNumerics(newton_report);
             return kinematic_candidate_rejection(h);
@@ -10157,7 +10158,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         svmp::FE::level_set::shouldApplyLevelSetInterfacePreservingRedistancing(
             (*carried_equation)->equation_keys.transport.interface_preserving_redistancing, h.stepIndex());
     if (redistance_carried) {
-      const auto source = cut_geometry->captureMaterialSource(carried_flow->domain_id);
+      const auto source = cut_geometry->captureMaterialSource(carried_flow->generated_domain_id);
       const auto distance = updatePlanarMaterialDistance(sim, *source, *carried_flow);
       svmp::FE::logRecord(svmp::FE::LogRecord("ApplicationDriver", "carried interface redistancing")
           .diagnostic("carried_interface_redistancing").rootOnly().value("step", h.stepIndex())
@@ -10316,13 +10317,13 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         PlanarMaterialRestart accepted;
         accepted.scheme = static_cast<std::uint64_t>(opts.scheme);
         accepted.spectral_radius = opts.generalized_alpha_rho_inf;
-        accepted.density = carried_flow->density;
+        accepted.density = carried_flow->transfer_weight;
         accepted.map_elapsed = map_elapsed;
         accepted.next_dt = next_dt;
         accepted.accepted_step = history.stepIndex();
         accepted.geometry = svmp::FE::systems::packPlanarMaterialCheckpoint(cut, mesh, material_comm);
-        accepted.history = material_flow::packPlanarMaterialTimeHistory(*sim.fe_system, history, carried_flow->velocity,
-            carried_flow->pressure, layout, cut);
+        accepted.history = material_flow::packPlanarMaterialTimeHistory(*sim.fe_system, history,
+            carried_flow->fields.at(0).field, carried_flow->fields.at(1).field, layout, cut);
         accepted.background = packMaterialBackgroundField(sim, carried_flow->level_set);
         std::exception_ptr metadata_failure;
         if (material_comm.rank() == 0) try {
@@ -10351,7 +10352,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       material_flow::PlanarMaterialFlowBalanceObserver report_components;
       if (requestsCarriedComponentVolume(params, sim) && material_comm.rank() == 0)
         report_components = [&](int step, auto intervals) {
-          logPlanarMaterialComponentBalances(carried_flow->domain_id, step, intervals);
+          logPlanarMaterialComponentBalances(carried_flow->generated_domain_id, step, intervals);
         };
       energy.recordInitialBaseline(*sim.time_history);
       rep = material_flow::runPlanarMaterialFlow(transient, *cut_geometry, *sim.time_history, sim.backend,
@@ -10502,8 +10503,7 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
   std::ostringstream fname;
   fname << prefix << "_" << std::setw(3) << std::setfill('0') << step << (mpi_parallel ? ".pvtu" : ".vtu");
   const auto out_path = out_dir / fname.str();
-  const auto* carried = sim.fe_system->findAttachment<
-      svmp::Physics::formulations::navier_stokes::free_surface::PlanarMaterialFlowDomain>();
+  const auto* carried = sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>();
   std::filesystem::path material_path;
   struct OutputDistanceRestore {
     svmp::Mesh* mesh{};
@@ -10519,7 +10519,7 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
     }
   } distance_restore;
   if (material_geometry && carried) {
-    const auto cut = material_geometry->captureMaterialSource(carried->domain_id);
+    const auto cut = material_geometry->captureMaterialSource(carried->generated_domain_id);
     if (!material_distance_current) {
       auto& background = *sim.primary_mesh;
       const auto& field = sim.fe_system->fieldRecord(carried->level_set).name;
@@ -10630,7 +10630,9 @@ void ApplicationDriver::outputResults(const SimulationComponents& sim, const Par
   };
 
   for (const auto field_id : output_fields) {
-    if (!material_path.empty() && (field_id == carried->velocity || field_id == carried->pressure)) continue;
+    if (!material_path.empty() && std::any_of(carried->fields.begin(), carried->fields.end(),
+                                              [&](const auto& restricted) { return restricted.field == field_id; }))
+      continue;
     const auto& rec = sim.fe_system->fieldRecord(field_id);
     if (rec.scope != svmp::FE::systems::FieldScope::Global) {
       write_point_field(field_id, rec.name, state);

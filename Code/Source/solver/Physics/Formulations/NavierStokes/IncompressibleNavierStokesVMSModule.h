@@ -52,6 +52,7 @@
 #include "FE/LevelSet/LevelSetRecordLabels.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/TimeSeries.h"
 
 #include <algorithm>
@@ -2029,6 +2030,15 @@ inline constexpr FE::level_set::ConservativePhaseRecordSchema conservativePhaseR
 inline constexpr FE::systems::PlanarMaterialFieldBalanceTexts planarMaterialBalanceTexts{
     .agreement = "material flow measurement parameters",
     .inconsistent = "inconsistent material flow measurement parameters"};
+
+/// The texts of the carried material region (FE::systems::PlanarMaterialRegion).
+inline constexpr FE::systems::PlanarMaterialRegionTexts planarMaterialRegionTexts{
+    .balance = planarMaterialBalanceTexts,
+    .stage_refusal = "material flow stage requires its registered liquid and frozen cut",
+    .region_agreement = "material flow domain",
+    .layout_agreement = "material flow layout",
+    .stage_agreement = "material flow stage",
+    .field_family = "planar flow history requires component-wise Triangle3 P1 unknowns"};
 
 inline constexpr char wetVolumeDriftWarningControl[] = "SVMP_WET_VOLUME_DRIFT_WARNING";
 /// Second spelling of SVMP_KEEP_FULL_CELL_POINTS (FE::level_set::fullCellPointsRequested).

@@ -2,13 +2,13 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #include "PlanarMaterialFlowStage.h"
+#include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
 #include "FE/Constraints/GaugeRegistry.h"
 #include "FE/Constraints/NormalComponentConstraint.h"
-#include "FE/Interfaces/PlanarMaterialCut.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/FormsInstaller.h"
-#include "FE/Systems/PlanarMaterialP1Field.h"
+#include "FE/Systems/SystemCollectives.h"
 
 #include <bit>
 #include <cmath>
@@ -55,9 +55,9 @@ bool significant(Real work, Real scale)
 
 class PlanarMaterialPressureWork final : public fs::GlobalKernel {
 public:
-    PlanarMaterialPressureWork(const PlanarMaterialFlowDomain& fluid,
+    PlanarMaterialPressureWork(FE::FieldId velocity, FE::FieldId pressure, int marker,
                               std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls)
-        : u_(fluid.velocity), p_(fluid.pressure), marker_(fluid.marker), weak_walls_(std::move(weak_walls))
+        : u_(velocity), p_(pressure), marker_(marker), weak_walls_(std::move(weak_walls))
     {}
 
     std::string name() const override { return "PlanarMaterialPressureWork:" + std::to_string(marker_); }
@@ -279,10 +279,10 @@ void requireCarriedPressureIndependent(const fs::FESystem& system, const FE::for
 }
 
 void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& operator_tag,
-    const PlanarMaterialFlowDomain& fluid, std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls)
+    FE::FieldId velocity, FE::FieldId pressure, int marker, std::vector<FE::forms::ExteriorBoundaryMeasure> weak_walls)
 {
-    system.gaugeRegistry().delegateScalarConstants(fluid.pressure);
-    const auto work = std::make_shared<PlanarMaterialPressureWork>(fluid, std::move(weak_walls));
+    system.gaugeRegistry().delegateScalarConstants(pressure);
+    const auto work = std::make_shared<PlanarMaterialPressureWork>(velocity, pressure, marker, std::move(weak_walls));
     system.addGlobalKernel(operator_tag, work);
     // Rollback restores the old constraint revisions. A retry can reach the
     // same numbers with different affine rows, even with the same context.
@@ -290,47 +290,5 @@ void requirePlanarMaterialPressureWork(fs::FESystem& system, const std::string& 
         .name = work->name(),
         .callback = [work](const FE::assembly::CutIntegrationContext*) { work->invalidateCertificate(); }
     });
-}
-
-PlanarMaterialFlowStage preparePlanarMaterialFlowStage(const FE::systems::FESystem& system,
-    const FE::interfaces::PlanarMaterialCut& cut, FE::Real map_elapsed, FE::Real assembly_elapsed)
-{
-    const auto comm = FE::systems::activeCollectiveCommunicator(system);
-    const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
-    const auto* frozen = system.cutIntegrationContext();
-    const auto& mesh = system.meshAccess();
-    PlanarMaterialFlowStage stage;
-    std::exception_ptr failure;
-    try {
-        if (!fluid || !frozen || fluid->marker != cut.domain.marker() ||
-            fluid->domain_id != cut.domain.request().generated_domain_id)
-            throw std::invalid_argument("material flow stage requires its registered liquid and frozen cut");
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    FE::systems::requireCollectivePhasePreparation(failure, comm, "material flow domain");
-    auto layout = FE::dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
-    try {
-        stage.layout = std::make_shared<FE::dofs::PlanarMaterialP1Layout>(std::move(layout));
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    FE::systems::requireCollectivePhasePreparation(failure, comm, "material flow layout");
-    const auto u = FE::systems::buildPlanarMaterialP1Field(stage.layout, cut, mesh, 2, comm);
-    const auto p = FE::systems::buildPlanarMaterialP1Field(stage.layout, cut, mesh, 1, comm);
-    try {
-        auto fields = frozen->fieldDofMaps()
-            ? std::make_shared<FE::assembly::CutFieldDofMaps>(*frozen->fieldDofMaps())
-            : std::make_shared<FE::assembly::CutFieldDofMaps>();
-        fields->removeBinding(fluid->velocity);
-        fields->removeBinding(fluid->pressure);
-        u.registerMaps(*fields, fluid->velocity);
-        p.registerMaps(*fields, fluid->pressure);
-        stage.context = frozen->withPlanarMaterialTrajectory(cut, map_elapsed, assembly_elapsed, std::move(fields));
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    FE::systems::requireCollectivePhasePreparation(failure, comm, "material flow stage");
-    return stage;
 }
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface

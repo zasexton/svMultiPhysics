@@ -25,7 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include <exception>
 #include <iomanip>
 #include <iostream>
@@ -211,7 +211,7 @@ EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& 
       evaluate_free_surface_residual_work &&
       free_surface_boundary_energy_declaration.has_value();
   if (evaluate_free_surface_residual_work) {
-    if (!sim.fe_system->findAttachment<PlanarMaterialFlowDomain>()) {
+    if (!sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>()) {
       free_surface_residual_work_scratch = sim.backend->createVector(sim.fe_system->dofHandler().getNumDofs());
       if (!free_surface_residual_work_scratch)
         throw std::runtime_error("[svMultiPhysics::Application] Could not allocate the free-surface residual-work vector.");
@@ -242,7 +242,7 @@ void EnergyParticipant::onCandidateStage(
 {
   const auto expected_size =
       sim.fe_system->dofHandler().getNumDofs();
-  if (sim.fe_system->findAttachment<PlanarMaterialFlowDomain>()) {
+  if (sim.fe_system->findAttachment<svmp::FE::systems::PlanarMaterialRegion>()) {
     // The candidate owns a new permutation and partition even when the
     // number of regional coefficients happens to match the previous step.
     std::exception_ptr failure;

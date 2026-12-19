@@ -2,6 +2,7 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
@@ -10,6 +11,7 @@
 #include "FE/Dofs/DofHandler.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/Systems/StageEndpointMap.h"
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
@@ -44,18 +46,6 @@ using BackgroundKey = std::array<std::uint64_t, 5>;
 using BackgroundRows = std::map<BackgroundKey, GlobalIndex>;
 constexpr auto non_volume = std::numeric_limits<std::uint64_t>::max();
 
-const dofs::DofMap& flowCellMap(const systems::FESystem& system, FieldId field, int components)
-{
-    const auto& rec = system.fieldRecord(field);
-    if (rec.source_kind != systems::FieldSourceKind::Unknown || rec.scope != systems::FieldScope::VolumeCell ||
-        !rec.space || rec.space->element_type() != ElementType::Triangle3 ||
-        rec.space->continuity() != Continuity::C0 || rec.space->polynomial_order() != 1 ||
-        rec.space->value_dimension() != components || rec.components != components ||
-        rec.space->dofs_per_element() != static_cast<std::size_t>(3 * components))
-        throw std::invalid_argument("planar flow history requires component-wise Triangle3 P1 unknowns");
-    return system.fieldDofHandler(field).getDofMap();
-}
-
 std::vector<FlowRows> materialRows(const systems::FESystem& system, FieldId velocity, FieldId pressure,
                                   const Layout& layout, const interfaces::PlanarMaterialCut& cut,
                                   const systems::CollectiveCommunicator& comm, bool require_restricted)
@@ -69,8 +59,9 @@ std::vector<FlowRows> materialRows(const systems::FESystem& system, FieldId velo
         const auto* endpoints = system.findAttachment<systems::EndpointAlgebraicFields>();
         if (!endpoints || !endpoints->algebraic_fields.contains(pressure))
             throw std::invalid_argument("planar flow history requires pressure declared as an endpoint field");
-        const auto& u = flowCellMap(system, velocity, 2);
-        const auto& p = flowCellMap(system, pressure, 1);
+        const auto& family = planarMaterialRegionTexts.field_family;
+        const auto& u = systems::planarMaterialFieldCellMap(system, velocity, 2, family);
+        const auto& p = systems::planarMaterialFieldCellMap(system, pressure, 1, family);
         const auto* context = system.cutIntegrationContext();
         const auto* maps = context ? context->fieldDofMaps().get() : nullptr;
         restricted = maps && maps->contains(&u);

@@ -2,8 +2,8 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #pragma once
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/TimeStepping/TimeLoop.h"
 
 namespace svmp::FE::level_set { class LevelSetGeometryService; }

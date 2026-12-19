@@ -26,24 +26,6 @@ using FE::interfaces::PlanarMaterialTriangle;
 using FE::interfaces::PlanarTriangleCoordinates;
 using FE::systems::CollectiveCommunicator;
 
-std::vector<Real> regionalVelocity(const FE::backends::GenericVector* vector,
-                                const FE::systems::FESystem& system, FE::FieldId velocity,
-                                const PlanarMaterialP1Layout& layout, const CollectiveCommunicator& comm)
-{
-    FE::systems::SystemStateView state;
-    state.u_vector = vector;
-    const auto values = FE::systems::captureFeOrderedVectorCollectively(state, comm);
-    std::vector<Real> field;
-    FE::systems::runCollectivePreparation(comm, "read regional Newton stage", [&] {
-        field.resize(2 * layout.numRows());
-        const auto& map = system.fieldMap();
-        const auto u = map.getFieldIndex(system.fieldRecord(velocity).name);
-        for (FE::GlobalIndex row = 0; row < layout.numRows(); ++row)
-            for (int d = 0; d < 2; ++d)
-                field[2 * row + d] = values.at(map.componentToGlobal(u, d, row));
-    });
-    return field;
-}
 // One frozen solve never retries internally. A new physical interval needs
 // new charts, projected histories and solvers from the accepted geometry.
 struct PhysicalAttempt final : ts::StepController {
@@ -100,20 +82,6 @@ struct ScopedFlowLayout {
     }
 };
 
-std::string describeContact(const FE::interfaces::PlanarMaterialContact& event)
-{
-    std::ostringstream message;
-    message << std::setprecision(std::numeric_limits<Real>::max_digits10)
-            << (event.positive_span && event.time[0]==event.time[1] &&
-                event.step_elapsed[0]==event.step_elapsed[1] ? "shared material contact" : "unresolved material contact")
-            << " between " << event.sources[0].description() << " and " << event.sources[1].description()
-            << " at time [" << event.time[0] << ", " << event.time[1] << "], step duration ["
-            << event.step_elapsed[0] << ", " << event.step_elapsed[1] << "] in swept box ["
-            << event.bounds[0] << ", " << event.bounds[1] << ", " << event.bounds[2] << ", "
-            << event.bounds[3] << "]";
-    return message.str();
-}
-
 struct LocalizedContact {
     FE::interfaces::PlanarMaterialContact event;
     std::string description;
@@ -161,7 +129,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     auto& system = transient.system();
     const auto& mesh = system.meshAccess();
     const auto comm = FE::systems::activeCollectiveCommunicator(system);
-    const auto* fluid = system.findAttachment<PlanarMaterialFlowDomain>();
+    const auto* region = system.findAttachment<FE::systems::PlanarMaterialRegion>();
     const Real start_time = committed.time();
     const Real dt = requested.dt;
     const Real end_time = run ? requested.t_end : start_time + dt;
@@ -171,7 +139,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     Real stage_elapsed = dt;
     bool interior = false;
     FE::systems::runCollectivePreparation(comm, "prepare material fluid time step", [&] {
-        if (!fluid || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
+        if (!region || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
             !std::isfinite(dt) || dt <= 0 || !std::isfinite(displacement_tolerance) || displacement_tolerance < 0 ||
             !std::isfinite(committed.time()+dt) || !(committed.time()+dt > committed.time()) ||
             system.temporalOrder() != 1 || !ts::operatorStageCapabilities(requested).observation_available)
@@ -183,7 +151,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     const std::array<std::uint64_t, 6> policy{static_cast<std::uint64_t>(requested.scheme),
         static_cast<std::uint64_t>(max_geometry_iterations), std::bit_cast<std::uint64_t>(dt),
         std::bit_cast<std::uint64_t>(stage_elapsed), std::bit_cast<std::uint64_t>(displacement_tolerance),
-        std::bit_cast<std::uint64_t>(fluid->density)};
+        std::bit_cast<std::uint64_t>(region->transfer_weight)};
     if (!FE::systems::collectiveCanonicalWordsAgree(policy, comm, "material fluid step policy"))
         throw std::invalid_argument("ranks selected different material fluid step policies");
 
@@ -199,7 +167,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 << "unresolved native flow clock from " << start_time << " to " << end_time;
         throw RejectedMaterialClock(message.str());
     }
-    const auto source = geometry.captureMaterialSource(fluid->domain_id);
+    const auto source = geometry.captureMaterialSource(region->generated_domain_id);
     std::optional<FE::interfaces::PlanarMaterialContact> endpoint_contact;
     FE::interfaces::PlanarMaterialContact retained_contact{};
     const auto source_layout = FE::dofs::buildPlanarMaterialP1Layout(*source, mesh, comm);
@@ -217,7 +185,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             endpoint_contact = event;
             return;
         }
-        RejectedMaterialImage rejection(describeContact(*event));
+        RejectedMaterialImage rejection(event->description());
         rejection.contact = event;
         throw rejection;
     };
@@ -246,8 +214,9 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             throw RejectedMaterialImage(conflict.what());
         }
     };
-    const auto saved = capturePlanarMaterialFlowHistory(system, committed, fluid->velocity, fluid->pressure, source_layout, *source);
-    const FE::systems::PlanarMaterialSourceDensity density = [rho = fluid->density](auto, auto, const auto&) { return rho; };
+    const auto saved = capturePlanarMaterialFlowHistory(system, committed, region->fields.at(0).field,
+        region->fields.at(1).field, source_layout, *source);
+    const FE::systems::PlanarMaterialSourceDensity density = [rho = region->transfer_weight](auto, auto, const auto&) { return rho; };
     auto images = FE::systems::conformingPlanarMaterialSources(*source, mesh, comm);
     const auto acceptedVelocities = [&](const std::vector<PlanarMaterialTriangle>& sources) {
         std::vector<PlanarTriangleCoordinates> result;
@@ -308,7 +277,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             auto arriving = stage_images(*source, trial, 0, stage_elapsed);
             auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
                 FE::systems::runCollectivePreparation(comm, "refresh material geometry", [&] { refresh_geometry(previous); });
-                auto stage = preparePlanarMaterialFlowStage(system, cut, elapsed, elapsed);
+                auto stage = FE::systems::preparePlanarMaterialStage(system, cut, elapsed, elapsed);
                 system.setCutIntegrationContext(stage.context);
                 system.rebindCutFieldLayout();
                 return stage;
@@ -349,7 +318,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             callbacks.on_dt_updated = {};
             const auto restore_stage = [&] {
                 if (!endpoint_install_started) return;
-                geometry.setMaterialSource(fluid->domain_id, arriving);
+                geometry.setMaterialSource(region->generated_domain_id, arriving);
                 system.setCutIntegrationContext(stage.context);
                 system.rebindCutFieldLayout();
                 endpoint_install_started = false;
@@ -362,7 +331,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 return observe(transferred ? *transferred : pending);
             };
             callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observed) {
-                auto field = regionalVelocity(observed.state_vector, system, fluid->velocity, *stage.layout, comm);
+                auto field = FE::systems::restrictedFieldComponentValues(system, observed.state_vector,
+                                                                         region->transport_field, *stage.layout, comm);
                 std::vector<Real> values;
                 if (refined_trial) {
                     refined_update = FE::systems::correctPlanarMaterialP1Trajectories(
@@ -407,8 +377,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             };
             const auto prepare_endpoint = [&](ts::TimeHistory& pending) {
                 if (stage_elapsed == dt) return;
-                const auto endpoint_fields = capturePlanarMaterialFlowHistory(system, pending, fluid->velocity,
-                    fluid->pressure, *stage.layout, *arriving, PlanarMaterialFlowTimeLevel::CandidateEndpoint);
+                const auto endpoint_fields = capturePlanarMaterialFlowHistory(system, pending, region->fields.at(0).field,
+                    region->fields.at(1).field, *stage.layout, *arriving, PlanarMaterialFlowTimeLevel::CandidateEndpoint);
                 // The native candidate still belongs to the stage backend until
                 // the endpoint geometry, algebra and projection all succeed.
                 try {
@@ -457,7 +427,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                         });
                         if (!same) {
                             auto message = "the corrected endpoint did not realize " + run->required_contact->description;
-                            if (endpoint_contact) message += ". The corrected event was " + describeContact(*endpoint_contact);
+                            if (endpoint_contact) message += ". The corrected event was " + endpoint_contact->description();
                             throw RejectedMaterialImage(message);
                         }
                     }
@@ -481,19 +451,20 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     auto& balances = *run->balances;
                     const auto& end = transferred ? *transferred : pending;
                     const auto& end_layout = transferred ? *result.layout : *stage.layout;
-                    const auto endpoint = regionalVelocity(&end.u(), system, fluid->velocity, end_layout, comm);
+                    const auto endpoint = FE::systems::restrictedFieldComponentValues(system, &end.u(),
+                                                                                      region->transport_field, end_layout, comm);
                     const auto& first = transferred ? measured_stage_velocity : endpoint;
                     const auto from_source = [&](auto row, auto d) { return saved.velocity(row, d); };
                     const auto from_first = [&](auto row, auto d) { return first.at(2 * row + d); };
                     const auto first_end = stage_elapsed == dt ? end_time : start_time + stage_elapsed;
                     balances.push_back(FE::systems::measurePlanarMaterialFieldBalance(*source, source_layout,
                         *arriving, *stage.layout, trial, mesh, mesh, start_time, first_end, stage_elapsed,
-                        {2, fluid->density, from_source, from_first}, fluid->balance_texts, comm));
+                        {2, region->transfer_weight, from_source, from_first}, region->texts.balance, comm));
                     if (transferred) {
                         const auto at_end = [&](auto row, auto d) { return endpoint.at(2 * row + d); };
                         balances.push_back(FE::systems::measurePlanarMaterialFieldBalance(*arriving, *stage.layout,
                             *result.material, *result.layout, endpoint_motion, mesh, mesh, first_end, end_time,
-                            dt - stage_elapsed, {2, fluid->density, from_first, at_end}, fluid->balance_texts, comm));
+                            dt - stage_elapsed, {2, region->transfer_weight, from_first, at_end}, region->texts.balance, comm));
                     }
                 }
                 if (transferred) pending = std::move(*transferred);

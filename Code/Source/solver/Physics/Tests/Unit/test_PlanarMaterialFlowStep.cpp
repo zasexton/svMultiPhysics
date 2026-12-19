@@ -765,7 +765,7 @@ void checkImageConflict(const FE::systems::CollectiveCommunicator& comm,
         const auto service = geometry.service();
         service->setMaterialSource("drops", source);
         (void)geometry.refresh();
-        const auto original = flow::preparePlanarMaterialFlowStage(system, *source, dt, dt);
+        const auto original = FE::systems::preparePlanarMaterialStage(system, *source, dt, dt);
         system.setCutIntegrationContext(original.context);
         system.rebindCutFieldLayout();
         const auto* accepted_context = system.cutIntegrationContext();

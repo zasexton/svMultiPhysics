@@ -9,8 +9,8 @@
 #include "FE/Dofs/EntityDofMap.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 
 #include <algorithm>
@@ -26,7 +26,7 @@ using namespace svmp;
 using namespace svmp::FE;
 namespace flow = svmp::Physics::formulations::navier_stokes::free_surface;
 using Cut = interfaces::PlanarMaterialCut;
-using Fluid = flow::PlanarMaterialFlowDomain;
+using Region = systems::PlanarMaterialRegion;
 
 namespace {
 void appendMoments(LogRecord& record, const std::string& prefix, const systems::PlanarMaterialMoments& moments)
@@ -111,18 +111,18 @@ void logPlanarMaterialComponentBalances(std::string_view domain, int step,
 }
 
 level_set::PlanarMaterialSignedDistance updatePlanarMaterialDistance(
-    const SimulationComponents& sim, const Cut& cut, const Fluid& fluid, MaterialDistanceUse use)
+    const SimulationComponents& sim, const Cut& cut, const Region& region, MaterialDistanceUse use)
 {
     auto& system = *sim.fe_system;
     auto& mesh = *sim.primary_mesh;
     const auto comm = systems::activeCollectiveCommunicator(system);
-    const auto& field = system.fieldDofHandler(fluid.level_set);
+    const auto& field = system.fieldDofHandler(region.level_set);
     auto result = level_set::derivePlanarMaterialSignedDistance(cut, assembly::MeshAccess(mesh), field);
     if (result.interface_segments == 0)
         result.coefficients = phaseIndicators(cut, field, comm);
     std::exception_ptr failure;
     try {
-        const auto& name = system.fieldRecord(fluid.level_set).name;
+        const auto& name = system.fieldRecord(region.level_set).name;
         const auto handle = mesh.has_field(EntityKind::Vertex, name)
             ? mesh.field_handle(EntityKind::Vertex, name)
             : mesh.attach_field(EntityKind::Vertex, name, FieldScalarType::Float64, 1);
@@ -138,13 +138,13 @@ level_set::PlanarMaterialSignedDistance updatePlanarMaterialDistance(
             phi[i * stride] = result.coefficients.at(row.front());
         }
         if (use == MaterialDistanceUse::AcceptedField)
-            system.setPrescribedFieldCoefficients(fluid.level_set, result.coefficients);
+            system.setPrescribedFieldCoefficients(region.level_set, result.coefficients);
     } catch (...) { failure = std::current_exception(); }
     systems::requireCollectivePhasePreparation(failure, comm, "publish accepted material distance");
     return result;
 }
 
-void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut, const Fluid& fluid,
+void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut, const Region& region,
                                 const MeshIOOptions& options)
 {
     auto& system = *sim.fe_system;
@@ -153,10 +153,11 @@ void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut,
     const systems::CollectiveCommunicator comm(mesh_comm);
     const assembly::MeshAccess mesh(background);
     const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
-    const auto solution = flow::capturePlanarMaterialFlowHistory(system, *sim.time_history, fluid.velocity,
-                                                                 fluid.pressure, layout, cut);
-    const auto& velocity_name = system.fieldRecord(fluid.velocity).name;
-    const auto& pressure_name = system.fieldRecord(fluid.pressure).name;
+    const auto velocity_field = region.fields.at(0).field, pressure_field = region.fields.at(1).field;
+    const auto solution = flow::capturePlanarMaterialFlowHistory(system, *sim.time_history, velocity_field,
+                                                                 pressure_field, layout, cut);
+    const auto& velocity_name = system.fieldRecord(velocity_field).name;
+    const auto& pressure_name = system.fieldRecord(pressure_field).name;
     std::vector<interfaces::PlanarMaterialTriangle> triangles;
     std::vector<std::size_t> incident_rows;
     std::exception_ptr failure;

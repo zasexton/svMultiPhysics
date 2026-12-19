@@ -139,7 +139,7 @@ void firstContact(double dt, Encounter options = {})
     auto accepted = std::make_shared<Cut>(F::systems::buildDistributedPlanarMaterialCut(req, access, seeds, comm));
     service->setMaterialSource("swept", accepted);
     (void)geometry.refresh();
-    const auto frozen = flow::preparePlanarMaterialFlowStage(system, *accepted, dt, dt);
+    const auto frozen = FE::systems::preparePlanarMaterialStage(system, *accepted, dt, dt);
     system.setCutIntegrationContext(frozen.context);
     system.rebindCutFieldLayout();
     const auto prior_context = system.cutIntegrationContext();
@@ -412,7 +412,7 @@ void firstContact(double dt, Encounter options = {})
             restarted_service->captureMaterialSource("swept")->domain.request(), access, checkpoint, comm));
         restarted_service->setMaterialSource("swept", cut);
         (void)restarted_geometry.refresh();
-        const auto restored = flow::preparePlanarMaterialFlowStage(restarted_system, *cut, accepted_time/2, accepted_time/2);
+        const auto restored = FE::systems::preparePlanarMaterialStage(restarted_system, *cut, accepted_time/2, accepted_time/2);
         restarted_system.setCutIntegrationContext(restored.context);
         restarted_system.rebindCutFieldLayout();
         auto restored_backend = make_backend(restarted_system);

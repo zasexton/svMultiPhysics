@@ -8,7 +8,7 @@
 #include "Application/Core/ApplicationDriver.h"
 #include "Application/Core/PlanarMaterialRestart.h"
 #include "Application/Core/PlanarMaterialResults.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "Application/Translators/EquationTranslator.h"
 #include "Application/Translators/LevelSetEquationTranslator.h"
@@ -1696,11 +1696,11 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
             *params.equation_parameters[i], system, components.meshes));
       }
     }
-    namespace flow = svmp::Physics::formulations::navier_stokes::free_surface;
-    ASSERT_TRUE(system.findAttachment<flow::PlanarMaterialFlowDomain>());
-    EXPECT_EQ(system.findAttachment<flow::PlanarMaterialFlowDomain>()->level_set, phi);
+    using svmp::FE::systems::PlanarMaterialRegion;
+    ASSERT_TRUE(system.findAttachment<PlanarMaterialRegion>());
+    EXPECT_EQ(system.findAttachment<PlanarMaterialRegion>()->level_set, phi);
     system.setup();
-    EXPECT_DOUBLE_EQ(system.findAttachment<flow::PlanarMaterialFlowDomain>()->displacement_tolerance, 2.e-9);
+    EXPECT_DOUBLE_EQ(system.findAttachment<PlanarMaterialRegion>()->displacement_tolerance, 2.e-9);
     const auto maintenance = application::core::resolveLevelSetMaintenanceConfigurations(
         components.resolved_level_set_equations_by_input_index, {});
     EXPECT_TRUE(maintenance.empty());
@@ -1717,11 +1717,11 @@ TEST(OpenVesselExamples, CarriedFreeSurfaceRegistersOnePrescribedSeedInEitherEqu
     auto state = factory->createVector(system.dofHandler().getNumDofs());
     state->zero();
     using namespace svmp::FE::level_set;
-    const auto* material = system.findAttachment<flow::PlanarMaterialFlowDomain>();
+    const auto* material = system.findAttachment<PlanarMaterialRegion>();
     LevelSetGeometryService service({.fe_system=&system, .primary_mesh=mesh.get(),
         .level_set_geometry_snapshot_cache=components.level_set_geometry_snapshot_cache,
         .level_set_geometry_snapshot_reuse_caches=components.level_set_geometry_snapshot_reuse_caches},
-        {{.level_set_field_name="phi", .domain_id="front", .requested_interface_marker=material->marker}});
+        {{.level_set_field_name="phi", .domain_id="front", .requested_interface_marker=material->interface_marker}});
     (void)service.refreshCached(*state, "seed");
     const auto cut = service.captureMaterialSource("front");
     double wet = 0;

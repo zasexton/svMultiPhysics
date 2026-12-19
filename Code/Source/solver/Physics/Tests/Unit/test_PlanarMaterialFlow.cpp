@@ -8,7 +8,7 @@
 #include <optional>
 
 #if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStage.h"
+#include "FE/Systems/PlanarMaterialP1Field.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "FE/Assembly/CutFieldDofMaps.h"
 #include "FE/Assembly/CutIntegrationContext.h"
@@ -629,10 +629,10 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     auto frozen = std::make_shared<FE::assembly::CutIntegrationContext>(*system.cutIntegrationContext());
     frozen->setFieldDofMaps(other_fields);
     system.setCutIntegrationContext(frozen);
-    auto stage = ns::free_surface::preparePlanarMaterialFlowStage(system, *cut, dt, dt);
+    auto stage = FE::systems::preparePlanarMaterialStage(system, *cut, dt, dt);
     EXPECT_TRUE(stage.context->fieldDofMaps()->contains(background.get()));
     system.setCutIntegrationContext(stage.context);
-    stage = ns::free_surface::preparePlanarMaterialFlowStage(system, *cut, dt, dt);
+    stage = FE::systems::preparePlanarMaterialStage(system, *cut, dt, dt);
     EXPECT_TRUE(stage.context->fieldDofMaps()->contains(background.get()));
     system.setCutIntegrationContext(stage.context);
     if (retry || affine_datum || cancels_pressure_work || velocity_output || dam_grid) {
@@ -822,7 +822,7 @@ void checkNativeNewton(const FE::systems::CollectiveCommunicator& comm,
     const auto next = geometry.service()->stageMaterialDisplacement(
         *cut, [](const auto&) { return FE::interfaces::PlanarTriangleCoordinates{}; });
     (void)geometry.refresh();
-    const auto rebound = ns::free_surface::preparePlanarMaterialFlowStage(system, *next, dt, dt);
+    const auto rebound = FE::systems::preparePlanarMaterialStage(system, *next, dt, dt);
     system.setCutIntegrationContext(rebound.context);
     EXPECT_TRUE(system.rebindCutFieldLayout());
     EXPECT_EQ(rebound.layout->numRows(), stage.layout->numRows());
@@ -864,7 +864,7 @@ TEST(PlanarMaterialFlow, RejectsUnboundRegionalBoundaryDataBeforeRegisteringFiel
         else if (reason == "node pressure")
             options.node_pressure_constraints.values.push_back({.node_id=0});
         else
-            system.attachment<ns::free_surface::PlanarMaterialFlowDomain>().domain_id = "first";
+            system.attachment<FE::systems::PlanarMaterialRegion>().generated_domain_id = "first";
         const auto manifest = system.constraintManifestLines();
         const ns::IncompressibleNavierStokesVMSModule module(vector, scalar, options);
         try {
@@ -877,7 +877,7 @@ TEST(PlanarMaterialFlow, RejectsUnboundRegionalBoundaryDataBeforeRegisteringFiel
         EXPECT_EQ(system.findFieldByName(options.pressure_field_name), FE::INVALID_FIELD_ID);
         EXPECT_EQ(system.constraintManifestLines(), manifest);
         if (reason == "one carried liquid")
-            EXPECT_EQ(system.findAttachment<ns::free_surface::PlanarMaterialFlowDomain>()->domain_id, "first");
+            EXPECT_EQ(system.findAttachment<FE::systems::PlanarMaterialRegion>()->generated_domain_id, "first");
     }
 }
 
