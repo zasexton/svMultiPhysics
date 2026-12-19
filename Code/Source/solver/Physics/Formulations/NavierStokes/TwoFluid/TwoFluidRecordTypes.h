@@ -11,9 +11,9 @@
 /**
  * @file TwoFluidRecordTypes.h
  * @brief Data types of the two-fluid accepted-stage diagnostic records:
- *        declarations, stage states, aggregation evidence, numerics (with
- *        the solve telemetry of FE/TimeStepping/NewtonSolver.h) and history
- *        records.
+ *        declarations, stage states, numerics (with the solve telemetry of
+ *        FE/TimeStepping/NewtonSolver.h and the aggregation evidence of
+ *        FE/Constraints/SmallCutAggregationConstraint.h) and history records.
  *
  * The two-fluid formulation owns these coefficients and acceptance records.
  */
@@ -67,97 +67,6 @@ struct AcceptedTwoFluidStageDiagnosticState {
     IncompressibleTwoFluidDiagnosticState diagnostics{};
 };
 
-/** Exact rank-invariant subset of an aggregation publication identity. */
-struct TwoFluidAcceptedStageAggregationGeometryTelemetry {
-    FE::constraints::SmallCutAggregationGeometryIdentityKind kind{
-        FE::constraints::SmallCutAggregationGeometryIdentityKind::Unavailable};
-    bool available{false};
-    bool communicator_fingerprint_consensus_validated{false};
-    std::string source_id{};
-    std::string domain_id{};
-    int interface_marker{-1};
-    FE::Real isovalue{0.0};
-    std::uint64_t source_layout_revision{0u};
-    std::uint64_t source_value_revision{0u};
-    std::uint64_t quadrature_policy_key{0u};
-    std::uint64_t snapshot_revision_key{0u};
-    std::uint64_t distributed_mesh_geometry_revision{0u};
-    std::uint64_t distributed_mesh_topology_revision{0u};
-    std::uint64_t distributed_ownership_revision{0u};
-    std::uint64_t distributed_numbering_revision{0u};
-    std::uint64_t canonical_fingerprint{0u};
-
-    [[nodiscard]] friend bool operator==(
-        const TwoFluidAcceptedStageAggregationGeometryTelemetry&,
-        const TwoFluidAcceptedStageAggregationGeometryTelemetry&) = default;
-};
-
-/** Vector-free canonical subset of a successive aggregation transition. */
-struct TwoFluidAcceptedStageAggregationTransitionTelemetry {
-    TwoFluidAcceptedStageAggregationGeometryTelemetry
-        geometry_identity_before{};
-    TwoFluidAcceptedStageAggregationGeometryTelemetry
-        geometry_identity_after{};
-    std::uint64_t canonical_feature_class_fingerprint_before{0u};
-    std::uint64_t canonical_feature_class_fingerprint_after{0u};
-    std::uint64_t canonical_slave_set_fingerprint_before{0u};
-    std::uint64_t canonical_slave_set_fingerprint_after{0u};
-    std::size_t canonical_active_feature_count_before{0u};
-    std::size_t canonical_active_feature_count_after{0u};
-    std::size_t canonical_features_entered{0u};
-    std::size_t canonical_features_exited{0u};
-    std::size_t canonical_features_persisted{0u};
-    std::size_t canonical_feature_classification_changes{0u};
-    std::size_t canonical_features_became_rooted{0u};
-    std::size_t canonical_features_became_rootless{0u};
-    std::size_t canonical_aggregate_slaves_before{0u};
-    std::size_t canonical_aggregate_slaves_after{0u};
-    std::size_t canonical_aggregate_slaves_entered{0u};
-    std::size_t canonical_aggregate_slaves_left{0u};
-    FE::Real canonical_rootless_active_physical_volume_before{0.0};
-    FE::Real canonical_rootless_active_physical_volume_after{0.0};
-    FE::Real canonical_rootless_active_physical_volume_delta{0.0};
-    bool canonical_topology_changed{false};
-
-    [[nodiscard]] friend bool operator==(
-        const TwoFluidAcceptedStageAggregationTransitionTelemetry&,
-        const TwoFluidAcceptedStageAggregationTransitionTelemetry&) = default;
-};
-
-/** Canonical guard, topology, and aggregate-count evidence for one field. */
-struct TwoFluidAcceptedStageAggregationTelemetry {
-    TwoFluidAcceptedStageAggregationGeometryTelemetry geometry_identity{};
-    std::uint64_t canonical_feature_class_fingerprint{0u};
-    std::uint64_t canonical_slave_set_fingerprint{0u};
-    std::size_t maximum_root_path_length{0u};
-    std::size_t maximum_observed_root_path{0u};
-    std::size_t root_path_guard_rejections{0u};
-    FE::Real maximum_reference_extrapolation_distance{0.0};
-    FE::Real maximum_observed_reference_extrapolation{0.0};
-    std::size_t extrapolation_guard_rejections{0u};
-    FE::Real maximum_absolute_coefficient{0.0};
-    FE::Real maximum_observed_absolute_coefficient{0.0};
-    FE::Real maximum_row_l1_norm{0.0};
-    FE::Real maximum_observed_row_l1_norm{0.0};
-    std::size_t line_guard_rejections{0u};
-    std::size_t canonical_candidate_vertices{0u};
-    std::size_t canonical_rooted_candidate_vertices{0u};
-    std::size_t canonical_rootless_candidate_vertices{0u};
-    std::size_t canonical_owned_aggregate_dofs{0u};
-    std::size_t canonical_owned_pinned_dofs{0u};
-    std::size_t canonical_strong_suppressed_dofs{0u};
-    std::size_t canonical_active_feature_count{0u};
-    std::size_t canonical_rooted_active_feature_count{0u};
-    std::size_t canonical_rootless_active_feature_count{0u};
-    FE::Real canonical_rootless_active_physical_volume{0.0};
-    std::optional<TwoFluidAcceptedStageAggregationTransitionTelemetry>
-        canonical_topology_transition{};
-
-    [[nodiscard]] friend bool operator==(
-        const TwoFluidAcceptedStageAggregationTelemetry&,
-        const TwoFluidAcceptedStageAggregationTelemetry&) = default;
-};
-
 struct TwoFluidAcceptedStagePressureStabilizationTelemetry {
     FE::Real coefficient{0.0};
     std::optional<FE::Real> accepted_stage_work{};
@@ -181,8 +90,8 @@ enum class TwoFluidAcceptedStageNonlinearIterationScope : std::uint8_t {
 struct TwoFluidAcceptedStagePhaseNumerics {
     FE::geometry::CutIntegrationSide side{
         FE::geometry::CutIntegrationSide::Negative};
-    TwoFluidAcceptedStageAggregationTelemetry velocity_aggregation{};
-    TwoFluidAcceptedStageAggregationTelemetry pressure_aggregation{};
+    FE::constraints::SmallCutAggregationEvidence velocity_aggregation{};
+    FE::constraints::SmallCutAggregationEvidence pressure_aggregation{};
     TwoFluidAcceptedStagePressureStabilizationTelemetry
         pressure_stabilization{};
     TwoFluidAcceptedStageLinearIterationScope linear_iteration_scope{

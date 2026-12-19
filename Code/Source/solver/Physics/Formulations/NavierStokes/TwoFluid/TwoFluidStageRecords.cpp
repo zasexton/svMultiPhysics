@@ -12,6 +12,7 @@
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
+#include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "FE/Core/FEException.h"
 #include "FE/Core/Logger.h"
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
@@ -287,133 +288,14 @@ void appendTwoFluidMomentumReconciliation(
         tokens, record.positive_phase);
 }
 
-void appendTwoFluidAcceptedStageAggregationGeometry(
-    CanonicalWords& tokens,
-    const TwoFluidAcceptedStageAggregationGeometryTelemetry& geometry)
-{
-    appendCanonicalZeroExtended(tokens, geometry.kind);
-    appendCanonicalWord(tokens, geometry.available ? 1u : 0u);
-    appendCanonicalWord(
-        tokens,
-        geometry.communicator_fingerprint_consensus_validated ? 1u : 0u);
-    appendCanonicalString(tokens, geometry.source_id);
-    appendCanonicalString(tokens, geometry.domain_id);
-    appendCanonicalZeroExtended(tokens, geometry.interface_marker);
-    appendCanonicalReal(
-        tokens, geometry.isovalue);
-    appendCanonicalWord(tokens, geometry.source_layout_revision);
-    appendCanonicalWord(tokens, geometry.source_value_revision);
-    appendCanonicalWord(tokens, geometry.quadrature_policy_key);
-    appendCanonicalWord(tokens, geometry.snapshot_revision_key);
-    appendCanonicalWord(
-        tokens, geometry.distributed_mesh_geometry_revision);
-    appendCanonicalWord(
-        tokens, geometry.distributed_mesh_topology_revision);
-    appendCanonicalWord(tokens, geometry.distributed_ownership_revision);
-    appendCanonicalWord(tokens, geometry.distributed_numbering_revision);
-    appendCanonicalWord(tokens, geometry.canonical_fingerprint);
-}
-
-void appendTwoFluidAcceptedStageAggregationTransition(
-    CanonicalWords& tokens,
-    const TwoFluidAcceptedStageAggregationTransitionTelemetry& transition)
-{
-    appendTwoFluidAcceptedStageAggregationGeometry(
-        tokens, transition.geometry_identity_before);
-    appendTwoFluidAcceptedStageAggregationGeometry(
-        tokens, transition.geometry_identity_after);
-    const std::array<std::uint64_t, 4> fingerprints{
-        transition.canonical_feature_class_fingerprint_before,
-        transition.canonical_feature_class_fingerprint_after,
-        transition.canonical_slave_set_fingerprint_before,
-        transition.canonical_slave_set_fingerprint_after};
-    for (const auto value : fingerprints) {
-        appendCanonicalWord(tokens, value);
-    }
-    const std::array<std::size_t, 12> counts{
-        transition.canonical_active_feature_count_before,
-        transition.canonical_active_feature_count_after,
-        transition.canonical_features_entered,
-        transition.canonical_features_exited,
-        transition.canonical_features_persisted,
-        transition.canonical_feature_classification_changes,
-        transition.canonical_features_became_rooted,
-        transition.canonical_features_became_rootless,
-        transition.canonical_aggregate_slaves_before,
-        transition.canonical_aggregate_slaves_after,
-        transition.canonical_aggregate_slaves_entered,
-        transition.canonical_aggregate_slaves_left};
-    for (const auto value : counts) {
-        appendCanonicalWord(
-            tokens, static_cast<std::uint64_t>(value));
-    }
-    appendCanonicalReal(
-        tokens,
-        transition.canonical_rootless_active_physical_volume_before);
-    appendCanonicalReal(
-        tokens,
-        transition.canonical_rootless_active_physical_volume_after);
-    appendCanonicalReal(
-        tokens,
-        transition.canonical_rootless_active_physical_volume_delta);
-    appendCanonicalWord(
-        tokens, transition.canonical_topology_changed ? 1u : 0u);
-}
-
-void appendTwoFluidAcceptedStageAggregation(
-    CanonicalWords& tokens,
-    const TwoFluidAcceptedStageAggregationTelemetry& aggregation)
-{
-    appendTwoFluidAcceptedStageAggregationGeometry(
-        tokens, aggregation.geometry_identity);
-    appendCanonicalWord(
-        tokens, aggregation.canonical_feature_class_fingerprint);
-    appendCanonicalWord(
-        tokens, aggregation.canonical_slave_set_fingerprint);
-    const std::array<std::size_t, 14> counts{
-        aggregation.maximum_root_path_length,
-        aggregation.maximum_observed_root_path,
-        aggregation.root_path_guard_rejections,
-        aggregation.extrapolation_guard_rejections,
-        aggregation.line_guard_rejections,
-        aggregation.canonical_candidate_vertices,
-        aggregation.canonical_rooted_candidate_vertices,
-        aggregation.canonical_rootless_candidate_vertices,
-        aggregation.canonical_owned_aggregate_dofs,
-        aggregation.canonical_owned_pinned_dofs,
-        aggregation.canonical_strong_suppressed_dofs,
-        aggregation.canonical_active_feature_count,
-        aggregation.canonical_rooted_active_feature_count,
-        aggregation.canonical_rootless_active_feature_count};
-    for (const auto value : counts) {
-        appendCanonicalWord(tokens, static_cast<std::uint64_t>(value));
-    }
-    const std::array<Real, 7> scalars{
-        aggregation.maximum_reference_extrapolation_distance,
-        aggregation.maximum_observed_reference_extrapolation,
-        aggregation.maximum_absolute_coefficient,
-        aggregation.maximum_observed_absolute_coefficient,
-        aggregation.maximum_row_l1_norm,
-        aggregation.maximum_observed_row_l1_norm,
-        aggregation.canonical_rootless_active_physical_volume};
-    for (const auto value : scalars) {
-        appendCanonicalReal(
-            tokens, value);
-    }
-    appendCanonicalOptional(
-        tokens,
-        aggregation.canonical_topology_transition,
-        appendTwoFluidAcceptedStageAggregationTransition);
-}
-
 void appendTwoFluidAcceptedStagePhaseNumerics(
     CanonicalWords& tokens,
     const TwoFluidAcceptedStagePhaseNumerics& phase)
 {
     appendCanonicalZeroExtended(tokens, phase.side);
-    appendTwoFluidAcceptedStageAggregation(
+    constraints::appendSmallCutAggregationEvidenceTokens(
         tokens, phase.velocity_aggregation);
-    appendTwoFluidAcceptedStageAggregation(
+    constraints::appendSmallCutAggregationEvidenceTokens(
         tokens, phase.pressure_aggregation);
     const auto& stabilization = phase.pressure_stabilization;
     appendCanonicalReal(
@@ -461,244 +343,18 @@ void appendTwoFluidAcceptedStageRecord(
         tokens, record.numerics, appendTwoFluidAcceptedStageNumerics);
 }
 
-[[nodiscard]] bool twoFluidTelemetryFiniteNonnegative(Real value) noexcept
-{
-    return std::isfinite(value) && value >= Real{0.0};
-}
-
-[[nodiscard]] bool twoFluidTelemetryWithinGuard(
-    Real observed,
-    Real maximum) noexcept
-{
-    if (!twoFluidTelemetryFiniteNonnegative(observed) ||
-        !twoFluidTelemetryFiniteNonnegative(maximum)) {
-        return false;
-    }
-    const Real scale = std::max({Real{1.0}, observed, maximum});
-    return observed <=
-           maximum + Real{1024.0} * std::numeric_limits<Real>::epsilon() *
-                         scale;
-}
-
-[[nodiscard]] TwoFluidAcceptedStageAggregationGeometryTelemetry
-compactTwoFluidAcceptedStageAggregationGeometry(
-    const constraints::SmallCutAggregationCanonicalGeometryIdentity& source)
-{
-    return TwoFluidAcceptedStageAggregationGeometryTelemetry{
-        .kind = source.kind,
-        .available = source.available,
-        .communicator_fingerprint_consensus_validated =
-            source.communicator_fingerprint_consensus_validated,
-        .source_id = source.source_id,
-        .domain_id = source.domain_id,
-        .interface_marker = source.interface_marker,
-        .isovalue = source.isovalue,
-        .source_layout_revision = source.source_layout_revision,
-        .source_value_revision = source.source_value_revision,
-        .quadrature_policy_key = source.quadrature_policy_key,
-        .snapshot_revision_key = source.snapshot_revision_key,
-        .distributed_mesh_geometry_revision =
-            source.distributed_mesh_geometry_revision,
-        .distributed_mesh_topology_revision =
-            source.distributed_mesh_topology_revision,
-        .distributed_ownership_revision =
-            source.distributed_ownership_revision,
-        .distributed_numbering_revision =
-            source.distributed_numbering_revision,
-        .canonical_fingerprint = source.canonical_fingerprint,
-    };
-}
-
-void validateTwoFluidAcceptedStageAggregationGeometry(
-    const TwoFluidAcceptedStageAggregationGeometryTelemetry& identity,
-    const interfaces::LevelSetGeometryRevision& expected)
-{
-    const bool common_identity_matches =
-        identity.available &&
-        identity.communicator_fingerprint_consensus_validated &&
-        identity.source_id == expected.source_id &&
-        identity.domain_id == expected.domain_id &&
-        identity.interface_marker == expected.interface_marker &&
-        identity.isovalue == expected.isovalue &&
-        identity.source_layout_revision == expected.source_layout_revision &&
-        identity.source_value_revision == expected.source_value_revision &&
-        identity.quadrature_policy_key == expected.quadrature_policy_key;
-    const bool authoritative =
-        identity.kind == constraints::
-                             SmallCutAggregationGeometryIdentityKind::
-                                 AuthoritativeLevelSetSnapshot &&
-        identity.snapshot_revision_key == expected.snapshot_revision_key &&
-        identity.distributed_mesh_geometry_revision ==
-            expected.mesh_geometry_revision &&
-        identity.distributed_mesh_topology_revision ==
-            expected.mesh_topology_revision &&
-        identity.distributed_ownership_revision ==
-            expected.ownership_revision &&
-        identity.distributed_numbering_revision ==
-            expected.numbering_revision;
-    const bool generated =
-        identity.kind == constraints::
-                             SmallCutAggregationGeometryIdentityKind::
-                                 GeneratedPublicationSource &&
-        identity.snapshot_revision_key == 0u &&
-        identity.distributed_mesh_geometry_revision == 0u &&
-        identity.distributed_mesh_topology_revision == 0u &&
-        identity.distributed_ownership_revision == 0u &&
-        identity.distributed_numbering_revision == 0u;
-    FE_THROW_IF(
-        !common_identity_matches || (!authoritative && !generated),
-        InvalidArgumentException,
-        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation geometry identity does not certify the pending interface source state");
-}
-
-[[nodiscard]] TwoFluidAcceptedStageAggregationTransitionTelemetry
-compactTwoFluidAcceptedStageAggregationTransition(
-    const constraints::SmallCutAggregationTopologyTransitionReport& source)
-{
-    FE_THROW_IF(
-        !twoFluidTelemetryFiniteNonnegative(
-            source.canonical_rootless_active_physical_volume_before) ||
-            !twoFluidTelemetryFiniteNonnegative(
-                source.canonical_rootless_active_physical_volume_after) ||
-            !std::isfinite(
-                source.canonical_rootless_active_physical_volume_delta),
-        InvalidArgumentException,
-        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation topology-transition volumes are invalid");
-    return TwoFluidAcceptedStageAggregationTransitionTelemetry{
-        .geometry_identity_before =
-            compactTwoFluidAcceptedStageAggregationGeometry(
-                source.geometry_identity_before),
-        .geometry_identity_after =
-            compactTwoFluidAcceptedStageAggregationGeometry(
-                source.geometry_identity_after),
-        .canonical_feature_class_fingerprint_before =
-            source.canonical_feature_class_fingerprint_before,
-        .canonical_feature_class_fingerprint_after =
-            source.canonical_feature_class_fingerprint_after,
-        .canonical_slave_set_fingerprint_before =
-            source.canonical_slave_set_fingerprint_before,
-        .canonical_slave_set_fingerprint_after =
-            source.canonical_slave_set_fingerprint_after,
-        .canonical_active_feature_count_before =
-            source.canonical_active_feature_count_before,
-        .canonical_active_feature_count_after =
-            source.canonical_active_feature_count_after,
-        .canonical_features_entered = source.canonical_features_entered,
-        .canonical_features_exited = source.canonical_features_exited,
-        .canonical_features_persisted = source.canonical_features_persisted,
-        .canonical_feature_classification_changes =
-            source.canonical_feature_classification_changes,
-        .canonical_features_became_rooted =
-            source.canonical_features_became_rooted,
-        .canonical_features_became_rootless =
-            source.canonical_features_became_rootless,
-        .canonical_aggregate_slaves_before =
-            source.canonical_aggregate_slaves_before,
-        .canonical_aggregate_slaves_after =
-            source.canonical_aggregate_slaves_after,
-        .canonical_aggregate_slaves_entered =
-            source.canonical_aggregate_slaves_entered,
-        .canonical_aggregate_slaves_left =
-            source.canonical_aggregate_slaves_left,
-        .canonical_rootless_active_physical_volume_before =
-            source.canonical_rootless_active_physical_volume_before,
-        .canonical_rootless_active_physical_volume_after =
-            source.canonical_rootless_active_physical_volume_after,
-        .canonical_rootless_active_physical_volume_delta =
-            source.canonical_rootless_active_physical_volume_delta,
-        .canonical_topology_changed = source.canonical_topology_changed,
-    };
-}
-
-[[nodiscard]] TwoFluidAcceptedStageAggregationTelemetry
-compactTwoFluidAcceptedStageAggregation(
-    const constraints::SmallCutAggregationRefreshReport& source,
-    const interfaces::LevelSetGeometryRevision& expected_geometry)
-{
-    const auto geometry =
-        compactTwoFluidAcceptedStageAggregationGeometry(
-            source.geometry_identity);
-    validateTwoFluidAcceptedStageAggregationGeometry(
-        geometry, expected_geometry);
-    FE_THROW_IF(
-        source.root_path_guard_rejections != 0u ||
-            source.maximum_observed_root_path > source.maximum_root_path_length ||
-            !twoFluidTelemetryWithinGuard(
-                source.maximum_observed_reference_extrapolation,
-                source.maximum_reference_extrapolation_distance) ||
-            !twoFluidTelemetryWithinGuard(
-                source.maximum_observed_absolute_coefficient,
-                source.maximum_absolute_coefficient) ||
-            !twoFluidTelemetryWithinGuard(
-                source.maximum_observed_row_l1_norm,
-                source.maximum_row_l1_norm) ||
-            source.canonical_rooted_candidate_vertices +
-                    source.canonical_rootless_candidate_vertices !=
-                source.canonical_candidate_vertices ||
-            source.canonical_rooted_active_feature_count +
-                    source.canonical_rootless_active_feature_count !=
-                source.canonical_active_feature_count ||
-            !twoFluidTelemetryFiniteNonnegative(
-                source.canonical_rootless_active_physical_volume),
-        InvalidArgumentException,
-        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation guards or canonical counts are invalid");
-
-    TwoFluidAcceptedStageAggregationTelemetry compact{
-        .geometry_identity = geometry,
-        .canonical_feature_class_fingerprint =
-            source.canonical_feature_class_fingerprint,
-        .canonical_slave_set_fingerprint =
-            source.canonical_slave_set_fingerprint,
-        .maximum_root_path_length = source.maximum_root_path_length,
-        .maximum_observed_root_path = source.maximum_observed_root_path,
-        .root_path_guard_rejections = source.root_path_guard_rejections,
-        .maximum_reference_extrapolation_distance =
-            source.maximum_reference_extrapolation_distance,
-        .maximum_observed_reference_extrapolation =
-            source.maximum_observed_reference_extrapolation,
-        .extrapolation_guard_rejections =
-            source.extrapolation_guard_rejections,
-        .maximum_absolute_coefficient =
-            source.maximum_absolute_coefficient,
-        .maximum_observed_absolute_coefficient =
-            source.maximum_observed_absolute_coefficient,
-        .maximum_row_l1_norm = source.maximum_row_l1_norm,
-        .maximum_observed_row_l1_norm =
-            source.maximum_observed_row_l1_norm,
-        .line_guard_rejections = source.line_guard_rejections,
-        .canonical_candidate_vertices =
-            source.canonical_candidate_vertices,
-        .canonical_rooted_candidate_vertices =
-            source.canonical_rooted_candidate_vertices,
-        .canonical_rootless_candidate_vertices =
-            source.canonical_rootless_candidate_vertices,
-        .canonical_owned_aggregate_dofs =
-            source.canonical_owned_aggregate_dofs,
-        .canonical_owned_pinned_dofs =
-            source.canonical_owned_pinned_dofs,
-        .canonical_strong_suppressed_dofs =
-            source.canonical_strong_suppressed_dofs,
-        .canonical_active_feature_count =
-            source.canonical_active_feature_count,
-        .canonical_rooted_active_feature_count =
-            source.canonical_rooted_active_feature_count,
-        .canonical_rootless_active_feature_count =
-            source.canonical_rootless_active_feature_count,
-        .canonical_rootless_active_physical_volume =
-            source.canonical_rootless_active_physical_volume,
-    };
-    if (source.canonical_topology_transition.has_value()) {
-        compact.canonical_topology_transition =
-            compactTwoFluidAcceptedStageAggregationTransition(
-                *source.canonical_topology_transition);
-        FE_THROW_IF(
-            compact.canonical_topology_transition->geometry_identity_after !=
-                compact.geometry_identity,
-            InvalidArgumentException,
-            "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation topology transition does not end at the report geometry identity");
-    }
-    return compact;
-}
+/// The refusal texts of the aggregation evidence of a numerical-evidence
+/// binding.
+constexpr constraints::SmallCutAggregationEvidenceTexts kAggregationEvidenceTexts{
+    .geometry_mismatch =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation geometry identity does not certify the pending interface source state",
+    .transition_invalid =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation topology-transition volumes are invalid",
+    .guards_invalid =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation guards or canonical counts are invalid",
+    .transition_end_mismatch =
+        "FESystem::bindPendingTwoFluidAcceptedStageNumerics: aggregation topology transition does not end at the report geometry identity",
+};
 
 /// The refusal texts of the solve telemetry of a numerical-evidence binding,
 /// which the commit checks again with the same texts.
@@ -1695,11 +1351,12 @@ void TwoFluidStageRecords::bindPendingTwoFluidAcceptedStageNumerics(
                 InvalidArgumentException,
                 "FESystem::bindPendingTwoFluidAcceptedStageNumerics: required velocity/pressure aggregation evidence is incomplete");
 
-            std::array<TwoFluidAcceptedStageAggregationTelemetry, 4>
+            std::array<constraints::SmallCutAggregationEvidence, 4>
                 compact;
             for (std::size_t index = 0u; index < compact.size(); ++index) {
-                compact[index] = compactTwoFluidAcceptedStageAggregation(
-                    *matched[index], pending.state.geometry_revision);
+                compact[index] = constraints::compactSmallCutAggregationEvidence(
+                    *matched[index], pending.state.geometry_revision,
+                    kAggregationEvidenceTexts);
                 FE_THROW_IF(
                     index != 0u &&
                         compact[index].geometry_identity !=

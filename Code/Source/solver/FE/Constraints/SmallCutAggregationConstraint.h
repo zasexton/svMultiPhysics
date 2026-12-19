@@ -148,6 +148,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace svmp {
@@ -155,6 +156,9 @@ namespace FE {
 namespace assembly {
 class CutIntegrationContext;
 } // namespace assembly
+namespace interfaces {
+struct LevelSetGeometryRevision;
+} // namespace interfaces
 namespace constraints {
 
 namespace detail {
@@ -344,6 +348,8 @@ struct SmallCutAggregationCanonicalGeometryIdentity {
     std::uint64_t distributed_ownership_revision{0u};
     std::uint64_t distributed_numbering_revision{0u};
     std::uint64_t canonical_fingerprint{0u};
+
+    bool operator==(const SmallCutAggregationCanonicalGeometryIdentity&) const = default;
 };
 
 /**
@@ -498,6 +504,135 @@ struct SmallCutAggregationRefreshReport {
     std::optional<SmallCutAggregationTopologyTransitionReport>
         canonical_topology_transition{};
 };
+
+/// Clears the rank-local lineage and the feature lists of @p report and of
+/// its topology transition, keeping every communicator-canonical member: what
+/// is left can be retained by an attempt and compared across ranks.
+void stripRankLocalLineage(SmallCutAggregationRefreshReport& report) noexcept;
+
+/**
+ * The communicator-canonical part of a topology transition report: its two
+ * geometry identities and its scalar ledger, without the rank-local lineage
+ * and the per-feature transitions.  Members have the report's names and order.
+ */
+struct SmallCutAggregationTransitionEvidence {
+    SmallCutAggregationCanonicalGeometryIdentity geometry_identity_before{};
+    SmallCutAggregationCanonicalGeometryIdentity geometry_identity_after{};
+    std::uint64_t canonical_feature_class_fingerprint_before{0u};
+    std::uint64_t canonical_feature_class_fingerprint_after{0u};
+    std::uint64_t canonical_slave_set_fingerprint_before{0u};
+    std::uint64_t canonical_slave_set_fingerprint_after{0u};
+    std::size_t canonical_active_feature_count_before{0u};
+    std::size_t canonical_active_feature_count_after{0u};
+    std::size_t canonical_features_entered{0u};
+    std::size_t canonical_features_exited{0u};
+    std::size_t canonical_features_persisted{0u};
+    std::size_t canonical_feature_classification_changes{0u};
+    std::size_t canonical_features_became_rooted{0u};
+    std::size_t canonical_features_became_rootless{0u};
+    std::size_t canonical_aggregate_slaves_before{0u};
+    std::size_t canonical_aggregate_slaves_after{0u};
+    std::size_t canonical_aggregate_slaves_entered{0u};
+    std::size_t canonical_aggregate_slaves_left{0u};
+    Real canonical_rootless_active_physical_volume_before{0.0};
+    Real canonical_rootless_active_physical_volume_after{0.0};
+    Real canonical_rootless_active_physical_volume_delta{0.0};
+    bool canonical_topology_changed{false};
+
+    bool operator==(const SmallCutAggregationTransitionEvidence&) const = default;
+};
+
+/**
+ * The communicator-canonical evidence of one refresh report: its geometry
+ * identity, its two fingerprints, its guard, count and volume ledger and its
+ * transition evidence, under the report's names and in its order.  Equal
+ * evidence on every rank is what an attempt may record, replay and compare.
+ * The report's field, side and marker are not part of it: the caller that
+ * matched the report to its slot already holds them.
+ */
+struct SmallCutAggregationEvidence {
+    SmallCutAggregationCanonicalGeometryIdentity geometry_identity{};
+    std::uint64_t canonical_feature_class_fingerprint{0u};
+    std::uint64_t canonical_slave_set_fingerprint{0u};
+    std::size_t maximum_root_path_length{0u};
+    std::size_t maximum_observed_root_path{0u};
+    std::size_t root_path_guard_rejections{0u};
+    Real maximum_reference_extrapolation_distance{0.0};
+    Real maximum_observed_reference_extrapolation{0.0};
+    std::size_t extrapolation_guard_rejections{0u};
+    Real maximum_absolute_coefficient{0.0};
+    Real maximum_observed_absolute_coefficient{0.0};
+    Real maximum_row_l1_norm{0.0};
+    Real maximum_observed_row_l1_norm{0.0};
+    std::size_t line_guard_rejections{0u};
+    std::size_t canonical_candidate_vertices{0u};
+    std::size_t canonical_rooted_candidate_vertices{0u};
+    std::size_t canonical_rootless_candidate_vertices{0u};
+    std::size_t canonical_owned_aggregate_dofs{0u};
+    std::size_t canonical_owned_pinned_dofs{0u};
+    std::size_t canonical_strong_suppressed_dofs{0u};
+    std::size_t canonical_active_feature_count{0u};
+    std::size_t canonical_rooted_active_feature_count{0u};
+    std::size_t canonical_rootless_active_feature_count{0u};
+    Real canonical_rootless_active_physical_volume{0.0};
+    std::optional<SmallCutAggregationTransitionEvidence>
+        canonical_topology_transition{};
+
+    bool operator==(const SmallCutAggregationEvidence&) const = default;
+};
+
+/// The texts compactSmallCutAggregationEvidence raises: data of its caller.
+struct SmallCutAggregationEvidenceTexts {
+    std::string_view geometry_mismatch{};        ///< the identity does not certify the expected revision
+    std::string_view transition_invalid{};       ///< a transition volume is negative or not finite
+    std::string_view guards_invalid{};           ///< a guard, a count sum or the volume is invalid
+    std::string_view transition_end_mismatch{};  ///< the transition does not end at the report's identity
+};
+
+/**
+ * True when @p identity certifies the level-set source state @p expected: the
+ * identity is available and its communicator fingerprint consensus validated,
+ * its source, domain, marker, isovalue, source revisions and quadrature policy
+ * are those of @p expected, and either it is an authoritative snapshot identity
+ * with the snapshot key and the four distributed mesh revisions of @p expected,
+ * or it is a generated-publication identity whose snapshot key and distributed
+ * mesh revisions are all zero.
+ */
+[[nodiscard]] bool smallCutAggregationIdentityCertifies(
+    const SmallCutAggregationCanonicalGeometryIdentity& identity,
+    const interfaces::LevelSetGeometryRevision& expected) noexcept;
+
+/**
+ * The evidence of @p report, checked against the level-set source state
+ * @p expected.  Throws InvalidArgumentException with
+ * - texts.geometry_mismatch unless the report's identity certifies @p expected;
+ * - texts.guards_invalid if a root path guard rejected a candidate, the
+ *   observed root path exceeds its guard, an observed extrapolation,
+ *   coefficient or row norm is not a finite nonnegative value within
+ *   1024 epsilons of its finite nonnegative guard (Systems/SummationRounding.h
+ *   momentBoundHolds), the rooted and rootless candidate or feature counts do
+ *   not add up to their totals, or the rootless volume is not finite and
+ *   nonnegative;
+ * - texts.transition_invalid if the transition's before or after rootless
+ *   volume is not finite and nonnegative or its delta is not finite;
+ * - texts.transition_end_mismatch if the transition does not end at the
+ *   report's identity;
+ * in that order.
+ */
+[[nodiscard]] SmallCutAggregationEvidence compactSmallCutAggregationEvidence(
+    const SmallCutAggregationRefreshReport& report,
+    const interfaces::LevelSetGeometryRevision& expected,
+    const SmallCutAggregationEvidenceTexts& texts);
+
+/// Appends the canonical words of @p evidence (Core/WordDigest.h entries): the
+/// identity (kind, the two flags, source and domain texts, marker, isovalue
+/// and the nine revision and fingerprint words), the two fingerprints, the
+/// fourteen counts, the seven reals, then the transition as an optional (its
+/// two identities, four fingerprints, twelve counts, three reals and the
+/// changed flag).
+void appendSmallCutAggregationEvidenceTokens(
+    std::vector<std::uint64_t>& tokens,
+    const SmallCutAggregationEvidence& evidence);
 
 /**
  * How a candidate row left the aggregation resolver before the complete

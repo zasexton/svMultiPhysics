@@ -59,12 +59,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -5111,6 +5113,765 @@ TEST(SmallCutAggregationConstraint, ReuseFollowsChangesOfTheIncomingConstraintSe
     EXPECT_NE(refresh().find("decision=reused"), std::string::npos);
     EXPECT_EQ(summarizeAggregationPublication(system).line_words,
               unpinned.line_words);
+#endif
+}
+
+// ============================================================================
+// Canonical evidence of a refresh report
+// ============================================================================
+
+namespace {
+
+constexpr SmallCutAggregationEvidenceTexts kEvidenceTexts{
+    .geometry_mismatch = "identity does not certify the source state",
+    .transition_invalid = "transition volumes are invalid",
+    .guards_invalid = "guards or counts are invalid",
+    .transition_end_mismatch = "transition does not end at the identity",
+};
+
+using IdentityKind = SmallCutAggregationGeometryIdentityKind;
+
+/// A geometry identity whose revision and fingerprint words are base + 1, ...,
+/// base + 9.
+SmallCutAggregationCanonicalGeometryIdentity distinctIdentity(
+    IdentityKind kind, std::uint64_t base)
+{
+    SmallCutAggregationCanonicalGeometryIdentity identity;
+    identity.kind = kind;
+    identity.available = true;
+    identity.communicator_fingerprint_consensus_validated = true;
+    identity.source_id = "s";
+    identity.domain_id = "d";
+    identity.interface_marker = kInterfaceMarker;
+    identity.isovalue = Real{0.375};
+    identity.source_layout_revision = base + 1u;
+    identity.source_value_revision = base + 2u;
+    identity.quadrature_policy_key = base + 3u;
+    identity.snapshot_revision_key = base + 4u;
+    identity.distributed_mesh_geometry_revision = base + 5u;
+    identity.distributed_mesh_topology_revision = base + 6u;
+    identity.distributed_ownership_revision = base + 7u;
+    identity.distributed_numbering_revision = base + 8u;
+    identity.canonical_fingerprint = base + 9u;
+    return identity;
+}
+
+/// The words of distinctIdentity(kind, base), written out: the kind, the two
+/// flags, "s" and "d" by length and byte, the marker, the isovalue's bits and
+/// the nine words.
+std::vector<std::uint64_t> distinctIdentityWords(std::uint64_t kind,
+                                                 std::uint64_t base,
+                                                 std::uint64_t isovalue_bits)
+{
+    return {kind, 1u, 1u, 1u, 0x73u, 1u, 0x64u, 7u, isovalue_bits,
+            base + 1u, base + 2u, base + 3u, base + 4u, base + 5u,
+            base + 6u, base + 7u, base + 8u, base + 9u};
+}
+
+/// The level-set source state an identity certifies.
+interfaces::LevelSetGeometryRevision certifiedRevision(
+    const SmallCutAggregationCanonicalGeometryIdentity& identity)
+{
+    interfaces::LevelSetGeometryRevision revision;
+    revision.source_id = identity.source_id;
+    revision.domain_id = identity.domain_id;
+    revision.interface_marker = identity.interface_marker;
+    revision.isovalue = identity.isovalue;
+    revision.source_layout_revision = identity.source_layout_revision;
+    revision.source_value_revision = identity.source_value_revision;
+    revision.quadrature_policy_key = identity.quadrature_policy_key;
+    revision.snapshot_revision_key = identity.snapshot_revision_key;
+    revision.mesh_geometry_revision =
+        identity.distributed_mesh_geometry_revision;
+    revision.mesh_topology_revision =
+        identity.distributed_mesh_topology_revision;
+    revision.ownership_revision = identity.distributed_ownership_revision;
+    revision.numbering_revision = identity.distributed_numbering_revision;
+    return revision;
+}
+
+/// The authoritative identity a refresh records for the snapshot @p revision.
+SmallCutAggregationCanonicalGeometryIdentity snapshotIdentity(
+    const interfaces::LevelSetGeometryRevision& revision)
+{
+    SmallCutAggregationCanonicalGeometryIdentity identity;
+    identity.kind = IdentityKind::AuthoritativeLevelSetSnapshot;
+    identity.available = true;
+    identity.communicator_fingerprint_consensus_validated = true;
+    identity.source_id = revision.source_id;
+    identity.domain_id = revision.domain_id;
+    identity.interface_marker = revision.interface_marker;
+    identity.isovalue = revision.isovalue;
+    identity.source_layout_revision = revision.source_layout_revision;
+    identity.source_value_revision = revision.source_value_revision;
+    identity.quadrature_policy_key = revision.quadrature_policy_key;
+    identity.snapshot_revision_key = revision.snapshot_revision_key;
+    identity.distributed_mesh_geometry_revision =
+        revision.mesh_geometry_revision;
+    identity.distributed_mesh_topology_revision =
+        revision.mesh_topology_revision;
+    identity.distributed_ownership_revision = revision.ownership_revision;
+    identity.distributed_numbering_revision = revision.numbering_revision;
+    identity.canonical_fingerprint = 1u;
+    return identity;
+}
+
+/// Rank-local lineage with every member set: flags true, numbers base + k.
+SmallCutAggregationLocalPublicationLineage distinctLineage(std::uint64_t base)
+{
+    SmallCutAggregationLocalPublicationLineage lineage;
+    lineage.successful_publication_ordinal = base + 1u;
+    lineage.cut_context_content_revision = base + 2u;
+    lineage.has_snapshot_local_mesh_revision = true;
+    lineage.snapshot_local_mesh_geometry_revision = base + 3u;
+    lineage.snapshot_local_mesh_topology_revision = base + 4u;
+    lineage.snapshot_local_ownership_revision = base + 5u;
+    lineage.snapshot_local_numbering_revision = base + 6u;
+    lineage.has_generated_publication_request = true;
+    lineage.generated_request_mesh_geometry_revision = base + 7u;
+    lineage.generated_request_mesh_topology_revision = base + 8u;
+    lineage.generated_request_ownership_revision = base + 9u;
+    lineage.mesh_revision_tracking_available = true;
+    lineage.mesh_geometry_revision = base + 10u;
+    lineage.mesh_topology_revision = base + 11u;
+    lineage.mesh_ownership_revision = base + 12u;
+    lineage.mesh_numbering_revision = base + 13u;
+    lineage.mesh_field_layout_revision = base + 14u;
+    lineage.mesh_label_revision = base + 15u;
+    lineage.mesh_active_configuration_epoch = base + 16u;
+    lineage.fe_space_revision = base + 17u;
+    lineage.fe_dof_layout_revision = base + 18u;
+    lineage.fe_constraint_layout_revision = base + 19u;
+    lineage.fe_block_layout_revision = base + 20u;
+    lineage.affine_constraint_build_revision = base + 21u;
+    return lineage;
+}
+
+/// Every member of @p lineage, flags as 1 or 0, in declaration order.
+std::vector<std::uint64_t> lineageWords(
+    const SmallCutAggregationLocalPublicationLineage& lineage)
+{
+    return {lineage.successful_publication_ordinal,
+            lineage.cut_context_content_revision,
+            lineage.has_snapshot_local_mesh_revision ? 1u : 0u,
+            lineage.snapshot_local_mesh_geometry_revision,
+            lineage.snapshot_local_mesh_topology_revision,
+            lineage.snapshot_local_ownership_revision,
+            lineage.snapshot_local_numbering_revision,
+            lineage.has_generated_publication_request ? 1u : 0u,
+            lineage.generated_request_mesh_geometry_revision,
+            lineage.generated_request_mesh_topology_revision,
+            lineage.generated_request_ownership_revision,
+            lineage.mesh_revision_tracking_available ? 1u : 0u,
+            lineage.mesh_geometry_revision,
+            lineage.mesh_topology_revision,
+            lineage.mesh_ownership_revision,
+            lineage.mesh_numbering_revision,
+            lineage.mesh_field_layout_revision,
+            lineage.mesh_label_revision,
+            lineage.mesh_active_configuration_epoch,
+            lineage.fe_space_revision,
+            lineage.fe_dof_layout_revision,
+            lineage.fe_constraint_layout_revision,
+            lineage.fe_block_layout_revision,
+            lineage.affine_constraint_build_revision};
+}
+
+/// A refresh report that compaction accepts, with every member a value of its
+/// own except the root path rejections (which must be zero), a transition
+/// that ends at its identity, rank-local lineage and feature lists.
+SmallCutAggregationRefreshReport distinctRefreshReport()
+{
+    SmallCutAggregationRefreshReport report;
+    report.field = 3;
+    report.active_side = geometry::CutIntegrationSide::Positive;
+    report.interface_marker = kInterfaceMarker;
+    report.geometry_identity =
+        distinctIdentity(IdentityKind::AuthoritativeLevelSetSnapshot, 100u);
+    report.local_lineage = distinctLineage(1000u);
+    report.canonical_feature_class_fingerprint = 201u;
+    report.canonical_slave_set_fingerprint = 202u;
+    report.maximum_root_path_length = 9u;
+    report.maximum_observed_root_path = 4u;
+    report.maximum_reference_extrapolation_distance = Real{4.0};
+    report.maximum_observed_reference_extrapolation = Real{1.25};
+    report.extrapolation_guard_rejections = 6u;
+    report.maximum_absolute_coefficient = Real{16.0};
+    report.maximum_observed_absolute_coefficient = Real{2.5};
+    report.maximum_row_l1_norm = Real{32.0};
+    report.maximum_observed_row_l1_norm = Real{3.75};
+    report.line_guard_rejections = 7u;
+    report.canonical_candidate_vertices = 23u;
+    report.canonical_rooted_candidate_vertices = 11u;
+    report.canonical_rootless_candidate_vertices = 12u;
+    report.canonical_owned_aggregate_dofs = 14u;
+    report.canonical_owned_pinned_dofs = 15u;
+    report.canonical_strong_suppressed_dofs = 16u;
+    report.canonical_active_feature_count = 13u;
+    report.canonical_rooted_active_feature_count = 5u;
+    report.canonical_rootless_active_feature_count = 8u;
+    report.canonical_rootless_active_physical_volume = Real{0.0625};
+    report.canonical_active_features.push_back(
+        {.stable_feature_id = 17, .canonical_cell_count = 3u});
+
+    SmallCutAggregationTopologyTransitionReport transition;
+    transition.geometry_identity_before =
+        distinctIdentity(IdentityKind::AuthoritativeLevelSetSnapshot, 300u);
+    transition.geometry_identity_after = report.geometry_identity;
+    transition.local_lineage_before = distinctLineage(2000u);
+    transition.local_lineage_after = distinctLineage(3000u);
+    transition.canonical_feature_class_fingerprint_before = 401u;
+    transition.canonical_feature_class_fingerprint_after = 402u;
+    transition.canonical_slave_set_fingerprint_before = 403u;
+    transition.canonical_slave_set_fingerprint_after = 404u;
+    transition.canonical_active_feature_count_before = 411u;
+    transition.canonical_active_feature_count_after = 412u;
+    transition.canonical_features_entered = 413u;
+    transition.canonical_features_exited = 414u;
+    transition.canonical_features_persisted = 415u;
+    transition.canonical_feature_classification_changes = 416u;
+    transition.canonical_features_became_rooted = 417u;
+    transition.canonical_features_became_rootless = 418u;
+    transition.canonical_aggregate_slaves_before = 419u;
+    transition.canonical_aggregate_slaves_after = 420u;
+    transition.canonical_aggregate_slaves_entered = 421u;
+    transition.canonical_aggregate_slaves_left = 422u;
+    transition.canonical_rootless_active_physical_volume_before = Real{0.5};
+    transition.canonical_rootless_active_physical_volume_after = Real{0.0625};
+    transition.canonical_rootless_active_physical_volume_delta = Real{-0.4375};
+    transition.canonical_topology_changed = true;
+    transition.canonical_feature_transitions.push_back(
+        {.stable_feature_id = 17, .present_before = true});
+    report.canonical_topology_transition = std::move(transition);
+    return report;
+}
+
+/// The evidence of distinctRefreshReport(), written out.
+SmallCutAggregationEvidence distinctEvidence()
+{
+    return SmallCutAggregationEvidence{
+        .geometry_identity =
+            distinctIdentity(IdentityKind::AuthoritativeLevelSetSnapshot, 100u),
+        .canonical_feature_class_fingerprint = 201u,
+        .canonical_slave_set_fingerprint = 202u,
+        .maximum_root_path_length = 9u,
+        .maximum_observed_root_path = 4u,
+        .root_path_guard_rejections = 0u,
+        .maximum_reference_extrapolation_distance = Real{4.0},
+        .maximum_observed_reference_extrapolation = Real{1.25},
+        .extrapolation_guard_rejections = 6u,
+        .maximum_absolute_coefficient = Real{16.0},
+        .maximum_observed_absolute_coefficient = Real{2.5},
+        .maximum_row_l1_norm = Real{32.0},
+        .maximum_observed_row_l1_norm = Real{3.75},
+        .line_guard_rejections = 7u,
+        .canonical_candidate_vertices = 23u,
+        .canonical_rooted_candidate_vertices = 11u,
+        .canonical_rootless_candidate_vertices = 12u,
+        .canonical_owned_aggregate_dofs = 14u,
+        .canonical_owned_pinned_dofs = 15u,
+        .canonical_strong_suppressed_dofs = 16u,
+        .canonical_active_feature_count = 13u,
+        .canonical_rooted_active_feature_count = 5u,
+        .canonical_rootless_active_feature_count = 8u,
+        .canonical_rootless_active_physical_volume = Real{0.0625},
+        .canonical_topology_transition =
+            SmallCutAggregationTransitionEvidence{
+                .geometry_identity_before = distinctIdentity(
+                    IdentityKind::AuthoritativeLevelSetSnapshot, 300u),
+                .geometry_identity_after = distinctIdentity(
+                    IdentityKind::AuthoritativeLevelSetSnapshot, 100u),
+                .canonical_feature_class_fingerprint_before = 401u,
+                .canonical_feature_class_fingerprint_after = 402u,
+                .canonical_slave_set_fingerprint_before = 403u,
+                .canonical_slave_set_fingerprint_after = 404u,
+                .canonical_active_feature_count_before = 411u,
+                .canonical_active_feature_count_after = 412u,
+                .canonical_features_entered = 413u,
+                .canonical_features_exited = 414u,
+                .canonical_features_persisted = 415u,
+                .canonical_feature_classification_changes = 416u,
+                .canonical_features_became_rooted = 417u,
+                .canonical_features_became_rootless = 418u,
+                .canonical_aggregate_slaves_before = 419u,
+                .canonical_aggregate_slaves_after = 420u,
+                .canonical_aggregate_slaves_entered = 421u,
+                .canonical_aggregate_slaves_left = 422u,
+                .canonical_rootless_active_physical_volume_before = Real{0.5},
+                .canonical_rootless_active_physical_volume_after = Real{0.0625},
+                .canonical_rootless_active_physical_volume_delta = Real{-0.4375},
+                .canonical_topology_changed = true,
+            },
+    };
+}
+
+/// The message of the InvalidArgumentException compaction raises, or
+/// "accepted".
+std::string compactionOutcome(const SmallCutAggregationRefreshReport& report,
+                              const interfaces::LevelSetGeometryRevision& expected)
+{
+    try {
+        (void)compactSmallCutAggregationEvidence(report, expected, kEvidenceTexts);
+    } catch (const InvalidArgumentException& error) {
+        return error.message();
+    }
+    return "accepted";
+}
+
+} // namespace
+
+TEST(SmallCutAggregationEvidence, CompactionCopiesEveryMemberOfTheReport)
+{
+    const auto report = distinctRefreshReport();
+    const auto evidence = compactSmallCutAggregationEvidence(
+        report, certifiedRevision(report.geometry_identity), kEvidenceTexts);
+    EXPECT_EQ(evidence, distinctEvidence());
+    EXPECT_EQ(evidence.geometry_identity, report.geometry_identity);
+    ASSERT_TRUE(evidence.canonical_topology_transition.has_value());
+    EXPECT_EQ(evidence.canonical_topology_transition->geometry_identity_before,
+              report.canonical_topology_transition->geometry_identity_before);
+
+    // The comparison sees every member: one changed member makes evidence differ.
+    auto changed = distinctEvidence();
+    changed.canonical_topology_transition->canonical_aggregate_slaves_left = 0u;
+    EXPECT_NE(evidence, changed);
+    changed = distinctEvidence();
+    changed.geometry_identity.canonical_fingerprint = 0u;
+    EXPECT_NE(evidence, changed);
+
+    // A first refresh has no transition, and neither has its evidence.
+    auto first = report;
+    first.canonical_topology_transition.reset();
+    auto expected = distinctEvidence();
+    expected.canonical_topology_transition.reset();
+    EXPECT_EQ(compactSmallCutAggregationEvidence(
+                  first, certifiedRevision(first.geometry_identity), kEvidenceTexts),
+              expected);
+}
+
+TEST(SmallCutAggregationEvidence, StripClearsOnlyTheRankLocalLineageAndTheFeatureLists)
+{
+    const auto report = distinctRefreshReport();
+    const auto source_lineage = lineageWords(report.local_lineage);
+    EXPECT_EQ(std::count(source_lineage.begin(), source_lineage.end(), 0u), 0);
+    auto stripped = report;
+    stripRankLocalLineage(stripped);
+
+    const std::vector<std::uint64_t> cleared(24u, 0u);
+    EXPECT_EQ(lineageWords(stripped.local_lineage), cleared);
+    EXPECT_TRUE(stripped.canonical_active_features.empty());
+    ASSERT_TRUE(stripped.canonical_topology_transition.has_value());
+    const auto& transition = *stripped.canonical_topology_transition;
+    EXPECT_EQ(lineageWords(transition.local_lineage_before), cleared);
+    EXPECT_EQ(lineageWords(transition.local_lineage_after), cleared);
+    EXPECT_TRUE(transition.canonical_feature_transitions.empty());
+
+    // Every communicator-canonical member is kept.
+    EXPECT_EQ(stripped.field, report.field);
+    EXPECT_EQ(stripped.active_side, report.active_side);
+    EXPECT_EQ(stripped.interface_marker, report.interface_marker);
+    const auto revision = certifiedRevision(report.geometry_identity);
+    EXPECT_EQ(compactSmallCutAggregationEvidence(stripped, revision, kEvidenceTexts),
+              compactSmallCutAggregationEvidence(report, revision, kEvidenceTexts));
+
+    // Stripping adds no transition.
+    auto first = report;
+    first.canonical_topology_transition.reset();
+    stripRankLocalLineage(first);
+    EXPECT_FALSE(first.canonical_topology_transition.has_value());
+    EXPECT_EQ(lineageWords(first.local_lineage), cleared);
+}
+
+TEST(SmallCutAggregationEvidence, IdentityCertifiesASnapshotOrAGeneratedPublication)
+{
+    using Identity = SmallCutAggregationCanonicalGeometryIdentity;
+    using Edit = std::function<void(Identity&)>;
+    const std::vector<std::pair<const char*, Edit>> common_edits{
+        {"unavailable", [](Identity& i) { i.available = false; }},
+        {"no fingerprint consensus",
+         [](Identity& i) { i.communicator_fingerprint_consensus_validated = false; }},
+        {"source", [](Identity& i) { i.source_id += "x"; }},
+        {"domain", [](Identity& i) { i.domain_id += "x"; }},
+        {"marker", [](Identity& i) { ++i.interface_marker; }},
+        {"isovalue",
+         [](Identity& i) {
+             i.isovalue = std::nextafter(i.isovalue, std::numeric_limits<Real>::infinity());
+         }},
+        {"source layout", [](Identity& i) { ++i.source_layout_revision; }},
+        {"source value", [](Identity& i) { ++i.source_value_revision; }},
+        {"quadrature policy", [](Identity& i) { ++i.quadrature_policy_key; }},
+        {"unavailable kind", [](Identity& i) { i.kind = IdentityKind::Unavailable; }},
+    };
+    // An authoritative identity carries the snapshot key and the distributed
+    // revisions of the source state; a generated one carries none of them.
+    const std::vector<std::pair<const char*, Edit>> distributed_edits{
+        {"snapshot key", [](Identity& i) { ++i.snapshot_revision_key; }},
+        {"mesh geometry", [](Identity& i) { ++i.distributed_mesh_geometry_revision; }},
+        {"mesh topology", [](Identity& i) { ++i.distributed_mesh_topology_revision; }},
+        {"ownership", [](Identity& i) { ++i.distributed_ownership_revision; }},
+        {"numbering", [](Identity& i) { ++i.distributed_numbering_revision; }},
+    };
+
+    const auto authoritative =
+        distinctIdentity(IdentityKind::AuthoritativeLevelSetSnapshot, 100u);
+    const auto revision = certifiedRevision(authoritative);
+    EXPECT_TRUE(smallCutAggregationIdentityCertifies(authoritative, revision));
+    auto generated = authoritative;
+    generated.kind = IdentityKind::GeneratedPublicationSource;
+    generated.snapshot_revision_key = 0u;
+    generated.distributed_mesh_geometry_revision = 0u;
+    generated.distributed_mesh_topology_revision = 0u;
+    generated.distributed_ownership_revision = 0u;
+    generated.distributed_numbering_revision = 0u;
+    EXPECT_TRUE(smallCutAggregationIdentityCertifies(generated, revision));
+
+    // The audit fingerprint is not part of the certificate.
+    auto fingerprint = authoritative;
+    fingerprint.canonical_fingerprint = 0u;
+    EXPECT_TRUE(smallCutAggregationIdentityCertifies(fingerprint, revision));
+
+    for (const auto& edits : {common_edits, distributed_edits}) {
+        for (const auto& [name, edit] : edits) {
+            for (auto identity : {authoritative, generated}) {
+                edit(identity);
+                EXPECT_FALSE(smallCutAggregationIdentityCertifies(identity, revision))
+                    << name << " (kind " << static_cast<int>(identity.kind) << ")";
+            }
+        }
+    }
+    // A generated identity that carries the snapshot's revisions is neither kind.
+    auto mixed = authoritative;
+    mixed.kind = IdentityKind::GeneratedPublicationSource;
+    EXPECT_FALSE(smallCutAggregationIdentityCertifies(mixed, revision));
+}
+
+TEST(SmallCutAggregationEvidence, CompactionRefusesEachGuardBeyondItsEdge)
+{
+    using Report = SmallCutAggregationRefreshReport;
+    const auto valid = distinctRefreshReport();
+    const auto revision = certifiedRevision(valid.geometry_identity);
+    ASSERT_EQ(compactionOutcome(valid, revision), "accepted");
+    const std::string guards(kEvidenceTexts.guards_invalid);
+    const std::string transition(kEvidenceTexts.transition_invalid);
+    const std::string end(kEvidenceTexts.transition_end_mismatch);
+    const std::string geometry(kEvidenceTexts.geometry_mismatch);
+    constexpr Real eps = std::numeric_limits<Real>::epsilon();
+    constexpr Real inf = std::numeric_limits<Real>::infinity();
+    constexpr Real nan = std::numeric_limits<Real>::quiet_NaN();
+    constexpr Real tiny = std::numeric_limits<Real>::denorm_min();
+
+    // An observed value may exceed its guard by 1024 epsilons of the larger of
+    // one and the two values: 1 + 1024 eps on a guard of 1, 1024 eps on a guard
+    // of 0. One ulp more is refused.
+    const Real edge_one = Real{1} + Real{1024} * eps;
+    const Real edge_zero = Real{1024} * eps;
+    ASSERT_EQ(std::bit_cast<std::uint64_t>(edge_one), 0x3ff0000000000400ull);
+    ASSERT_EQ(std::bit_cast<std::uint64_t>(edge_zero), 0x3d50000000000000ull);
+    struct GuardCase {
+        Real observed;
+        Real maximum;
+        bool accepted;
+    };
+    const GuardCase guard_cases[] = {
+        {edge_one, Real{1}, true},
+        {std::nextafter(edge_one, inf), Real{1}, false},
+        {edge_zero, Real{0}, true},
+        {std::nextafter(edge_zero, inf), Real{0}, false},
+        {Real{2}, Real{3}, true},
+        {-Real{0}, Real{0}, true},
+        {Real{0}, -Real{0}, true},
+        {-tiny, Real{1}, false},
+        {Real{0}, -tiny, false},
+        {nan, Real{1}, false},
+        {Real{0}, nan, false},
+        {Real{0}, inf, false},
+        {inf, inf, false},
+    };
+    const std::array<std::pair<Real Report::*, Real Report::*>, 3> guard_members{{
+        {&Report::maximum_observed_reference_extrapolation,
+         &Report::maximum_reference_extrapolation_distance},
+        {&Report::maximum_observed_absolute_coefficient,
+         &Report::maximum_absolute_coefficient},
+        {&Report::maximum_observed_row_l1_norm, &Report::maximum_row_l1_norm},
+    }};
+    for (const auto& [observed, maximum] : guard_members) {
+        for (const auto& c : guard_cases) {
+            auto report = valid;
+            report.*observed = c.observed;
+            report.*maximum = c.maximum;
+            EXPECT_EQ(compactionOutcome(report, revision), c.accepted ? "accepted" : guards)
+                << c.observed << " against " << c.maximum;
+        }
+    }
+
+    const std::vector<std::tuple<const char*, std::function<void(Report&)>, std::string>> edits{
+        {"observed root path at its guard",
+         [](Report& r) { r.maximum_observed_root_path = r.maximum_root_path_length; }, "accepted"},
+        {"observed root path beyond its guard",
+         [](Report& r) { r.maximum_observed_root_path = r.maximum_root_path_length + 1u; }, guards},
+        {"a root path rejection", [](Report& r) { r.root_path_guard_rejections = 1u; }, guards},
+        {"candidates do not add up", [](Report& r) { ++r.canonical_rootless_candidate_vertices; }, guards},
+        {"features do not add up", [](Report& r) { ++r.canonical_rooted_active_feature_count; }, guards},
+        {"rootless volume -0",
+         [](Report& r) { r.canonical_rootless_active_physical_volume = -Real{0}; }, "accepted"},
+        {"rootless volume negative",
+         [=](Report& r) { r.canonical_rootless_active_physical_volume = -tiny; }, guards},
+        {"rootless volume NaN",
+         [=](Report& r) { r.canonical_rootless_active_physical_volume = nan; }, guards},
+        {"rootless volume infinite",
+         [=](Report& r) { r.canonical_rootless_active_physical_volume = inf; }, guards},
+        {"transition before negative",
+         [=](Report& r) {
+             r.canonical_topology_transition->canonical_rootless_active_physical_volume_before = -tiny;
+         },
+         transition},
+        {"transition after NaN",
+         [=](Report& r) {
+             r.canonical_topology_transition->canonical_rootless_active_physical_volume_after = nan;
+         },
+         transition},
+        {"transition delta infinite",
+         [=](Report& r) {
+             r.canonical_topology_transition->canonical_rootless_active_physical_volume_delta = -inf;
+         },
+         transition},
+        {"transition delta negative",
+         [](Report& r) {
+             r.canonical_topology_transition->canonical_rootless_active_physical_volume_delta = Real{-7};
+         },
+         "accepted"},
+        {"transition before -0",
+         [](Report& r) {
+             r.canonical_topology_transition->canonical_rootless_active_physical_volume_before = -Real{0};
+         },
+         "accepted"},
+        {"transition starts elsewhere",
+         [](Report& r) { r.canonical_topology_transition->geometry_identity_before.source_id = "x"; },
+         "accepted"},
+        {"transition ends at another source value",
+         [](Report& r) { ++r.canonical_topology_transition->geometry_identity_after.source_value_revision; },
+         end},
+        {"transition ends at another fingerprint",
+         [](Report& r) { ++r.canonical_topology_transition->geometry_identity_after.canonical_fingerprint; },
+         end},
+        // The checks run in order: identity, guards, transition volumes, end.
+        {"identity before guards",
+         [](Report& r) {
+             r.geometry_identity.available = false;
+             r.root_path_guard_rejections = 1u;
+         },
+         geometry},
+        {"guards before transition volumes",
+         [=](Report& r) {
+             r.root_path_guard_rejections = 1u;
+             r.canonical_topology_transition->canonical_rootless_active_physical_volume_after = nan;
+         },
+         guards},
+        {"transition volumes before the end",
+         [=](Report& r) {
+             r.canonical_topology_transition->canonical_rootless_active_physical_volume_after = nan;
+             ++r.canonical_topology_transition->geometry_identity_after.source_value_revision;
+         },
+         transition},
+    };
+    for (const auto& [name, edit, expected] : edits) {
+        auto report = valid;
+        edit(report);
+        EXPECT_EQ(compactionOutcome(report, revision), expected) << name;
+    }
+
+    // A source state the identity does not certify.
+    auto stale = revision;
+    ++stale.source_value_revision;
+    EXPECT_EQ(compactionOutcome(valid, stale), geometry);
+}
+
+TEST(SmallCutAggregationEvidence, TokensKeepTheirWords)
+{
+    constexpr std::uint64_t authoritative = 2u;
+    constexpr std::uint64_t isovalue = 0x3fd8000000000000ull;  // 0.375
+    std::vector<std::uint64_t> words{0xabcdu};
+    appendSmallCutAggregationEvidenceTokens(words, distinctEvidence());
+
+    std::vector<std::uint64_t> expected{0xabcdu};
+    const auto append = [&expected](const std::vector<std::uint64_t>& more) {
+        expected.insert(expected.end(), more.begin(), more.end());
+    };
+    append(distinctIdentityWords(authoritative, 100u, isovalue));
+    append({201u, 202u,
+            // the fourteen counts
+            9u, 4u, 0u, 6u, 7u, 23u, 11u, 12u, 14u, 15u, 16u, 13u, 5u, 8u,
+            // the seven reals: 4, 1.25, 16, 2.5, 32, 3.75, 0.0625
+            0x4010000000000000ull, 0x3ff4000000000000ull, 0x4030000000000000ull,
+            0x4004000000000000ull, 0x4040000000000000ull, 0x400e000000000000ull,
+            0x3fb0000000000000ull,
+            // the transition is present
+            1u});
+    append(distinctIdentityWords(authoritative, 300u, isovalue));
+    append(distinctIdentityWords(authoritative, 100u, isovalue));
+    append({401u, 402u, 403u, 404u,
+            411u, 412u, 413u, 414u, 415u, 416u, 417u, 418u, 419u, 420u, 421u, 422u,
+            // 0.5, 0.0625, -0.4375
+            0x3fe0000000000000ull, 0x3fb0000000000000ull, 0xbfdc000000000000ull,
+            1u});
+    EXPECT_EQ(words, expected);
+    EXPECT_EQ(words.size(), 99u);
+
+    // A real by its bits, -0 kept; an absent transition is the single word 0.
+    auto evidence = distinctEvidence();
+    evidence.canonical_topology_transition.reset();
+    evidence.geometry_identity.isovalue = -Real{0};
+    evidence.geometry_identity.kind = IdentityKind::GeneratedPublicationSource;
+    words.clear();
+    appendSmallCutAggregationEvidenceTokens(words, evidence);
+    expected = distinctIdentityWords(1u, 100u, 0x8000000000000000ull);
+    append({201u, 202u, 9u, 4u, 0u, 6u, 7u, 23u, 11u, 12u, 14u, 15u, 16u, 13u, 5u, 8u,
+            0x4010000000000000ull, 0x3ff4000000000000ull, 0x4030000000000000ull,
+            0x4004000000000000ull, 0x4040000000000000ull, 0x400e000000000000ull,
+            0x3fb0000000000000ull, 0u});
+    EXPECT_EQ(words, expected);
+    EXPECT_EQ(words.size(), 42u);
+}
+
+TEST(SmallCutAggregationEvidence, SnapshotRefreshesOnSimplexAndQuadColumnsCertifyTheirSnapshot)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    // The active columns of CertifiedCutRootsCarryAnActiveColumnWithoutFullCellsOnEveryElementType.
+    struct Case {
+        ElementType type;
+        std::shared_ptr<Mesh> mesh;
+        Real delta;
+    };
+    constexpr int rows = 6;
+    const std::array<Case, 2> cases{{
+        {ElementType::Triangle3, buildTriangleColumn(rows), Real{3} / Real{7}},
+        {ElementType::Quad4, buildQuadColumn(rows), Real{0.05}},
+    }};
+    constexpr auto side = geometry::CutIntegrationSide::Negative;
+    for (const auto& c : cases) {
+        SCOPED_TRACE("element type " + std::to_string(static_cast<int>(c.type)));
+        systems::FESystem system(c.mesh);
+        const auto space = std::make_shared<spaces::H1Space>(c.type, 1);
+        const auto trace = system.addField({.name = "trace", .space = space});
+        const auto phi = system.addField({.name = "phi", .space = space});
+        system.addOperator("trace");
+        SmallCutAggregationGuardOptions guards;
+        guards.maximum_root_path_length = 2;
+        system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+            trace, side, kInterfaceMarker, std::vector<int>{}, std::vector<GlobalIndex>{}, guards));
+        system.setup();
+        level_set::LevelSetGeneratedInterfaceLifecycle lifecycle;
+        publishLinearCornerBand(system, phi, activeColumnValues(system.meshAccess(), c.delta, rows),
+                                lifecycle, side, kInterfaceMarker);
+        ASSERT_NO_THROW(system.rebuildConstraintState());
+        const auto reports = system.completedSmallCutAggregationRefreshReports();
+        ASSERT_EQ(reports.size(), 1u);
+        const auto snapshot =
+            system.cutIntegrationContext()->levelSetGeometrySnapshotForMarker(kInterfaceMarker);
+        ASSERT_NE(snapshot, nullptr);
+        const auto& report = reports.front();
+        const auto& revision = snapshot->revision();
+        ASSERT_NE(revision.snapshot_revision_key, 0u);
+
+        // The refresh records the snapshot's source state in its identity.
+        auto recorded = snapshotIdentity(revision);
+        recorded.canonical_fingerprint = report.geometry_identity.canonical_fingerprint;
+        EXPECT_EQ(report.geometry_identity, recorded);
+        EXPECT_TRUE(smallCutAggregationIdentityCertifies(report.geometry_identity, revision));
+        const auto evidence = compactSmallCutAggregationEvidence(report, revision, kEvidenceTexts);
+        EXPECT_EQ(evidence.geometry_identity, report.geometry_identity);
+        EXPECT_EQ(evidence.canonical_slave_set_fingerprint, report.canonical_slave_set_fingerprint);
+        EXPECT_EQ(evidence.canonical_candidate_vertices, report.canonical_candidate_vertices);
+        EXPECT_GT(evidence.canonical_rooted_candidate_vertices, 0u);
+        EXPECT_FALSE(evidence.canonical_topology_transition.has_value());
+
+        // Stripping the rank-local lineage and the feature lists leaves the evidence.
+        EXPECT_FALSE(report.canonical_active_features.empty());
+        EXPECT_NE(report.local_lineage.successful_publication_ordinal, 0u);
+        auto stripped = report;
+        stripRankLocalLineage(stripped);
+        EXPECT_TRUE(stripped.canonical_active_features.empty());
+        EXPECT_EQ(stripped.local_lineage.successful_publication_ordinal, 0u);
+        EXPECT_EQ(compactSmallCutAggregationEvidence(stripped, revision, kEvidenceTexts), evidence);
+
+        // Another source state of the same snapshot does not certify the refresh.
+        for (const auto& [name, edit] :
+             std::vector<std::pair<const char*,
+                                   std::function<void(interfaces::LevelSetGeometryRevision&)>>>{
+                 {"source value", [](auto& r) { ++r.source_value_revision; }},
+                 {"snapshot key", [](auto& r) { ++r.snapshot_revision_key; }},
+                 {"mesh topology", [](auto& r) { ++r.mesh_topology_revision; }},
+                 {"numbering", [](auto& r) { ++r.numbering_revision; }},
+             }) {
+            auto stale = revision;
+            edit(stale);
+            EXPECT_EQ(compactionOutcome(report, stale), kEvidenceTexts.geometry_mismatch) << name;
+        }
+    }
+#endif
+}
+
+TEST(SmallCutAggregationEvidence, GeneratedRefreshOfAQuadStripCompactsWithItsTransition)
+{
+    SVMP_AGG_TEST_BODY
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Quad4, /*order=*/1);
+    systems::FESystem system(buildQuadStrip(2));
+    const auto field = system.addField(
+        systems::FieldSpec{.name = "p", .space = space, .components = 1});
+    system.addOperator("op");
+    system.addSystemConstraint(std::make_unique<SmallCutAggregationConstraint>(
+        field, geometry::CutIntegrationSide::Negative, kInterfaceMarker));
+    ASSERT_NO_THROW(system.setup());
+    const auto refresh = [&](Real cut_fraction_first, Real cut_fraction_second,
+                             std::uint64_t source_value_revision) {
+        system.setCutIntegrationContext(makePublishedCutContext(
+            {
+                {.cell = 0, .volume_fraction = cut_fraction_first,
+                 .full_cell_equivalent = cut_fraction_first == Real{1}},
+                {.cell = 1, .volume_fraction = cut_fraction_second,
+                 .full_cell_equivalent = cut_fraction_second == Real{1}},
+            },
+            source_value_revision));
+        EXPECT_NO_THROW(system.rebuildConstraintState());
+        const auto reports = system.completedSmallCutAggregationRefreshReports();
+        if (reports.size() != 1u) {
+            ADD_FAILURE() << reports.size() << " refresh reports";
+            return SmallCutAggregationRefreshReport{};
+        }
+        return reports.front();
+    };
+
+    const auto first = refresh(Real{0.3}, Real{1}, 101u);
+    EXPECT_EQ(first.geometry_identity.kind, IdentityKind::GeneratedPublicationSource);
+    const auto first_revision = certifiedRevision(first.geometry_identity);
+    EXPECT_EQ(first_revision.snapshot_revision_key, 0u);
+    const auto evidence =
+        compactSmallCutAggregationEvidence(first, first_revision, kEvidenceTexts);
+    EXPECT_EQ(evidence.geometry_identity, first.geometry_identity);
+    EXPECT_EQ(evidence.canonical_candidate_vertices, first.canonical_candidate_vertices);
+    EXPECT_FALSE(evidence.canonical_topology_transition.has_value());
+
+    const auto next = refresh(Real{1}, Real{0.4}, 102u);
+    ASSERT_TRUE(next.canonical_topology_transition.has_value());
+    EXPECT_FALSE(next.canonical_topology_transition->canonical_feature_transitions.empty());
+    const auto next_revision = certifiedRevision(next.geometry_identity);
+    EXPECT_EQ(next_revision.source_value_revision, 102u);
+    const auto next_evidence =
+        compactSmallCutAggregationEvidence(next, next_revision, kEvidenceTexts);
+    auto stripped = next;
+    stripRankLocalLineage(stripped);
+    EXPECT_TRUE(stripped.canonical_topology_transition->canonical_feature_transitions.empty());
+    EXPECT_EQ(compactSmallCutAggregationEvidence(stripped, next_revision, kEvidenceTexts),
+              next_evidence);
+    ASSERT_TRUE(next_evidence.canonical_topology_transition.has_value());
+    const auto& transition = *next_evidence.canonical_topology_transition;
+    EXPECT_EQ(transition.geometry_identity_before, evidence.geometry_identity);
+    EXPECT_EQ(transition.geometry_identity_after, next_evidence.geometry_identity);
+    EXPECT_TRUE(transition.canonical_topology_changed);
+    EXPECT_EQ(transition.canonical_feature_classification_changes, 1u);
+    EXPECT_EQ(compactionOutcome(next, first_revision), kEvidenceTexts.geometry_mismatch);
 #endif
 }
 

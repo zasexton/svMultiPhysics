@@ -7,6 +7,7 @@
 
 #include "Constraints/SmallCutAggregationConstraint.h"
 
+#include "Analysis/AnalysisNumericGuards.h"
 #include "Assembly/Assembler.h"
 #include "Assembly/CutIntegrationContext.h"
 #include "Basis/LagrangeBasis.h"
@@ -18,6 +19,7 @@
 #include "Core/HaloDiagnostics.h"
 #include "Core/Logger.h"
 #include "Core/LogRecord.h"
+#include "Core/WordDigest.h"
 #include "Dofs/EntityDofMap.h"
 #include "Elements/ReferenceElement.h"
 #include "Geometry/FrameGeometry.h"
@@ -12356,6 +12358,311 @@ bool smallCutAggregationProlongationReportsBitwiseEqual(
         }
     }
     return true;
+}
+
+void stripRankLocalLineage(SmallCutAggregationRefreshReport& report) noexcept
+{
+    report.local_lineage = {};
+    report.canonical_active_features = {};
+    if (report.canonical_topology_transition.has_value()) {
+        report.canonical_topology_transition->local_lineage_before = {};
+        report.canonical_topology_transition->local_lineage_after = {};
+        report.canonical_topology_transition->canonical_feature_transitions = {};
+    }
+}
+
+bool smallCutAggregationIdentityCertifies(
+    const SmallCutAggregationCanonicalGeometryIdentity& identity,
+    const interfaces::LevelSetGeometryRevision& expected) noexcept
+{
+    const bool common_identity_matches =
+        identity.available &&
+        identity.communicator_fingerprint_consensus_validated &&
+        identity.source_id == expected.source_id &&
+        identity.domain_id == expected.domain_id &&
+        identity.interface_marker == expected.interface_marker &&
+        identity.isovalue == expected.isovalue &&
+        identity.source_layout_revision == expected.source_layout_revision &&
+        identity.source_value_revision == expected.source_value_revision &&
+        identity.quadrature_policy_key == expected.quadrature_policy_key;
+    const bool authoritative =
+        identity.kind ==
+            SmallCutAggregationGeometryIdentityKind::AuthoritativeLevelSetSnapshot &&
+        identity.snapshot_revision_key == expected.snapshot_revision_key &&
+        identity.distributed_mesh_geometry_revision ==
+            expected.mesh_geometry_revision &&
+        identity.distributed_mesh_topology_revision ==
+            expected.mesh_topology_revision &&
+        identity.distributed_ownership_revision ==
+            expected.ownership_revision &&
+        identity.distributed_numbering_revision ==
+            expected.numbering_revision;
+    const bool generated =
+        identity.kind ==
+            SmallCutAggregationGeometryIdentityKind::GeneratedPublicationSource &&
+        identity.snapshot_revision_key == 0u &&
+        identity.distributed_mesh_geometry_revision == 0u &&
+        identity.distributed_mesh_topology_revision == 0u &&
+        identity.distributed_ownership_revision == 0u &&
+        identity.distributed_numbering_revision == 0u;
+    return common_identity_matches && (authoritative || generated);
+}
+
+namespace {
+
+[[nodiscard]] SmallCutAggregationTransitionEvidence compactTransitionEvidence(
+    const SmallCutAggregationTopologyTransitionReport& source,
+    const SmallCutAggregationEvidenceTexts& texts)
+{
+    FE_THROW_IF(
+        !analysis::numeric::finiteNonnegative(
+            source.canonical_rootless_active_physical_volume_before) ||
+            !analysis::numeric::finiteNonnegative(
+                source.canonical_rootless_active_physical_volume_after) ||
+            !std::isfinite(
+                source.canonical_rootless_active_physical_volume_delta),
+        InvalidArgumentException,
+        std::string(texts.transition_invalid));
+    return SmallCutAggregationTransitionEvidence{
+        .geometry_identity_before = source.geometry_identity_before,
+        .geometry_identity_after = source.geometry_identity_after,
+        .canonical_feature_class_fingerprint_before =
+            source.canonical_feature_class_fingerprint_before,
+        .canonical_feature_class_fingerprint_after =
+            source.canonical_feature_class_fingerprint_after,
+        .canonical_slave_set_fingerprint_before =
+            source.canonical_slave_set_fingerprint_before,
+        .canonical_slave_set_fingerprint_after =
+            source.canonical_slave_set_fingerprint_after,
+        .canonical_active_feature_count_before =
+            source.canonical_active_feature_count_before,
+        .canonical_active_feature_count_after =
+            source.canonical_active_feature_count_after,
+        .canonical_features_entered = source.canonical_features_entered,
+        .canonical_features_exited = source.canonical_features_exited,
+        .canonical_features_persisted = source.canonical_features_persisted,
+        .canonical_feature_classification_changes =
+            source.canonical_feature_classification_changes,
+        .canonical_features_became_rooted =
+            source.canonical_features_became_rooted,
+        .canonical_features_became_rootless =
+            source.canonical_features_became_rootless,
+        .canonical_aggregate_slaves_before =
+            source.canonical_aggregate_slaves_before,
+        .canonical_aggregate_slaves_after =
+            source.canonical_aggregate_slaves_after,
+        .canonical_aggregate_slaves_entered =
+            source.canonical_aggregate_slaves_entered,
+        .canonical_aggregate_slaves_left =
+            source.canonical_aggregate_slaves_left,
+        .canonical_rootless_active_physical_volume_before =
+            source.canonical_rootless_active_physical_volume_before,
+        .canonical_rootless_active_physical_volume_after =
+            source.canonical_rootless_active_physical_volume_after,
+        .canonical_rootless_active_physical_volume_delta =
+            source.canonical_rootless_active_physical_volume_delta,
+        .canonical_topology_changed = source.canonical_topology_changed,
+    };
+}
+
+void appendGeometryIdentityEvidenceTokens(
+    CanonicalWords& tokens,
+    const SmallCutAggregationCanonicalGeometryIdentity& geometry)
+{
+    appendCanonicalZeroExtended(tokens, geometry.kind);
+    appendCanonicalWord(tokens, geometry.available ? 1u : 0u);
+    appendCanonicalWord(
+        tokens,
+        geometry.communicator_fingerprint_consensus_validated ? 1u : 0u);
+    appendCanonicalString(tokens, geometry.source_id);
+    appendCanonicalString(tokens, geometry.domain_id);
+    appendCanonicalZeroExtended(tokens, geometry.interface_marker);
+    appendCanonicalReal(tokens, geometry.isovalue);
+    appendCanonicalWord(tokens, geometry.source_layout_revision);
+    appendCanonicalWord(tokens, geometry.source_value_revision);
+    appendCanonicalWord(tokens, geometry.quadrature_policy_key);
+    appendCanonicalWord(tokens, geometry.snapshot_revision_key);
+    appendCanonicalWord(tokens, geometry.distributed_mesh_geometry_revision);
+    appendCanonicalWord(tokens, geometry.distributed_mesh_topology_revision);
+    appendCanonicalWord(tokens, geometry.distributed_ownership_revision);
+    appendCanonicalWord(tokens, geometry.distributed_numbering_revision);
+    appendCanonicalWord(tokens, geometry.canonical_fingerprint);
+}
+
+void appendTransitionEvidenceTokens(
+    CanonicalWords& tokens,
+    const SmallCutAggregationTransitionEvidence& transition)
+{
+    appendGeometryIdentityEvidenceTokens(
+        tokens, transition.geometry_identity_before);
+    appendGeometryIdentityEvidenceTokens(
+        tokens, transition.geometry_identity_after);
+    const std::array<std::uint64_t, 4> fingerprints{
+        transition.canonical_feature_class_fingerprint_before,
+        transition.canonical_feature_class_fingerprint_after,
+        transition.canonical_slave_set_fingerprint_before,
+        transition.canonical_slave_set_fingerprint_after};
+    for (const auto value : fingerprints) {
+        appendCanonicalWord(tokens, value);
+    }
+    const std::array<std::size_t, 12> counts{
+        transition.canonical_active_feature_count_before,
+        transition.canonical_active_feature_count_after,
+        transition.canonical_features_entered,
+        transition.canonical_features_exited,
+        transition.canonical_features_persisted,
+        transition.canonical_feature_classification_changes,
+        transition.canonical_features_became_rooted,
+        transition.canonical_features_became_rootless,
+        transition.canonical_aggregate_slaves_before,
+        transition.canonical_aggregate_slaves_after,
+        transition.canonical_aggregate_slaves_entered,
+        transition.canonical_aggregate_slaves_left};
+    for (const auto value : counts) {
+        appendCanonicalWord(tokens, static_cast<std::uint64_t>(value));
+    }
+    appendCanonicalReal(
+        tokens, transition.canonical_rootless_active_physical_volume_before);
+    appendCanonicalReal(
+        tokens, transition.canonical_rootless_active_physical_volume_after);
+    appendCanonicalReal(
+        tokens, transition.canonical_rootless_active_physical_volume_delta);
+    appendCanonicalWord(
+        tokens, transition.canonical_topology_changed ? 1u : 0u);
+}
+
+} // namespace
+
+SmallCutAggregationEvidence compactSmallCutAggregationEvidence(
+    const SmallCutAggregationRefreshReport& source,
+    const interfaces::LevelSetGeometryRevision& expected,
+    const SmallCutAggregationEvidenceTexts& texts)
+{
+    FE_THROW_IF(
+        !smallCutAggregationIdentityCertifies(source.geometry_identity, expected),
+        InvalidArgumentException,
+        std::string(texts.geometry_mismatch));
+    // An observed value within its guard: both finite and nonnegative, and
+    // the observed value at most the guard plus 1024 epsilons of the scale.
+    const auto within_guard = [](Real observed, Real maximum) {
+        return analysis::numeric::finiteNonnegative(observed) &&
+               analysis::numeric::finiteNonnegative(maximum) &&
+               systems::momentBoundHolds(observed, maximum, Real{1024.0});
+    };
+    FE_THROW_IF(
+        source.root_path_guard_rejections != 0u ||
+            source.maximum_observed_root_path > source.maximum_root_path_length ||
+            !within_guard(
+                source.maximum_observed_reference_extrapolation,
+                source.maximum_reference_extrapolation_distance) ||
+            !within_guard(
+                source.maximum_observed_absolute_coefficient,
+                source.maximum_absolute_coefficient) ||
+            !within_guard(
+                source.maximum_observed_row_l1_norm,
+                source.maximum_row_l1_norm) ||
+            source.canonical_rooted_candidate_vertices +
+                    source.canonical_rootless_candidate_vertices !=
+                source.canonical_candidate_vertices ||
+            source.canonical_rooted_active_feature_count +
+                    source.canonical_rootless_active_feature_count !=
+                source.canonical_active_feature_count ||
+            !analysis::numeric::finiteNonnegative(
+                source.canonical_rootless_active_physical_volume),
+        InvalidArgumentException,
+        std::string(texts.guards_invalid));
+
+    SmallCutAggregationEvidence evidence{
+        .geometry_identity = source.geometry_identity,
+        .canonical_feature_class_fingerprint =
+            source.canonical_feature_class_fingerprint,
+        .canonical_slave_set_fingerprint =
+            source.canonical_slave_set_fingerprint,
+        .maximum_root_path_length = source.maximum_root_path_length,
+        .maximum_observed_root_path = source.maximum_observed_root_path,
+        .root_path_guard_rejections = source.root_path_guard_rejections,
+        .maximum_reference_extrapolation_distance =
+            source.maximum_reference_extrapolation_distance,
+        .maximum_observed_reference_extrapolation =
+            source.maximum_observed_reference_extrapolation,
+        .extrapolation_guard_rejections =
+            source.extrapolation_guard_rejections,
+        .maximum_absolute_coefficient = source.maximum_absolute_coefficient,
+        .maximum_observed_absolute_coefficient =
+            source.maximum_observed_absolute_coefficient,
+        .maximum_row_l1_norm = source.maximum_row_l1_norm,
+        .maximum_observed_row_l1_norm = source.maximum_observed_row_l1_norm,
+        .line_guard_rejections = source.line_guard_rejections,
+        .canonical_candidate_vertices = source.canonical_candidate_vertices,
+        .canonical_rooted_candidate_vertices =
+            source.canonical_rooted_candidate_vertices,
+        .canonical_rootless_candidate_vertices =
+            source.canonical_rootless_candidate_vertices,
+        .canonical_owned_aggregate_dofs = source.canonical_owned_aggregate_dofs,
+        .canonical_owned_pinned_dofs = source.canonical_owned_pinned_dofs,
+        .canonical_strong_suppressed_dofs =
+            source.canonical_strong_suppressed_dofs,
+        .canonical_active_feature_count =
+            source.canonical_active_feature_count,
+        .canonical_rooted_active_feature_count =
+            source.canonical_rooted_active_feature_count,
+        .canonical_rootless_active_feature_count =
+            source.canonical_rootless_active_feature_count,
+        .canonical_rootless_active_physical_volume =
+            source.canonical_rootless_active_physical_volume,
+    };
+    if (source.canonical_topology_transition.has_value()) {
+        evidence.canonical_topology_transition =
+            compactTransitionEvidence(*source.canonical_topology_transition, texts);
+        FE_THROW_IF(
+            evidence.canonical_topology_transition->geometry_identity_after !=
+                evidence.geometry_identity,
+            InvalidArgumentException,
+            std::string(texts.transition_end_mismatch));
+    }
+    return evidence;
+}
+
+void appendSmallCutAggregationEvidenceTokens(
+    std::vector<std::uint64_t>& tokens,
+    const SmallCutAggregationEvidence& evidence)
+{
+    appendGeometryIdentityEvidenceTokens(tokens, evidence.geometry_identity);
+    appendCanonicalWord(tokens, evidence.canonical_feature_class_fingerprint);
+    appendCanonicalWord(tokens, evidence.canonical_slave_set_fingerprint);
+    const std::array<std::size_t, 14> counts{
+        evidence.maximum_root_path_length,
+        evidence.maximum_observed_root_path,
+        evidence.root_path_guard_rejections,
+        evidence.extrapolation_guard_rejections,
+        evidence.line_guard_rejections,
+        evidence.canonical_candidate_vertices,
+        evidence.canonical_rooted_candidate_vertices,
+        evidence.canonical_rootless_candidate_vertices,
+        evidence.canonical_owned_aggregate_dofs,
+        evidence.canonical_owned_pinned_dofs,
+        evidence.canonical_strong_suppressed_dofs,
+        evidence.canonical_active_feature_count,
+        evidence.canonical_rooted_active_feature_count,
+        evidence.canonical_rootless_active_feature_count};
+    for (const auto value : counts) {
+        appendCanonicalWord(tokens, static_cast<std::uint64_t>(value));
+    }
+    const std::array<Real, 7> scalars{
+        evidence.maximum_reference_extrapolation_distance,
+        evidence.maximum_observed_reference_extrapolation,
+        evidence.maximum_absolute_coefficient,
+        evidence.maximum_observed_absolute_coefficient,
+        evidence.maximum_row_l1_norm,
+        evidence.maximum_observed_row_l1_norm,
+        evidence.canonical_rootless_active_physical_volume};
+    for (const auto value : scalars) {
+        appendCanonicalReal(tokens, value);
+    }
+    appendCanonicalOptional(
+        tokens,
+        evidence.canonical_topology_transition,
+        appendTransitionEvidenceTokens);
 }
 
 void setSmallCutAggregationLazyReportVerificationForTesting(

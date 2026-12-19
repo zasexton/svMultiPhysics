@@ -174,16 +174,7 @@ void TwoFluidStageParticipant::onCandidateStage(
         continue;
       }
       auto retained = report;
-      retained.local_lineage = {};
-      retained.canonical_active_features = {};
-      if (retained.canonical_topology_transition.has_value()) {
-        retained.canonical_topology_transition
-            ->local_lineage_before = {};
-        retained.canonical_topology_transition
-            ->local_lineage_after = {};
-        retained.canonical_topology_transition
-            ->canonical_feature_transitions = {};
-      }
+      svmp::FE::constraints::stripRankLocalLineage(retained);
       captured_aggregation_reports.push_back(
           std::move(retained));
     }
