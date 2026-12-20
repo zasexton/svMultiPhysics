@@ -1450,7 +1450,7 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
           power_walls.push_back(wall.boundary_marker);
         }
         constexpr std::array<std::string_view, 2> wall_rates{"wetted_area_rate", "young_energy_rate"};
-        for (auto& declared_wall : FE::systems::declaredWallFunctionalForms(
+        for (auto& declared_wall : FE::systems::declaredBoundaryFunctionalForms(
                  system, prefix, *snapshot, power_walls, record_declaration->parameters.active_side,
                  wall_rates)) {
           names.push_back(std::move(declared_wall.name));

@@ -73,7 +73,7 @@ void applyDeclaredStageWallSlipDissipation(
   constexpr std::string_view kWallSlip = "wall_slip_dissipation";
   const std::string prefix =
       "free_surface." + std::to_string(declaration.interface_marker) + ".";
-  const auto declared = FE::systems::declaredWallFunctionalForms(
+  const auto declared = FE::systems::declaredBoundaryFunctionalForms(
       system, prefix, snapshot, walls, declaration.parameters.active_side,
       std::span<const std::string_view>(&kWallSlip, 1u));
   std::vector<svmp::FE::forms::FormExpr> forms;
@@ -91,7 +91,7 @@ void applyDeclaredStageWallSlipDissipation(
   }
   for (std::size_t k = 0; k < declared.size(); ++k) {
     for (auto& wall : state.walls) {
-      if (wall.boundary_marker == declared[k].wall) {
+      if (wall.boundary_marker == declared[k].boundary) {
         wall.wall_slip_dissipation = values[k].value;
       }
     }

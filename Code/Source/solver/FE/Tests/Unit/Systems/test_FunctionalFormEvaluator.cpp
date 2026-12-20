@@ -343,19 +343,20 @@ TEST(FunctionalFormEvaluator, EvaluatesTheDeclaredFunctionalsOfASystemInOrder)
     ASSERT_EQ(snapshots.size(), 1u);
     const std::vector<int> walls{fixture::kWallMarker};
     const std::vector<std::string_view> quantities{"contact_u", "wetted_x"};
-    const auto declared_walls = svmp::FE::systems::declaredWallFunctionalForms(
+    const auto declared_boundaries = svmp::FE::systems::declaredBoundaryFunctionalForms(
         sys, "t.", *snapshots.front(), walls, svmp::FE::geometry::CutIntegrationSide::Negative, quantities);
-    ASSERT_EQ(declared_walls.size(), 2u);
-    EXPECT_EQ(declared_walls[0].name, "t.wall." + std::to_string(fixture::kWallMarker) + ".contact_u");
-    EXPECT_EQ(declared_walls[1].name, "t.wall." + std::to_string(fixture::kWallMarker) + ".wetted_x");
-    EXPECT_EQ(declared_walls[1].wall, fixture::kWallMarker);
-    const std::vector<FormExpr> wall_forms{declared_walls[0].form, declared_walls[1].form};
-    const auto wall_values = systems::evaluateFunctionalForms(sys, wall_forms, state, systems::CollectiveCommunicator{});
-    EXPECT_NEAR(wall_values[0].value, Real{1.0} + Real{2.0} * kInterfaceX, Real{1.0e-12});   // u(c, 0)
-    EXPECT_NEAR(wall_values[1].value, Real{0.5} * kInterfaceX * kInterfaceX, Real{1.0e-12});
+    ASSERT_EQ(declared_boundaries.size(), 2u);
+    EXPECT_EQ(declared_boundaries[0].name, "t.wall." + std::to_string(fixture::kWallMarker) + ".contact_u");
+    EXPECT_EQ(declared_boundaries[1].name, "t.wall." + std::to_string(fixture::kWallMarker) + ".wetted_x");
+    EXPECT_EQ(declared_boundaries[1].boundary, fixture::kWallMarker);
+    const std::vector<FormExpr> boundary_forms{declared_boundaries[0].form, declared_boundaries[1].form};
+    const auto boundary_values =
+        systems::evaluateFunctionalForms(sys, boundary_forms, state, systems::CollectiveCommunicator{});
+    EXPECT_NEAR(boundary_values[0].value, Real{1.0} + Real{2.0} * kInterfaceX, Real{1.0e-12});   // u(c, 0)
+    EXPECT_NEAR(boundary_values[1].value, Real{0.5} * kInterfaceX * kInterfaceX, Real{1.0e-12});
     // Another wall has no domain in the snapshot: no form.
     const std::vector<int> other_wall{fixture::kWallMarker + 1000};
-    EXPECT_TRUE(svmp::FE::systems::declaredWallFunctionalForms(
+    EXPECT_TRUE(svmp::FE::systems::declaredBoundaryFunctionalForms(
                     sys, "t.", *snapshots.front(), other_wall, svmp::FE::geometry::CutIntegrationSide::Negative,
                     quantities)
                     .empty());
@@ -466,7 +467,7 @@ TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuad
         const std::vector<int> markers{boundary_marker};
         const std::vector<std::string_view> quantities{"clock", "points", "u", "step", "subset"};
         const auto declared =
-            systems::declaredWallFunctionalForms(sys, "t.", *snapshot, markers, negative, quantities);
+            systems::declaredBoundaryFunctionalForms(sys, "t.", *snapshot, markers, negative, quantities);
         ASSERT_EQ(declared.size(), quantities.size());
         std::vector<FormExpr> forms;
         for (const auto& entry : declared) {

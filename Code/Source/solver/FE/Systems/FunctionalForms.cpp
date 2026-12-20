@@ -307,32 +307,32 @@ forms::FormExpr wallFunctionalForm(const WallFunctionalFormDeclaration& declarat
     return sum;
 }
 
-std::vector<DeclaredWallFunctionalForm> declaredWallFunctionalForms(
+std::vector<DeclaredBoundaryFunctionalForm> declaredBoundaryFunctionalForms(
     const svmp::FE::systems::FESystem& system,
     std::string_view prefix,
     const interfaces::LevelSetGeometrySnapshot& snapshot,
-    std::span<const int> walls,
+    std::span<const int> boundaries,
     geometry::CutIntegrationSide active_side,
     std::span<const std::string_view> quantities)
 {
-  std::vector<DeclaredWallFunctionalForm> out;
+  std::vector<DeclaredBoundaryFunctionalForm> out;
   const auto declarations = svmp::FE::systems::wallFunctionalForms(system);
   if (declarations.empty()) {
     return out;
   }
-  for (const int wall : walls) {
+  for (const int boundary : boundaries) {
     std::vector<svmp::FE::forms::ContactLineDomain> contact_lines;
     for (const auto& domain : snapshot.contactDomains()) {
-      if (domain.boundaryMarker() == wall) {
-        contact_lines.emplace_back(domain.marker(), wall);
+      if (domain.boundaryMarker() == boundary) {
+        contact_lines.emplace_back(domain.marker(), boundary);
       }
     }
     std::vector<svmp::FE::forms::BoundaryDomain> active_parts;
     for (const auto& domain : snapshot.activeBoundaryDomains()) {
-      if (domain.request().boundary_marker == wall &&
+      if (domain.request().boundary_marker == boundary &&
           domain.request().side == active_side) {
         active_parts.push_back(
-            svmp::FE::forms::BoundaryDomain::generatedActiveSubset(wall, domain.marker()));
+            svmp::FE::forms::BoundaryDomain::generatedActiveSubset(boundary, domain.marker()));
       }
     }
     for (const auto& declaration : declarations) {
@@ -342,12 +342,12 @@ std::vector<DeclaredWallFunctionalForm> declaredWallFunctionalForms(
         continue;
       }
       auto form = svmp::FE::systems::wallFunctionalForm(
-          declaration, wall, contact_lines, active_parts);
+          declaration, boundary, contact_lines, active_parts);
       if (form.isValid()) {
-        out.push_back(DeclaredWallFunctionalForm{
-            .wall = wall,
+        out.push_back(DeclaredBoundaryFunctionalForm{
+            .boundary = boundary,
             .quantity = declaration.quantity,
-            .name = svmp::FE::systems::wallFunctionalName(declaration, wall),
+            .name = svmp::FE::systems::wallFunctionalName(declaration, boundary),
             .form = std::move(form)});
       }
     }
