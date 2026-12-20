@@ -3855,6 +3855,95 @@ TEST(TimeLoopFsilsConvergenceMPI,
 #endif
 }
 
+TEST(TimeLoopFsilsConvergenceMPI,
+     ConstraintRangeThresholdChecksRunOnAOneRankSystemCommunicator)
+{
+    // Every rank builds its own system on MPI_COMM_SELF.  With more than one
+    // world rank the certificate's constructor leaves its local threshold
+    // checks to the communicator policy check of the workspace allocation,
+    // which must still run them on the one-rank system communicator; with one
+    // world rank the constructor runs them.  Either way the invalid method is
+    // rejected before any solve, with the same exception and text.
+    MPI_Comm comm = MPI_COMM_WORLD;
+    const int size = mpiSize(comm);
+    auto sys = buildOutletCoupledTransientSystem(
+        MPI_COMM_SELF, /*rank=*/0, /*size=*/1, /*n_cells=*/4);
+    ASSERT_TRUE(sys);
+    ASSERT_TRUE(sys->isSetup());
+    auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    ASSERT_NE(factory, nullptr);
+
+    const auto require_local_rejection =
+        [&](analysis::ConstraintRangeMethod method,
+            std::string_view expected_text) {
+            bool rejected = false;
+            std::string message;
+            try {
+                const auto certificate =
+                    std::make_shared<analysis::ConstraintRangeCertificate>(
+                        std::nullopt, std::move(method));
+                // The system's operator, so that a method the checks let
+                // through allocates the whole workspace without an error.
+                timestepping::NewtonOptions options;
+                options.residual_op = "op";
+                options.jacobian_op = "op";
+                options.extensions.observers = {certificate};
+                options.extensions.acceptance_checks = {certificate};
+                options.extensions.initializers = {certificate};
+                timestepping::NewtonSolver newton(std::move(options));
+                timestepping::NewtonWorkspace workspace;
+                newton.allocateWorkspace(*sys, *factory, workspace);
+            } catch (const InvalidArgumentException& error) {
+                rejected = true;
+                message = error.what();
+            } catch (const std::exception& error) {
+                message = std::string("unexpected exception: ") + error.what();
+            }
+            const int local_passed =
+                rejected && message.find(expected_text) != std::string::npos
+                    ? 1
+                    : 0;
+            int passed_min = 0;
+            MPI_Allreduce(&local_passed,
+                          &passed_min,
+                          1,
+                          MPI_INT,
+                          MPI_MIN,
+                          comm);
+            EXPECT_EQ(passed_min, 1)
+                << "world size " << size << ", expected '" << expected_text
+                << "', this rank: "
+                << (message.empty() ? std::string("no exception") : message);
+        };
+
+    {
+        analysis::ConstraintRangeMethod method;
+        method.max_range_distance = -1.0;
+        require_local_rejection(
+            std::move(method),
+            "NewtonSolver: accepted static constraint-range maximum relative "
+            "distance must be finite and >= 0");
+    }
+    {
+        analysis::ConstraintRangeMethod method;
+        method.max_constant_field_kkt_distance =
+            std::numeric_limits<double>::infinity();
+        require_local_rejection(
+            std::move(method),
+            "NewtonSolver: accepted static constant-field KKT maximum relative "
+            "distance must be finite and >= 0");
+    }
+    {
+        analysis::ConstraintRangeMethod method;
+        method.initialize_constraint_field = true;
+        require_local_rejection(
+            std::move(method),
+            "NewtonSolver: the static compatible constraint-field initializer "
+            "requires an accepted static constraint-range maximum relative "
+            "distance");
+    }
+}
+
 TEST(TimeLoopFsilsConvergenceMPI, ProcessCountIndependentNumberingSolvesExactly)
 {
 #if !defined(FE_HAS_FSILS)
