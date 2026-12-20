@@ -3361,8 +3361,9 @@ assembly::AssemblyResult assembleOperator(
 
 #ifdef SVMP_FE_ASSEMBLY_TIMING
     {
-        int rank = 0;
-        int size = 1;
+        const auto timing_comm = activeCollectiveCommunicator(system.dofHandler());
+        const int rank = timing_comm.rank();
+        const int size = timing_comm.size();
         const double ao_total = ao_cell_time + ao_boundary_time + ao_other_time;
         std::array<double, 8> local_times{
             ao_total,
@@ -3378,12 +3379,8 @@ assembly::AssemblyResult assembleOperator(
         std::array<double, 8> max_times = local_times;
         std::array<double, 8> sum_times = local_times;
 #if FE_HAS_MPI
-        int mpi_init = 0;
-        MPI_Initialized(&mpi_init);
-        if (mpi_init) {
-            const auto comm = system.dofHandler().mpiComm();
-            MPI_Comm_rank(comm, &rank);
-            MPI_Comm_size(comm, &size);
+        if (timing_comm.isParallel()) {
+            const auto comm = timing_comm.native();
             MPI_Allreduce(local_times.data(), min_times.data(),
                           static_cast<int>(local_times.size()),
                           MPI_DOUBLE, MPI_MIN, comm);
@@ -3772,16 +3769,7 @@ assembly::AssemblyResult assembleOperator(
             bview.inner_vec = (request.want_vector ? vector_out : nullptr);
             bview.bc = &bc;
             bview.nf = static_cast<GlobalIndex>(n_field_dofs);
-            bview.rank = 0;
-#if FE_HAS_MPI
-            {
-                int mpi_initialized = 0;
-                MPI_Initialized(&mpi_initialized);
-                if (mpi_initialized) {
-                    MPI_Comm_rank(system.dofHandler().mpiComm(), &bview.rank);
-                }
-            }
-#endif
+            bview.rank = activeCollectiveCommunicator(system.dofHandler()).rank();
 
             system.assembleMixedAuxiliaryIntoGlobal(
                 state, &bview, &bview,

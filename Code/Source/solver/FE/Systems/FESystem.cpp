@@ -1699,41 +1699,16 @@ void mixConstraintRevisionString(std::uint64_t& h,
     return Real(1.0);
 }
 
-#if FE_HAS_MPI
-using AnalysisCommunicator = MPI_Comm;
-#else
-using AnalysisCommunicator = int;
-constexpr AnalysisCommunicator kSerialAnalysisCommunicator = 0;
-#endif
-
-[[nodiscard]] AnalysisCommunicator activeAnalysisCommunicator(
-    const FESystem& system) noexcept
-{
-#if FE_HAS_MPI
-    return system.activeMpiCommunicator();
-#else
-    (void)system;
-    return kSerialAnalysisCommunicator;
-#endif
-}
-
 template <typename T>
 [[nodiscard]] T mpiAllreduceSumIfActive(
     T value,
-    AnalysisCommunicator communicator) noexcept
+    const CollectiveCommunicator& comm) noexcept
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (!initialized || communicator == MPI_COMM_NULL) {
+    if (!comm.isParallel()) {
         return value;
     }
-
-    int size = 1;
-    MPI_Comm_size(communicator, &size);
-    if (size <= 1) {
-        return value;
-    }
+    const MPI_Comm communicator = comm.native();
 
     T global = value;
     if constexpr (std::is_same_v<T, int>) {
@@ -1749,32 +1724,20 @@ template <typename T>
     }
     return global;
 #else
-    (void)communicator;
+    (void)comm;
     return value;
 #endif
 }
 
 #if FE_HAS_MPI
-[[nodiscard]] bool mpiCommunicatorActiveForAnalysis(
-    AnalysisCommunicator communicator) noexcept
-{
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (!initialized || communicator == MPI_COMM_NULL) {
-        return false;
-    }
-    int size = 1;
-    MPI_Comm_size(communicator, &size);
-    return size > 1;
-}
-
 [[nodiscard]] std::uint64_t mpiSumUint64(
     std::uint64_t value,
-    AnalysisCommunicator communicator) noexcept
+    const CollectiveCommunicator& comm) noexcept
 {
-    if (!mpiCommunicatorActiveForAnalysis(communicator)) {
+    if (!comm.isParallel()) {
         return value;
     }
+    const MPI_Comm communicator = comm.native();
     unsigned long long local = static_cast<unsigned long long>(value);
     unsigned long long global = local;
     const auto seq = debug::nextMpiCollectiveTraceSeq();
@@ -1787,11 +1750,12 @@ template <typename T>
 [[nodiscard]] double mpiReduceDouble(
     double value,
     MPI_Op op,
-    AnalysisCommunicator communicator) noexcept
+    const CollectiveCommunicator& comm) noexcept
 {
-    if (!mpiCommunicatorActiveForAnalysis(communicator)) {
+    if (!comm.isParallel()) {
         return value;
     }
+    const MPI_Comm communicator = comm.native();
     double global = value;
     const auto seq = debug::nextMpiCollectiveTraceSeq();
     debug::traceMpiCollective("before", seq, "FESystem::mpiReduceDouble", 1, MPI_DOUBLE, op, communicator);
@@ -2244,7 +2208,7 @@ findAnalysisSaddlePairFromContributions(
     const AnalysisSaddlePair& pair,
     const std::unordered_set<GlobalIndex>& constrained_dofs,
     Real tolerance,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     CouplingMatrixStats stats;
     source.forEachLocalRow(
@@ -2358,7 +2322,7 @@ findAnalysisSaddlePairFromContributions(
 [[nodiscard]] SparseRankEstimate estimateSparseRankFromRows(
     const analysis::SparseRowScanSource& source,
     const std::unordered_set<GlobalIndex>& constrained_dofs,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     SparseRankEstimate estimate;
     source.forEachLocalRow(
@@ -3376,7 +3340,7 @@ struct MeshScaleStats {
 
 [[nodiscard]] MeshScaleStats meshScaleStats(
     const assembly::IMeshAccess* mesh,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     MeshScaleStats stats;
     if (mesh == nullptr) {
@@ -3546,7 +3510,7 @@ template <std::size_t N>
     const RuntimeCoefficientNode& coefficient,
     const assembly::IMeshAccess* mesh,
     const SystemStateView* state,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     CoefficientSampleStats stats;
     if (coefficient.node == nullptr || mesh == nullptr) {
@@ -3625,7 +3589,7 @@ makeCoefficientSummaryFromRuntimeNode(
     const OperatorTag& fallback_op,
     const assembly::IMeshAccess* mesh,
     const SystemStateView* state,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     constexpr Real tolerance = static_cast<Real>(1.0e-12);
 
@@ -4023,7 +3987,7 @@ buildRuntimeCoefficientSummaries(
     const FESystem& system,
     const assembly::IMeshAccess* mesh,
     const SystemStateView* state,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     std::vector<analysis::CoefficientPropertySummary> out;
 
@@ -4338,7 +4302,7 @@ void applyPowerRange(Real& min_value,
         coefficient_abs_ranges,
     const assembly::IMeshAccess* mesh,
     const SystemStateView* state,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     const auto& parameter_registry = system.parameterRegistry();
     analysis::ParameterScaleSummary summary;
@@ -4443,7 +4407,7 @@ void applyPowerRange(Real& min_value,
 [[nodiscard]] std::optional<analysis::MeshGeometryQualitySummary>
 buildMeshGeometryQualitySummary(
     const assembly::IMeshAccess& mesh,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     constexpr Real quality_threshold = static_cast<Real>(100.0);
 
@@ -4824,7 +4788,7 @@ public:
                                const analysis::AnalysisSummarySet* summaries,
                                std::string revision,
                                bool pending,
-                               AnalysisCommunicator communicator)
+                               const CollectiveCommunicator& communicator)
         : mesh_(mesh),
           summaries_(summaries),
           revision_(std::move(revision)),
@@ -4886,7 +4850,7 @@ private:
     const analysis::AnalysisSummarySet* summaries_{nullptr};
     std::string revision_;
     bool pending_{false};
-    AnalysisCommunicator communicator_{};
+    CollectiveCommunicator communicator_{};
 };
 
 class FESystemAnalysisSolverAccess final : public analysis::SolverAccess {
@@ -5369,7 +5333,7 @@ void scatterAuxiliaryFlatEntity(const AuxiliaryBlockStorage& blk,
     Real doutput_dinput,
     const dofs::IndexSet& owned_dofs,
     backends::RankOneUpdate& promoted,
-    AnalysisCommunicator communicator)
+    const CollectiveCommunicator& communicator)
 {
     auto log_failure = [&](const std::string& reason) {
         if (!monolithicDirectTraceEnabled()) {
@@ -6853,7 +6817,7 @@ bool FESystem::updateAnalysisSummariesFromAssembledOperator(
 
     assembled_tangent_analysis_summary_attempted_ = true;
     const auto analysis_communicator =
-        activeAnalysisCommunicator(*this);
+        activeCollectiveCommunicator(*this);
     analysis_summaries_.reset();
     if (registered_analysis_summaries_) {
         analysis_summaries_.emplace(*registered_analysis_summaries_);
@@ -6884,7 +6848,7 @@ bool FESystem::updateAnalysisSummariesFromAssembledOperator(
     scan_options.symmetry_tolerance = static_cast<Real>(1.0e-10);
 #if FE_HAS_MPI
     if (source->isDistributed()) {
-        scan_options.mpi_comm = analysis_communicator;
+        scan_options.mpi_comm = analysis_communicator.native();
     }
 #endif
 
@@ -7387,7 +7351,7 @@ bool FESystem::updateAnalysisSummariesFromAssembledOperator(
     invalidateAnalysisCache();
     if (analysis_summaries_) {
 #if FE_HAS_MPI
-        if (mpiCommunicatorActiveForAnalysis(analysis_communicator)) {
+        if (analysis_communicator.isParallel()) {
             return analysis_summaries_->totalSummaryCount() > registered_summary_count;
         }
 #endif
@@ -7738,7 +7702,7 @@ analysis::ProblemAnalysisReport FESystem::runProblemAnalysis() const {
                                            summaries,
                                            mesh_revision.str(),
                                            mesh_access_ == nullptr,
-                                           activeAnalysisCommunicator(*this));
+                                           activeCollectiveCommunicator(*this));
     FESystemAnalysisSolverAccess solver_access(summaries,
                                                assembled_backend_pending);
     return analyzer.analyzeWithEvidenceSynthesis(ctx,
@@ -19067,17 +19031,9 @@ void FESystem::assembleMixedAuxiliaryIntoGlobal(
                scope == AuxiliaryStateScope::Boundary;
     };
 
-    auto currentMpiRank = [&]() -> int {
-#if FE_HAS_MPI
-        int mpi_initialized = 0;
-        MPI_Initialized(&mpi_initialized);
-        if (mpi_initialized) {
-            int rank = 0;
-            MPI_Comm_rank(dof_handler_.mpiComm(), &rank);
-            return rank;
-        }
-#endif
-        return 0;
+    const int current_mpi_rank = activeCollectiveCommunicator(dof_handler_).rank();
+    auto currentMpiRank = [current_mpi_rank]() -> int {
+        return current_mpi_rank;
     };
 
     auto singleOwnerRankForAuxBlock = [&](std::string_view block_name) -> int {
@@ -20946,7 +20902,7 @@ void FESystem::assembleMixedAuxiliaryIntoGlobal(
                                         const bool global_q_u_nonempty =
                                             mpiAllreduceSumIfActive(
                                                 q_u.empty() ? 0 : 1,
-                                                activeAnalysisCommunicator(*this)) > 0;
+                                                activeCollectiveCommunicator(*this)) > 0;
                                         if (!entry.lower_to_direct_only && global_q_u_nonempty) {
                                             if (monolithicDirectTraceEnabled()) {
                                                 svmp::FE::LogRecord line("FESystem", "monolithic direct coupling");
@@ -21097,7 +21053,7 @@ void FESystem::assembleMixedAuxiliaryIntoGlobal(
                                         coupling_record.dO_dI[static_cast<std::size_t>(active_input_col)],
                                         owned_dofs,
                                         promoted,
-                                        activeAnalysisCommunicator(*this))) {
+                                        activeCollectiveCommunicator(*this))) {
                                     last_rank_one_updates_.push_back(std::move(promoted));
                                     promoted_direct_only = true;
                                     if (monolithicDirectTraceEnabled()) {
@@ -21164,7 +21120,7 @@ void FESystem::assembleMixedAuxiliaryIntoGlobal(
     const int global_local_condensed_record_count =
         mpiAllreduceSumIfActive(
             static_cast<int>(last_local_condensed_records_.size()),
-            activeAnalysisCommunicator(*this));
+            activeCollectiveCommunicator(*this));
     if (global_local_condensed_record_count > 0) {
         const auto& owned_dofs = dof_handler_.getPartition().locallyOwned();
 
@@ -21347,16 +21303,7 @@ void FESystem::assembleMixedAuxiliaryIntoGlobal(
 #if FE_HAS_MPI
                 left_entries =
                     allreduceSumSparsePairs(std::move(left_entries), dof_handler_.mpiComm());
-                {
-                    int mpi_initialized = 0;
-                    MPI_Initialized(&mpi_initialized);
-                    if (mpi_initialized) {
-                        Real global_coeff = coeff;
-                        MPI_Allreduce(&coeff, &global_coeff, 1, MPI_DOUBLE, MPI_SUM,
-                                      dof_handler_.mpiComm());
-                        coeff = global_coeff;
-                    }
-                }
+                coeff = collectiveSumDouble(coeff, activeCollectiveCommunicator(dof_handler_));
 #endif
 
                 if (std::abs(coeff) <= Real(1e-30)) {
@@ -21874,57 +21821,52 @@ FESystem::resolveAuxiliaryDeploymentScope_(DeployedAuxEntry& entry)
                 [&](std::vector<std::size_t> region_ids) {
                     sort_unique(region_ids);
 #if FE_HAS_MPI
-                    int mpi_initialized = 0;
-                    MPI_Initialized(&mpi_initialized);
-                    if (mpi_initialized) {
-                        MPI_Comm comm = activeMpiCommunicator();
-                        int comm_size = 1;
-                        MPI_Comm_size(comm, &comm_size);
-                        if (comm_size > 1) {
-                            std::optional<analysis::TopologyAnalysisContext> local_topology;
-                            const auto* topo = topology_context_ ? &*topology_context_ : nullptr;
-                            if (topo == nullptr && mesh_access_) {
-                                local_topology =
-                                    analysis::TopologyAnalysisContext::build(*mesh_access_);
-                                topo = &*local_topology;
+                    const auto region_comm = activeCollectiveCommunicator(*this);
+                    if (region_comm.isParallel()) {
+                        const MPI_Comm comm = region_comm.native();
+                        std::optional<analysis::TopologyAnalysisContext> local_topology;
+                        const auto* topo = topology_context_ ? &*topology_context_ : nullptr;
+                        if (topo == nullptr && mesh_access_) {
+                            local_topology =
+                                analysis::TopologyAnalysisContext::build(*mesh_access_);
+                            topo = &*local_topology;
+                        }
+                        const auto n_regions = topo
+                            ? static_cast<std::size_t>(std::max(0, topo->numRegions()))
+                            : std::size_t{0};
+                        if (n_regions > 0u) {
+                            FE_THROW_IF(
+                                n_regions >
+                                    static_cast<std::size_t>(
+                                        std::numeric_limits<int>::max()),
+                                InvalidStateException,
+                                "FESystem::finalizeAuxiliaryLayout: too many "
+                                "topology regions for MPI region-id union");
+                            std::vector<int> local_flags(n_regions, 0);
+                            for (const auto region_id : region_ids) {
+                                FE_THROW_IF(region_id >= n_regions,
+                                            InvalidArgumentException,
+                                            "FESystem::finalizeAuxiliaryLayout: "
+                                            "Region-scope deployment references "
+                                            "topology region " +
+                                                std::to_string(region_id) +
+                                                " but only " +
+                                                std::to_string(n_regions) +
+                                                " regions exist");
+                                local_flags[region_id] = 1;
                             }
-                            const auto n_regions = topo
-                                ? static_cast<std::size_t>(std::max(0, topo->numRegions()))
-                                : std::size_t{0};
-                            if (n_regions > 0u) {
-                                FE_THROW_IF(
-                                    n_regions >
-                                        static_cast<std::size_t>(
-                                            std::numeric_limits<int>::max()),
-                                    InvalidStateException,
-                                    "FESystem::finalizeAuxiliaryLayout: too many "
-                                    "topology regions for MPI region-id union");
-                                std::vector<int> local_flags(n_regions, 0);
-                                for (const auto region_id : region_ids) {
-                                    FE_THROW_IF(region_id >= n_regions,
-                                                InvalidArgumentException,
-                                                "FESystem::finalizeAuxiliaryLayout: "
-                                                "Region-scope deployment references "
-                                                "topology region " +
-                                                    std::to_string(region_id) +
-                                                    " but only " +
-                                                    std::to_string(n_regions) +
-                                                    " regions exist");
-                                    local_flags[region_id] = 1;
-                                }
-                                std::vector<int> global_flags(n_regions, 0);
-                                MPI_Allreduce(local_flags.data(),
-                                              global_flags.data(),
-                                              static_cast<int>(n_regions),
-                                              MPI_INT,
-                                              MPI_MAX,
-                                              comm);
-                                region_ids.clear();
-                                for (std::size_t region_id = 0; region_id < n_regions;
-                                     ++region_id) {
-                                    if (global_flags[region_id] != 0) {
-                                        region_ids.push_back(region_id);
-                                    }
+                            std::vector<int> global_flags(n_regions, 0);
+                            MPI_Allreduce(local_flags.data(),
+                                          global_flags.data(),
+                                          static_cast<int>(n_regions),
+                                          MPI_INT,
+                                          MPI_MAX,
+                                          comm);
+                            region_ids.clear();
+                            for (std::size_t region_id = 0; region_id < n_regions;
+                                 ++region_id) {
+                                if (global_flags[region_id] != 0) {
+                                    region_ids.push_back(region_id);
                                 }
                             }
                         }
@@ -22347,17 +22289,8 @@ void FESystem::ensureAuxiliaryRegionLookupCache_()
         const auto sentinel = std::numeric_limits<long long>::max();
         std::vector<long long> local_min_cell(n_regions, sentinel);
 
-        int rank = 0;
-#if FE_HAS_MPI
-        int mpi_initialized = 0;
-        MPI_Initialized(&mpi_initialized);
-        MPI_Comm comm = activeMpiCommunicator();
-        int comm_size = 1;
-        if (mpi_initialized) {
-            MPI_Comm_rank(comm, &rank);
-            MPI_Comm_size(comm, &comm_size);
-        }
-#endif
+        const auto owner_comm = activeCollectiveCommunicator(*this);
+        const int rank = owner_comm.rank();
 
         for (std::size_t region_id = 0; region_id < cache.region_to_cells.size();
              ++region_id) {
@@ -22374,7 +22307,7 @@ void FESystem::ensureAuxiliaryRegionLookupCache_()
 
         std::vector<long long> global_min_cell = local_min_cell;
 #if FE_HAS_MPI
-        if (mpi_initialized && comm_size > 1 && n_regions > 0u) {
+        if (owner_comm.isParallel() && n_regions > 0u) {
             FE_THROW_IF(n_regions >
                             static_cast<std::size_t>(std::numeric_limits<int>::max()),
                         InvalidStateException,
@@ -22385,7 +22318,7 @@ void FESystem::ensureAuxiliaryRegionLookupCache_()
                           static_cast<int>(n_regions),
                           MPI_LONG_LONG,
                           MPI_MIN,
-                          comm);
+                          owner_comm.native());
         }
 #endif
 
@@ -22400,13 +22333,13 @@ void FESystem::ensureAuxiliaryRegionLookupCache_()
 
         std::vector<int> global_owner = local_owner_candidate;
 #if FE_HAS_MPI
-        if (mpi_initialized && comm_size > 1 && n_regions > 0u) {
+        if (owner_comm.isParallel() && n_regions > 0u) {
             MPI_Allreduce(local_owner_candidate.data(),
                           global_owner.data(),
                           static_cast<int>(n_regions),
                           MPI_INT,
                           MPI_MIN,
-                          comm);
+                          owner_comm.native());
         }
 #endif
 
@@ -22974,23 +22907,14 @@ int FESystem::nodeAuxiliaryOwnerRank_(std::size_t node_id) const
     }
 
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized) {
-        int rank = 0;
-        int comm_size = 1;
-        MPI_Comm comm = activeMpiCommunicator();
-        MPI_Comm_rank(comm, &rank);
-        MPI_Comm_size(comm, &comm_size);
-        if (comm_size <= 1) {
-            return 0;
-        }
+    const auto owner_comm = activeCollectiveCommunicator(*this);
+    if (owner_comm.isParallel()) {
         if (mesh_access_ != nullptr) {
             const auto owned_vertices =
                 static_cast<std::size_t>(
                     std::max<GlobalIndex>(0, mesh_access_->numOwnedVertices()));
             if (node_id < owned_vertices) {
-                return rank;
+                return owner_comm.rank();
             }
         }
         FE_THROW(InvalidStateException,
@@ -25538,7 +25462,7 @@ void FESystem::inferQuadraturePointLayout_(DeployedAuxEntry& entry)
     const int global_covered_cells =
         mpiAllreduceSumIfActive(
             static_cast<int>(entry.entity_map.size()),
-            activeAnalysisCommunicator(*this));
+            activeCollectiveCommunicator(*this));
     if (entry.entity_map.empty()) {
         FE_THROW_IF(global_covered_cells <= 0,
                     InvalidStateException,

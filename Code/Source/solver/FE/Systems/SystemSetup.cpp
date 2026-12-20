@@ -3012,20 +3012,12 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 
 #if FE_HAS_MPI
     {
-        int mpi_initialized = 0;
-        MPI_Initialized(&mpi_initialized);
-        if (mpi_initialized) {
-            int comm_rank = 0;
-            int comm_size = 1;
-            MPI_Comm_rank(opts.dof_options.mpi_comm, &comm_rank);
-            MPI_Comm_size(opts.dof_options.mpi_comm, &comm_size);
-
-            if (opts.dof_options.world_size == 1 &&
-                opts.dof_options.my_rank == 0 &&
-                comm_size > 1) {
-                opts.dof_options.my_rank = comm_rank;
-                opts.dof_options.world_size = comm_size;
-            }
+        const CollectiveCommunicator options_comm(opts.dof_options.mpi_comm);
+        if (opts.dof_options.world_size == 1 &&
+            opts.dof_options.my_rank == 0 &&
+            options_comm.size() > 1) {
+            opts.dof_options.my_rank = options_comm.rank();
+            opts.dof_options.world_size = options_comm.size();
         }
     }
 #endif
@@ -3817,11 +3809,10 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 
 #if FE_HAS_MPI
     {
-        int mpi_initialized = 0;
-        MPI_Initialized(&mpi_initialized);
-        if (mpi_initialized &&
+        const auto comm = activeCollectiveCommunicator(dof_handler_);
+        if (comm.isParallel() &&
             !globalConstraintDefinitionsConsistentAcrossRanks(constraint_defs_,
-                                                              dof_handler_.mpiComm())) {
+                                                              comm.native())) {
             FE_THROW(FEException,
                      "FESystem::setup: explicit GlobalConstraint definitions differ across "
                      "MPI ranks. Global algebraic constraints must be defined identically on "
@@ -3948,11 +3939,10 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 
 #if FE_HAS_MPI
     {
-        int mpi_initialized = 0;
-        MPI_Initialized(&mpi_initialized);
-        if (mpi_initialized &&
+        const auto comm = activeCollectiveCommunicator(dof_handler_);
+        if (comm.isParallel() &&
             !gaugeCandidateDeclarationsConsistentAcrossRanks(
-                gauge_registry_.get(), dof_handler_.mpiComm())) {
+                gauge_registry_.get(), comm.native())) {
             FE_THROW(FEException,
                      "FESystem::setup: GaugeRegistry candidate declarations differ "
                      "across MPI ranks. Nullspace declarations must be globally "
@@ -4052,23 +4042,13 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
         std::shared_ptr<std::map<int, std::vector<int>>> marker_regions;
         bool allow_local_region_scoping = true;
 #if FE_HAS_MPI
-        {
-            int mpi_initialized = 0;
-            MPI_Initialized(&mpi_initialized);
-            if (mpi_initialized) {
-                int world_size = 1;
-                int rank = 0;
-                MPI_Comm_size(dof_handler_.mpiComm(), &world_size);
-                MPI_Comm_rank(dof_handler_.mpiComm(), &rank);
-                if (world_size > 1) {
-                    allow_local_region_scoping = false;
-                    if (rank == 0) {
-                        std::fprintf(stderr,
-                            "[GaugeRegistry] MPI run: using global gauge scoping; "
-                            "per-region gauge scoping requires globally consistent "
-                            "connected-component labels.\n");
-                    }
-                }
+        if (gauge_comm.isParallel()) {
+            allow_local_region_scoping = false;
+            if (gauge_comm.rank() == 0) {
+                std::fprintf(stderr,
+                    "[GaugeRegistry] MPI run: using global gauge scoping; "
+                    "per-region gauge scoping requires globally consistent "
+                    "connected-component labels.\n");
             }
         }
 #endif
@@ -4229,40 +4209,9 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                             }
                         }
 #if FE_HAS_MPI
-                        {
-                            int mpi_initialized = 0;
-                            MPI_Initialized(&mpi_initialized);
-                            if (mpi_initialized) {
-                                int world_size = 1;
-                                MPI_Comm_size(dof_handler_.mpiComm(), &world_size);
-                                if (world_size > 1) {
-                                    const int local_has_dirichlet =
-                                        has_dirichlet ? 1 : 0;
-                                    int global_has_dirichlet = 0;
-                                    const auto seq =
-                                        debug::nextMpiCollectiveTraceSeq();
-                                    debug::traceMpiCollective(
-                                        "before", seq,
-                                        "SystemSetup::global_dirichlet_gauge_anchor",
-                                        1, MPI_INT, MPI_MAX,
-                                        dof_handler_.mpiComm());
-                                    MPI_Allreduce(
-                                        &local_has_dirichlet,
-                                        &global_has_dirichlet,
-                                        1,
-                                        MPI_INT,
-                                        MPI_MAX,
-                                        dof_handler_.mpiComm());
-                                    debug::traceMpiCollective(
-                                        "after", seq,
-                                        "SystemSetup::global_dirichlet_gauge_anchor",
-                                        1, MPI_INT, MPI_MAX,
-                                        dof_handler_.mpiComm());
-                                    has_dirichlet =
-                                        (global_has_dirichlet != 0);
-                                }
-                            }
-                        }
+                        has_dirichlet = collectiveAnyTrue(
+                            has_dirichlet, gauge_comm,
+                            "SystemSetup::global_dirichlet_gauge_anchor");
 #endif
                         if (has_dirichlet) {
                             gauge_registry_->addAnchoring(gauge::AnchoringEvidence{
@@ -4473,13 +4422,9 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
                     std::vector<int> all_markers =
                         boundaryMarkersFromMeshAccess(meshAccess());
 #if FE_HAS_MPI
-                    {
-                        int mpi_initialized = 0;
-                        MPI_Initialized(&mpi_initialized);
-                        if (mpi_initialized) {
-                            all_markers =
-                                gatherGlobalBoundaryMarkers(all_markers, dof_handler_.mpiComm());
-                        }
+                    if (gauge_comm.isParallel()) {
+                        all_markers =
+                            gatherGlobalBoundaryMarkers(all_markers, gauge_comm.native());
                     }
 #endif
 
@@ -4629,10 +4574,8 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
 
 #if FE_HAS_MPI
         {
-            int mpi_initialized = 0;
-            MPI_Initialized(&mpi_initialized);
-            if (mpi_initialized &&
-                !gaugeResolutionConsistentAcrossRanks(*gauge_registry_, dof_handler_.mpiComm())) {
+            if (gauge_comm.isParallel() &&
+                !gaugeResolutionConsistentAcrossRanks(*gauge_registry_, gauge_comm.native())) {
                 FE_THROW(FEException,
                          "FESystem::setup: GaugeRegistry resolved modes differ across MPI ranks. "
                          "This would create inconsistent replicated algebraic constraints.");
@@ -4870,11 +4813,10 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
     // In MPI runs we must construct with an MPI communicator so constraints on shared/ghost DOFs
     // are imported from the owning rank before close()/assembly.
 #if FE_HAS_MPI
-    int mpi_initialized_constraints = 0;
-    MPI_Initialized(&mpi_initialized_constraints);
+    const auto constraint_comm = activeCollectiveCommunicator(dof_handler_);
     std::optional<constraints::ParallelConstraints> parallel;
-    if (mpi_initialized_constraints) {
-        parallel.emplace(dof_handler_.mpiComm(), dof_handler_.getPartition());
+    if (constraint_comm.isParallel()) {
+        parallel.emplace(constraint_comm.native(), dof_handler_.getPartition());
         // Route constraint lines through the slave owners instead of
         // all-gathering every line (identical canonical lines).
         parallel->setDofOwnerFunction(
@@ -4962,26 +4904,11 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
         (partition.globalSize() > 0) && (partition.globalSize() > partition.localOwnedSize());
 #if FE_HAS_MPI
     {
-        int mpi_initialized_parallel = 0;
-        MPI_Initialized(&mpi_initialized_parallel);
-        if (mpi_initialized_parallel && partition.globalSize() > 0) {
-            int comm_size = 1;
-            MPI_Comm_size(dof_handler_.mpiComm(), &comm_size);
-            if (comm_size > 1) {
-	                const int local_partial =
-	                    (partition.globalSize() > partition.localOwnedSize()) ? 1 : 0;
-	                int any_partial = 0;
-	                const auto seq = debug::nextMpiCollectiveTraceSeq();
-	                debug::traceMpiCollective("before", seq, "SystemSetup::distributed_sparsity_any_partial", 1, MPI_INT, MPI_MAX, dof_handler_.mpiComm());
-	                MPI_Allreduce(&local_partial,
-	                              &any_partial,
-	                              1,
-	                              MPI_INT,
-	                              MPI_MAX,
-	                              dof_handler_.mpiComm());
-	                debug::traceMpiCollective("after", seq, "SystemSetup::distributed_sparsity_any_partial", 1, MPI_INT, MPI_MAX, dof_handler_.mpiComm());
-	                mpi_parallel = (any_partial != 0);
-            }
+        const auto comm = activeCollectiveCommunicator(dof_handler_);
+        if (comm.isParallel() && partition.globalSize() > 0) {
+            mpi_parallel = collectiveAnyTrue(
+                partition.globalSize() > partition.localOwnedSize(), comm,
+                "SystemSetup::distributed_sparsity_any_partial");
         }
     }
 #endif
@@ -5105,22 +5032,15 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
         }
 
 #if FE_HAS_MPI
-        int pattern_rank = opts.dof_options.my_rank;
-        int pattern_size = opts.dof_options.world_size;
-        bool remote_pattern_exchange_enabled = false;
+        // The rank and size are read only when the exchange is enabled.
+        const CollectiveCommunicator pattern_comm(opts.dof_options.mpi_comm);
+        const int pattern_rank = pattern_comm.rank();
+        const int pattern_size = pattern_comm.size();
+        const bool remote_pattern_exchange_enabled = dist_pattern && pattern_comm.isParallel();
         using RemotePatternRows = std::unordered_map<GlobalIndex, std::vector<GlobalIndex>>;
         std::vector<RemotePatternRows> remote_pattern_by_rank;
-        if (dist_pattern) {
-            int mpi_initialized_pattern = 0;
-            MPI_Initialized(&mpi_initialized_pattern);
-            if (mpi_initialized_pattern) {
-                MPI_Comm_rank(opts.dof_options.mpi_comm, &pattern_rank);
-                MPI_Comm_size(opts.dof_options.mpi_comm, &pattern_size);
-                remote_pattern_exchange_enabled = pattern_size > 1;
-                if (remote_pattern_exchange_enabled) {
-                    remote_pattern_by_rank.resize(static_cast<std::size_t>(pattern_size));
-                }
-            }
+        if (remote_pattern_exchange_enabled) {
+            remote_pattern_by_rank.resize(static_cast<std::size_t>(pattern_size));
         }
 
         auto queue_remote_pattern_entry = [&](int owner_rank, GlobalIndex row, GlobalIndex col) {
@@ -6739,14 +6659,7 @@ void FESystem::setup(const SetupOptions& user_opts, const SetupInputs& inputs)
         sys_chars.num_threads = static_cast<int>(hw);
     }
 
-    sys_chars.mpi_world_size = 1;
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized) {
-        MPI_Comm_size(dof_handler_.mpiComm(), &sys_chars.mpi_world_size);
-    }
-#endif
+    sys_chars.mpi_world_size = activeCollectiveCommunicator(dof_handler_).size();
 
     if (hasGlobalFieldRecords(field_registry_)) {
         validateGlobalFieldAssembly(assembly_options, opts.assembler_name, sys_chars.mpi_world_size);
@@ -8143,11 +8056,10 @@ void FESystem::rebuildConstraintState()
     }
 
 #if FE_HAS_MPI
-    int mpi_initialized_constraints = 0;
-    MPI_Initialized(&mpi_initialized_constraints);
+    const auto constraint_comm = activeCollectiveCommunicator(dof_handler_);
     std::optional<constraints::ParallelConstraints> parallel;
-    if (mpi_initialized_constraints) {
-        parallel.emplace(dof_handler_.mpiComm(), dof_handler_.getPartition());
+    if (constraint_comm.isParallel()) {
+        parallel.emplace(constraint_comm.native(), dof_handler_.getPartition());
         // Route constraint lines through the slave owners instead of
         // all-gathering every line (identical canonical lines).
         parallel->setDofOwnerFunction(

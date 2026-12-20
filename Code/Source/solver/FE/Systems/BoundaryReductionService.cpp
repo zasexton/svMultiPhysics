@@ -72,20 +72,6 @@ MPI_Datatype mpiRealType()
     return MPI_LONG_DOUBLE;
 }
 
-Real allreduceSum(Real local, MPI_Comm comm)
-{
-    Real global = local;
-    MPI_Allreduce(&local, &global, 1, mpiRealType(), MPI_SUM, comm);
-    return global;
-}
-
-int allreduceSum(int local, MPI_Comm comm)
-{
-    int global = local;
-    MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_SUM, comm);
-    return global;
-}
-
 bool mpiUsesMultipleRanks(MPI_Comm comm)
 {
     int mpi_initialized = 0;
@@ -511,14 +497,7 @@ void traceSampledVectorDofs(const FESystem& system,
     std::vector<Real> trace_values(trace_dofs.size(), 0.0);
     view->getVectorEntries(trace_dofs, trace_values);
 
-    int rank = 0;
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized) {
-        MPI_Comm_rank(system.dofHandler().mpiComm(), &rank);
-    }
-#endif
+    const int rank = activeCollectiveCommunicator(system.dofHandler()).rank();
 
     const auto& constraints = system.constraints();
 #if defined(FE_HAS_FSILS)
@@ -1410,14 +1389,7 @@ Real BoundaryReductionService::evaluateFunctionalEntryPreflighted(
             if (!trace_dofs.empty()) {
                 std::vector<Real> trace_values(trace_dofs.size(), 0.0);
                 solution_view->getVectorEntries(trace_dofs, trace_values);
-                int rank = 0;
-#if FE_HAS_MPI
-                int mpi_initialized = 0;
-                MPI_Initialized(&mpi_initialized);
-                if (mpi_initialized) {
-                    MPI_Comm_rank(system_.dofHandler().mpiComm(), &rank);
-                }
-#endif
+                const int rank = activeCollectiveCommunicator(system_.dofHandler()).rank();
                 const auto& constraints = system_.constraints();
                 std::fprintf(stderr,
                              "[BoundaryReductionTraceDofs] rank=%d functional='%s' marker=%d",
@@ -1493,18 +1465,10 @@ Real BoundaryReductionService::evaluateFunctionalEntryPreflighted(
         local_assembly_exception,
         "functional_local_assembly");
 
-    int assembly_failure_count = local_result.success ? 0 : 1;
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized) {
-        const auto comm = system_.dofHandler().mpiComm();
-        assembly_failure_count =
-            allreduceSum(assembly_failure_count, comm);
-    }
-#endif
+    const auto comm = activeCollectiveCommunicator(system_.dofHandler());
+    const bool assembly_failed = collectiveAnyTrue(!local_result.success, comm);
     FE_THROW_IF(
-        assembly_failure_count != 0,
+        assembly_failed,
         InvalidStateException,
         "BoundaryReductionService: functional '" + entry.def.name +
             "' assembly failed" +
@@ -1512,14 +1476,10 @@ Real BoundaryReductionService::evaluateFunctionalEntryPreflighted(
                  ? std::string(" on at least one rank")
                  : std::string(": ") + local_result.error_message));
     if (exact_faces.has_value()) {
-        const auto comm = activeCollectiveCommunicator(system_.dofHandler());
         raw = static_cast<Real>(collectiveExactSum(exact_faces->sum(), comm));
+    } else {
+        raw = static_cast<Real>(collectiveSumDouble(raw, comm));
     }
-#if FE_HAS_MPI
-    else if (mpi_initialized) {
-        raw = allreduceSum(raw, system_.dofHandler().mpiComm());
-    }
-#endif
 
     raw = entry.kernel->postProcess(raw);
     switch (entry.def.reduction) {
@@ -1689,20 +1649,11 @@ Real BoundaryReductionService::evaluateFunctionalOverCells(
         local_assembly_exception,
         "cell_functional_local_assembly");
 
-    int assembly_failure_count =
-        local_result.success ? 0 : 1;
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized) {
-        assembly_failure_count = allreduceSum(
-            assembly_failure_count,
-            system_.dofHandler().mpiComm());
-        raw = allreduceSum(raw, system_.dofHandler().mpiComm());
-    }
-#endif
+    const auto comm = activeCollectiveCommunicator(system_.dofHandler());
+    const bool assembly_failed = collectiveAnyTrue(!local_result.success, comm);
+    raw = static_cast<Real>(collectiveSumDouble(raw, comm));
     FE_THROW_IF(
-        assembly_failure_count != 0,
+        assembly_failed,
         InvalidStateException,
         "BoundaryReductionService::evaluateFunctionalOverCells: "
         "assembly failed" +
@@ -1911,27 +1862,16 @@ Real BoundaryReductionService::boundaryMeasurePreflighted(
         system_,
         local_assembly_exception,
         "boundary_measure_local_assembly");
-    int assembly_failure_count = local_result.success ? 0 : 1;
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized) {
-        assembly_failure_count = allreduceSum(
-            assembly_failure_count, system_.dofHandler().mpiComm());
-    }
-#endif
+    const auto comm = activeCollectiveCommunicator(system_.dofHandler());
+    const bool assembly_failed = collectiveAnyTrue(!local_result.success, comm);
     FE_THROW_IF(
-        assembly_failure_count != 0,
+        assembly_failed,
         InvalidStateException,
         "BoundaryReductionService::boundaryMeasure: assembly failed" +
             (local_result.error_message.empty()
                  ? std::string(" on at least one rank")
                  : std::string(": ") + local_result.error_message));
-#if FE_HAS_MPI
-    if (mpi_initialized) {
-        area = allreduceSum(area, system_.dofHandler().mpiComm());
-    }
-#endif
+    area = static_cast<Real>(collectiveSumDouble(area, comm));
     requireMatchingBoundaryMeasureValue(
         system_, area, "assembly");
 
