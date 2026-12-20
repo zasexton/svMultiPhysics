@@ -3,9 +3,11 @@
 measurements, and each compared output (a record family, a Transient solve: line, a manifest line, a number
 in a timing block other than a duration or its share, a VTK array value by its bits, the effective
 configuration, a file or a case on one side only) fails on a one-value change and is named in the report.
-A moved source line in a failure text passes while its file, function or message still fail; a stream an
-MPI_Abort cut short passes only where both launchers report the same abort, the stream is not the aborting
-rank's and another rank's streams are the same in both runs.  Also tests free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
+A moved source line in a failure text passes while its file, function or message still fail; the host's core
+counts in the threading line pass while every other value of that line, and the same counts on any other line,
+still fail; a stream an MPI_Abort cut short passes only where both launchers report the same abort, the stream
+is not the aborting rank's and another rank's streams are the same in both runs.  Also tests
+free_surface_rank_consistency.vtk_arrays, the VTK reader it uses."""
 from __future__ import annotations
 
 import contextlib
@@ -55,6 +57,9 @@ FAILURE_R1 = """\
 TEST_FAILURE = "/src/Code/Source/solver/Application/Tests/Unit/test_OpenVesselExamples.cpp:412: Failure\n"
 # The failure text cut short where the launcher killed the rank after another rank's MPI_Abort.
 CUT_FAILURE_R1 = "[svMultiPhysics] ERROR: New OOP solver failed: "
+# The solver's threading line on a host with {cores} cores (ApplicationDriver.cpp).
+THREADING = ("[svMultiPhysics::Application] Threading: MPI ranks=2 OMP threads/rank=1 (physical cores={cores} "
+             "logical cores={cores})\n")
 
 
 def abort_notice(rank=0, errorcode=1):
@@ -233,6 +238,39 @@ class CompareRunOutputsTest(unittest.TestCase):
                 self.assertIn("rank.1/stderr other line", out)
                 self.assertIn(new.split(":")[0], out)
                 self.edit("decks/b/rank_output/1/rank.1/stderr", new, old)
+
+    def test_the_host_core_counts_of_the_threading_line_are_not_compared(self):
+        # The base ran on a host with 16 cores, the new run on one with 18: a rank's stream and a merged log.
+        for side, cores in ((self.base, 16), (self.new, 18)):
+            self.write(side / "decks/b/rank_output/1/rank.1/stderr", THREADING.format(cores=cores))
+            self.write(side / "merged/stdout.log", THREADING.format(cores=cores) + STDOUT_R1)
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("identical=3/3", out)
+        # The mask reaches those two counts and nothing else of the line.
+        line = THREADING.format(cores=18).rstrip("\n")
+        self.assertEqual(compare_run_outputs.normalized([line]), [line.replace("=18", "=<host>")])
+        # Another value of the run is still reported beside the masked counts.
+        self.edit("decks/b/rank_output/1/rank.0/stdout", "newton_iterations=3", "newton_iterations=4")
+        rc, out = self.compare()
+        self.assertEqual(rc, 1)
+        self.assertIn("decks/b: DIFFERS\n  rank.0/stdout transient_solve line 1 of 1/1", out)
+        self.assertNotIn("rank.1/stderr", out)
+        self.edit("decks/b/rank_output/1/rank.0/stdout", "newton_iterations=4", "newton_iterations=3")
+        # Every other value of that line, and the same counts on any other line, stay compared.
+        for name, base_line, new_line in (
+                ("rank count", THREADING, THREADING.replace("ranks=2", "ranks=4")),
+                ("thread count", THREADING, THREADING.replace("threads/rank=1", "threads/rank=2")),
+                ("another label", *[THREADING.replace("Threading:", "Hardware:")] * 2),
+                ("a rank prefix", *["[R1] " + THREADING] * 2),
+                ("text after the counts", *[THREADING.replace(")\n", ") per node\n")] * 2)):
+            with self.subTest(name):
+                self.write(self.base / "decks/b/rank_output/1/rank.1/stderr", base_line.format(cores=16))
+                self.write(self.new / "decks/b/rank_output/1/rank.1/stderr", new_line.format(cores=18))
+                rc, out = self.compare()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("decks/b: DIFFERS\n  rank.1/stderr other line 1 of 1/1", out)
+                self.assertIn("identical=2/3", out)
 
     def aborted(self, side: Path, rank, rank1_stderr: str, errorcode=1):
         """decks/a of @p side as a 2-rank run that ended when rank @p rank called MPI_Abort (no notice when None),

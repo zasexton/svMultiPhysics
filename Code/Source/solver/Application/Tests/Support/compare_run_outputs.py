@@ -18,6 +18,9 @@ the names or lies below one.  Within a case every file is compared byte for byte
     a TIMING or METRICS block the shares of those durations (``<d>%``), with the padding of such lines.
     Every other number stays compared, inside a block too (its counts, any other decimal);
   - the location of the runs: the two roots, and the run directory in ``XML path:``;
+  - the host's core counts at the end of the solver's ``Threading:`` line (``(physical cores=<n> logical
+    cores=<n>)``): they describe the host, not the run.  Only those two counts and only on that line: its rank
+    and thread counts, and the same text on any other line, stay compared;
   - the run-specific names that --mask matches (a test fixture's clock-based directory name, for example);
   - the kernel compiler's remarks (``warning: <unknown>:0:0: ...``), printed when a kernel compiles and not
     when it loads from the JIT object cache;
@@ -89,6 +92,10 @@ PADDED_DURATION = re.compile(rf"\s*{DURATION.pattern}")
 # The share of a measured duration, inside a measurement block.
 SHARE = re.compile(rf"{DECIMAL}%")
 XML_PATH = re.compile(r"(XML path: ).*")
+# The solver's threading line: its last two counts are the host's cores (16 and 18 on the same VM before and
+# after a restart), the counts before them the run's ranks and threads.
+HOST_CORES = re.compile(r"^(\[svMultiPhysics::Application\] Threading: MPI ranks=\d+ OMP threads/rank=\d+ "
+                        r"\(physical cores=)\d+( logical cores=)\d+\)$")
 COMPILER_REMARK = re.compile(r"^(warning|remark): <unknown>:\d+:\d+: ")
 # A source coordinate: a C or C++ source file name followed by its line number.
 SOURCE_LINE = re.compile(r"(\S\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx)):\d+\b")
@@ -111,9 +118,9 @@ def plain(path: Path) -> Path:
 
 
 def normalized(lines, masks=()):
-    """The lines without the logger's time stamps, with host measurements, the run location, the line numbers
-    of source coordinates and the names that @p masks (compiled patterns, or (pattern, replacement) pairs)
-    match masked."""
+    """The lines without the logger's time stamps, with host measurements, the run location, the host's core
+    counts, the line numbers of source coordinates and the names that @p masks (compiled patterns, or
+    (pattern, replacement) pairs) match masked."""
     out, in_block = [], False
     for raw in lines:
         text = TIME_STAMP.sub("", raw.rstrip("\n"))
@@ -130,6 +137,7 @@ def normalized(lines, masks=()):
             text = " ".join(PADDED_DURATION.sub(" <measured> s", text).split()).replace("( ", "(")
         text = MEASURED.sub(lambda m: m.group(1) + "=<measured>", text)
         text = XML_PATH.sub(r"\1<run directory>", text)
+        text = HOST_CORES.sub(r"\1<host>\2<host>)", text)
         text = SOURCE_LINE.sub(r"\1:<line>", text)
         for mask in masks:
             pattern, replacement = mask if isinstance(mask, tuple) else (mask, "<masked>")
