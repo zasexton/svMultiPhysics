@@ -18,6 +18,8 @@
 #include "Core/FEException.h"
 #include "Forms/BoundaryFunctional.h"
 #include "Forms/JIT/ExternalCalls.h"
+#include "Forms/Vocabulary.h"
+#include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/ExactAccumulator.h"
 #include "Systems/FESystem.h"
@@ -722,6 +724,84 @@ std::vector<FunctionalFormValue> evaluateFunctionalFormsAtLevel(
     view.time = level.state_time;
     view.dt = step_length;
     return evaluateFunctionalForms(system, forms, view, comm);
+}
+
+std::optional<std::vector<Real>> evaluateNamedFunctionalSums(
+    const FESystem& system,
+    std::string_view prefix,
+    int interface_marker,
+    std::optional<geometry::CutIntegrationSide> active_side,
+    const NamedFunctionalSumNames& names,
+    std::span<const std::vector<std::string_view>> sums,
+    std::span<const Real> state,
+    Real time,
+    Real dt)
+{
+    const auto comm = activeCollectiveCommunicator(system);
+    // Not collective: every rank resolves the same names on its own declarations and snapshot.
+    const auto resolve = [&](std::string_view name) -> std::optional<forms::FormExpr> {
+        if (auto declared = functionalForm(system, prefix, name)) {
+            return declared;
+        }
+        const auto* context = system.cutIntegrationContext();
+        const auto snapshot = context != nullptr && active_side.has_value()
+                                  ? context->levelSetGeometrySnapshotForMarker(interface_marker)
+                                  : nullptr;
+        if (snapshot == nullptr) {
+            return std::nullopt;
+        }
+        const auto boundaries = interfaces::snapshotBoundaryMarkers(*snapshot);
+        for (auto& entry : declaredBoundaryFunctionalForms(system, prefix, *snapshot, boundaries, *active_side,
+                                                           names.boundary_quantities)) {
+            if (std::string_view(entry.name).substr(prefix.size()) == name) {
+                return std::move(entry.form);
+            }
+        }
+        const auto total = std::find_if(names.totals.begin(), names.totals.end(),
+                                        [&](const auto& listed) { return listed.first == name; });
+        if (total == names.totals.end()) {
+            return std::nullopt;
+        }
+        forms::FormExpr sum{};
+        for (const auto& entry : declaredBoundaryFunctionalForms(system, prefix, *snapshot, boundaries, *active_side,
+                                                                 std::span<const std::string_view>(&total->second, 1u))) {
+            sum = forms::sumOf(sum, entry.form);
+        }
+        return sum.isValid() ? sum : forms::FormExpr::constant(0.0).dI(interface_marker);
+    };
+
+    std::vector<forms::FormExpr> forms;
+    bool complete = !sums.empty();
+    for (const auto& terms : sums) {
+        forms::FormExpr sum{};
+        for (const auto name : terms) {
+            auto form = resolve(name);
+            if (!form.has_value()) {
+                complete = false;
+                break;
+            }
+            sum = forms::sumOf(sum, *form);
+        }
+        if (!complete || !sum.isValid()) {
+            complete = false;
+            break;
+        }
+        forms.push_back(std::move(sum));
+    }
+    if (collectiveAnyTrue(!complete, comm)) {
+        return std::nullopt;
+    }
+    SystemStateView view;
+    view.time = time;
+    view.dt = dt;
+    view.u = state;
+    const auto values = evaluateFunctionalForms(system, forms, view, comm);
+    std::vector<Real> out;
+    out.reserve(values.size());
+    for (const auto& value : values) {
+        out.push_back(value.value);
+    }
+    return out;
 }
 
 } // namespace systems

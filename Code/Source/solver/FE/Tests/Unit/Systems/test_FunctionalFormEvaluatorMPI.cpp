@@ -16,6 +16,7 @@
 #include "Forms/BoundaryFunctional.h"
 #include "Forms/FormExpr.h"
 #include "Forms/IntegrationDomain.h"
+#include "Interfaces/LevelSetGeometrySnapshot.h"
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 #include "Mesh/Core/InterfaceMesh.h"
 #include "Mesh/Core/MeshBase.h"
@@ -39,9 +40,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -287,7 +290,10 @@ struct StripSystem {
     std::vector<Real> u_values{};
 };
 
-[[nodiscard]] StripSystem stripSystem(MPI_Comm comm, int fitted_marker = -1)
+/// The strip system on @p comm; @p declare states functionals of the field u before setup.
+[[nodiscard]] StripSystem stripSystem(MPI_Comm comm,
+                                      int fitted_marker = -1,
+                                      const std::function<void(systems::FESystem&, const FormExpr& u)>& declare = {})
 {
     int rank = 0;
     int size = 1;
@@ -359,6 +365,9 @@ struct StripSystem {
 #else
     (void)fitted_marker;
 #endif
+    if (declare) {
+        declare(sys, FormExpr::discreteField(out.u, *space, "u"));
+    }
     systems::SetupInputs inputs;
     inputs.topology_override = topology;
     sys.setup(options, inputs);
@@ -798,6 +807,113 @@ TEST(FunctionalFormEvaluatorMPI, AFormCountThatDiffersAcrossRanksThrowsTheCaller
     int everywhere = 0;
     MPI_Allreduce(&thrown_here, &everywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     EXPECT_EQ(everywhere, 1);
+}
+
+TEST(FunctionalFormEvaluatorMPI, NamedSumsAreTheSameAtEveryRankCountAndAllOrNone)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    using Kind = systems::FunctionalKind;
+    using Measure = systems::WallMeasure;
+    // Every rank declares the functionals u and t*u*u on the boundary, and two per-boundary
+    // functionals; "local" is declared on rank 0 of the distributed system only.
+    const auto declare = [](bool local) {
+        return [local](systems::FESystem& sys, const FormExpr& u) {
+            systems::declareFunctionalForm(sys, {.name = "t.u", .kind = Kind::Integral, .form = u.dx(), .owner = "t"});
+            systems::declareFunctionalForm(sys, {.name = "t.tuu",
+                                                 .kind = Kind::Integral,
+                                                 .form = (FormExpr::time() * u * u).ds(fixture::kWallMarker),
+                                                 .owner = "t"});
+            if (local) {
+                systems::declareFunctionalForm(sys, {.name = "t.local", .kind = Kind::Integral, .form = u.dx(), .owner = "t"});
+            }
+            systems::declareWallFunctionalForm(sys, {.prefix = "t.", .quantity = "points", .kind = Kind::Measure,
+                                                     .measure = Measure::ContactLines, .integrand = FormExpr::constant(1.0),
+                                                     .owner = "t"});
+            systems::declareWallFunctionalForm(sys, {.prefix = "t.", .quantity = "u_subset", .kind = Kind::Integral,
+                                                     .measure = Measure::ActiveBoundarySubset, .integrand = u,
+                                                     .owner = "t"});
+        };
+    };
+    auto distributed = stripSystem(MPI_COMM_WORLD, -1, declare(rank == 0));
+    auto one_rank = stripSystem(MPI_COMM_SELF, -1, declare(true));
+    const auto phi = [](Real x, Real) { return x - Real{1.3}; };
+    distributed.system->setCutIntegrationContext(
+        fixture::quadStripCutContext(*distributed.mesh, phi, worldCollective(rank, size)));
+    one_rank.system->setCutIntegrationContext(fixture::quadStripCutContext(*one_rank.mesh, phi));
+
+    static constexpr std::array<std::string_view, 2> boundary_quantities{"points", "u_subset"};
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 2> totals{
+        {{"points_total", "points"}, {"u_subset_total", "u_subset"}}};
+    const systems::NamedFunctionalSumNames names{.boundary_quantities = boundary_quantities, .totals = totals};
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    constexpr Real time = Real{0.75};
+    constexpr Real dt = Real{0.125};
+    using Request = std::vector<std::vector<std::string_view>>;
+    const Request sums{{"u"}, {"tuu", "u_subset_total"}, {"points_total"}};
+    const auto evaluate = [&](StripSystem& strip, const Request& request,
+                              std::optional<svmp::FE::geometry::CutIntegrationSide> side) {
+        return systems::evaluateNamedFunctionalSums(*strip.system, "t.", fixture::kInterfaceMarker, side, names,
+                                                    request, strip.u_values, time, dt);
+    };
+    const auto values = evaluate(distributed, sums, negative);
+    const auto reference = evaluate(one_rank, sums, negative);
+    ASSERT_TRUE(values.has_value());
+    ASSERT_TRUE(reference.has_value());
+    ASSERT_EQ(values->size(), sums.size());
+    ASSERT_EQ(reference->size(), sums.size());
+    // The reference is the sums of the declared forms evaluated directly.
+    const auto& sys = *one_rank.system;
+    const auto snapshot = sys.cutIntegrationContext()->levelSetGeometrySnapshotForMarker(fixture::kInterfaceMarker);
+    ASSERT_NE(snapshot, nullptr);
+    // In declaration order on the one boundary: points, then u_subset.
+    const auto declared = systems::declaredBoundaryFunctionalForms(
+        sys, "t.", *snapshot, svmp::FE::interfaces::snapshotBoundaryMarkers(*snapshot), negative, boundary_quantities);
+    ASSERT_EQ(declared.size(), 2u);
+    ASSERT_EQ(declared[0].quantity, "points");
+    const auto u = FormExpr::discreteField(one_rank.u, *sys.fieldRecord(one_rank.u).space, "u");
+    const std::vector<FormExpr> direct_forms{
+        u.dx(), (FormExpr::time() * u * u).ds(fixture::kWallMarker) + declared[1].form, declared[0].form};
+    systems::SystemStateView view;
+    view.u = one_rank.u_values;
+    view.time = time;
+    view.dt = dt;
+    const auto direct = systems::evaluateFunctionalForms(sys, direct_forms, view, systems::CollectiveCommunicator{});
+    for (std::size_t i = 0; i < sums.size(); ++i) {
+        SCOPED_TRACE("sum " + std::to_string(i));
+        EXPECT_EQ(std::bit_cast<std::uint64_t>((*values)[i]), std::bit_cast<std::uint64_t>((*reference)[i]));
+        EXPECT_EQ(std::bit_cast<std::uint64_t>((*reference)[i]), std::bit_cast<std::uint64_t>(direct[i].value));
+        EXPECT_GT(std::abs((*values)[i]), Real{0.0});
+        double low = (*values)[i];
+        double high = (*values)[i];
+        MPI_Allreduce(MPI_IN_PLACE, &low, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &high, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        EXPECT_EQ(low, high);
+    }
+    EXPECT_NEAR((*values)[2], Real{1.0}, Real{1.0e-12}); // one contact point
+
+    // A name that one rank cannot resolve gives nothing on every rank: "local" is
+    // declared on rank 0 only, and the per-boundary names need the active side,
+    // which rank 0 alone passes here.
+    const auto nothing_everywhere = [&](const Request& request, bool side_on_rank_zero_only) {
+        const auto side = side_on_rank_zero_only && rank != 0
+                              ? std::optional<svmp::FE::geometry::CutIntegrationSide>{}
+                              : std::optional<svmp::FE::geometry::CutIntegrationSide>{negative};
+        int nothing_here = evaluate(distributed, request, side).has_value() ? 0 : 1;
+        int everywhere = 0;
+        MPI_Allreduce(&nothing_here, &everywhere, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        return everywhere == 1;
+    };
+    if (size > 1) {
+        EXPECT_TRUE(nothing_everywhere({{"u"}, {"local"}}, false));
+        EXPECT_TRUE(nothing_everywhere({{"u", "points_total"}}, true));
+    } else {
+        EXPECT_FALSE(nothing_everywhere({{"u"}, {"local"}}, false));
+    }
+    // An empty request gives nothing on every rank.
+    EXPECT_TRUE(nothing_everywhere({}, false));
 }
 
 TEST(ScalarHistoryMPI, TheFileIsTheSameAtEveryRankCount)

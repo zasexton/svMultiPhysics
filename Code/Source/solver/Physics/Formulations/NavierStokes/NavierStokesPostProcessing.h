@@ -39,6 +39,7 @@
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/FormulationBuilder.h"
+#include "FE/Systems/FunctionalFormEvaluator.h"
 #include "FE/Systems/FunctionalForms.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
 
@@ -1051,6 +1052,51 @@ struct FreeSurfaceContactWallStatement {
     return out;
 }
 
+/// The measures of the walls a free surface meets (Systems/FunctionalForms.h),
+/// named "free_surface.<m>.wall.<b>.<quantity>", in this order:
+///   wetted_area      Measure  int_{W_L} 1                      (every wall)
+///   young_energy     Stored   -gamma cos(theta_b) int_{W_L} 1  (Young walls)
+///   contact_measure  Measure  int_CL 1                          (every wall)
+/// with W_L the wall's part on the liquid side and CL its contact lines.  They
+/// read no field, so a declaration without a velocity space states them too.
+[[nodiscard]] inline std::vector<FE::systems::WallFunctionalFormDeclaration> freeSurfaceWallMeasureFunctionals(
+    int interface_marker, FE::Real surface_tension, std::span<const FreeSurfaceContactWallStatement> walls)
+{
+    using FE::forms::FormExpr;
+    using Kind = FE::systems::FunctionalKind;
+    using Measure = FE::systems::WallMeasure;
+    const std::string owner = "IncompressibleNavierStokesVMSModule.FreeSurfaceBoundary";
+    const std::string prefix = freeSurfaceFunctionalName(interface_marker, "");
+    const auto one = FormExpr::constant(1.0);
+    std::vector<std::pair<int, FormExpr>> young;
+    for (const auto& wall : walls) {
+        if (wall.equilibrium_contact_angle_radians.has_value()) {
+            young.emplace_back(wall.boundary_marker,
+                               FormExpr::constant(-surface_tension * std::cos(*wall.equilibrium_contact_angle_radians)));
+        }
+    }
+    std::vector<FE::systems::WallFunctionalFormDeclaration> out{
+        {.prefix = prefix, .quantity = "wetted_area", .kind = Kind::Measure, .measure = Measure::ActiveBoundarySubset,
+         .integrand = one, .owner = owner}};
+    if (!young.empty()) {
+        out.push_back({.prefix = prefix, .quantity = "young_energy", .kind = Kind::Stored,
+                       .measure = Measure::ActiveBoundarySubset, .by_wall = std::move(young), .owner = owner});
+    }
+    out.push_back({.prefix = prefix, .quantity = "contact_measure", .kind = Kind::Measure,
+                   .measure = Measure::ContactLines, .integrand = one, .owner = owner});
+    return out;
+}
+
+/// The wall measures the named sums of a free surface read (FE::systems::evaluateNamedFunctionalSums): the
+/// quantities of freeSurfaceWallMeasureFunctionals on one wall and their totals over the snapshot's walls.
+[[nodiscard]] inline FE::systems::NamedFunctionalSumNames freeSurfaceNamedFunctionalSumNames()
+{
+    static constexpr std::array<std::string_view, 3> wall_quantities{"wetted_area", "young_energy", "contact_measure"};
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 3> totals{
+        {{"wetted_wall_area", "wetted_area"}, {"young_wall_energy", "young_energy"}, {"contact_measure", "contact_measure"}}};
+    return {.boundary_quantities = wall_quantities, .totals = totals};
+}
+
 /// Declares energies and wall functionals from the registered declarations.
 /// Boundary selection and order follow this module's free surfaces. All selected
 /// records must already exist; check that invariant before declaring any forms.
@@ -1084,6 +1130,10 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
         }
         const auto walls = freeSurfaceContactWallStatements(record->parameters);
         for (auto& declaration : freeSurfaceWallFunctionals(statement, walls)) {
+            F.wallFunctional(std::move(declaration));
+        }
+        for (auto& declaration : freeSurfaceWallMeasureFunctionals(statement.interface_marker,
+                                                                   statement.surface_tension, walls)) {
             F.wallFunctional(std::move(declaration));
         }
     }

@@ -47,8 +47,11 @@
 #include "Core/Types.h"
 #include "Forms/FormExpr.h"
 
+#include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace svmp {
@@ -57,6 +60,7 @@ namespace assembly {
 class CutIntegrationContext;
 class FunctionalAssembler;
 } // namespace assembly
+namespace geometry { enum class CutIntegrationSide : std::uint8_t; }
 
 namespace systems {
 
@@ -153,6 +157,47 @@ struct FunctionalFormValue {
     Real step_length,
     const CollectiveCommunicator& comm,
     std::string_view count_text);
+
+/// The names of per-boundary functionals that evaluateNamedFunctionalSums
+/// resolves on the snapshot of an interface (the caller's data).
+struct NamedFunctionalSumNames {
+    /// The quantities of the per-boundary functionals (FunctionalForms.h) that
+    /// a name may select on one boundary of the snapshot.
+    std::span<const std::string_view> boundary_quantities{};
+    /// (total, quantity): a total is the sum of the quantity's per-boundary
+    /// functionals over the boundaries of the snapshot.
+    std::span<const std::pair<std::string_view, std::string_view>> totals{};
+};
+
+/**
+ * @brief The values of named sums of the declared functionals of one interface.
+ *
+ * Each list of @p sums names functionals whose sum is evaluated as one form on
+ * @p state, with the clock (@p time, @p dt) and the exact reduction of
+ * evaluateFunctionalForms.  A name resolves, in this order, to
+ *   - the functional declared as @p prefix followed by the name (functionalForm);
+ *   - with @p active_side, the per-boundary functional of that name, one of
+ *     @p names.boundary_quantities on a boundary of the snapshot bound to
+ *     @p interface_marker in the system's cut integration context
+ *     (declaredBoundaryFunctionalForms over snapshotBoundaryMarkers);
+ *   - with @p active_side, a total of @p names.totals on that snapshot: the sum
+ *     of its quantity's per-boundary functionals in boundary order, or the zero
+ *     form 0 dI(@p interface_marker) when there is none.
+ * When @p sums or one of its lists is empty, or a name is unresolved on some
+ * rank (collectiveAnyTrue), every rank returns nothing and nothing is
+ * evaluated.  Collective over the system's active communicator
+ * (activeCollectiveCommunicator).
+ */
+[[nodiscard]] std::optional<std::vector<Real>> evaluateNamedFunctionalSums(
+    const FESystem& system,
+    std::string_view prefix,
+    int interface_marker,
+    std::optional<geometry::CutIntegrationSide> active_side,
+    const NamedFunctionalSumNames& names,
+    std::span<const std::vector<std::string_view>> sums,
+    std::span<const Real> state,
+    Real time,
+    Real dt);
 
 } // namespace systems
 } // namespace FE

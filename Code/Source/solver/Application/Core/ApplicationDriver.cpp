@@ -13,6 +13,7 @@
 #include "Application/Core/OopMpiLog.h"
 #include "Application/Core/SimulationBuilder.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "Physics/Options/NavierStokesRegistration.h"
 #include "Application/Translators/EquationTranslator.h"
 #include "Application/Translators/LevelSetConfigurationParsing.h"
@@ -78,6 +79,7 @@
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/CutIntegrationInvalidation.h"
+#include "FE/Systems/FunctionalFormEvaluator.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/TimeIntegrator.h"
 #include "FE/Systems/TransientSystem.h"
@@ -2719,11 +2721,40 @@ std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(
 using svmp::Physics::formulations::navier_stokes::free_surface::acceptedFunctionalDeclarationContentKey;
 using svmp::Physics::formulations::navier_stokes::free_surface::currentAcceptedFunctionalLayouts;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateDeclaredAcceptedFunctionals;
-using svmp::Physics::formulations::navier_stokes::free_surface::evaluateDeclaredFreeSurfaceFunctionals;
 using svmp::Physics::formulations::navier_stokes::free_surface::levelSetMaintenanceFunctionalValues;
 using svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFunctionalCoverage;
 using svmp::Physics::formulations::navier_stokes::free_surface::requireCommunicatorConsistentAcceptedFunctionalCoverage;
 using svmp::Physics::formulations::navier_stokes::free_surface::recordAcceptedFunctionals;
+
+/// The named sums of the declared functionals of one free surface on @p solution at (time, dt) (D49 step E4): FE's
+/// evaluateNamedFunctionalSums with the formulation's prefix and name data (NavierStokesPostProcessing.h), on the
+/// active side of the interface's record declaration (none without one).  Collective.
+std::optional<std::vector<svmp::FE::Real>> evaluateDeclaredFreeSurfaceFunctionals(
+    const svmp::FE::systems::FESystemHandle& sim,
+    int interface_marker,
+    std::span<const std::vector<std::string_view>> sums,
+    std::span<const svmp::FE::Real> solution,
+    svmp::FE::Real time,
+    svmp::FE::Real dt)
+{
+  if (!sim.fe_system) {
+    throw std::runtime_error(
+        "[svMultiPhysics::Application] Declared free-surface functionals require an FE system.");
+  }
+  namespace post = svmp::Physics::formulations::navier_stokes::post;
+  const auto& system = *sim.fe_system;
+  const auto records =
+      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations();
+  const auto record = std::find_if(records.begin(), records.end(), [&](const auto& declaration) {
+    return declaration.interface_marker == interface_marker;
+  });
+  const auto active_side = record != records.end()
+                               ? std::optional<svmp::FE::geometry::CutIntegrationSide>(record->parameters.active_side)
+                               : std::nullopt;
+  return svmp::FE::systems::evaluateNamedFunctionalSums(
+      system, post::freeSurfaceFunctionalName(interface_marker, ""), interface_marker, active_side,
+      post::freeSurfaceNamedFunctionalSumNames(), sums, solution, time, dt);
+}
 
 // The accepted-stage diagnostics of the two-fluid interface are an FE
 // service (FE/LevelSet/TwoFluidAcceptedStage.h);

@@ -29,10 +29,11 @@ namespace application_test::declared_free_surface_functionals {
 
 /// Declares @p declaration in the functional records of @p system and the
 /// formulation's energy functionals of the same interface, with the
-/// coefficients of the declaration (post::freeSurfaceEnergyFunctionals).
+/// coefficients of the declaration (post::freeSurfaceEnergyFunctionals), and
+/// the measures of its walls (post::freeSurfaceWallMeasureFunctionals).
 /// Without a velocity space only the functionals of the geometry are
 /// declared (liquid volume, liquid-gas area and surface energy, the same
-/// forms).  Call before the system is set up.
+/// forms, and the wall measures).  Call before the system is set up.
 inline void declareFreeSurfaceFunctionalWithForms(
     svmp::FE::systems::FESystem& system,
     svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration declaration,
@@ -48,6 +49,7 @@ inline void declareFreeSurfaceFunctionalWithForms(
                               ? svmp::FE::forms::CutVolumeSide::Positive
                               : svmp::FE::forms::CutVolumeSide::Negative;
         const auto gamma = declaration.parameters.surface_tension;
+        const auto walls = post::freeSurfaceContactWallStatements(declaration.parameters);
         const std::string owner = "IncompressibleNavierStokesVMSModule.FreeSurfaceBoundary";
         svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(std::move(declaration));
         const auto one = FormExpr::constant(1.0);
@@ -60,6 +62,9 @@ inline void declareFreeSurfaceFunctionalWithForms(
         svmp::FE::systems::declareFunctionalForm(
             system, {.name = post::freeSurfaceFunctionalName(m, "liquid_gas_surface_energy"), .kind = Kind::Stored,
                      .form = FormExpr::constant(gamma).dI(m), .owner = owner});
+        for (auto& measure : post::freeSurfaceWallMeasureFunctionals(m, gamma, walls)) {
+            svmp::FE::systems::declareWallFunctionalForm(system, std::move(measure));
+        }
         return;
     }
     post::FreeSurfaceEnergyStatement statement;
@@ -85,9 +90,13 @@ inline void declareFreeSurfaceFunctionalWithForms(
         statement.external_pressure = declaration.external_pressure_power_parameters->external_pressure;
     }
     statement.endpoint_functional_power = declaration.endpoint_functional_power_enabled;
+    const auto walls = post::freeSurfaceContactWallStatements(declaration.parameters);
     svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(std::move(declaration));
     for (auto& functional : post::freeSurfaceEnergyFunctionals(statement)) {
         svmp::FE::systems::declareFunctionalForm(system, std::move(functional));
+    }
+    for (auto& measure : post::freeSurfaceWallMeasureFunctionals(statement.interface_marker, statement.surface_tension, walls)) {
+        svmp::FE::systems::declareWallFunctionalForm(system, std::move(measure));
     }
 }
 

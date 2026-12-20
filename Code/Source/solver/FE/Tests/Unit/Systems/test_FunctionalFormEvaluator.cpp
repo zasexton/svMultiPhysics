@@ -529,6 +529,169 @@ TEST(FunctionalFormEvaluator, EvaluatesAtTheClockOfAnIssuedLevelOnSimplexAndQuad
     }
 }
 
+TEST(FunctionalFormEvaluator, EvaluatesNamedSumsOfDeclaredFunctionalsOnSimplexAndQuadSnapshots)
+{
+    constexpr Real time = Real{1.5};
+    constexpr Real dt = Real{0.25};
+    const auto negative = svmp::FE::geometry::CutIntegrationSide::Negative;
+    const auto positive = svmp::FE::geometry::CutIntegrationSide::Positive;
+    // The caller's names: three per-boundary quantities, their totals, and the
+    // total of a quantity nothing declares.
+    static constexpr std::array<std::string_view, 3> boundary_quantities{"points", "subset", "scaled"};
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> totals{
+        {{"points_total", "points"}, {"subset_total", "subset"}, {"scaled_total", "scaled"}, {"absent_total", "absent"}}};
+    const systems::NamedFunctionalSumNames names{.boundary_quantities = boundary_quantities, .totals = totals};
+    using Request = std::vector<std::vector<std::string_view>>;
+
+    const auto check = [&](const std::shared_ptr<const svmp::FE::assembly::IMeshAccess>& mesh,
+                           GlobalIndex vertex_count,
+                           svmp::FE::ElementType type,
+                           const std::shared_ptr<const svmp::FE::interfaces::LevelSetGeometrySnapshot>& snapshot,
+                           int interface_marker,
+                           Real cell_measure,
+                           Real expected_subset_measure,
+                           std::size_t positive_parts) {
+        auto space = std::make_shared<svmp::FE::spaces::H1Space>(type, 1);
+        systems::FESystem sys(mesh);
+        const auto u_field = sys.addField(systems::FieldSpec{.name = "u", .space = space, .components = 1});
+        const auto u = FormExpr::discreteField(u_field, *space, "u");
+        const auto clock = (FormExpr::time() + Real{2.0} * FormExpr::timeStep()).dx();
+        using Kind = systems::FunctionalKind;
+        systems::declareFunctionalForm(sys, {.name = "t.area", .kind = Kind::Measure, .form = one().dx(), .owner = "t"});
+        systems::declareFunctionalForm(sys, {.name = "t.clock", .kind = Kind::Integral, .form = clock, .owner = "t"});
+        systems::declareFunctionalForm(sys, {.name = "t.u", .kind = Kind::Integral, .form = u.dx(), .owner = "t"});
+        using Measure = systems::WallMeasure;
+        const auto declare = [&](const char* quantity, Measure measure, FormExpr integrand) {
+            systems::declareWallFunctionalForm(sys, {.prefix = "t.",
+                                                     .quantity = quantity,
+                                                     .kind = Kind::Measure,
+                                                     .measure = measure,
+                                                     .integrand = std::move(integrand),
+                                                     .owner = "t"});
+        };
+        declare("points", Measure::ContactLines, one());
+        declare("subset", Measure::ActiveBoundarySubset, one());
+        declare("scaled", Measure::ActiveBoundarySubset, FormExpr::constant(-2.5));
+        declare("other", Measure::ActiveBoundarySubset, u); // not one of the caller's quantities
+        std::vector<Real> u_values;
+        ASSERT_NO_FATAL_FAILURE(setUpOnOneRank(sys, *mesh, vertex_count, u_field, planeU, u_values));
+        auto context = std::make_shared<svmp::FE::assembly::CutIntegrationContext>();
+        context->addLevelSetGeometrySnapshot(snapshot);
+        sys.setCutIntegrationContext(context);
+
+        // The per-boundary forms of the declarations on the snapshot's one boundary.
+        const auto boundaries = svmp::FE::interfaces::snapshotBoundaryMarkers(*snapshot);
+        ASSERT_EQ(boundaries.size(), 1u);
+        const std::vector<std::string_view> all{"points", "subset", "scaled", "other"};
+        const auto declared = systems::declaredBoundaryFunctionalForms(sys, "t.", *snapshot, boundaries, negative, all);
+        ASSERT_EQ(declared.size(), all.size());
+        // A per-boundary name is the declared name without the prefix.
+        const std::string subset_name = declared[1].name.substr(2);
+        const std::string other_name = declared[3].name.substr(2);
+
+        const Request sums{{"area"},         {"clock"},       {"points_total"}, {"subset_total", "scaled_total"},
+                           {subset_name},    {"absent_total"}, {"u", "area"}};
+        const auto values =
+            systems::evaluateNamedFunctionalSums(sys, "t.", interface_marker, negative, names, sums, u_values, time, dt);
+        ASSERT_TRUE(values.has_value());
+        ASSERT_EQ(values->size(), sums.size());
+        // Bit for bit the values of the same sums of the declared forms, evaluated on the view (time, dt, u).
+        const std::vector<FormExpr> direct_forms{one().dx(),
+                                                 clock,
+                                                 declared[0].form,
+                                                 declared[1].form + declared[2].form,
+                                                 declared[1].form,
+                                                 FormExpr::constant(0.0).dI(interface_marker),
+                                                 u.dx() + one().dx()};
+        systems::SystemStateView view;
+        view.u = u_values;
+        view.time = time;
+        view.dt = dt;
+        const systems::CollectiveCommunicator comm{};
+        const auto direct = systems::evaluateFunctionalForms(sys, direct_forms, view, comm);
+        ASSERT_EQ(direct.size(), sums.size());
+        for (std::size_t i = 0; i < sums.size(); ++i) {
+            SCOPED_TRACE(i);
+            EXPECT_EQ(std::bit_cast<std::uint64_t>((*values)[i]), std::bit_cast<std::uint64_t>(direct[i].value));
+        }
+        EXPECT_NEAR((*values)[0], cell_measure, Real{1.0e-12});
+        EXPECT_EQ((*values)[1], (time + Real{2.0} * dt) * (*values)[0]); // the clock reaches the forms
+        EXPECT_NEAR((*values)[2], Real{1.0}, Real{1.0e-12});            // one contact point
+        EXPECT_NEAR((*values)[3], Real{-1.5} * expected_subset_measure, Real{1.0e-12});
+        EXPECT_NEAR((*values)[4], expected_subset_measure, Real{1.0e-12});
+        EXPECT_EQ((*values)[5], Real{0.0}); // a total without a form is the zero form
+
+        // The other side selects the boundary's other parts.
+        const std::vector<std::string_view> subset{"subset"};
+        const auto positive_forms = systems::declaredBoundaryFunctionalForms(sys, "t.", *snapshot, boundaries, positive, subset);
+        ASSERT_EQ(positive_forms.size(), positive_parts);
+        const std::vector<FormExpr> positive_total{positive_forms.empty() ? FormExpr::constant(0.0).dI(interface_marker)
+                                                                          : positive_forms.front().form};
+        const auto on_positive = systems::evaluateNamedFunctionalSums(sys, "t.", interface_marker, positive, names,
+                                                                      Request{{"subset_total"}}, u_values, time, dt);
+        ASSERT_TRUE(on_positive.has_value());
+        EXPECT_EQ(std::bit_cast<std::uint64_t>(on_positive->front()),
+                  std::bit_cast<std::uint64_t>(systems::evaluateFunctionalForms(sys, positive_total, view, comm).front().value));
+        // A per-boundary name selects the parts on the caller's side: none on the quad's positive side.
+        const auto positive_named = systems::evaluateNamedFunctionalSums(sys, "t.", interface_marker, positive, names,
+                                                                         Request{{subset_name}}, u_values, time, dt);
+        ASSERT_EQ(positive_named.has_value(), !positive_forms.empty());
+        if (positive_named.has_value()) {
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(positive_named->front()),
+                      std::bit_cast<std::uint64_t>(on_positive->front()));
+            EXPECT_NE(positive_named->front(), (*values)[4]);
+        }
+
+        // All or none: nothing when the request or a list is empty or a name is unresolved.
+        const auto none = [&](const Request& request,
+                              std::optional<svmp::FE::geometry::CutIntegrationSide> side,
+                              int marker) {
+            return !systems::evaluateNamedFunctionalSums(sys, "t.", marker, side, names, request, u_values, time, dt)
+                        .has_value();
+        };
+        EXPECT_TRUE(none({}, negative, interface_marker));
+        EXPECT_TRUE(none({{}}, negative, interface_marker));
+        EXPECT_TRUE(none({{"area"}, {}}, negative, interface_marker));
+        EXPECT_TRUE(none({{"area", "missing"}}, negative, interface_marker));
+        EXPECT_TRUE(none({{"area"}, {"missing"}}, negative, interface_marker));
+        EXPECT_TRUE(none({{"t.area"}}, negative, interface_marker)); // the prefix is not part of a name
+        EXPECT_TRUE(none({{other_name}}, negative, interface_marker)); // a quantity the caller does not list
+        // Without an active side, or without a snapshot bound to the marker, only declared names resolve.
+        EXPECT_TRUE(none({{"subset_total"}}, std::nullopt, interface_marker));
+        EXPECT_TRUE(none({{subset_name}}, std::nullopt, interface_marker));
+        EXPECT_TRUE(none({{"subset_total"}}, negative, interface_marker + 1000));
+        EXPECT_FALSE(none({{"area"}}, std::nullopt, interface_marker));
+        EXPECT_FALSE(none({{"area"}}, negative, interface_marker + 1000));
+    };
+
+    {
+        SCOPED_TRACE("Quad4");
+        // The vertical line x = kInterfaceX meets the boundary y = 0 at one
+        // point; its negative part is [0, kInterfaceX], and the snapshot has
+        // no positive part.
+        auto mesh = std::make_shared<fixture::QuadStripMeshAccess>(0, 1, kCellCount, kExtent);
+        const auto snapshot =
+            fixture::buildQuadStripSnapshot(*mesh, [](Real x, Real) { return x - kInterfaceX; }, {});
+        check(mesh, mesh->numVertices(), svmp::FE::ElementType::Quad4, snapshot, fixture::kInterfaceMarker,
+              kExtent, kInterfaceX, 0u);
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        namespace quad_cut = svmp::FE::testing::quad_cut;
+        constexpr int boundary_marker = 17;
+        constexpr int interface_marker = 151;
+        auto mesh = std::make_shared<quad_cut::SingleQuadBoundaryMesh>(
+            boundary_marker, 0, 1, 0, true, svmp::FE::ElementType::Triangle3,
+            std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+            /*expose_opposite_face=*/true);
+        // phi = y - 1/2 meets the boundary x = 0 at (0, 1/2); the negative part
+        // of the boundary is y = 0 and x = 0 below that point.
+        const auto snapshot =
+            quad_cut::triangleCutSnapshot(*mesh, interface_marker, boundary_marker, {{-0.5, -0.5, 0.5}});
+        check(mesh, 3, svmp::FE::ElementType::Triangle3, snapshot, interface_marker, Real{0.5}, Real{1.5}, 1u);
+    }
+}
+
 TEST(FunctionalFormEvaluator, ReadsTheBoundaryNormalOfAFlatWall)
 {
     // The wall y = 0: its rules' boundary normal is the configured wall normal (0, -1).

@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -4040,6 +4041,63 @@ TEST(NavierStokesPostProcessing, StatesTheContactLineChannelsWithTheRuleWallNorm
     EXPECT_TRUE(svmp::FE::systems::isSumOfIntegrals(svmp::FE::systems::wallFunctionalForm(functionals[3], 3, {}, wetted_3)));
 }
 
+TEST(NavierStokesPostProcessing, StatesTheWallMeasuresWithTheDeclaredAngles)
+{
+    // Young walls 9 and 3 of interface 7: the three measures read no field, so they need no velocity space.
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    using Kind = svmp::FE::systems::FunctionalKind;
+    using Measure = svmp::FE::systems::WallMeasure;
+    constexpr Real gamma = 0.07;
+    free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
+    parameters.surface_tension = gamma;
+    parameters.young_wall_coefficients = {{.boundary_marker = 9, .equilibrium_contact_angle_radians = 1.5},
+                                          {.boundary_marker = 3, .equilibrium_contact_angle_radians = 1.0}};
+    const auto walls = post::freeSurfaceContactWallStatements(parameters);
+    const auto measures = post::freeSurfaceWallMeasureFunctionals(7, gamma, walls);
+    ASSERT_EQ(measures.size(), 3u);
+    const std::vector<std::string> quantities{"wetted_area", "young_energy", "contact_measure"};
+    const std::vector<Kind> kinds{Kind::Measure, Kind::Stored, Kind::Measure};
+    const std::vector<Measure> domains{Measure::ActiveBoundarySubset, Measure::ActiveBoundarySubset,
+                                       Measure::ContactLines};
+    for (std::size_t i = 0; i < measures.size(); ++i) {
+        const auto& measure = measures[i];
+        SCOPED_TRACE(measure.quantity);
+        EXPECT_EQ(measure.prefix, "free_surface.7.");
+        EXPECT_EQ(measure.quantity, quantities[i]);
+        EXPECT_EQ(measure.kind, kinds[i]);
+        EXPECT_EQ(measure.measure, domains[i]);
+        EXPECT_EQ(measure.owner, "IncompressibleNavierStokesVMSModule.FreeSurfaceBoundary");
+        // The wetted area and the contact measure integrate 1 over every wall.
+        EXPECT_EQ(measure.integrand.isValid(), i != 1u);
+        if (measure.integrand.isValid()) {
+            EXPECT_EQ(formExprTreeHash(measure.integrand), formExprTreeHash(FormExpr::constant(1.0)));
+        }
+        EXPECT_EQ(measure.by_wall.empty(), i != 1u);
+    }
+    // The Young energy of wall b integrates -gamma cos(theta_b), bit for bit, by ascending marker.
+    ASSERT_EQ(measures[1].by_wall.size(), 2u);
+    EXPECT_EQ(measures[1].by_wall[0].first, 3);
+    EXPECT_EQ(measures[1].by_wall[1].first, 9);
+    EXPECT_EQ(formExprTreeHash(measures[1].by_wall[0].second), formExprTreeHash(FormExpr::constant(-gamma * std::cos(1.0))));
+    EXPECT_EQ(formExprTreeHash(measures[1].by_wall[1].second), formExprTreeHash(FormExpr::constant(-gamma * std::cos(1.5))));
+    EXPECT_EQ(svmp::FE::systems::wallFunctionalName(measures[1], 9), "free_surface.7.wall.9.young_energy");
+    // Without a wall angle no Young energy is declared.
+    const auto without_angles = post::freeSurfaceWallMeasureFunctionals(7, gamma, {});
+    ASSERT_EQ(without_angles.size(), 2u);
+    EXPECT_EQ(without_angles[0].quantity, "wetted_area");
+    EXPECT_EQ(without_angles[1].quantity, "contact_measure");
+
+    // The names the named sums read: the three quantities and their totals over the walls.
+    const auto names = post::freeSurfaceNamedFunctionalSumNames();
+    ASSERT_EQ(names.boundary_quantities.size(), quantities.size());
+    for (std::size_t i = 0; i < quantities.size(); ++i) {
+        EXPECT_EQ(names.boundary_quantities[i], quantities[i]);
+    }
+    const std::vector<std::pair<std::string_view, std::string_view>> totals{
+        {"wetted_wall_area", "wetted_area"}, {"young_wall_energy", "young_energy"}, {"contact_measure", "contact_measure"}};
+    EXPECT_TRUE(std::equal(names.totals.begin(), names.totals.end(), totals.begin(), totals.end()));
+}
+
 TEST(NavierStokesPostProcessing, DeclaresSelectedEnergiesFromRegisteredFunctionalData)
 {
     namespace ns = svmp::Physics::formulations::navier_stokes;
@@ -4127,10 +4185,11 @@ TEST(NavierStokesPostProcessing, DeclaresSelectedEnergiesFromRegisteredFunctiona
         }
     }
     EXPECT_EQ(offset, actual.size());
+    // Per interface: wetted_area_rate, then the wall measures wetted_area and contact_measure (no Young wall).
     const auto walls = wallFunctionalForms(system);
-    ASSERT_EQ(walls.size(), 2u);
+    ASSERT_EQ(walls.size(), 6u);
     EXPECT_EQ(walls[0].prefix, "free_surface.9.");
-    EXPECT_EQ(walls[1].prefix, "free_surface.7.");
+    EXPECT_EQ(walls[3].prefix, "free_surface.7.");
 }
 
 TEST(NavierStokesWeakVelocityDirichlet, ConditionGammaScalesTheNitschePenalty)

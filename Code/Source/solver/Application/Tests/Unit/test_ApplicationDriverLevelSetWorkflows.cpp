@@ -5953,6 +5953,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::systems::declareFunctionalForm(*system, std::move(declaration));
     }
     ASSERT_TRUE(time_scaled);
+    for (auto& measure : post::freeSurfaceWallMeasureFunctionals(
+             interface_marker, gamma, post::freeSurfaceContactWallStatements(parameters))) {
+      svmp::FE::systems::declareWallFunctionalForm(*system, std::move(measure));
+    }
   }
   ASSERT_NO_THROW(system->setup({}));
 
@@ -6187,6 +6191,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
     statement.endpoint_functional_power = true;
     for (auto& declaration : post::freeSurfaceEnergyFunctionals(statement)) {
       svmp::FE::systems::declareFunctionalForm(*system, std::move(declaration));
+    }
+    for (auto& measure : post::freeSurfaceWallMeasureFunctionals(
+             interface_marker, gamma, post::freeSurfaceContactWallStatements(parameters))) {
+      svmp::FE::systems::declareWallFunctionalForm(*system, std::move(measure));
     }
   }
   ASSERT_NO_THROW(system->setup({}));
