@@ -201,6 +201,49 @@ TEST(SystemCollectivesMPI, ReductionsAgreeOnEveryRank)
     EXPECT_EQ(maximum, static_cast<std::uint64_t>(10 + size - 1));
 }
 
+// An int minimum and maximum read through the double services, an every-rank
+// flag read as the negation of collectiveAnyTrue of its negation, a sum of
+// 0/1 flags tested against zero read as collectiveAnyTrue, and a count sum
+// read through collectiveSumSize equal the raw reductions they stand for:
+// every int is exact in a double, and the counts stay below 2^63.
+TEST(SystemCollectivesMPI, IntAndCountAgreementsThroughTheServicesMatchTheRawReductions)
+{
+    const auto comm = world();
+    const int rank = worldRank();
+    const int size = worldSize();
+
+    const int value = rank == 0          ? std::numeric_limits<int>::min()
+                      : rank == size - 1 ? std::numeric_limits<int>::max()
+                                         : -rank;
+    int raw_minimum = value;
+    int raw_maximum = value;
+    MPI_Allreduce(&value, &raw_minimum, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&value, &raw_maximum, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    EXPECT_EQ(static_cast<int>(systems::collectiveMinDouble(value, comm)), raw_minimum);
+    EXPECT_EQ(static_cast<int>(systems::collectiveMaxDouble(value, comm)), raw_maximum);
+
+    for (const bool everywhere : {true, false}) {
+        const bool local = everywhere || rank != size - 1;
+        int raw_all = local ? 1 : 0;
+        MPI_Allreduce(MPI_IN_PLACE, &raw_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        EXPECT_EQ(!systems::collectiveAnyTrue(!local, comm), raw_all != 0) << "everywhere " << everywhere;
+    }
+
+    for (const bool on_last_rank : {true, false}) {
+        const bool local = on_last_rank && rank == size - 1;
+        const int flag = local ? 1 : 0;
+        int raw_flag_sum = 0;
+        MPI_Allreduce(&flag, &raw_flag_sum, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        EXPECT_EQ(systems::collectiveAnyTrue(local, comm), raw_flag_sum != 0) << "on last rank " << on_last_rank;
+    }
+
+    const std::uint64_t count = (std::uint64_t{1} << 40u) + static_cast<std::uint64_t>(rank);
+    std::uint64_t raw_sum = 0u;
+    MPI_Allreduce(&count, &raw_sum, 1, MPI_UINT64_T, MPI_SUM, MPI_COMM_WORLD);
+    EXPECT_EQ(static_cast<std::uint64_t>(systems::collectiveSumSize(static_cast<std::size_t>(count), comm)),
+              raw_sum);
+}
+
 TEST(SystemCollectivesMPI, PhaseFailureOnOneRankThrowsOnEveryRank)
 {
     const auto comm = world();
