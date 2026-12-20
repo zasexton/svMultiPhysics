@@ -55,6 +55,7 @@
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
 #include "FE/Systems/TimeSeries.h"
+#include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 
 #include <algorithm>
 #include <array>
@@ -2052,6 +2053,8 @@ inline constexpr FE::systems::PlanarMaterialSlotTexts planarMaterialSlotTexts{
     .background_record = "incomplete unchanged flow history row record",
     .background_slot = "two unchanged flow history rows use the same basis slot",
     .background_incidence = "an unchanged flow history row has no owned cell incidence",
+    .support_label = "identify accepted flow system and geometry",
+    .support_mesh = "material flow restart requires native mesh support",
     .capture_size_label = "validate native flow history vector sizes",
     .capture_size = "invalid native flow history vector sizes",
     .capture_clock_label = "capture native flow history metadata",
@@ -2081,6 +2084,40 @@ inline constexpr FE::systems::PlanarMaterialRegionTexts planarMaterialRegionText
     .stage_agreement = "material flow stage",
     .field_family = "planar flow history requires component-wise Triangle3 P1 unknowns",
     .slots = planarMaterialSlotTexts};
+
+/// The texts of the carried material's restart packet (FE::timestepping::writeTimeHistoryPacket).
+inline constexpr FE::timestepping::TimeHistoryPacketTexts planarMaterialHistoryPacketTexts{
+    .rows_label = "identify physical rows of the native flow packet",
+    .rows_fields = "material restart requires differential velocity and endpoint pressure",
+    .rows_space = "material restart field has no function space",
+    .rows_repeated = "material restart has a repeated or out-of-range native row",
+    .rows_missing = "material restart does not identify every native vector row",
+    .clock = "invalid native flow restart clock",
+    .write_label = "prepare native flow restart slots",
+    .write_slots = "invalid native flow restart history depth or rate allocation",
+    .write_slot_size = "native flow restart slot has the wrong vector size",
+    .write_size = "native flow restart packet is too large",
+    .write_agreement_label = "pack native flow restart",
+    .write_disagreement = "native flow restart fields, support or clocks differ across ranks",
+    .read_agreement_label = "read native flow restart",
+    .read_disagreement = "native flow restart packets differ across ranks",
+    .read_check_label = "check native flow restart packet",
+    .read_check = "invalid native flow restart version or checksum",
+    .read_validate_label = "validate native flow restart layout and slots",
+    .read_identity = "native flow restart belongs to a different geometry, field schema or basis",
+    .read_clock_header = "invalid native flow restart clock header",
+    .read_count = "native flow restart coefficient count differs from the receiving layout",
+    .read_allocate_label = "allocate native flow restart vectors",
+    .receiving_label = "check receiving native flow vector layouts",
+    .receiving_rows = "native flow restart requires ordered, unique, in-range owned rows",
+    .receiving_layouts = "native flow restart vectors have incompatible local layouts",
+    .receiving_view = "native flow restart requires a receiving assembly view or a complete local span",
+    .receiving_communication_label = "receiving native flow vector communication",
+    .receiving_communication = "native flow restart vectors disagree on backend communication",
+    .receiving_owners = "native flow restart requires exactly one backend owner for every FE row",
+    .receiving_ownership_label = "receiving native flow vector ownership",
+    .receiving_coverage_label = "check receiving native flow row coverage",
+    .receiving_multiple_owners = "native flow restart FE row has multiple backend owners"};
 
 /// The texts of the carried liquid's pressure-constant certificate (FE::analysis::addConstantModeWorkCertificate).
 inline constexpr FE::analysis::ConstantModeWorkTexts constantModeWorkTexts{

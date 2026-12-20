@@ -12,13 +12,14 @@
 #include "FE/Spaces/H1Space.h"
 #include "FE/Spaces/ProductSpace.h"
 #include "FE/Systems/FESystem.h"
+#include "FE/Systems/PlanarMaterialP1Projection.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/Tests/Support/RecordingStepParticipant.h"
 #include "FE/TimeStepping/GeneralizedAlpha.h"
+#include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
 #include "Mesh/Mesh.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 namespace svmp::Physics::test {
@@ -35,6 +36,15 @@ constexpr double h = 1./32, rho = 2., v0 = 5./8, v1 = -3./8;
 /// The goldens of the traced contact runs (P1.6.1), by run, as in test_PlanarMaterialFlowStep.cpp; both ranks
 /// record the same lines.
 const F::test::StepTraceGolden& traceGolden(const std::string& name);
+
+/// The row identity of a history of the module's carried region (the system's region attachment) on the material
+/// support `layout` of `cut`.
+F::systems::PersistentRowIdentity rowIdentity(const F::systems::FESystem& system,
+                                              const F::dofs::PlanarMaterialP1Layout& layout, const Cut& cut)
+{
+    return F::systems::planarMaterialHistoryRowIdentity(
+        system, *system.findAttachment<F::systems::PlanarMaterialRegion>(), layout, cut);
+}
 
 struct Encounter {
     bool graze{};
@@ -364,8 +374,8 @@ void firstContact(double dt, Encounter options = {})
         next_dt = next;
         if (localized && !adaptive) {
             checkpoint = F::systems::packPlanarMaterialCheckpoint(cut, access, comm);
-            history_words = flow::packPlanarMaterialTimeHistory(system, history,
-                system.findFieldByName("u"), system.findFieldByName("p"), layout, cut);
+            history_words = ts::writeTimeHistoryPacket(system, history, rowIdentity(system, layout, cut),
+                                                       flow::planarMaterialHistoryPacketTexts);
         }
     };
     const auto report = flow::runPlanarMaterialFlow(transient, *service, history, sol.factory, sol.linear,
@@ -416,11 +426,12 @@ void firstContact(double dt, Encounter options = {})
         restarted_system.setCutIntegrationContext(restored.context);
         restarted_system.rebindCutFieldLayout();
         auto restored_backend = make_backend(restarted_system);
-        const auto velocity = restarted_system.findFieldByName("u"), pressure = restarted_system.findFieldByName("p");
-        auto restart = flow::restorePlanarMaterialTimeHistory(restarted_system, *restored_backend.factory,
-            velocity, pressure, *restored.layout, *cut, history_words);
-        EXPECT_EQ(flow::packPlanarMaterialTimeHistory(restarted_system, restart, velocity, pressure, *restored.layout, *cut),
-                  history_words);
+        auto restart = ts::readTimeHistoryPacket(restarted_system, *restored_backend.factory,
+                                                 rowIdentity(restarted_system, *restored.layout, *cut), history_words,
+                                                 flow::planarMaterialHistoryPacketTexts);
+        EXPECT_EQ(ts::writeTimeHistoryPacket(restarted_system, restart,
+                                             rowIdentity(restarted_system, *restored.layout, *cut),
+                                             flow::planarMaterialHistoryPacketTexts), history_words);
         EXPECT_EQ(restart.time(), accepted_time);
         EXPECT_EQ(restart.dtPrev(), accepted_time);
         EXPECT_EQ(restart.stepIndex(), 1);
@@ -440,8 +451,8 @@ void firstContact(double dt, Encounter options = {})
                     opts, 8, 1e-9, [&]{ return make_backend(active); }, [&](const auto&) { (void)domain.refresh(); }, {},
                     [&](const auto& cut, const auto& layout, double, double) {
                         packets.first = F::systems::packPlanarMaterialCheckpoint(cut, access, comm);
-                        packets.second = flow::packPlanarMaterialTimeHistory(active, h, active.findFieldByName("u"),
-                                                                             active.findFieldByName("p"), layout, cut);
+                        packets.second = ts::writeTimeHistoryPacket(active, h, rowIdentity(active, layout, cut),
+                                                                    flow::planarMaterialHistoryPacketTexts);
                     });
                 if (tiny_remainder && !report.success) {
                     EXPECT_EQ(h.time(),accepted_time);

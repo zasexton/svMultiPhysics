@@ -31,8 +31,8 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
+#include "FE/Systems/PlanarMaterialP1Projection.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/Assembly/MeshAccess.h"
 #include "Application/Core/PlanarMaterialResults.h"
@@ -7664,8 +7664,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     system.setCutIntegrationContext(stage.context);
     system.rebindCutFieldLayout();
     auto solvers = createSimulationSolvers(params, system, false);
-    auto restored = material_flow::restorePlanarMaterialTimeHistory(system, *solvers.backend,
-        carried_flow->fields.at(0).field, carried_flow->fields.at(1).field, *stage.layout, *cut, restart->history);
+    auto restored = svmp::FE::timestepping::readTimeHistoryPacket(system, *solvers.backend,
+        svmp::FE::systems::planarMaterialHistoryRowIdentity(system, *carried_flow, *stage.layout, *cut),
+        restart->history, material_flow::planarMaterialHistoryPacketTexts);
     const double time_tolerance = 1000 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(opts.t_end));
     if (restored.stepIndex() != restart->accepted_step || restored.time() < opts.t0 ||
         (restart->policy && restart->policy->accepted_time != restored.time()) ||
@@ -10320,8 +10321,9 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         accepted.next_dt = next_dt;
         accepted.accepted_step = history.stepIndex();
         accepted.geometry = svmp::FE::systems::packPlanarMaterialCheckpoint(cut, mesh, material_comm);
-        accepted.history = material_flow::packPlanarMaterialTimeHistory(*sim.fe_system, history,
-            carried_flow->fields.at(0).field, carried_flow->fields.at(1).field, layout, cut);
+        accepted.history = svmp::FE::timestepping::writeTimeHistoryPacket(*sim.fe_system, history,
+            svmp::FE::systems::planarMaterialHistoryRowIdentity(*sim.fe_system, *carried_flow, layout, cut),
+            material_flow::planarMaterialHistoryPacketTexts);
         accepted.background = packMaterialBackgroundField(sim, carried_flow->level_set);
         std::exception_ptr metadata_failure;
         if (material_comm.rank() == 0) try {

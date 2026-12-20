@@ -4,7 +4,6 @@
 #include <gtest/gtest.h>
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH && defined(FE_HAS_EIGEN)
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
@@ -20,10 +19,12 @@
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
+#include "FE/Systems/PlanarMaterialP1Projection.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/Systems/StageEndpointMap.h"
 #include "FE/Systems/TimeIntegrator.h"
 #include "FE/Systems/TransientSystem.h"
+#include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 #include "FE/TimeStepping/TimeLoop.h"
 #include "Mesh/Core/InterfaceMesh.h"
 #include "Mesh/Mesh.h"
@@ -230,6 +231,12 @@ systems::PlanarMaterialSlotSnapshot capture(const Flow& flow, const ts::TimeHist
                                             const PlanarMaterialCut& cut)
 {
     return systems::capturePlanarMaterialSlots(flow.system, planarMaterialHistorySlots(history), flow.region, layout, cut);
+}
+
+// The row identity of a fixture's history on the material support `layout` of `cut`: the fixture's region.
+systems::PersistentRowIdentity rowIdentity(const Flow& flow, const Layout& layout, const PlanarMaterialCut& cut)
+{
+    return systems::planarMaterialHistoryRowIdentity(flow.system, flow.region, layout, cut);
 }
 
 void assign(backends::GenericVector& vector, const std::vector<Real>& values,
@@ -677,9 +684,11 @@ TEST(PlanarMaterialFlowHistory, PacketRestoresUsingTheSerialCustomAllocator)
     const auto native = backends::BackendFactory::create(backends::BackendKind::Eigen);
     auto saved = ts::TimeHistory::allocate(*native, flow.system.dofHandler().getNumDofs(), 3, true);
     seedPacket(flow, *layout, saved, comm);
-    const auto words = packPlanarMaterialTimeHistory(flow.system, saved, flow.u, flow.p, *layout, cut);
+    const auto words = ts::writeTimeHistoryPacket(flow.system, saved, rowIdentity(flow, *layout, cut),
+                                                  planarMaterialHistoryPacketTexts);
     const OpaqueVectorFactory custom(*native, native->backendKind());
-    auto restored = restorePlanarMaterialTimeHistory(flow.system, custom, flow.u, flow.p, *layout, cut, words);
+    auto restored = ts::readTimeHistoryPacket(flow.system, custom, rowIdentity(flow, *layout, cut), words,
+                                              planarMaterialHistoryPacketTexts);
     EXPECT_EQ(custom.allocations, packetSlots(restored).size());
     checkPacket(flow, *layout, restored, true, comm);
 }
@@ -693,7 +702,8 @@ TEST(PlanarMaterialFlowHistory, PacketWordsOfAFixedFixtureKeepTheirBytes)
     const auto native = backends::BackendFactory::create(backends::BackendKind::Eigen);
     auto saved = ts::TimeHistory::allocate(*native, flow.system.dofHandler().getNumDofs(), 3, true);
     seedPacket(flow, *layout, saved, comm);
-    const auto words = packPlanarMaterialTimeHistory(flow.system, saved, flow.u, flow.p, *layout, cut);
+    const auto words = ts::writeTimeHistoryPacket(flow.system, saved, rowIdentity(flow, *layout, cut),
+                                                  planarMaterialHistoryPacketTexts);
     // The magic, the geometry digest and the row count lead the packet; the fold covers every word.
     std::uint64_t fold = level_set::kCutContextHashOffset;
     for (const auto word : words) level_set::mixCutContextHash(fold, word);
@@ -725,10 +735,13 @@ TEST(PlanarMaterialFlowHistory, PacketRestoresEverySlotOnRenumberedDisconnectedS
     for (bool rates : {true, false}) {
         auto history = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs(), rates ? 3 : 1, rates);
         seedPacket(source, *from, history, comm);
-        const auto words = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut);
-        auto resumed = restorePlanarMaterialTimeHistory(target.system, *factory, target.u, target.p, *to, restored_cut, words);
+        const auto words = ts::writeTimeHistoryPacket(source.system, history, rowIdentity(source, *from, cut),
+                                                      planarMaterialHistoryPacketTexts);
+        auto resumed = ts::readTimeHistoryPacket(target.system, *factory, rowIdentity(target, *to, restored_cut), words,
+                                                 planarMaterialHistoryPacketTexts);
         checkPacket(target, *to, resumed, rates, comm);
-        EXPECT_EQ(packPlanarMaterialTimeHistory(target.system, resumed, target.u, target.p, *to, restored_cut), words);
+        EXPECT_EQ(ts::writeTimeHistoryPacket(target.system, resumed, rowIdentity(target, *to, restored_cut),
+                                             planarMaterialHistoryPacketTexts), words);
     }
 }
 
@@ -742,39 +755,49 @@ TEST(PlanarMaterialFlowHistory, PacketRejectsDamageWrongCutMeshAndFieldSchema)
     const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
     auto history = ts::TimeHistory::allocate(*factory, flow.system.dofHandler().getNumDofs(), 3, true);
     seedPacket(flow, *layout, history, comm);
-    const auto words = packPlanarMaterialTimeHistory(flow.system, history, flow.u, flow.p, *layout, cut);
+    const auto words = ts::writeTimeHistoryPacket(flow.system, history, rowIdentity(flow, *layout, cut),
+                                                  planarMaterialHistoryPacketTexts);
     ASSERT_GT(words.size(), 3u);
     auto bad = words;
     bad[bad.size() - 2] ^= 1;
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *layout, cut, bad), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(flow.system, *factory, rowIdentity(flow, *layout, cut), bad,
+                                                 planarMaterialHistoryPacketTexts), std::exception);
     bad = words;
     bad.pop_back();
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *layout, cut, bad), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(flow.system, *factory, rowIdentity(flow, *layout, cut), bad,
+                                                 planarMaterialHistoryPacketTexts), std::exception);
     bad = words;
     bad.erase(bad.end() - 2);
     bad.back() = systems::planarMaterialWordDigest(std::span(bad).first(bad.size() - 1));
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *layout, cut, bad), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(flow.system, *factory, rowIdentity(flow, *layout, cut), bad,
+                                                 planarMaterialHistoryPacketTexts), std::exception);
     auto short_vector = ts::TimeHistory::allocate(*factory, flow.system.dofHandler().getNumDofs() - 1, 3, true);
-    EXPECT_THROW((void)packPlanarMaterialTimeHistory(flow.system, short_vector, flow.u, flow.p, *layout, cut), std::exception);
+    EXPECT_THROW((void)ts::writeTimeHistoryPacket(flow.system, short_vector, rowIdentity(flow, *layout, cut),
+                                                  planarMaterialHistoryPacketTexts), std::exception);
     const auto moved = moveCut(cut, mesh, comm, 2, .03125);
     const auto other_layout = dofs::buildPlanarMaterialP1Layout(moved, mesh, comm);
-    EXPECT_THROW((void)packPlanarMaterialTimeHistory(flow.system, history, flow.u, flow.p, other_layout, cut), std::exception);
-    EXPECT_THROW((void)packPlanarMaterialTimeHistory(flow.system, history, flow.u, flow.p, other_layout, moved), std::exception);
+    EXPECT_THROW((void)ts::writeTimeHistoryPacket(flow.system, history, rowIdentity(flow, other_layout, cut),
+                                                  planarMaterialHistoryPacketTexts), std::exception);
+    EXPECT_THROW((void)ts::writeTimeHistoryPacket(flow.system, history, rowIdentity(flow, other_layout, moved),
+                                                  planarMaterialHistoryPacketTexts), std::exception);
     const auto other = flow.restrictTo(moved, comm);
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *other, moved, words), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(flow.system, *factory, rowIdentity(flow, *other, moved), words,
+                                                 planarMaterialHistoryPacketTexts), std::exception);
     Flow changed_mesh(square(comm, false, 1.5), false);
     const auto wrong_cut = seedCut(changed_mesh.system.meshAccess(), comm);
     const auto wrong_layout = changed_mesh.restrictTo(wrong_cut, comm);
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(changed_mesh.system, *factory, changed_mesh.u, changed_mesh.p,
-                                                        *wrong_layout, wrong_cut, words), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(changed_mesh.system, *factory,
+                                                 rowIdentity(changed_mesh, *wrong_layout, wrong_cut), words,
+                                                 planarMaterialHistoryPacketTexts), std::exception);
     Flow renamed(square(comm), false, "replacement");
     const auto same_cut = seedCut(renamed.system.meshAccess(), comm);
     const auto same_layout = renamed.restrictTo(same_cut, comm);
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(renamed.system, *factory, renamed.u, renamed.p,
-                                                        *same_layout, same_cut, words), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(renamed.system, *factory, rowIdentity(renamed, *same_layout, same_cut),
+                                                 words, planarMaterialHistoryPacketTexts), std::exception);
     const auto same = flow.restrictTo(cut, comm);
     flow.system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(flow.background);
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(flow.system, *factory, flow.u, flow.p, *same, cut, words), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(flow.system, *factory, rowIdentity(flow, *same, cut), words,
+                                                 planarMaterialHistoryPacketTexts), std::exception);
 }
 
 TEST(PlanarMaterialFlowHistory, PacketRejectsAnotherQuadraticBasisWithTheSamePhysicalRows)
@@ -800,8 +823,10 @@ TEST(PlanarMaterialFlowHistory, PacketRejectsAnotherQuadraticBasisWithTheSamePhy
     ASSERT_EQ(source.system.dofHandler().getNumDofs(), target.system.dofHandler().getNumDofs());
     const auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
     auto history = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs());
-    const auto words = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, old);
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *factory, target.u, target.p, *to, cut, words),
+    const auto words = ts::writeTimeHistoryPacket(source.system, history, rowIdentity(source, *from, old),
+                                                  planarMaterialHistoryPacketTexts);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, *factory, rowIdentity(target, *to, cut), words,
+                                                 planarMaterialHistoryPacketTexts),
                  std::exception);
 }
 
@@ -821,8 +846,11 @@ TEST(PlanarMaterialFlowHistory, PacketResumesTheSameNextGeneralizedAlphaStep)
     std::vector<Real> stage, resumed_stage;
     const auto first = step(original, *factory, uninterrupted, .125, stage);
     ASSERT_TRUE(first.success) << first.message;
-    const auto words = packPlanarMaterialTimeHistory(original.system, uninterrupted, original.u, original.p, *layout, cut);
-    auto resumed = restorePlanarMaterialTimeHistory(restarted.system, *factory, restarted.u, restarted.p, *receiving, restored_cut, words);
+    const auto words = ts::writeTimeHistoryPacket(original.system, uninterrupted, rowIdentity(original, *layout, cut),
+                                                  planarMaterialHistoryPacketTexts);
+    auto resumed = ts::readTimeHistoryPacket(restarted.system, *factory,
+                                             rowIdentity(restarted, *receiving, restored_cut), words,
+                                             planarMaterialHistoryPacketTexts);
     const auto next = step(original, *factory, uninterrupted, .25, stage);
     ASSERT_TRUE(next.success) << next.message;
     const auto repeated = step(restarted, *factory, resumed, .25, resumed_stage);
@@ -830,8 +858,10 @@ TEST(PlanarMaterialFlowHistory, PacketResumesTheSameNextGeneralizedAlphaStep)
     EXPECT_EQ(resumed_stage, stage);
     EXPECT_EQ(resumed.stepIndex(), 2);
     EXPECT_EQ(resumed.time(), .375);
-    EXPECT_EQ(packPlanarMaterialTimeHistory(restarted.system, resumed, restarted.u, restarted.p, *receiving, restored_cut),
-              packPlanarMaterialTimeHistory(original.system, uninterrupted, original.u, original.p, *layout, cut));
+    EXPECT_EQ(ts::writeTimeHistoryPacket(restarted.system, resumed, rowIdentity(restarted, *receiving, restored_cut),
+                                         planarMaterialHistoryPacketTexts),
+              ts::writeTimeHistoryPacket(original.system, uninterrupted, rowIdentity(original, *layout, cut),
+                                         planarMaterialHistoryPacketTexts));
 }
 
 #if FE_HAS_MPI && defined(FE_HAS_FSILS)
@@ -871,31 +901,40 @@ TEST(PlanarMaterialFlowHistoryMPI, PacketRestoresAfterTheWetParentChangesOwner)
     const auto receiving = distributedFactory(target, comm);
     auto history = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs(), 3, true);
     seedPacket(source, *from, history, comm);
-    const auto words = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut);
-    auto result = restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p, *to, restored_cut, words);
+    const auto words = ts::writeTimeHistoryPacket(source.system, history, rowIdentity(source, *from, cut),
+                                                  planarMaterialHistoryPacketTexts);
+    auto result = ts::readTimeHistoryPacket(target.system, *receiving, rowIdentity(target, *to, restored_cut), words,
+                                            planarMaterialHistoryPacketTexts);
     checkPacket(target, *to, result, true, comm);
-    EXPECT_EQ(packPlanarMaterialTimeHistory(target.system, result, target.u, target.p, *to, restored_cut), words);
+    EXPECT_EQ(ts::writeTimeHistoryPacket(target.system, result, rowIdentity(target, *to, restored_cut),
+                                         planarMaterialHistoryPacketTexts), words);
 
     if (comm.rank() == 0) history.setTime(2.0);
-    EXPECT_THROW((void)packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut), std::exception);
+    EXPECT_THROW((void)ts::writeTimeHistoryPacket(source.system, history, rowIdentity(source, *from, cut),
+                                                  planarMaterialHistoryPacketTexts), std::exception);
     history.setTime(1.75);
     auto shallow = ts::TimeHistory::allocate(*factory, source.system.dofHandler().getNumDofs(), 1);
-    EXPECT_THROW((void)packPlanarMaterialTimeHistory(source.system, comm.rank() == 0 ? history : shallow,
-                                                     source.u, source.p, *from, cut), std::exception);
+    EXPECT_THROW((void)ts::writeTimeHistoryPacket(source.system, comm.rank() == 0 ? history : shallow,
+                                                  rowIdentity(source, *from, cut), planarMaterialHistoryPacketTexts),
+                 std::exception);
     auto mixed = words;
     if (comm.rank() == 0) mixed.pop_back();
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p,
-                                                        *to, restored_cut, mixed), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, *receiving, rowIdentity(target, *to, restored_cut),
+                                                 mixed, planarMaterialHistoryPacketTexts), std::exception);
     history.setTime(2.0);
-    const auto later = packPlanarMaterialTimeHistory(source.system, history, source.u, source.p, *from, cut);
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p, *to,
-                                                        restored_cut, comm.rank() == 0 ? later : words), std::exception);
+    const auto later = ts::writeTimeHistoryPacket(source.system, history, rowIdentity(source, *from, cut),
+                                                  planarMaterialHistoryPacketTexts);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, *receiving, rowIdentity(target, *to, restored_cut),
+                                                 comm.rank() == 0 ? later : words, planarMaterialHistoryPacketTexts),
+                 std::exception);
     const auto serial_factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, comm.rank() == 0 ? *serial_factory : *receiving,
-                                                        target.u, target.p, *to, restored_cut, words), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, comm.rank() == 0 ? *serial_factory : *receiving,
+                                                 rowIdentity(target, *to, restored_cut), words,
+                                                 planarMaterialHistoryPacketTexts), std::exception);
     const Layout unbound;
-    EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, *receiving, target.u, target.p,
-                                                        comm.rank() == 0 ? unbound : *to, restored_cut, words), std::exception);
+    EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, *receiving,
+                                                 rowIdentity(target, comm.rank() == 0 ? unbound : *to, restored_cut),
+                                                 words, planarMaterialHistoryPacketTexts), std::exception);
 }
 
 template<class Check>
@@ -914,7 +953,8 @@ void withRepartitionedPacket(Check check)
     const auto eigen = backends::BackendFactory::create(backends::BackendKind::Eigen);
     auto saved = ts::TimeHistory::allocate(*eigen, source.system.dofHandler().getNumDofs(), 3, true);
     seedPacket(source, *from, saved, one);
-    const auto words = packPlanarMaterialTimeHistory(source.system, saved, source.u, source.p, *from, initial);
+    const auto words = ts::writeTimeHistoryPacket(source.system, saved, rowIdentity(source, *from, initial),
+                                                  planarMaterialHistoryPacketTexts);
     const auto geometry = systems::packPlanarMaterialCheckpoint(initial, source_mesh, one);
 
     Flow target(comm);
@@ -933,9 +973,11 @@ void checkUnpreparedPacketReceiver(bool all_unprepared)
         options.mpi_comm = comm.native();
         const auto fresh = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
         const auto& receiver = all_unprepared || comm.rank() == 0 ? *fresh : *ready;
-        EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, receiver, target.u, target.p, *layout, cut, words),
+        EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, receiver, rowIdentity(target, *layout, cut), words,
+                                                     planarMaterialHistoryPacketTexts),
                      std::exception);
-        auto restored = restorePlanarMaterialTimeHistory(target.system, *ready, target.u, target.p, *layout, cut, words);
+        auto restored = ts::readTimeHistoryPacket(target.system, *ready, rowIdentity(target, *layout, cut), words,
+                                                  planarMaterialHistoryPacketTexts);
         checkPacket(target, *layout, restored, true, comm);
         if (all_unprepared) {
             // A legitimate backend can put every FE row on rank zero. Rank one
@@ -951,7 +993,8 @@ void checkUnpreparedPacketReceiver(bool all_unprepared)
             options.dof_permutation.reset();
             const auto sparse = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
             (void)sparse->createMatrix(diagonal);
-            auto sparse_history = restorePlanarMaterialTimeHistory(target.system, *sparse, target.u, target.p, *layout, cut, words);
+            auto sparse_history = ts::readTimeHistoryPacket(target.system, *sparse, rowIdentity(target, *layout, cut),
+                                                            words, planarMaterialHistoryPacketTexts);
             EXPECT_EQ(sparse_history.u().ownedGlobalRows().size(), static_cast<std::size_t>(count));
             checkPacket(target, *layout, sparse_history, true, comm);
         }
@@ -985,8 +1028,8 @@ TEST(PlanarMaterialFlowHistoryMPI, RejectsOpaqueDistributedFactoriesBeforeAlloca
             const backends::BackendFactory& wrapper = opaque;
             for (bool both : {false, true}) {
                 const auto& supplied = both || comm.rank() == 0 ? wrapper : *native;
-                EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, supplied, target.u, target.p,
-                                                                     *layout, cut, words), std::exception);
+                EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, supplied, rowIdentity(target, *layout, cut),
+                                                             words, planarMaterialHistoryPacketTexts), std::exception);
                 EXPECT_EQ(opaque.allocations, 0);
             }
         }
@@ -994,10 +1037,12 @@ TEST(PlanarMaterialFlowHistoryMPI, RejectsOpaqueDistributedFactoriesBeforeAlloca
         cycle.allocator = &cycle;
         const backends::BackendFactory& cyclic = cycle;
         const auto& supplied = comm.rank() == 0 ? cyclic : *native;
-        EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, supplied, target.u, target.p, *layout, cut, words),
+        EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, supplied, rowIdentity(target, *layout, cut), words,
+                                                     planarMaterialHistoryPacketTexts),
                      std::exception);
         EXPECT_EQ(cycle.allocations, 0);
-        auto restored = restorePlanarMaterialTimeHistory(target.system, *native, target.u, target.p, *layout, cut, words);
+        auto restored = ts::readTimeHistoryPacket(target.system, *native, rowIdentity(target, *layout, cut), words,
+                                                  planarMaterialHistoryPacketTexts);
         checkPacket(target, *layout, restored, true, comm);
     });
 }
@@ -1039,7 +1084,8 @@ void checkPreparedPacketReceiver(HaloMismatch mismatch)
             return result;
         };
         const auto check = [&](const auto& backend, int ghost_offset) {
-            auto restored = restorePlanarMaterialTimeHistory(target.system, backend, target.u, target.p, *layout, cut, words);
+            auto restored = ts::readTimeHistoryPacket(target.system, backend, rowIdentity(target, *layout, cut), words,
+                                                      planarMaterialHistoryPacketTexts);
             checkPacket(target, *layout, restored, true, comm);
             const auto slots = packetSlots(restored);
             for (std::size_t i = 0; i < slots.size(); ++i) {
@@ -1057,14 +1103,16 @@ void checkPreparedPacketReceiver(HaloMismatch mismatch)
             const bool permuted = mismatch == HaloMismatch::Permutation;
             const auto b = factory(mismatch == HaloMismatch::Context ? second : first, offset, permuted);
             const auto& mixed = comm.rank() == 0 ? *a : *b;
-            EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, mixed, target.u, target.p, *layout, cut, words),
+            EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, mixed, rowIdentity(target, *layout, cut), words,
+                                                         planarMaterialHistoryPacketTexts),
                          std::exception);
             const ForwardedVectorFactory forwarded(mixed, mixed);
             const backends::BackendFactory& wrapper = forwarded;
             for (bool both : {false, true}) {
                 const auto& candidate = both || comm.rank() == 0 ? wrapper : mixed;
-                EXPECT_THROW((void)restorePlanarMaterialTimeHistory(target.system, candidate, target.u, target.p,
-                                                                     *layout, cut, words), std::exception);
+                EXPECT_THROW((void)ts::readTimeHistoryPacket(target.system, candidate,
+                                                             rowIdentity(target, *layout, cut), words,
+                                                             planarMaterialHistoryPacketTexts), std::exception);
             }
             // The ordinary wrapper allocation can differ from the allocator it
             // explicitly delegates for collective use. All slots must use the latter.
