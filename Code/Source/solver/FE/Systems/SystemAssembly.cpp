@@ -99,26 +99,11 @@ void requireConsistentAssemblyRequest(
     static_cast<void>(system);
     static_cast<void>(request);
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
+    const auto comm = activeCollectiveCommunicator(system);
+    if (!comm.isParallel()) {
         return;
     }
-
-    const auto communicator =
-        system.activeMpiCommunicator();
-    if (communicator == MPI_COMM_NULL) {
-        return;
-    }
-    int world_size = 1;
-    MPI_Comm_size(communicator, &world_size);
-    if (world_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     constexpr std::uint64_t offset =
         14695981039346656037ull;
@@ -228,23 +213,11 @@ void requireConsistentPartitionedAuxiliaryAdvance(
     static_cast<void>(
         partitioned_auxiliary_digest);
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
+    const auto comm = activeCollectiveCommunicator(system.dofHandler());
+    if (!comm.isParallel()) {
         return;
     }
-
-    const auto communicator =
-        system.dofHandler().mpiComm();
-    int world_size = 1;
-    MPI_Comm_size(communicator, &world_size);
-    if (world_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     const int local_flags[3]{
         std::isfinite(state_time) &&

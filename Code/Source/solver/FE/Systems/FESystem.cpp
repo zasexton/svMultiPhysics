@@ -203,24 +203,11 @@ void requireConsistentPartitionedAuxiliaryRoute(
     bool use_multirate_route)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
+    const auto comm = activeCollectiveCommunicator(system);
+    if (!comm.isParallel()) {
         return;
     }
-    const auto communicator = system.activeMpiCommunicator();
-    if (communicator == MPI_COMM_NULL) {
-        return;
-    }
-    int communicator_size = 1;
-    MPI_Comm_size(communicator, &communicator_size);
-    if (communicator_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     const std::array<int, 4> local{{
         has_state_manager ? 1 : 0,
@@ -280,24 +267,11 @@ void requireConsistentPartitionedAuxiliaryPhaseDecision(
     std::string_view phase)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
+    const auto comm = activeCollectiveCommunicator(system);
+    if (!comm.isParallel()) {
         return;
     }
-    const auto communicator = system.activeMpiCommunicator();
-    if (communicator == MPI_COMM_NULL) {
-        return;
-    }
-    int communicator_size = 1;
-    MPI_Comm_size(communicator, &communicator_size);
-    if (communicator_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     const int local = local_decision ? 1 : 0;
     int minimum = local;
@@ -371,24 +345,11 @@ void requireConsistentPartitionedAuxiliaryPhaseShape(
     std::string_view phase)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
+    const auto comm = activeCollectiveCommunicator(system);
+    if (!comm.isParallel()) {
         return;
     }
-    const auto communicator = system.activeMpiCommunicator();
-    if (communicator == MPI_COMM_NULL) {
-        return;
-    }
-    int communicator_size = 1;
-    MPI_Comm_size(communicator, &communicator_size);
-    if (communicator_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     auto minimum = local_shape;
     auto maximum = local_shape;
@@ -448,23 +409,11 @@ void requireConsistentAuxiliaryInputRegistryPresence(
     std::string_view phase)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    const auto communicator = system.activeMpiCommunicator();
-    if (initialized == 0 ||
-        finalized != 0 ||
-        communicator == MPI_COMM_NULL) {
+    const auto comm = activeCollectiveCommunicator(system);
+    if (!comm.isParallel()) {
         return;
     }
-    int communicator_size = 1;
-    MPI_Comm_size(communicator, &communicator_size);
-    if (communicator_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     const int local_value = local_presence ? 1 : 0;
     int minimum_value = local_value;
@@ -620,23 +569,11 @@ void requireConsistentAuxiliaryInputEvaluationPlan(
     std::string_view phase)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    const auto communicator = system.activeMpiCommunicator();
-    if (initialized == 0 ||
-        finalized != 0 ||
-        communicator == MPI_COMM_NULL) {
+    const auto comm = activeCollectiveCommunicator(system);
+    if (!comm.isParallel()) {
         return;
     }
-    int communicator_size = 1;
-    MPI_Comm_size(communicator, &communicator_size);
-    if (communicator_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     const auto signature =
         auxiliaryInputEvaluationPlanSignature(plan, phase);
@@ -1179,27 +1116,14 @@ void requireConsistentCutIntegrationContextPublication(
     static_cast<void>(system);
     static_cast<void>(local_shape);
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
-        return;
-    }
-    const auto communicator =
+    const auto comm =
         use_dof_handler_communicator
-            ? system.dofHandler().mpiComm()
-            : system.activeMpiCommunicator();
-    if (communicator == MPI_COMM_NULL) {
+            ? activeCollectiveCommunicator(system.dofHandler())
+            : activeCollectiveCommunicator(system);
+    if (!comm.isParallel()) {
         return;
     }
-    int world_size = 1;
-    MPI_Comm_size(communicator, &world_size);
-    if (world_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     std::array<std::uint64_t, 3>
         minimum_shape{};
@@ -6521,22 +6445,14 @@ FESystem::refreshConstraintStateForCurrentRevisions(double time,
     }
 #if FE_HAS_MPI
     {
-        int mpi_initialized = 0;
-        int mpi_finalized = 0;
-        MPI_Initialized(&mpi_initialized);
-        MPI_Finalized(&mpi_finalized);
-        const auto communicator = activeMpiCommunicator();
-        int communicator_size = 1;
-        if (mpi_initialized != 0 && mpi_finalized == 0 && communicator != MPI_COMM_NULL) {
-            MPI_Comm_size(communicator, &communicator_size);
-        }
-        if (communicator_size > 1) {
+        const auto flags_comm = activeCollectiveCommunicator(*this);
+        if (flags_comm.isParallel()) {
             MPI_Allreduce(MPI_IN_PLACE,
                           refresh_flags.data(),
                           static_cast<int>(refresh_flags.size()),
                           MPI_INT,
                           MPI_MAX,
-                          communicator);
+                          flags_comm.native());
         }
     }
 #endif
@@ -12871,69 +12787,58 @@ void FESystem::requireCurrentBoundaryReductionExteriorMeasures(
     }
 
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator =
-            use_dof_handler_communicator
-                ? dofHandler().mpiComm()
-                : activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            int world_size = 1;
-            MPI_Comm_size(communicator, &world_size);
-            if (world_size > 1) {
-                const std::uint64_t local_shape[2]{
-                    static_cast<std::uint64_t>(
-                        routes.size()),
-                    digest};
-                std::uint64_t minimum_shape[2]{};
-                std::uint64_t maximum_shape[2]{};
-                const auto reduce =
-                    [&](std::uint64_t* reduced,
-                        MPI_Op operation) {
-                        const auto sequence =
-                            debug::
-                                nextMpiCollectiveTraceSeq();
-                        debug::traceMpiCollective(
-                            "before",
-                            sequence,
-                            "FESystem::requireCurrentBoundaryReductionExteriorMeasures",
-                            2,
-                            MPI_UINT64_T,
-                            operation,
-                            communicator);
-                        MPI_Allreduce(
-                            local_shape,
-                            reduced,
-                            2,
-                            MPI_UINT64_T,
-                            operation,
-                            communicator);
-                        debug::traceMpiCollective(
-                            "after",
-                            sequence,
-                            "FESystem::requireCurrentBoundaryReductionExteriorMeasures",
-                            2,
-                            MPI_UINT64_T,
-                            operation,
-                            communicator);
-                    };
-                reduce(minimum_shape, MPI_MIN);
-                reduce(maximum_shape, MPI_MAX);
-                FE_THROW_IF(
-                    !std::equal(
-                        std::begin(minimum_shape),
-                        std::end(minimum_shape),
-                        std::begin(maximum_shape)),
-                    InvalidStateException,
-                    "FESystem: boundary-reduction exterior-measure table "
-                    "differs across communicator ranks");
-            }
-        }
+    const auto comm =
+        use_dof_handler_communicator
+            ? activeCollectiveCommunicator(dofHandler())
+            : activeCollectiveCommunicator(*this);
+    if (comm.isParallel()) {
+        const auto communicator = comm.native();
+        const std::uint64_t local_shape[2]{
+            static_cast<std::uint64_t>(
+                routes.size()),
+            digest};
+        std::uint64_t minimum_shape[2]{};
+        std::uint64_t maximum_shape[2]{};
+        const auto reduce =
+            [&](std::uint64_t* reduced,
+                MPI_Op operation) {
+                const auto sequence =
+                    debug::
+                        nextMpiCollectiveTraceSeq();
+                debug::traceMpiCollective(
+                    "before",
+                    sequence,
+                    "FESystem::requireCurrentBoundaryReductionExteriorMeasures",
+                    2,
+                    MPI_UINT64_T,
+                    operation,
+                    communicator);
+                MPI_Allreduce(
+                    local_shape,
+                    reduced,
+                    2,
+                    MPI_UINT64_T,
+                    operation,
+                    communicator);
+                debug::traceMpiCollective(
+                    "after",
+                    sequence,
+                    "FESystem::requireCurrentBoundaryReductionExteriorMeasures",
+                    2,
+                    MPI_UINT64_T,
+                    operation,
+                    communicator);
+            };
+        reduce(minimum_shape, MPI_MIN);
+        reduce(maximum_shape, MPI_MAX);
+        FE_THROW_IF(
+            !std::equal(
+                std::begin(minimum_shape),
+                std::end(minimum_shape),
+                std::begin(maximum_shape)),
+            InvalidStateException,
+            "FESystem: boundary-reduction exterior-measure table "
+            "differs across communicator ranks");
     }
 #endif
 }
@@ -13207,63 +13112,18 @@ void FESystem::refreshGeneratedBoundaryNitscheTraceCertificates(
         local_policy_exception,
         "generated_boundary_nitsche_policy_preflight");
 
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized != 0) {
-        MPI_Finalized(&mpi_finalized);
+    const auto comm = activeCollectiveCommunicator(dofHandler());
+    if (!generated_boundary_nitsche_trace_policy_shape_validated_) {
+        const std::array<std::uint64_t, 2> policy_table{{
+            static_cast<std::uint64_t>(
+                ordered_policies.size()),
+            policy_signature}};
+        requireWordConsensus(
+            policy_table,
+            comm,
+            "FESystem: generated-boundary Nitsche trace policy "
+            "table differs across communicator ranks");
     }
-    if (!generated_boundary_nitsche_trace_policy_shape_validated_ &&
-        mpi_initialized != 0 && mpi_finalized == 0) {
-        const auto communicator = dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(communicator, &world_size);
-        if (world_size > 1) {
-            const std::uint64_t local_count =
-                static_cast<std::uint64_t>(
-                    ordered_policies.size());
-            std::uint64_t minimum_count = 0u;
-            std::uint64_t maximum_count = 0u;
-            std::uint64_t minimum_signature = 0u;
-            std::uint64_t maximum_signature = 0u;
-            MPI_Allreduce(
-                &local_count,
-                &minimum_count,
-                1,
-                MPI_UINT64_T,
-                MPI_MIN,
-                communicator);
-            MPI_Allreduce(
-                &local_count,
-                &maximum_count,
-                1,
-                MPI_UINT64_T,
-                MPI_MAX,
-                communicator);
-            MPI_Allreduce(
-                &policy_signature,
-                &minimum_signature,
-                1,
-                MPI_UINT64_T,
-                MPI_MIN,
-                communicator);
-            MPI_Allreduce(
-                &policy_signature,
-                &maximum_signature,
-                1,
-                MPI_UINT64_T,
-                MPI_MAX,
-                communicator);
-            if (minimum_count != maximum_count ||
-                minimum_signature != maximum_signature) {
-                throw std::runtime_error(
-                    "FESystem: generated-boundary Nitsche trace policy "
-                    "table differs across communicator ranks");
-            }
-        }
-    }
-#endif
 
     generated_boundary_nitsche_trace_policy_shape_validated_ =
         true;
@@ -13303,38 +13163,13 @@ void FESystem::refreshGeneratedBoundaryNitscheTraceCertificates(
         local_context_exception,
         "generated_boundary_nitsche_context_preflight");
 
-#if FE_HAS_MPI
-    if (mpi_initialized != 0 && mpi_finalized == 0) {
-        const auto communicator = dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(communicator, &world_size);
-        if (world_size > 1) {
-            const int local_ready =
-                local_missing_cut_context ? 0 : 1;
-            int minimum_ready = 0;
-            int maximum_ready = 0;
-            MPI_Allreduce(
-                &local_ready,
-                &minimum_ready,
-                1,
-                MPI_INT,
-                MPI_MIN,
-                communicator);
-            MPI_Allreduce(
-                &local_ready,
-                &maximum_ready,
-                1,
-                MPI_INT,
-                MPI_MAX,
-                communicator);
-            if (minimum_ready != maximum_ready) {
-                throw std::runtime_error(
-                    "FESystem: generated-boundary Nitsche cut-context "
-                    "availability differs across communicator ranks");
-            }
-        }
-    }
-#endif
+    const std::uint64_t local_ready =
+        local_missing_cut_context ? 0u : 1u;
+    requireWordConsensus(
+        std::span<const std::uint64_t>(&local_ready, 1u),
+        comm,
+        "FESystem: generated-boundary Nitsche cut-context "
+        "availability differs across communicator ranks");
     if (local_missing_cut_context) {
         return;
     }
@@ -13871,43 +13706,12 @@ void FESystem::requireCurrentGeneratedBoundaryNitscheTraceCertificates(
         local_validation_exception,
         "generated_boundary_nitsche_assembly_preflight");
 
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized != 0) {
-        MPI_Finalized(&mpi_finalized);
-    }
-    if (mpi_initialized != 0 && mpi_finalized == 0) {
-        const auto communicator = dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(communicator, &world_size);
-        if (world_size > 1) {
-            std::uint64_t minimum_digest = 0u;
-            std::uint64_t maximum_digest = 0u;
-            MPI_Allreduce(
-                &local_digest,
-                &minimum_digest,
-                1,
-                MPI_UINT64_T,
-                MPI_MIN,
-                communicator);
-            MPI_Allreduce(
-                &local_digest,
-                &maximum_digest,
-                1,
-                MPI_UINT64_T,
-                MPI_MAX,
-                communicator);
-            if (minimum_digest != maximum_digest) {
-                throw std::runtime_error(
-                    "FESystem: generated-boundary Nitsche trace "
-                    "certificate cache differs across communicator "
-                    "ranks");
-            }
-        }
-    }
-#endif
+    requireWordConsensus(
+        std::span<const std::uint64_t>(&local_digest, 1u),
+        activeCollectiveCommunicator(dofHandler()),
+        "FESystem: generated-boundary Nitsche trace "
+        "certificate cache differs across communicator "
+        "ranks");
 }
 
 void FESystem::publishFinalizedSmallCutAggregationProlongations()

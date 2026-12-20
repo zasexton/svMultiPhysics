@@ -279,22 +279,11 @@ void requireConsistentExteriorBoundaryMeasurePolicyTable(
     const ExteriorBoundaryMeasurePolicyTableSignature& local)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
+    const auto comm = activeCollectiveCommunicator(system.dofHandler());
+    if (!comm.isParallel()) {
         return;
     }
-    const auto communicator =
-        system.dofHandler().mpiComm();
-    int world_size = 1;
-    MPI_Comm_size(communicator, &world_size);
-    if (world_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     const std::uint64_t local_shape[2]{
         local.count, local.digest};
@@ -354,22 +343,11 @@ void requireConsistentConstraintCallbackShape(
     std::string_view phase)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized == 0 || finalized != 0) {
+    const auto comm = activeCollectiveCommunicator(system.dofHandler());
+    if (!comm.isParallel()) {
         return;
     }
-
-    const auto communicator = system.dofHandler().mpiComm();
-    int world_size = 1;
-    MPI_Comm_size(communicator, &world_size);
-    if (world_size <= 1) {
-        return;
-    }
+    const auto communicator = comm.native();
 
     const std::uint64_t local_shape[5]{
         static_cast<std::uint64_t>(system_constraint_count),
@@ -7688,24 +7666,9 @@ void FESystem::refreshSparsityForConstraintStructureChange()
     // The signature covers rank-local lines only, while the rebuild below is
     // collective and a line change on one rank alters the fill of master rows
     // owned by another: rebuild on every rank if any rank changed.
-    int structure_changed = signature != constraint_structure_signature_ ? 1 : 0;
-#if FE_HAS_MPI
-    {
-        int mpi_initialized = 0;
-        int mpi_finalized = 0;
-        MPI_Initialized(&mpi_initialized);
-        MPI_Finalized(&mpi_finalized);
-        const auto communicator = activeMpiCommunicator();
-        int communicator_size = 1;
-        if (mpi_initialized != 0 && mpi_finalized == 0 && communicator != MPI_COMM_NULL) {
-            MPI_Comm_size(communicator, &communicator_size);
-        }
-        if (communicator_size > 1) {
-            MPI_Allreduce(MPI_IN_PLACE, &structure_changed, 1, MPI_INT, MPI_MAX, communicator);
-        }
-    }
-#endif
-    if (structure_changed == 0) {
+    const bool structure_changed = collectiveAnyTrue(
+        signature != constraint_structure_signature_, activeCollectiveCommunicator(*this));
+    if (!structure_changed) {
         return;
     }
     const auto old_signature = constraint_structure_signature_;
