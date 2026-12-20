@@ -12,6 +12,7 @@
 #include "Backends/Interfaces/GenericVector.h"
 #include "Core/Types.h"
 
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <vector>
@@ -19,6 +20,17 @@
 namespace svmp {
 namespace FE {
 namespace timestepping {
+
+/**
+ * @brief One slot of a TimeHistory, as TimeHistory::forEachSlot names it.
+ *
+ * `previous` is k of uPrevK(k) for a Previous slot and 0 otherwise.
+ */
+struct TimeHistorySlot {
+    enum class Kind : std::uint8_t { Current, Previous, Rate, SecondRate };
+    Kind kind{Kind::Current};
+    int previous{0};
+};
 
 /**
  * @brief Owns time-history solution vectors required by dt(·,k) stencils.
@@ -137,6 +149,25 @@ public:
     [[nodiscard]] std::span<Real> uDDotSpan();
     [[nodiscard]] std::span<const Real> uDDotSpan() const;
 
+    /**
+     * @brief Visit every allocated slot once, in canonical order.
+     *
+     * The order is u(), then uPrevK(k) for k = 1..historyDepth(), then uDot()
+     * when it is allocated and uDDot() when it is allocated (each tested on its
+     * own). `visit(TimeHistorySlot, GenericVector&)` receives the slot and its
+     * vector; the const overload passes a const vector.
+     */
+    template <class Visit>
+    void forEachSlot(Visit&& visit)
+    {
+        forEachSlotOf(*this, visit);
+    }
+    template <class Visit>
+    void forEachSlot(Visit&& visit) const
+    {
+        forEachSlotOf(*this, visit);
+    }
+
     [[nodiscard]] std::span<const std::span<const Real>> uHistorySpans() const noexcept { return u_history_spans_; }
     [[nodiscard]] std::span<const double> dtHistory() const noexcept { return dt_history_; }
 
@@ -209,6 +240,22 @@ public:
     void resetCurrentToPrevious();
 
 private:
+    template <class History, class Visit>
+    static void forEachSlotOf(History& history, Visit& visit)
+    {
+        using Kind = TimeHistorySlot::Kind;
+        visit(TimeHistorySlot{Kind::Current, 0}, history.u());
+        for (int k = 1; k <= history.historyDepth(); ++k) {
+            visit(TimeHistorySlot{Kind::Previous, k}, history.uPrevK(k));
+        }
+        if (history.hasUDotState()) {
+            visit(TimeHistorySlot{Kind::Rate, 0}, history.uDot());
+        }
+        if (history.hasUDDotState()) {
+            visit(TimeHistorySlot{Kind::SecondRate, 0}, history.uDDot());
+        }
+    }
+
     [[nodiscard]] static std::unique_ptr<backends::GenericVector>
     cloneLike(const backends::BackendFactory& factory, GlobalIndex size);
 

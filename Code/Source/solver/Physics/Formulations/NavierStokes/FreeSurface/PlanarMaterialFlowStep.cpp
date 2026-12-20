@@ -216,7 +216,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     };
     const auto saved = capturePlanarMaterialFlowHistory(system, committed, region->fields.at(0).field,
         region->fields.at(1).field, source_layout, *source);
-    const FE::systems::PlanarMaterialSourceDensity density = [rho = region->transfer_weight](auto, auto, const auto&) { return rho; };
+    const FE::systems::PlanarMaterialSourceWeight density = [rho = region->transfer_weight](auto, auto, const auto&) { return rho; };
     auto images = FE::systems::conformingPlanarMaterialSources(*source, mesh, comm);
     const auto acceptedVelocities = [&](const std::vector<PlanarMaterialTriangle>& sources) {
         std::vector<PlanarTriangleCoordinates> result;

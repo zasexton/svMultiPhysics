@@ -22,9 +22,14 @@
 #include "Spaces/ProductSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/PlanarMaterialP1Field.h"
+#include "Systems/PlanarMaterialP1Projection.h"
 #include "Systems/PlanarMaterialTransport.h"
+#include "Systems/StageEndpointMap.h"
+#include "Backends/Interfaces/BackendFactory.h"
 
 #include <algorithm>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -564,6 +569,189 @@ TEST(PlanarMaterialP1LayoutMPI, OwnerChartAndCyclicallyPermutedGhostChartGatherT
             for (std::size_t j = 0; j < 3; ++j)
                 EXPECT_EQ(local[j], nodes[static_cast<std::size_t>(parent) * 3 + j]);
         }
+    }
+}
+
+TEST(PlanarMaterialP1LayoutMPI, SlotSnapshotCarriesEverySlotAcrossOwnersAndEveryRankRefusesTogether)
+{
+    const systems::CollectiveCommunicator comm(MPI_COMM_WORLD);
+    if (comm.size() != 2)
+        GTEST_SKIP() << "two cell owners";
+    auto native = partitionedSquare(1);
+    systems::FESystem system(native);
+    auto space = std::make_shared<spaces::H1Space>(ElementType::Triangle3, 1);
+    const auto u = system.addField(
+        {.name = "u", .space = std::make_shared<spaces::ProductSpace>(space, 2), .components = 2});
+    const auto p = system.addField({.name = "p", .space = space, .components = 1});
+    const auto phi = system.addField({.name = "phi", .space = space, .components = 1});
+    system.addOperator("mass");
+    system.addCutVolumeKernel("mass", request().interface_marker, geometry::CutIntegrationSide::Negative,
+                              p, std::make_shared<assembly::MassKernel>(1.));
+    system.addCellKernel("mass", phi, std::make_shared<assembly::MassKernel>(1.));
+    systems::SetupOptions opts;
+    opts.dof_options.numbering = DofNumberingStrategy::Block;
+    opts.use_backend_row_ownership_for_assembly = true;
+    system.setup(opts);
+    system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(p);
+    const auto& mesh = system.meshAccess();
+    auto req = request();
+    req.mesh_geometry_revision = mesh.geometryRevision();
+    req.mesh_topology_revision = mesh.topologyRevision();
+    req.ownership_revision = mesh.ownershipRevision();
+    std::vector<interfaces::PlanarMaterialTriangle> sources;
+    mesh.forEachOwnedCell([&](GlobalIndex cell) {
+        if (mesh.getCellGlobalId(cell) == 0)
+            sources.push_back(crossing());
+    });
+    const auto cut = systems::buildDistributedPlanarMaterialCut(req, mesh, sources, comm);
+    auto context = std::make_shared<assembly::CutIntegrationContext>();
+    context->addLevelSetGeometrySnapshot(interfaces::buildLevelSetGeometrySnapshot(
+        cut.domain, {}, {}, mesh, {}, cut.evaluator, req.generated_domain_id, systems::ownershipCollective(comm)));
+    system.setCutIntegrationContext(context);
+    constexpr systems::PlanarMaterialSlotTexts slot_texts{
+        .rows_label = "rows words", .rows_system = "rows system refusal", .rows_endpoint = "rows endpoint refusal",
+        .rows_support = "rows support refusal", .rows_parent = "rows parent refusal",
+        .rows_cell_map = "rows cell map refusal", .rows_gather_label = "rows gather", .rows_check_label = "rows check",
+        .rows_record = "rows record refusal", .rows_owner = "rows owner refusal", .rows_missing = "rows missing refusal",
+        .background_label = "background words", .background_edge = "background edge refusal",
+        .background_gather_label = "background gather", .background_check_label = "background check",
+        .background_record = "background record refusal", .background_slot = "background slot refusal",
+        .background_incidence = "background incidence refusal", .capture_size_label = "size words",
+        .capture_size = "size refusal", .capture_clock_label = "clock words", .capture_clock = "clock refusal",
+        .capture_words_label = "snapshot words", .capture_layout_label = "snapshot layout words",
+        .capture_disagreement = "snapshot disagreement", .capture_values_label = "values words",
+        .capture_values = "values refusal", .slot_index = "slot index refusal", .restore_label = "restore words",
+        .restore_layout = "restore layout refusal", .restore_fields = "restore fields refusal",
+        .restore_words_label = "restore agreement", .restore_disagreement = "restore disagreement",
+        .restore_prepare_label = "prepare words", .restore_communicator = "communicator refusal",
+        .restore_background = "restore background refusal", .restore_allocate_label = "allocate words"};
+    constexpr systems::PlanarMaterialRegionTexts texts{
+        .balance = {.agreement = "balance words", .inconsistent = "balance refusal"},
+        .stage_refusal = "stage refusal",
+        .region_agreement = "region words",
+        .layout_agreement = "layout words",
+        .stage_agreement = "stage words",
+        .field_family = "family refusal",
+        .slots = slot_texts};
+    auto& region = system.attachment<systems::PlanarMaterialRegion>();
+    region = {INVALID_FIELD_ID, req.interface_marker, req.generated_domain_id, {{u, 2}, {p, 1}}, u, 1., 1.e-9, texts};
+
+    const auto factoryFor = [&] {
+        backends::BackendFactory::CreateOptions options;
+        options.dof_permutation = system.dofPermutation();
+        options.mpi_comm = comm.native();
+        auto factory = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+        const auto* sparsity = system.distributedSparsityIfAvailable("mass");
+        if (!sparsity)
+            throw std::runtime_error("the test requires a distributed sparsity");
+        (void)factory->createMatrix(*sparsity);
+        return factory;
+    };
+    // An affine value per slot and channel on the restricted fields' nodal rows; a distinct value
+    // on every other row. The fixed square's vertex 0, 1, 2, 3 is (0, 0), (1, 0), (0, 1), (1, 1).
+    const auto restricted = [](std::size_t slot, std::size_t channel, Real x, Real y) {
+        return 100. * static_cast<Real>(slot) + 10. * static_cast<Real>(channel) + 1. + 2. * x - 3. * y;
+    };
+    const auto other = [](std::size_t slot, GlobalIndex row) { return -1000. * static_cast<Real>(slot + 1) - Real(row); };
+    const auto source_factory = factoryFor();
+    const auto n_source = system.dofHandler().getNumDofs();
+    std::vector<std::unique_ptr<backends::GenericVector>> slots;
+    systems::PlanarMaterialHistorySlots history{.rates = true,
+                                                .clock = {.step_index = 2, .time = .5, .dt = .25, .dt_prev = .25,
+                                                          .dt_history = {.25, .25}}};
+    for (std::size_t slot = 0; slot < 5; ++slot) {
+        std::vector<Real> values(static_cast<std::size_t>(n_source));
+        for (GlobalIndex row = 0; row < n_source; ++row)
+            values[static_cast<std::size_t>(row)] = other(slot, row);
+        mesh.forEachCell([&](GlobalIndex cell) {
+            std::vector<GlobalIndex> nodes;
+            mesh.getCellNodes(cell, nodes);
+            for (std::size_t i = 0; i < 3; ++i) {
+                const auto x = mesh.getNodeCoordinates(nodes[i]);
+                const auto w = system.fieldDofHandler(u).getCellDofs(cell);
+                for (std::size_t c = 0; c < 2; ++c)
+                    values[static_cast<std::size_t>(system.fieldDofOffset(u) + w[i + 3 * c])] = restricted(slot, c, x[0], x[1]);
+                values[static_cast<std::size_t>(system.fieldDofOffset(p) + system.fieldDofHandler(p).getCellDofs(cell)[i])] =
+                    restricted(slot, 2, x[0], x[1]);
+            }
+        });
+        slots.push_back(source_factory->createVector(n_source));
+        systems::assignFeOrderedVectorCollectively(*slots.back(), values, comm);
+        history.vectors.push_back(slots.back().get());
+    }
+    const auto source = buildPlanarMaterialP1Layout(cut, mesh, comm);
+    const auto background = systems::planarMaterialBackgroundRowKeys(system, region, comm);
+    const auto snapshot = systems::capturePlanarMaterialSlots(system, history, region, source, cut);
+    const auto at = [](GlobalIndex vertex) {
+        return std::pair<Real, Real>{vertex == 1 || vertex == 3 ? 1. : 0., vertex >= 2 ? 1. : 0.};
+    };
+    for (GlobalIndex row = 0; row < source.numRows(); ++row) {
+        const auto [x, y] = at(source.key(row).vertex_global_id);
+        for (LocalIndex c = 0; c < 2; ++c)
+            EXPECT_EQ(snapshot.value(0, row, c), restricted(1, c, x, y));
+        EXPECT_EQ(snapshot.value(1, row, 0), restricted(1, 2, x, y));
+    }
+
+    // The next epoch of the same material on its restricted support, with a factory of its layout.
+    auto next_req = req;
+    next_req.source = interfaces::LevelSetInterfaceSource::fromEvaluator("restricted-material", 1, 3);
+    const auto next = systems::buildDistributedPlanarMaterialCut(
+        next_req, mesh, cut.mapVertices(mesh, [](const auto&, const auto&, std::array<Real, 3> x) { return x; }), comm);
+    // The geometry refresh installs the new epoch's snapshot before the stage is prepared.
+    auto refreshed = std::make_shared<assembly::CutIntegrationContext>();
+    refreshed->addLevelSetGeometrySnapshot(interfaces::buildLevelSetGeometrySnapshot(
+        next.domain, {}, {}, mesh, {}, next.evaluator, next_req.generated_domain_id, systems::ownershipCollective(comm)));
+    system.setCutIntegrationContext(refreshed);
+    const auto stage = systems::preparePlanarMaterialStage(system, next, .25, .25);
+    system.setCutIntegrationContext(stage.context);
+    ASSERT_TRUE(system.rebindCutFieldLayout());
+    const auto factory = factoryFor();
+    const auto n = system.dofHandler().getNumDofs();
+    std::vector<std::unique_ptr<backends::GenericVector>> receiving;
+    const auto allocate = [&](const systems::PlanarMaterialHistoryClock& clock, bool rates) {
+        EXPECT_EQ(clock.dt_history, (std::vector<double>{.25, .25}));
+        EXPECT_TRUE(rates);
+        receiving.clear();
+        std::vector<backends::GenericVector*> vectors;
+        for (std::size_t slot = 0; slot < 5; ++slot) {
+            receiving.push_back(factory->createVector(n));
+            vectors.push_back(receiving.back().get());
+        }
+        return vectors;
+    };
+    systems::restorePlanarMaterialSlots(snapshot, source, *stage.layout, next, system, *factory, allocate, 3);
+    const auto after = systems::planarMaterialBackgroundRowKeys(system, region, comm);
+    ASSERT_EQ(after.size(), background.size());
+    const auto& map = system.fieldMap();
+    for (std::size_t slot = 0; slot < 5; ++slot) {
+        SCOPED_TRACE(slot);
+        const auto values = systems::captureFeOrderedVectorCollectively(*receiving[slot], comm);
+        for (const auto& [key, row] : after)
+            EXPECT_EQ(values[static_cast<std::size_t>(row)], other(slot, background.at(key)));
+        const std::size_t from = slot == 0 ? 1 : slot;
+        for (GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
+            const auto [x, y] = at(stage.layout->key(row).vertex_global_id);
+            for (LocalIndex c = 0; c < 2; ++c)
+                EXPECT_NEAR(values[static_cast<std::size_t>(map.componentToGlobal(0, c, row))],
+                            slot == 4 ? 0. : restricted(from, c, x, y), 1e-9);
+            EXPECT_NEAR(values[static_cast<std::size_t>(map.componentToGlobal(1, 0, row))],
+                        slot >= 3 ? 0. : restricted(from, 2, x, y), 1e-9);
+        }
+    }
+
+    // One rank names another source layout: it refuses with the region's text, the other rank with
+    // the agreement's label.
+    const auto other_source = buildPlanarMaterialP1Layout(next, mesh, comm);
+    try {
+        systems::restorePlanarMaterialSlots(snapshot, comm.rank() == 1 ? other_source : source, *stage.layout, next,
+                                            system, *factory, allocate, 3);
+        ADD_FAILURE() << "accepted";
+    } catch (const std::invalid_argument& error) {
+        EXPECT_EQ(comm.rank(), 1);
+        EXPECT_STREQ(error.what(), "restore layout refusal");
+    } catch (const std::runtime_error& error) {
+        EXPECT_EQ(comm.rank(), 0);
+        EXPECT_NE(std::string(error.what()).find("'restore words'"), std::string::npos) << error.what();
     }
 }
 } // namespace

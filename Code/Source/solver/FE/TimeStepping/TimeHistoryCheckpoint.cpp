@@ -255,14 +255,14 @@ void writeTimeHistoryCheckpoint(const systems::TransientSystem& transient,
                 "TimeHistoryCheckpoint: a history with only one of uDot and uDDot cannot be checkpointed");
 
     std::vector<systems::FieldStateLevel> levels;
-    levels.push_back({"u", &history.u()});
-    for (int k = 1; k <= history.historyDepth(); ++k) {
-        levels.push_back({levelName(k), &history.uPrevK(k)});
-    }
-    if (history.hasUDotState()) {
-        levels.push_back({"u_dot", &history.uDot()});
-        levels.push_back({"u_ddot", &history.uDDot()});
-    }
+    history.forEachSlot([&](TimeHistorySlot slot, const backends::GenericVector& vector) {
+        using Kind = TimeHistorySlot::Kind;
+        levels.push_back({slot.kind == Kind::Current    ? std::string("u")
+                          : slot.kind == Kind::Previous ? levelName(slot.previous)
+                          : slot.kind == Kind::Rate     ? std::string("u_dot")
+                                                        : std::string("u_ddot"),
+                          &vector});
+    });
 
     const auto dt_history = history.dtHistory();
     std::vector<std::pair<std::string, std::string>> meta;

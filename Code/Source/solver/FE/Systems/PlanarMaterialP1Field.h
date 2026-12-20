@@ -47,6 +47,55 @@ buildPlanarMaterialP1Field(std::shared_ptr<const dofs::PlanarMaterialP1Layout> l
                            const interfaces::PlanarMaterialCut& cut, const assembly::IMeshAccess& mesh,
                            LocalIndex components, const CollectiveCommunicator& comm = {});
 
+/// The owner's texts of the slot snapshot of a region's history and of the row
+/// identities it uses (PlanarMaterialP1Projection.h), supplied as data. A
+/// "_label" member names a collective phase or rank agreement; slot_index is
+/// the std::out_of_range of the snapshot's accessors; every other member is
+/// the text of a std::invalid_argument.
+struct PlanarMaterialSlotTexts {
+    // planarMaterialRestrictedRows
+    std::string_view rows_label;       ///< identify each material row's FE rows
+    std::string_view rows_system;      ///< the system is not set up, or the field list is empty or repeats a field
+    std::string_view rows_endpoint;    ///< a field other than the transport field is not an algebraic endpoint field
+    std::string_view rows_support;     ///< the fields are not all on the same (required) material support
+    std::string_view rows_parent;      ///< an active region does not match its owned parent cell
+    std::string_view rows_cell_map;    ///< a field's cell map in a region is not a P1 map of its components
+    std::string_view rows_gather_label; ///< gather the owners' rows
+    std::string_view rows_check_label; ///< check the gathered rows
+    std::string_view rows_record;      ///< a gathered record is incomplete
+    std::string_view rows_owner;       ///< an owner's row is out of range or repeated
+    std::string_view rows_missing;     ///< a material row has no owner, or a rank disagrees with its owner
+    // planarMaterialBackgroundRowKeys
+    std::string_view background_label;       ///< identify the rows of the other fields
+    std::string_view background_edge;        ///< an interface field is not on two-vertex edges
+    std::string_view background_gather_label; ///< gather the identified rows
+    std::string_view background_check_label; ///< check the gathered rows
+    std::string_view background_record;      ///< a gathered record is incomplete
+    std::string_view background_slot;        ///< two rows have the same identity
+    std::string_view background_incidence;   ///< a row has no owned incidence
+    // capturePlanarMaterialSlots and the snapshot
+    std::string_view capture_size_label;   ///< check the slot vectors
+    std::string_view capture_size;         ///< too few previous slots, or a slot of the wrong size
+    std::string_view capture_clock_label;  ///< check the clock and form the snapshot's words
+    std::string_view capture_clock;        ///< the clock is invalid
+    std::string_view capture_words_label;  ///< agreement of the snapshot's words
+    std::string_view capture_layout_label; ///< agreement of the source layout's words
+    std::string_view capture_disagreement; ///< either agreement fails
+    std::string_view capture_values_label; ///< collect the material coefficients
+    std::string_view capture_values;       ///< a material coefficient is not finite
+    std::string_view slot_index;           ///< std::out_of_range: no such field, row or component
+    // restorePlanarMaterialSlots
+    std::string_view restore_label;          ///< select the snapshot
+    std::string_view restore_layout;         ///< the source layout is not the captured one
+    std::string_view restore_fields;         ///< a restricted field changed its name
+    std::string_view restore_words_label;    ///< agreement of the selected snapshot
+    std::string_view restore_disagreement;   ///< that agreement fails
+    std::string_view restore_prepare_label;  ///< check the receiving factory and the other fields' rows
+    std::string_view restore_communicator;   ///< the receiving vectors use another communicator
+    std::string_view restore_background;     ///< the other fields' rows changed
+    std::string_view restore_allocate_label; ///< the caller allocates the receiving slots
+};
+
 /// The owner's texts of a material region's services, supplied as data (as
 /// level_set::LevelSetRecordLabels are). Each must outlive the region.
 struct PlanarMaterialRegionTexts {
@@ -56,6 +105,7 @@ struct PlanarMaterialRegionTexts {
     std::string_view layout_agreement; ///< label of the rank agreement of the material P1 layout
     std::string_view stage_agreement;  ///< label of the rank agreement of the field maps and the bound context
     std::string_view field_family;     ///< std::invalid_argument of planarMaterialFieldCellMap for these fields
+    PlanarMaterialSlotTexts slots{};   ///< the slot snapshot of the region's history and its row identities
 };
 
 /// One restricted field of a material region and its number of scalar components.

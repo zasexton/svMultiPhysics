@@ -631,7 +631,7 @@ timestepping::TimeHistory restorePlanarMaterialFlowHistory(
     const PlanarMaterialFlowHistory& captured, const Layout& source_layout, const Layout& target_layout,
     const interfaces::PlanarMaterialCut& arriving, const systems::FESystem& system,
     const backends::BackendFactory& factory, int quadrature_order,
-    const systems::PlanarMaterialSourceDensity& density)
+    const systems::PlanarMaterialSourceWeight& density)
 {
     const auto comm = systems::activeCollectiveCommunicator(system);
     std::vector<std::uint64_t> words;

@@ -24,9 +24,16 @@
 #include "Spaces/ProductSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/PlanarMaterialP1Field.h"
+#include "Systems/PlanarMaterialP1Projection.h"
+#include "Systems/StageEndpointMap.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -610,13 +617,53 @@ TEST(PlanarMaterialP1Layout, KeysSurviveARevisedAndReorderedSourceAtAPointContac
     EXPECT_THROW((void)empty.volumeRows(0, dry.domain.volumeRegions().front().stable_id), std::out_of_range);
 }
 
+constexpr systems::PlanarMaterialSlotTexts kSlotTexts{
+    .rows_label = "rows words",
+    .rows_system = "rows system refusal",
+    .rows_endpoint = "rows endpoint refusal",
+    .rows_support = "rows support refusal",
+    .rows_parent = "rows parent refusal",
+    .rows_cell_map = "rows cell map refusal",
+    .rows_gather_label = "rows gather",
+    .rows_check_label = "rows check",
+    .rows_record = "rows record refusal",
+    .rows_owner = "rows owner refusal",
+    .rows_missing = "rows missing refusal",
+    .background_label = "background words",
+    .background_edge = "background edge refusal",
+    .background_gather_label = "background gather",
+    .background_check_label = "background check",
+    .background_record = "background record refusal",
+    .background_slot = "background slot refusal",
+    .background_incidence = "background incidence refusal",
+    .capture_size_label = "size words",
+    .capture_size = "size refusal",
+    .capture_clock_label = "clock words",
+    .capture_clock = "clock refusal",
+    .capture_words_label = "snapshot words",
+    .capture_layout_label = "snapshot layout words",
+    .capture_disagreement = "snapshot disagreement",
+    .capture_values_label = "values words",
+    .capture_values = "values refusal",
+    .slot_index = "slot index refusal",
+    .restore_label = "restore words",
+    .restore_layout = "restore layout refusal",
+    .restore_fields = "restore fields refusal",
+    .restore_words_label = "restore agreement",
+    .restore_disagreement = "restore disagreement",
+    .restore_prepare_label = "prepare words",
+    .restore_communicator = "communicator refusal",
+    .restore_background = "restore background refusal",
+    .restore_allocate_label = "allocate words"};
+
 constexpr systems::PlanarMaterialRegionTexts kRegionTexts{
     .balance = {.agreement = "balance words", .inconsistent = "balance refusal"},
     .stage_refusal = "stage refusal",
     .region_agreement = "region words",
     .layout_agreement = "layout words",
     .stage_agreement = "stage words",
-    .field_family = "family refusal"};
+    .field_family = "family refusal",
+    .slots = kSlotTexts};
 
 /// One triangle with a one-component and a three-component restricted field, a
 /// background unknown and a prescribed field, set up on their nodal maps. The
@@ -826,6 +873,303 @@ TEST(PlanarMaterialRegion, FieldFamilyCheckAcceptsComponentwiseTriangleP1Unknown
     quadratic.setup();
     EXPECT_EQ(thrownText([&] { (void)systems::planarMaterialFieldCellMap(quadratic, p2, 1, "family refusal"); }),
               "family refusal");
+}
+
+/// The slots of one history on the region's system: for slot k (the current
+/// state, two previous states, the rate and the second rate) a restricted value
+/// that is affine in the vertex position, and a distinct value on every other row.
+struct SlotHistory {
+    std::vector<std::unique_ptr<backends::GenericVector>> vectors;
+    systems::PlanarMaterialHistoryClock clock{.step_index = 3, .time = .5, .dt = .125, .dt_prev = .25,
+                                              .dt_history = {.25, .125}};
+
+    static Real restricted(std::size_t slot, std::size_t channel, const std::array<Real, 3>& x)
+    {
+        return 100. * static_cast<Real>(slot) + 10. * static_cast<Real>(channel) + 1. + 2. * x[0] - 3. * x[1];
+    }
+    static Real other(std::size_t slot, GlobalIndex row) { return -1000. * static_cast<Real>(slot + 1) - Real(row); }
+
+    systems::PlanarMaterialHistorySlots slots() const
+    {
+        systems::PlanarMaterialHistorySlots result{.rates = true, .clock = clock};
+        for (const auto& vector : vectors)
+            result.vectors.push_back(vector.get());
+        return result;
+    }
+};
+
+/// The FE row of component c of a field at material row `row` of the installed restricted layout.
+GlobalIndex materialRow(const systems::FESystem& system, FieldId field, GlobalIndex row, LocalIndex c = 0)
+{
+    const auto& map = system.fieldMap();
+    return map.componentToGlobal(static_cast<std::size_t>(map.getFieldIndex(system.fieldRecord(field).name)), c, row);
+}
+
+/// A history of RegionSystem on its nodal maps, on the region {w (3, transport), s (1)}; s is declared an
+/// algebraic endpoint field.
+SlotHistory nodalHistory(RegionSystem& r, const backends::BackendFactory& factory)
+{
+    r.system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(r.scalar);
+    const auto& mesh = r.system.meshAccess();
+    const auto n = r.system.dofHandler().getNumDofs();
+    SlotHistory history;
+    std::vector<GlobalIndex> nodes;
+    mesh.getCellNodes(0, nodes);
+    for (std::size_t slot = 0; slot < 5; ++slot) {
+        std::vector<Real> values(static_cast<std::size_t>(n));
+        for (GlobalIndex row = 0; row < n; ++row)
+            values[static_cast<std::size_t>(row)] = SlotHistory::other(slot, row);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto x = mesh.getNodeCoordinates(nodes[i]);
+            for (std::size_t c = 0; c < 3; ++c)
+                values[static_cast<std::size_t>(r.system.fieldDofOffset(r.triple) +
+                                                r.system.fieldDofHandler(r.triple).getCellDofs(0)[i + 3 * c])] =
+                    SlotHistory::restricted(slot, c, x);
+            values[static_cast<std::size_t>(r.system.fieldDofOffset(r.scalar) +
+                                            r.system.fieldDofHandler(r.scalar).getCellDofs(0)[i])] =
+                SlotHistory::restricted(slot, 3, x);
+        }
+        history.vectors.push_back(factory.createVector(n));
+        systems::assignFeOrderedVectorCollectively(*history.vectors.back(), values, {});
+    }
+    return history;
+}
+
+TEST(PlanarMaterialRegion, RestrictedRowsListEachFieldsComponentsInTheRegionsOrder)
+{
+    RegionSystem r;
+    auto& region = r.attachRegion({{r.triple, 3}, {r.scalar, 1}});
+    r.system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(r.scalar);
+    const systems::CollectiveCommunicator serial;
+    const auto& mesh = r.system.meshAccess();
+    const auto source = buildPlanarMaterialP1Layout(r.cut, mesh);
+
+    // On the nodal maps every material row takes its parent vertex's rows.
+    const auto nodal = systems::planarMaterialRestrictedRows(r.system, region, source, r.cut, serial, false);
+    ASSERT_EQ(nodal.size(), 6u);
+    const auto w = r.system.fieldDofHandler(r.triple).getCellDofs(0);
+    const auto s = r.system.fieldDofHandler(r.scalar).getCellDofs(0);
+    for (GlobalIndex row = 0; row < source.numRows(); ++row) {
+        const auto vertex = static_cast<std::size_t>(source.key(row).vertex_global_id);
+        std::vector<GlobalIndex> expected;
+        for (std::size_t c = 0; c < 3; ++c)
+            expected.push_back(r.system.fieldDofOffset(r.triple) + w[vertex + 3 * c]);
+        expected.push_back(r.system.fieldDofOffset(r.scalar) + s[vertex]);
+        EXPECT_EQ(nodal[static_cast<std::size_t>(row)], expected);
+    }
+    EXPECT_EQ(thrownText([&] { (void)systems::planarMaterialRestrictedRows(r.system, region, source, r.cut, serial, true); }),
+              "rows support refusal");
+
+    // On the restricted maps each field's components of each row, in the list's order.
+    const auto stage = systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5);
+    r.system.setCutIntegrationContext(stage.context);
+    ASSERT_TRUE(r.system.rebindCutFieldLayout());
+    for (const auto& fields : {std::vector<systems::PlanarMaterialRestrictedField>{{r.triple, 3}, {r.scalar, 1}},
+                               std::vector<systems::PlanarMaterialRestrictedField>{{r.scalar, 1}, {r.triple, 3}}}) {
+        region.fields = fields;
+        const auto rows = systems::planarMaterialRestrictedRows(r.system, region, *stage.layout, r.cut, serial, true);
+        ASSERT_EQ(rows.size(), static_cast<std::size_t>(stage.layout->numRows()));
+        for (GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
+            std::vector<GlobalIndex> expected;
+            for (const auto& field : fields)
+                for (LocalIndex c = 0; c < field.components; ++c)
+                    expected.push_back(materialRow(r.system, field.field, row, c));
+            EXPECT_EQ(rows[static_cast<std::size_t>(row)], expected);
+        }
+    }
+
+    // The region's texts refuse a repeated field and a field other than the transport field that
+    // is not an algebraic endpoint field.
+    const auto rows = [&] { (void)systems::planarMaterialRestrictedRows(r.system, region, *stage.layout, r.cut, serial, true); };
+    region.fields = {{r.triple, 3}, {r.triple, 3}};
+    EXPECT_EQ(thrownText(rows), "rows system refusal");
+    region.fields = {{r.triple, 3}, {r.scalar, 1}};
+    r.system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.clear();
+    EXPECT_EQ(thrownText(rows), "rows endpoint refusal");
+    r.system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(r.scalar);
+    EXPECT_NO_THROW(rows());
+}
+
+TEST(PlanarMaterialRegion, BackgroundRowKeysIdentifyEveryRowOutsideTheRestrictedFields)
+{
+    RegionSystem r;
+    const auto& region = r.attachRegion({{r.triple, 3}, {r.scalar, 1}});
+    const systems::CollectiveCommunicator serial;
+    const auto keys = systems::planarMaterialBackgroundRowKeys(r.system, region, serial);
+    const auto& map = r.system.fieldMap();
+    std::map<GlobalIndex, systems::PlanarMaterialBackgroundKey> by_row;
+    for (const auto& [key, row] : keys)
+        EXPECT_TRUE(by_row.emplace(row, key).second);
+    // Every row of the background field, keyed by the field, the cell and the basis slot.
+    const auto phi = r.system.fieldDofHandler(r.background).getCellDofs(0);
+    for (std::size_t i = 0; i < phi.size(); ++i) {
+        const auto row = map.fieldToGlobal(static_cast<std::size_t>(map.getFieldIndex("phi")), phi[i]);
+        ASSERT_TRUE(by_row.contains(row));
+        EXPECT_EQ(by_row.at(row), (systems::PlanarMaterialBackgroundKey{static_cast<std::uint64_t>(r.background), 0, i, 0, 0}));
+    }
+    // No row of a restricted field; every other row.
+    for (const auto field : {r.triple, r.scalar})
+        for (const auto dof : r.system.fieldDofHandler(field).getCellDofs(0))
+            EXPECT_FALSE(by_row.contains(r.system.fieldDofOffset(field) + dof));
+    EXPECT_EQ(keys.size(), static_cast<std::size_t>(r.system.dofHandler().getNumDofs()) - 9u - 3u);
+}
+
+TEST(PlanarMaterialRegion, SlotSnapshotCarriesEverySlotToANewSupportByProjectionAndRowIdentity)
+{
+    // The region's list in both orders: the transport field (three components, with a rate) first, then
+    // the algebraic endpoint field, and the reverse.
+    for (const bool transport_first : {true, false}) {
+        SCOPED_TRACE(transport_first);
+        const std::size_t w = transport_first ? 0 : 1, s = 1 - w;
+        RegionSystem r;
+        const auto& region = transport_first ? r.attachRegion({{r.triple, 3}, {r.scalar, 1}})
+                                              : r.attachRegion({{r.scalar, 1}, {r.triple, 3}});
+        auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+        ASSERT_TRUE(factory);
+        const auto history = nodalHistory(r, *factory);
+        const auto& mesh = r.system.meshAccess();
+        const auto source = buildPlanarMaterialP1Layout(r.cut, mesh);
+        const auto n_source = r.system.dofHandler().getNumDofs();
+        const auto background = systems::planarMaterialBackgroundRowKeys(r.system, region, {});
+
+        const auto accepted = systems::capturePlanarMaterialSlots(r.system, history.slots(), region, source, r.cut);
+        const auto candidate = systems::capturePlanarMaterialSlots(r.system, history.slots(), region, source, r.cut,
+                                                                   systems::PlanarMaterialSourceSlot::CandidateEndpoint);
+        for (GlobalIndex row = 0; row < source.numRows(); ++row) {
+            const auto x = mesh.getNodeCoordinates(source.key(row).vertex_global_id);
+            for (LocalIndex c = 0; c < 3; ++c) {
+                // An accepted endpoint is previous slot 1; a candidate endpoint is the current slot.
+                EXPECT_EQ(accepted.value(w, row, c), SlotHistory::restricted(1, c, x));
+                EXPECT_EQ(candidate.value(w, row, c), SlotHistory::restricted(0, c, x));
+                // The transport field carries the rate.
+                EXPECT_EQ(accepted.rate(w, row, c), std::optional<Real>(SlotHistory::restricted(3, c, x)));
+            }
+            EXPECT_EQ(accepted.value(s, row, 0), SlotHistory::restricted(1, 3, x));
+            // The algebraic endpoint field carries no rate.
+            EXPECT_EQ(accepted.rate(s, row, 0), std::nullopt);
+        }
+        const auto index = [&](std::size_t field, GlobalIndex row, LocalIndex c) {
+            try {
+                (void)accepted.value(field, row, c);
+            } catch (const std::out_of_range& error) {
+                return std::string(error.what());
+            }
+            return std::string("no std::out_of_range");
+        };
+        EXPECT_EQ(index(2, 0, 0), "slot index refusal");
+        EXPECT_EQ(index(w, 0, 3), "slot index refusal");
+        EXPECT_EQ(index(s, 0, 1), "slot index refusal");
+        EXPECT_EQ(index(w, source.numRows(), 0), "slot index refusal");
+
+        // A new epoch of the same material on its restricted support.
+        const auto next = interfaces::buildPlanarMaterialCut(
+            request(2), mesh, r.cut.mapVertices(mesh, [](const auto&, const Point&, Point x) { return x; }));
+        // The geometry refresh installs the new epoch's snapshot before the stage is prepared.
+        auto refreshed = std::make_shared<assembly::CutIntegrationContext>();
+        refreshed->addLevelSetGeometrySnapshot(
+            interfaces::buildLevelSetGeometrySnapshot(next.domain, {}, {}, mesh, {}, next.evaluator));
+        auto maps = std::make_shared<assembly::CutFieldDofMaps>();
+        maps->addField(r.other, {});
+        refreshed->setFieldDofMaps(maps);
+        r.system.setCutIntegrationContext(refreshed);
+        const auto stage = systems::preparePlanarMaterialStage(r.system, next, .5, .5);
+        r.system.setCutIntegrationContext(stage.context);
+        ASSERT_TRUE(r.system.rebindCutFieldLayout());
+        const auto n = r.system.dofHandler().getNumDofs();
+        ASSERT_NE(n, n_source);
+        std::vector<std::unique_ptr<backends::GenericVector>> receiving;
+        std::optional<systems::PlanarMaterialHistoryClock> clock;
+        bool rates = false;
+        const auto allocate = [&](const systems::PlanarMaterialHistoryClock& carried, bool carried_rates) {
+            clock = carried;
+            rates = carried_rates;
+            receiving.clear();
+            std::vector<backends::GenericVector*> slots;
+            for (std::size_t slot = 0; slot < 5; ++slot) {
+                receiving.push_back(factory->createVector(n));
+                slots.push_back(receiving.back().get());
+            }
+            return slots;
+        };
+        systems::restorePlanarMaterialSlots(accepted, source, *stage.layout, next, r.system, *factory, allocate, 3);
+        ASSERT_TRUE(clock);
+        EXPECT_EQ(clock->step_index, 3);
+        EXPECT_EQ(clock->time, .5);
+        EXPECT_EQ(clock->dt, .125);
+        EXPECT_EQ(clock->dt_prev, .25);
+        EXPECT_EQ(clock->dt_history, (std::vector<double>{.25, .125}));
+        EXPECT_TRUE(rates);
+        const auto after = systems::planarMaterialBackgroundRowKeys(r.system, region, {});
+        ASSERT_EQ(after.size(), background.size());
+        for (std::size_t slot = 0; slot < 5; ++slot) {
+            SCOPED_TRACE(slot);
+            const auto values = systems::captureFeOrderedVectorCollectively(*receiving[slot], {});
+            // The other rows move with their identity.
+            for (const auto& [key, row] : after)
+                EXPECT_EQ(values[static_cast<std::size_t>(row)], SlotHistory::other(slot, background.at(key)));
+            for (GlobalIndex row = 0; row < stage.layout->numRows(); ++row) {
+                const auto x = mesh.getNodeCoordinates(stage.layout->key(row).vertex_global_id);
+                // The receiving current slot is seeded by the accepted endpoint; the second rate's material rows
+                // are zero, and so is the rate of the algebraic endpoint field.
+                const std::size_t from = slot == 0 ? 1 : slot;
+                for (LocalIndex c = 0; c < 3; ++c)
+                    EXPECT_NEAR(values[static_cast<std::size_t>(materialRow(r.system, r.triple, row, c))],
+                                slot == 4 ? 0. : SlotHistory::restricted(from, c, x), 1e-9);
+                EXPECT_NEAR(values[static_cast<std::size_t>(materialRow(r.system, r.scalar, row))],
+                            slot >= 3 ? 0. : SlotHistory::restricted(from, 3, x), 1e-9);
+            }
+        }
+        // Receiving slots that do not match the snapshot's are refused.
+        EXPECT_EQ(thrownText([&] {
+            systems::restorePlanarMaterialSlots(accepted, source, *stage.layout, next, r.system, *factory,
+                                                [&](const auto& carried, bool carried_rates) {
+                                                    auto slots = allocate(carried, carried_rates);
+                                                    slots.pop_back();
+                                                    return slots;
+                                                },
+                                                3);
+        }), "the receiving slots do not match the snapshot's slots");
+        // A source layout other than the captured one is refused with the region's text.
+        const auto other_source = buildPlanarMaterialP1Layout(next, mesh);
+        EXPECT_EQ(thrownText([&] {
+            systems::restorePlanarMaterialSlots(accepted, other_source, *stage.layout, next, r.system, *factory, allocate, 3);
+        }), "restore layout refusal");
+    }
+}
+
+TEST(PlanarMaterialRegion, SlotSnapshotRefusesFewSlotsAnInvalidClockAndNonfiniteValues)
+{
+    RegionSystem r;
+    const auto& region = r.attachRegion({{r.triple, 3}, {r.scalar, 1}});
+    auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    ASSERT_TRUE(factory);
+    const auto history = nodalHistory(r, *factory);
+    const auto source = buildPlanarMaterialP1Layout(r.cut, r.system.meshAccess());
+    const auto capture = [&](const systems::PlanarMaterialHistorySlots& slots) {
+        return thrownText([&] { (void)systems::capturePlanarMaterialSlots(r.system, slots, region, source, r.cut); });
+    };
+    EXPECT_EQ(capture(history.slots()), "no std::invalid_argument");
+    // One previous slot only; a rate without a second rate.
+    auto slots = history.slots();
+    slots.clock.dt_history = {.25};
+    slots.vectors.erase(slots.vectors.begin() + 2);
+    EXPECT_EQ(capture(slots), "size refusal");
+    slots = history.slots();
+    slots.vectors.pop_back();
+    EXPECT_EQ(capture(slots), "size refusal");
+    // The last accepted interval is not the previous step.
+    slots = history.slots();
+    slots.clock.dt_history = {.125, .125};
+    EXPECT_EQ(capture(slots), "clock refusal");
+    // A restricted value that is not finite.
+    slots = history.slots();
+    auto values = systems::captureFeOrderedVectorCollectively(*history.vectors[1], {});
+    values[static_cast<std::size_t>(r.system.fieldDofOffset(r.scalar) + r.system.fieldDofHandler(r.scalar).getCellDofs(0)[0])] =
+        std::numeric_limits<Real>::quiet_NaN();
+    auto nonfinite = factory->createVector(r.system.dofHandler().getNumDofs());
+    systems::assignFeOrderedVectorCollectively(*nonfinite, values, {});
+    slots.vectors[1] = nonfinite.get();
+    EXPECT_EQ(capture(slots), "values refusal");
 }
 } // namespace
 } // namespace svmp::FE::dofs

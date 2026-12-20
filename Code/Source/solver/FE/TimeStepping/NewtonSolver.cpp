@@ -7368,16 +7368,9 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     std::unique_ptr<backends::GenericVector> accepted_projection_difference;
     auto acceptedProjectionVectors = [&]() {
         std::vector<backends::GenericVector*> vectors;
-        vectors.push_back(&history.u());
-        for (int k = 1; k <= history.historyDepth(); ++k) {
-            vectors.push_back(&history.uPrevK(k));
-        }
-        if (history.hasUDotState()) {
-            vectors.push_back(&history.uDot());
-        }
-        if (history.hasUDDotState()) {
-            vectors.push_back(&history.uDDot());
-        }
+        history.forEachSlot([&](TimeHistorySlot, backends::GenericVector& vector) {
+            vectors.push_back(&vector);
+        });
         return vectors;
     };
     auto snapshotAcceptedProjectionVectors = [&]() {

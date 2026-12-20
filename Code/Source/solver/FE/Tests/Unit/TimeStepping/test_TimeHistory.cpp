@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 namespace ts_test = svmp::FE::timestepping::test;
@@ -92,6 +93,55 @@ TEST(TimeHistory, RateStateSnapshotRestoresValuesAndAllocationState)
     EXPECT_FALSE(absent_history.hasUDotState());
     EXPECT_FALSE(absent_history.hasUDDotState());
     EXPECT_FALSE(absent_history.hasSecondOrderState());
+}
+
+TEST(TimeHistory, ForEachSlotVisitsEveryAllocatedSlotInCanonicalOrder)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeHistory tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    using svmp::FE::timestepping::TimeHistorySlot;
+    using Kind = TimeHistorySlot::Kind;
+    using Visit = std::tuple<Kind, int, const svmp::FE::backends::GenericVector*>;
+    auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory.get(), nullptr);
+
+    auto h = svmp::FE::timestepping::TimeHistory::allocate(
+        *factory, 4, /*history_depth=*/3, /*allocate_second_order_state=*/false);
+    const auto visits = [](const svmp::FE::timestepping::TimeHistory& history) {
+        std::vector<Visit> seen;
+        history.forEachSlot([&](TimeHistorySlot slot, const svmp::FE::backends::GenericVector& vector) {
+            seen.emplace_back(slot.kind, slot.previous, &vector);
+        });
+        return seen;
+    };
+    // The current state, then the previous states k = 1..depth; no rate is allocated.
+    EXPECT_EQ(visits(h), (std::vector<Visit>{{Kind::Current, 0, &h.u()}, {Kind::Previous, 1, &h.uPrevK(1)},
+                                             {Kind::Previous, 2, &h.uPrevK(2)}, {Kind::Previous, 3, &h.uPrevK(3)}}));
+
+    // The rate and the second rate follow once allocated; the mutable visit writes each slot.
+    h.ensureSecondOrderState(*factory);
+    const std::vector<Visit> every{{Kind::Current, 0, &h.u()},     {Kind::Previous, 1, &h.uPrevK(1)},
+                                   {Kind::Previous, 2, &h.uPrevK(2)}, {Kind::Previous, 3, &h.uPrevK(3)},
+                                   {Kind::Rate, 0, &h.uDot()},       {Kind::SecondRate, 0, &h.uDDot()}};
+    EXPECT_EQ(visits(h), every);
+    svmp::FE::Real value = 0.0;
+    std::vector<Visit> written;
+    h.forEachSlot([&](TimeHistorySlot slot, svmp::FE::backends::GenericVector& vector) {
+        written.emplace_back(slot.kind, slot.previous, &vector);
+        value += 1.0;
+        ts_test::setVectorByDof(vector, std::vector<svmp::FE::Real>(4, value));
+    });
+    EXPECT_EQ(written, every);
+    EXPECT_EQ(ts_test::getVectorByDof(h.u()), std::vector<svmp::FE::Real>(4, 1.0));
+    EXPECT_EQ(ts_test::getVectorByDof(h.uPrevK(3)), std::vector<svmp::FE::Real>(4, 4.0));
+    EXPECT_EQ(ts_test::getVectorByDof(h.uDot()), std::vector<svmp::FE::Real>(4, 5.0));
+    EXPECT_EQ(ts_test::getVectorByDof(h.uDDot()), std::vector<svmp::FE::Real>(4, 6.0));
+
+    // Returning to the first-step state without rates removes both from the visit.
+    auto absent = svmp::FE::timestepping::TimeHistory::allocate(*factory, 4, 3, false).snapshotRateState(*factory);
+    h.restoreRateState(absent);
+    EXPECT_EQ(visits(h).size(), 4u);
 }
 
 TEST(TimeHistory, PrevKValidatesBounds)

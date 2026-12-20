@@ -44,7 +44,7 @@ class PlanarMaterialFlowHistory
         const PlanarMaterialFlowHistory&, const FE::dofs::PlanarMaterialP1Layout&,
         const FE::dofs::PlanarMaterialP1Layout&, const FE::interfaces::PlanarMaterialCut&,
         const FE::systems::FESystem&, const FE::backends::BackendFactory&, int,
-        const FE::systems::PlanarMaterialSourceDensity&);
+        const FE::systems::PlanarMaterialSourceWeight&);
 };
 
 /// Collective on the system's communicator. Capture before replacing its DOF
@@ -75,7 +75,7 @@ class PlanarMaterialFlowHistory
     const PlanarMaterialFlowHistory& captured, const FE::dofs::PlanarMaterialP1Layout& source_layout,
     const FE::dofs::PlanarMaterialP1Layout& target_layout, const FE::interfaces::PlanarMaterialCut& arriving,
     const FE::systems::FESystem& receiving_system, const FE::backends::BackendFactory& receiving_factory,
-    int quadrature_order, const FE::systems::PlanarMaterialSourceDensity& density = {});
+    int quadrature_order, const FE::systems::PlanarMaterialSourceWeight& density = {});
 
 /// Collective native restart on the accepted, material-restricted cut. The packet
 /// identifies the fixed mesh, carried geometry, named fields and physical basis
