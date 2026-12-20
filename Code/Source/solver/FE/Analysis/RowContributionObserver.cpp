@@ -15,6 +15,7 @@
 #include "Core/Logger.h"
 #include "Dofs/DofIndexSet.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
 #include "Systems/TransientSystem.h"
 #include "Core/EnvironmentNames.h"
@@ -88,13 +89,6 @@ std::vector<GlobalIndex> parseRowSampleDofs(std::string_view text)
 }
 
 namespace {
-
-#if FE_HAS_MPI
-using NewtonCommunicator = MPI_Comm;
-#else
-using NewtonCommunicator = int;
-constexpr NewtonCommunicator kSerialNewtonCommunicator = 0;
-#endif
 
 using timestepping::stateSynchronizationPointName;
 
@@ -175,36 +169,6 @@ struct NewtonMatrixSupportFieldRange {
 #endif
 }
 
-[[nodiscard]] int communicatorRank(NewtonCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (!initialized || finalized || communicator == MPI_COMM_NULL) {
-        return 0;
-    }
-    int rank = 0;
-    (void)MPI_Comm_rank(communicator, &rank);
-    return rank;
-#else
-    (void)communicator;
-    return 0;
-#endif
-}
-
-[[nodiscard]] NewtonCommunicator systemCommunicator(
-    const systems::FESystem& system) noexcept
-{
-#if FE_HAS_MPI
-    return system.activeMpiCommunicator();
-#else
-    (void)system;
-    return kSerialNewtonCommunicator;
-#endif
-}
-
 [[nodiscard]] std::vector<GlobalIndex> ownedDofsForVector(
     const backends::GenericVector& vec,
     const dofs::IndexSet& fe_owned_dofs)
@@ -228,12 +192,12 @@ void logNewtonFieldResidualDiagnostic(
     double solve_time,
     double dt)
 {
-    const auto communicator = systemCommunicator(sys);
+    const auto communicator = systems::activeCollectiveCommunicator(sys);
 
     const auto& field_name = options.residual_field;
     const auto field_id = sys.findFieldByName(field_name);
     if (field_id == INVALID_FIELD_ID) {
-        if (communicatorRank(communicator) == 0) {
+        if (communicator.rank() == 0) {
             FE_LOG_INFO(
                 "NewtonSolver: field residual diagnostic skipped "
                 "diagnostic=newton_field_residual_skipped reason=field_not_found "
@@ -245,7 +209,7 @@ void logNewtonFieldResidualDiagnostic(
     const auto field_offset = sys.fieldDofOffset(field_id);
     const auto field_dofs = sys.fieldDofHandler(field_id).getNumDofs();
     if (field_offset < 0 || field_dofs <= 0) {
-        if (communicatorRank(communicator) == 0) {
+        if (communicator.rank() == 0) {
             std::ostringstream oss;
             oss << "NewtonSolver: field residual diagnostic skipped"
                 << " diagnostic=newton_field_residual_skipped"
@@ -300,28 +264,12 @@ void logNewtonFieldResidualDiagnostic(
     double global_max_abs = local_max_abs;
     unsigned long long global_count = local_count;
 
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized &&
-        communicator != MPI_COMM_NULL) {
-        const double local_sq_double = static_cast<double>(local_sq);
-        MPI_Allreduce(&local_sq_double, &global_sq, 1, MPI_DOUBLE, MPI_SUM,
-                      communicator);
-        MPI_Allreduce(&local_sum, &global_sum, 1, MPI_DOUBLE, MPI_SUM,
-                      communicator);
-        MPI_Allreduce(&local_min, &global_min, 1, MPI_DOUBLE, MPI_MIN,
-                      communicator);
-        MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE, MPI_MAX,
-                      communicator);
-        MPI_Allreduce(&local_max_abs, &global_max_abs, 1, MPI_DOUBLE, MPI_MAX,
-                      communicator);
-        MPI_Allreduce(&local_count, &global_count, 1,
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, communicator);
-    }
-#endif
+    global_sq = systems::collectiveSumDouble(global_sq, communicator);
+    global_sum = systems::collectiveSumDouble(global_sum, communicator);
+    global_min = systems::collectiveMinDouble(global_min, communicator);
+    global_max = systems::collectiveMaxDouble(global_max, communicator);
+    global_max_abs = systems::collectiveMaxDouble(global_max_abs, communicator);
+    global_count = systems::collectiveSumSize(global_count, communicator);
 
     if (global_count == 0ull) {
         global_min = 0.0;
@@ -335,7 +283,7 @@ void logNewtonFieldResidualDiagnostic(
     std::ostringstream oss;
     oss << "NewtonSolver: field residual diagnostic"
         << " diagnostic=newton_field_residual"
-        << " rank=" << communicatorRank(communicator)
+        << " rank=" << communicator.rank()
         << " iteration=" << iteration
         << " phase='" << phase << "'"
         << " sync_point=" << stateSyncPointName(sync_point)

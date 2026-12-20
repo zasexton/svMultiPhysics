@@ -94,6 +94,7 @@ namespace spaces {
 class FunctionSpace;
 } // namespace spaces
 namespace systems {
+class CollectiveCommunicator;
 class FESystem;
 struct OperatorDefinition;
 } // namespace systems
@@ -127,15 +128,6 @@ struct ConstraintRangeDeclaration {
     }
 
     friend bool operator==(const ConstraintRangeDeclaration&, const ConstraintRangeDeclaration&) = default;
-};
-
-/// Reductions over the communicator of the system, called on every rank.
-struct CertificateCollectives {
-    std::function<bool(bool)> all_ranks{};
-    std::function<bool(bool)> any_rank{};
-    std::function<bool(std::uint64_t)> agrees_on_unsigned{};
-    int rank{0};
-    int size{1};
 };
 
 struct ConstraintRangeLsqrResult {
@@ -228,7 +220,7 @@ struct RetainedFieldSupportResult {
     FieldId constraint_field,
     GlobalIndex constraint_begin,
     GlobalIndex constraint_count,
-    const CertificateCollectives& collectives);
+    const systems::CollectiveCommunicator& comm);
 
 /**
  * Evaluate the constant-field KKT subproblem without changing the load.

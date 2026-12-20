@@ -633,10 +633,14 @@ RetainedFieldSupportResult retainedFieldSupport(
     FieldId constraint_field,
     GlobalIndex constraint_begin,
     GlobalIndex constraint_count,
-    const CertificateCollectives& collectives)
+    const systems::CollectiveCommunicator& comm)
 {
-    const auto& all_ranks = collectives.all_ranks;
-    const auto& any_rank = collectives.any_rank;
+    const auto all_ranks = [&comm](bool local) { return !systems::collectiveAnyTrue(!local, comm); };
+    const auto any_rank = [&comm](bool local) { return systems::collectiveAnyTrue(local, comm); };
+    const auto agrees_on_unsigned = [&comm](std::uint64_t value) {
+        const auto [minimum, maximum] = systems::collectiveMinMaxUint64(value, comm);
+        return minimum == maximum;
+    };
     RetainedFieldSupportResult result;
     const auto binding =
         constantFieldCutVolumeBinding(pair, constraint_field);
@@ -647,7 +651,7 @@ RetainedFieldSupportResult retainedFieldSupport(
     const auto binding_key =
         (static_cast<std::uint64_t>(binding->marker) << 8u) |
         static_cast<std::uint64_t>(binding->side);
-    if (!collectives.agrees_on_unsigned(binding_key)) {
+    if (!agrees_on_unsigned(binding_key)) {
         result.reason = "pair_support_inconsistent";
         return result;
     }
@@ -687,14 +691,14 @@ RetainedFieldSupportResult retainedFieldSupport(
         result.reason = "aggregation_report_invalid";
         return result;
     }
-    if (!collectives.agrees_on_unsigned(report.canonical_content_digest)) {
+    if (!agrees_on_unsigned(report.canonical_content_digest)) {
         result.reason = "aggregation_report_inconsistent";
         return result;
     }
 
     const auto& affine_constraints = system.constraints();
-    const int rank = collectives.rank;
-    const int size = collectives.size;
+    const int rank = comm.rank();
+    const int size = comm.size();
     const bool local_communicator_current =
         report.revision.local_rank == rank &&
         report.revision.communicator_size == size;
@@ -986,108 +990,10 @@ bool reassembleEachCertificateSample() noexcept
 
 namespace {
 
-#if FE_HAS_MPI
-using CertificateCommunicator = MPI_Comm;
-#else
-using CertificateCommunicator = int;
-constexpr CertificateCommunicator kSerialCertificateCommunicator = 0;
-#endif
-
 using constraints::ConstraintSemanticFingerprint;
 using constraints::constraintSemanticFingerprint;
 using timestepping::CertificateDecision;
 using timestepping::CertificateStatus;
-
-[[nodiscard]] CertificateCommunicator systemCommunicator(
-    const systems::FESystem& system) noexcept
-{
-#if FE_HAS_MPI
-    return system.activeMpiCommunicator();
-#else
-    (void)system;
-    return kSerialCertificateCommunicator;
-#endif
-}
-
-[[nodiscard]] bool anyRankOf(CertificateCommunicator communicator, bool local_value)
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (initialized != 0 && finalized == 0) {
-        const int local = local_value ? 1 : 0;
-        int global = local;
-        MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MAX, communicator);
-        return global != 0;
-    }
-#else
-    (void)communicator;
-#endif
-    return local_value;
-}
-
-[[nodiscard]] int communicatorRank(CertificateCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (!initialized || finalized || communicator == MPI_COMM_NULL) {
-        return 0;
-    }
-    int rank = 0;
-    (void)MPI_Comm_rank(communicator, &rank);
-    return rank;
-#else
-    (void)communicator;
-    return 0;
-#endif
-}
-
-[[nodiscard]] int communicatorSize(CertificateCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (!initialized || finalized || communicator == MPI_COMM_NULL) {
-        return 1;
-    }
-    int size = 1;
-    (void)MPI_Comm_size(communicator, &size);
-    return size;
-#else
-    (void)communicator;
-    return 1;
-#endif
-}
-
-[[nodiscard]] bool communicatorAgreesOnUnsigned(
-    std::uint64_t value,
-    CertificateCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (initialized != 0 && finalized == 0 &&
-        communicator != MPI_COMM_NULL) {
-        std::uint64_t minimum = value;
-        std::uint64_t maximum = value;
-        MPI_Allreduce(&value, &minimum, 1, MPI_UINT64_T, MPI_MIN, communicator);
-        MPI_Allreduce(&value, &maximum, 1, MPI_UINT64_T, MPI_MAX, communicator);
-        return minimum == maximum;
-    }
-#else
-    (void)communicator;
-#endif
-    return true;
-}
 
 [[nodiscard]] bool mpiMultiTaskActive() noexcept
 {
@@ -1185,14 +1091,14 @@ struct DiagnosticGeometryKey {
 
 void transferOwnedEntries(backends::GenericVector& destination,
                           backends::GenericVector& source,
-                          CertificateCommunicator communicator)
+                          const systems::CollectiveCommunicator& communicator)
 {
     const auto destination_owned = destination.ownedGlobalRows();
     const auto source_owned = source.ownedGlobalRows();
     const bool local_layout_compatible =
         destination.size() == source.size() && destination_owned == source_owned;
     FE_THROW_IF(
-        anyRankOf(communicator, !local_layout_compatible),
+        systems::collectiveAnyTrue(!local_layout_compatible, communicator),
         systems::InvalidStateException,
         "NewtonSolver: static compatible constraint-field initializer cannot transfer between vectors with different owned-row layouts");
     backends::copyOwnedEntriesBetweenLayouts(destination, source, destination_owned);
@@ -1363,21 +1269,8 @@ std::unique_ptr<timestepping::NewtonExtensionStorage> ConstraintRangeCertificate
     bool allocate_pair =
         constraintRangeMethodRequested(method_) &&
         declaration_.has_value() && declaration_->pair.installedOn(system);
-#if FE_HAS_MPI
-    {
-        int initialized = 0;
-        int finalized = 0;
-        MPI_Initialized(&initialized);
-        MPI_Finalized(&finalized);
-        if (initialized != 0 && finalized == 0) {
-            const int local = allocate_pair ? 1 : 0;
-            int global = local;
-            MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MIN,
-                          system.activeMpiCommunicator());
-            allocate_pair = global != 0;
-        }
-    }
-#endif
+    allocate_pair = !systems::collectiveAnyTrue(
+        !allocate_pair, systems::activeCollectiveCommunicator(system));
     if (!allocate_pair) {
         return nullptr;
     }
@@ -1450,14 +1343,7 @@ void ConstraintRangeCertificate::refreshStorage(const timestepping::NewtonStorag
 void ConstraintRangeCertificate::validateCommunicatorPolicy(const systems::FESystem& system) const
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    const auto communicator = system.activeMpiCommunicator();
-    if (initialized == 0 || finalized != 0 || communicator == MPI_COMM_NULL) {
-        return;
-    }
+    const auto collective = systems::activeCollectiveCommunicator(system);
 
     const bool threshold_present = method_.max_range_distance.has_value();
     const double threshold = threshold_present ? *method_.max_range_distance : 0.0;
@@ -1478,16 +1364,22 @@ void ConstraintRangeCertificate::validateCommunicatorPolicy(const systems::FESys
         constant_threshold_valid ? 1 : 0,
         constraintRangeMethodRequested(method_) ? 1 : 0,
     };
-    std::array<int, local_flags.size()> minimum_flags{};
-    std::array<int, local_flags.size()> maximum_flags{};
-    MPI_Allreduce(local_flags.data(), minimum_flags.data(),
-                  static_cast<int>(local_flags.size()), MPI_INT, MPI_MIN, communicator);
-    MPI_Allreduce(local_flags.data(), maximum_flags.data(),
-                  static_cast<int>(local_flags.size()), MPI_INT, MPI_MAX, communicator);
-    const bool threshold_value_agrees =
-        communicatorAgreesOnUnsigned(std::bit_cast<std::uint64_t>(threshold), communicator);
-    const bool constant_threshold_value_agrees = communicatorAgreesOnUnsigned(
-        std::bit_cast<std::uint64_t>(constant_threshold), communicator);
+    // One rank reduces to its own flags; the checks below run on every rank
+    // count (the constructor leaves them here on a multi-rank process).
+    std::array<int, local_flags.size()> minimum_flags = local_flags;
+    std::array<int, local_flags.size()> maximum_flags = local_flags;
+    if (collective.isParallel()) {
+        MPI_Allreduce(local_flags.data(), minimum_flags.data(),
+                      static_cast<int>(local_flags.size()), MPI_INT, MPI_MIN, collective.native());
+        MPI_Allreduce(local_flags.data(), maximum_flags.data(),
+                      static_cast<int>(local_flags.size()), MPI_INT, MPI_MAX, collective.native());
+    }
+    const auto [threshold_minimum, threshold_maximum] =
+        systems::collectiveMinMaxUint64(std::bit_cast<std::uint64_t>(threshold), collective);
+    const bool threshold_value_agrees = threshold_minimum == threshold_maximum;
+    const auto [constant_threshold_minimum, constant_threshold_maximum] = systems::collectiveMinMaxUint64(
+        std::bit_cast<std::uint64_t>(constant_threshold), collective);
+    const bool constant_threshold_value_agrees = constant_threshold_minimum == constant_threshold_maximum;
 
     const auto differs = [&](std::size_t index) {
         return minimum_flags[index] != maximum_flags[index];
@@ -1560,9 +1452,9 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
     auto& residual_scratch = observation.scratch;
     const auto constrained_dofs = observation.constrained_dofs;
     const auto& constraints = transient.system().constraints();
-    const auto system_communicator = systemCommunicator(transient.system());
+    const auto system_communicator = systems::activeCollectiveCommunicator(transient.system());
     const auto anyRank = [system_communicator](bool local_value) {
-        return anyRankOf(system_communicator, local_value);
+        return systems::collectiveAnyTrue(local_value, system_communicator);
     };
     const auto allRanks = [&anyRank](bool local_value) {
         return !anyRank(!local_value);
@@ -1614,7 +1506,7 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
         report.constant_field_kkt.reason =
             "diagnostic_enablement_differs_across_communicator";
         if (!state_->unavailable_logged &&
-            communicatorRank(system_communicator) == 0) {
+            system_communicator.rank() == 0) {
             detail::logConstraintRangeEnablementDiffers(method_.vocabulary());
         }
         state_->unavailable_logged = true;
@@ -1649,7 +1541,7 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
         report.constant_field_kkt.reason =
             "conservative_balance_operator_unavailable";
         if (!state_->unavailable_logged &&
-            communicatorRank(system_communicator) == 0) {
+            system_communicator.rank() == 0) {
             detail::logConstraintRangeNotDeclared(method_.vocabulary(), observation);
         }
         state_->unavailable_logged = true;
@@ -1669,7 +1561,7 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
             report.constant_field_kkt.reason =
                 "conservative_balance_operator_unavailable";
             if (!state_->unavailable_logged &&
-                communicatorRank(system_communicator) == 0) {
+                system_communicator.rank() == 0) {
                 detail::logConstraintRangeOperatorNotInstalled(method_.vocabulary(), observation, op);
             }
             state_->unavailable_logged = true;
@@ -1989,16 +1881,7 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
                     *constraint_field,
                     constraint_begin,
                     constraint_count,
-                    analysis::CertificateCollectives{
-                        .all_ranks = allRanks,
-                        .any_rank = anyRank,
-                        .agrees_on_unsigned =
-                            [&](std::uint64_t value) {
-                                return communicatorAgreesOnUnsigned(
-                                    value, system_communicator);
-                            },
-                        .rank = communicatorRank(system_communicator),
-                        .size = communicatorSize(system_communicator)});
+                    system_communicator);
                 constraint_scope_reason = support.reason;
                 if (support.support.has_value()) {
                     constraint_scope = "retained_volume";
@@ -2044,26 +1927,8 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
                 ++local_active_constraint_field_dofs;
             }
         }
-        active_constraint_field_dofs = local_active_constraint_field_dofs;
-#if FE_HAS_MPI
-        {
-            int initialized = 0;
-            int finalized = 0;
-            MPI_Initialized(&initialized);
-            MPI_Finalized(&finalized);
-            if (initialized != 0 && finalized == 0) {
-                std::uint64_t global_active_constraint_field_dofs = 0u;
-                MPI_Allreduce(&local_active_constraint_field_dofs,
-                              &global_active_constraint_field_dofs,
-                              1,
-                              MPI_UINT64_T,
-                              MPI_SUM,
-                              system_communicator);
-                active_constraint_field_dofs =
-                    global_active_constraint_field_dofs;
-            }
-        }
-#endif
+        active_constraint_field_dofs = systems::collectiveSumSize(
+            local_active_constraint_field_dofs, system_communicator);
         // In exact arithmetic Golub--Kahan LSQR terminates within the
         // constraint space dimension.  Finite-precision loss of Krylov
         // orthogonality can require more than n iterations, however;
@@ -2276,10 +2141,10 @@ void ConstraintRangeCertificate::observe(timestepping::NewtonObservation& observ
     report.constant_field_kkt.reason =
         method_.vocabulary().reason(constant_field_kkt.reason);
 
-    if (communicatorRank(system_communicator) == 0) {
+    if (system_communicator.rank() == 0) {
         detail::logConstraintRangeSample(method_.vocabulary(),
             observation,
-            communicatorRank(system_communicator),
+            system_communicator.rank(),
             norms,
             detail::ConstraintRangeCacheTrace{
                 .revision_key_available = geometry_key.revision_tracking_available,
@@ -2310,7 +2175,7 @@ std::vector<CertificateDecision> ConstraintRangeCertificate::assess(
     timestepping::NewtonAcceptance& acceptance)
 {
     auto& candidate = mutableRecord(acceptance.candidate);
-    const auto system_communicator = systemCommunicator(acceptance.system);
+    const auto system_communicator = systems::activeCollectiveCommunicator(acceptance.system);
     std::vector<CertificateDecision> decisions;
 
     // The constrained constraint space distance of the accepted static state.
@@ -2336,7 +2201,7 @@ std::vector<CertificateDecision> ConstraintRangeCertificate::assess(
             local_passed = false;
             reason = "relative_distance_exceeds_threshold";
         }
-        const bool passed = !anyRankOf(system_communicator, !local_passed);
+        const bool passed = !systems::collectiveAnyTrue(!local_passed, system_communicator);
         if (!passed && local_passed) {
             reason = "remote_rank_rejected";
         }
@@ -2344,7 +2209,7 @@ std::vector<CertificateDecision> ConstraintRangeCertificate::assess(
         candidate.range_gate.applied = true;
         candidate.range_gate.passed = passed;
         candidate.range_gate.max_relative_distance = *threshold;
-        if (communicatorRank(system_communicator) == 0) {
+        if (system_communicator.rank() == 0) {
             detail::logConstraintRangeDistanceGate(method_.vocabulary(), acceptance, candidate, *threshold,
                                                     passed, method_.vocabulary().reason(reason));
         }
@@ -2373,7 +2238,7 @@ std::vector<CertificateDecision> ConstraintRangeCertificate::assess(
             local_passed = false;
             reason = "relative_distance_exceeds_threshold";
         }
-        const bool passed = !anyRankOf(system_communicator, !local_passed);
+        const bool passed = !systems::collectiveAnyTrue(!local_passed, system_communicator);
         if (!passed && local_passed) {
             reason = "remote_rank_rejected";
         }
@@ -2381,7 +2246,7 @@ std::vector<CertificateDecision> ConstraintRangeCertificate::assess(
         candidate.constant_field_kkt_gate.applied = true;
         candidate.constant_field_kkt_gate.passed = passed;
         candidate.constant_field_kkt_gate.max_relative_distance = *threshold;
-        if (communicatorRank(system_communicator) == 0) {
+        if (system_communicator.rank() == 0) {
             detail::logConstantFieldKktDistanceGate(method_.vocabulary(), acceptance, candidate, *threshold,
                                                      passed, method_.vocabulary().reason(reason));
         }
@@ -2405,7 +2270,7 @@ void ConstraintRangeCertificate::logInitializer(const systems::FESystem& system,
     record.initializer.applied = applied;
     record.initializer.passed = passed;
     record.initializer.reason = method_.vocabulary().reason(reason);
-    if (communicatorRank(systemCommunicator(system)) == 0) {
+    if (systems::activeCollectiveCommunicator(system).rank() == 0) {
         detail::logConstraintRangeInitializer(method_.vocabulary(), record,
                                               *method_.max_range_distance,
                                               state_->correction.lsqr,
@@ -2432,9 +2297,9 @@ bool ConstraintRangeCertificate::propose(timestepping::NewtonInitialization& ini
     auto& transient = observation.transient;
     auto& current = initialization.current;
     const auto constrained_dofs = observation.constrained_dofs;
-    const auto system_communicator = systemCommunicator(transient.system());
+    const auto system_communicator = systems::activeCollectiveCommunicator(transient.system());
     const auto allRanks = [system_communicator](bool local_value) {
-        return !anyRankOf(system_communicator, !local_value);
+        return !systems::collectiveAnyTrue(!local_value, system_communicator);
     };
     report.initializer.requested = true;
     state_->correction = {};
@@ -2587,7 +2452,7 @@ bool ConstraintRangeCertificate::propose(timestepping::NewtonInitialization& ini
 void ConstraintRangeCertificate::apply(const systems::FESystem& system,
                                        backends::GenericVector& current)
 {
-    const auto communicator = systemCommunicator(system);
+    const auto communicator = systems::activeCollectiveCommunicator(system);
     auto* storage = state_->proposal_storage;
     FE_CHECK_NOT_NULL(storage, "ConstraintRangeCertificate: no proposed correction");
     // Pair and production vectors may have different ghost maps.  Transfer
