@@ -2032,6 +2032,46 @@ inline constexpr FE::systems::PlanarMaterialFieldBalanceTexts planarMaterialBala
     .agreement = "material flow measurement parameters",
     .inconsistent = "inconsistent material flow measurement parameters"};
 
+/// The texts of the carried material's history snapshot (FE::systems::capturePlanarMaterialSlots).
+inline constexpr FE::systems::PlanarMaterialSlotTexts planarMaterialSlotTexts{
+    .rows_label = "identify material flow history rows",
+    .rows_system = "planar flow history requires a prepared system and two fields",
+    .rows_endpoint = "planar flow history requires pressure declared as an endpoint field",
+    .rows_support = "planar flow history fields do not share the required material support",
+    .rows_parent = "planar flow history region does not match its owned parent",
+    .rows_cell_map = "planar flow history region has an invalid P1 cell map",
+    .rows_gather_label = "material flow history rows",
+    .rows_check_label = "validate material flow history rows",
+    .rows_record = "incomplete material flow history row record",
+    .rows_owner = "invalid or repeated material flow history owner row",
+    .rows_missing = "missing or inconsistent material flow history owner row",
+    .background_label = "identify unchanged flow history rows",
+    .background_edge = "planar flow history requires a fixed edge interface",
+    .background_gather_label = "unchanged flow history rows",
+    .background_check_label = "validate unchanged flow history rows",
+    .background_record = "incomplete unchanged flow history row record",
+    .background_slot = "two unchanged flow history rows use the same basis slot",
+    .background_incidence = "an unchanged flow history row has no owned cell incidence",
+    .capture_size_label = "validate native flow history vector sizes",
+    .capture_size = "invalid native flow history vector sizes",
+    .capture_clock_label = "capture native flow history metadata",
+    .capture_clock = "invalid planar flow TimeHistory clock",
+    .capture_words_label = "capture native flow history",
+    .capture_layout_label = "capture source flow layout",
+    .capture_disagreement = "native flow history fields, source layout or clocks differ across ranks",
+    .capture_values_label = "capture accepted material flow coefficients",
+    .capture_values = "accepted material flow coefficients must be finite",
+    .slot_index = "invalid material velocity row or component",
+    .restore_label = "select accepted flow history",
+    .restore_layout = "source flow layout differs from the captured layout",
+    .restore_fields = "receiving flow history changed the registered flow fields",
+    .restore_words_label = "restore selected flow history",
+    .restore_disagreement = "the selected accepted flow history differs across ranks",
+    .restore_prepare_label = "prepare receiving flow TimeHistory",
+    .restore_communicator = "receiving flow vectors and FE system require the same communicator",
+    .restore_background = "receiving flow history changed an unrelated FE field",
+    .restore_allocate_label = "allocate receiving flow TimeHistory"};
+
 /// The texts of the carried material region (FE::systems::PlanarMaterialRegion).
 inline constexpr FE::systems::PlanarMaterialRegionTexts planarMaterialRegionTexts{
     .balance = planarMaterialBalanceTexts,
@@ -2039,7 +2079,8 @@ inline constexpr FE::systems::PlanarMaterialRegionTexts planarMaterialRegionText
     .region_agreement = "material flow domain",
     .layout_agreement = "material flow layout",
     .stage_agreement = "material flow stage",
-    .field_family = "planar flow history requires component-wise Triangle3 P1 unknowns"};
+    .field_family = "planar flow history requires component-wise Triangle3 P1 unknowns",
+    .slots = planarMaterialSlotTexts};
 
 /// The texts of the carried liquid's pressure-constant certificate (FE::analysis::addConstantModeWorkCertificate).
 inline constexpr FE::analysis::ConstantModeWorkTexts constantModeWorkTexts{

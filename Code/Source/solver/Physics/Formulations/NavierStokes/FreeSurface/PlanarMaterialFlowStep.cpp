@@ -2,7 +2,6 @@
  * All Rights Reserved. See Copyright-SimVascular.txt for additional details.
  */
 #include "PlanarMaterialFlowStep.h"
-#include "PlanarMaterialFlowHistory.h"
 #include "FE/Interfaces/PlanarMaterialCut.h"
 #include "FE/LevelSet/LevelSetGeometryService.h"
 #include "FE/Systems/FESystem.h"
@@ -10,6 +9,7 @@
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/StepIntegration.h"
 #include "FE/TimeStepping/TimeSteppingUtils.h"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -120,6 +120,47 @@ struct RejectedMaterialImage : RejectedMaterialStep {
 
 };
 
+} // namespace
+
+FE::systems::PlanarMaterialHistorySlots planarMaterialHistorySlots(const ts::TimeHistory& history)
+{
+    FE::systems::PlanarMaterialHistorySlots slots{
+        .rates = history.hasUDotState(),
+        .clock = {.step_index = history.stepIndex(), .time = history.time(), .dt = history.dt(),
+                  .dt_prev = history.dtPrev(), .dt_history = {history.dtHistory().begin(), history.dtHistory().end()}}};
+    history.forEachSlot([&](ts::TimeHistorySlot, const FE::backends::GenericVector& vector) {
+        slots.vectors.push_back(&vector);
+    });
+    return slots;
+}
+
+ts::TimeHistory restorePlanarMaterialHistory(const FE::systems::PlanarMaterialSlotSnapshot& snapshot,
+    const PlanarMaterialP1Layout& source_layout, const PlanarMaterialP1Layout& target_layout,
+    const PlanarMaterialCut& arriving, const FE::systems::FESystem& receiving_system,
+    const FE::backends::BackendFactory& receiving_factory, int quadrature_order,
+    const FE::systems::PlanarMaterialSourceWeight& weight)
+{
+    ts::TimeHistory receiving;
+    FE::systems::restorePlanarMaterialSlots(snapshot, source_layout, target_layout, arriving, receiving_system,
+        receiving_factory, [&](const FE::systems::PlanarMaterialHistoryClock& clock, bool rates) {
+            receiving = ts::TimeHistory::allocate(receiving_factory, receiving_system.dofHandler().getNumDofs(),
+                                                  static_cast<int>(clock.dt_history.size()), rates);
+            receiving.setTime(clock.time);
+            receiving.setStepIndex(clock.step_index);
+            receiving.setDt(clock.dt);
+            receiving.setDtHistory(clock.dt_history);
+            receiving.setPrevDt(clock.dt_prev);
+            std::vector<FE::backends::GenericVector*> slots;
+            receiving.forEachSlot([&](ts::TimeHistorySlot, FE::backends::GenericVector& vector) {
+                slots.push_back(&vector);
+            });
+            return slots;
+        }, quadrature_order, weight);
+    return receiving;
+}
+
+namespace {
+
 PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     FE::level_set::LevelSetGeometryService& geometry, const ts::TimeHistory& committed,
     const ts::TimeLoopOptions& requested, int max_geometry_iterations, Real displacement_tolerance,
@@ -214,8 +255,11 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             throw RejectedMaterialImage(conflict.what());
         }
     };
-    const auto saved = capturePlanarMaterialFlowHistory(system, committed, region->fields.at(0).field,
-        region->fields.at(1).field, source_layout, *source);
+    const auto saved = FE::systems::capturePlanarMaterialSlots(system, planarMaterialHistorySlots(committed), *region,
+        source_layout, *source);
+    // The transport field's place in the region's list.
+    const auto transport = static_cast<std::size_t>(std::find_if(region->fields.begin(), region->fields.end(),
+        [&](const auto& field) { return field.field == region->transport_field; }) - region->fields.begin());
     const FE::systems::PlanarMaterialSourceWeight density = [rho = region->transfer_weight](auto, auto, const auto&) { return rho; };
     auto images = FE::systems::conformingPlanarMaterialSources(*source, mesh, comm);
     const auto acceptedVelocities = [&](const std::vector<PlanarMaterialTriangle>& sources) {
@@ -227,7 +271,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 PlanarTriangleCoordinates field{};
                 for (std::size_t j = 0; j < 3; ++j)
                     for (int d = 0; d < 2; ++d)
-                        field[j][d] = saved.velocity(rows[j], d);
+                        field[j][d] = saved.value(transport, rows[j], d);
                 result.push_back(image.sourceP1VertexValues(field));
             }
         });
@@ -285,8 +329,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             auto stage = install(*arriving, stage_elapsed, committed);
             verify_contact_support(*arriving, *stage.layout);
             auto solvers = make_solvers();
-            auto candidate = restorePlanarMaterialFlowHistory(saved, source_layout, *stage.layout, *arriving,
-                                                               system, *solvers.factory, 3, density);
+            auto candidate = restorePlanarMaterialHistory(saved, source_layout, *stage.layout, *arriving,
+                                                          system, *solvers.factory, 3, density);
             bool correction_requested = false;
             bool endpoint_install_started = false;
             std::optional<RejectedMaterialImage> endpoint_conflict;
@@ -377,8 +421,9 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             };
             const auto prepare_endpoint = [&](ts::TimeHistory& pending) {
                 if (stage_elapsed == dt) return;
-                const auto endpoint_fields = capturePlanarMaterialFlowHistory(system, pending, region->fields.at(0).field,
-                    region->fields.at(1).field, *stage.layout, *arriving, PlanarMaterialFlowTimeLevel::CandidateEndpoint);
+                const auto endpoint_fields = FE::systems::capturePlanarMaterialSlots(system,
+                    planarMaterialHistorySlots(pending), *region, *stage.layout, *arriving,
+                    FE::systems::PlanarMaterialSourceSlot::CandidateEndpoint);
                 // The native candidate still belongs to the stage backend until
                 // the endpoint geometry, algebra and projection all succeed.
                 try {
@@ -394,7 +439,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     verify_contact_support(*cut, *endpoint.layout);
                     system.updateConstraints(end_time, dt);
                     auto backend = make_solvers();
-                    auto history = restorePlanarMaterialFlowHistory(endpoint_fields, *stage.layout,
+                    auto history = restorePlanarMaterialHistory(endpoint_fields, *stage.layout,
                         *endpoint.layout, *cut, system, *backend.factory, 3, density);
                     if (FE::systems::collectiveAnyTrue(!system.constraints().empty(), comm))
                         ts::distributeTransferredEndpoint(system, history, options.newton.residual_op, level);
@@ -454,7 +499,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     const auto endpoint = FE::systems::restrictedFieldComponentValues(system, &end.u(),
                                                                                       region->transport_field, end_layout, comm);
                     const auto& first = transferred ? measured_stage_velocity : endpoint;
-                    const auto from_source = [&](auto row, auto d) { return saved.velocity(row, d); };
+                    const auto from_source = [&](auto row, auto d) { return saved.value(transport, row, d); };
                     const auto from_first = [&](auto row, auto d) { return first.at(2 * row + d); };
                     const auto first_end = stage_elapsed == dt ? end_time : start_time + stage_elapsed;
                     balances.push_back(FE::systems::measurePlanarMaterialFieldBalance(*source, source_layout,

@@ -4,6 +4,7 @@
 #pragma once
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
+#include "FE/Systems/PlanarMaterialP1Projection.h"
 #include "FE/TimeStepping/TimeLoop.h"
 
 namespace svmp::FE::level_set { class LevelSetGeometryService; }
@@ -31,6 +32,19 @@ struct PlanarMaterialFlowStep {
     FE::Real kinematic_defect{}; // dt times the maximum stage velocity mismatch
     FE::Real stage_position_correction{}; // largest correction in physical length
 };
+
+/// The slots and clock of a history, as FE::systems::capturePlanarMaterialSlots reads them.
+[[nodiscard]] FE::systems::PlanarMaterialHistorySlots
+planarMaterialHistorySlots(const FE::timestepping::TimeHistory& history);
+
+/// Carry a slot snapshot to the support of the arriving cut
+/// (FE::systems::restorePlanarMaterialSlots) into a history allocated with the
+/// receiving factory, the snapshot's clock and its slots.
+[[nodiscard]] FE::timestepping::TimeHistory restorePlanarMaterialHistory(
+    const FE::systems::PlanarMaterialSlotSnapshot& snapshot, const FE::dofs::PlanarMaterialP1Layout& source_layout,
+    const FE::dofs::PlanarMaterialP1Layout& target_layout, const FE::interfaces::PlanarMaterialCut& arriving,
+    const FE::systems::FESystem& receiving_system, const FE::backends::BackendFactory& receiving_factory,
+    int quadrature_order, const FE::systems::PlanarMaterialSourceWeight& weight = {});
 
 /// Advance one attempted interval from the committed history. Each inner
 /// Newton solve uses a fixed cut and the history projected from that same

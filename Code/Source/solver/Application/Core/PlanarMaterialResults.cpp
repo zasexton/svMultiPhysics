@@ -10,7 +10,7 @@
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
+#include "FE/Systems/PlanarMaterialP1Projection.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 
 #include <algorithm>
@@ -154,8 +154,8 @@ void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut,
     const assembly::MeshAccess mesh(background);
     const auto layout = dofs::buildPlanarMaterialP1Layout(cut, mesh, comm);
     const auto velocity_field = region.fields.at(0).field, pressure_field = region.fields.at(1).field;
-    const auto solution = flow::capturePlanarMaterialFlowHistory(system, *sim.time_history, velocity_field,
-                                                                 pressure_field, layout, cut);
+    const auto solution = systems::capturePlanarMaterialSlots(system, flow::planarMaterialHistorySlots(*sim.time_history),
+                                                              region, layout, cut);
     const auto& velocity_name = system.fieldRecord(velocity_field).name;
     const auto& pressure_name = system.fieldRecord(pressure_field).name;
     std::vector<interfaces::PlanarMaterialTriangle> triangles;
@@ -209,8 +209,8 @@ void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut,
             const auto& rows = layout.ownerVolumeRows(tri.source_parent_global_id, tri.source_region);
             interfaces::PlanarTriangleCoordinates u{}, p{};
             for (std::size_t i = 0; i < 3; ++i) {
-                u[i] = {solution.velocity(rows[i], 0), solution.velocity(rows[i], 1), 0};
-                p[i][0] = solution.pressure(rows[i]);
+                u[i] = {solution.value(0, rows[i], 0), solution.value(0, rows[i], 1), 0};
+                p[i][0] = solution.value(1, rows[i], 0);
             }
             const auto vertex_u = tri.sourceP1VertexValues(u);
             const auto vertex_p = tri.sourceP1VertexValues(p);
@@ -234,9 +234,9 @@ void writePlanarMaterialResults(const SimulationComponents& sim, const Cut& cut,
         for (GlobalIndex v = 0; v < mesh.numVertices(); ++v) {
             const auto it = unique_rows.find(mesh.vertexGlobalId(v));
             const bool wet = it != unique_rows.end() && it->second != INVALID_GLOBAL_INDEX;
-            pressure[v] = wet ? solution.pressure(it->second) : missing;
+            pressure[v] = wet ? solution.value(1, it->second, 0) : missing;
             for (LocalIndex d = 0; d < 2; ++d)
-                velocity[2*v+d] = wet ? solution.velocity(it->second, d) : missing;
+                velocity[2*v+d] = wet ? solution.value(0, it->second, d) : missing;
         }
     } catch (...) { failure = std::current_exception(); }
     systems::requireCollectivePhasePreparation(failure, comm, "evaluate material output fields");

@@ -4,7 +4,6 @@
 #include <gtest/gtest.h>
 #if SVMP_FE_WITH_MESH && FE_HAS_EIGEN
 #include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceEnergyParticipant.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowHistory.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/PlanarMaterialFlowStep.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 #include "FE/Assembly/CutIntegrationContext.h"
@@ -171,7 +170,6 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         return flow::PlanarMaterialFlowSolvers{std::move(factory), std::move(linear)};
     };
     auto initial_solvers = make_solvers();
-    const auto u = system.findFieldByName("u"), p = system.findFieldByName("p");
     const auto& map = system.fieldMap();
     const auto u_field = map.getFieldIndex("u"), p_field = map.getFieldIndex("p");
     const auto n = system.dofHandler().getNumDofs();
@@ -507,7 +505,8 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
     EXPECT_NEAR(step.history.time(), .25, 1.e-14);
     EXPECT_EQ(step.history.stepIndex(), 3);
     EXPECT_NEAR(step.history.dtPrev(), dt, 1.e-14);
-    const auto field = flow::capturePlanarMaterialFlowHistory(system, step.history, u, p, *step.layout, *step.material);
+    const auto field = FE::systems::capturePlanarMaterialSlots(system, flow::planarMaterialHistorySlots(step.history),
+        *system.findAttachment<FE::systems::PlanarMaterialRegion>(), *step.layout, *step.material);
     const auto endpoint = FE::systems::captureFeOrderedVectorCollectively(step.history.uPrev(), {});
     const auto previous = FE::systems::captureFeOrderedVectorCollectively(step.history.uPrev2(), {});
     for (FE::GlobalIndex row = 0; row < step.layout->numRows(); ++row) {
@@ -516,11 +515,11 @@ void checkAcceleratingDrop(bool constrain_endpoint, bool run_interval = false, b
         const bool constrained = constrain_endpoint && row == 0;
         const double u_np1 = constrained ? .9 : speed + dt * acceleration;
         EXPECT_EQ(system.constraints().isConstrained(system.fieldMap().componentToGlobal(u_field, 0, row)), constrained);
-        EXPECT_NEAR(field.velocity(row, 0), u_np1, 1.e-9);
-        EXPECT_NEAR(field.velocity(row, 1), 0., 1.e-9);
-        ASSERT_TRUE(field.velocityRate(row, 0));
+        EXPECT_NEAR(field.value(0, row, 0), u_np1, 1.e-9);
+        EXPECT_NEAR(field.value(0, row, 1), 0., 1.e-9);
+        ASSERT_TRUE(field.rate(0, row, 0));
         const auto expected_rate = (u_np1 - speed) / (a.gamma * dt) - (1. - a.gamma) / a.gamma * acceleration;
-        EXPECT_NEAR(*field.velocityRate(row, 0), expected_rate, 1.e-8);
+        EXPECT_NEAR(*field.rate(0, row, 0), expected_rate, 1.e-8);
         EXPECT_NEAR(endpoint[system.fieldMap().componentToGlobal(p_field, 0, row)], pressure + .25, 1.e-9);
     }
     double area = 0., moment = 0.;
