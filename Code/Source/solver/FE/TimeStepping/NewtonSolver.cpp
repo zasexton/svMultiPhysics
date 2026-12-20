@@ -72,13 +72,6 @@ namespace timestepping {
 
 namespace {
 
-#if FE_HAS_MPI
-using NewtonCommunicator = MPI_Comm;
-#else
-using NewtonCommunicator = int;
-constexpr NewtonCommunicator kSerialNewtonCommunicator = 0;
-#endif
-
 [[nodiscard]] bool oopTraceEnabled() noexcept
 {
     static const bool enabled = [] {
@@ -457,88 +450,6 @@ void logPostTangentAnalysisReport(const systems::FESystem& system,
 #endif
 }
 
-[[nodiscard]] int communicatorRank(NewtonCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (!initialized || finalized || communicator == MPI_COMM_NULL) {
-        return 0;
-    }
-    int rank = 0;
-    (void)MPI_Comm_rank(communicator, &rank);
-    return rank;
-#else
-    (void)communicator;
-    return 0;
-#endif
-}
-
-[[nodiscard]] int communicatorSize(NewtonCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (!initialized || finalized || communicator == MPI_COMM_NULL) {
-        return 1;
-    }
-    int size = 1;
-    (void)MPI_Comm_size(communicator, &size);
-    return size;
-#else
-    (void)communicator;
-    return 1;
-#endif
-}
-
-[[nodiscard]] bool communicatorAgreesOnUnsigned(
-    std::uint64_t value,
-    NewtonCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (initialized != 0 && finalized == 0 &&
-        communicator != MPI_COMM_NULL) {
-        std::uint64_t minimum = value;
-        std::uint64_t maximum = value;
-        MPI_Allreduce(&value,
-                      &minimum,
-                      1,
-                      MPI_UINT64_T,
-                      MPI_MIN,
-                      communicator);
-        MPI_Allreduce(&value,
-                      &maximum,
-                      1,
-                      MPI_UINT64_T,
-                      MPI_MAX,
-                      communicator);
-        return minimum == maximum;
-    }
-#else
-    (void)communicator;
-#endif
-    return true;
-}
-
-[[nodiscard]] NewtonCommunicator systemCommunicator(
-    const systems::FESystem& system) noexcept
-{
-#if FE_HAS_MPI
-    return system.activeMpiCommunicator();
-#else
-    (void)system;
-    return kSerialNewtonCommunicator;
-#endif
-}
-
 [[nodiscard]] const char* stateSyncPointName(
     NewtonOptions::StateSynchronizationPoint point) noexcept
 {
@@ -547,26 +458,6 @@ void logPostTangentAnalysisReport(const systems::FESystem& system,
 
 using constraints::ConstraintSemanticFingerprint;
 using constraints::constraintSemanticFingerprint;
-
-[[nodiscard]] bool mpiMultiTaskActive(NewtonCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (!initialized || finalized || communicator == MPI_COMM_NULL) {
-        return false;
-    }
-
-    int size = 1;
-    MPI_Comm_size(communicator, &size);
-    return size > 1;
-#else
-    (void)communicator;
-    return false;
-#endif
-}
 
 [[nodiscard]] bool nativeFaceRankOnePromotionEnabled() noexcept
 {
@@ -704,43 +595,10 @@ using constraints::constraintSemanticFingerprint;
     return static_cast<Real>(value);
 }
 
-template <typename T>
-[[nodiscard]] T mpiAllreduceSumIfActive(
-    T value,
-    NewtonCommunicator communicator) noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (!initialized || finalized || communicator == MPI_COMM_NULL) {
-        return value;
-    }
-
-    int size = 1;
-    MPI_Comm_size(communicator, &size);
-    if (size <= 1) {
-        return value;
-    }
-
-    T global = value;
-    if constexpr (std::is_same_v<T, int>) {
-        MPI_Allreduce(&value, &global, 1, MPI_INT, MPI_SUM, communicator);
-    } else {
-        MPI_Allreduce(&value, &global, 1, MPI_DOUBLE, MPI_SUM, communicator);
-    }
-    return global;
-#else
-    (void)communicator;
-    return value;
-#endif
-}
-
 [[nodiscard]] bool tryPromoteReducedFieldUpdateToNativeRankOne(
     const backends::ReducedFieldUpdate& update,
     backends::RankOneUpdate& promoted,
-    NewtonCommunicator communicator)
+    const systems::CollectiveCommunicator& communicator)
 {
     if (update.grouped_coupling_id >= 0) {
         return false;
@@ -786,16 +644,12 @@ template <typename T>
         }
     }
 
-    const int global_q_has =
-        mpiAllreduceSumIfActive(q_map.empty() ? 0 : 1, communicator);
-    const int global_u_has =
-        mpiAllreduceSumIfActive(u_map.empty() ? 0 : 1, communicator);
-    const Real global_q_norm_sq =
-        mpiAllreduceSumIfActive(q_norm_sq, communicator);
-    const Real global_u_norm_sq =
-        mpiAllreduceSumIfActive(u_norm_sq, communicator);
-    const Real global_cross = mpiAllreduceSumIfActive(cross, communicator);
-    if (global_q_has == 0 || global_u_has == 0 ||
+    const bool global_q_has = systems::collectiveAnyTrue(!q_map.empty(), communicator);
+    const bool global_u_has = systems::collectiveAnyTrue(!u_map.empty(), communicator);
+    const Real global_q_norm_sq = systems::collectiveSumDouble(q_norm_sq, communicator);
+    const Real global_u_norm_sq = systems::collectiveSumDouble(u_norm_sq, communicator);
+    const Real global_cross = systems::collectiveSumDouble(cross, communicator);
+    if (!global_q_has || !global_u_has ||
         !(global_q_norm_sq > kTol * kTol) ||
         !(global_u_norm_sq > kTol * kTol)) {
         return false;
@@ -818,8 +672,7 @@ template <typename T>
         }
     }
 
-    const Real residual_sq =
-        mpiAllreduceSumIfActive(local_residual_sq, communicator);
+    const Real residual_sq = systems::collectiveSumDouble(local_residual_sq, communicator);
     if (!(residual_sq / std::max(global_u_norm_sq, Real(1e-30)) <= kRelTolSq)) {
         return false;
     }
@@ -855,7 +708,7 @@ template <typename T>
     backends::GenericVector& vec,
     std::size_t n,
     const dofs::IndexSet& owned_dofs,
-    NewtonCommunicator communicator)
+    const systems::CollectiveCommunicator& communicator)
 {
     auto view = vec.createAssemblyView();
     FE_CHECK_NOT_NULL(view.get(), "NewtonSolver: global dense gather view");
@@ -871,19 +724,14 @@ template <typename T>
     }
 
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized &&
-        communicator != MPI_COMM_NULL && !local.empty()) {
+    if (communicator.isParallel() && !local.empty()) {
         std::vector<Real> global(local.size(), Real(0.0));
         MPI_Allreduce(local.data(),
                       global.data(),
                       static_cast<int>(local.size()),
                       MPI_DOUBLE,
                       MPI_SUM,
-                      communicator);
+                      communicator.native());
         return global;
     }
 #else
@@ -1401,9 +1249,9 @@ void applyJacobianCheckComponentFilter(const systems::FESystem& sys,
                                        std::string_view filter_label,
                                        std::size_t sweep_index)
 {
-    const auto communicator = systemCommunicator(sys);
+    const auto communicator = systems::activeCollectiveCommunicator(sys);
     if (tokens.empty()) {
-        if (communicatorRank(communicator) == 0) {
+        if (communicator.rank() == 0) {
             FE_LOG_INFO("NewtonSolver: Jacobian check component filter diagnostic=jacobian_check_component_filter components='" +
                         std::string(filter_label) +
                         "' component_filter='" + std::string(filter_label) +
@@ -1436,34 +1284,10 @@ void applyJacobianCheckComponentFilter(const systems::FESystem& sys,
     view->finalizeAssembly();
 
     unsigned long long zeroed_count = static_cast<unsigned long long>(zero_dofs.size());
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized &&
-        communicator != MPI_COMM_NULL) {
-        unsigned long long global_selected = 0u;
-        unsigned long long global_zeroed = 0u;
-        const unsigned long long local_zeroed = zeroed_count;
-        MPI_Allreduce(&selected_count,
-                      &global_selected,
-                      1,
-                      MPI_UNSIGNED_LONG_LONG,
-                      MPI_SUM,
-                      communicator);
-        MPI_Allreduce(&local_zeroed,
-                      &global_zeroed,
-                      1,
-                      MPI_UNSIGNED_LONG_LONG,
-                      MPI_SUM,
-                      communicator);
-        selected_count = global_selected;
-        zeroed_count = global_zeroed;
-    }
-#endif
+    selected_count = systems::collectiveSumSize(selected_count, communicator);
+    zeroed_count = systems::collectiveSumSize(zeroed_count, communicator);
 
-    if (communicatorRank(communicator) == 0) {
+    if (communicator.rank() == 0) {
         FE_LOG_INFO("NewtonSolver: Jacobian check component filter diagnostic=jacobian_check_component_filter components='" +
                     std::string(filter_label) +
                     "' component_filter='" + std::string(filter_label) +
@@ -1556,7 +1380,7 @@ double residualNormForConvergence(const backends::GenericVector& r, backends::Ge
 
 double auxiliaryResidualNormForConvergence(
     const systems::FESystem::BorderedCouplingData& bordered,
-    NewtonCommunicator communicator)
+    const systems::CollectiveCommunicator& communicator)
 {
     long double local_sq = 0.0L;
     if (bordered.active) {
@@ -1567,22 +1391,15 @@ double auxiliaryResidualNormForConvergence(
     }
 
 #if FE_HAS_MPI
-    if (!bordered.globally_reduced) {
-        int mpi_initialized = 0;
-        int mpi_finalized = 0;
-        MPI_Initialized(&mpi_initialized);
-        MPI_Finalized(&mpi_finalized);
-        if (mpi_initialized && !mpi_finalized &&
-            communicator != MPI_COMM_NULL) {
-            long double global_sq = 0.0L;
-            MPI_Allreduce(&local_sq,
-                          &global_sq,
-                          1,
-                          MPI_LONG_DOUBLE,
-                          MPI_SUM,
-                          communicator);
-            local_sq = global_sq;
-        }
+    if (!bordered.globally_reduced && communicator.isParallel()) {
+        long double global_sq = 0.0L;
+        MPI_Allreduce(&local_sq,
+                      &global_sq,
+                      1,
+                      MPI_LONG_DOUBLE,
+                      MPI_SUM,
+                      communicator.native());
+        local_sq = global_sq;
     }
 #else
     (void)communicator;
@@ -1679,14 +1496,14 @@ struct FieldResidualNormSample {
 
 [[nodiscard]] int activeSystemRank(const systems::FESystem& system) noexcept
 {
-    return communicatorRank(systemCommunicator(system));
+    return systems::activeCollectiveCommunicator(system).rank();
 }
 
 [[nodiscard]] ResidualNormComponents borderedResidualNormComponentsForConvergence(
     const backends::GenericVector& r,
     backends::GenericVector& scratch,
     const systems::FESystem::BorderedCouplingData& bordered,
-    NewtonCommunicator communicator)
+    const systems::CollectiveCommunicator& communicator)
 {
     return ResidualNormComponents{
         residualNormForConvergence(r, scratch),
@@ -1853,12 +1670,9 @@ std::vector<ComponentNormSnapshot> componentNormSnapshot(const systems::FESystem
     }
 
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized && !stats.empty()) {
-        const auto communicator = sys.activeMpiCommunicator();
+    const auto comm = systems::activeCollectiveCommunicator(sys);
+    if (comm.isParallel() && !stats.empty()) {
+        const auto communicator = comm.native();
         std::vector<double> local(stats.size(), 0.0);
         std::vector<double> global(stats.size(), 0.0);
         for (std::size_t i = 0; i < stats.size(); ++i) {
@@ -1883,7 +1697,7 @@ std::vector<ComponentNormSnapshot> componentNormSnapshot(const systems::FESystem
 }
 
 void logJacobianCheckComponentDetails(
-    NewtonCommunicator communicator,
+    const systems::CollectiveCommunicator& communicator,
     std::string_view component_filter,
     std::size_t sweep_index,
     std::span<const ComponentNormSnapshot> base,
@@ -1895,7 +1709,7 @@ void logJacobianCheckComponentDetails(
     std::span<const ComponentNormSnapshot> err,
     std::span<const ComponentNormSnapshot> sign_flip_err)
 {
-    if (communicatorRank(communicator) != 0) {
+    if (communicator.rank() != 0) {
         return;
     }
     const auto count = std::min({
@@ -2001,12 +1815,9 @@ void logJacobianCheckComponentBreakdown(const systems::FESystem& sys,
     }
 
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized && !stats.empty()) {
-        const auto communicator = sys.activeMpiCommunicator();
+    const auto comm = systems::activeCollectiveCommunicator(sys);
+    if (comm.isParallel() && !stats.empty()) {
+        const auto communicator = comm.native();
         std::vector<double> packed(stats.size() * 3u, 0.0);
         for (std::size_t i = 0; i < stats.size(); ++i) {
             packed[3u * i + 0u] = stats[i].fd_sq;
@@ -2028,7 +1839,7 @@ void logJacobianCheckComponentBreakdown(const systems::FESystem& sys,
     }
 #endif
 
-    if (communicatorRank(systemCommunicator(sys)) != 0) {
+    if (systems::activeCollectiveCommunicator(sys).rank() != 0) {
         return;
     }
 
@@ -2152,24 +1963,8 @@ void logJacobianCheckTopMismatchEntries(const systems::FESystem& sys,
 // collectives whatever its own FE_LOG_LEVEL.
 [[nodiscard]] bool infoLogEnabledOnAnyRank(const systems::FESystem& sys)
 {
-    int enabled = Logger::instance().get_level() <= LogLevel::INFO ? 1 : 0;
-#if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    const auto comm = (mpi_initialized && !mpi_finalized)
-                          ? sys.activeMpiCommunicator()
-                          : MPI_COMM_NULL;
-    if (comm != MPI_COMM_NULL) {
-        int any_enabled = enabled;
-        MPI_Allreduce(&enabled, &any_enabled, 1, MPI_INT, MPI_MAX, comm);
-        enabled = any_enabled;
-    }
-#else
-    (void)sys;
-#endif
-    return enabled != 0;
+    return systems::collectiveAnyTrue(Logger::instance().get_level() <= LogLevel::INFO,
+                                      systems::activeCollectiveCommunicator(sys));
 }
 
 void logVectorComponentNorms(const systems::FESystem& sys,
@@ -2244,13 +2039,10 @@ void logVectorComponentNorms(const systems::FESystem& sys,
         comp.count += 1;
     }
 
+    const auto collective = systems::activeCollectiveCommunicator(sys);
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized && !comps.empty()) {
-        const auto comm = sys.activeMpiCommunicator();
+    if (collective.isParallel() && !comps.empty()) {
+        const auto comm = collective.native();
         std::vector<double> local_norm(comps.size(), 0.0);
         std::vector<double> global_norm(comps.size(), 0.0);
         std::vector<double> local_sum(comps.size(), 0.0);
@@ -2308,13 +2100,7 @@ void logVectorComponentNorms(const systems::FESystem& sys,
     }
 #endif
 
-    int logging_rank = mpiRank();
-#if FE_HAS_MPI
-    if (mpi_initialized && !mpi_finalized) {
-        MPI_Comm_rank(sys.activeMpiCommunicator(), &logging_rank);
-    }
-#endif
-    if (logging_rank != 0) {
+    if (collective.rank() != 0) {
         return;
     }
 
@@ -2663,31 +2449,12 @@ void normalizeFsilsPostSolveIncrementIfNeeded(backends::GenericVector& vec)
 void addRankOneOperatorMatvec(std::span<const backends::RankOneUpdate> updates,
                               backends::GenericVector& x,
                               backends::GenericVector& y,
-                              NewtonCommunicator communicator)
+                              const systems::CollectiveCommunicator& communicator)
 {
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized &&
-        communicator != MPI_COMM_NULL) {
-        const auto local_count =
-            static_cast<unsigned long long>(updates.size());
-        unsigned long long min_count = local_count;
-        unsigned long long max_count = local_count;
-        MPI_Allreduce(&local_count,
-                      &min_count,
-                      1,
-                      MPI_UNSIGNED_LONG_LONG,
-                      MPI_MIN,
-                      communicator);
-        MPI_Allreduce(&local_count,
-                      &max_count,
-                      1,
-                      MPI_UNSIGNED_LONG_LONG,
-                      MPI_MAX,
-                      communicator);
+    if (communicator.isParallel()) {
+        const auto [min_count, max_count] =
+            systems::collectiveMinMaxUint64(updates.size(), communicator);
         FE_THROW_IF(
             min_count != max_count,
             systems::InvalidStateException,
@@ -2716,15 +2483,14 @@ void addRankOneOperatorMatvec(std::span<const backends::RankOneUpdate> updates,
     }
 
 #if FE_HAS_MPI
-    if (mpi_initialized && !mpi_finalized &&
-        communicator != MPI_COMM_NULL) {
+    if (communicator.isParallel()) {
         std::vector<Real> global_dots(dots.size(), Real(0.0));
         MPI_Allreduce(dots.data(),
                       global_dots.data(),
                       static_cast<int>(dots.size()),
                       MPI_DOUBLE,
                       MPI_SUM,
-                      communicator);
+                      communicator.native());
         dots.swap(global_dots);
     }
 #endif
@@ -2745,31 +2511,12 @@ void addRankOneOperatorMatvec(std::span<const backends::RankOneUpdate> updates,
 void addReducedFieldOperatorMatvec(std::span<const backends::ReducedFieldUpdate> updates,
                                    backends::GenericVector& x,
                                    backends::GenericVector& y,
-                                   NewtonCommunicator communicator)
+                                   const systems::CollectiveCommunicator& communicator)
 {
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized &&
-        communicator != MPI_COMM_NULL) {
-        const auto local_count =
-            static_cast<unsigned long long>(updates.size());
-        unsigned long long min_count = local_count;
-        unsigned long long max_count = local_count;
-        MPI_Allreduce(&local_count,
-                      &min_count,
-                      1,
-                      MPI_UNSIGNED_LONG_LONG,
-                      MPI_MIN,
-                      communicator);
-        MPI_Allreduce(&local_count,
-                      &max_count,
-                      1,
-                      MPI_UNSIGNED_LONG_LONG,
-                      MPI_MAX,
-                      communicator);
+    if (communicator.isParallel()) {
+        const auto [min_count, max_count] =
+            systems::collectiveMinMaxUint64(updates.size(), communicator);
         FE_THROW_IF(
             min_count != max_count,
             systems::InvalidStateException,
@@ -2798,15 +2545,14 @@ void addReducedFieldOperatorMatvec(std::span<const backends::ReducedFieldUpdate>
     }
 
 #if FE_HAS_MPI
-    if (mpi_initialized && !mpi_finalized &&
-        communicator != MPI_COMM_NULL) {
+    if (communicator.isParallel()) {
         std::vector<Real> global_dots(dots.size(), Real(0.0));
         MPI_Allreduce(dots.data(),
                       global_dots.data(),
                       static_cast<int>(dots.size()),
                       MPI_DOUBLE,
                       MPI_SUM,
-                      communicator);
+                      communicator.native());
         dots.swap(global_dots);
     }
 #endif
@@ -2827,7 +2573,7 @@ void addReducedFieldOperatorMatvec(std::span<const backends::ReducedFieldUpdate>
 bool tryPromoteExactReducedUpdateToNativeRankOne(
     const backends::ReducedFieldUpdate& update,
     backends::RankOneUpdate& promoted,
-    NewtonCommunicator communicator,
+    const systems::CollectiveCommunicator& communicator,
     Real rel_residual_sq_limit = Real(1e-24))
 {
     if (!nativeFaceRankOnePromotionEnabled()) {
@@ -2859,11 +2605,9 @@ bool tryPromoteExactReducedUpdateToNativeRankOne(
         }
         right_map[dof] += value;
     }
-    const int global_left_has = mpiAllreduceSumIfActive(
-        left_map.empty() ? 0 : 1, communicator);
-    const int global_right_has = mpiAllreduceSumIfActive(
-        right_map.empty() ? 0 : 1, communicator);
-    if (global_left_has == 0 || global_right_has == 0) {
+    const bool global_left_has = systems::collectiveAnyTrue(!left_map.empty(), communicator);
+    const bool global_right_has = systems::collectiveAnyTrue(!right_map.empty(), communicator);
+    if (!global_left_has || !global_right_has) {
         return false;
     }
 
@@ -2878,11 +2622,9 @@ bool tryPromoteExactReducedUpdateToNativeRankOne(
         right_norm_sq += value * value;
     }
 
-    const Real global_left_norm_sq =
-        mpiAllreduceSumIfActive(left_norm_sq, communicator);
-    const Real global_right_norm_sq =
-        mpiAllreduceSumIfActive(right_norm_sq, communicator);
-    const Real global_cross = mpiAllreduceSumIfActive(cross, communicator);
+    const Real global_left_norm_sq = systems::collectiveSumDouble(left_norm_sq, communicator);
+    const Real global_right_norm_sq = systems::collectiveSumDouble(right_norm_sq, communicator);
+    const Real global_cross = systems::collectiveSumDouble(cross, communicator);
 
     if (!(global_left_norm_sq > Real(1e-30)) || !(global_right_norm_sq > Real(1e-30))) {
         return false;
@@ -2904,8 +2646,7 @@ bool tryPromoteExactReducedUpdateToNativeRankOne(
         local_residual_sq += diff * diff;
     }
 
-    const Real residual_sq =
-        mpiAllreduceSumIfActive(local_residual_sq, communicator);
+    const Real residual_sq = systems::collectiveSumDouble(local_residual_sq, communicator);
     const Real rel_residual_sq = residual_sq / std::max(global_right_norm_sq, Real(1e-30));
     if (!(rel_residual_sq <= rel_residual_sq_limit) || !(std::abs(alpha) > Real(1e-30))) {
         return false;
@@ -4205,7 +3946,7 @@ void rebaseGroupedCouplingIds(std::vector<backends::ReducedFieldUpdate>& reduced
     const systems::FESystem::BorderedCouplingData& bordered,
     const dofs::IndexSet& owned_dofs,
     AlgebraicAuxiliaryReduction& out,
-    NewtonCommunicator communicator)
+    const systems::CollectiveCommunicator& communicator)
 {
     out = {};
     if (!bordered.active || bordered.n_aux <= 0) {
@@ -5277,13 +5018,12 @@ void NewtonSolver::validateExtensionsAcrossCommunicator(
         InvalidArgumentException,
         "NewtonSolver: a Newton extension is null");
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    const auto communicator = system.activeMpiCommunicator();
-    if (initialized != 0 && finalized == 0 &&
-        communicator != MPI_COMM_NULL) {
+    const auto communicator = systems::activeCollectiveCommunicator(system);
+    if (communicator.isParallel()) {
+        const auto agrees = [&communicator](std::uint64_t value) {
+            const auto [minimum, maximum] = systems::collectiveMinMaxUint64(value, communicator);
+            return minimum == maximum;
+        };
         // The kinds, order and ids of the extensions, hashed (FNV-1a).
         std::uint64_t signature = 1469598103934665603ull;
         const auto mix = [&signature](std::string_view text) {
@@ -5307,13 +5047,12 @@ void NewtonSolver::validateExtensionsAcrossCommunicator(
             mix(initializer->id());
         }
         FE_THROW_IF(
-            !communicatorAgreesOnUnsigned(signature, communicator),
+            !agrees(signature),
             systems::InvalidStateException,
             "NewtonSolver: the Newton extensions differ across the active "
             "system communicator");
         FE_THROW_IF(
-            !communicatorAgreesOnUnsigned(
-                defer_acceptance_to_outer_loop_ ? 1u : 0u, communicator),
+            !agrees(defer_acceptance_to_outer_loop_ ? 1u : 0u),
             systems::InvalidStateException,
             "NewtonSolver: deferred acceptance selection differs across the "
             "active system communicator");
@@ -5323,7 +5062,7 @@ void NewtonSolver::validateExtensionsAcrossCommunicator(
             ledger *= 1099511628211ull;
         }
         FE_THROW_IF(
-            !communicatorAgreesOnUnsigned(ledger, communicator),
+            !agrees(ledger),
             systems::InvalidStateException,
             "NewtonSolver: the initializer ledger differs across the active "
             "system communicator");
@@ -5474,43 +5213,21 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
     const auto revision = system.sparsityPatternRevision();
     bool revision_changed = revision != workspace.sparsity_revision;
 #if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.activeMpiCommunicator();
-        const int local_factory_available = factory_available ? 1 : 0;
-        int min_factory_available = local_factory_available;
-        int max_factory_available = local_factory_available;
-        MPI_Allreduce(&local_factory_available,
-                      &min_factory_available,
-                      1,
-                      MPI_INT,
-                      MPI_MIN,
-                      communicator);
-        MPI_Allreduce(&local_factory_available,
-                      &max_factory_available,
-                      1,
-                      MPI_INT,
-                      MPI_MAX,
-                      communicator);
+    const auto communicator = systems::activeCollectiveCommunicator(system);
+    if (communicator.isParallel()) {
+        const double local_factory_available = factory_available ? 1.0 : 0.0;
+        const double min_factory_available =
+            systems::collectiveMinDouble(local_factory_available, communicator);
+        const double max_factory_available =
+            systems::collectiveMaxDouble(local_factory_available, communicator);
         FE_THROW_IF(
             min_factory_available != max_factory_available,
             systems::InvalidStateException,
             "NewtonSolver: workspace factory availability differs across the "
             "active system communicator");
-        factory_available = max_factory_available != 0;
+        factory_available = max_factory_available != 0.0;
 
-        const int local_changed = revision_changed ? 1 : 0;
-        int global_changed = local_changed;
-        MPI_Allreduce(&local_changed,
-                      &global_changed,
-                      1,
-                      MPI_INT,
-                      MPI_MAX,
-                      communicator);
-        revision_changed = global_changed != 0;
+        revision_changed = systems::collectiveAnyTrue(revision_changed, communicator);
     }
 #endif
     if (!factory_available) {
@@ -5559,15 +5276,7 @@ void NewtonSolver::maybeReallocateJacobianForSparsity(const systems::FESystem& s
     }
 #if FE_HAS_MPI
     if (use_distributed) {
-        const int local_in_place = in_place ? 1 : 0;
-        int global_in_place = local_in_place;
-        MPI_Allreduce(&local_in_place,
-                      &global_in_place,
-                      1,
-                      MPI_INT,
-                      MPI_MIN,
-                      system.activeMpiCommunicator());
-        in_place = global_in_place != 0;
+        in_place = !systems::collectiveAnyTrue(!in_place, communicator);
     }
 #endif
     FE_THROW_IF(
@@ -5683,25 +5392,9 @@ NewtonReport NewtonSolver::solveStep(
     ConstraintSemanticFingerprint entry_constraint_semantics{};
     bool canonical_entry_defined = false;
 
+    const auto any_rank_communicator = systems::activeCollectiveCommunicator(system);
     auto anyRank = [&](bool local_value) {
-#if FE_HAS_MPI
-        int initialized = 0;
-        int finalized = 0;
-        MPI_Initialized(&initialized);
-        MPI_Finalized(&finalized);
-        if (initialized != 0 && finalized == 0) {
-            const int local = local_value ? 1 : 0;
-            int global = local;
-            MPI_Allreduce(&local,
-                          &global,
-                          1,
-                          MPI_INT,
-                          MPI_MAX,
-                          system.activeMpiCommunicator());
-            return global != 0;
-        }
-#endif
-        return local_value;
+        return systems::collectiveAnyTrue(local_value, any_rank_communicator);
     };
 
     auto externalStateDiscontinuityDetected =
@@ -6839,7 +6532,7 @@ NewtonReport NewtonSolver::solveStep(
         const bool local_halo_failure =
             failureReportsInsufficientGhostHalo(original_failure);
         const bool multi_rank =
-            communicatorSize(systemCommunicator(system)) > 1;
+            systems::activeCollectiveCommunicator(system).isParallel();
         if (anyRank(local_halo_failure)) {
             throwInsufficientGhostHalo(
                 original_failure, local_halo_failure, nullptr, multi_rank);
@@ -6991,13 +6684,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     NewtonReport report;
 
     const auto& sys = transient.system();
-#if FE_HAS_MPI
-    const NewtonCommunicator system_communicator =
-        sys.activeMpiCommunicator();
-#else
-    constexpr NewtonCommunicator system_communicator =
-        kSerialNewtonCommunicator;
-#endif
+    const auto system_communicator = systems::activeCollectiveCommunicator(sys);
     struct FieldResidualConvergenceState {
         NewtonOptions::FieldResidualCriterion criterion{};
         FieldResidualNormDefinition definition{};
@@ -7042,24 +6729,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
     const int temporal_order = transient.system().temporalOrder();
 
     auto anyRank = [&](bool local_value) {
-#if FE_HAS_MPI
-        int initialized = 0;
-        int finalized = 0;
-        MPI_Initialized(&initialized);
-        MPI_Finalized(&finalized);
-        if (initialized != 0 && finalized == 0) {
-            const int local = local_value ? 1 : 0;
-            int global = local;
-            MPI_Allreduce(&local,
-                          &global,
-                          1,
-                          MPI_INT,
-                          MPI_MAX,
-                          sys.activeMpiCommunicator());
-            return global != 0;
-        }
-#endif
-        return local_value;
+        return systems::collectiveAnyTrue(local_value, system_communicator);
     };
 
     auto allRanks = [&](bool local_value) {
@@ -7727,12 +7397,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
             std::size_t grouped_count,
             const char* phase) {
 #if FE_HAS_MPI
-            int initialized = 0;
-            int finalized = 0;
-            MPI_Initialized(&initialized);
-            MPI_Finalized(&finalized);
-            if (initialized != 0 && finalized == 0 &&
-                system_communicator != MPI_COMM_NULL) {
+            if (system_communicator.isParallel()) {
                 const std::array<unsigned long long, 3> local_counts{
                     static_cast<unsigned long long>(rank_one_count),
                     static_cast<unsigned long long>(reduced_count),
@@ -7744,13 +7409,13 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                               static_cast<int>(local_counts.size()),
                               MPI_UNSIGNED_LONG_LONG,
                               MPI_MIN,
-                              system_communicator);
+                              system_communicator.native());
                 MPI_Allreduce(local_counts.data(),
                               max_counts.data(),
                               static_cast<int>(local_counts.size()),
                               MPI_UNSIGNED_LONG_LONG,
                               MPI_MAX,
-                              system_communicator);
+                              system_communicator.native());
                 FE_THROW_IF(
                     min_counts != max_counts,
                     systems::InvalidStateException,
@@ -8813,7 +8478,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
         double ntp_total = NTP() - ntp_total_start;
         ntp_other = ntp_total - ntp_assembly - ntp_linear - ntp_update - ntp_constraints;
         if (ntp_other < 0.0) ntp_other = 0.0;
-        const int mpi_rank = communicatorRank(system_communicator);
+        const int mpi_rank = system_communicator.rank();
         if (mpi_rank == 0 && ntp_total > 1e-6) {
             auto pct = [&](double t) { return 100.0 * t / ntp_total; };
             fprintf(stderr,
@@ -10502,7 +10167,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
                 linear_rhs = &residual_scratch;
             }
             const bool mpi_runtime_analysis =
-                mpiMultiTaskActive(system_communicator);
+                system_communicator.isParallel();
             if (!tangent_analysis_report_logged) {
                 tangent_analysis_report_logged = true;
                 const bool numeric_summaries_updated =
@@ -11028,7 +10693,7 @@ NewtonReport NewtonSolver::solveStepFrozenExternalState(
             // Every activation is reported in the run log, with or without
             // the trace, once (rank 0): the step, the Newton iteration, the
             // shift and the failed linear solve that triggered it.
-            if (communicatorRank(system_communicator) == 0) {
+            if (system_communicator.rank() == 0) {
                 std::ostringstream oss;
                 oss << "NewtonSolver: PTC activation diagnostic=ptc_activation step=" << history.stepIndex()
                     << " newton_iteration=" << it << " gamma=" << ptc_gamma << " retry=" << (ptc_retries + 1)
