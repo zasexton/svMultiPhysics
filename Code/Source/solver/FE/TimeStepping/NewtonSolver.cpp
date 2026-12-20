@@ -25,6 +25,7 @@
 #include "Spaces/FunctionSpace.h"
 #include "Systems/CellLocalCondensation.h"
 #include "Systems/ExactAccumulator.h"
+#include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
 #include "Core/EnvironmentNames.h"
 
@@ -988,12 +989,9 @@ struct ScalarFieldVertexDumpRecord {
     }
 
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    const auto communicator = sys.activeMpiCommunicator();
-    if (mpi_initialized && !mpi_finalized && communicator != MPI_COMM_NULL) {
+    const auto comm = systems::activeCollectiveCommunicator(sys);
+    if (comm.isParallel()) {
+        const auto communicator = comm.native();
         constexpr int kPackedStride = 6;
         std::vector<double> local_packed(local_records.size() * kPackedStride, 0.0);
         for (std::size_t i = 0; i < local_records.size(); ++i) {
@@ -1006,9 +1004,8 @@ struct ScalarFieldVertexDumpRecord {
             local_packed[kPackedStride * i + 5] = static_cast<double>(rec.value);
         }
 
-        int mpi_size = 1;
-        MPI_Comm_size(communicator, &mpi_size);
-        const int root_rank = communicatorRank(communicator);
+        const int mpi_size = comm.size();
+        const int root_rank = comm.rank();
         std::vector<int> recv_counts(static_cast<std::size_t>(mpi_size), 0);
         const int local_count = static_cast<int>(local_packed.size());
         MPI_Gather(&local_count,
@@ -1650,35 +1647,25 @@ struct FieldResidualNormSample {
     std::vector<double> global_squared_norms = local_squared_norms;
     std::vector<unsigned long long> global_counts = local_counts;
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    MPI_Finalized(&mpi_finalized);
-    if (mpi_initialized && !mpi_finalized) {
-        const auto communicator = system.activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            int communicator_size = 1;
-            MPI_Comm_size(communicator, &communicator_size);
-            if (communicator_size > 1) {
-                FE_THROW_IF(definitions.size() >
-                                static_cast<std::size_t>(std::numeric_limits<int>::max()),
-                            systems::InvalidStateException,
-                            "NewtonSolver: too many field residual convergence criteria for MPI reduction");
-                const auto count = static_cast<int>(definitions.size());
-                MPI_Allreduce(local_squared_norms.data(),
-                              global_squared_norms.data(),
-                              count,
-                              MPI_DOUBLE,
-                              MPI_SUM,
-                              communicator);
-                MPI_Allreduce(local_counts.data(),
-                              global_counts.data(),
-                              count,
-                              MPI_UNSIGNED_LONG_LONG,
-                              MPI_SUM,
-                              communicator);
-            }
-        }
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    if (comm.isParallel()) {
+        FE_THROW_IF(definitions.size() >
+                        static_cast<std::size_t>(std::numeric_limits<int>::max()),
+                    systems::InvalidStateException,
+                    "NewtonSolver: too many field residual convergence criteria for MPI reduction");
+        const auto count = static_cast<int>(definitions.size());
+        MPI_Allreduce(local_squared_norms.data(),
+                      global_squared_norms.data(),
+                      count,
+                      MPI_DOUBLE,
+                      MPI_SUM,
+                      comm.native());
+        MPI_Allreduce(local_counts.data(),
+                      global_counts.data(),
+                      count,
+                      MPI_UNSIGNED_LONG_LONG,
+                      MPI_SUM,
+                      comm.native());
     }
 #endif
 

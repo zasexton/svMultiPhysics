@@ -121,33 +121,11 @@ private:
     const systems::FESystem& system,
     int local_value)
 {
-#if defined(FE_HAS_MPI) && FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.dofHandler().mpiComm();
-        if (communicator != MPI_COMM_NULL) {
-            int communicator_size = 1;
-            MPI_Comm_size(communicator, &communicator_size);
-            if (communicator_size > 1) {
-                int minimum = 0;
-                int maximum = 0;
-                MPI_Allreduce(&local_value, &minimum, 1, MPI_INT, MPI_MIN,
-                              communicator);
-                MPI_Allreduce(&local_value, &maximum, 1, MPI_INT, MPI_MAX,
-                              communicator);
-                return {minimum, maximum};
-            }
-        }
-    }
-#else
-    static_cast<void>(system);
-#endif
-    return {local_value, local_value};
+    // Every int is exact in a double, so the double minimum and maximum are
+    // the int ones.
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    return {static_cast<int>(systems::collectiveMinDouble(local_value, comm)),
+            static_cast<int>(systems::collectiveMaxDouble(local_value, comm))};
 }
 
 [[nodiscard]] std::pair<bool, bool> candidateStageBooleanMinMax(
@@ -164,24 +142,12 @@ private:
     int local_mask)
 {
 #if defined(FE_HAS_MPI) && FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.dofHandler().mpiComm();
-        if (communicator != MPI_COMM_NULL) {
-            int communicator_size = 1;
-            MPI_Comm_size(communicator, &communicator_size);
-            if (communicator_size > 1) {
-                int global_mask = 0;
-                MPI_Allreduce(&local_mask, &global_mask, 1, MPI_INT,
-                              MPI_BOR, communicator);
-                return global_mask;
-            }
-        }
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (comm.isParallel()) {
+        int global_mask = 0;
+        MPI_Allreduce(&local_mask, &global_mask, 1, MPI_INT, MPI_BOR,
+                      comm.native());
+        return global_mask;
     }
 #else
     static_cast<void>(system);
@@ -360,31 +326,8 @@ void initializeBorderedRatesFromPde(systems::FESystem& system,
 [[nodiscard]] bool trueOnEveryActiveRank(const systems::FESystem& system,
                                          bool local_value)
 {
-#if defined(FE_HAS_MPI) && FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0) {
-        const auto communicator = system.activeMpiCommunicator();
-        if (communicator != MPI_COMM_NULL) {
-            int communicator_size = 1;
-            MPI_Comm_size(communicator, &communicator_size);
-            if (communicator_size > 1) {
-                int local = local_value ? 1 : 0;
-                int global = 0;
-                MPI_Allreduce(&local, &global, 1, MPI_INT, MPI_MIN,
-                              communicator);
-                return global != 0;
-            }
-        }
-    }
-#else
-    static_cast<void>(system);
-#endif
-    return local_value;
+    return !systems::collectiveAnyTrue(
+        !local_value, systems::activeCollectiveCommunicator(system));
 }
 
 // Message of an exception captured from a failed attempt.
