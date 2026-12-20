@@ -98,9 +98,9 @@
       "id": "explicit_one_phase_exterior_pressure_traction",
       "path": "Code/Source/solver/Physics/Formulations/NavierStokes/NavierStokesBCFactories.h",
       "required_fragments": [
-        "const auto p_ext = FE::forms::bc::toScalarExpr(b.external_pressure,",
+        "const auto p_ext = bc::toScalarExpr(b.external_pressure,",
         "b.external_pressure",
-        "const auto pressure = exteriorPressureIntegrand(p_ext, n, v);"
+        "const auto pressure = exteriorPressureIntegrand(p_ext, n, t.v);"
       ],
       "forbidden_fragments": []
     },
@@ -261,13 +261,21 @@
       "id": "two_fluid_application_builder",
       "path": "Code/Source/solver/Application/Core/SimulationBuilder.cpp",
       "required_fragments": [
-        "preflightAndPreRegisterTwoFluidMaterialInterfaceDependencies(",
+        "preflightAndPreRegisterMaterialInterfaceDependencies(",
         "requireTwoFluidMaterialInterfaceSolverEnvelope(",
         "preRegisterIncompressibleTwoFluidDependencyFields(",
         "registeredFieldCount() != 6u",
-        "TwoFluidMaterialInterfaceComputationalPrimary",
-        "TwoFluidPressureConstraints",
+        "isTwoBlockPartition(layout, 2 + 2 * dimension, 2)",
         "requireTwoFluidMaterialInterfaceSolverLayout("
+      ],
+      "forbidden_fragments": []
+    },
+    {
+      "id": "two_fluid_application_builder_block_names",
+      "path": "Code/Source/solver/Physics/Options/NavierStokesRegistration.cpp",
+      "required_fragments": [
+        "TwoFluidMaterialInterfaceComputationalPrimary",
+        "TwoFluidPressureConstraints"
       ],
       "forbidden_fragments": []
     },
@@ -275,25 +283,33 @@
       "id": "two_fluid_level_set_transport",
       "path": "Code/Source/solver/FE/LevelSet/LevelSetTransport.cpp",
       "required_fragments": [
-        "LevelSetVelocitySource::MaterialInterfacePhasePair",
+        "LevelSetAdvectionSource::MaterialInterfacePhasePair",
         "material-interface phase-pair velocity requires an existing level-set field",
         "requireMaterialInterfaceVelocityDeclaration(",
         "materialInterfaceTransportVelocityDeclarations()",
-        "momentum_relative_tolerance"
+        "phase_integral_relative_tolerance"
       ],
       "forbidden_fragments": []
     },
     {
       "id": "two_fluid_accepted_stage_telemetry",
-      "path": "Code/Source/solver/FE/Systems/TwoFluidStageRecords.cpp",
+      "path": "Code/Source/solver/Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.cpp",
       "required_fragments": [
         "stageTwoFluidAcceptedStageDiagnostics(",
         "bindPendingTwoFluidAcceptedStageNumerics(",
         "discardPendingTwoFluidAcceptedStageDiagnostics()",
         "commitPendingTwoFluidAcceptedStageDiagnostics(",
         "not_individually_resolved_by_shared_coupled_backend",
-        "pressure_stabilization_work=unavailable",
-        "phase_iteration_scope=shared_coupled_solve"
+        "twoFluidInterfaceRecordLayout()"
+      ],
+      "forbidden_fragments": []
+    },
+    {
+      "id": "two_fluid_accepted_stage_telemetry_record_layout",
+      "path": "Code/Source/solver/Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h",
+      "required_fragments": [
+        "FE::recordLiteral(\"pressure_stabilization_work\", \"unavailable\")",
+        "FE::recordLiteral(\"phase_iteration_scope\", \"shared_coupled_solve\")"
       ],
       "forbidden_fragments": []
     }

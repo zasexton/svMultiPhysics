@@ -124,6 +124,27 @@ def test_canonical_boundary_is_strict_and_explicitly_open(tmp_path):
         "generic_fallback_allowed",
     ):
         assert fragment in two_fluid_module["required_fragments"]
+    # The two-fluid checks follow the code they guard: the accepted-stage
+    # records moved to the fluid formulation, their fixed solve words to its
+    # record layout, and the solver block names to the two-fluid field
+    # registration, where each field names the block it heads.
+    checks = {check["id"]: check for check in matrix["source_checks"]}
+    assert checks["two_fluid_accepted_stage_telemetry"]["path"] == (
+        "Code/Source/solver/Physics/Formulations/NavierStokes/"
+        "TwoFluid/TwoFluidStageRecords.cpp"
+    )
+    assert checks["two_fluid_accepted_stage_telemetry_record_layout"][
+        "path"
+    ] == (
+        "Code/Source/solver/Physics/Formulations/NavierStokes/"
+        "IncompressibleNavierStokesVMSModule.h"
+    )
+    assert checks["two_fluid_application_builder_block_names"]["path"] == (
+        "Code/Source/solver/Physics/Options/NavierStokesRegistration.cpp"
+    )
+    assert "isTwoBlockPartition(layout, 2 + 2 * dimension, 2)" in (
+        checks["two_fluid_application_builder"]["required_fragments"]
+    )
     fe_group = next(
         group
         for group in matrix["groups"]
@@ -397,7 +418,7 @@ def test_validate_only_reports_boundary_without_claiming_closure():
 
     assert summary["outcome"] == "PASS"
     assert summary["requested_claim"] == "staged_two_fluid_capability_boundary"
-    assert summary["source_check_count"] == 20
+    assert summary["source_check_count"] == 22
     assert summary["group_count"] == 5
     assert summary["test_count"] == 38
     assert summary["staged_wp10_capability_count"] == 8
