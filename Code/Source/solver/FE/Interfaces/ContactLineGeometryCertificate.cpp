@@ -363,41 +363,25 @@ PlanarWallEvidence planarWallEvidence(
         system.meshAccess(), wall_marker, configured_normal);
 
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized != 0) {
-        MPI_Finalized(&mpi_finalized);
-    }
-    const auto communicator = system.activeMpiCommunicator();
-    if (mpi_initialized != 0 && mpi_finalized == 0 &&
-        communicator != MPI_COMM_NULL) {
-        int communicator_size = 1;
-        MPI_Comm_size(communicator, &communicator_size);
-        if (communicator_size > 1) {
-            const std::array<unsigned long long, 2> local_counts{
-                static_cast<unsigned long long>(evidence.face_count),
-                static_cast<unsigned long long>(evidence.invalid_face_count)};
-            std::array<unsigned long long, 2> global_counts{};
-            MPI_Allreduce(local_counts.data(),
-                          global_counts.data(),
-                          static_cast<int>(local_counts.size()),
-                          MPI_UNSIGNED_LONG_LONG,
-                          MPI_SUM,
-                          communicator);
-            Real global_minimum_alignment = Real{1.0};
-            MPI_Allreduce(&evidence.minimum_alignment,
-                          &global_minimum_alignment,
-                          1,
-                          MPI_DOUBLE,
-                          MPI_MIN,
-                          communicator);
-            evidence.face_count =
-                static_cast<std::uint64_t>(global_counts[0]);
-            evidence.invalid_face_count =
-                static_cast<std::uint64_t>(global_counts[1]);
-            evidence.minimum_alignment = global_minimum_alignment;
-        }
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    if (comm.isParallel()) {
+        const std::array<unsigned long long, 2> local_counts{
+            static_cast<unsigned long long>(evidence.face_count),
+            static_cast<unsigned long long>(evidence.invalid_face_count)};
+        std::array<unsigned long long, 2> global_counts{};
+        MPI_Allreduce(local_counts.data(),
+                      global_counts.data(),
+                      static_cast<int>(local_counts.size()),
+                      MPI_UNSIGNED_LONG_LONG,
+                      MPI_SUM,
+                      comm.native());
+        const Real global_minimum_alignment =
+            systems::collectiveMinDouble(evidence.minimum_alignment, comm);
+        evidence.face_count =
+            static_cast<std::uint64_t>(global_counts[0]);
+        evidence.invalid_face_count =
+            static_cast<std::uint64_t>(global_counts[1]);
+        evidence.minimum_alignment = global_minimum_alignment;
     }
 #endif
     return evidence;
