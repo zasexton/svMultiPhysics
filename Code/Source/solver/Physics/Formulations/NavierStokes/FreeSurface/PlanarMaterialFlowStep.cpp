@@ -623,7 +623,6 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
         throw std::invalid_argument("ranks selected different physical carried flow schedules");
     const bool refresh_after_accept = FE::systems::collectiveAnyTrue(bool(observers.on_step_accepted), comm);
     const bool measure_components = FE::systems::collectiveAnyTrue(static_cast<bool>(on_component_balance), comm);
-    const Real time_tol = schedule.clockTolerance();
     ts::TimeLoopReport report;
     Real next_dt = schedule.dt;
     const auto reached_end = [&] { return committed.time() >= schedule.t_end; };
@@ -644,12 +643,13 @@ ts::TimeLoopReport runPlanarMaterialFlow(FE::systems::TransientSystem& transient
             const int attempt = controller_attempt;
             Real dt = contact_dt.value_or(next_dt);
             const auto remaining = schedule.t_end - committed.time();
-            // Use the terminal interval in the solve itself so the stage, accepted
-            // histories, scalar outputs and checkpoint all observe the same epoch.
-            const bool terminal = !contact_dt && schedule.adjust_last_step && (remaining <= dt * (1 + schedule.last_step_absorb_fraction) ||
-                                              committed.time() + dt + time_tol >= schedule.t_end) &&
-                (report.steps_taken || initial_step_ceiling <= 0 || remaining <= initial_step_ceiling);
-            if (terminal) dt = remaining;
+            // The schedule's one terminal rule, skipped while a proposed interval is active; the first-step
+            // ceiling holds until a step is accepted. A step that takes the remainder solves to the schedule's end,
+            // so the stage, accepted histories, scalar outputs and checkpoint all observe the same epoch.
+            if (!contact_dt)
+                dt = ts::adjustStepToFinalInterval(schedule, committed.time(), dt, schedule.t_end,
+                                                   report.steps_taken ? 0. : initial_step_ceiling);
+            const bool terminal = !contact_dt && schedule.adjust_last_step && dt == remaining;
             if (rejected_interval && observers.on_dt_updated) {
                 const auto [prior_dt,prior_attempt] = *rejected_interval;
                 observers.on_dt_updated(prior_dt,dt,physical_step,prior_attempt);
