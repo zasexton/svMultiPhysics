@@ -85,77 +85,47 @@ interfaceMeasureEvidence(
     }
 
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    int mpi_finalized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized != 0) {
-        MPI_Finalized(&mpi_finalized);
-    }
-    MPI_Comm communicator = MPI_COMM_NULL;
-    if (mpi_initialized != 0 &&
-        mpi_finalized == 0) {
-        communicator =
-            system.activeMpiCommunicator();
-    }
-    if (communicator != MPI_COMM_NULL) {
-        int communicator_size = 1;
-        MPI_Comm_size(communicator, &communicator_size);
-        if (communicator_size > 1) {
-            systems::logRankLocalPhaseFailure(
-                texts.owner,
-                texts.preflight_phase,
-                local_preflight_exception);
-            const int local_ok =
-                local_preflight_exception == nullptr
-                    ? 1
-                    : 0;
-            int all_ok = 0;
-            MPI_Allreduce(
-                &local_ok,
-                &all_ok,
-                1,
-                MPI_INT,
-                MPI_MIN,
-                communicator);
-            if (all_ok == 0) {
-                if (local_preflight_exception != nullptr) {
-                    std::rethrow_exception(
-                        local_preflight_exception);
-                }
-                throw std::runtime_error(
-                    texts.owner + ": " + texts.preflight_rejection);
-            }
-            const std::array<double, 2> local_measures{
-                static_cast<double>(local.stored_measure),
-                static_cast<double>(local.quadrature_weight_measure)};
-            std::array<double, 2> global_measures{};
-            MPI_Allreduce(local_measures.data(), global_measures.data(),
-                          static_cast<int>(local_measures.size()), MPI_DOUBLE,
-                          MPI_SUM, communicator);
-
-            const std::array<unsigned long long, 2> local_counts{
-                static_cast<unsigned long long>(local.rule_count),
-                static_cast<unsigned long long>(local.quadrature_point_count)};
-            std::array<unsigned long long, 2> global_counts{};
-            MPI_Allreduce(local_counts.data(), global_counts.data(),
-                          static_cast<int>(local_counts.size()),
-                          MPI_UNSIGNED_LONG_LONG, MPI_SUM, communicator);
-
-            const int local_invalid = local.invalid_measure ? 1 : 0;
-            int global_invalid = 0;
-            MPI_Allreduce(&local_invalid, &global_invalid, 1, MPI_INT,
-                          MPI_MAX, communicator);
-
-            local.stored_measure =
-                static_cast<Real>(global_measures[0]);
-            local.quadrature_weight_measure =
-                static_cast<Real>(global_measures[1]);
-            local.rule_count =
-                static_cast<std::uint64_t>(global_counts[0]);
-            local.quadrature_point_count =
-                static_cast<std::uint64_t>(global_counts[1]);
-            local.invalid_measure = global_invalid != 0;
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    if (comm.isParallel()) {
+        systems::logRankLocalPhaseFailure(
+            texts.owner,
+            texts.preflight_phase,
+            local_preflight_exception);
+        if (systems::collectiveAnyTrue(
+                local_preflight_exception != nullptr, comm)) {
+            systems::rethrowLocalOrThrowRemote(
+                local_preflight_exception,
+                systems::RemoteRankFailure::Kind::Runtime,
+                [&] { return texts.owner + ": " + texts.preflight_rejection; });
         }
+        const std::array<double, 2> local_measures{
+            static_cast<double>(local.stored_measure),
+            static_cast<double>(local.quadrature_weight_measure)};
+        std::array<double, 2> global_measures{};
+        MPI_Allreduce(local_measures.data(), global_measures.data(),
+                      static_cast<int>(local_measures.size()), MPI_DOUBLE,
+                      MPI_SUM, comm.native());
+
+        const std::array<unsigned long long, 2> local_counts{
+            static_cast<unsigned long long>(local.rule_count),
+            static_cast<unsigned long long>(local.quadrature_point_count)};
+        std::array<unsigned long long, 2> global_counts{};
+        MPI_Allreduce(local_counts.data(), global_counts.data(),
+                      static_cast<int>(local_counts.size()),
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, comm.native());
+
+        const bool global_invalid =
+            systems::collectiveAnyTrue(local.invalid_measure, comm);
+
+        local.stored_measure =
+            static_cast<Real>(global_measures[0]);
+        local.quadrature_weight_measure =
+            static_cast<Real>(global_measures[1]);
+        local.rule_count =
+            static_cast<std::uint64_t>(global_counts[0]);
+        local.quadrature_point_count =
+            static_cast<std::uint64_t>(global_counts[1]);
+        local.invalid_measure = global_invalid;
     }
 #else
     (void)system;

@@ -357,17 +357,10 @@ std::vector<FacetContribution> gatherAtOwners(const FESystem& system, std::vecto
     const auto& owned = system.dofHandler().getPartition().locallyOwned();
 #if FE_HAS_MPI
     static_assert(std::is_same_v<Real, double>, "NormalComponentConstraint sends Real as MPI_DOUBLE");
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    const MPI_Comm comm = (initialized != 0 && finalized == 0) ? system.dofHandler().mpiComm() : MPI_COMM_NULL;
-    int size = 1;
-    int rank = 0;
-    if (comm != MPI_COMM_NULL) {
-        MPI_Comm_size(comm, &size);
-        MPI_Comm_rank(comm, &rank);
-    }
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    const MPI_Comm comm = collective.native();
+    const int size = collective.size();
+    const int rank = collective.rank();
     if (size > 1) {
         FE_THROW_IF(!system.meshAccess().globalEntityIdsAvailable(), InvalidStateException,
                     "NormalComponentConstraint: a distributed system needs the mesh's global facet ids for a "

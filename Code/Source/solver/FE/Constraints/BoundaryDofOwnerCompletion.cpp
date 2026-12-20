@@ -11,6 +11,7 @@
 #include "Core/HaloDiagnostics.h"
 #include "Core/Logger.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 #include "Systems/SystemsExceptions.h"
 
 #include <algorithm>
@@ -37,18 +38,19 @@ namespace {
 // Reports, once per constraint (context) and process, how many owned DOFs had
 // to come from other ranks, and adds the communicator total to the run
 // summary.  Collective.
-void reportCompletion(MPI_Comm comm, int rank, int size, std::string_view context,
+void reportCompletion(const systems::CollectiveCommunicator& comm, std::string_view context,
                       std::size_t local_added)
 {
     long long mine = static_cast<long long>(local_added);
-    long long total = 0;
-    MPI_Allreduce(&mine, &total, 1, MPI_LONG_LONG, MPI_SUM, comm);
+    const std::size_t total = systems::collectiveSumSize(local_added, comm);
     diagnostics::recordBoundaryDofOwnerCompletion(static_cast<std::uint64_t>(total));
     if (total == 0) {
         return;
     }
+    const int rank = comm.rank();
+    const int size = comm.size();
     std::vector<long long> per_rank(static_cast<std::size_t>(rank == 0 ? size : 0), 0);
-    MPI_Gather(&mine, 1, MPI_LONG_LONG, per_rank.data(), 1, MPI_LONG_LONG, 0, comm);
+    MPI_Gather(&mine, 1, MPI_LONG_LONG, per_rank.data(), 1, MPI_LONG_LONG, 0, comm.native());
     if (rank != 0) {
         return;
     }
@@ -84,24 +86,13 @@ std::size_t exchangeBoundaryDofs(const systems::FESystem& system,
 #if FE_HAS_MPI
     static_assert(std::is_same_v<Real, double>,
                   "completeOwnedBoundaryDofs sends Real payload as MPI_DOUBLE");
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    MPI_Finalized(&finalized);
-    if (initialized == 0 || finalized != 0) {
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (!collective.isParallel()) {
         return 0;
     }
-    const MPI_Comm comm = system.dofHandler().mpiComm();
-    if (comm == MPI_COMM_NULL) {
-        return 0;
-    }
-    int size = 1;
-    int rank = 0;
-    MPI_Comm_size(comm, &size);
-    MPI_Comm_rank(comm, &rank);
-    if (size <= 1) {
-        return 0;
-    }
+    const MPI_Comm comm = collective.native();
+    const int size = collective.size();
+    const int rank = collective.rank();
 
     const auto& owned = system.dofHandler().getPartition().locallyOwned();
     const auto& dof_map = system.dofHandler().getDofMap();
@@ -189,9 +180,7 @@ std::size_t exchangeBoundaryDofs(const systems::FESystem& system,
                 if (offset == payload.size()) missing = 1;
                 else std::copy_n(payload.begin() + offset, stride, recv_payload.begin() + i * stride);
             }
-            int any_missing = 0;
-            MPI_Allreduce(&missing, &any_missing, 1, MPI_INT, MPI_MAX, comm);
-            FE_THROW_IF(any_missing, systems::InvalidStateException,
+            FE_THROW_IF(systems::collectiveAnyTrue(missing != 0, collective), systems::InvalidStateException,
                         "boundary point value requested before its DOF was completed");
             MPI_Alltoallv(recv_payload.data(), recv_counts_p.data(), recv_displs_p.data(), MPI_DOUBLE,
                           flat_send_payload.data(), send_counts_p.data(), send_displs_p.data(), MPI_DOUBLE, comm);
@@ -217,7 +206,7 @@ std::size_t exchangeBoundaryDofs(const systems::FESystem& system,
         added.emplace(dof, k);
     }
     if (!context.empty()) {
-        reportCompletion(comm, rank, size, context, added.size());
+        reportCompletion(collective, context, added.size());
     }
     if (added.empty()) {
         return 0;
