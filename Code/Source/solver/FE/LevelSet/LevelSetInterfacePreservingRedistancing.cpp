@@ -3,6 +3,7 @@
 #include "Dofs/EntityDofMap.h"
 #include "LevelSet/detail/PlanarSegmentDistance.h"
 #include "Spaces/FunctionSpace.h"
+#include "Systems/SystemCollectives.h"
 
 #if FE_HAS_MPI
 #include <mpi.h>
@@ -21,36 +22,6 @@
 
 namespace svmp::FE::level_set {
 namespace {
-
-struct Collective {
-#if FE_HAS_MPI
-    MPI_Comm communicator{MPI_COMM_NULL};
-#endif
-    bool active{false};
-};
-
-[[nodiscard]] Collective collectiveFor(const dofs::DofHandler& dof_handler)
-{
-    Collective context;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0 &&
-        dof_handler.mpiComm() != MPI_COMM_NULL) {
-        int size = 1;
-        MPI_Comm_size(dof_handler.mpiComm(), &size);
-        context.communicator = dof_handler.mpiComm();
-        context.active = size > 1;
-    }
-#else
-    (void)dof_handler;
-#endif
-    return context;
-}
 
 #if FE_HAS_MPI
 [[nodiscard]] MPI_Datatype realType() noexcept
@@ -71,28 +42,13 @@ struct Collective {
 }
 #endif
 
-[[nodiscard]] bool allTrue(const Collective& context, bool local)
+void reduceReals(const systems::CollectiveCommunicator& context, std::vector<Real>& values, bool minimum)
 {
 #if FE_HAS_MPI
-    if (context.active) {
-        int value = local ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_MIN,
-                      context.communicator);
-        return value != 0;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
-void reduceReals(const Collective& context, std::vector<Real>& values, bool minimum)
-{
-#if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         MPI_Allreduce(MPI_IN_PLACE, values.data(), checkedCount(values.size()),
                       realType(), minimum ? MPI_MIN : MPI_MAX,
-                      context.communicator);
+                      context.native());
     }
 #else
     (void)context;
@@ -101,33 +57,17 @@ void reduceReals(const Collective& context, std::vector<Real>& values, bool mini
 #endif
 }
 
-void sumCount(const Collective& context, std::size_t& value)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        unsigned long long v = value;
-        MPI_Allreduce(MPI_IN_PLACE, &v, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM,
-                      context.communicator);
-        value = static_cast<std::size_t>(v);
-    }
-#else
-    (void)context;
-    (void)value;
-#endif
-}
-
 // Concatenate the local arrays of every rank in rank order.
-[[nodiscard]] std::vector<Real> allGather(const Collective& context,
+[[nodiscard]] std::vector<Real> allGather(const systems::CollectiveCommunicator& context,
                                           const std::vector<Real>& local)
 {
 #if FE_HAS_MPI
-    if (context.active) {
-        int size = 1;
-        MPI_Comm_size(context.communicator, &size);
+    if (context.isParallel()) {
+        const int size = context.size();
         int count = checkedCount(local.size());
         std::vector<int> counts(static_cast<std::size_t>(size), 0);
         MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT,
-                      context.communicator);
+                      context.native());
         std::vector<int> displacements(static_cast<std::size_t>(size), 0);
         std::size_t total = 0u;
         for (int r = 0; r < size; ++r) {
@@ -137,7 +77,7 @@ void sumCount(const Collective& context, std::size_t& value)
         std::vector<Real> global(total, Real{0.0});
         MPI_Allgatherv(local.data(), count, realType(), global.data(),
                        counts.data(), displacements.data(), realType(),
-                       context.communicator);
+                       context.native());
         return global;
     }
 #else
@@ -349,7 +289,7 @@ LevelSetZeroPolygonRedistancingResult redistanceLevelSetToZeroPolygon(
     std::vector<Real>& redistanced_level_set)
 {
     LevelSetZeroPolygonRedistancingResult result;
-    const auto context = collectiveFor(level_set_dofs);
+    const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
     std::string local_failure = validate(isovalue, level_set, n);
     std::vector<CellData> cells;
@@ -362,7 +302,7 @@ LevelSetZeroPolygonRedistancingResult redistanceLevelSetToZeroPolygon(
             local_failure = error.what();
         }
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         result.diagnostic =
             local_failure.empty()
                 ? "another rank failed level-set zero-polygon redistancing validation"
@@ -416,7 +356,7 @@ std::vector<std::size_t> levelSetDofCellClosure(const assembly::IMeshAccess& mes
                                                 const dofs::DofHandler& level_set_dofs,
                                                 std::span<const std::size_t> dofs)
 {
-    const auto context = collectiveFor(level_set_dofs);
+    const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
     std::vector<Real> marked(n, Real{0.0});
     std::vector<char> seed(n, 0);
@@ -437,7 +377,7 @@ std::vector<std::size_t> levelSetDofCellClosure(const assembly::IMeshAccess& mes
     } catch (const std::exception& error) {
         local_failure = error.what();
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         throw std::runtime_error("level-set DOF cell closure " +
                                  (local_failure.empty() ? std::string("failed on another rank")
                                                         : local_failure));
@@ -484,7 +424,7 @@ LevelSetInterfaceMotionScale levelSetInterfaceMotionScale(
     const spaces::FunctionSpace* velocity_space)
 {
     LevelSetInterfaceMotionScale scale;
-    const auto context = collectiveFor(level_set_dofs);
+    const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
     std::string local_failure = validate(isovalue, level_set, n);
     std::vector<Real> extrema{Real{0.0}, -std::numeric_limits<Real>::infinity()};
@@ -540,7 +480,7 @@ LevelSetInterfaceMotionScale levelSetInterfaceMotionScale(
             local_failure = error.what();
         }
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         scale.diagnostic = local_failure.empty()
                                ? "another rank failed level-set motion-scale validation"
                                : "level-set interface motion scale " + local_failure;
@@ -562,7 +502,7 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
     std::span<const Real> second)
 {
     LevelSetZeroPolygonChange change;
-    const auto context = collectiveFor(level_set_dofs);
+    const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
     std::string local_failure = validate(isovalue, first, n);
     if (local_failure.empty()) {
@@ -595,7 +535,7 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
             local_failure = error.what();
         }
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         change.diagnostic =
             local_failure.empty()
                 ? "another rank failed level-set zero-polygon change validation"
@@ -603,7 +543,8 @@ LevelSetZeroPolygonChange measureLevelSetZeroPolygonChange(
         return change;
     }
     reduceReals(context, shift, /*minimum=*/false);
-    sumCount(context, change.cells_with_changed_cut);
+    change.cells_with_changed_cut =
+        systems::collectiveSumSize(change.cells_with_changed_cut, context);
     change.max_crossing_shift = shift[0];
     const auto ends_a = openEnds(allGather(context, first_segments));
     const auto ends_b = openEnds(allGather(context, second_segments));

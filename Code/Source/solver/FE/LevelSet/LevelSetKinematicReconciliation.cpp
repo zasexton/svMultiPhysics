@@ -8,6 +8,7 @@
 #include "LevelSet/LevelSetVolume.h"
 #include "Quadrature/QuadratureFactory.h"
 #include "Spaces/FunctionSpace.h"
+#include "Systems/SystemCollectives.h"
 
 #if FE_HAS_MPI
 #include <mpi.h>
@@ -42,35 +43,8 @@ constexpr Real kGeometryRelativeTolerance = 1.0e-10;
 
 using Point = std::array<Real, 3>;
 
-struct Collective {
-#if FE_HAS_MPI
-    MPI_Comm communicator{MPI_COMM_NULL};
-#endif
-    bool active{false};
-};
-
-[[nodiscard]] Collective collectiveFor(const dofs::DofHandler& dof_handler)
-{
-    Collective context;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0 &&
-        dof_handler.mpiComm() != MPI_COMM_NULL) {
-        int size = 1;
-        MPI_Comm_size(dof_handler.mpiComm(), &size);
-        context.communicator = dof_handler.mpiComm();
-        context.active = size > 1;
-    }
-#else
-    (void)dof_handler;
-#endif
-    return context;
-}
+// The level-set DOF handler's communicator (systems::activeCollectiveCommunicator).
+using Collective = systems::CollectiveCommunicator;
 
 #if FE_HAS_MPI
 [[nodiscard]] MPI_Datatype realType() noexcept
@@ -85,7 +59,7 @@ struct Collective {
 void sumInPlace(const Collective& context, std::vector<Real>& values)
 {
 #if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         if (values.size() >
             static_cast<std::size_t>(std::numeric_limits<int>::max())) {
             throw std::overflow_error(
@@ -96,41 +70,12 @@ void sumInPlace(const Collective& context, std::vector<Real>& values)
                       static_cast<int>(values.size()),
                       realType(),
                       MPI_SUM,
-                      context.communicator);
+                      context.native());
     }
 #else
     (void)context;
     (void)values;
 #endif
-}
-
-[[nodiscard]] bool allTrue(const Collective& context, bool local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        int value = local ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_MIN,
-                      context.communicator);
-        return value != 0;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
-[[nodiscard]] unsigned long long sumCount(const Collective& context,
-                                          unsigned long long local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        MPI_Allreduce(MPI_IN_PLACE, &local, 1, MPI_UNSIGNED_LONG_LONG,
-                      MPI_SUM, context.communicator);
-    }
-#else
-    (void)context;
-#endif
-    return local;
 }
 
 [[nodiscard]] Point sub(const Point& a, const Point& b) noexcept
@@ -578,13 +523,13 @@ bool accumulateCell(const SimplexCell& cell,
 void maxInPlace(const Collective& context, std::vector<Real>& values)
 {
 #if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         MPI_Allreduce(MPI_IN_PLACE,
                       values.data(),
                       static_cast<int>(values.size()),
                       realType(),
                       MPI_MAX,
-                      context.communicator);
+                      context.native());
     }
 #else
     (void)context;
@@ -610,13 +555,12 @@ template <typename T>
 {
     static_assert(std::is_same_v<T, Real> || std::is_same_v<T, GlobalIndex>);
 #if FE_HAS_MPI
-    if (context.active) {
-        int size = 1;
-        MPI_Comm_size(context.communicator, &size);
+    if (context.isParallel()) {
+        const int size = context.size();
         const bool fits = local.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max());
         int count = fits ? static_cast<int>(local.size()) : -1;
         std::vector<int> counts(static_cast<std::size_t>(size));
-        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, context.communicator);
+        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, context.native());
         std::vector<int> displacements(counts.size());
         long long total = 0;
         for (std::size_t r = 0; r < counts.size(); ++r) {
@@ -629,7 +573,7 @@ template <typename T>
         const auto type = std::is_same_v<T, GlobalIndex> ? MPI_INT64_T : realType();
         std::vector<T> all(static_cast<std::size_t>(total));
         MPI_Allgatherv(local.data(), count, type, all.data(), counts.data(),
-                       displacements.data(), type, context.communicator);
+                       displacements.data(), type, context.native());
         return all;
     }
 #else
@@ -641,12 +585,12 @@ template <typename T>
 void minCellIdsInPlace(const Collective& context, std::vector<GlobalIndex>& ids)
 {
 #if FE_HAS_MPI
-    if (context.active && !ids.empty()) {
+    if (context.isParallel() && !ids.empty()) {
         if (ids.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
             throw std::overflow_error("level-set kinematic reconciliation exceeds the MPI count range");
         }
         MPI_Allreduce(MPI_IN_PLACE, ids.data(), static_cast<int>(ids.size()), MPI_INT64_T, MPI_MIN,
-                      context.communicator);
+                      context.native());
     }
 #else
     (void)context;
@@ -1333,7 +1277,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     TraceRedistributionRetry* retry = nullptr)
 {
     LevelSetKinematicReconciliationResult result;
-    const auto context = collectiveFor(level_set_dofs);
+    const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
     const auto n_velocity = static_cast<std::size_t>(velocity_dofs.getNumDofs());
     const int dimension = mesh.dimension();
@@ -1497,7 +1441,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             local_failure = error.what();
         }
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         result.diagnostic = local_failure.empty()
                                 ? "another rank failed level-set kinematic reconciliation validation"
                                 : "level-set kinematic reconciliation " + local_failure;
@@ -1529,7 +1473,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     } catch (const std::exception& error) {
         local_failure = error.what();
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         result.diagnostic = local_failure.empty()
                                 ? "another rank failed the previous-geometry interface integrals"
                                 : "level-set kinematic reconciliation " + local_failure;
@@ -1537,7 +1481,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     }
     previous.reduce(context);
     result.previous_interface_cells =
-        static_cast<std::size_t>(sumCount(context, previous_cut_cells));
+        systems::collectiveSumSize(static_cast<std::size_t>(previous_cut_cells), context);
 
     LevelSetVolumeOptions volume_options{};
     volume_options.isovalue = isovalue;
@@ -1586,7 +1530,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
     } catch (const std::exception& error) {
         local_failure = error.what();
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         result.diagnostic = local_failure.empty() ? "another rank failed to sample the impermeable walls"
                                                   : "level-set kinematic reconciliation " + local_failure;
         return result;
@@ -1921,7 +1865,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         } catch (const std::exception& error) {
             local_failure = error.what();
         }
-        if (!allTrue(context, local_failure.empty())) {
+        if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
             result.diagnostic = local_failure.empty() ? "another rank failed the endpoint interface integrals"
                                                       : "level-set kinematic reconciliation " + local_failure;
             return false;
@@ -1933,7 +1877,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
         std::copy(split_terms.begin() + static_cast<std::ptrdiff_t>(splits), split_terms.end(), split_r.begin());
         sumInPlace(context, budget);
         current.reduce(context);
-        current_cut_cells = sumCount(context, local_cut_cells);
+        current_cut_cells = systems::collectiveSumSize(static_cast<std::size_t>(local_cut_cells), context);
         current_flux = 0.0;
         for (const auto value : current.f) {
             current_flux += value;
@@ -2651,7 +2595,7 @@ LevelSetKinematicReconciliationResult integrateKinematicStep(
             for (std::size_t c = 0; c < cells.size() && same_class; ++c) {
                 same_class = cutClass(cells[c], trial, isovalue, geometry_tolerance, minimum_fraction) == transported_cut_class[c];
             }
-            if (allTrue(context, same_class)) {
+            if (!systems::collectiveAnyTrue(!same_class, context)) {
                 candidate.swap(trial);
             }
         }
@@ -2925,7 +2869,7 @@ std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,
                                               std::span<const Real> before,
                                               std::span<const Real> after)
 {
-    const auto context = collectiveFor(level_set_dofs);
+    const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
     std::vector<Real> sums(2u * n, 0);
     std::string local_failure;
@@ -2972,7 +2916,7 @@ std::vector<Real> levelSetRepresentationSlope(const assembly::IMeshAccess& mesh,
     } catch (const std::exception& error) {
         local_failure = error.what();
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         throw std::runtime_error(local_failure.empty()
                                      ? "another rank failed to measure the level-set representation slope"
                                      : "level-set representation slope " + local_failure);

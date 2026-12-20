@@ -1,6 +1,7 @@
 #include "LevelSet/LevelSetSignDefinitePatchBounds.h"
 
 #include "Dofs/EntityDofMap.h"
+#include "Systems/SystemCollectives.h"
 
 #if FE_HAS_MPI
 #include <mpi.h>
@@ -18,36 +19,6 @@
 
 namespace svmp::FE::level_set {
 namespace {
-
-struct Collective {
-#if FE_HAS_MPI
-    MPI_Comm communicator{MPI_COMM_NULL};
-#endif
-    bool active{false};
-};
-
-[[nodiscard]] Collective collectiveFor(const dofs::DofHandler& dof_handler)
-{
-    Collective context;
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    if (initialized != 0 && finalized == 0 &&
-        dof_handler.mpiComm() != MPI_COMM_NULL) {
-        int size = 1;
-        MPI_Comm_size(dof_handler.mpiComm(), &size);
-        context.communicator = dof_handler.mpiComm();
-        context.active = size > 1;
-    }
-#else
-    (void)dof_handler;
-#endif
-    return context;
-}
 
 #if FE_HAS_MPI
 [[nodiscard]] MPI_Datatype realType() noexcept
@@ -68,14 +39,14 @@ struct Collective {
 }
 #endif
 
-void reduceInPlace(const Collective& context, std::vector<Real>& values,
+void reduceInPlace(const systems::CollectiveCommunicator& context, std::vector<Real>& values,
                    bool minimum)
 {
 #if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         MPI_Allreduce(MPI_IN_PLACE, values.data(), checkedCount(values.size()),
                       realType(), minimum ? MPI_MIN : MPI_MAX,
-                      context.communicator);
+                      context.native());
     }
 #else
     (void)context;
@@ -84,33 +55,18 @@ void reduceInPlace(const Collective& context, std::vector<Real>& values,
 #endif
 }
 
-void sumInPlace(const Collective& context,
+void sumInPlace(const systems::CollectiveCommunicator& context,
                 std::vector<unsigned long long>& values)
 {
 #if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         MPI_Allreduce(MPI_IN_PLACE, values.data(), checkedCount(values.size()),
-                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, context.communicator);
+                      MPI_UNSIGNED_LONG_LONG, MPI_SUM, context.native());
     }
 #else
     (void)context;
     (void)values;
 #endif
-}
-
-[[nodiscard]] bool allTrue(const Collective& context, bool local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        int value = local ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_MIN,
-                      context.communicator);
-        return value != 0;
-    }
-#else
-    (void)context;
-#endif
-    return local;
 }
 
 [[nodiscard]] int signClass(Real value, Real isovalue, Real tolerance) noexcept
@@ -138,7 +94,7 @@ LevelSetSignDefinitePatchBoundsResult boundLevelSetOnSignDefinitePatches(
     const LevelSetPatchBoundTransport* transport)
 {
     LevelSetSignDefinitePatchBoundsResult result;
-    const auto context = collectiveFor(level_set_dofs);
+    const auto context = systems::activeCollectiveCommunicator(level_set_dofs);
     const auto n = static_cast<std::size_t>(level_set_dofs.getNumDofs());
     const int dimension = mesh.dimension();
 
@@ -301,7 +257,7 @@ LevelSetSignDefinitePatchBoundsResult boundLevelSetOnSignDefinitePatches(
             local_failure = error.what();
         }
     }
-    if (!allTrue(context, local_failure.empty())) {
+    if (systems::collectiveAnyTrue(!local_failure.empty(), context)) {
         result.diagnostic = local_failure.empty()
                                 ? "another rank failed level-set sign-definite patch bound validation"
                                 : "level-set sign-definite patch bounds " + local_failure;

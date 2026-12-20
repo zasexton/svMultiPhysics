@@ -76,15 +76,6 @@ struct MutableGradientEdge {
     Real consistent_mass{0.0};
 };
 
-struct PhaseGraphCollectiveContext {
-    bool active{false};
-    int rank{0};
-    int size{1};
-#if FE_HAS_MPI
-    MPI_Comm communicator{MPI_COMM_NULL};
-#endif
-};
-
 #if FE_HAS_MPI
 struct PackedGradientEdge {
     std::int64_t first_node{-1};
@@ -122,29 +113,20 @@ static_assert(!fitsMpiEdgeRecordCount(std::numeric_limits<int>::max(), 1));
     }
     return MPI_LONG_DOUBLE;
 }
-
-[[nodiscard]] MPI_Datatype mpiUnsigned64Type() noexcept
-{
-#ifdef MPI_UINT64_T
-    return MPI_UINT64_T;
-#else
-    if constexpr (std::is_same_v<std::uint64_t, unsigned long>) {
-        return MPI_UNSIGNED_LONG;
-    }
-    return MPI_UNSIGNED_LONG_LONG;
-#endif
-}
 #endif
 
-[[nodiscard]] PhaseGraphCollectiveContext phaseGraphCollectiveContext(
+// The field communicator of a graph built on the mesh's ranks.  A multi-rank
+// mesh requires an active field communicator with the mesh's rank and size
+// (throws otherwise, instead of falling back to one rank); a one-rank mesh
+// runs on one rank.
+[[nodiscard]] systems::CollectiveCommunicator phaseGraphCollectiveContext(
     const assembly::IMeshAccess& mesh,
     const dofs::DofHandler& dofs)
 {
-    PhaseGraphCollectiveContext context;
-    context.rank = mesh.parallelRank();
-    context.size = mesh.parallelSize();
-    if (context.rank < 0 || context.size < 1 ||
-        context.rank >= context.size) {
+    const int rank = mesh.parallelRank();
+    const int size = mesh.parallelSize();
+    if (rank < 0 || size < 1 ||
+        rank >= size) {
         throw std::invalid_argument(
             "P1 conservative phase graph received invalid mesh rank metadata");
     }
@@ -155,7 +137,7 @@ static_assert(!fitsMpiEdgeRecordCount(std::numeric_limits<int>::max(), 1));
     if (initialized != 0) {
         MPI_Finalized(&finalized);
     }
-    if (context.size > 1) {
+    if (size > 1) {
         if (initialized == 0 || finalized != 0 ||
             dofs.mpiComm() == MPI_COMM_NULL) {
             throw std::invalid_argument(
@@ -165,28 +147,29 @@ static_assert(!fitsMpiEdgeRecordCount(std::numeric_limits<int>::max(), 1));
         int communicator_size = 1;
         MPI_Comm_rank(dofs.mpiComm(), &communicator_rank);
         MPI_Comm_size(dofs.mpiComm(), &communicator_size);
-        if (communicator_rank != context.rank ||
-            communicator_size != context.size) {
+        if (communicator_rank != rank ||
+            communicator_size != size) {
             throw std::invalid_argument(
                 "P1 conservative phase graph mesh and field communicators disagree");
         }
-        context.active = true;
-        context.communicator = dofs.mpiComm();
+        return systems::CollectiveCommunicator(dofs.mpiComm(), rank, size);
     }
 #else
     (void)dofs;
-    if (context.size > 1) {
+    if (size > 1) {
         throw std::invalid_argument(
             "P1 conservative phase graph cannot assemble a multi-rank mesh without MPI support");
     }
 #endif
-    return context;
+    return {};
 }
 
-[[nodiscard]] PhaseGraphCollectiveContext phaseStageCollectiveContext(
+// The communicator a built graph duplicated for its stages, while MPI is
+// active; otherwise one rank, which the graph's recorded rank metadata must
+// describe (a distributed graph throws instead of falling back).
+[[nodiscard]] systems::CollectiveCommunicator phaseStageCollectiveContext(
     const LevelSetP1PhaseTransportGraph& graph)
 {
-    PhaseGraphCollectiveContext context;
 #if FE_HAS_MPI
     int initialized = 0;
     int finalized = 0;
@@ -196,66 +179,61 @@ static_assert(!fitsMpiEdgeRecordCount(std::numeric_limits<int>::max(), 1));
     }
     if (initialized != 0 && finalized == 0 && graph.collective_state &&
         graph.collective_state->communicator != MPI_COMM_NULL) {
-        MPI_Comm_rank(graph.collective_state->communicator,
-                      &context.rank);
-        MPI_Comm_size(graph.collective_state->communicator,
-                      &context.size);
-        context.active = context.size > 1;
-        context.communicator = graph.collective_state->communicator;
-        return context;
+        return systems::CollectiveCommunicator(
+            graph.collective_state->communicator);
     }
 #endif
-    context.rank = graph.parallel_rank;
-    context.size = graph.parallel_size;
-    if (context.rank < 0 || context.size < 1 ||
-        context.rank >= context.size) {
+    const int rank = graph.parallel_rank;
+    const int size = graph.parallel_size;
+    if (rank < 0 || size < 1 ||
+        rank >= size) {
         throw std::invalid_argument(
             "P1 conservative phase stage received invalid graph rank metadata");
     }
 #if FE_HAS_MPI
-    if (graph.distributed || context.size > 1) {
+    if (graph.distributed || size > 1) {
         throw std::invalid_argument(
             "P1 conservative phase stage requires its active replicated graph communicator");
     }
 #else
-    if (graph.distributed || context.size > 1) {
+    if (graph.distributed || size > 1) {
         throw std::invalid_argument(
             "P1 conservative phase stage cannot use a distributed graph without MPI support");
     }
 #endif
-    return context;
+    return {};
 }
 
 [[nodiscard]] bool synchronizeLocalFailure(
-    const PhaseGraphCollectiveContext& context,
+    const systems::CollectiveCommunicator& context,
     bool local_success,
     const std::string& local_diagnostic,
     std::string& collective_diagnostic,
     std::string_view operation = "graph")
 {
 #if FE_HAS_MPI
-    if (context.active) {
+    if (context.isParallel()) {
         const int local_failed_rank =
-            local_success ? context.size : context.rank;
-        int first_failed_rank = context.size;
+            local_success ? context.size() : context.rank();
+        int first_failed_rank = context.size();
         MPI_Allreduce(&local_failed_rank, &first_failed_rank, 1,
-                      MPI_INT, MPI_MIN, context.communicator);
-        if (first_failed_rank < context.size) {
+                      MPI_INT, MPI_MIN, context.native());
+        if (first_failed_rank < context.size()) {
             constexpr std::size_t maximum_diagnostic_bytes = 4096u;
             int length = 0;
-            if (context.rank == first_failed_rank) {
+            if (context.rank() == first_failed_rank) {
                 length = static_cast<int>(std::min(
                     maximum_diagnostic_bytes, local_diagnostic.size()));
             }
             MPI_Bcast(&length, 1, MPI_INT, first_failed_rank,
-                      context.communicator);
+                      context.native());
             std::array<char, maximum_diagnostic_bytes> bytes{};
-            if (context.rank == first_failed_rank && length > 0) {
+            if (context.rank() == first_failed_rank && length > 0) {
                 std::copy_n(local_diagnostic.data(), length, bytes.data());
             }
             if (length > 0) {
                 MPI_Bcast(bytes.data(), length, MPI_CHAR,
-                          first_failed_rank, context.communicator);
+                          first_failed_rank, context.native());
             }
             collective_diagnostic =
                 "P1 conservative phase " + std::string(operation) +
@@ -275,11 +253,11 @@ static_assert(!fitsMpiEdgeRecordCount(std::numeric_limits<int>::max(), 1));
     return true;
 }
 
-void allReduceRealBufferSum(const PhaseGraphCollectiveContext& context,
+void allReduceRealBufferSum(const systems::CollectiveCommunicator& context,
                             std::vector<Real>& values)
 {
 #if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         constexpr std::size_t maximum_chunk = 4096u;
         std::array<Real, maximum_chunk> reduced{};
         for (std::size_t offset = 0u; offset < values.size();) {
@@ -289,7 +267,7 @@ void allReduceRealBufferSum(const PhaseGraphCollectiveContext& context,
                 values.data() + static_cast<std::ptrdiff_t>(offset),
                 reduced.data(),
                 static_cast<int>(count), mpiRealType(), MPI_SUM,
-                context.communicator);
+                context.native());
             std::copy_n(
                 reduced.data(), count,
                 values.data() + static_cast<std::ptrdiff_t>(offset));
@@ -302,11 +280,11 @@ void allReduceRealBufferSum(const PhaseGraphCollectiveContext& context,
 #endif
 }
 
-void allReduceVector3Sum(const PhaseGraphCollectiveContext& context,
+void allReduceVector3Sum(const systems::CollectiveCommunicator& context,
                          std::vector<Vector3>& values)
 {
 #if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         constexpr std::size_t maximum_vector_chunk = 512u;
         std::array<Real, 3u * maximum_vector_chunk> local{};
         std::array<Real, 3u * maximum_vector_chunk> reduced{};
@@ -322,7 +300,7 @@ void allReduceVector3Sum(const PhaseGraphCollectiveContext& context,
             }
             MPI_Allreduce(local.data(), reduced.data(),
                           static_cast<int>(3u * count), mpiRealType(),
-                          MPI_SUM, context.communicator);
+                          MPI_SUM, context.native());
             for (std::size_t index = 0u; index < count; ++index) {
                 for (std::size_t component = 0u; component < 3u;
                      ++component) {
@@ -339,104 +317,6 @@ void allReduceVector3Sum(const PhaseGraphCollectiveContext& context,
 #endif
 }
 
-#if FE_HAS_MPI
-[[nodiscard]] Real allReduceReal(const PhaseGraphCollectiveContext& context,
-                                 Real local,
-                                 MPI_Op operation)
-{
-    if (context.active) {
-        Real global{0.0};
-        MPI_Allreduce(&local, &global, 1, mpiRealType(), operation,
-                      context.communicator);
-        return global;
-    }
-    return local;
-}
-
-[[nodiscard]] int allReduceInt(const PhaseGraphCollectiveContext& context,
-                               int local,
-                               MPI_Op operation)
-{
-    if (context.active) {
-        int global = 0;
-        MPI_Allreduce(&local, &global, 1, MPI_INT, operation,
-                      context.communicator);
-        return global;
-    }
-    return local;
-}
-
-[[nodiscard]] std::uint64_t allReduceUnsigned64(
-    const PhaseGraphCollectiveContext& context,
-    std::uint64_t local,
-    MPI_Op operation
-)
-{
-    if (context.active) {
-        std::uint64_t global = 0u;
-        MPI_Allreduce(&local, &global, 1, mpiUnsigned64Type(), operation,
-                      context.communicator);
-        return global;
-    }
-    return local;
-}
-#endif
-
-[[nodiscard]] Real allReduceRealSum(
-    const PhaseGraphCollectiveContext& context, Real local)
-{
-#if FE_HAS_MPI
-    return allReduceReal(context, local, MPI_SUM);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
-[[nodiscard]] Real allReduceRealMin(
-    const PhaseGraphCollectiveContext& context, Real local)
-{
-#if FE_HAS_MPI
-    return allReduceReal(context, local, MPI_MIN);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
-[[nodiscard]] Real allReduceRealMax(
-    const PhaseGraphCollectiveContext& context, Real local)
-{
-#if FE_HAS_MPI
-    return allReduceReal(context, local, MPI_MAX);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
-[[nodiscard]] int allReduceIntMin(
-    const PhaseGraphCollectiveContext& context, int local)
-{
-#if FE_HAS_MPI
-    return allReduceInt(context, local, MPI_MIN);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
-[[nodiscard]] int allReduceIntMax(
-    const PhaseGraphCollectiveContext& context, int local)
-{
-#if FE_HAS_MPI
-    return allReduceInt(context, local, MPI_MAX);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
 struct ReplicatedRealMismatch {
     bool present{false};
     std::size_t index{0u};
@@ -446,17 +326,17 @@ struct ReplicatedRealMismatch {
 
 template <typename ValueAt>
 [[nodiscard]] ReplicatedRealMismatch firstReplicatedRealMismatchValues(
-    const PhaseGraphCollectiveContext& context,
+    const systems::CollectiveCommunicator& context,
     std::size_t value_count,
     ValueAt value_at)
 {
     static_assert(sizeof(Real) == sizeof(std::uint64_t));
     ReplicatedRealMismatch mismatch;
 #if FE_HAS_MPI
-    if (context.active && value_count != 0u) {
+    if (context.isParallel() && value_count != 0u) {
         systems::agreeOnWordChunks(
             value_count,
-            systems::CollectiveCommunicator(context.communicator, context.rank, context.size),
+            context,
             "Replicated value agreement requires MPI.",
             [&](std::size_t offset, std::span<std::uint64_t> local) {
                 for (std::size_t index = 0u; index < local.size(); ++index) {
@@ -490,7 +370,7 @@ template <typename ValueAt>
 }
 
 [[nodiscard]] ReplicatedRealMismatch firstReplicatedRealMismatch(
-    const PhaseGraphCollectiveContext& context,
+    const systems::CollectiveCommunicator& context,
     std::span<const Real> local)
 {
     return firstReplicatedRealMismatchValues(
@@ -534,7 +414,7 @@ template <typename ValueAt>
 }
 
 [[nodiscard]] bool replicatedStageInputsMatch(
-    const PhaseGraphCollectiveContext& context,
+    const systems::CollectiveCommunicator& context,
     std::span<const Real> previous_phase_indicator,
     std::span<const Real> lower_phase_indicator,
     std::span<const Real> upper_phase_indicator,
@@ -553,15 +433,9 @@ template <typename ValueAt>
             {"integrated velocity couplings", integrated_velocity_couplings.size()},
         }};
     for (const auto& [name, size] : replicated_sizes) {
-        const auto local_size = static_cast<std::uint64_t>(size);
-        auto minimum_size = local_size;
-        auto maximum_size = local_size;
-#if FE_HAS_MPI
-        minimum_size =
-            allReduceUnsigned64(context, local_size, MPI_MIN);
-        maximum_size =
-            allReduceUnsigned64(context, local_size, MPI_MAX);
-#endif
+        const auto [minimum_size, maximum_size] =
+            systems::collectiveMinMaxUint64(
+                static_cast<std::uint64_t>(size), context);
         if (minimum_size != maximum_size) {
             diagnostic =
                 "P1 conservative phase stage requires identical " +
@@ -639,19 +513,19 @@ template <typename ValueAt>
         return false;
     }
 
-    const int minimum_enforce = allReduceIntMin(
-        context, options.enforce_courant_limit ? 1 : 0);
-    const int maximum_enforce = allReduceIntMax(
-        context, options.enforce_courant_limit ? 1 : 0);
+    const int minimum_enforce = static_cast<int>(systems::collectiveMinDouble(
+        options.enforce_courant_limit ? 1 : 0, context));
+    const int maximum_enforce = static_cast<int>(systems::collectiveMaxDouble(
+        options.enforce_courant_limit ? 1 : 0, context));
     if (minimum_enforce != maximum_enforce) {
         diagnostic =
             "P1 conservative phase stage requires identical Courant-limit enforcement on every rank (minimum=false, maximum=true)";
         return false;
     }
-    const int minimum_constant = allReduceIntMin(
-        context, options.require_constant_preservation ? 1 : 0);
-    const int maximum_constant = allReduceIntMax(
-        context, options.require_constant_preservation ? 1 : 0);
+    const int minimum_constant = static_cast<int>(systems::collectiveMinDouble(
+        options.require_constant_preservation ? 1 : 0, context));
+    const int maximum_constant = static_cast<int>(systems::collectiveMaxDouble(
+        options.require_constant_preservation ? 1 : 0, context));
     if (minimum_constant != maximum_constant) {
         diagnostic =
             "P1 conservative phase stage requires identical constant-preservation requirements on every rank (minimum=false, maximum=true)";
@@ -660,41 +534,8 @@ template <typename ValueAt>
     return true;
 }
 
-[[nodiscard]] std::uint64_t allReduceUnsigned64Sum(
-    const PhaseGraphCollectiveContext& context, std::uint64_t local)
-{
-#if FE_HAS_MPI
-    return allReduceUnsigned64(context, local, MPI_SUM);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
-[[nodiscard]] std::uint64_t allReduceUnsigned64Min(
-    const PhaseGraphCollectiveContext& context, std::uint64_t local)
-{
-#if FE_HAS_MPI
-    return allReduceUnsigned64(context, local, MPI_MIN);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
-[[nodiscard]] std::uint64_t allReduceUnsigned64Max(
-    const PhaseGraphCollectiveContext& context, std::uint64_t local)
-{
-#if FE_HAS_MPI
-    return allReduceUnsigned64(context, local, MPI_MAX);
-#else
-    (void)context;
-    return local;
-#endif
-}
-
 void allReduceIntBufferMinMax(
-    const PhaseGraphCollectiveContext& context,
+    const systems::CollectiveCommunicator& context,
     const std::vector<int>& local,
     std::vector<int>& minimum,
     std::vector<int>& maximum)
@@ -704,7 +545,7 @@ void allReduceIntBufferMinMax(
             "P1 conservative phase graph owner-reduction buffers have inconsistent sizes");
     }
 #if FE_HAS_MPI
-    if (context.active && !local.empty()) {
+    if (context.isParallel() && !local.empty()) {
         constexpr std::size_t maximum_chunk = 4096u;
         std::array<int, maximum_chunk> reduced_minimum{};
         std::array<int, maximum_chunk> reduced_maximum{};
@@ -715,11 +556,11 @@ void allReduceIntBufferMinMax(
             MPI_Allreduce(local.data() + displacement,
                           reduced_minimum.data(),
                           static_cast<int>(count), MPI_INT, MPI_MIN,
-                          context.communicator);
+                          context.native());
             MPI_Allreduce(local.data() + displacement,
                           reduced_maximum.data(),
                           static_cast<int>(count), MPI_INT, MPI_MAX,
-                          context.communicator);
+                          context.native());
             std::copy_n(reduced_minimum.data(), count,
                         minimum.data() + displacement);
             std::copy_n(reduced_maximum.data(), count,
@@ -740,17 +581,14 @@ void allReduceIntBufferMinMax(
 [[nodiscard]] std::map<std::pair<GlobalIndex, GlobalIndex>,
                        MutableGradientEdge>
 globalizeGradientEdges(
-    const PhaseGraphCollectiveContext& context,
+    const systems::CollectiveCommunicator& context,
     const std::map<std::pair<GlobalIndex, GlobalIndex>, MutableGradientEdge>&
         local_edges)
 {
 #if FE_HAS_MPI
-    if (context.active) {
-        const int local_capacity_valid = fitsMpiEdgeRecordCount(0, local_edges.size());
-        int global_capacity_valid = 0;
-        MPI_Allreduce(&local_capacity_valid, &global_capacity_valid, 1,
-                      MPI_INT, MPI_MIN, context.communicator);
-        if (global_capacity_valid == 0) {
+    if (context.isParallel()) {
+        if (systems::collectiveAnyTrue(
+                !fitsMpiEdgeRecordCount(0, local_edges.size()), context)) {
             throw std::overflow_error(
                 "P1 conservative phase graph local edge snapshot exceeds MPI count capacity");
         }
@@ -773,7 +611,7 @@ globalizeGradientEdges(
                     .consistent_mass = edge.consistent_mass,
                 });
             }
-            counts.assign(static_cast<std::size_t>(context.size), 0);
+            counts.assign(static_cast<std::size_t>(context.size()), 0);
         } catch (const std::exception& exception) {
             local_snapshot_preparation_success = false;
             local_snapshot_preparation_diagnostic = exception.what();
@@ -798,7 +636,7 @@ globalizeGradientEdges(
         };
         const int local_count = static_cast<int>(packed.size());
         const int count_status = MPI_Allgather(
-            &local_count, 1, MPI_INT, counts.data(), 1, MPI_INT, context.communicator);
+            &local_count, 1, MPI_INT, counts.data(), 1, MPI_INT, context.native());
         require_gather_success(count_status, "graph edge-count MPI_Allgather");
         std::vector<int> displacements;
         std::vector<PackedGradientEdge> gathered;
@@ -841,7 +679,7 @@ globalizeGradientEdges(
         const int gather_status = MPI_Allgatherv(
             packed.data(), local_count, record_type.value,
             gathered.data(), counts.data(), displacements.data(),
-            record_type.value, context.communicator);
+            record_type.value, context.native());
         require_gather_success(gather_status, "graph edge-record MPI_Allgatherv");
 
         std::map<std::pair<GlobalIndex, GlobalIndex>, MutableGradientEdge>
@@ -1262,7 +1100,7 @@ void mixPhaseFluxEdgeLedger(
 }
 
 [[nodiscard]] bool replicatedSplitStageProvenanceMatches(
-    const PhaseGraphCollectiveContext& collective,
+    const systems::CollectiveCommunicator& collective,
     const LevelSetP1PhaseSplitStageProvenance& provenance,
     std::string& diagnostic)
 {
@@ -1334,8 +1172,8 @@ void mixPhaseFluxEdgeLedger(
         {"global index bytes", sizeof(GlobalIndex)},
     }};
     for (const auto& [name, word] : words) {
-        const auto minimum = allReduceUnsigned64Min(collective, word);
-        const auto maximum = allReduceUnsigned64Max(collective, word);
+        const auto [minimum, maximum] =
+            systems::collectiveMinMaxUint64(word, collective);
         if (minimum != maximum) {
             diagnostic =
                 "P1 conservative phase split-stage provenance requires identical " +
@@ -2945,12 +2783,12 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
         const auto& record = system.fieldRecord(phase_indicator_field);
         const auto& dofs = system.fieldDofHandler(phase_indicator_field);
         const auto collective = phaseGraphCollectiveContext(mesh, dofs);
-        result.parallel_rank = collective.rank;
-        result.parallel_size = collective.size;
-        result.distributed = collective.active;
-        result.replicated_sparse_graph = collective.active;
+        result.parallel_rank = collective.rank();
+        result.parallel_size = collective.size();
+        result.distributed = collective.isParallel();
+        result.replicated_sparse_graph = collective.isParallel();
 #if FE_HAS_MPI
-        if (collective.active) {
+        if (collective.isParallel()) {
             std::shared_ptr<detail::LevelSetP1PhaseCollectiveState>
                 collective_state;
             std::string communicator_duplication_failure_diagnostic;
@@ -2977,7 +2815,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
 
             MPI_Comm duplicated_communicator = MPI_COMM_NULL;
             const bool local_communicator_duplication_success =
-                MPI_Comm_dup(collective.communicator,
+                MPI_Comm_dup(collective.native(),
                              &duplicated_communicator) == MPI_SUCCESS &&
                 duplicated_communicator != MPI_COMM_NULL;
             if (!synchronizeLocalFailure(
@@ -3054,24 +2892,22 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
             return result;
         }
 
-        const int minimum_dimension = allReduceIntMin(
-            collective, result.dimension);
-        const int maximum_dimension = allReduceIntMax(
-            collective, result.dimension);
-        const int minimum_requested_order = allReduceIntMin(
-            collective, options.quadrature_order);
-        const int maximum_requested_order = allReduceIntMax(
-            collective, options.quadrature_order);
-        const Real minimum_requested_tolerance = allReduceRealMin(
-            collective, options.invariant_tolerance);
-        const Real maximum_requested_tolerance = allReduceRealMax(
-            collective, options.invariant_tolerance);
+        const int minimum_dimension = static_cast<int>(
+            systems::collectiveMinDouble(result.dimension, collective));
+        const int maximum_dimension = static_cast<int>(
+            systems::collectiveMaxDouble(result.dimension, collective));
+        const int minimum_requested_order = static_cast<int>(
+            systems::collectiveMinDouble(options.quadrature_order, collective));
+        const int maximum_requested_order = static_cast<int>(
+            systems::collectiveMaxDouble(options.quadrature_order, collective));
+        const Real minimum_requested_tolerance = systems::collectiveMinDouble(
+            options.invariant_tolerance, collective);
+        const Real maximum_requested_tolerance = systems::collectiveMaxDouble(
+            options.invariant_tolerance, collective);
         const auto local_node_count =
             static_cast<std::uint64_t>(dofs.getNumDofs());
-        const auto minimum_node_count = allReduceUnsigned64Min(
-            collective, local_node_count);
-        const auto maximum_node_count = allReduceUnsigned64Max(
-            collective, local_node_count);
+        const auto [minimum_node_count, maximum_node_count] =
+            systems::collectiveMinMaxUint64(local_node_count, collective);
         if (minimum_dimension != maximum_dimension ||
             minimum_requested_order != maximum_requested_order ||
             minimum_requested_tolerance != maximum_requested_tolerance ||
@@ -3088,10 +2924,9 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
         // numbers of local geometry, topology, ownership, and numbering
         // events.  Retain each rank's stamps so the graph staleness check
         // remains local, while requiring the replicated FE layout below.
-        const auto dof_revision_min = allReduceUnsigned64Min(
-            collective, result.dof_layout_revision);
-        const auto dof_revision_max = allReduceUnsigned64Max(
-            collective, result.dof_layout_revision);
+        const auto [dof_revision_min, dof_revision_max] =
+            systems::collectiveMinMaxUint64(
+                result.dof_layout_revision, collective);
         if (dof_revision_min != dof_revision_max) {
             result.diagnostic =
                 "P1 conservative phase graph requires a synchronized field layout revision on every rank";
@@ -3376,8 +3211,8 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
         result.physical_measure = static_cast<Real>(
             local_physical_measure_accumulator);
 
-        const auto global_cell_count = allReduceUnsigned64Sum(
-            collective, static_cast<std::uint64_t>(result.cells));
+        const std::uint64_t global_cell_count =
+            systems::collectiveSumSize(result.cells, collective);
         if (global_cell_count >
             static_cast<std::uint64_t>(
                 std::numeric_limits<std::size_t>::max())) {
@@ -3386,20 +3221,20 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
             return result;
         }
         result.cells = static_cast<std::size_t>(global_cell_count);
-        result.physical_measure = allReduceRealSum(
-            collective, result.physical_measure);
-        result.minimum_jacobian_determinant = allReduceRealMin(
-            collective, result.minimum_jacobian_determinant);
-        result.maximum_partition_of_unity_residual = allReduceRealMax(
-            collective, result.maximum_partition_of_unity_residual);
-        result.maximum_gradient_partition_residual = allReduceRealMax(
-            collective, result.maximum_gradient_partition_residual);
-        maximum_gradient_coefficient = allReduceRealMax(
-            collective, maximum_gradient_coefficient);
-        maximum_physical_basis_gradient = allReduceRealMax(
-            collective, maximum_physical_basis_gradient);
-        result.maximum_quadrature_order = allReduceIntMax(
-            collective, result.maximum_quadrature_order);
+        result.physical_measure = systems::collectiveSumDouble(
+            result.physical_measure, collective);
+        result.minimum_jacobian_determinant = systems::collectiveMinDouble(
+            result.minimum_jacobian_determinant, collective);
+        result.maximum_partition_of_unity_residual = systems::collectiveMaxDouble(
+            result.maximum_partition_of_unity_residual, collective);
+        result.maximum_gradient_partition_residual = systems::collectiveMaxDouble(
+            result.maximum_gradient_partition_residual, collective);
+        maximum_gradient_coefficient = systems::collectiveMaxDouble(
+            maximum_gradient_coefficient, collective);
+        maximum_physical_basis_gradient = systems::collectiveMaxDouble(
+            maximum_physical_basis_gradient, collective);
+        result.maximum_quadrature_order = static_cast<int>(systems::collectiveMaxDouble(
+            result.maximum_quadrature_order, collective));
         allReduceRealBufferSum(collective,
                                result.lumped_control_volume);
         allReduceVector3Sum(collective, result.diagonal_gradient);
@@ -3509,14 +3344,14 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
             for (const auto& [endpoints, edge] : assembled_edges) {
                 (void)edge;
                 int owner_rank = 0;
-                if (collective.active) {
+                if (collective.isParallel()) {
                     const int first_owner =
                         dofs.getDofMap().getDofOwner(endpoints.first);
                     const int second_owner =
                         dofs.getDofMap().getDofOwner(endpoints.second);
                     if (first_owner < 0 || second_owner < 0 ||
-                        first_owner >= collective.size ||
-                        second_owner >= collective.size) {
+                        first_owner >= collective.size() ||
+                        second_owner >= collective.size()) {
                         local_ownership_success = false;
                         ownership_diagnostic =
                             "P1 conservative phase graph could not resolve a valid owner for every algebraic edge";
@@ -3584,7 +3419,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
                         edge.second_test_first_gradient,
                     .consistent_mass = edge.consistent_mass,
                 });
-                if (owner_rank == collective.rank) {
+                if (owner_rank == collective.rank()) {
                     ++result.locally_owned_edges;
                 }
             }
@@ -3600,7 +3435,7 @@ LevelSetP1PhaseTransportGraph buildLevelSetP1PhaseTransportGraph(
                 "graph result materialization")) {
             return result;
         }
-        if (options.quadrature_order > 0 && allReduceIntMax(collective, underintegrated_gradients)) {
+        if (options.quadrature_order > 0 && systems::collectiveAnyTrue(underintegrated_gradients, collective)) {
             assembled_edges.clear();
             // Retain the requested graph and its control volumes. Reuse the
             // canonical owned-cell assembly with the default full rule for
@@ -3680,11 +3515,11 @@ advanceLevelSetP1ConservativePhaseStage(
             reject_preflight(
                 "P1 conservative phase stage requires a valid assembled graph");
         }
-        if (graph.parallel_rank != collective.rank ||
-            graph.parallel_size != collective.size ||
-            (collective.active &&
+        if (graph.parallel_rank != collective.rank() ||
+            graph.parallel_size != collective.size() ||
+            (collective.isParallel() &&
              (!graph.distributed || !graph.replicated_sparse_graph)) ||
-            (!collective.active && graph.distributed)) {
+            (!collective.isParallel() && graph.distributed)) {
             reject_preflight(
                 "P1 conservative phase stage graph and field communicator metadata disagree");
         }
@@ -4063,11 +3898,11 @@ validateLevelSetP1PhaseSplitStage(
             !graph.edge_ownership_satisfied) {
             reject("P1 conservative phase split-stage requires all transport-graph invariants");
         }
-        if (graph.parallel_rank != collective.rank ||
-            graph.parallel_size != collective.size ||
-            (collective.active &&
+        if (graph.parallel_rank != collective.rank() ||
+            graph.parallel_size != collective.size() ||
+            (collective.isParallel() &&
              (!graph.distributed || !graph.replicated_sparse_graph)) ||
-            (!collective.active && graph.distributed)) {
+            (!collective.isParallel() && graph.distributed)) {
             reject("P1 conservative phase split-stage graph and field communicator metadata disagree");
         }
         if (provenance.scheme !=

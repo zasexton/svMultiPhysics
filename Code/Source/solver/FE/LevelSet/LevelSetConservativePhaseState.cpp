@@ -7,6 +7,7 @@
 #include "Quadrature/QuadratureFactory.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 
 #include <algorithm>
 #include <array>
@@ -33,15 +34,6 @@
 namespace svmp::FE::level_set {
 namespace {
 
-struct ProjectionCollectiveContext {
-    bool active{false};
-    int rank{0};
-    int size{1};
-#if FE_HAS_MPI
-    MPI_Comm communicator{MPI_COMM_NULL};
-#endif
-};
-
 #if FE_HAS_MPI
 [[nodiscard]] MPI_Datatype mpiRealType() noexcept
 {
@@ -53,28 +45,20 @@ struct ProjectionCollectiveContext {
     return MPI_LONG_DOUBLE;
 }
 
-[[nodiscard]] MPI_Datatype mpiUnsigned64Type() noexcept
-{
-#ifdef MPI_UINT64_T
-    return MPI_UINT64_T;
-#else
-    if constexpr (std::is_same_v<std::uint64_t, unsigned long>) {
-        return MPI_UNSIGNED_LONG;
-    }
-    return MPI_UNSIGNED_LONG_LONG;
-#endif
-}
 #endif
 
-[[nodiscard]] ProjectionCollectiveContext projectionCollectiveContext(
+// The field communicator of a projection on the mesh's ranks.  A multi-rank
+// mesh requires an active field communicator with the mesh's rank and size
+// (throws otherwise, instead of falling back to one rank); a one-rank mesh
+// runs on one rank.
+[[nodiscard]] systems::CollectiveCommunicator projectionCollectiveContext(
     const assembly::IMeshAccess& mesh,
     const dofs::DofHandler& dofs)
 {
-    ProjectionCollectiveContext context;
-    context.rank = mesh.parallelRank();
-    context.size = mesh.parallelSize();
-    if (context.rank < 0 || context.size < 1 ||
-        context.rank >= context.size) {
+    const int rank = mesh.parallelRank();
+    const int size = mesh.parallelSize();
+    if (rank < 0 || size < 1 ||
+        rank >= size) {
         throw std::invalid_argument(
             "P1 phase projection received invalid mesh rank metadata");
     }
@@ -85,7 +69,7 @@ struct ProjectionCollectiveContext {
     if (initialized != 0) {
         MPI_Finalized(&finalized);
     }
-    if (context.size > 1) {
+    if (size > 1) {
         if (initialized == 0 || finalized != 0 ||
             dofs.mpiComm() == MPI_COMM_NULL) {
             throw std::invalid_argument(
@@ -95,53 +79,52 @@ struct ProjectionCollectiveContext {
         int communicator_size = 1;
         MPI_Comm_rank(dofs.mpiComm(), &communicator_rank);
         MPI_Comm_size(dofs.mpiComm(), &communicator_size);
-        if (communicator_rank != context.rank ||
-            communicator_size != context.size) {
+        if (communicator_rank != rank ||
+            communicator_size != size) {
             throw std::invalid_argument(
                 "P1 phase projection mesh and field communicators disagree");
         }
-        context.active = true;
-        context.communicator = dofs.mpiComm();
+        return systems::CollectiveCommunicator(dofs.mpiComm(), rank, size);
     }
 #else
     (void)dofs;
-    if (context.size > 1) {
+    if (size > 1) {
         throw std::invalid_argument(
             "P1 phase projection cannot use a multi-rank mesh without MPI support");
     }
 #endif
-    return context;
+    return {};
 }
 
 [[nodiscard]] bool synchronizeFailure(
-    const ProjectionCollectiveContext& context,
+    const systems::CollectiveCommunicator& context,
     bool local_success,
     const std::string& local_diagnostic,
     std::string& collective_diagnostic)
 {
 #if FE_HAS_MPI
-    if (context.active) {
+    if (context.isParallel()) {
         const int local_failed_rank =
-            local_success ? context.size : context.rank;
-        int first_failed_rank = context.size;
+            local_success ? context.size() : context.rank();
+        int first_failed_rank = context.size();
         MPI_Allreduce(&local_failed_rank, &first_failed_rank, 1,
-                      MPI_INT, MPI_MIN, context.communicator);
-        if (first_failed_rank < context.size) {
+                      MPI_INT, MPI_MIN, context.native());
+        if (first_failed_rank < context.size()) {
             constexpr std::size_t maximum_diagnostic_bytes = 4096u;
             int length = 0;
-            if (context.rank == first_failed_rank) {
+            if (context.rank() == first_failed_rank) {
                 length = static_cast<int>(std::min(
                     maximum_diagnostic_bytes, local_diagnostic.size()));
             }
             MPI_Bcast(&length, 1, MPI_INT, first_failed_rank,
-                      context.communicator);
+                      context.native());
             std::vector<char> bytes(static_cast<std::size_t>(length));
-            if (context.rank == first_failed_rank && length > 0) {
+            if (context.rank() == first_failed_rank && length > 0) {
                 std::copy_n(local_diagnostic.data(), length, bytes.data());
             }
             if (length > 0) {
                 MPI_Bcast(bytes.data(), length, MPI_CHAR,
-                          first_failed_rank, context.communicator);
+                          first_failed_rank, context.native());
             }
             collective_diagnostic =
                 "P1 phase projection failed on rank " +
@@ -160,11 +143,11 @@ struct ProjectionCollectiveContext {
     return true;
 }
 
-void allReduceRealBufferSum(const ProjectionCollectiveContext& context,
+void allReduceRealBufferSum(const systems::CollectiveCommunicator& context,
                             std::vector<Real>& values)
 {
 #if FE_HAS_MPI
-    if (context.active && !values.empty()) {
+    if (context.isParallel() && !values.empty()) {
         constexpr std::size_t maximum_chunk =
             static_cast<std::size_t>(std::numeric_limits<int>::max());
         std::vector<Real> reduced(values.size(), Real{0.0});
@@ -175,7 +158,7 @@ void allReduceRealBufferSum(const ProjectionCollectiveContext& context,
             MPI_Allreduce(values.data() + displacement,
                           reduced.data() + displacement,
                           static_cast<int>(count), mpiRealType(), MPI_SUM,
-                          context.communicator);
+                          context.native());
             offset += count;
         }
         values.swap(reduced);
@@ -184,108 +167,6 @@ void allReduceRealBufferSum(const ProjectionCollectiveContext& context,
     (void)context;
     (void)values;
 #endif
-}
-
-[[nodiscard]] Real allReduceRealSum(
-    const ProjectionCollectiveContext& context,
-    Real local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        Real global{0.0};
-        MPI_Allreduce(&local, &global, 1, mpiRealType(), MPI_SUM,
-                      context.communicator);
-        return global;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
-[[nodiscard]] Real allReduceRealMax(
-    const ProjectionCollectiveContext& context,
-    Real local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        Real global{0.0};
-        MPI_Allreduce(&local, &global, 1, mpiRealType(), MPI_MAX,
-                      context.communicator);
-        return global;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
-[[nodiscard]] Real allReduceRealMin(
-    const ProjectionCollectiveContext& context,
-    Real local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        Real global{0.0};
-        MPI_Allreduce(&local, &global, 1, mpiRealType(), MPI_MIN,
-                      context.communicator);
-        return global;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
-[[nodiscard]] std::uint64_t allReduceUnsigned64Sum(
-    const ProjectionCollectiveContext& context,
-    std::uint64_t local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        std::uint64_t global = 0u;
-        MPI_Allreduce(&local, &global, 1, mpiUnsigned64Type(), MPI_SUM,
-                      context.communicator);
-        return global;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
-[[nodiscard]] std::uint64_t allReduceUnsigned64Min(
-    const ProjectionCollectiveContext& context,
-    std::uint64_t local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        std::uint64_t global = 0u;
-        MPI_Allreduce(&local, &global, 1, mpiUnsigned64Type(), MPI_MIN,
-                      context.communicator);
-        return global;
-    }
-#else
-    (void)context;
-#endif
-    return local;
-}
-
-[[nodiscard]] std::uint64_t allReduceUnsigned64Max(
-    const ProjectionCollectiveContext& context,
-    std::uint64_t local)
-{
-#if FE_HAS_MPI
-    if (context.active) {
-        std::uint64_t global = 0u;
-        MPI_Allreduce(&local, &global, 1, mpiUnsigned64Type(), MPI_MAX,
-                      context.communicator);
-        return global;
-    }
-#else
-    (void)context;
-#endif
-    return local;
 }
 
 [[nodiscard]] int resolvedQuadratureOrder(int requested,
@@ -386,8 +267,8 @@ projectLevelSetP1PhaseIndicatorFromCutContext(
             graph.nodes != static_cast<std::size_t>(dofs.getNumDofs()) ||
             graph.lumped_control_volume.size() != graph.nodes ||
             graph.dimension != mesh.dimension() ||
-            graph.parallel_rank != collective.rank ||
-            graph.parallel_size != collective.size ||
+            graph.parallel_rank != collective.rank() ||
+            graph.parallel_size != collective.size() ||
             graph.geometry_revision != mesh.geometryRevision() ||
             graph.topology_revision != mesh.topologyRevision() ||
             graph.ownership_revision != mesh.ownershipRevision() ||
@@ -421,10 +302,9 @@ projectLevelSetP1PhaseIndicatorFromCutContext(
                 result.diagnostic)) {
             return result;
         }
-        const auto minimum_source_revision = allReduceUnsigned64Min(
-            collective, result.source_value_revision);
-        const auto maximum_source_revision = allReduceUnsigned64Max(
-            collective, result.source_value_revision);
+        const auto [minimum_source_revision, maximum_source_revision] =
+            systems::collectiveMinMaxUint64(
+                result.source_value_revision, collective);
         if (minimum_source_revision != maximum_source_revision) {
             result.diagnostic =
                 "P1 phase projection requires one source value revision on every rank";
@@ -479,7 +359,7 @@ projectLevelSetP1PhaseIndicatorFromCutContext(
                     continue;
                 }
                 if (rule->provenance.owner_rank >= 0 &&
-                    rule->provenance.owner_rank != collective.rank) {
+                    rule->provenance.owner_rank != collective.rank()) {
                     throw std::invalid_argument(
                         "P1 phase projection found inconsistent rule ownership");
                 }
@@ -651,13 +531,13 @@ projectLevelSetP1PhaseIndicatorFromCutContext(
 
         allReduceRealBufferSum(collective, result.active_phase_mass);
         result.retained_active_measure =
-            allReduceRealSum(collective, local_measure);
+            systems::collectiveSumDouble(local_measure, collective);
         result.maximum_rule_moment_closure_residual =
-            allReduceRealMax(collective, local_maximum_rule_closure);
-        result.owned_rules = static_cast<std::size_t>(
-            allReduceUnsigned64Sum(collective, local_owned_rules));
-        result.quadrature_points = static_cast<std::size_t>(
-            allReduceUnsigned64Sum(collective, local_quadrature_points));
+            systems::collectiveMaxDouble(local_maximum_rule_closure, collective);
+        result.owned_rules = systems::collectiveSumSize(
+            static_cast<std::size_t>(local_owned_rules), collective);
+        result.quadrature_points = systems::collectiveSumSize(
+            static_cast<std::size_t>(local_quadrature_points), collective);
 
         result.minimum_phase_indicator =
             std::numeric_limits<Real>::infinity();
@@ -799,8 +679,8 @@ buildLevelSetP1PhaseGeometrySensitivity(
             graph.nodes !=
                 static_cast<std::size_t>(phase_dofs.getNumDofs()) ||
             graph.dimension != result.dimension ||
-            graph.parallel_rank != collective.rank ||
-            graph.parallel_size != collective.size ||
+            graph.parallel_rank != collective.rank() ||
+            graph.parallel_size != collective.size() ||
             graph.geometry_revision != mesh.geometryRevision() ||
             graph.topology_revision != mesh.topologyRevision() ||
             graph.ownership_revision != mesh.ownershipRevision() ||
@@ -860,10 +740,9 @@ buildLevelSetP1PhaseGeometrySensitivity(
                 result.diagnostic)) {
             return result;
         }
-        const auto minimum_source_revision = allReduceUnsigned64Min(
-            collective, result.source_value_revision);
-        const auto maximum_source_revision = allReduceUnsigned64Max(
-            collective, result.source_value_revision);
+        const auto [minimum_source_revision, maximum_source_revision] =
+            systems::collectiveMinMaxUint64(
+                result.source_value_revision, collective);
         if (minimum_source_revision != maximum_source_revision) {
             result.diagnostic =
                 "P1 phase geometry sensitivity requires one source value revision on every rank";
@@ -939,7 +818,7 @@ buildLevelSetP1PhaseGeometrySensitivity(
                     continue;
                 }
                 if (rule->provenance.owner_rank >= 0 &&
-                    rule->provenance.owner_rank != collective.rank) {
+                    rule->provenance.owner_rank != collective.rank()) {
                     throw std::invalid_argument(
                         "P1 phase geometry sensitivity found inconsistent rule ownership");
                 }
@@ -1111,16 +990,16 @@ buildLevelSetP1PhaseGeometrySensitivity(
 
         allReduceRealBufferSum(collective, result.diagonal);
         allReduceRealBufferSum(collective, edge_coefficients);
-        result.interface_measure = allReduceRealSum(
-            collective, local_interface_measure);
-        result.minimum_level_set_gradient = allReduceRealMin(
-            collective, local_minimum_gradient);
-        result.minimum_cell_node_distance = allReduceRealMin(
-            collective, local_minimum_node_distance);
-        result.owned_rules = static_cast<std::size_t>(
-            allReduceUnsigned64Sum(collective, local_owned_rules));
-        result.quadrature_points = static_cast<std::size_t>(
-            allReduceUnsigned64Sum(collective, local_quadrature_points));
+        result.interface_measure = systems::collectiveSumDouble(
+            local_interface_measure, collective);
+        result.minimum_level_set_gradient = systems::collectiveMinDouble(
+            local_minimum_gradient, collective);
+        result.minimum_cell_node_distance = systems::collectiveMinDouble(
+            local_minimum_node_distance, collective);
+        result.owned_rules = systems::collectiveSumSize(
+            static_cast<std::size_t>(local_owned_rules), collective);
+        result.quadrature_points = systems::collectiveSumSize(
+            static_cast<std::size_t>(local_quadrature_points), collective);
         result.edges.reserve(graph.edges.size());
         for (std::size_t edge_index = 0u;
              edge_index < graph.edges.size(); ++edge_index) {
