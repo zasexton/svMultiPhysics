@@ -25,7 +25,11 @@
 #include "Systems/FESystem.h"
 #include "Systems/PlanarMaterialP1Field.h"
 #include "Systems/PlanarMaterialP1Projection.h"
+#include "Systems/PlanarMaterialTransport.h"
 #include "Systems/StageEndpointMap.h"
+#include "Tests/Unit/Systems/FieldStateTestSupport.h"
+#include "TimeStepping/TimeHistory.h"
+#include "TimeStepping/TimeHistoryCheckpoint.h"
 
 #include <algorithm>
 #include <array>
@@ -636,6 +640,8 @@ constexpr systems::PlanarMaterialSlotTexts kSlotTexts{
     .background_record = "background record refusal",
     .background_slot = "background slot refusal",
     .background_incidence = "background incidence refusal",
+    .support_label = "support words",
+    .support_mesh = "support mesh refusal",
     .capture_size_label = "size words",
     .capture_size = "size refusal",
     .capture_clock_label = "clock words",
@@ -1012,6 +1018,89 @@ TEST(PlanarMaterialRegion, BackgroundRowKeysIdentifyEveryRowOutsideTheRestricted
         for (const auto dof : r.system.fieldDofHandler(field).getCellDofs(0))
             EXPECT_FALSE(by_row.contains(r.system.fieldDofOffset(field) + dof));
     EXPECT_EQ(keys.size(), static_cast<std::size_t>(r.system.dofHandler().getNumDofs()) - 9u - 3u);
+}
+
+// G26: the providers of a history packet on the region's material support, and a packet through them.
+TEST(PlanarMaterialRegion, HistoryRowKeysIdentifyTheSupportTheMaterialRowsAndEveryOtherRow)
+{
+    RegionSystem r;
+    const auto& region = r.attachRegion({{r.triple, 3}, {r.scalar, 1}});
+    r.system.attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(r.scalar);
+    const systems::CollectiveCommunicator serial;
+    const auto& mesh = dynamic_cast<const assembly::MeshAccess&>(r.system.meshAccess());
+    const auto stage = systems::preparePlanarMaterialStage(r.system, r.cut, .5, .5);
+    r.system.setCutIntegrationContext(stage.context);
+    ASSERT_TRUE(r.system.rebindCutFieldLayout());
+    const auto identity = systems::planarMaterialHistoryRowIdentity(r.system, region, *stage.layout, r.cut);
+
+    // Every field of the region, algebraic unless it is the transport field.
+    EXPECT_EQ(identity.restricted_fields, (std::vector<std::pair<FieldId, bool>>{{r.triple, false}, {r.scalar, true}}));
+    // The support's identity: the digest word of the cut's checkpoint.
+    EXPECT_EQ(identity.support(),
+              std::vector<std::uint64_t>{systems::packPlanarMaterialCheckpoint(r.cut, mesh, serial).back()});
+    // Each material row under its layout key, with its restricted rows.
+    const auto restricted = identity.restricted_rows();
+    const auto rows = systems::planarMaterialRestrictedRows(r.system, region, *stage.layout, r.cut, serial, true);
+    ASSERT_EQ(restricted.size(), rows.size());
+    for (std::size_t row = 0; row < rows.size(); ++row) {
+        const auto& key = stage.layout->key(static_cast<GlobalIndex>(row));
+        EXPECT_EQ(restricted[row].first, (std::vector<std::uint64_t>{static_cast<std::uint64_t>(key.vertex_global_id),
+                                                                     static_cast<std::uint64_t>(key.anchor_parent_global_id),
+                                                                     static_cast<std::uint64_t>(key.anchor_region_index)}));
+        EXPECT_EQ(restricted[row].second, rows[row]);
+    }
+    // Every other row under its background key.
+    const auto others = identity.other_rows();
+    const auto background = systems::planarMaterialBackgroundRowKeys(r.system, region, serial);
+    ASSERT_EQ(others.size(), background.size());
+    auto expected = background.begin();
+    for (const auto& [key, other] : others) {
+        EXPECT_EQ(key, std::vector<std::uint64_t>(expected->first.begin(), expected->first.end()));
+        EXPECT_EQ(other, std::vector<GlobalIndex>{expected->second});
+        ++expected;
+    }
+
+    // A packet through the providers: every slot back by row identity, and the same words again.
+    auto factory = backends::BackendFactory::create(backends::BackendKind::Eigen);
+    ASSERT_TRUE(factory);
+    const auto n = r.system.dofHandler().getNumDofs();
+    auto history = timestepping::TimeHistory::allocate(*factory, n, 2, true);
+    Real slot = 0;
+    history.forEachSlot([&](timestepping::TimeHistorySlot, backends::GenericVector& vector) {
+        std::vector<Real> values(static_cast<std::size_t>(n));
+        for (GlobalIndex row = 0; row < n; ++row)
+            values[static_cast<std::size_t>(row)] = 100. * slot + Real(row) + .25;
+        systems::assignFeOrderedVectorCollectively(vector, values, serial);
+        slot += 1;
+    });
+    history.setStepIndex(3);
+    history.setTime(.5);
+    history.setDt(.125);
+    history.setPrevDt(.25);
+    history.setDtHistory(std::vector<double>{.25, .125});
+    const auto& texts = field_state_test::kPacketTexts;
+    const auto words = timestepping::writeTimeHistoryPacket(r.system, history, identity, texts);
+    ASSERT_GT(words.size(), 2u);
+    EXPECT_EQ(words[1], identity.support().front());
+    auto restored = timestepping::readTimeHistoryPacket(r.system, *factory, identity, words, texts);
+    EXPECT_EQ(restored.stepIndex(), 3);
+    EXPECT_EQ(restored.time(), .5);
+    std::vector<std::vector<Real>> written, read;
+    history.forEachSlot([&](timestepping::TimeHistorySlot, backends::GenericVector& vector) {
+        written.push_back(systems::captureFeOrderedVectorCollectively(vector, serial));
+    });
+    restored.forEachSlot([&](timestepping::TimeHistorySlot, backends::GenericVector& vector) {
+        read.push_back(systems::captureFeOrderedVectorCollectively(vector, serial));
+    });
+    EXPECT_EQ(read, written);
+    EXPECT_EQ(timestepping::writeTimeHistoryPacket(r.system, restored, identity, texts), words);
+
+    // The support refuses a layout that is not the cut's, with the family's text.
+    const auto other_cut = interfaces::buildPlanarMaterialCut(request(), mesh, {});
+    const auto other_layout = buildPlanarMaterialP1Layout(other_cut, mesh);
+    const auto other = systems::planarMaterialHistoryRowIdentity(r.system, region, other_layout, r.cut);
+    EXPECT_EQ(thrownText([&] { (void)other.support(); }),
+              "material restart requires the system's accepted native cut and layout");
 }
 
 TEST(PlanarMaterialRegion, SlotSnapshotCarriesEverySlotToANewSupportByProjectionAndRowIdentity)

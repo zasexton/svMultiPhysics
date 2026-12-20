@@ -26,6 +26,7 @@
 #include "Dofs/DofHandler.h"
 #include "Forms/FormExpr.h"
 #include "Forms/Vocabulary.h"
+#include "Sparsity/DistributedSparsityPattern.h"
 #include "Systems/FieldBinding.h"
 #include "Systems/FieldStateRecords.h"
 #include "Systems/FormsInstaller.h"
@@ -469,6 +470,60 @@ TEST(FieldStateRecordsMPI, TimeSteppingAcrossRankCountsMatchesTheUninterruptedRu
     EXPECT_EQ(missing, 0u);
     for (const auto& [field, w] : worst) {
         EXPECT_LE(w / scale[field], 1e-10) << field;
+    }
+}
+
+/// A distributed vector factory whose vectors give rank r the contiguous block @p block of the n rows.
+std::unique_ptr<backends::BackendFactory> blockRowFactory(GlobalIndex n, int block)
+{
+    backends::BackendFactory::CreateOptions options;
+    options.mpi_comm = MPI_COMM_WORLD;
+    const auto world = static_cast<GlobalIndex>(worldSize());
+    const GlobalIndex begin = n * block / world;
+    const GlobalIndex end = n * (block + 1) / world;
+    sparsity::DistributedSparsityPattern diagonal(begin, end - begin, begin, end - begin, n, n);
+    diagonal.setDofIndexing(sparsity::DistributedSparsityPattern::DofIndexing::NodalInterleaved);
+    for (GlobalIndex row = begin; row < end; ++row) diagonal.addEntry(row, row);
+    diagonal.finalize();
+    auto factory = backends::BackendFactory::create(backends::BackendKind::FSILS, options);
+    (void)factory->createMatrix(diagonal); // vectors take the matrix layout
+    return factory;
+}
+
+// A time-history packet (TimeHistoryCheckpoint.h) written on every rank and read on another ownership of the cells,
+// the DOFs and the backend rows, with another field order and numbering: every slot comes back bit for bit by row
+// key, and the receiver writes the same words.
+TEST(FieldStateRecordsMPI, TimeHistoryPacketRestoresOnAnotherOwnership)
+{
+    namespace ts = timestepping;
+    for (const bool hex : {false, true}) {
+        const auto base = baseMesh(hex);
+        const auto source = packetTestSystem(partitioned(base, worldSize(), false, 101u), false, true, worldRank(),
+                                             worldSize(), MPI_COMM_WORLD);
+        const auto target = packetTestSystem(partitioned(base, worldSize(), true, 202u), true, true, worldRank(),
+                                             worldSize(), MPI_COMM_WORLD);
+        const auto n = source.built.sys->dofHandler().getNumDofs();
+        ASSERT_EQ(target.built.sys->dofHandler().getNumDofs(), n);
+        const auto writer = blockRowFactory(n, worldRank());
+        const auto reader = blockRowFactory(n, worldSize() - 1 - worldRank());
+        for (const bool rates : {true, false}) {
+            SCOPED_TRACE(std::string(hex ? "Hex8" : "Tri3") + (rates ? ", with rates" : ", without rates"));
+            auto history = ts::TimeHistory::allocate(*writer, n, rates ? 3 : 1, rates);
+            seedPacketHistory(source, history);
+            const auto words = source.write(history);
+            auto restored = target.read(*reader, words);
+            EXPECT_EQ(restored.stepIndex(), 7);
+            EXPECT_EQ(restored.time(), 0.625);
+            EXPECT_EQ(restored.dt(), 0.125);
+            EXPECT_EQ(restored.dtPrev(), 0.0625);
+            EXPECT_EQ(restored.historyDepth(), rates ? 3 : 1);
+            EXPECT_EQ(restored.hasUDotState(), rates);
+            if (worldSize() - 1 - worldRank() != worldRank()) {
+                EXPECT_NE(restored.u().ownedGlobalRows(), history.u().ownedGlobalRows());
+            }
+            EXPECT_EQ(packetSlotMismatches(target, restored), 0);
+            EXPECT_EQ(target.write(restored), words);
+        }
     }
 }
 

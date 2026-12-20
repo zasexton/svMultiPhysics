@@ -29,9 +29,7 @@ namespace svmp::FE::systems
 {
 std::uint64_t planarMaterialWordDigest(std::span<const std::uint64_t> words)
 {
-    WordDigest digest(kBytesStandardAvalanche);
-    for (const auto word : words) digest.append(word);
-    return digest.value();
+    return wordStreamDigest(kBytesStandardAvalanche, words);
 }
 
 namespace

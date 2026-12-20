@@ -25,20 +25,14 @@ using namespace svmp::FE;
 // Each literal below was computed by the helper the configuration replaces, on the same input, before the switch.
 const std::vector<std::uint64_t> kWords{0u, 1u, 0xffffffffffffffffull, 0x0123456789abcdefull, 42u};
 
-std::uint64_t digestOf(const WordDigestConfig& config, const std::vector<std::uint64_t>& words)
-{
-    WordDigest digest(config);
-    for (const auto word : words) digest.append(word);
-    return digest.value();
-}
-
 TEST(WordDigest, EachConfigurationKeepsTheValueOfTheHelperItReplaces)
 {
-    // Bytes from the standard basis with the avalanche finaliser: the planar material digest (persisted).
-    EXPECT_EQ(digestOf(kBytesStandardAvalanche, kWords), 0xae722130a946347cull);
+    // Bytes from the standard basis with the avalanche finaliser: the planar material digest and the time-history
+    // packet digest (persisted).
+    EXPECT_EQ(wordStreamDigest(kBytesStandardAvalanche, kWords), 0xae722130a946347cull);
     // Whole words from the short basis: the cut-context key mix and the constraint-semantics key.
-    EXPECT_EQ(digestOf(kWordsShortBasis, kWords), 0x8850415841d185ccull);
-    EXPECT_EQ(digestOf(kWordsShortBasisCanonicalZero, kWords), 0x8850415841d185ccull);
+    EXPECT_EQ(wordStreamDigest(kWordsShortBasis, kWords), 0x8850415841d185ccull);
+    EXPECT_EQ(wordStreamDigest(kWordsShortBasisCanonicalZero, kWords), 0x8850415841d185ccull);
 
     // Bytes from the short basis: the algebraic state revision (size, then the raw bits of each value).
     const std::array<Real, 5> values{1.5, -0.0, 0.0, -2.25, std::numeric_limits<Real>::infinity()};
@@ -72,6 +66,20 @@ TEST(WordDigest, CanonicalZeroWritesBothSignedZerosAsPlusZero)
     minus.append(Real{-0.0});
     EXPECT_NE(plus.value(), minus.value());
     EXPECT_EQ(minus.value(), WordDigest::mix(kShortOffsetBasis, std::bit_cast<std::uint64_t>(-0.0), WordMix::Word));
+}
+
+TEST(WordDigest, WordStreamDigestIsTheValueAfterEachWordInOrder)
+{
+    for (const auto* config : {&kWordsShortBasis, &kBytesShortBasis, &kBytesStandardAvalanche}) {
+        WordDigest digest(*config);
+        EXPECT_EQ(wordStreamDigest(*config, {}), digest.value());
+        for (const auto word : kWords) digest.append(word);
+        EXPECT_EQ(wordStreamDigest(*config, kWords), digest.value());
+    }
+    // The order of the words is part of the digest.
+    const std::vector<std::uint64_t> reversed(kWords.rbegin(), kWords.rend());
+    EXPECT_NE(wordStreamDigest(kBytesStandardAvalanche, reversed), wordStreamDigest(kBytesStandardAvalanche, kWords));
+    static_assert(wordStreamDigest(kWordsShortBasis, {}) == kShortOffsetBasis);
 }
 
 TEST(WordDigest, NonzeroValueWritesZeroAsOne)

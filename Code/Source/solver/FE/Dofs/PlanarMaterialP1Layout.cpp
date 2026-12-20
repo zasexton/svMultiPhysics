@@ -300,10 +300,7 @@ PlanarMaterialP1Layout buildPlanarMaterialP1Layout(const interfaces::PlanarMater
     try {
         if (comm.isParallel()) {
             global = unpackOwned(gathered, comm.size());
-            WordDigest digest(kBytesStandardAvalanche);
-            for (const auto word : gathered)
-                digest.append(word);
-            layout.receiving_chart_digest_ = digest.value();
+            layout.receiving_chart_digest_ = wordStreamDigest(kBytesStandardAvalanche, gathered);
         }
         const auto& regions = comm.isParallel() ? global : visible;
         layout.edge_traces_.interface_marker = cut.domain.marker();

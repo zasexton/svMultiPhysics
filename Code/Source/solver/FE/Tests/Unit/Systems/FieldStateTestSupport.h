@@ -10,13 +10,13 @@
 
 /**
  * @file FieldStateTestSupport.h
- * @brief Meshes, systems and an independent DOF identity for the field-state record tests.
+ * @brief Meshes, systems and an independent DOF identity for the field-state record and time-history packet tests.
  *
  * The expected value of a DOF is computed from its physical node (the image of
  * its basis node under the cell's geometry), its component and, for DOFs that
  * belong to one cell, that cell's centroid. This identity does not use the
  * keys of FieldStateRecords, so a wrong key, slot or mode map shows as a wrong
- * value.
+ * value. The packet tests key the rows by the same identity.
  */
 
 #include "Assembly/Assembler.h"
@@ -28,17 +28,26 @@
 #include "Spaces/SpaceFactory.h"
 #include "Systems/FESystem.h"
 #include "Systems/FieldRegistry.h"
+#include "Systems/StageEndpointMap.h"
+#include "Systems/SystemCollectives.h"
+#include "TimeStepping/TimeHistory.h"
+#include "TimeStepping/TimeHistoryCheckpoint.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <set>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace svmp::FE::field_state_test {
@@ -611,6 +620,229 @@ struct DofIdentity {
         }
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Time-history packets (TimeHistoryCheckpoint.h): every row of a built system
+// keyed by its independent identity.
+// ---------------------------------------------------------------------------
+
+/// One row of a built system and its independent identity (dofIdentities).
+struct RowIdentity {
+    FieldId field{INVALID_FIELD_ID};
+    DofIdentity identity{};
+};
+
+/// The identity of every row of @p b, the same on every rank: each rank identifies the rows it owns (the DOF
+/// partition), and the identities are gathered on @p comm. H(curl) and H(div) fields are not identified this way.
+[[nodiscard]] inline std::map<GlobalIndex, RowIdentity> gatheredRowIdentities(const BuiltSystem& b,
+                                                                              const systems::CollectiveCommunicator& comm)
+{
+    const auto owned = b.sys->dofHandler().getPartition().locallyOwned().toVector();
+    const std::set<GlobalIndex> mine(owned.begin(), owned.end());
+    constexpr std::size_t record = 11;
+    std::vector<std::uint64_t> local;
+    for (const auto& [name, field] : b.ids) {
+        const auto offset = b.sys->fieldDofOffset(field);
+        for (const auto& [dof, id] : dofIdentities(b, field)) {
+            if (!mine.contains(offset + dof)) continue;
+            local.push_back(static_cast<std::uint64_t>(offset + dof));
+            local.push_back(static_cast<std::uint64_t>(field));
+            local.push_back(static_cast<std::uint64_t>(id.component));
+            for (const auto x : id.node) local.push_back(static_cast<std::uint64_t>(x));
+            for (const auto x : id.cell) local.push_back(static_cast<std::uint64_t>(x));
+            local.push_back(id.cell_private ? 1u : 0u);
+            local.push_back(id.global ? 1u : 0u);
+        }
+    }
+    const auto all = systems::collectiveGatherWords(local, comm, "packet test row identities");
+    std::map<GlobalIndex, RowIdentity> rows;
+    for (std::size_t i = 0; i + record <= all.size(); i += record) {
+        RowIdentity row;
+        row.field = static_cast<FieldId>(all[i + 1]);
+        row.identity.component = static_cast<int>(all[i + 2]);
+        for (std::size_t k = 0; k < 3; ++k) {
+            row.identity.node[k] = static_cast<long long>(all[i + 3 + k]);
+            row.identity.cell[k] = static_cast<long long>(all[i + 6 + k]);
+        }
+        row.identity.cell_private = all[i + 9] != 0;
+        row.identity.global = all[i + 10] != 0;
+        rows.emplace(static_cast<GlobalIndex>(all[i]), row);
+    }
+    return rows;
+}
+
+/// The value of every row at @p level by its identity (identityValue under its field's name), the same on every rank;
+/// NaN at a row that @p rows does not identify.
+[[nodiscard]] inline std::vector<double> identityValues(const BuiltSystem& b, const std::map<GlobalIndex, RowIdentity>& rows,
+                                                        int level)
+{
+    std::map<FieldId, std::string> names;
+    for (const auto& [name, field] : b.ids) names.emplace(field, name);
+    std::vector<double> out(static_cast<std::size_t>(b.sys->dofHandler().getNumDofs()),
+                            std::numeric_limits<double>::quiet_NaN());
+    for (const auto& [row, id] : rows) {
+        out.at(static_cast<std::size_t>(row)) = identityValue(names.at(id.field), id.identity, level);
+    }
+    return out;
+}
+
+/// The rows as the providers of a systems::PersistentRowIdentity return them: the rows of the @p restricted fields
+/// grouped by physical node (a group holds the fields' components in the list's order), and every other row under
+/// (field id, component, node, cell, cell-private, global). Both in key order, the same on every rank.
+[[nodiscard]] inline std::pair<systems::PersistentRowKeys, systems::PersistentRowKeys>
+packetRowKeys(const std::map<GlobalIndex, RowIdentity>& rows, const std::vector<FieldId>& restricted)
+{
+    const auto words = [](const std::array<long long, 3>& x) {
+        return std::vector<std::uint64_t>{static_cast<std::uint64_t>(x[0]), static_cast<std::uint64_t>(x[1]),
+                                          static_cast<std::uint64_t>(x[2])};
+    };
+    std::map<std::array<long long, 3>, std::map<std::pair<std::size_t, int>, GlobalIndex>> groups;
+    std::map<std::vector<std::uint64_t>, GlobalIndex> others;
+    for (const auto& [row, id] : rows) {
+        const auto place = std::find(restricted.begin(), restricted.end(), id.field);
+        if (place != restricted.end()) {
+            groups[id.identity.node][{static_cast<std::size_t>(place - restricted.begin()), id.identity.component}] = row;
+            continue;
+        }
+        auto key = std::vector<std::uint64_t>{static_cast<std::uint64_t>(id.field),
+                                              static_cast<std::uint64_t>(id.identity.component)};
+        for (const auto& part : {words(id.identity.node), words(id.identity.cell)}) key.insert(key.end(), part.begin(), part.end());
+        key.push_back(id.identity.cell_private ? 1u : 0u);
+        key.push_back(id.identity.global ? 1u : 0u);
+        others.emplace(std::move(key), row);
+    }
+    std::pair<systems::PersistentRowKeys, systems::PersistentRowKeys> keys;
+    for (const auto& [node, members] : groups) {
+        std::vector<GlobalIndex> group;
+        for (const auto& member : members) group.push_back(member.second);
+        keys.first.emplace_back(words(node), std::move(group));
+    }
+    for (const auto& [key, row] : others) keys.second.emplace_back(key, std::vector<GlobalIndex>{row});
+    return keys;
+}
+
+/// The fields of the packet tests: a nodal vector "a" and a nodal scalar "b" (the restricted fields), a cell-private
+/// vector "c" and a global scalar "g".
+[[nodiscard]] inline std::vector<FieldDef> packetFieldDefs(int dim)
+{
+    return {{"a", spaces::SpaceType::H1, 1, dim},
+            {"b", spaces::SpaceType::H1, 1, 1},
+            {"c", spaces::SpaceType::L2, 1, 2},
+            {"g", spaces::SpaceType::H1, 1, 1, true}};
+}
+
+/// The texts of the packet tests: each is its member's name, so a refusal names the check that made it.
+inline constexpr timestepping::TimeHistoryPacketTexts kPacketTexts{
+    .rows_label = "rows_label",
+    .rows_fields = "rows_fields",
+    .rows_space = "rows_space",
+    .rows_repeated = "rows_repeated",
+    .rows_missing = "rows_missing",
+    .clock = "clock",
+    .write_label = "write_label",
+    .write_slots = "write_slots",
+    .write_slot_size = "write_slot_size",
+    .write_size = "write_size",
+    .write_agreement_label = "write_agreement_label",
+    .write_disagreement = "write_disagreement",
+    .read_agreement_label = "read_agreement_label",
+    .read_disagreement = "read_disagreement",
+    .read_check_label = "read_check_label",
+    .read_check = "read_check",
+    .read_validate_label = "read_validate_label",
+    .read_identity = "read_identity",
+    .read_clock_header = "read_clock_header",
+    .read_count = "read_count",
+    .read_allocate_label = "read_allocate_label",
+    .receiving_label = "receiving_label",
+    .receiving_rows = "receiving_rows",
+    .receiving_layouts = "receiving_layouts",
+    .receiving_view = "receiving_view",
+    .receiving_communication_label = "receiving_communication_label",
+    .receiving_communication = "receiving_communication",
+    .receiving_owners = "receiving_owners",
+    .receiving_ownership_label = "receiving_ownership_label",
+    .receiving_coverage_label = "receiving_coverage_label",
+    .receiving_multiple_owners = "receiving_multiple_owners"};
+
+/// A built system of packetFieldDefs with the row identity of its packet: "a" (restricted, with a rate) and "b"
+/// (restricted, declared an algebraic endpoint field), one support word, and the keys of packetRowKeys. A test may
+/// replace any member of the identity.
+struct PacketTestSystem {
+    BuiltSystem built;
+    std::map<GlobalIndex, RowIdentity> rows{};
+    systems::PersistentRowIdentity identity{};
+
+    [[nodiscard]] std::vector<std::uint64_t> write(const timestepping::TimeHistory& history) const
+    {
+        return timestepping::writeTimeHistoryPacket(*built.sys, history, identity, kPacketTexts);
+    }
+    [[nodiscard]] timestepping::TimeHistory read(const backends::BackendFactory& factory,
+                                                 std::span<const std::uint64_t> words) const
+    {
+        return timestepping::readTimeHistoryPacket(*built.sys, factory, identity, words, kPacketTexts);
+    }
+    [[nodiscard]] systems::CollectiveCommunicator comm() const { return systems::activeCollectiveCommunicator(*built.sys); }
+};
+
+[[nodiscard]] inline PacketTestSystem packetTestSystem(const MeshData& m, bool reverse, bool spatial_ordering,
+                                                       int rank = 0, int world = 1
+#if FE_HAS_MPI
+                                                       ,
+                                                       MPI_Comm comm = MPI_COMM_SELF
+#endif
+)
+{
+    PacketTestSystem p{.built = buildSystem(m, packetFieldDefs(m.dim), reverse, spatial_ordering, rank, world
+#if FE_HAS_MPI
+                                            ,
+                                            comm
+#endif
+                                            )};
+    const auto a = p.built.ids.at("a");
+    const auto b = p.built.ids.at("b");
+    p.built.sys->attachment<systems::EndpointAlgebraicFields>().algebraic_fields.insert(b);
+    p.rows = gatheredRowIdentities(p.built, p.comm());
+    auto keys = packetRowKeys(p.rows, {a, b});
+    p.identity.restricted_fields = {{a, false}, {b, true}};
+    p.identity.support = [] { return std::vector<std::uint64_t>{0x5u}; };
+    p.identity.restricted_rows = [grouped = std::move(keys.first)] { return grouped; };
+    p.identity.other_rows = [others = std::move(keys.second)] { return others; };
+    return p;
+}
+
+/// The step intervals of the packet tests' clock, most recent first.
+inline constexpr std::array<double, 3> kPacketIntervals{0.0625, 0.125, 0.25};
+
+/// Seed every slot of @p history with identityValues at the slot's place in TimeHistory::forEachSlot order, and a
+/// clock: step 7, time 0.625, dt 0.125, the intervals of kPacketIntervals.
+inline void seedPacketHistory(const PacketTestSystem& p, timestepping::TimeHistory& history)
+{
+    int level = 0;
+    history.forEachSlot([&](timestepping::TimeHistorySlot, backends::GenericVector& vector) {
+        systems::assignFeOrderedVectorCollectively(vector, identityValues(p.built, p.rows, level++), p.comm());
+    });
+    history.setStepIndex(7);
+    history.setTime(0.625);
+    history.setDt(0.125);
+    history.setPrevDt(kPacketIntervals[0]);
+    history.setDtHistory(std::span<const double>(kPacketIntervals).first(static_cast<std::size_t>(history.historyDepth())));
+}
+
+/// The number of slots of @p history whose values differ in any bit from identityValues of @p p (every rank).
+[[nodiscard]] inline int packetSlotMismatches(const PacketTestSystem& p, timestepping::TimeHistory& history)
+{
+    int level = 0, mismatches = 0;
+    history.forEachSlot([&](timestepping::TimeHistorySlot, backends::GenericVector& vector) {
+        const auto actual = systems::captureFeOrderedVectorCollectively(vector, p.comm());
+        const auto expected = identityValues(p.built, p.rows, level++);
+        bool same = actual.size() == expected.size();
+        for (std::size_t i = 0; same && i < actual.size(); ++i)
+            same = std::bit_cast<std::uint64_t>(actual[i]) == std::bit_cast<std::uint64_t>(expected[i]);
+        mismatches += same ? 0 : 1;
+    });
+    return mismatches;
 }
 
 } // namespace svmp::FE::field_state_test

@@ -278,6 +278,15 @@ private:
     std::uint64_t state_;
 };
 
+/// The value() of a digest of @p config after each of @p words in order (a word stream's checksum).
+[[nodiscard]] constexpr std::uint64_t wordStreamDigest(const WordDigestConfig& config,
+                                                       std::span<const std::uint64_t> words) noexcept
+{
+    WordDigest digest(config);
+    for (const auto word : words) digest.append(word);
+    return digest.value();
+}
+
 /// The digest of (key, revision) pairs in record order (kBytesShortBasis): 0 for no pair, else nonzeroValue().
 [[nodiscard]] inline std::uint64_t
 revisionSetDigest(std::span<const std::pair<std::uint64_t, std::uint64_t>> pairs) noexcept

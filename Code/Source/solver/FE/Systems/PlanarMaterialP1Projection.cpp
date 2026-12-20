@@ -8,8 +8,10 @@
 #include "Backends/Interfaces/BackendFactory.h"
 #include "Core/WordDigest.h"
 #include "Systems/FESystem.h"
+#include "Systems/PlanarMaterialTransport.h"
 #include "Systems/StageEndpointMap.h"
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+#include "Assembly/MeshAccess.h"
 #include "Mesh/Core/InterfaceMesh.h"
 #endif
 
@@ -717,6 +719,60 @@ PlanarMaterialBackgroundRows planarMaterialBackgroundRowKeys(const FESystem& sys
             throw std::invalid_argument(std::string(texts.background_incidence));
     });
     return rows;
+}
+
+PersistentRowIdentity planarMaterialHistoryRowIdentity(const FESystem& system, const PlanarMaterialRegion& region,
+                                                       const Layout& layout, const interfaces::PlanarMaterialCut& cut)
+{
+    PersistentRowIdentity identity;
+    for (const auto& field : region.fields)
+        identity.restricted_fields.emplace_back(field.field, field.field != region.transport_field);
+    identity.support = [&system, &region, &layout, &cut]() -> std::vector<std::uint64_t> {
+        const auto comm = activeCollectiveCommunicator(system);
+#if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
+        const assembly::MeshAccess* mesh{};
+        runCollectivePreparation(comm, region.texts.slots.support_label, [&] {
+            mesh = dynamic_cast<const assembly::MeshAccess*>(&system.meshAccess());
+            const auto* context = system.cutIntegrationContext();
+            if (!mesh || !system.isSetup() || !layout.matchesCut(cut) || !context ||
+                std::none_of(context->levelSetGeometrySnapshots().begin(), context->levelSetGeometrySnapshots().end(),
+                             [&](const auto& snapshot) {
+                                 return snapshot && cut.matchesTrajectoryDomain(snapshot->interfaceDomain());
+                             }))
+                throw std::invalid_argument("material restart requires the system's accepted native cut and layout");
+        });
+        // The checkpoint words already bind the whole fixed mesh (inactive parents
+        // included), the domain, the revisions and the owners' trajectories.
+        return std::vector<std::uint64_t>{packPlanarMaterialCheckpoint(cut, *mesh, comm).back()};
+#else
+        (void)comm;
+        (void)layout;
+        (void)cut;
+        throw std::invalid_argument(std::string(region.texts.slots.support_mesh));
+#endif
+    };
+    identity.restricted_rows = [&system, &region, &layout, &cut] {
+        const auto rows =
+            planarMaterialRestrictedRows(system, region, layout, cut, activeCollectiveCommunicator(system), true);
+        // Material rows are ordered by (vertex, anchor parent, anchor region).
+        PersistentRowKeys keyed;
+        keyed.reserve(rows.size());
+        for (std::size_t row = 0; row < rows.size(); ++row) {
+            const auto& key = layout.key(static_cast<GlobalIndex>(row));
+            keyed.emplace_back(std::vector<std::uint64_t>{static_cast<std::uint64_t>(key.vertex_global_id),
+                                                          static_cast<std::uint64_t>(key.anchor_parent_global_id),
+                                                          static_cast<std::uint64_t>(key.anchor_region_index)},
+                               rows[row]);
+        }
+        return keyed;
+    };
+    identity.other_rows = [&system, &region] {
+        PersistentRowKeys keyed;
+        for (const auto& [key, row] : planarMaterialBackgroundRowKeys(system, region, activeCollectiveCommunicator(system)))
+            keyed.emplace_back(std::vector<std::uint64_t>(key.begin(), key.end()), std::vector<GlobalIndex>{row});
+        return keyed;
+    };
+    return identity;
 }
 
 struct PlanarMaterialSlotSnapshot::Data {

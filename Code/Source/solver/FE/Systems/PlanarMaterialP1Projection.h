@@ -6,6 +6,7 @@
 
 #include "Dofs/PlanarMaterialP1Layout.h"
 #include "Interfaces/PlanarMaterialCut.h"
+#include "Systems/FieldStateRecords.h"
 #include "Systems/PlanarMaterialP1Field.h"
 
 #include <array>
@@ -88,6 +89,32 @@ using PlanarMaterialBackgroundRows = std::map<PlanarMaterialBackgroundKey, Globa
 [[nodiscard]] PlanarMaterialBackgroundRows planarMaterialBackgroundRowKeys(const FESystem& system,
                                                                            const PlanarMaterialRegion& region,
                                                                            const CollectiveCommunicator& comm);
+
+/**
+ * The persistent identity of the rows of a history of the region's system on
+ * the material support @p layout of @p cut, as a time-history packet takes it
+ * (timestepping::writeTimeHistoryPacket, readTimeHistoryPacket):
+ *  - restricted_fields: the region's fields in its order, each with whether it
+ *    is an algebraic endpoint field: every field but the transport field;
+ *  - support: one word, the digest of the cut's checkpoint words
+ *    (packPlanarMaterialCheckpoint), after a check that the system is set up on
+ *    a mesh access, @p layout is the cut's and the system's cut context holds
+ *    the cut's trajectory domain (every rank throws when it fails on a rank,
+ *    label texts.slots.support_label);
+ *  - restricted_rows: each material row of @p layout under its key (vertex
+ *    global id, anchor parent global id, anchor region index) with its FE rows
+ *    on the material maps (planarMaterialRestrictedRows): each field's
+ *    components in the region's order;
+ *  - other_rows: every other row under its planarMaterialBackgroundRowKeys key,
+ *    whose first word is the row's field id (the maximum word for a solver row).
+ * The providers are collective and refer to the arguments, which must outlive
+ * them. Like the rest of the planar family they require the fixed Triangle3
+ * background with componentwise P1 fields and two-vertex interface edges.
+ */
+[[nodiscard]] PersistentRowIdentity planarMaterialHistoryRowIdentity(const FESystem& system,
+                                                                     const PlanarMaterialRegion& region,
+                                                                     const dofs::PlanarMaterialP1Layout& layout,
+                                                                     const interfaces::PlanarMaterialCut& cut);
 
 /// Which slot of a history holds the endpoint that a slot snapshot carries.
 enum class PlanarMaterialSourceSlot : std::uint8_t {

@@ -16,10 +16,17 @@
  * at an interior step; a fresh system and history read it and run on to the
  * same end time. Everything after the restart point must agree bit for bit:
  * states, rates, times, step sizes, orders, Newton counts and every attempt.
+ *
+ * Time-history packets (writeTimeHistoryPacket, readTimeHistoryPacket): every
+ * slot of a history written as one word stream, its rows keyed by the
+ * independent DOF identity of FieldStateTestSupport.h, and read on a system
+ * whose fields and rows are numbered otherwise (the 2- and 4-rank round trip is
+ * FieldStateRecordsMPI.TimeHistoryPacketRestoresOnAnotherOwnership).
  */
 
 #include <gtest/gtest.h>
 
+#include "Core/WordDigest.h"
 #include "Forms/FormExpr.h"
 #include "Forms/Vocabulary.h"
 #include "Spaces/SpaceFactory.h"
@@ -37,16 +44,20 @@
 #include "TimeStepping/TimeLoop.h"
 #include "TimeStepping/VSVO_BDF_Controller.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -723,6 +734,181 @@ TEST(TimeHistoryCheckpoint, IntegratorWordsMatchThroughTheSignatureSwitch)
         EXPECT_FALSE(ts::integratorWordsMatch(opts, word(scheme), opts.generalized_alpha_rho_inf));
         EXPECT_TRUE(replaced(opts, word(scheme), opts.generalized_alpha_rho_inf));
     }
+}
+
+// ---- Time-history packets ----
+
+/// The text of the exception @p run throws, or "no refusal".
+std::string packetRefusal(const std::function<void()>& run)
+{
+    try {
+        run();
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "no refusal";
+}
+
+// G26: the packet carries every slot and the clock to a system whose field ids, field order and row numbers differ;
+// each value reaches the row of its key, and the receiving system writes the same words.
+TEST(TimeHistoryPacket, RestoresEverySlotByRowKeyOnAnotherNumbering)
+{
+    const auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory, nullptr);
+    for (const bool hex : {false, true}) {
+        const auto md = hex ? fst::hexMesh(2, 1, 1) : fst::triMesh(3);
+        const auto source = fst::packetTestSystem(md, false, false);
+        const auto target = fst::packetTestSystem(md, true, true);
+        ASSERT_NE(source.identity.restricted_fields.front().first, target.identity.restricted_fields.front().first);
+        const auto n = source.built.sys->dofHandler().getNumDofs();
+        for (const bool rates : {true, false}) {
+            SCOPED_TRACE(std::string(hex ? "Hex8" : "Tri3") + (rates ? ", with rates" : ", without rates"));
+            auto history = ts::TimeHistory::allocate(*factory, n, rates ? 3 : 1, rates);
+            fst::seedPacketHistory(source, history);
+            const auto words = source.write(history);
+            ASSERT_GT(words.size(), 3u);
+            EXPECT_EQ(words[0], 0x5356504d48495331ull); // the version word
+            EXPECT_EQ(words[1], 0x5u);                   // the support's identity word
+            EXPECT_EQ(words[2], static_cast<std::uint64_t>(n));
+            EXPECT_EQ(words.back(), svmp::FE::wordStreamDigest(svmp::FE::kBytesStandardAvalanche,
+                                                               std::span(words).first(words.size() - 1)));
+            auto restored = target.read(*factory, words);
+            EXPECT_EQ(restored.stepIndex(), 7);
+            EXPECT_EQ(restored.time(), 0.625);
+            EXPECT_EQ(restored.dt(), 0.125);
+            EXPECT_EQ(restored.dtPrev(), 0.0625);
+            EXPECT_EQ(std::vector<double>(restored.dtHistory().begin(), restored.dtHistory().end()),
+                      std::vector<double>(history.dtHistory().begin(), history.dtHistory().end()));
+            EXPECT_EQ(restored.historyDepth(), rates ? 3 : 1);
+            EXPECT_EQ(restored.hasUDotState(), rates);
+            EXPECT_EQ(restored.hasUDDotState(), rates);
+            EXPECT_EQ(fst::packetSlotMismatches(target, restored), 0);
+            // The words name no field id and no row number.
+            EXPECT_EQ(target.write(restored), words);
+        }
+    }
+}
+
+// The providers are collective: each runs once per packet, in the order support, restricted rows, other rows, before
+// the packet forms its rows, and a provider's refusal reaches the caller.
+TEST(TimeHistoryPacket, CallsItsProvidersOnceEachInOrder)
+{
+    const auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory, nullptr);
+    auto p = fst::packetTestSystem(fst::triMesh(2), false, false);
+    std::vector<std::string> calls;
+    const auto recorded = [&calls](std::string name, auto provider) {
+        return [&calls, name, provider] {
+            calls.push_back(name);
+            return provider();
+        };
+    };
+    p.identity.support = recorded("support", p.identity.support);
+    p.identity.restricted_rows = recorded("restricted", p.identity.restricted_rows);
+    p.identity.other_rows = recorded("other", p.identity.other_rows);
+    auto history = ts::TimeHistory::allocate(*factory, p.built.sys->dofHandler().getNumDofs(), 1);
+    fst::seedPacketHistory(p, history);
+    const std::vector<std::string> order{"support", "restricted", "other"};
+    const auto words = p.write(history);
+    EXPECT_EQ(calls, order);
+    calls.clear();
+    (void)p.read(*factory, words);
+    EXPECT_EQ(calls, order);
+
+    calls.clear();
+    p.identity.restricted_rows = [&calls]() -> systems::PersistentRowKeys {
+        calls.push_back("refused");
+        throw std::invalid_argument("provider refusal");
+    };
+    EXPECT_EQ(packetRefusal([&] { (void)p.write(history); }), "provider refusal");
+    EXPECT_EQ(calls, (std::vector<std::string>{"support", "refused"}));
+}
+
+// Every refusal names its check with the owner's text.
+TEST(TimeHistoryPacket, RefusesDamageAnotherIdentityIncompleteRowsAndInvalidClocks)
+{
+    const auto factory = ts_test::createTestFactory();
+    ASSERT_NE(factory, nullptr);
+    const auto md = fst::triMesh(2);
+    const auto p = fst::packetTestSystem(md, false, false);
+    const auto n = p.built.sys->dofHandler().getNumDofs();
+    auto history = ts::TimeHistory::allocate(*factory, n, 3, true);
+    fst::seedPacketHistory(p, history);
+    const auto words = p.write(history);
+    const auto read = [&](const fst::PacketTestSystem& receiver, const std::vector<std::uint64_t>& received) {
+        return packetRefusal([&] { (void)receiver.read(*factory, received); });
+    };
+    const auto write = [&](const fst::PacketTestSystem& writer, const ts::TimeHistory& h) {
+        return packetRefusal([&] { (void)writer.write(h); });
+    };
+    const auto resealed = [](std::vector<std::uint64_t> w) {
+        w.back() = svmp::FE::wordStreamDigest(svmp::FE::kBytesStandardAvalanche, std::span(w).first(w.size() - 1));
+        return w;
+    };
+    // The clock header follows the identity words: depth, rates, step, time, dt, previous step, then the intervals.
+    const auto header = words.size() - 1 - 6 * static_cast<std::size_t>(n) - 3 - 6;
+    ASSERT_EQ(words[header], 3u);
+
+    auto bad = words;
+    bad[bad.size() - 2] ^= 1;
+    EXPECT_EQ(read(p, bad), "read_check");
+    bad = words;
+    bad[0] ^= 1;
+    EXPECT_EQ(read(p, resealed(bad)), "read_check");
+    bad = words;
+    bad[1] ^= 1;
+    EXPECT_EQ(read(p, resealed(bad)), "read_identity");
+    bad = words;
+    bad[header] = 0;
+    EXPECT_EQ(read(p, resealed(bad)), "read_clock_header");
+    bad = words;
+    bad.erase(bad.end() - 2);
+    EXPECT_EQ(read(p, resealed(bad)), "read_count");
+    bad = words;
+    bad[header + 5] = std::bit_cast<std::uint64_t>(0.5); // a previous step that is not the last interval
+    EXPECT_EQ(read(p, resealed(bad)), "clock");
+
+    auto other_support = fst::packetTestSystem(md, true, true);
+    other_support.identity.support = [] { return std::vector<std::uint64_t>{6u}; };
+    EXPECT_EQ(read(other_support, words), "read_identity");
+    auto other_mesh = fst::packetTestSystem(fst::triMesh(3), false, false);
+    EXPECT_EQ(read(other_mesh, words), "read_identity");
+    // The schema marks each restricted field's place in the list: the same fields in the other order are another schema.
+    auto swapped = fst::packetTestSystem(md, false, false);
+    std::swap(swapped.identity.restricted_fields[0], swapped.identity.restricted_fields[1]);
+    EXPECT_EQ(read(swapped, words), "read_identity");
+
+    // The rows: every row identified exactly once, the restricted fields' declarations as stated.
+    auto missing = fst::packetTestSystem(md, false, false);
+    missing.identity.other_rows = [rows = missing.identity.other_rows()] {
+        auto fewer = rows;
+        fewer.pop_back();
+        return fewer;
+    };
+    EXPECT_EQ(write(missing, history), "rows_missing");
+    EXPECT_EQ(read(missing, words), "rows_missing");
+    auto repeated = fst::packetTestSystem(md, false, false);
+    repeated.identity.other_rows = [rows = repeated.identity.other_rows()] {
+        auto more = rows;
+        more.emplace_back(std::vector<std::uint64_t>{std::numeric_limits<std::uint64_t>::max(), 99u},
+                          rows.front().second);
+        return more;
+    };
+    EXPECT_EQ(write(repeated, history), "rows_repeated");
+    auto declared = fst::packetTestSystem(md, false, false);
+    declared.identity.restricted_fields[0].second = true;
+    EXPECT_EQ(write(declared, history), "rows_fields");
+    auto undeclared = fst::packetTestSystem(md, false, false);
+    undeclared.built.sys->attachment<systems::EndpointAlgebraicFields>().algebraic_fields.clear();
+    EXPECT_EQ(write(undeclared, history), "rows_fields");
+
+    // The slots and the clock.
+    auto short_history = ts::TimeHistory::allocate(*factory, n - 1, 1);
+    EXPECT_EQ(write(p, short_history), "write_slot_size");
+    auto negative_interval = ts::TimeHistory::allocate(*factory, n, 3, true);
+    fst::seedPacketHistory(p, negative_interval);
+    negative_interval.setDtHistory(std::vector<double>{0.0625, -0.125, 0.25});
+    EXPECT_EQ(write(p, negative_interval), "clock");
 }
 
 } // namespace

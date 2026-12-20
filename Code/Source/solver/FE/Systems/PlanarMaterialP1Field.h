@@ -48,10 +48,10 @@ buildPlanarMaterialP1Field(std::shared_ptr<const dofs::PlanarMaterialP1Layout> l
                            LocalIndex components, const CollectiveCommunicator& comm = {});
 
 /// The owner's texts of the slot snapshot of a region's history and of the row
-/// identities it uses (PlanarMaterialP1Projection.h), supplied as data. A
-/// "_label" member names a collective phase or rank agreement; slot_index is
-/// the std::out_of_range of the snapshot's accessors; every other member is
-/// the text of a std::invalid_argument.
+/// identities it and a history packet use (PlanarMaterialP1Projection.h),
+/// supplied as data. A "_label" member names a collective phase or rank
+/// agreement; slot_index is the std::out_of_range of the snapshot's accessors;
+/// every other member is the text of a std::invalid_argument.
 struct PlanarMaterialSlotTexts {
     // planarMaterialRestrictedRows
     std::string_view rows_label;       ///< identify each material row's FE rows
@@ -73,6 +73,9 @@ struct PlanarMaterialSlotTexts {
     std::string_view background_record;      ///< a gathered record is incomplete
     std::string_view background_slot;        ///< two rows have the same identity
     std::string_view background_incidence;   ///< a row has no owned incidence
+    // planarMaterialHistoryRowIdentity
+    std::string_view support_label; ///< check the system, cut and layout of the support's identity
+    std::string_view support_mesh;  ///< the build has no mesh support
     // capturePlanarMaterialSlots and the snapshot
     std::string_view capture_size_label;   ///< check the slot vectors
     std::string_view capture_size;         ///< too few previous slots, or a slot of the wrong size

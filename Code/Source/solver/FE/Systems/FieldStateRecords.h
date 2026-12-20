@@ -38,12 +38,18 @@
  * of its body). A write goes to `<directory>.partial` and replaces
  * `<directory>` by renames only when complete, so a failed write leaves the
  * previous checkpoint of that directory intact.
+ *
+ * PersistentRowIdentity states the persistent identity of every row for a
+ * support whose rows are not mesh entities: the owner of the support keys the
+ * rows itself, and a time-history packet (TimeHistoryCheckpoint.h) restores
+ * values by those keys.
  */
 
 #include "Core/Types.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -177,6 +183,33 @@ void readFieldStateRecords(const FESystem& system,
 /// Hex-float text of a double (exact round trip), and its inverse.
 [[nodiscard]] std::string fieldStateDoubleText(double value);
 [[nodiscard]] double fieldStateDoubleFromText(std::string_view text);
+
+/// Persistent keys of 64-bit words, each with the rows of an FESystem that it identifies.
+using PersistentRowKeys = std::vector<std::pair<std::vector<std::uint64_t>, std::vector<GlobalIndex>>>;
+
+/**
+ * @brief The persistent identity of every row of an FESystem, stated by the owner of the rows' support, so that
+ * values can be restored on another field numbering, row numbering or number of ranks
+ * (timestepping::writeTimeHistoryPacket, readTimeHistoryPacket).
+ *
+ * The providers are collective: each use calls support, restricted_rows and other_rows once each, in this order, on
+ * every rank, and every rank must receive the same result. Together the keys identify every row exactly once. A
+ * packet holds the keys but not the number of rows under each key, so the providers fix that number: every key of
+ * one provider has the same number of words, every key of restricted_rows the same number of rows, and every key of
+ * other_rows one row.
+ */
+struct PersistentRowIdentity {
+    /// The restricted fields, each with whether EndpointAlgebraicFields (StageEndpointMap.h) must declare it
+    /// algebraic; the system must hold that declaration.
+    std::vector<std::pair<FieldId, bool>> restricted_fields{};
+    /// The identity words of the rows' support.
+    std::function<std::vector<std::uint64_t>()> support{};
+    /// Groups of rows of the restricted fields, each under its key, in the owner's order.
+    std::function<PersistentRowKeys()> restricted_rows{};
+    /// Every other row under a key whose first word is the FieldId of the row's field, or the maximum word for a row
+    /// of no field.
+    std::function<PersistentRowKeys()> other_rows{};
+};
 
 } // namespace systems
 } // namespace FE
