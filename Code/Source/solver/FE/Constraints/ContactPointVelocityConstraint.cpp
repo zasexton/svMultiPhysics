@@ -14,6 +14,7 @@
 #include "Dofs/EntityDofMap.h"
 #include "Elements/ReferenceElement.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 #include "Core/EnvironmentNames.h"
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
@@ -187,35 +188,31 @@ void appendLine(std::vector<GlobalIndex>& out, const LocalLine& line)
                                                  const std::vector<GlobalIndex>& local)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    const auto comm = system.dofHandler().mpiComm();
-    if (initialized != 0 && comm != MPI_COMM_NULL) {
-        int size = 1;
-        MPI_Comm_size(comm, &size);
-        if (size > 1) {
-            const auto max_count = static_cast<std::size_t>(std::numeric_limits<int>::max());
-            const int count = local.size() <= max_count ? static_cast<int>(local.size()) : -1;
-            std::vector<int> counts(static_cast<std::size_t>(size), 0);
-            MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
-            std::vector<int> displacements(static_cast<std::size_t>(size), 0);
-            std::size_t total = 0u;
-            for (int r = 0; r < size; ++r) {
-                const auto rank_count = counts[static_cast<std::size_t>(r)];
-                if (rank_count < 0 || static_cast<std::size_t>(rank_count) > max_count - total) {
-                    throw std::overflow_error("ContactPointVelocityConstraint: buffer too large");
-                }
-                displacements[static_cast<std::size_t>(r)] = static_cast<int>(total);
-                total += static_cast<std::size_t>(rank_count);
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (collective.isParallel()) {
+        const auto comm = collective.native();
+        const int size = collective.size();
+        const auto max_count = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        const int count = local.size() <= max_count ? static_cast<int>(local.size()) : -1;
+        std::vector<int> counts(static_cast<std::size_t>(size), 0);
+        MPI_Allgather(&count, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+        std::vector<int> displacements(static_cast<std::size_t>(size), 0);
+        std::size_t total = 0u;
+        for (int r = 0; r < size; ++r) {
+            const auto rank_count = counts[static_cast<std::size_t>(r)];
+            if (rank_count < 0 || static_cast<std::size_t>(rank_count) > max_count - total) {
+                throw std::overflow_error("ContactPointVelocityConstraint: buffer too large");
             }
-            if (total == 0u) {
-                return {};
-            }
-            std::vector<GlobalIndex> global(total);
-            MPI_Allgatherv(local.data(), count, MPI_INT64_T, global.data(), counts.data(),
-                           displacements.data(), MPI_INT64_T, comm);
-            return global;
+            displacements[static_cast<std::size_t>(r)] = static_cast<int>(total);
+            total += static_cast<std::size_t>(rank_count);
         }
+        if (total == 0u) {
+            return {};
+        }
+        std::vector<GlobalIndex> global(total);
+        MPI_Allgatherv(local.data(), count, MPI_INT64_T, global.data(), counts.data(),
+                       displacements.data(), MPI_INT64_T, comm);
+        return global;
     }
 #else
     (void)system;
@@ -225,19 +222,7 @@ void appendLine(std::vector<GlobalIndex>& out, const LocalLine& line)
 
 [[nodiscard]] bool anyRank(const systems::FESystem& system, bool local)
 {
-#if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    const auto comm = system.dofHandler().mpiComm();
-    if (initialized != 0 && comm != MPI_COMM_NULL) {
-        int value = local ? 1 : 0;
-        MPI_Allreduce(MPI_IN_PLACE, &value, 1, MPI_INT, MPI_MAX, comm);
-        return value != 0;
-    }
-#else
-    (void)system;
-#endif
-    return local;
+    return systems::collectiveAnyTrue(local, systems::activeCollectiveCommunicator(system.dofHandler()));
 }
 
 } // namespace

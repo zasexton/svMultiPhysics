@@ -10,6 +10,7 @@
 #include "Dofs/EntityDofMap.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -32,21 +33,11 @@ namespace constraints {
 
 namespace {
 
-[[nodiscard]] bool mpiInitialized() noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    return initialized != 0;
-#else
-    return false;
-#endif
-}
-
 [[nodiscard]] std::vector<int> allreduceMax(std::vector<int> values, const systems::FESystem& system)
 {
 #if FE_HAS_MPI
-    if (!mpiInitialized() || values.empty()) {
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (!comm.isParallel() || values.empty()) {
         return values;
     }
     std::vector<int> reduced(values.size(), 0);
@@ -55,7 +46,7 @@ namespace {
                   static_cast<int>(values.size()),
                   MPI_INT,
                   MPI_MAX,
-                  system.dofHandler().mpiComm());
+                  comm.native());
     return reduced;
 #else
     (void)system;

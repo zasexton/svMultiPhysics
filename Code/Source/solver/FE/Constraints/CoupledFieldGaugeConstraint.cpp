@@ -10,6 +10,7 @@
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
 #include "Systems/FieldRegistry.h"
+#include "Systems/SystemCollectives.h"
 
 #include <algorithm>
 #include <array>
@@ -28,34 +29,20 @@ namespace constraints {
 
 namespace {
 
-[[nodiscard]] bool mpiIsActive() noexcept
-{
-#if FE_HAS_MPI
-    int initialized = 0;
-    int finalized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Finalized(&finalized);
-    }
-    return initialized != 0 && finalized == 0;
-#else
-    return false;
-#endif
-}
-
 [[nodiscard]] GlobalIndex communicatorMinimum(
     GlobalIndex local_value,
     const systems::FESystem& system)
 {
 #if FE_HAS_MPI
-    if (mpiIsActive()) {
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (comm.isParallel()) {
         GlobalIndex global_value = local_value;
         MPI_Allreduce(&local_value,
                       &global_value,
                       1,
                       MPI_INT64_T,
                       MPI_MIN,
-                      system.dofHandler().mpiComm());
+                      comm.native());
         return global_value;
     }
 #else

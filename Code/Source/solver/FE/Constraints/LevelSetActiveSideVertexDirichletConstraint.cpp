@@ -15,6 +15,7 @@
 #include "Core/LogRecord.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 #include "Core/EnvironmentNames.h"
 
 #include <algorithm>
@@ -27,10 +28,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#if FE_HAS_MPI
-#  include <mpi.h>
-#endif
 
 #if defined(SVMP_FE_WITH_MESH) && SVMP_FE_WITH_MESH
 #  include "Mesh/Fields/MeshFields.h"
@@ -645,15 +642,9 @@ void LevelSetActiveSideVertexDirichletConstraint::apply(
                     ++mismatches;
                 }
             }
-            long long total = mismatches;
-#if FE_HAS_MPI
-            int mpi_initialized = 0;
-            MPI_Initialized(&mpi_initialized);
-            if (mpi_initialized != 0) {
-                MPI_Allreduce(&mismatches, &total, 1, MPI_LONG_LONG, MPI_SUM,
-                              system.dofHandler().mpiComm());
-            }
-#endif
+            const auto total = systems::collectiveSumSize(
+                static_cast<std::size_t>(mismatches),
+                systems::activeCollectiveCommunicator(system.dofHandler()));
             if (total != 0) {
                 std::ostringstream oss;
                 oss << "LevelSetActiveSideVertexDirichletConstraint: SVMP_ACTIVE_SIDE_SUPPORT_CHECK: "

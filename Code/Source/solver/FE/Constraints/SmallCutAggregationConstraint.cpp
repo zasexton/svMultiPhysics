@@ -34,6 +34,7 @@
 #include "Quadrature/QuadratureFactory.h"
 #include "Systems/FESystem.h"
 #include "Systems/SummationRounding.h"
+#include "Systems/SystemCollectives.h"
 #include "Core/EnvironmentNames.h"
 
 #include <algorithm>
@@ -514,15 +515,7 @@ void logGuardRootlessCandidate(const systems::FESystem& system,
                                std::size_t feature_cells,
                                const std::string& detail)
 {
-    int rank = 0;
-#if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        MPI_Comm_rank(system.dofHandler().mpiComm(), &rank);
-    }
-#endif
-    if (rank != 0) {
+    if (systems::activeCollectiveCommunicator(system.dofHandler()).rank() != 0) {
         return;
     }
     LogRecord line("SmallCutAggregationConstraint", "rootless aggregation candidate", LogLevel::WARNING);
@@ -617,20 +610,9 @@ void coordinateDistributedLocalFailure(
             local_kind = structural;
         }
     }
-    int kind = local_kind;
-#if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            // A structural error supersedes a retryable candidate veto.
-            MPI_Allreduce(&local_kind, &kind, 1, MPI_INT, MPI_MAX, comm);
-        }
-    }
-#endif
+    // A structural error supersedes a retryable candidate veto.
+    const int kind = static_cast<int>(systems::collectiveMaxDouble(
+        local_kind, systems::activeCollectiveCommunicator(system.dofHandler())));
     if (kind == none) {
         return;
     }
@@ -894,19 +876,9 @@ void AggregationRefreshProfile::report(const systems::FESystem& system,
     const double total_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - start_)
             .count();
-    int rank = 0;
-    int world_size = 1;
-#if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        MPI_Comm_rank(comm, &rank);
-        MPI_Comm_size(comm, &world_size);
-    }
-#else
-    static_cast<void>(system);
-#endif
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    const int rank = comm.rank();
+    const int world_size = comm.size();
     // phase.<p>_ms, exchange.<e>_* and count.<c> are phase_<p>_ms,
     // exchange_<e>_* and count_<c> (snake_case keys).
     LogRecord out("SmallCutAggregationConstraint", "aggregation refresh profile");
@@ -1226,114 +1198,106 @@ using GlobalCandidateMap =
         }
     };
 
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized == 0) {
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (!collective.isParallel()) {
         for (const auto& support : local_support) {
             merge_facts(support, 0);
         }
     } else {
-        const auto comm = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(comm, &world_size);
-        if (world_size <= 1) {
-            for (const auto& support : local_support) {
-                merge_facts(support, 0);
-            }
-        } else {
-            std::vector<const LocalCandidateSupport*> ordered;
-            // [base_dof, flags, component_count, xyz_bits[3],
-            //  component_dofs...], where
-            // flags = cut | (full << 1) | (excluded << 2).
-            std::vector<std::int64_t> local_words;
-            std::exception_ptr local_serialization_exception;
-            try {
-            ordered.reserve(local_support.size());
-            for (const auto& support : local_support) {
-                ordered.push_back(&support);
-            }
-            std::sort(ordered.begin(), ordered.end(), [](const auto* a,
-                                                         const auto* b) {
-                return a->declaration_dof < b->declaration_dof;
-            });
-            for (const auto* support : ordered) {
-                const std::int64_t flags =
-                    (support->touches_cut ? 1 : 0) |
-                    (support->touches_full_active ? 2 : 0) |
-                    (support->excluded ? 4 : 0);
-                local_words.push_back(
-                    static_cast<std::int64_t>(support->declaration_dof));
-                local_words.push_back(flags);
-                local_words.push_back(static_cast<std::int64_t>(
-                    support->component_dofs.size()));
-                for (const auto coordinate : support->coordinates) {
-                    local_words.push_back(std::bit_cast<std::int64_t>(
-                        static_cast<double>(coordinate)));
-                }
-                for (const auto dof : support->component_dofs) {
-                    local_words.push_back(static_cast<std::int64_t>(dof));
-                }
-            }
-            } catch (...) {
-                local_serialization_exception = std::current_exception();
-            }
-            coordinateDistributedLocalFailure(
-                system,
-                local_serialization_exception,
-                "candidate_support_serialization");
-            const auto gathered = allGatherInt64Words(
-                comm, std::span<const std::int64_t>(local_words),
-                AggregationProfileExchange::CandidateSupport);
-            std::exception_ptr local_decode_exception;
-            try {
-            for (int rank = 0; rank < world_size; ++rank) {
-                std::size_t position = static_cast<std::size_t>(
-                    gathered.displacements[static_cast<std::size_t>(rank)]);
-                const auto end = position + static_cast<std::size_t>(
-                    gathered.counts[static_cast<std::size_t>(rank)]);
-                while (position < end) {
-                    if (end - position < 6u) {
-                        throw std::runtime_error(
-                            "SmallCutAggregationConstraint: malformed "
-                            "distributed candidate-support declaration");
-                    }
-                    LocalCandidateSupport support;
-                    support.declaration_dof = static_cast<GlobalIndex>(
-                        gathered.words[position++]);
-                    const auto flags = gathered.words[position++];
-                    const auto component_count = gathered.words[position++];
-                    if (flags < 0 || flags > 7 || component_count <= 0 ||
-                        static_cast<std::uint64_t>(component_count) >
-                            static_cast<std::uint64_t>(end - position - 3u)) {
-                        throw std::runtime_error(
-                            "SmallCutAggregationConstraint: malformed "
-                            "distributed candidate-support payload");
-                    }
-                    support.touches_cut = (flags & 1) != 0;
-                    support.touches_full_active = (flags & 2) != 0;
-                    support.excluded = (flags & 4) != 0;
-                    for (auto& coordinate : support.coordinates) {
-                        coordinate = static_cast<Real>(std::bit_cast<double>(
-                            gathered.words[position++]));
-                    }
-                    support.component_dofs.reserve(
-                        static_cast<std::size_t>(component_count));
-                    for (std::int64_t i = 0; i < component_count; ++i) {
-                        support.component_dofs.push_back(
-                            static_cast<GlobalIndex>(
-                                gathered.words[position++]));
-                    }
-                    merge_facts(support, rank);
-                }
-            }
-            } catch (...) {
-                local_decode_exception = std::current_exception();
-            }
-            coordinateDistributedLocalFailure(
-                system,
-                local_decode_exception,
-                "candidate_support_decode");
+        const auto comm = collective.native();
+        const int world_size = collective.size();
+        std::vector<const LocalCandidateSupport*> ordered;
+        // [base_dof, flags, component_count, xyz_bits[3],
+        //  component_dofs...], where
+        // flags = cut | (full << 1) | (excluded << 2).
+        std::vector<std::int64_t> local_words;
+        std::exception_ptr local_serialization_exception;
+        try {
+        ordered.reserve(local_support.size());
+        for (const auto& support : local_support) {
+            ordered.push_back(&support);
         }
+        std::sort(ordered.begin(), ordered.end(), [](const auto* a,
+                                                     const auto* b) {
+            return a->declaration_dof < b->declaration_dof;
+        });
+        for (const auto* support : ordered) {
+            const std::int64_t flags =
+                (support->touches_cut ? 1 : 0) |
+                (support->touches_full_active ? 2 : 0) |
+                (support->excluded ? 4 : 0);
+            local_words.push_back(
+                static_cast<std::int64_t>(support->declaration_dof));
+            local_words.push_back(flags);
+            local_words.push_back(static_cast<std::int64_t>(
+                support->component_dofs.size()));
+            for (const auto coordinate : support->coordinates) {
+                local_words.push_back(std::bit_cast<std::int64_t>(
+                    static_cast<double>(coordinate)));
+            }
+            for (const auto dof : support->component_dofs) {
+                local_words.push_back(static_cast<std::int64_t>(dof));
+            }
+        }
+        } catch (...) {
+            local_serialization_exception = std::current_exception();
+        }
+        coordinateDistributedLocalFailure(
+            system,
+            local_serialization_exception,
+            "candidate_support_serialization");
+        const auto gathered = allGatherInt64Words(
+            comm, std::span<const std::int64_t>(local_words),
+            AggregationProfileExchange::CandidateSupport);
+        std::exception_ptr local_decode_exception;
+        try {
+        for (int rank = 0; rank < world_size; ++rank) {
+            std::size_t position = static_cast<std::size_t>(
+                gathered.displacements[static_cast<std::size_t>(rank)]);
+            const auto end = position + static_cast<std::size_t>(
+                gathered.counts[static_cast<std::size_t>(rank)]);
+            while (position < end) {
+                if (end - position < 6u) {
+                    throw std::runtime_error(
+                        "SmallCutAggregationConstraint: malformed "
+                        "distributed candidate-support declaration");
+                }
+                LocalCandidateSupport support;
+                support.declaration_dof = static_cast<GlobalIndex>(
+                    gathered.words[position++]);
+                const auto flags = gathered.words[position++];
+                const auto component_count = gathered.words[position++];
+                if (flags < 0 || flags > 7 || component_count <= 0 ||
+                    static_cast<std::uint64_t>(component_count) >
+                        static_cast<std::uint64_t>(end - position - 3u)) {
+                    throw std::runtime_error(
+                        "SmallCutAggregationConstraint: malformed "
+                        "distributed candidate-support payload");
+                }
+                support.touches_cut = (flags & 1) != 0;
+                support.touches_full_active = (flags & 2) != 0;
+                support.excluded = (flags & 4) != 0;
+                for (auto& coordinate : support.coordinates) {
+                    coordinate = static_cast<Real>(std::bit_cast<double>(
+                        gathered.words[position++]));
+                }
+                support.component_dofs.reserve(
+                    static_cast<std::size_t>(component_count));
+                for (std::int64_t i = 0; i < component_count; ++i) {
+                    support.component_dofs.push_back(
+                        static_cast<GlobalIndex>(
+                            gathered.words[position++]));
+                }
+                merge_facts(support, rank);
+            }
+        }
+        } catch (...) {
+            local_decode_exception = std::current_exception();
+        }
+        coordinateDistributedLocalFailure(
+            system,
+            local_decode_exception,
+            "candidate_support_decode");
     }
 
     GlobalCandidateMap combined;
@@ -3086,15 +3050,12 @@ resolveDistributedAggregationDeclarations(
     bool rootless_fallback)
 {
     DistributedAggregationResult result;
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    const auto comm = system.dofHandler().mpiComm();
-    int world_size = 1;
-    if (initialized != 0) {
-        MPI_Comm_size(comm, &world_size);
-    }
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    const auto comm = collective.native();
+    const bool parallel = collective.isParallel();
+    int world_size = collective.size();
     result.validation =
-        initialized != 0 && world_size > 1
+        parallel
             ? DistributedAggregationValidation::Passed
             : DistributedAggregationValidation::NotParallel;
     result.canonical_candidate_vertices = global_candidates.size();
@@ -3118,16 +3079,8 @@ resolveDistributedAggregationDeclarations(
         local_candidate_serialization_exception = std::current_exception();
     }
     GatheredInt64Words gathered_candidates;
-    if (initialized != 0 && world_size > 1) {
-        const int local_valid = local_candidate_payload_valid ? 1 : 0;
-        int all_valid = 0;
-        MPI_Allreduce(&local_valid,
-                      &all_valid,
-                      1,
-                      MPI_INT,
-                      MPI_MIN,
-                      comm);
-        if (all_valid == 0) {
+    if (parallel) {
+        if (systems::collectiveAnyTrue(!local_candidate_payload_valid, collective)) {
             if (local_candidate_serialization_exception != nullptr) {
                 std::rethrow_exception(
                     local_candidate_serialization_exception);
@@ -3224,7 +3177,7 @@ resolveDistributedAggregationDeclarations(
                                       local_proposal_visibility_exception,
                                       "proposal_visibility_serialization");
     GatheredInt64Words gathered_proposal_visibility;
-    if (initialized != 0 && world_size > 1) {
+    if (parallel) {
         gathered_proposal_visibility = allGatherInt64Words(
             comm,
             std::span<const std::int64_t>(local_proposal_visibility_words),
@@ -3353,7 +3306,7 @@ resolveDistributedAggregationDeclarations(
                                       local_canonical_selection_exception,
                                       "canonical_root_selection_and_visibility");
     GatheredInt64Words gathered_visibility;
-    if (initialized != 0 && world_size > 1) {
+    if (parallel) {
         gathered_visibility = allGatherInt64Words(
             comm, std::span<const std::int64_t>(local_visibility_words),
             AggregationProfileExchange::LineVisibility);
@@ -3429,7 +3382,7 @@ resolveDistributedAggregationDeclarations(
             row_coupled_candidate_dofs,
             canonical_lines,
             partition,
-            initialized != 0 && world_size > 1 ? comm : MPI_COMM_NULL);
+            parallel ? comm : MPI_COMM_NULL);
     return result;
 }
 
@@ -4282,39 +4235,34 @@ void coordinateRefreshPublicationConsensus(
     bool any_failed = local_exception != nullptr;
     bool fingerprints_differ = false;
 #if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            const std::array<std::uint64_t, 9> local{{
-                local_exception == nullptr ? 1u : 0u,
-                canonical_feature_class_fingerprint,
-                ~canonical_feature_class_fingerprint,
-                canonical_slave_set_fingerprint,
-                ~canonical_slave_set_fingerprint,
-                canonical_geometry_fingerprint,
-                ~canonical_geometry_fingerprint,
-                successful_publication_ordinal,
-                ~successful_publication_ordinal,
-            }};
-            std::array<std::uint64_t, 9> minimum{};
-            MPI_Allreduce(local.data(),
-                          minimum.data(),
-                          static_cast<int>(minimum.size()),
-                          MPI_UINT64_T,
-                          MPI_MIN,
-                          comm);
-            any_failed = minimum[0] == 0u;
-            fingerprints_differ =
-                !any_failed &&
-                (minimum[1] != ~minimum[2] ||
-                 minimum[3] != ~minimum[4] ||
-                 minimum[5] != ~minimum[6] ||
-                 minimum[7] != ~minimum[8]);
-        }
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (collective.isParallel()) {
+        const auto comm = collective.native();
+        const std::array<std::uint64_t, 9> local{{
+            local_exception == nullptr ? 1u : 0u,
+            canonical_feature_class_fingerprint,
+            ~canonical_feature_class_fingerprint,
+            canonical_slave_set_fingerprint,
+            ~canonical_slave_set_fingerprint,
+            canonical_geometry_fingerprint,
+            ~canonical_geometry_fingerprint,
+            successful_publication_ordinal,
+            ~successful_publication_ordinal,
+        }};
+        std::array<std::uint64_t, 9> minimum{};
+        MPI_Allreduce(local.data(),
+                      minimum.data(),
+                      static_cast<int>(minimum.size()),
+                      MPI_UINT64_T,
+                      MPI_MIN,
+                      comm);
+        any_failed = minimum[0] == 0u;
+        fingerprints_differ =
+            !any_failed &&
+            (minimum[1] != ~minimum[2] ||
+             minimum[3] != ~minimum[4] ||
+             minimum[5] != ~minimum[6] ||
+             minimum[7] != ~minimum[8]);
     }
 #endif
     if (any_failed) {
@@ -4895,21 +4843,15 @@ computeAggregationReuseInputs(
         local_record_matches ? 1 : 0,
         local_record_matches && local_shared_measures_available ? 1 : 0}};
 #if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            const auto local = agreed;
-            MPI_Allreduce(local.data(),
-                          agreed.data(),
-                          static_cast<int>(agreed.size()),
-                          MPI_INT,
-                          MPI_MIN,
-                          comm);
-        }
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (comm.isParallel()) {
+        const auto local = agreed;
+        MPI_Allreduce(local.data(),
+                      agreed.data(),
+                      static_cast<int>(agreed.size()),
+                      MPI_INT,
+                      MPI_MIN,
+                      comm.native());
     }
 #else
     static_cast<void>(system);
@@ -5015,16 +4957,7 @@ refreshRetainedActiveCellMeasures(
     std::span<const SmallCutAggregationProlongationCell> active_cells)
 {
     const auto& mesh = system.meshAccess();
-    int my_rank = 0;
-#if FE_HAS_MPI
-    {
-        int initialized = 0;
-        MPI_Initialized(&initialized);
-        if (initialized != 0) {
-            MPI_Comm_rank(system.dofHandler().mpiComm(), &my_rank);
-        }
-    }
-#endif
+    const int my_rank = systems::activeCollectiveCommunicator(system.dofHandler()).rank();
     // Only the recorded canonical provider of an active cell sends its
     // measure; every other rank that retains the cell compares its own
     // measure with the provider's exactly after the gather.  The canonical
@@ -5164,18 +5097,13 @@ refreshRetainedActiveCellMeasures(
                                       "reused_retained_measure_refresh");
 
     GatheredInt64Words gathered;
-    int world_size = 1;
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    const int world_size = collective.size();
 #if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            gathered = allGatherInt64Words(
-                comm, std::span<const std::int64_t>(local_words),
-                AggregationProfileExchange::ReusedMeasures);
-        }
+    if (world_size > 1) {
+        gathered = allGatherInt64Words(
+            collective.native(), std::span<const std::int64_t>(local_words),
+            AggregationProfileExchange::ReusedMeasures);
     }
 #endif
     if (world_size == 1) {
@@ -5666,12 +5594,10 @@ void buildActiveFeatureLedger(const AggregationCellGraph& graph,
 {
     auto star_depth = static_cast<unsigned long long>(vertexStarFaceDepth(system.meshAccess()));
 #if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    const auto comm = system.dofHandler().mpiComm();
-    if (initialized != 0 && comm != MPI_COMM_NULL) {
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (comm.isParallel()) {
         unsigned long long local = star_depth;
-        MPI_Allreduce(&local, &star_depth, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm);
+        MPI_Allreduce(&local, &star_depth, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm.native());
     }
 #endif
     const auto needed = 1u + star_depth + longest_root_path;
@@ -6018,15 +5944,9 @@ std::vector<std::int64_t> localCertifiedCutRootWords(
 CertifiedCutRootMap gatherCertifiedCutRoots(const systems::FESystem& system, std::vector<std::int64_t> local)
 {
 #if FE_HAS_MPI
-    int initialized = 0;
-    MPI_Initialized(&initialized);
-    if (initialized) {
-        const auto comm = system.dofHandler().mpiComm();
-        int ranks = 1;
-        MPI_Comm_size(comm, &ranks);
-        if (ranks > 1) {
-            local = allGatherInt64Words(comm, local, AggregationProfileExchange::SimplexRootSupport).words;
-        }
+    const auto comm = systems::activeCollectiveCommunicator(system.dofHandler());
+    if (comm.isParallel()) {
+        local = allGatherInt64Words(comm.native(), local, AggregationProfileExchange::SimplexRootSupport).words;
     }
 #endif
     CertifiedCutRootMap support;
@@ -6564,42 +6484,23 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
     auto previous_reuse_record = std::move(reuse_record_);
     reuse_record_.reset();
     const auto* cut_context = system.cutIntegrationContext();
-    bool distributed_aggregation = false;
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    const bool distributed_aggregation = collective.isParallel();
 #if FE_HAS_MPI
     // A rank-local early return would let another rank enter the declaration
     // collectives below alone.  More importantly, a cut context installed on
     // only part of the communicator is itself an incomplete distributed
     // aggregation stencil, so diagnose it collectively before doing any work.
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            distributed_aggregation = true;
-            const int local_has_context = cut_context != nullptr ? 1 : 0;
-            int minimum_has_context = 0;
-            int maximum_has_context = 0;
-            MPI_Allreduce(&local_has_context,
-                          &minimum_has_context,
-                          1,
-                          MPI_INT,
-                          MPI_MIN,
-                          comm);
-            MPI_Allreduce(&local_has_context,
-                          &maximum_has_context,
-                          1,
-                          MPI_INT,
-                          MPI_MAX,
-                          comm);
-            if (minimum_has_context != maximum_has_context) {
-                throw InsufficientGhostHaloError(
-                    "SmallCutAggregationConstraint: diagnostic="
-                    "incomplete_distributed_aggregation_halo cut integration "
-                    "context is not installed consistently across the field "
-                    "communicator");
-            }
+    if (distributed_aggregation) {
+        const double local_has_context = cut_context != nullptr ? 1.0 : 0.0;
+        const double minimum_has_context = systems::collectiveMinDouble(local_has_context, collective);
+        const double maximum_has_context = systems::collectiveMaxDouble(local_has_context, collective);
+        if (minimum_has_context != maximum_has_context) {
+            throw InsufficientGhostHaloError(
+                "SmallCutAggregationConstraint: diagnostic="
+                "incomplete_distributed_aggregation_halo cut integration "
+                "context is not installed consistently across the field "
+                "communicator");
         }
     }
 #endif
@@ -6619,17 +6520,9 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
 
 #if FE_HAS_MPI
     if (distributed_aggregation) {
-        const auto comm = system.dofHandler().mpiComm();
-        const int local_has_global_entity_ids =
-            system.meshAccess().globalEntityIdsAvailable() ? 1 : 0;
-        int all_have_global_entity_ids = 0;
-        MPI_Allreduce(&local_has_global_entity_ids,
-                      &all_have_global_entity_ids,
-                      1,
-                      MPI_INT,
-                      MPI_MIN,
-                      comm);
-        if (all_have_global_entity_ids == 0) {
+        const bool all_have_global_entity_ids = !systems::collectiveAnyTrue(
+            !system.meshAccess().globalEntityIdsAvailable(), collective);
+        if (!all_have_global_entity_ids) {
             throw std::runtime_error(
                 "SmallCutAggregationConstraint: diagnostic="
                 "missing_distributed_global_cell_ids physical root selection "
@@ -6660,22 +6553,9 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
     // must, however, prove that the installed aggregation constraint refers
     // to a generated volume marker; otherwise a spelling/configuration error
     // would silently disable the stabilization.
-    int communicator_has_volume_marker =
-        cut_context->hasGeneratedVolumeMarker(interface_marker_) ? 1 : 0;
-#if FE_HAS_MPI
-    if (mpi_initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        int global_has_volume_marker = 0;
-        MPI_Allreduce(&communicator_has_volume_marker,
-                      &global_has_volume_marker,
-                      1,
-                      MPI_INT,
-                      MPI_MAX,
-                      comm);
-        communicator_has_volume_marker = global_has_volume_marker;
-    }
-#endif
-    if (communicator_has_volume_marker == 0) {
+    const bool communicator_has_volume_marker = systems::collectiveAnyTrue(
+        cut_context->hasGeneratedVolumeMarker(interface_marker_), collective);
+    if (!communicator_has_volume_marker) {
         throw std::runtime_error(
             "SmallCutAggregationConstraint: diagnostic="
             "missing_marker_cell_classification interface_marker=" +
@@ -6691,111 +6571,69 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
 
     auto runtime_options = readAggregationRuntimeOptions();
 #if FE_HAS_MPI
-    if (mpi_initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            const std::array<int, 3> local_flags{
-                runtime_options.slave_all_cut ? 1 : 0,
-                runtime_options.linear_extension ? 1 : 0,
-                runtime_options.allow_unaggregated ? 1 : 0};
-            std::array<int, 3> minimum_flags{};
-            std::array<int, 3> maximum_flags{};
-            MPI_Allreduce(local_flags.data(),
-                          minimum_flags.data(),
-                          static_cast<int>(local_flags.size()),
-                          MPI_INT,
-                          MPI_MIN,
-                          comm);
-            MPI_Allreduce(local_flags.data(),
-                          maximum_flags.data(),
-                          static_cast<int>(local_flags.size()),
-                          MPI_INT,
-                          MPI_MAX,
-                          comm);
-            const int local_valid =
-                runtime_options.flags_valid &&
-                        runtime_options.max_lines_valid
-                    ? 1
-                    : 0;
-            int all_valid = 0;
-            MPI_Allreduce(&local_valid,
-                          &all_valid,
-                          1,
-                          MPI_INT,
-                          MPI_MIN,
-                          comm);
-            const auto local_max_lines = static_cast<std::uint64_t>(
-                runtime_options.max_lines);
-            std::uint64_t minimum_max_lines = 0u;
-            std::uint64_t maximum_max_lines = 0u;
-            MPI_Allreduce(&local_max_lines,
-                          &minimum_max_lines,
-                          1,
-                          MPI_UINT64_T,
-                          MPI_MIN,
-                          comm);
-            MPI_Allreduce(&local_max_lines,
-                          &maximum_max_lines,
-                          1,
-                          MPI_UINT64_T,
-                          MPI_MAX,
-                          comm);
-            const auto local_root_path = static_cast<std::uint64_t>(
-                guards_.maximum_root_path_length);
-            std::uint64_t minimum_root_path = 0u;
-            std::uint64_t maximum_root_path = 0u;
-            MPI_Allreduce(&local_root_path,
-                          &minimum_root_path,
-                          1,
-                          MPI_UINT64_T,
-                          MPI_MIN,
-                          comm);
-            MPI_Allreduce(&local_root_path,
-                          &maximum_root_path,
-                          1,
-                          MPI_UINT64_T,
-                          MPI_MAX,
-                          comm);
-            const std::array<double, 4> local_guard_values{{
-                static_cast<double>(
-                    guards_.maximum_reference_extrapolation_distance),
-                static_cast<double>(guards_.maximum_absolute_coefficient),
-                static_cast<double>(guards_.maximum_row_l1_norm),
-                static_cast<double>(guards_.minimum_cut_root_relative_mass),
-            }};
-            std::array<double, 4> minimum_guard_values{};
-            std::array<double, 4> maximum_guard_values{};
-            MPI_Allreduce(local_guard_values.data(),
-                          minimum_guard_values.data(),
-                          static_cast<int>(local_guard_values.size()),
-                          MPI_DOUBLE,
-                          MPI_MIN,
-                          comm);
-            MPI_Allreduce(local_guard_values.data(),
-                          maximum_guard_values.data(),
-                          static_cast<int>(local_guard_values.size()),
-                          MPI_DOUBLE,
-                          MPI_MAX,
-                          comm);
-            if (all_valid == 0) {
-                throw std::invalid_argument(
-                    "SmallCutAggregationConstraint: aggregation boolean "
-                    "environment knobs must be exactly 0 or 1 and "
-                    "SVMP_AGGREGATION_MAX_LINES must be an unsigned decimal "
-                    "integer in the local size_t range on every rank");
-            }
-            if (minimum_flags != maximum_flags ||
-                minimum_max_lines != maximum_max_lines ||
-                minimum_root_path != maximum_root_path ||
-                minimum_guard_values != maximum_guard_values) {
-                throw std::runtime_error(
-                    "SmallCutAggregationConstraint: diagnostic="
-                    "inconsistent_distributed_runtime_options; aggregation "
-                    "environment knobs and guard limits must have identical "
-                    "values on every field-communicator rank");
-            }
+    if (distributed_aggregation) {
+        const auto comm = collective.native();
+        const std::array<int, 3> local_flags{
+            runtime_options.slave_all_cut ? 1 : 0,
+            runtime_options.linear_extension ? 1 : 0,
+            runtime_options.allow_unaggregated ? 1 : 0};
+        std::array<int, 3> minimum_flags{};
+        std::array<int, 3> maximum_flags{};
+        MPI_Allreduce(local_flags.data(),
+                      minimum_flags.data(),
+                      static_cast<int>(local_flags.size()),
+                      MPI_INT,
+                      MPI_MIN,
+                      comm);
+        MPI_Allreduce(local_flags.data(),
+                      maximum_flags.data(),
+                      static_cast<int>(local_flags.size()),
+                      MPI_INT,
+                      MPI_MAX,
+                      comm);
+        const bool all_valid = !systems::collectiveAnyTrue(
+            !(runtime_options.flags_valid && runtime_options.max_lines_valid), collective);
+        const auto [minimum_max_lines, maximum_max_lines] = systems::collectiveMinMaxUint64(
+            static_cast<std::uint64_t>(runtime_options.max_lines), collective);
+        const auto [minimum_root_path, maximum_root_path] = systems::collectiveMinMaxUint64(
+            static_cast<std::uint64_t>(guards_.maximum_root_path_length), collective);
+        const std::array<double, 4> local_guard_values{{
+            static_cast<double>(
+                guards_.maximum_reference_extrapolation_distance),
+            static_cast<double>(guards_.maximum_absolute_coefficient),
+            static_cast<double>(guards_.maximum_row_l1_norm),
+            static_cast<double>(guards_.minimum_cut_root_relative_mass),
+        }};
+        std::array<double, 4> minimum_guard_values{};
+        std::array<double, 4> maximum_guard_values{};
+        MPI_Allreduce(local_guard_values.data(),
+                      minimum_guard_values.data(),
+                      static_cast<int>(local_guard_values.size()),
+                      MPI_DOUBLE,
+                      MPI_MIN,
+                      comm);
+        MPI_Allreduce(local_guard_values.data(),
+                      maximum_guard_values.data(),
+                      static_cast<int>(local_guard_values.size()),
+                      MPI_DOUBLE,
+                      MPI_MAX,
+                      comm);
+        if (!all_valid) {
+            throw std::invalid_argument(
+                "SmallCutAggregationConstraint: aggregation boolean "
+                "environment knobs must be exactly 0 or 1 and "
+                "SVMP_AGGREGATION_MAX_LINES must be an unsigned decimal "
+                "integer in the local size_t range on every rank");
+        }
+        if (minimum_flags != maximum_flags ||
+            minimum_max_lines != maximum_max_lines ||
+            minimum_root_path != maximum_root_path ||
+            minimum_guard_values != maximum_guard_values) {
+            throw std::runtime_error(
+                "SmallCutAggregationConstraint: diagnostic="
+                "inconsistent_distributed_runtime_options; aggregation "
+                "environment knobs and guard limits must have identical "
+                "values on every field-communicator rank");
         }
     }
 #endif
@@ -7040,7 +6878,7 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
     // remains the fallback whenever the owner-sourced checks fail.
     bool owner_sourced_eligible = false;
 #if FE_HAS_MPI
-    if (mpi_initialized != 0 && distributed_aggregation &&
+    if (distributed_aggregation &&
         detail::smallCutAggregationOwnerSourcedRefreshEnabled() &&
         !runtime_options.slave_all_cut && !runtime_options.allow_unaggregated &&
         runtime_options.max_lines == std::numeric_limits<std::size_t>::max() &&
@@ -7971,11 +7809,9 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
     // all_ok() checkpoint, and no collective call is skipped by a local
     // exception.
     const auto run_owner_sourced_refresh = [&]() -> bool {
-        const auto comm = system.dofHandler().mpiComm();
-        int my_rank = 0;
-        int world_size = 1;
-        MPI_Comm_rank(comm, &my_rank);
-        MPI_Comm_size(comm, &world_size);
+        const auto comm = collective.native();
+        const int my_rank = collective.rank();
+        const int world_size = collective.size();
         const auto n_ranks = static_cast<std::size_t>(world_size);
         const auto all_ok = [&](bool ok) {
             const int local = ok ? 1 : 0;
@@ -9292,17 +9128,13 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
     }
 
     GatheredInt64Words gathered_cell_classes;
-    int aggregation_world_size = 1;
+    const int aggregation_world_size = collective.size();
 #if FE_HAS_MPI
-    if (mpi_initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        MPI_Comm_size(comm, &aggregation_world_size);
-        if (aggregation_world_size > 1) {
-            gathered_cell_classes = allGatherInt64Words(
-                comm,
-                std::span<const std::int64_t>(local_cell_class_words),
-                AggregationProfileExchange::CellClasses);
-        }
+    if (aggregation_world_size > 1) {
+        gathered_cell_classes = allGatherInt64Words(
+            collective.native(),
+            std::span<const std::int64_t>(local_cell_class_words),
+            AggregationProfileExchange::CellClasses);
     }
 #endif
     if (aggregation_world_size == 1) {
@@ -9586,17 +9418,8 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
             "missing_marker_cell_classification generated marker has no "
             "valid retained cell classifications");
     }
-    std::uint64_t communicator_owned_mesh_cells = local_owned_mesh_cells;
-#if FE_HAS_MPI
-    if (mpi_initialized != 0 && aggregation_world_size > 1) {
-        MPI_Allreduce(&local_owned_mesh_cells,
-                      &communicator_owned_mesh_cells,
-                      1,
-                      MPI_UINT64_T,
-                      MPI_SUM,
-                      system.dofHandler().mpiComm());
-    }
-#endif
+    const std::uint64_t communicator_owned_mesh_cells =
+        systems::collectiveSumSize(local_owned_mesh_cells, collective);
     const bool communicator_cell_classification_complete =
         communicator_owned_mesh_cells ==
         static_cast<std::uint64_t>(classified_cells.size());
@@ -9645,9 +9468,9 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                                 "cell_owner_serialization");
     GatheredInt64Words gathered_cell_visibility;
 #if FE_HAS_MPI
-    if (mpi_initialized != 0 && aggregation_world_size > 1) {
+    if (aggregation_world_size > 1) {
         gathered_cell_visibility = allGatherInt64Words(
-            system.dofHandler().mpiComm(),
+            collective.native(),
             std::span<const std::int64_t>(local_cell_visibility_words),
             AggregationProfileExchange::CellOwners);
     }
@@ -9853,9 +9676,9 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
                                 "cell_owner_decode_and_face_serialization");
     GatheredInt64Words gathered_faces;
 #if FE_HAS_MPI
-    if (mpi_initialized != 0 && aggregation_world_size > 1) {
+    if (aggregation_world_size > 1) {
         gathered_faces = allGatherInt64Words(
-            system.dofHandler().mpiComm(),
+            collective.native(),
             std::span<const std::int64_t>(local_face_words),
             AggregationProfileExchange::Faces);
     }
@@ -10266,68 +10089,55 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
         extrapolation_guard_rejections;
     communicator_line_guard_rejections = line_guard_rejections;
 #if FE_HAS_MPI
-    if (mpi_initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        int world_size = 1;
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            const auto local_failures = static_cast<std::uint64_t>(
-                communicator_root_proposal_failures);
-            std::uint64_t summed_failures = 0u;
-            MPI_Allreduce(&local_failures,
-                          &summed_failures,
-                          1,
-                          MPI_UINT64_T,
-                          MPI_SUM,
-                          comm);
-            communicator_root_proposal_failures =
-                static_cast<std::size_t>(summed_failures);
-            const std::array<std::uint64_t, 2> local_guard_rejections{{
-                static_cast<std::uint64_t>(
-                    extrapolation_guard_rejections),
-                static_cast<std::uint64_t>(line_guard_rejections),
-            }};
-            std::array<std::uint64_t, 2> summed_guard_rejections{};
-            MPI_Allreduce(local_guard_rejections.data(),
-                          summed_guard_rejections.data(),
-                          static_cast<int>(summed_guard_rejections.size()),
-                          MPI_UINT64_T,
-                          MPI_SUM,
-                          comm);
-            communicator_extrapolation_guard_rejections =
-                static_cast<std::size_t>(summed_guard_rejections[0]);
-            communicator_line_guard_rejections =
-                static_cast<std::size_t>(summed_guard_rejections[1]);
-            const std::array<double, 6> local_guard_maxima{{
-                static_cast<double>(
-                    maximum_attempted_reference_extrapolation),
-                static_cast<double>(
-                    maximum_observed_reference_extrapolation),
-                static_cast<double>(maximum_attempted_absolute_coefficient),
-                static_cast<double>(maximum_observed_absolute_coefficient),
-                static_cast<double>(maximum_attempted_row_l1_norm),
-                static_cast<double>(maximum_observed_row_l1_norm),
-            }};
-            std::array<double, 6> global_guard_maxima{};
-            MPI_Allreduce(local_guard_maxima.data(),
-                          global_guard_maxima.data(),
-                          static_cast<int>(global_guard_maxima.size()),
-                          MPI_DOUBLE,
-                          MPI_MAX,
-                          comm);
-            maximum_attempted_reference_extrapolation =
-                static_cast<Real>(global_guard_maxima[0]);
-            maximum_observed_reference_extrapolation =
-                static_cast<Real>(global_guard_maxima[1]);
-            maximum_attempted_absolute_coefficient =
-                static_cast<Real>(global_guard_maxima[2]);
-            maximum_observed_absolute_coefficient =
-                static_cast<Real>(global_guard_maxima[3]);
-            maximum_attempted_row_l1_norm =
-                static_cast<Real>(global_guard_maxima[4]);
-            maximum_observed_row_l1_norm =
-                static_cast<Real>(global_guard_maxima[5]);
-        }
+    if (distributed_aggregation) {
+        const auto comm = collective.native();
+        communicator_root_proposal_failures =
+            systems::collectiveSumSize(communicator_root_proposal_failures, collective);
+        const std::array<std::uint64_t, 2> local_guard_rejections{{
+            static_cast<std::uint64_t>(
+                extrapolation_guard_rejections),
+            static_cast<std::uint64_t>(line_guard_rejections),
+        }};
+        std::array<std::uint64_t, 2> summed_guard_rejections{};
+        MPI_Allreduce(local_guard_rejections.data(),
+                      summed_guard_rejections.data(),
+                      static_cast<int>(summed_guard_rejections.size()),
+                      MPI_UINT64_T,
+                      MPI_SUM,
+                      comm);
+        communicator_extrapolation_guard_rejections =
+            static_cast<std::size_t>(summed_guard_rejections[0]);
+        communicator_line_guard_rejections =
+            static_cast<std::size_t>(summed_guard_rejections[1]);
+        const std::array<double, 6> local_guard_maxima{{
+            static_cast<double>(
+                maximum_attempted_reference_extrapolation),
+            static_cast<double>(
+                maximum_observed_reference_extrapolation),
+            static_cast<double>(maximum_attempted_absolute_coefficient),
+            static_cast<double>(maximum_observed_absolute_coefficient),
+            static_cast<double>(maximum_attempted_row_l1_norm),
+            static_cast<double>(maximum_observed_row_l1_norm),
+        }};
+        std::array<double, 6> global_guard_maxima{};
+        MPI_Allreduce(local_guard_maxima.data(),
+                      global_guard_maxima.data(),
+                      static_cast<int>(global_guard_maxima.size()),
+                      MPI_DOUBLE,
+                      MPI_MAX,
+                      comm);
+        maximum_attempted_reference_extrapolation =
+            static_cast<Real>(global_guard_maxima[0]);
+        maximum_observed_reference_extrapolation =
+            static_cast<Real>(global_guard_maxima[1]);
+        maximum_attempted_absolute_coefficient =
+            static_cast<Real>(global_guard_maxima[2]);
+        maximum_observed_absolute_coefficient =
+            static_cast<Real>(global_guard_maxima[3]);
+        maximum_attempted_row_l1_norm =
+            static_cast<Real>(global_guard_maxima[4]);
+        maximum_observed_row_l1_norm =
+            static_cast<Real>(global_guard_maxima[5]);
     }
 #endif
 
@@ -10374,13 +10184,7 @@ void SmallCutAggregationConstraint::apply(const systems::FESystem& system,
             const std::string message = failure.what();
             if (message.find("aggregation_no_root_inside_guards") !=
                 std::string::npos) {
-                int outcome_rank = 0;
-#if FE_HAS_MPI
-                if (mpi_initialized != 0) {
-                    MPI_Comm_rank(system.dofHandler().mpiComm(),
-                                  &outcome_rank);
-                }
-#endif
+                const int outcome_rank = collective.rank();
                 for (const auto& [dof, candidate] : global_candidates) {
                     if (message.find(" dof=" + std::to_string(dof) + " ") ==
                         std::string::npos) {
@@ -11138,40 +10942,22 @@ SmallCutAggregationConstraint::closeProlongation(
 {
     auto& profile = aggregationRefreshProfile();
     profile.begin();
-    int rank = 0;
-    int world_size = 1;
+    const auto collective = systems::activeCollectiveCommunicator(system.dofHandler());
+    const int rank = collective.rank();
+    const int world_size = collective.size();
 #if FE_HAS_MPI
-    int mpi_initialized = 0;
-    MPI_Initialized(&mpi_initialized);
-    if (mpi_initialized != 0) {
-        const auto comm = system.dofHandler().mpiComm();
-        MPI_Comm_rank(comm, &rank);
-        MPI_Comm_size(comm, &world_size);
-        if (world_size > 1) {
-            const int local_has_pending =
-                pending_prolongation_ != nullptr ? 1 : 0;
-            int minimum_has_pending = 0;
-            int maximum_has_pending = 0;
-            MPI_Allreduce(&local_has_pending,
-                          &minimum_has_pending,
-                          1,
-                          MPI_INT,
-                          MPI_MIN,
-                          comm);
-            MPI_Allreduce(&local_has_pending,
-                          &maximum_has_pending,
-                          1,
-                          MPI_INT,
-                          MPI_MAX,
-                          comm);
-            if (minimum_has_pending != maximum_has_pending) {
-                throw std::runtime_error(
-                    "SmallCutAggregationConstraint: pending prolongation "
-                    "metadata is inconsistent across communicator ranks");
-            }
-            if (maximum_has_pending == 0) {
-                return {};
-            }
+    if (world_size > 1) {
+        const double local_has_pending =
+            pending_prolongation_ != nullptr ? 1.0 : 0.0;
+        const double minimum_has_pending = systems::collectiveMinDouble(local_has_pending, collective);
+        const double maximum_has_pending = systems::collectiveMaxDouble(local_has_pending, collective);
+        if (minimum_has_pending != maximum_has_pending) {
+            throw std::runtime_error(
+                "SmallCutAggregationConstraint: pending prolongation "
+                "metadata is inconsistent across communicator ranks");
+        }
+        if (maximum_has_pending == 0.0) {
+            return {};
         }
     }
 #endif
@@ -11329,7 +11115,7 @@ SmallCutAggregationConstraint::closeProlongation(
 #if FE_HAS_MPI
     if (world_size > 1) {
         gathered_owner_rows = allGatherInt64Words(
-            system.dofHandler().mpiComm(),
+            collective.native(),
             std::span<const std::int64_t>(local_owner_words),
             AggregationProfileExchange::OwnerRows);
     }
