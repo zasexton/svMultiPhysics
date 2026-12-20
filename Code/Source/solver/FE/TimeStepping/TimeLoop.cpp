@@ -1214,6 +1214,39 @@ void distributeTransferredEndpoint(systems::FESystem& system, TimeHistory& histo
     history.uDot().updateGhosts();
 }
 
+double adjustStepToFinalInterval(const TimeLoopOptions& options, double time, double dt, double end,
+                                 double absorption_ceiling) noexcept
+{
+    if (!options.adjust_last_step) {
+        return dt;
+    }
+
+    const double remaining = end - time;
+    if (!(absorption_ceiling <= 0.0 || remaining <= absorption_ceiling)) {
+        return dt;
+    }
+    if (remaining < dt) {
+        return remaining;
+    }
+
+    const double fraction = options.last_step_absorb_fraction;
+    if (fraction > 0.0 && dt > 0.0) {
+        const double terminal_remainder = remaining - dt;
+        if (terminal_remainder > 0.0 && terminal_remainder <= fraction * dt) {
+            return remaining;
+        }
+    }
+
+    // A step whose landing misses the end by at most the clock tolerance would
+    // leave a remainder that no step solves; a landing on the end leaves none.
+    const double landing = time + dt;
+    if (landing != end && landing + options.clockTolerance() >= end) {
+        return remaining;
+    }
+
+    return dt;
+}
+
 TimeLoop::TimeLoop(TimeLoopOptions options)
     : options_(std::move(options))
 {
@@ -2688,29 +2721,6 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
     TimeHistory::RateStateSnapshot attempt_rate_state_snapshot;
     std::vector<std::unique_ptr<backends::GenericVector>> attempt_solution_snapshot;
 
-    auto adjustStepToFinalInterval = [&](double time, double candidate_dt) {
-        double dt_adjusted = candidate_dt;
-        if (!options_.adjust_last_step) {
-            return dt_adjusted;
-        }
-
-        const double remaining = t_end - time;
-        if (remaining < dt_adjusted) {
-            return remaining;
-        }
-
-        const double fraction = options_.last_step_absorb_fraction;
-        if (fraction > 0.0 && dt_adjusted > 0.0) {
-            const double terminal_remainder = remaining - dt_adjusted;
-            if (terminal_remainder > 0.0 &&
-                terminal_remainder <= fraction * dt_adjusted) {
-                return remaining;
-            }
-        }
-
-        return dt_adjusted;
-    };
-
 	    if (options_.scheme == SchemeKind::VSVO_BDF) {
 	        FE_THROW_IF(!adaptive, InvalidArgumentException,
 	                    "TimeLoop: VSVO_BDF scheme requires a step_controller");
@@ -2758,7 +2768,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 history.setTime(t_end);
                 return report;
             }
-            dt = adjustStepToFinalInterval(t, dt);
+            dt = adjustStepToFinalInterval(options_, t, dt, t_end, /*absorption_ceiling=*/0.0);
         }
 
         bool accepted = false;
@@ -2787,7 +2797,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                     history.setTime(t_end);
                     return report;
                 }
-                dt = adjustStepToFinalInterval(t, dt);
+                dt = adjustStepToFinalInterval(options_, t, dt, t_end, /*absorption_ceiling=*/0.0);
             }
 
             const double solve_time = options_.adjust_last_step && dt == remaining ? t_end : t + dt;

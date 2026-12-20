@@ -109,7 +109,8 @@ struct TimeLoopOptions {
     bool adjust_last_step{true};
     // When adjust_last_step is enabled, absorb a terminal remainder smaller
     // than this fraction of the current step by slightly enlarging the current
-    // step to land exactly on t_end. A value <= 0 disables absorption.
+    // step to land exactly on t_end. A value <= 0 disables this test; the
+    // whole terminal rule is adjustStepToFinalInterval (below).
     double last_step_absorb_fraction{0.0};
 
     SchemeKind scheme{SchemeKind::BackwardEuler};
@@ -324,6 +325,21 @@ private:
 void distributeTransferredEndpoint(systems::FESystem& system, TimeHistory& history,
                                    const systems::OperatorTag& residual_op,
                                    const systems::OperatorStageMeasurementMetadata& level);
+
+/// The step of an attempt from @p time with the proposed step @p dt toward
+/// @p end: the one terminal rule of a schedule, used by every run whatever its
+/// integrator.  With `options.adjust_last_step` off, @p dt is kept.  Otherwise
+/// the attempt takes the remainder `end - time` when
+///  - the remainder is shorter than @p dt (no overshoot);
+///  - the remainder exceeds @p dt by at most
+///    `options.last_step_absorb_fraction` of @p dt; or
+///  - the landing `time + dt` misses @p end by at most
+///    `options.clockTolerance()`.  A landing equal to @p end keeps @p dt.
+/// A positive @p absorption_ceiling keeps @p dt whenever the remainder exceeds
+/// it; a run passes its first-step ceiling on its first step only (0 = none).
+/// A caller solves a step equal to the remainder at @p end.
+[[nodiscard]] double adjustStepToFinalInterval(const TimeLoopOptions& options, double time, double dt,
+                                               double end, double absorption_ceiling) noexcept;
 
 } // namespace timestepping
 } // namespace FE

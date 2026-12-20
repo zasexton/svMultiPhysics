@@ -51,6 +51,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #include "Constraints/SmallCutAggregationConstraint.h"
 
@@ -3991,6 +3992,140 @@ TEST(TimeLoopSanity, FixedStepsShortOfEndTimeReportMaxStepsExceeded)
     EXPECT_EQ(accepted_steps, 10);
     EXPECT_NE(report.message.find("max_steps exceeded"), std::string::npos)
         << report.message;
+}
+
+// The terminal rule, one clause at a time (exact bits).  The options' own end
+// is 1 and their clock tolerance 1000 * eps.
+TEST(TimeLoopFinalInterval, EachClauseDecidesTheTerminalStep)
+{
+    namespace ts = svmp::FE::timestepping;
+    ts::TimeLoopOptions options;
+    options.t0 = 0.0;
+    options.t_end = 1.0;
+    options.dt = 0.1;
+    options.max_steps = 10;
+    ASSERT_EQ(options.clockTolerance(), 1000.0 * std::numeric_limits<double>::epsilon());
+
+    // An interior step keeps its size.
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.0, 0.1, 1.0, 0.0), 0.1);
+    // No overshoot: a remainder shorter than the step is the step.
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.9, 0.3, 1.0, 0.0), 1.0 - 0.9);
+    // The fraction: a remainder at most 3 % longer than the step is the step.
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.495, 0.495, 1.0, 0.0), 0.495);
+    options.last_step_absorb_fraction = 0.03;
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.495, 0.495, 1.0, 0.0), 0.505);
+    options.last_step_absorb_fraction = 0.0;
+    // The landing 0.5 + 0.1 = 0.6 misses 6 * 0.1 = 0.6000000000000001 by less
+    // than the tolerance: the step takes the remainder 0.10000000000000009.
+    const double six_steps = 6.0 * 0.1;
+    ASSERT_NE(0.5 + 0.1, six_steps);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, six_steps, 0.0), six_steps - 0.5);
+    EXPECT_EQ(six_steps - 0.5, 0.10000000000000009);
+    // The landing 0.2 + 0.1 is 3 * 0.1 = 0.30000000000000004 itself: the step
+    // keeps its size, although the remainder 0.10000000000000003 is longer.
+    const double three_steps = 3.0 * 0.1;
+    ASSERT_EQ(0.2 + 0.1, three_steps);
+    ASSERT_GT(three_steps - 0.2, 0.1);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.2, 0.1, three_steps, 0.0), 0.1);
+    // Without the rule every step keeps its size.
+    options.adjust_last_step = false;
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.9, 0.3, 1.0, 0.0), 0.3);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, six_steps, 0.0), 0.1);
+}
+
+// The end is the argument, not the options' t_end; the options give the
+// tolerance and the two switches.
+TEST(TimeLoopFinalInterval, TheEndIsAnArgumentOfTheRule)
+{
+    namespace ts = svmp::FE::timestepping;
+    ts::TimeLoopOptions options;
+    options.t0 = 0.0;
+    options.t_end = 1.0;
+    options.dt = 0.1;
+    options.max_steps = 10;
+    const double six_steps = 6.0 * 0.1;
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, six_steps, 0.0), six_steps - 0.5);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, 0.55, 0.0), 0.55 - 0.5);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, 1.0, 0.0), 0.1);
+    // An end that the step lands on (0.2 + 0.1) keeps the step.
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.2, 0.1, 0.2 + 0.1, 0.0), 0.1);
+    options.t_end = six_steps;
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, 1.0, 0.0), 0.1);
+}
+
+// A positive ceiling keeps the step whenever the remainder exceeds it, for
+// every clause; 0 is none.
+TEST(TimeLoopFinalInterval, ACeilingKeepsTheStepWhenTheRemainderExceedsIt)
+{
+    namespace ts = svmp::FE::timestepping;
+    ts::TimeLoopOptions options;
+    options.t0 = 0.0;
+    options.t_end = 1.0;
+    options.dt = 0.1;
+    options.max_steps = 10;
+    const double six_steps = 6.0 * 0.1;
+    const double remainder = six_steps - 0.5;
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, six_steps, 0.1), 0.1);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, six_steps, remainder), remainder);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.5, 0.1, six_steps, 0.2), remainder);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.9, 0.3, 1.0, 0.05), 0.3);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.9, 0.3, 1.0, 0.1), 1.0 - 0.9);
+    options.last_step_absorb_fraction = 0.03;
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.495, 0.495, 1.0, 0.5), 0.495);
+    EXPECT_EQ(ts::adjustStepToFinalInterval(options, 0.495, 0.495, 1.0, 0.505), 0.505);
+}
+
+// Every integrator takes the same steps on the same clock, the terminal one
+// from the one rule: a landing within the tolerance short of the end solves to
+// the end with the remainder (6 * 0.1 from 0), and a landing on the end keeps
+// its step (3 * 0.1 from 0, and 10 * 0.002 from 1).
+TEST(TimeLoopSanity, EveryIntegratorTakesItsTerminalStepFromOneRule)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    namespace ts = svmp::FE::timestepping;
+    struct Clock {
+        double t0;
+        double dt;
+        int steps;
+        double last_dt;
+    };
+    const Clock clocks[] = {{0.0, 0.1, 6, 0.10000000000000009},
+                            {0.0, 0.1, 3, 0.1},
+                            {1.0, 0.002, 10, 0.002}};
+    const ts::SchemeKind schemes[] = {
+        ts::SchemeKind::BackwardEuler, ts::SchemeKind::BDF2, ts::SchemeKind::ThetaMethod,
+        ts::SchemeKind::TRBDF2, ts::SchemeKind::GeneralizedAlpha, ts::SchemeKind::Newmark,
+        ts::SchemeKind::DG0, ts::SchemeKind::DG1, ts::SchemeKind::DG,
+        ts::SchemeKind::CG1, ts::SchemeKind::CG2, ts::SchemeKind::CG};
+    for (const auto scheme : schemes) {
+        for (const auto& clock : clocks) {
+            SCOPED_TRACE(::testing::Message() << "scheme " << static_cast<int>(scheme) << " t0 " << clock.t0
+                                              << " dt " << clock.dt << " steps " << clock.steps);
+            const double t_end = clock.t0 + static_cast<double>(clock.steps) * clock.dt;
+            std::vector<std::pair<double, double>> attempts;
+            (void)runReactionProblem(
+                scheme, clock.dt, t_end, /*lambda=*/1.0, 2, {}, 1.0, 1, 2,
+                ts::CollocationSolveStrategy::Monolithic, 4, 0.0, false, 0.5, 8, 1e-12, 0.0,
+                [&attempts](ts::TimeLoopCallbacks& callbacks, ts::TimeHistory&) {
+                    callbacks.on_step_start = [&attempts](const ts::TimeHistory& h) {
+                        attempts.emplace_back(h.dt(), h.attemptEndTime());
+                    };
+                },
+                {},
+                [&clock](ts::TimeLoopOptions& options, svmp::FE::FieldId) {
+                    options.t0 = clock.t0;
+                    options.max_steps = clock.steps;
+                });
+            ASSERT_EQ(attempts.size(), static_cast<std::size_t>(clock.steps));
+            for (int i = 0; i + 1 < clock.steps; ++i) {
+                EXPECT_EQ(attempts[static_cast<std::size_t>(i)].first, clock.dt) << "step " << i;
+            }
+            EXPECT_EQ(attempts.back().first, clock.last_dt);
+            EXPECT_EQ(attempts.back().second, t_end);
+        }
+    }
 }
 
 TEST(TimeLoopCallbacks,
