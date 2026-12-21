@@ -666,7 +666,8 @@ std::optional<std::vector<double>> evaluateTerms(std::span<const ChannelTerm> te
     return values;
 }
 
-/// {present, on}: on when present and not the boolean false.
+/// {present, on}: on when present and not the boolean false, whatever the
+/// value's type.
 std::pair<bool, bool> conditionOf(const std::string& pattern, const ReadScope& scope)
 {
     std::string name;
@@ -677,10 +678,7 @@ std::pair<bool, bool> conditionOf(const std::string& pattern, const ReadScope& s
     if (const auto* flag = std::get_if<bool>(&value)) {
         return {true, *flag};
     }
-    if (std::holds_alternative<Real>(value) || std::holds_alternative<std::vector<Real>>(value)) {
-        return {true, true};
-    }
-    valueDefect(name, "is read as a condition and holds an integer, a text or named reals");
+    return {true, true};
 }
 
 /// The unsigned integer named @p pattern (a boolean is 0 or 1, a signed

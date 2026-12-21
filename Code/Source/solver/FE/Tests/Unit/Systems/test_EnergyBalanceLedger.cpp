@@ -1492,6 +1492,17 @@ TEST(ChannelModel, PresentIffComparesPresenceWithItsConditions)
     EXPECT_FALSE(rowHolds(any, values));
     values.setAbsent("o");
     EXPECT_TRUE(rowHolds(any, values));
+    // Presence of every value type: an integer, a text and named reals are
+    // present, and a present one of them as a condition is on, even at zero.
+    RecordValues typed;
+    typed.set("o", std::uint64_t{0u}).set("switch", std::int64_t{0});
+    EXPECT_TRUE(rowHolds(row, typed));
+    typed.set("o", std::string("text")).setAbsent("switch");
+    EXPECT_FALSE(rowHolds(row, typed));
+    typed.set("o", std::string("text")).set("switch", std::uint64_t{0u});
+    EXPECT_TRUE(rowHolds(row, typed));
+    typed.setAbsent("o");
+    EXPECT_FALSE(rowHolds(row, typed));
 }
 
 // Consecutive rows with the same component count are evaluated component by
@@ -1656,8 +1667,9 @@ TEST(ChannelModel, ProducerDefectsThrowLogicError)
     values = table();
     values.set("w", 1.0);
     EXPECT_TRUE(throws([&] { (void)checked({}, rows(norm), values); }));
-    values = table();
-    values.set("c", std::uint64_t{1});
+    // A condition the table does not hold (a present value of any type is on).
+    values = RecordValues();
+    values.set("o", 1.0);
     EXPECT_TRUE(throws([&] { (void)checked({}, rows(condition), values); }));
     // The same defects in a derive.
     RecordValues derive_values;

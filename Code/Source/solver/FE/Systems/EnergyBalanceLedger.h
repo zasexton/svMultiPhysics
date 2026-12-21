@@ -203,7 +203,8 @@ struct ChannelTolerance {
  *   the observed value is absent, otherwise differenceIdentityHolds.
  * - PresentIff: operands {observed, condition, ...}; holds when "the
  *   observed value is present" equals "some condition is on", a condition
- *   being on when it is present and is not the boolean false.
+ *   being on when it is present and is not the boolean false (either
+ *   operand of any value type).
  * - RangePerMeasure: operands {observed x, measure A}, terms {lower, upper}
  *   (each the bound per unit measure); fails when x < lower * A - t or
  *   x > upper * A + t, t = (f * epsilon) * max(1, A), a side whose bound is
