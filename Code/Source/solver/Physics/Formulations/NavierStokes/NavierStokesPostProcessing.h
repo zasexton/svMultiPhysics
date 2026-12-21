@@ -45,7 +45,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <span>
@@ -136,7 +135,7 @@ inline constexpr std::array<FE::Real, 3> kGravitationalReferencePoint{{FE::Real{
 // ---------------------------------------------------------------------------
 
 /// FE::level_set::FunctionalGroupRecord::values: the table row of the functional-group catalogue, in declared order.
-/// The endpoint-difference work group's eight printed entries are named backward_euler_<rest>.
+/// The endpoint-difference work group's eight printed entries keep their printed (pre-rename) key names.
 struct FreeSurfaceFunctionalChannel {
     enum : std::size_t {
         liquid_volume, liquid_gas_area, wetted_wall_area, contact_measure, liquid_gas_surface_energy,
@@ -218,664 +217,857 @@ enum FreeSurfaceFunctionalSwitch : std::uint32_t {
 
 /// The functional-group catalogue: the accepted values of one free surface (table row) and of each wall it meets
 /// (instance row), the record's checks as ordered calls with their texts, the declaration's coefficient specs,
-/// selectors, switches and wall tags.  Each identity row keeps the operand order of the recorder it replaces.
+/// selectors, switches and wall tags.  Each identity row keeps the operand order of the recorder it replaces and agrees
+/// within finiteValuesAgree(..., 512); a check against zero reads the constant term +0.0.
 [[nodiscard]] inline const std::shared_ptr<const FE::systems::RecordCatalogue>& freeSurfaceFunctionalGroupCatalogue()
 {
-    using FE::systems::ChannelDeclaration;
-    using FE::systems::ChannelFactor;
-    using FE::systems::ChannelIdentity;
-    using FE::systems::ChannelPresence;
-    using FE::systems::ChannelTerm;
-    using FE::systems::ChannelTolerance;
-    using FE::systems::CheckStep;
-    using FE::systems::ConditionalSpec;
-    using Rule = ChannelIdentity::Rule;
-    using Read = ChannelFactor::Read;
-    using free_surface::StageEvaluated;
+    using FE::params::Spec;
+    using FE::params::ValueType;
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    using Read = FE::systems::ChannelFactor::Read;
+    using Tolerance = FE::systems::ChannelTolerance::Kind;
     using free_surface::StageConstrained;
-    static const std::shared_ptr<const FE::systems::RecordCatalogue> catalogue = [] {
-        const std::string record = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: ";
-        const auto value = [](std::string name) { return ChannelFactor{.name = std::move(name)}; };
-        const auto term = [&](std::vector<std::string> names) {
-            ChannelTerm t;
-            for (auto& name : names) t.factors.push_back(value(std::move(name)));
-            return t;
-        };
-        const ChannelTolerance agree{.kind = ChannelTolerance::Kind::Agree, .factor = 512.0};
-        const ChannelTerm zero{.scale = 0.0};  // the constant +0.0
-        // observed ~ sumInOrder(terms, signs), within finiteValuesAgree(..., 512); the record's own text.
-        const auto identity = [&](std::string observed, std::vector<ChannelTerm> terms, std::string quantity,
-                                  std::vector<int> signs = {}) {
-            return ChannelIdentity{.rule = Rule::LinearCombination, .operands = {std::move(observed)},
-                                   .terms = std::move(terms), .signs = std::move(signs), .tolerance = agree,
-                                   .failure = record + quantity + " is inconsistent"};
-        };
-        // observed ~ the sum over the boundary rows of one per-boundary value.
-        const auto boundary_sum = [&](std::string observed, std::string per_boundary, std::string quantity) {
-            return ChannelIdentity{.rule = Rule::SumOverInstances, .operands = {std::move(observed)},
-                                   .input = "boundary_rows", .terms = {term({std::move(per_boundary)})},
-                                   .tolerance = agree, .failure = record + quantity + " is inconsistent"};
-        };
-        // Two sums of the same nonnegative terms, each with its term count.
-        const auto same_terms = [&](std::string observed, std::string observed_count, std::string expected,
-                                    std::string expected_count, std::string quantity) {
-            return ChannelIdentity{.rule = Rule::LinearCombination, .operands = {std::move(observed)},
-                                   .terms = {term({std::move(expected)})},
-                                   .tolerance = {.kind = ChannelTolerance::Kind::Summation,
-                                                 .term_counts = {std::move(observed_count),
-                                                                 std::move(expected_count)}},
-                                   .failure = record + quantity + " is inconsistent"};
-        };
-        const auto present_iff = [](std::string observed, std::string condition, std::string failure = {}) {
-            return ChannelIdentity{.rule = Rule::PresentIff, .operands = {std::move(observed), std::move(condition)},
-                                   .failure = std::move(failure)};
-        };
-        const auto integer_sum = [](std::vector<std::string> operands, std::string failure = {}) {
-            return ChannelIdentity{.rule = Rule::IntegerSum, .operands = std::move(operands),
-                                   .failure = std::move(failure)};
-        };
-        // Each further channel of an optional group is present exactly when its first channel is.
-        const auto all_or_none = [&](std::vector<ChannelIdentity>& rows, const std::string& first,
-                                     std::initializer_list<const char*> further) {
-            for (const char* channel : further) rows.push_back(present_iff(channel, first));
-        };
-        const auto zero_duration = [](ChannelIdentity row) {
-            row.when_not = "step_length";
-            return row;
-        };
-        const auto when = [](ChannelIdentity row, std::string on) {
-            row.when = std::move(on);
-            return row;
-        };
-        const auto real = [](std::string name, bool nonnegative = false) {
-            return ChannelDeclaration{.name = std::move(name), .nonnegative = nonnegative};
-        };
-        const auto optional = [](std::string name, bool nonnegative = false) {
-            return ChannelDeclaration{.name = std::move(name), .nonnegative = nonnegative,
-                                      .presence = ChannelPresence::Optional};
-        };
-        const auto revision = [](std::string name) {
-            return ChannelDeclaration{.name = std::move(name), .positive = true,
-                                      .presence = ChannelPresence::Optional};
-        };
-
-        FE::systems::RecordCatalogue c{.subject = "free-surface functional group"};
-        c.channels = {
-            // The record's table row: the eight values, then each optional group in today's producer order.
-            real("liquid_volume", true), real("liquid_gas_area", true), real("wetted_wall_area", true),
-            real("contact_measure", true), real("liquid_gas_surface_energy"), real("young_wall_energy"),
-            real("volume_constraint_potential"), real("total_potential"),
-            optional("endpoint_liquid_volume_power"), optional("endpoint_liquid_gas_area_power"),
-            optional("endpoint_wetted_wall_area_power"), optional("endpoint_liquid_gas_surface_energy_power"),
-            optional("endpoint_young_wall_energy_power"), optional("endpoint_volume_constraint_power"),
-            optional("endpoint_total_functional_power"),
-            optional("active_volume_qpoints"), optional("active_volume_liquid_measure", true),
-            optional("kinetic_energy", true), optional("gravitational_energy"),
-            optional("gravitational_potential_power"), optional("active_volume_total_energy"),
-            optional("active_volume_dissipation_qpoints"), optional("active_volume_dissipation_liquid_measure", true),
-            optional("bulk_viscous_dissipation_rate", true),
-            optional("exterior_pressure_surface_qpoints"), optional("exterior_pressure_surface_area", true),
-            optional("exterior_pressure_outward_liquid_flux_rate"), optional("exterior_pressure_power"),
-            revision("backward_euler_previous_velocity_revision"), revision("backward_euler_endpoint_velocity_revision"),
-            optional("endpoint_difference_qpoints"), optional("endpoint_difference_liquid_measure", true),
-            optional("backward_euler_kinetic_before_on_endpoint_domain", true),
-            optional("backward_euler_kinetic_after", true),
-            optional("backward_euler_kinetic_change_on_endpoint_domain"),
-            optional("backward_euler_step_integrated_inertia_work"),
-            optional("backward_euler_time_discretization_loss", true),
-            optional("backward_euler_kinetic_identity_residual"),
-            // A wall's instance row.
-            real("{}wall_wetted_area", true), real("{}wall_contact_measure", true), real("{}wall_young_energy"),
-            optional("{}wall_wetted_area_power"), optional("{}wall_young_energy_power")};
-
-        // The Young energy each wall's declared angle gives it: -((gamma * cos(theta)) * A), exactly +0.0 on a
-        // wall without a declared angle.
-        c.check_derives = {ChannelDeclaration{
-            .name = "{}expected_wall_young_energy",
-            .identity = {.rule = Rule::LinearCombination,
-                         .terms = {ChannelTerm{.factors = {value("declared.surface_tension"),
-                                                           {.name = "{}declared.equilibrium_contact_angle_radians",
-                                                            .read = Read::Cosine},
-                                                           value("{}wall_wetted_area")}}},
-                         .signs = {-1},
-                         .when = "{}declared.equilibrium_contact_angle_radians"}}};
-
-        std::vector<ChannelIdentity> rows;
-        std::vector<CheckStep> steps;
-        const auto step = [&](std::vector<std::string> flags, std::size_t first_row, std::string failure,
-                              std::string instances = {}) {
-            steps.push_back(CheckStep{.flags = std::move(flags), .rows = rows.size() - first_row,
-                                      .instances = std::move(instances),
-                                      .failure = failure.empty() ? std::string{} : record + failure});
-        };
-        // S1: the record's values.
-        step({"liquid_volume", "liquid_gas_area", "wetted_wall_area", "contact_measure", "liquid_gas_surface_energy",
-              "young_wall_energy", "volume_constraint_potential", "total_potential"},
-             rows.size(), "state contains a non-finite value or a negative measure");
-        // S2: each wall, then its Young energy against its declared angle.
-        std::size_t first = rows.size();
-        rows.push_back(integer_sum({"{}out_of_order"}));
-        rows.push_back(identity("{}wall_young_energy", {term({"{}expected_wall_young_energy"})},
-                                "per-wall Young energy"));
-        step({"{}wall_wetted_area", "{}wall_contact_measure", "{}wall_young_energy"}, first,
-             "wall states must be finite, nonnegative in measure, unique, and sorted by marker", "boundary_rows");
-        // S3: the declared walls, the totals and the endpoint power's presence.
-        first = rows.size();
-        rows.push_back(integer_sum({"listed_declared_boundary_count", "declared_boundary_count"},
-                                   record + "a configured Young wall is absent from the state"));
-        rows.push_back(boundary_sum("wetted_wall_area", "{}wall_wetted_area", "total wetted-wall area"));
-        rows.push_back(boundary_sum("contact_measure", "{}wall_contact_measure", "total contact measure"));
-        rows.push_back(identity("liquid_gas_surface_energy", {term({"declared.surface_tension", "liquid_gas_area"})},
-                                "liquid-gas surface energy"));
-        rows.push_back(boundary_sum("young_wall_energy", "{}wall_young_energy", "total Young wall energy"));
-        rows.push_back(identity("volume_constraint_potential", {term({"declared.volume_multiplier", "liquid_volume"})},
-                                "volume-constraint potential"));
-        rows.push_back(identity("total_potential",
-                                {term({"liquid_gas_surface_energy"}), term({"young_wall_energy"}),
-                                 term({"volume_constraint_potential"})},
-                                "total potential"));
-        rows.push_back(present_iff("endpoint_liquid_volume_power", "declared.endpoint_functional_power",
-                                   record + "endpoint functional-power presence does not match the capillary balance "
-                                            "method"));
-        step({}, first, {});
-        // S4: the endpoint functional power.
-        first = rows.size();
-        all_or_none(rows, "endpoint_liquid_volume_power",
-                    {"endpoint_liquid_gas_area_power", "endpoint_wetted_wall_area_power",
-                     "endpoint_liquid_gas_surface_energy_power", "endpoint_young_wall_energy_power",
-                     "endpoint_volume_constraint_power", "endpoint_total_functional_power"});
-        step({"endpoint_liquid_volume_power", "endpoint_liquid_gas_area_power", "endpoint_wetted_wall_area_power",
-              "endpoint_liquid_gas_surface_energy_power", "endpoint_young_wall_energy_power",
-              "endpoint_volume_constraint_power", "endpoint_total_functional_power"},
-             first, "endpoint functional power is inconsistent or non-finite");
-        // S5: each wall's endpoint power.
-        first = rows.size();
-        rows.push_back(present_iff("{}wall_wetted_area_power", "endpoint_liquid_volume_power"));
-        rows.push_back(present_iff("{}wall_young_energy_power", "endpoint_liquid_volume_power"));
-        step({"{}wall_wetted_area_power", "{}wall_young_energy_power"}, first,
-             "endpoint wall-functional power is inconsistent or non-finite", "boundary_rows");
-        // S6: the endpoint power's identities and the active-volume energy's presence.
-        first = rows.size();
-        rows.push_back(boundary_sum("endpoint_wetted_wall_area_power", "{}wall_wetted_area_power",
-                                    "endpoint wetted-wall area power"));
-        rows.push_back(identity("endpoint_liquid_gas_surface_energy_power",
-                                {term({"declared.surface_tension", "endpoint_liquid_gas_area_power"})},
-                                "endpoint liquid-gas surface-energy power"));
-        rows.push_back(boundary_sum("endpoint_young_wall_energy_power", "{}wall_young_energy_power",
-                                    "endpoint Young wall-energy power"));
-        rows.push_back(identity("endpoint_volume_constraint_power",
-                                {term({"declared.volume_multiplier", "endpoint_liquid_volume_power"})},
-                                "endpoint volume-constraint power"));
-        rows.push_back(identity("endpoint_total_functional_power",
-                                {term({"endpoint_liquid_gas_surface_energy_power"}),
-                                 term({"endpoint_young_wall_energy_power"}), term({"endpoint_volume_constraint_power"})},
-                                "endpoint total functional power"));
-        rows.push_back(present_iff("active_volume_qpoints", "declared.active_volume_energy",
-                                   record + "active-volume energy presence does not match the declaration"));
-        step({}, first, {});
-        // S7: the active-volume energy.
-        first = rows.size();
-        all_or_none(rows, "active_volume_qpoints",
-                    {"active_volume_liquid_measure", "kinetic_energy", "gravitational_energy",
-                     "gravitational_potential_power", "active_volume_total_energy"});
-        step({"active_volume_liquid_measure", "kinetic_energy", "gravitational_energy", "gravitational_potential_power",
-              "active_volume_total_energy"},
-             first, "active-volume energy does not match its declaration or geometry revision");
-        // S8: its identities and the dissipation's presence.
-        first = rows.size();
-        rows.push_back(same_terms("active_volume_liquid_measure", "active_volume_qpoints", "liquid_volume",
-                                  "active_volume_qpoints", "active-volume energy liquid measure"));
-        rows.push_back(identity("active_volume_total_energy", {term({"kinetic_energy"}), term({"gravitational_energy"})},
-                                "active-volume total energy"));
-        rows.push_back(present_iff("active_volume_dissipation_qpoints", "declared.active_volume_dissipation",
-                                   record + "active-volume dissipation presence does not match the declaration"));
-        step({}, first, {});
-        // S9: the active-volume dissipation.
-        first = rows.size();
-        all_or_none(rows, "active_volume_dissipation_qpoints",
-                    {"active_volume_dissipation_liquid_measure", "bulk_viscous_dissipation_rate"});
-        step({"active_volume_dissipation_liquid_measure", "bulk_viscous_dissipation_rate"}, first,
-             "active-volume dissipation does not match its declaration or geometry revision");
-        // S10: its identities and the exterior-pressure power's presence.
-        first = rows.size();
-        rows.push_back(same_terms("active_volume_dissipation_liquid_measure", "active_volume_dissipation_qpoints",
-                                  "liquid_volume", "active_volume_dissipation_qpoints",
-                                  "active-volume dissipation liquid measure"));
-        rows.push_back(when(integer_sum({"active_volume_dissipation_qpoints", "active_volume_qpoints"},
-                                        record + "active-volume energy and dissipation quadrature coverage differ"),
-                            "declared.active_volume_energy"));
-        rows.push_back(when(same_terms("active_volume_dissipation_liquid_measure", "active_volume_dissipation_qpoints",
-                                       "active_volume_liquid_measure", "active_volume_qpoints",
-                                       "active-volume energy/dissipation liquid measure"),
-                            "declared.active_volume_energy"));
-        rows.push_back(present_iff("exterior_pressure_surface_qpoints", "declared.external_pressure_power",
-                                   record + "exterior-pressure power presence does not match the declaration"));
-        step({}, first, {});
-        // S11: the exterior-pressure power.
-        first = rows.size();
-        all_or_none(rows, "exterior_pressure_surface_qpoints",
-                    {"exterior_pressure_surface_area", "exterior_pressure_outward_liquid_flux_rate",
-                     "exterior_pressure_power"});
-        step({"exterior_pressure_surface_area", "exterior_pressure_outward_liquid_flux_rate", "exterior_pressure_power"},
-             first, "exterior-pressure power does not match its declaration or geometry revision");
-        // S12: its identities and the endpoint-difference work's declaration.
-        first = rows.size();
-        rows.push_back(same_terms("exterior_pressure_surface_area", "exterior_pressure_surface_qpoints",
-                                  "liquid_gas_area", "exterior_pressure_surface_qpoints",
-                                  "exterior-pressure surface measure"));
-        rows.push_back(identity("exterior_pressure_power",
-                                {term({"declared.external_pressure", "exterior_pressure_outward_liquid_flux_rate"})},
-                                "exterior-pressure power identity", {-1}));
-        {
-            auto row = present_iff("backward_euler_previous_velocity_revision", "declared.active_volume_energy",
-                                   record + "backward-Euler kinetic work requires a declared active-volume energy");
-            row.when_not = "declared.active_volume_energy";
-            rows.push_back(std::move(row));
-        }
-        step({}, first, {});
-        // S13: the endpoint-difference work.
-        first = rows.size();
-        rows.push_back(integer_sum({"endpoint_difference_qpoints", "active_volume_qpoints"}));
-        all_or_none(rows, "backward_euler_previous_velocity_revision",
-                    {"backward_euler_endpoint_velocity_revision", "endpoint_difference_qpoints",
-                     "endpoint_difference_liquid_measure", "backward_euler_kinetic_before_on_endpoint_domain",
-                     "backward_euler_kinetic_after", "backward_euler_kinetic_change_on_endpoint_domain",
-                     "backward_euler_step_integrated_inertia_work", "backward_euler_time_discretization_loss",
-                     "backward_euler_kinetic_identity_residual"});
-        step({"backward_euler_previous_velocity_revision", "backward_euler_endpoint_velocity_revision",
-              "endpoint_difference_liquid_measure", "backward_euler_kinetic_before_on_endpoint_domain",
-              "backward_euler_kinetic_after", "backward_euler_kinetic_change_on_endpoint_domain",
-              "backward_euler_step_integrated_inertia_work", "backward_euler_time_discretization_loss",
-              "backward_euler_kinetic_identity_residual"},
-             first, "backward-Euler kinetic work does not match its declaration or contains an invalid value");
-        // S14: its identities, and on a zero-duration step its baseline.
-        first = rows.size();
-        rows.push_back(same_terms("endpoint_difference_liquid_measure", "endpoint_difference_qpoints", "liquid_volume",
-                                  "endpoint_difference_qpoints", "backward-Euler kinetic-work liquid measure"));
-        rows.push_back(same_terms("endpoint_difference_liquid_measure", "endpoint_difference_qpoints",
-                                  "active_volume_liquid_measure", "active_volume_qpoints",
-                                  "backward-Euler and stored-energy liquid measures"));
-        rows.push_back(same_terms("backward_euler_kinetic_after", "endpoint_difference_qpoints", "kinetic_energy",
-                                  "active_volume_qpoints", "backward-Euler endpoint kinetic energy"));
-        rows.push_back(identity("backward_euler_kinetic_change_on_endpoint_domain",
-                                {term({"backward_euler_kinetic_after"}),
-                                 term({"backward_euler_kinetic_before_on_endpoint_domain"})},
-                                "backward-Euler endpoint-domain kinetic-energy change", {1, -1}));
-        rows.push_back(identity("backward_euler_kinetic_identity_residual",
-                                {term({"backward_euler_step_integrated_inertia_work"}),
-                                 term({"backward_euler_kinetic_change_on_endpoint_domain"}),
-                                 term({"backward_euler_time_discretization_loss"})},
-                                "backward-Euler kinetic identity residual", {1, -1, -1}));
-        rows.push_back(identity("backward_euler_kinetic_identity_residual", {zero}, "backward-Euler kinetic identity"));
-        rows.push_back(zero_duration(
-            integer_sum({"backward_euler_previous_velocity_revision", "backward_euler_endpoint_velocity_revision"},
-                        record + "zero-duration kinetic baseline endpoint revisions differ")));
-        rows.push_back(zero_duration(same_terms("backward_euler_kinetic_before_on_endpoint_domain",
-                                                "endpoint_difference_qpoints", "backward_euler_kinetic_after",
-                                                "endpoint_difference_qpoints", "zero-duration kinetic baseline")));
-        rows.push_back(zero_duration(
-            identity("backward_euler_step_integrated_inertia_work", {zero}, "zero-duration inertia work")));
-        rows.push_back(zero_duration(
-            identity("backward_euler_time_discretization_loss", {zero}, "zero-duration time-discretization loss")));
-        step({}, first, {});
-        c.checks = std::move(rows);
-        c.check_steps = std::move(steps);
-
-        // The declaration's coefficients, selectors, switches, walls and field slot.
-        using FE::params::Spec;
-        using FE::params::ValueType;
-        const auto optional_real = [](std::string key) {
-            return Spec{.key = std::move(key), .type = ValueType::Real, .required = false};
-        };
-        const auto optional_vector = [](std::string key) {
-            return Spec{.key = std::move(key), .type = ValueType::Vec3, .required = false};
-        };
-        const auto positive = [](std::string key) {
-            return Spec{.key = std::move(key), .type = ValueType::Real, .lower_bound = 0.0, .lower_bound_open = true,
-                        .require_finite = true};
-        };
-        c.coefficient_specs = {
-            Spec{.key = "surface_tension", .type = ValueType::Real, .lower_bound = 0.0, .require_finite = true},
-            Spec{.key = "volume_multiplier", .type = ValueType::Real, .require_finite = true},
-            optional_real("density"), optional_vector("gravitational_acceleration"),
-            optional_vector("gravitational_reference_point"), optional_real("dynamic_viscosity"),
-            optional_real("external_pressure")};
-        c.coefficient_conditions = {
-            {.key = "density", .when = active_volume_energy_switch, .spec = positive("density")},
-            {.key = "density", .when = 0u, .spec = std::nullopt},
-            {.key = "gravitational_acceleration",
-             .when = active_volume_energy_switch,
-             .spec = Spec{.key = "gravitational_acceleration", .type = ValueType::Vec3, .require_finite = true}},
-            {.key = "gravitational_acceleration", .when = 0u, .spec = std::nullopt},
-            {.key = "gravitational_reference_point",
-             .when = active_volume_energy_switch,
-             .spec = Spec{.key = "gravitational_reference_point", .type = ValueType::Vec3, .require_finite = true}},
-            {.key = "gravitational_reference_point", .when = 0u, .spec = std::nullopt},
-            {.key = "dynamic_viscosity", .when = active_volume_dissipation_switch, .spec = positive("dynamic_viscosity")},
-            {.key = "dynamic_viscosity", .when = 0u, .spec = std::nullopt},
-            {.key = "external_pressure",
-             .when = external_pressure_power_switch,
-             .spec = Spec{.key = "external_pressure", .type = ValueType::Real, .require_finite = true}},
-            {.key = "external_pressure", .when = 0u, .spec = std::nullopt}};
-        const auto defaulted_zero = [](std::string key) {
-            return Spec{.key = std::move(key), .type = ValueType::Real, .required = false,
-                        .default_value = FE::params::Value{FE::Real{0.0}}};
-        };
-        c.boundary_coefficient_specs = {
-            Spec{.key = "equilibrium_contact_angle_radians", .type = ValueType::Real, .lower_bound = 0.0,
-                 .upper_bound = FE::Real{3.141592653589793238462643383279502884}, .lower_bound_open = true,
-                 .upper_bound_open = true, .require_finite = true},
-            defaulted_zero("mobility"), defaulted_zero("slip_length"), defaulted_zero("dynamic_viscosity")};
-        c.boundary_coefficient_conditions = {
-            {.key = "mobility", .when = StageConstrained, .spec = positive("mobility")},
-            {.key = "mobility", .when = 0u, .spec = std::nullopt},
-            {.key = "slip_length", .when = StageEvaluated, .spec = positive("slip_length")},
-            {.key = "slip_length", .when = 0u, .spec = std::nullopt},
-            {.key = "dynamic_viscosity", .when = StageEvaluated, .spec = positive("dynamic_viscosity")},
-            {.key = "dynamic_viscosity", .when = 0u, .spec = std::nullopt}};
-        c.admissible_boundary_tags = {0u, StageEvaluated, StageEvaluated | StageConstrained};
-        c.selectors = {{.name = "capillary_balance_method", .value = 2u},
-                       {.name = "capillary_balance_qualification", .value = 3u}};
-        c.admissible_selections = {
-            {{.name = "capillary_balance_method", .value = 0u}, {.name = "capillary_balance_qualification", .value = 0u}},
-            {{.name = "capillary_balance_method",
-              .value = static_cast<std::uint32_t>(
-                  free_surface::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity)},
-             {.name = "capillary_balance_qualification",
-              .value = static_cast<std::uint32_t>(
-                  free_surface::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)}}};
-        c.switch_dependencies = {{static_conservative_body_force_switch, active_volume_energy_switch}};
-        c.selector_dependencies = {{endpoint_functional_power_switch, "capillary_balance_method"}};
-        c.single_owner_switches = active_volume_energy_switch | active_volume_dissipation_switch;
-        c.slot_needs = {{.slot = "velocity_field",
-                         .switches = active_volume_energy_switch | active_volume_dissipation_switch |
-                                     external_pressure_power_switch | endpoint_functional_power_switch,
-                         .boundary_tags = StageEvaluated}};
-        c.switch_names = {"active_volume_energy", "static_conservative_body_force_complete",
-                          "active_volume_dissipation", "external_pressure_power", "endpoint_functional_power"};
-        c.tag_names = {"stage_evaluated", "stage_constrained"};
-        c.stage_boundary_tags = StageEvaluated;
-        c.instance_group = "walls";
-        return std::make_shared<const FE::systems::RecordCatalogue>(std::move(c));
-    }();
+    using free_surface::StageEvaluated;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    static const std::shared_ptr<const FE::systems::RecordCatalogue> catalogue =
+        std::make_shared<const FE::systems::RecordCatalogue>(FE::systems::RecordCatalogue{
+            .subject = "free-surface functional group",
+            .channels = {
+                // The record's table row: the eight values, then each optional group in today's producer order.
+                {.name = "liquid_volume", .nonnegative = true},
+                {.name = "liquid_gas_area", .nonnegative = true},
+                {.name = "wetted_wall_area", .nonnegative = true},
+                {.name = "contact_measure", .nonnegative = true},
+                {.name = "liquid_gas_surface_energy"},
+                {.name = "young_wall_energy"},
+                {.name = "volume_constraint_potential"},
+                {.name = "total_potential"},
+                {.name = "endpoint_liquid_volume_power", .presence = kOptional},
+                {.name = "endpoint_liquid_gas_area_power", .presence = kOptional},
+                {.name = "endpoint_wetted_wall_area_power", .presence = kOptional},
+                {.name = "endpoint_liquid_gas_surface_energy_power", .presence = kOptional},
+                {.name = "endpoint_young_wall_energy_power", .presence = kOptional},
+                {.name = "endpoint_volume_constraint_power", .presence = kOptional},
+                {.name = "endpoint_total_functional_power", .presence = kOptional},
+                {.name = "active_volume_qpoints", .presence = kOptional},
+                {.name = "active_volume_liquid_measure", .nonnegative = true, .presence = kOptional},
+                {.name = "kinetic_energy", .nonnegative = true, .presence = kOptional},
+                {.name = "gravitational_energy", .presence = kOptional},
+                {.name = "gravitational_potential_power", .presence = kOptional},
+                {.name = "active_volume_total_energy", .presence = kOptional},
+                {.name = "active_volume_dissipation_qpoints", .presence = kOptional},
+                {.name = "active_volume_dissipation_liquid_measure", .nonnegative = true, .presence = kOptional},
+                {.name = "bulk_viscous_dissipation_rate", .nonnegative = true, .presence = kOptional},
+                {.name = "exterior_pressure_surface_qpoints", .presence = kOptional},
+                {.name = "exterior_pressure_surface_area", .nonnegative = true, .presence = kOptional},
+                {.name = "exterior_pressure_outward_liquid_flux_rate", .presence = kOptional},
+                {.name = "exterior_pressure_power", .presence = kOptional},
+                {.name = "backward_euler_previous_velocity_revision", .positive = true, .presence = kOptional},
+                {.name = "backward_euler_endpoint_velocity_revision", .positive = true, .presence = kOptional},
+                {.name = "endpoint_difference_qpoints", .presence = kOptional},
+                {.name = "endpoint_difference_liquid_measure", .nonnegative = true, .presence = kOptional},
+                {.name = "backward_euler_kinetic_before_on_endpoint_domain", .nonnegative = true,
+                 .presence = kOptional},
+                {.name = "backward_euler_kinetic_after", .nonnegative = true, .presence = kOptional},
+                {.name = "backward_euler_kinetic_change_on_endpoint_domain", .presence = kOptional},
+                {.name = "backward_euler_step_integrated_inertia_work", .presence = kOptional},
+                {.name = "backward_euler_time_discretization_loss", .nonnegative = true, .presence = kOptional},
+                {.name = "backward_euler_kinetic_identity_residual", .presence = kOptional},
+                // A wall's instance row.
+                {.name = "{}wall_wetted_area", .nonnegative = true},
+                {.name = "{}wall_contact_measure", .nonnegative = true},
+                {.name = "{}wall_young_energy"},
+                {.name = "{}wall_wetted_area_power", .presence = kOptional},
+                {.name = "{}wall_young_energy_power", .presence = kOptional},
+            },
+            // The rows of the ordered steps S2-S14 (S1 has none), in step order; check_steps gives each step's count.
+            .checks = {
+                // S2 (2 rows): each wall, then its Young energy against its declared angle.
+                {.rule = Rule::IntegerSum, .operands = {"{}out_of_order"}},
+                {.rule = Rule::LinearCombination, .operands = {"{}wall_young_energy"},
+                 .terms = {{.factors = {{"{}expected_wall_young_energy"}}}}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "per-wall Young energy is inconsistent"},
+                // S3 (8 rows): the declared walls, the totals and the endpoint power's presence.
+                {.rule = Rule::IntegerSum, .operands = {"listed_declared_boundary_count", "declared_boundary_count"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "a configured Young wall is absent from the state"},
+                {.rule = Rule::SumOverInstances, .operands = {"wetted_wall_area"}, .input = "boundary_rows",
+                 .terms = {{.factors = {{"{}wall_wetted_area"}}}}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "total wetted-wall area is inconsistent"},
+                {.rule = Rule::SumOverInstances, .operands = {"contact_measure"}, .input = "boundary_rows",
+                 .terms = {{.factors = {{"{}wall_contact_measure"}}}}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "total contact measure is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"liquid_gas_surface_energy"},
+                 .terms = {{.factors = {{"declared.surface_tension"}, {"liquid_gas_area"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "liquid-gas surface energy is inconsistent"},
+                {.rule = Rule::SumOverInstances, .operands = {"young_wall_energy"}, .input = "boundary_rows",
+                 .terms = {{.factors = {{"{}wall_young_energy"}}}}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "total Young wall energy is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"volume_constraint_potential"},
+                 .terms = {{.factors = {{"declared.volume_multiplier"}, {"liquid_volume"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "volume-constraint potential is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"total_potential"},
+                 .terms = {{.factors = {{"liquid_gas_surface_energy"}}}, {.factors = {{"young_wall_energy"}}},
+                           {.factors = {{"volume_constraint_potential"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "total potential is inconsistent"},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_liquid_volume_power", "declared.endpoint_functional_power"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint functional-power presence does not match the capillary balance method"},
+                // S4 (6 rows): the endpoint functional power, all or none.
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_liquid_gas_area_power", "endpoint_liquid_volume_power"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_wetted_wall_area_power", "endpoint_liquid_volume_power"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_liquid_gas_surface_energy_power", "endpoint_liquid_volume_power"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_young_wall_energy_power", "endpoint_liquid_volume_power"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_volume_constraint_power", "endpoint_liquid_volume_power"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_total_functional_power", "endpoint_liquid_volume_power"}},
+                // S5 (2 rows): each wall's endpoint power.
+                {.rule = Rule::PresentIff, .operands = {"{}wall_wetted_area_power", "endpoint_liquid_volume_power"}},
+                {.rule = Rule::PresentIff, .operands = {"{}wall_young_energy_power", "endpoint_liquid_volume_power"}},
+                // S6 (6 rows): the endpoint power's identities and the active-volume energy's presence.
+                {.rule = Rule::SumOverInstances, .operands = {"endpoint_wetted_wall_area_power"},
+                 .input = "boundary_rows", .terms = {{.factors = {{"{}wall_wetted_area_power"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint wetted-wall area power is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"endpoint_liquid_gas_surface_energy_power"},
+                 .terms = {{.factors = {{"declared.surface_tension"}, {"endpoint_liquid_gas_area_power"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint liquid-gas surface-energy power is inconsistent"},
+                {.rule = Rule::SumOverInstances, .operands = {"endpoint_young_wall_energy_power"},
+                 .input = "boundary_rows", .terms = {{.factors = {{"{}wall_young_energy_power"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint Young wall-energy power is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"endpoint_volume_constraint_power"},
+                 .terms = {{.factors = {{"declared.volume_multiplier"}, {"endpoint_liquid_volume_power"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint volume-constraint power is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"endpoint_total_functional_power"},
+                 .terms = {{.factors = {{"endpoint_liquid_gas_surface_energy_power"}}},
+                           {.factors = {{"endpoint_young_wall_energy_power"}}},
+                           {.factors = {{"endpoint_volume_constraint_power"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint total functional power is inconsistent"},
+                {.rule = Rule::PresentIff, .operands = {"active_volume_qpoints", "declared.active_volume_energy"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume energy presence does not match the declaration"},
+                // S7 (5 rows): the active-volume energy, all or none.
+                {.rule = Rule::PresentIff, .operands = {"active_volume_liquid_measure", "active_volume_qpoints"}},
+                {.rule = Rule::PresentIff, .operands = {"kinetic_energy", "active_volume_qpoints"}},
+                {.rule = Rule::PresentIff, .operands = {"gravitational_energy", "active_volume_qpoints"}},
+                {.rule = Rule::PresentIff, .operands = {"gravitational_potential_power", "active_volume_qpoints"}},
+                {.rule = Rule::PresentIff, .operands = {"active_volume_total_energy", "active_volume_qpoints"}},
+                // S8 (3 rows): its identities and the dissipation's presence.
+                {.rule = Rule::LinearCombination, .operands = {"active_volume_liquid_measure"},
+                 .terms = {{.factors = {{"liquid_volume"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"active_volume_qpoints", "active_volume_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume energy liquid measure is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"active_volume_total_energy"},
+                 .terms = {{.factors = {{"kinetic_energy"}}}, {.factors = {{"gravitational_energy"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume total energy is inconsistent"},
+                {.rule = Rule::PresentIff,
+                 .operands = {"active_volume_dissipation_qpoints", "declared.active_volume_dissipation"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume dissipation presence does not match the declaration"},
+                // S9 (2 rows): the active-volume dissipation, all or none.
+                {.rule = Rule::PresentIff,
+                 .operands = {"active_volume_dissipation_liquid_measure", "active_volume_dissipation_qpoints"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"bulk_viscous_dissipation_rate", "active_volume_dissipation_qpoints"}},
+                // S10 (4 rows): its identities and the exterior-pressure power's presence.
+                {.rule = Rule::LinearCombination, .operands = {"active_volume_dissipation_liquid_measure"},
+                 .terms = {{.factors = {{"liquid_volume"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"active_volume_dissipation_qpoints",
+                                               "active_volume_dissipation_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume dissipation liquid measure is inconsistent"},
+                {.rule = Rule::IntegerSum, .operands = {"active_volume_dissipation_qpoints", "active_volume_qpoints"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume energy and dissipation quadrature coverage differ",
+                 .when = "declared.active_volume_energy"},
+                {.rule = Rule::LinearCombination, .operands = {"active_volume_dissipation_liquid_measure"},
+                 .terms = {{.factors = {{"active_volume_liquid_measure"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"active_volume_dissipation_qpoints", "active_volume_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume energy/dissipation liquid measure is inconsistent",
+                 .when = "declared.active_volume_energy"},
+                {.rule = Rule::PresentIff,
+                 .operands = {"exterior_pressure_surface_qpoints", "declared.external_pressure_power"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "exterior-pressure power presence does not match the declaration"},
+                // S11 (3 rows): the exterior-pressure power, all or none.
+                {.rule = Rule::PresentIff,
+                 .operands = {"exterior_pressure_surface_area", "exterior_pressure_surface_qpoints"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"exterior_pressure_outward_liquid_flux_rate", "exterior_pressure_surface_qpoints"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"exterior_pressure_power", "exterior_pressure_surface_qpoints"}},
+                // S12 (3 rows): its identities and the endpoint-difference work's declaration.
+                {.rule = Rule::LinearCombination, .operands = {"exterior_pressure_surface_area"},
+                 .terms = {{.factors = {{"liquid_gas_area"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"exterior_pressure_surface_qpoints",
+                                               "exterior_pressure_surface_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "exterior-pressure surface measure is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"exterior_pressure_power"},
+                 .terms = {{.factors = {{"declared.external_pressure"},
+                                        {"exterior_pressure_outward_liquid_flux_rate"}}}},
+                 .signs = {-1}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "exterior-pressure power identity is inconsistent"},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_previous_velocity_revision", "declared.active_volume_energy"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler kinetic work requires a declared active-volume energy",
+                 .when_not = "declared.active_volume_energy"},
+                // S13 (10 rows): the endpoint-difference work's coverage, then all or none.
+                {.rule = Rule::IntegerSum, .operands = {"endpoint_difference_qpoints", "active_volume_qpoints"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_endpoint_velocity_revision",
+                              "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_difference_qpoints", "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"endpoint_difference_liquid_measure", "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_kinetic_before_on_endpoint_domain",
+                              "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_kinetic_after", "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_kinetic_change_on_endpoint_domain",
+                              "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_step_integrated_inertia_work",
+                              "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_time_discretization_loss", "backward_euler_previous_velocity_revision"}},
+                {.rule = Rule::PresentIff,
+                 .operands = {"backward_euler_kinetic_identity_residual", "backward_euler_previous_velocity_revision"}},
+                // S14 (10 rows): its identities, and on a zero-duration step its baseline.
+                {.rule = Rule::LinearCombination, .operands = {"endpoint_difference_liquid_measure"},
+                 .terms = {{.factors = {{"liquid_volume"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"endpoint_difference_qpoints", "endpoint_difference_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler kinetic-work liquid measure is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"endpoint_difference_liquid_measure"},
+                 .terms = {{.factors = {{"active_volume_liquid_measure"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"endpoint_difference_qpoints", "active_volume_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler and stored-energy liquid measures is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_after"},
+                 .terms = {{.factors = {{"kinetic_energy"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"endpoint_difference_qpoints", "active_volume_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler endpoint kinetic energy is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_change_on_endpoint_domain"},
+                 .terms = {{.factors = {{"backward_euler_kinetic_after"}}},
+                           {.factors = {{"backward_euler_kinetic_before_on_endpoint_domain"}}}},
+                 .signs = {1, -1}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler endpoint-domain kinetic-energy change is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_identity_residual"},
+                 .terms = {{.factors = {{"backward_euler_step_integrated_inertia_work"}}},
+                           {.factors = {{"backward_euler_kinetic_change_on_endpoint_domain"}}},
+                           {.factors = {{"backward_euler_time_discretization_loss"}}}},
+                 .signs = {1, -1, -1}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler kinetic identity residual is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_identity_residual"},
+                 .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler kinetic identity is inconsistent"},
+                {.rule = Rule::IntegerSum,
+                 .operands = {"backward_euler_previous_velocity_revision", "backward_euler_endpoint_velocity_revision"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "zero-duration kinetic baseline endpoint revisions differ",
+                 .when_not = "step_length"},
+                {.rule = Rule::LinearCombination, .operands = {"backward_euler_kinetic_before_on_endpoint_domain"},
+                 .terms = {{.factors = {{"backward_euler_kinetic_after"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"endpoint_difference_qpoints", "endpoint_difference_qpoints"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "zero-duration kinetic baseline is inconsistent",
+                 .when_not = "step_length"},
+                {.rule = Rule::LinearCombination, .operands = {"backward_euler_step_integrated_inertia_work"},
+                 .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "zero-duration inertia work is inconsistent",
+                 .when_not = "step_length"},
+                {.rule = Rule::LinearCombination, .operands = {"backward_euler_time_discretization_loss"},
+                 .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "zero-duration time-discretization loss is inconsistent",
+                 .when_not = "step_length"},
+            },
+            // The declaration's coefficients, selectors, switches, walls and field slot.
+            .coefficient_specs = {
+                Spec{.key = "surface_tension", .type = ValueType::Real, .lower_bound = 0.0, .require_finite = true},
+                Spec{.key = "volume_multiplier", .type = ValueType::Real, .require_finite = true},
+                Spec{.key = "density", .type = ValueType::Real, .required = false},
+                Spec{.key = "gravitational_acceleration", .type = ValueType::Vec3, .required = false},
+                Spec{.key = "gravitational_reference_point", .type = ValueType::Vec3, .required = false},
+                Spec{.key = "dynamic_viscosity", .type = ValueType::Real, .required = false},
+                Spec{.key = "external_pressure", .type = ValueType::Real, .required = false},
+            },
+            .coefficient_conditions = {
+                {.key = "density",
+                 .when = active_volume_energy_switch,
+                 .spec = Spec{.key = "density", .type = ValueType::Real, .lower_bound = 0.0, .lower_bound_open = true,
+                              .require_finite = true}},
+                {.key = "density", .when = 0u, .spec = std::nullopt},
+                {.key = "gravitational_acceleration",
+                 .when = active_volume_energy_switch,
+                 .spec = Spec{.key = "gravitational_acceleration", .type = ValueType::Vec3, .require_finite = true}},
+                {.key = "gravitational_acceleration", .when = 0u, .spec = std::nullopt},
+                {.key = "gravitational_reference_point",
+                 .when = active_volume_energy_switch,
+                 .spec = Spec{.key = "gravitational_reference_point", .type = ValueType::Vec3, .require_finite = true}},
+                {.key = "gravitational_reference_point", .when = 0u, .spec = std::nullopt},
+                {.key = "dynamic_viscosity",
+                 .when = active_volume_dissipation_switch,
+                 .spec = Spec{.key = "dynamic_viscosity", .type = ValueType::Real, .lower_bound = 0.0,
+                              .lower_bound_open = true, .require_finite = true}},
+                {.key = "dynamic_viscosity", .when = 0u, .spec = std::nullopt},
+                {.key = "external_pressure",
+                 .when = external_pressure_power_switch,
+                 .spec = Spec{.key = "external_pressure", .type = ValueType::Real, .require_finite = true}},
+                {.key = "external_pressure", .when = 0u, .spec = std::nullopt},
+            },
+            .boundary_coefficient_specs = {
+                Spec{.key = "equilibrium_contact_angle_radians", .type = ValueType::Real, .lower_bound = 0.0,
+                     .upper_bound = FE::Real{3.141592653589793238462643383279502884}, .lower_bound_open = true,
+                     .upper_bound_open = true, .require_finite = true},
+                Spec{.key = "mobility", .type = ValueType::Real, .required = false,
+                     .default_value = FE::params::Value{FE::Real{0.0}}},
+                Spec{.key = "slip_length", .type = ValueType::Real, .required = false,
+                     .default_value = FE::params::Value{FE::Real{0.0}}},
+                Spec{.key = "dynamic_viscosity", .type = ValueType::Real, .required = false,
+                     .default_value = FE::params::Value{FE::Real{0.0}}},
+            },
+            .boundary_coefficient_conditions = {
+                {.key = "mobility",
+                 .when = StageConstrained,
+                 .spec = Spec{.key = "mobility", .type = ValueType::Real, .lower_bound = 0.0, .lower_bound_open = true,
+                              .require_finite = true}},
+                {.key = "mobility", .when = 0u, .spec = std::nullopt},
+                {.key = "slip_length",
+                 .when = StageEvaluated,
+                 .spec = Spec{.key = "slip_length", .type = ValueType::Real, .lower_bound = 0.0,
+                              .lower_bound_open = true, .require_finite = true}},
+                {.key = "slip_length", .when = 0u, .spec = std::nullopt},
+                {.key = "dynamic_viscosity",
+                 .when = StageEvaluated,
+                 .spec = Spec{.key = "dynamic_viscosity", .type = ValueType::Real, .lower_bound = 0.0,
+                              .lower_bound_open = true, .require_finite = true}},
+                {.key = "dynamic_viscosity", .when = 0u, .spec = std::nullopt},
+            },
+            .admissible_boundary_tags = {0u, StageEvaluated, StageEvaluated | StageConstrained},
+            .selectors = {{.name = "capillary_balance_method", .value = 2u},
+                          {.name = "capillary_balance_qualification", .value = 3u}},
+            .admissible_selections = {
+                {{.name = "capillary_balance_method", .value = 0u},
+                 {.name = "capillary_balance_qualification", .value = 0u}},
+                {{.name = "capillary_balance_method",
+                  .value = static_cast<std::uint32_t>(
+                      free_surface::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity)},
+                 {.name = "capillary_balance_qualification",
+                  .value = static_cast<std::uint32_t>(
+                      free_surface::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)}},
+            },
+            .switch_dependencies = {{static_conservative_body_force_switch, active_volume_energy_switch}},
+            .selector_dependencies = {{endpoint_functional_power_switch, "capillary_balance_method"}},
+            .single_owner_switches = active_volume_energy_switch | active_volume_dissipation_switch,
+            .slot_needs = {{.slot = "velocity_field",
+                            .switches = active_volume_energy_switch | active_volume_dissipation_switch |
+                                        external_pressure_power_switch | endpoint_functional_power_switch,
+                            .boundary_tags = StageEvaluated}},
+            // S1-S14: each step's flags, its row count in checks and its text.
+            .check_steps = {
+                // S1: the record's values.
+                {.flags = {"liquid_volume", "liquid_gas_area", "wetted_wall_area", "contact_measure",
+                           "liquid_gas_surface_energy", "young_wall_energy", "volume_constraint_potential",
+                           "total_potential"},
+                 .rows = 0u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "state contains a non-finite value or a negative measure"},
+                // S2: each wall.
+                {.flags = {"{}wall_wetted_area", "{}wall_contact_measure", "{}wall_young_energy"},
+                 .rows = 2u,
+                 .instances = "boundary_rows",
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "wall states must be finite, nonnegative in measure, unique, and sorted by marker"},
+                // S3: the declared walls, the totals and the endpoint power's presence.
+                {.rows = 8u},
+                // S4: the endpoint functional power.
+                {.flags = {"endpoint_liquid_volume_power", "endpoint_liquid_gas_area_power",
+                           "endpoint_wetted_wall_area_power", "endpoint_liquid_gas_surface_energy_power",
+                           "endpoint_young_wall_energy_power", "endpoint_volume_constraint_power",
+                           "endpoint_total_functional_power"},
+                 .rows = 6u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint functional power is inconsistent or non-finite"},
+                // S5: each wall's endpoint power.
+                {.flags = {"{}wall_wetted_area_power", "{}wall_young_energy_power"},
+                 .rows = 2u,
+                 .instances = "boundary_rows",
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "endpoint wall-functional power is inconsistent or non-finite"},
+                // S6: the endpoint power's identities and the active-volume energy's presence.
+                {.rows = 6u},
+                // S7: the active-volume energy.
+                {.flags = {"active_volume_liquid_measure", "kinetic_energy", "gravitational_energy",
+                           "gravitational_potential_power", "active_volume_total_energy"},
+                 .rows = 5u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume energy does not match its declaration or geometry revision"},
+                // S8: its identities and the dissipation's presence.
+                {.rows = 3u},
+                // S9: the active-volume dissipation.
+                {.flags = {"active_volume_dissipation_liquid_measure", "bulk_viscous_dissipation_rate"},
+                 .rows = 2u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "active-volume dissipation does not match its declaration or geometry revision"},
+                // S10: its identities and the exterior-pressure power's presence.
+                {.rows = 4u},
+                // S11: the exterior-pressure power.
+                {.flags = {"exterior_pressure_surface_area", "exterior_pressure_outward_liquid_flux_rate",
+                           "exterior_pressure_power"},
+                 .rows = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "exterior-pressure power does not match its declaration or geometry revision"},
+                // S12: its identities and the endpoint-difference work's declaration.
+                {.rows = 3u},
+                // S13: the endpoint-difference work.
+                {.flags = {"backward_euler_previous_velocity_revision", "backward_euler_endpoint_velocity_revision",
+                           "endpoint_difference_liquid_measure", "backward_euler_kinetic_before_on_endpoint_domain",
+                           "backward_euler_kinetic_after", "backward_euler_kinetic_change_on_endpoint_domain",
+                           "backward_euler_step_integrated_inertia_work", "backward_euler_time_discretization_loss",
+                           "backward_euler_kinetic_identity_residual"},
+                 .rows = 10u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "backward-Euler kinetic work does not match its declaration or contains an invalid value"},
+                // S14: its identities, and on a zero-duration step its baseline.
+                {.rows = 10u},
+            },
+            .switch_names = {"active_volume_energy", "static_conservative_body_force_complete",
+                             "active_volume_dissipation", "external_pressure_power", "endpoint_functional_power"},
+            .tag_names = {"stage_evaluated", "stage_constrained"},
+            .stage_boundary_tags = StageEvaluated,
+            .instance_group = "walls",
+            // The Young energy each wall's declared angle gives it: -((gamma * cos(theta)) * A), exactly +0.0 on a
+            // wall without a declared angle.
+            .check_derives = {
+                {.name = "{}expected_wall_young_energy",
+                 .identity = {.rule = Rule::LinearCombination,
+                              .terms = {{.factors = {{"declared.surface_tension"},
+                                                     {"{}declared.equilibrium_contact_angle_radians", Read::Cosine},
+                                                     {"{}wall_wetted_area"}}}},
+                              .signs = {-1},
+                              .when = "{}declared.equilibrium_contact_angle_radians"}},
+            },
+        });
     return catalogue;
 }
 
 /// The contact-stage catalogue: one accepted contact stage of a free surface (table row) and each contact wall
 /// (instance row), with the stage's checks as ordered calls; the walls' declared coefficients and tags are the
-/// functional group's.
+/// functional group's.  The integral bounds agree within (1024 * epsilon) * max(1, scale), each identity within
+/// finiteValuesAgree(..., 512).
 [[nodiscard]] inline const std::shared_ptr<const FE::systems::RecordCatalogue>& freeSurfaceContactStageCatalogue()
 {
-    using FE::systems::ChannelDeclaration;
-    using FE::systems::ChannelFactor;
-    using FE::systems::ChannelIdentity;
-    using FE::systems::ChannelPresence;
-    using FE::systems::ChannelTerm;
-    using FE::systems::ChannelTolerance;
-    using FE::systems::CheckStep;
-    using Rule = ChannelIdentity::Rule;
-    using Read = ChannelFactor::Read;
-    static const std::shared_ptr<const FE::systems::RecordCatalogue> catalogue = [] {
-        const std::string record = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: ";
-        const auto value = [](std::string name, Read read = Read::Value) {
-            return ChannelFactor{.name = std::move(name), .read = read};
-        };
-        const auto term = [&](std::vector<std::string> names) {
-            ChannelTerm t;
-            for (auto& name : names) t.factors.push_back(value(std::move(name)));
-            return t;
-        };
-        const ChannelTolerance agree{.kind = ChannelTolerance::Kind::Agree, .factor = 512.0};
-        const ChannelTolerance bound{.kind = ChannelTolerance::Kind::Agree, .factor = 1024.0};
-        const auto identity = [&](std::string observed, std::vector<ChannelTerm> terms, std::string quantity,
-                                  std::vector<int> signs = {}) {
-            return ChannelIdentity{.rule = Rule::LinearCombination, .operands = {std::move(observed)},
-                                   .terms = std::move(terms), .signs = std::move(signs), .tolerance = agree,
-                                   .failure = record + quantity + " is inconsistent"};
-        };
-        const auto real = [](std::string name, bool nonnegative = false, std::size_t components = 1u) {
-            return ChannelDeclaration{.name = std::move(name), .nonnegative = nonnegative, .components = components};
-        };
-        const auto count = [](std::string name) { return ChannelDeclaration{.name = std::move(name)}; };
-        const auto mean = [](std::string name) {
-            return ChannelDeclaration{.name = std::move(name), .presence = ChannelPresence::Optional};
-        };
-
-        FE::systems::RecordCatalogue c{.subject = "free-surface contact stage"};
-        c.channels = {
-            real("contact_stage_measure", true), real("contact_stage_wetted_wall_measure", true),
-            real("contact_stage_line_friction_dissipation", true), real("contact_stage_wall_slip_dissipation", true),
-            real("contact_stage_total_dissipation", true),
-            count("{}contact_qpoints"), count("{}contact_advancing_qpoints"), count("{}contact_receding_qpoints"),
-            count("{}contact_stationary_qpoints"), real("{}contact_measure", true),
-            real("{}contact_dynamic_angle_integral"), real("{}contact_dynamic_cosine_integral"),
-            real("{}contact_speed_integral"), real("{}contact_speed_squared_integral", true),
-            real("{}contact_constitutive_residual_integral"),
-            real("{}contact_absolute_constitutive_residual_integral", true),
-            real("{}contact_line_friction_dissipation", true), count("{}contact_wetted_wall_qpoints"),
-            real("{}contact_wetted_wall_measure", true), real("{}contact_wall_slip_speed_integral", true),
-            real("{}contact_wall_slip_speed_squared_integral", true), real("{}contact_wall_slip_dissipation", true),
-            real("{}contact_wall_tangential_velocity_integral", false, 3u),
-            real("{}contact_position_integral", false, 3u), real("{}contact_wall_normal_integral", false, 3u),
-            real("{}contact_footprint_direction_integral", false, 3u),
-            real("{}contact_line_tangent_integral", false, 3u),
-            mean("{}contact_mean_dynamic_angle_radians"), mean("{}contact_mean_dynamic_cosine"),
-            mean("{}contact_mean_speed"), mean("{}contact_mean_constitutive_residual"),
-            mean("{}contact_mean_absolute_constitutive_residual"), mean("{}contact_mean_wall_slip_speed"),
-            real("{}contact_mean_wall_tangential_velocity", false, 3u), real("{}contact_mean_position", false, 3u),
-            real("{}contact_mean_wall_normal", false, 3u), real("{}contact_mean_footprint_direction", false, 3u),
-            real("{}contact_mean_contact_line_tangent", false, 3u), count("{}contact_motion")};
-
-        // The derives the wall's identities read: cos(theta) A - int cos theta_d; the line-friction residual
-        // int s / M and dissipation int s^2 / M of a constrained wall (exactly +0.0 otherwise); 1 / A and 1 / A_w.
-        const auto derive = [](std::string name, std::vector<ChannelTerm> terms, std::vector<int> signs = {},
-                               std::string on = {}) {
-            return ChannelDeclaration{.name = std::move(name),
-                                      .identity = {.rule = Rule::LinearCombination, .terms = std::move(terms),
-                                                   .signs = std::move(signs), .when = std::move(on)}};
-        };
-        const auto quotient = [&](std::string numerator, std::string denominator) {
-            ChannelTerm t;
-            if (!numerator.empty()) t.factors.push_back(value(std::move(numerator)));
-            t.divisors.push_back(value(std::move(denominator)));
-            return t;
-        };
-        c.check_derives = {
-            derive("{}cosine_deficit",
-                   {ChannelTerm{.factors = {value("{}declared.equilibrium_contact_angle_radians", Read::Cosine),
-                                            value("{}contact_measure")}},
-                    term({"{}contact_dynamic_cosine_integral"})},
-                   {1, -1}),
-            derive("{}line_friction_residual", {quotient("{}contact_speed_integral", "{}declared.mobility")}, {},
-                   "{}declared.stage_constrained"),
-            derive("{}expected_line_friction_dissipation",
-                   {quotient("{}contact_speed_squared_integral", "{}declared.mobility")}, {},
-                   "{}declared.stage_constrained"),
-            derive("{}inverse_contact_measure", {quotient({}, "{}contact_measure")}, {}, "{}contact_measure"),
-            derive("{}inverse_wetted_wall_measure", {quotient({}, "{}contact_wetted_wall_measure")}, {},
-                   "{}contact_wetted_wall_measure")};
-
-        std::vector<ChannelIdentity> rows;
-        std::vector<CheckStep> steps;
-        // T1: the stage's totals and its walls against the declared contact walls.
-        rows.push_back(ChannelIdentity{.rule = Rule::IntegerSum,
-                                       .operands = {"boundary_row_count", "declared_boundary_count"}});
-        steps.push_back(CheckStep{.flags = {"contact_stage_measure", "contact_stage_wetted_wall_measure",
-                                            "contact_stage_line_friction_dissipation",
-                                            "contact_stage_wall_slip_dissipation", "contact_stage_total_dissipation"},
-                                  .rows = 1u,
-                                  .failure = record + "contact-stage coefficients do not match the declaration"});
-        // T2: each wall.
-        std::size_t first = rows.size();
-        rows.push_back(ChannelIdentity{.rule = Rule::IntegerSum, .operands = {"{}out_of_order"}});
-        rows.push_back(ChannelIdentity{.rule = Rule::IntegerSum,
-                                       .operands = {"{}contact_qpoints", "{}contact_advancing_qpoints",
-                                                    "{}contact_receding_qpoints", "{}contact_stationary_qpoints"}});
-        rows.push_back(ChannelIdentity{.rule = Rule::PresentIffPositive, .operands = {"{}contact_qpoints"},
-                                       .terms = {term({"{}contact_measure"})}});
-        rows.push_back(ChannelIdentity{.rule = Rule::PresentIffPositive, .operands = {"{}contact_wetted_wall_qpoints"},
-                                       .terms = {term({"{}contact_wetted_wall_measure"})}});
-        const std::string bounds = record + "contact-stage integral bounds are inconsistent";
-        const auto constant = [](FE::Real scale) { return ChannelTerm{.scale = scale}; };
-        rows.push_back(ChannelIdentity{.rule = Rule::RangePerMeasure,
-                                       .operands = {"{}contact_dynamic_angle_integral", "{}contact_measure"},
-                                       .terms = {constant(0.0), constant(FE::Real{3.141592653589793238462643383279502884})},
-                                       .tolerance = bound, .failure = bounds});
-        rows.push_back(ChannelIdentity{.rule = Rule::RangePerMeasure,
-                                       .operands = {"{}contact_dynamic_cosine_integral", "{}contact_measure"},
-                                       .terms = {constant(-1.0), constant(1.0)}, .tolerance = bound,
-                                       .failure = bounds});
-        for (const char* frame : {"{}contact_wall_normal_integral", "{}contact_footprint_direction_integral",
-                                  "{}contact_line_tangent_integral"}) {
-            rows.push_back(ChannelIdentity{.rule = Rule::UnitVectorPerMeasure, .operands = {frame, "{}contact_measure"},
-                                           .tolerance = bound, .failure = bounds});
-        }
-        ChannelTerm speed_moment = term({"{}contact_speed_squared_integral", "{}contact_measure"});
-        ChannelTerm speed_square = term({"{}contact_speed_integral", "{}contact_speed_integral"});
-        ChannelTerm speed_moment_magnitude = speed_moment;
-        speed_moment_magnitude.absolute = true;
-        rows.push_back(ChannelIdentity{.rule = Rule::BoundedDifference,
-                                       .terms = {speed_moment, speed_square, speed_moment_magnitude, speed_square},
-                                       .tolerance = bound, .failure = bounds});
-        ChannelTerm residual_magnitude = term({"{}contact_constitutive_residual_integral"});
-        residual_magnitude.absolute = true;
-        rows.push_back(ChannelIdentity{.rule = Rule::MomentBound,
-                                       .terms = {residual_magnitude,
-                                                 term({"{}contact_absolute_constitutive_residual_integral"})},
-                                       .tolerance = {.kind = ChannelTolerance::Kind::MomentBound, .factor = 1024.0},
-                                       .failure = bounds});
-        const ChannelTerm slip_moment = term({"{}contact_wall_slip_speed_squared_integral", "{}contact_wetted_wall_measure"});
-        const ChannelTerm slip_square = term({"{}contact_wall_slip_speed_integral", "{}contact_wall_slip_speed_integral"});
-        const ChannelTerm tangential_square{
-            .factors = {value("{}contact_wall_tangential_velocity_integral", Read::Norm),
-                        value("{}contact_wall_tangential_velocity_integral", Read::Norm)}};
-        rows.push_back(ChannelIdentity{.rule = Rule::BoundedDifference,
-                                       .terms = {slip_moment, slip_square, slip_moment, slip_square, tangential_square},
-                                       .tolerance = bound, .failure = bounds});
-        rows.push_back(ChannelIdentity{.rule = Rule::BoundedDifference,
-                                       .terms = {slip_moment, tangential_square, slip_moment, slip_square,
-                                                 tangential_square},
-                                       .tolerance = bound, .failure = bounds});
-        rows.push_back(identity("{}contact_constitutive_residual_integral",
-                                {term({"{}line_friction_residual"}), term({"declared.surface_tension", "{}cosine_deficit"})},
-                                "contact-stage law residual integral", {1, -1}));
-        rows.push_back(identity("{}contact_line_friction_dissipation", {term({"{}expected_line_friction_dissipation"})},
-                                "contact-stage line-friction dissipation identity"));
-        rows.push_back(identity("{}contact_wall_slip_dissipation",
-                                {ChannelTerm{.factors = {value("{}declared.dynamic_viscosity"),
-                                                         value("{}contact_wall_slip_speed_squared_integral")},
-                                             .divisors = {value("{}declared.slip_length")},
-                                             .leading_factors = 1u}},
-                                "contact-stage wall-slip dissipation identity"));
-        const std::string mean_presence = record + "contact-stage mean presence does not match its measure";
-        for (const char* scalar_mean : {"{}contact_mean_dynamic_angle_radians", "{}contact_mean_dynamic_cosine",
-                                        "{}contact_mean_speed", "{}contact_mean_constitutive_residual",
-                                        "{}contact_mean_absolute_constitutive_residual"}) {
-            rows.push_back(ChannelIdentity{.rule = Rule::PresentIffPositive,
-                                           .operands = {scalar_mean, "{}contact_measure"}, .failure = mean_presence});
-        }
-        const auto measure_mean = [&](std::string observed, std::string integral, std::string quantity,
-                                      std::string inverse = "{}inverse_contact_measure") {
-            return identity(std::move(observed), {term({std::move(integral), std::move(inverse)})}, quantity);
-        };
-        rows.push_back(measure_mean("{}contact_mean_dynamic_angle_radians", "{}contact_dynamic_angle_integral",
-                                    "mean dynamic contact angle"));
-        rows.push_back(measure_mean("{}contact_mean_dynamic_cosine", "{}contact_dynamic_cosine_integral",
-                                    "mean dynamic contact cosine"));
-        rows.push_back(measure_mean("{}contact_mean_speed", "{}contact_speed_integral", "mean contact speed"));
-        rows.push_back(measure_mean("{}contact_mean_constitutive_residual", "{}contact_constitutive_residual_integral",
-                                    "mean contact constitutive residual"));
-        rows.push_back(measure_mean("{}contact_mean_absolute_constitutive_residual",
-                                    "{}contact_absolute_constitutive_residual_integral",
-                                    "mean absolute contact constitutive residual"));
-        // The vector means, component by component (k outer), on a wall with measure; zero without it.
-        const auto vector_mean = [&](std::string observed, std::string integral, std::string quantity,
-                                     std::string measure = "{}contact_measure",
-                                     std::string inverse = "{}inverse_contact_measure") {
-            auto row = identity(std::move(observed),
-                                {ChannelTerm{.factors = {value(std::move(integral), Read::Component),
-                                                         value(std::move(inverse))}}},
-                                quantity);
-            row.components = 3u;
-            row.when = std::move(measure);
-            return row;
-        };
-        const auto absent_vector = [&](std::string observed, std::string quantity,
-                                       std::string measure = "{}contact_measure") {
-            auto row = identity(std::move(observed), {constant(0.0)}, quantity);
-            row.components = 3u;
-            row.when_not = std::move(measure);
-            row.separate_run = true;
-            return row;
-        };
-        rows.push_back(vector_mean("{}contact_mean_position", "{}contact_position_integral", "mean contact position"));
-        rows.push_back(vector_mean("{}contact_mean_wall_normal", "{}contact_wall_normal_integral",
-                                   "mean contact wall frame"));
-        rows.push_back(vector_mean("{}contact_mean_footprint_direction", "{}contact_footprint_direction_integral",
-                                   "mean contact footprint frame"));
-        rows.push_back(vector_mean("{}contact_mean_contact_line_tangent", "{}contact_line_tangent_integral",
-                                   "mean oriented contact-line tangent"));
-        rows.push_back(absent_vector("{}contact_mean_position", "absent contact position"));
-        rows.push_back(absent_vector("{}contact_mean_wall_normal", "absent contact wall frame"));
-        rows.push_back(absent_vector("{}contact_mean_footprint_direction", "absent contact footprint frame"));
-        rows.push_back(absent_vector("{}contact_mean_contact_line_tangent", "absent oriented contact-line tangent"));
-        rows.push_back(ChannelIdentity{.rule = Rule::PresentIffPositive,
-                                       .operands = {"{}contact_mean_wall_slip_speed", "{}contact_wetted_wall_measure"},
-                                       .failure = record + "contact-stage wall-slip mean presence does not match its "
-                                                           "sharp wetted-wall measure"});
-        {
-            auto row = measure_mean("{}contact_mean_wall_slip_speed", "{}contact_wall_slip_speed_integral",
-                                    "mean wall-slip speed", "{}inverse_wetted_wall_measure");
-            row.when = "{}contact_wetted_wall_measure";
-            rows.push_back(std::move(row));
-        }
-        rows.push_back(vector_mean("{}contact_mean_wall_tangential_velocity", "{}contact_wall_tangential_velocity_integral",
-                                   "mean wall-tangential velocity", "{}contact_wetted_wall_measure",
-                                   "{}inverse_wetted_wall_measure"));
-        rows.push_back(absent_vector("{}contact_mean_wall_tangential_velocity", "absent wall-tangential velocity",
-                                     "{}contact_wetted_wall_measure"));
-        rows.push_back(ChannelIdentity{.rule = Rule::SignCensusLabel,
-                                       .operands = {"{}contact_motion", "{}contact_measure",
-                                                    "{}contact_advancing_qpoints", "{}contact_receding_qpoints"},
-                                       .failure = record + "contact-stage motion label is inconsistent"});
-        steps.push_back(CheckStep{
-            .flags = {"{}contact_measure", "{}contact_dynamic_angle_integral", "{}contact_dynamic_cosine_integral",
-                      "{}contact_speed_integral", "{}contact_speed_squared_integral",
-                      "{}contact_constitutive_residual_integral", "{}contact_absolute_constitutive_residual_integral",
-                      "{}contact_line_friction_dissipation", "{}contact_wetted_wall_measure",
-                      "{}contact_wall_slip_speed_integral", "{}contact_wall_slip_speed_squared_integral",
-                      "{}contact_wall_slip_dissipation", "{}contact_wall_tangential_velocity_integral",
-                      "{}contact_position_integral", "{}contact_wall_normal_integral",
-                      "{}contact_footprint_direction_integral", "{}contact_line_tangent_integral"},
-            .rows = rows.size() - first,
-            .instances = "boundary_rows",
-            .failure = record + "contact-stage wall state is inconsistent or non-finite"});
-        // T3: the stage's totals are the sums of its walls.
-        first = rows.size();
-        const auto wall_sum = [&](std::string observed, std::string per_wall, std::string quantity) {
-            return ChannelIdentity{.rule = Rule::SumOverInstances, .operands = {std::move(observed)},
-                                   .input = "boundary_rows", .terms = {term({std::move(per_wall)})},
-                                   .tolerance = {.kind = ChannelTolerance::Kind::Summation,
-                                                 .term_counts = {"boundary_row_count", "boundary_row_count"}},
-                                   .failure = record + quantity + " is inconsistent"};
-        };
-        rows.push_back(wall_sum("contact_stage_measure", "{}contact_measure", "contact-stage total measure"));
-        rows.push_back(wall_sum("contact_stage_line_friction_dissipation", "{}contact_line_friction_dissipation",
-                                "contact-stage line-friction dissipation"));
-        rows.push_back(wall_sum("contact_stage_wetted_wall_measure", "{}contact_wetted_wall_measure",
-                                "contact-stage sharp wetted-wall measure"));
-        rows.push_back(wall_sum("contact_stage_wall_slip_dissipation", "{}contact_wall_slip_dissipation",
-                                "contact-stage wall-slip dissipation"));
-        rows.push_back(identity("contact_stage_total_dissipation",
-                                {term({"contact_stage_line_friction_dissipation"}),
-                                 term({"contact_stage_wall_slip_dissipation"})},
-                                "contact-stage total contact and wall dissipation"));
-        steps.push_back(CheckStep{.rows = rows.size() - first});
-        c.checks = std::move(rows);
-        c.check_steps = std::move(steps);
-        c.instance_group = "contact_walls";
-        return std::make_shared<const FE::systems::RecordCatalogue>(std::move(c));
-    }();
+    using Rule = FE::systems::ChannelIdentity::Rule;
+    using Read = FE::systems::ChannelFactor::Read;
+    using Tolerance = FE::systems::ChannelTolerance::Kind;
+    constexpr auto kOptional = FE::systems::ChannelPresence::Optional;
+    static const std::shared_ptr<const FE::systems::RecordCatalogue> catalogue =
+        std::make_shared<const FE::systems::RecordCatalogue>(FE::systems::RecordCatalogue{
+            .subject = "free-surface contact stage",
+            .channels = {
+                // The stage's table row.
+                {.name = "contact_stage_measure", .nonnegative = true},
+                {.name = "contact_stage_wetted_wall_measure", .nonnegative = true},
+                {.name = "contact_stage_line_friction_dissipation", .nonnegative = true},
+                {.name = "contact_stage_wall_slip_dissipation", .nonnegative = true},
+                {.name = "contact_stage_total_dissipation", .nonnegative = true},
+                // A contact wall's instance row: counts, integrals, then means.
+                {.name = "{}contact_qpoints"},
+                {.name = "{}contact_advancing_qpoints"},
+                {.name = "{}contact_receding_qpoints"},
+                {.name = "{}contact_stationary_qpoints"},
+                {.name = "{}contact_measure", .nonnegative = true},
+                {.name = "{}contact_dynamic_angle_integral"},
+                {.name = "{}contact_dynamic_cosine_integral"},
+                {.name = "{}contact_speed_integral"},
+                {.name = "{}contact_speed_squared_integral", .nonnegative = true},
+                {.name = "{}contact_constitutive_residual_integral"},
+                {.name = "{}contact_absolute_constitutive_residual_integral", .nonnegative = true},
+                {.name = "{}contact_line_friction_dissipation", .nonnegative = true},
+                {.name = "{}contact_wetted_wall_qpoints"},
+                {.name = "{}contact_wetted_wall_measure", .nonnegative = true},
+                {.name = "{}contact_wall_slip_speed_integral", .nonnegative = true},
+                {.name = "{}contact_wall_slip_speed_squared_integral", .nonnegative = true},
+                {.name = "{}contact_wall_slip_dissipation", .nonnegative = true},
+                {.name = "{}contact_wall_tangential_velocity_integral", .components = 3u},
+                {.name = "{}contact_position_integral", .components = 3u},
+                {.name = "{}contact_wall_normal_integral", .components = 3u},
+                {.name = "{}contact_footprint_direction_integral", .components = 3u},
+                {.name = "{}contact_line_tangent_integral", .components = 3u},
+                {.name = "{}contact_mean_dynamic_angle_radians", .presence = kOptional},
+                {.name = "{}contact_mean_dynamic_cosine", .presence = kOptional},
+                {.name = "{}contact_mean_speed", .presence = kOptional},
+                {.name = "{}contact_mean_constitutive_residual", .presence = kOptional},
+                {.name = "{}contact_mean_absolute_constitutive_residual", .presence = kOptional},
+                {.name = "{}contact_mean_wall_slip_speed", .presence = kOptional},
+                {.name = "{}contact_mean_wall_tangential_velocity", .components = 3u},
+                {.name = "{}contact_mean_position", .components = 3u},
+                {.name = "{}contact_mean_wall_normal", .components = 3u},
+                {.name = "{}contact_mean_footprint_direction", .components = 3u},
+                {.name = "{}contact_mean_contact_line_tangent", .components = 3u},
+                {.name = "{}contact_motion"},
+            },
+            // The rows of the ordered steps T1-T3, in step order; check_steps gives each step's count.
+            .checks = {
+                // T1 (1 row): the stage's walls against the declared contact walls.
+                {.rule = Rule::IntegerSum, .operands = {"boundary_row_count", "declared_boundary_count"}},
+                // T2 (39 rows): each wall.  Order and point counts.
+                {.rule = Rule::IntegerSum, .operands = {"{}out_of_order"}},
+                {.rule = Rule::IntegerSum,
+                 .operands = {"{}contact_qpoints", "{}contact_advancing_qpoints", "{}contact_receding_qpoints",
+                              "{}contact_stationary_qpoints"}},
+                {.rule = Rule::PresentIffPositive, .operands = {"{}contact_qpoints"},
+                 .terms = {{.factors = {{"{}contact_measure"}}}}},
+                {.rule = Rule::PresentIffPositive, .operands = {"{}contact_wetted_wall_qpoints"},
+                 .terms = {{.factors = {{"{}contact_wetted_wall_measure"}}}}},
+                // The integral bounds: the angle in [0, pi] and the cosine in [-1, 1] per unit measure, the three
+                // frames, the speed and wall-slip moments and the constitutive residual's magnitude.
+                {.rule = Rule::RangePerMeasure, .operands = {"{}contact_dynamic_angle_integral", "{}contact_measure"},
+                 .terms = {{.scale = 0.0}, {.scale = FE::Real{3.141592653589793238462643383279502884}}},
+                 .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::RangePerMeasure, .operands = {"{}contact_dynamic_cosine_integral", "{}contact_measure"},
+                 .terms = {{.scale = -1.0}, {.scale = 1.0}}, .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::UnitVectorPerMeasure,
+                 .operands = {"{}contact_wall_normal_integral", "{}contact_measure"},
+                 .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::UnitVectorPerMeasure,
+                 .operands = {"{}contact_footprint_direction_integral", "{}contact_measure"},
+                 .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::UnitVectorPerMeasure,
+                 .operands = {"{}contact_line_tangent_integral", "{}contact_measure"},
+                 .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::BoundedDifference,
+                 .terms = {{.factors = {{"{}contact_speed_squared_integral"}, {"{}contact_measure"}}},
+                           {.factors = {{"{}contact_speed_integral"}, {"{}contact_speed_integral"}}},
+                           {.factors = {{"{}contact_speed_squared_integral"}, {"{}contact_measure"}}, .absolute = true},
+                           {.factors = {{"{}contact_speed_integral"}, {"{}contact_speed_integral"}}}},
+                 .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::MomentBound,
+                 .terms = {{.factors = {{"{}contact_constitutive_residual_integral"}}, .absolute = true},
+                           {.factors = {{"{}contact_absolute_constitutive_residual_integral"}}}},
+                 .tolerance = {Tolerance::MomentBound, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::BoundedDifference,
+                 .terms = {{.factors = {{"{}contact_wall_slip_speed_squared_integral"},
+                                        {"{}contact_wetted_wall_measure"}}},
+                           {.factors = {{"{}contact_wall_slip_speed_integral"},
+                                        {"{}contact_wall_slip_speed_integral"}}},
+                           {.factors = {{"{}contact_wall_slip_speed_squared_integral"},
+                                        {"{}contact_wetted_wall_measure"}}},
+                           {.factors = {{"{}contact_wall_slip_speed_integral"},
+                                        {"{}contact_wall_slip_speed_integral"}}},
+                           {.factors = {{"{}contact_wall_tangential_velocity_integral", Read::Norm},
+                                        {"{}contact_wall_tangential_velocity_integral", Read::Norm}}}},
+                 .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                {.rule = Rule::BoundedDifference,
+                 .terms = {{.factors = {{"{}contact_wall_slip_speed_squared_integral"},
+                                        {"{}contact_wetted_wall_measure"}}},
+                           {.factors = {{"{}contact_wall_tangential_velocity_integral", Read::Norm},
+                                        {"{}contact_wall_tangential_velocity_integral", Read::Norm}}},
+                           {.factors = {{"{}contact_wall_slip_speed_squared_integral"},
+                                        {"{}contact_wetted_wall_measure"}}},
+                           {.factors = {{"{}contact_wall_slip_speed_integral"},
+                                        {"{}contact_wall_slip_speed_integral"}}},
+                           {.factors = {{"{}contact_wall_tangential_velocity_integral", Read::Norm},
+                                        {"{}contact_wall_tangential_velocity_integral", Read::Norm}}}},
+                 .tolerance = {Tolerance::Agree, 1024.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage integral bounds are inconsistent"},
+                // The law's three identities.
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_constitutive_residual_integral"},
+                 .terms = {{.factors = {{"{}line_friction_residual"}}},
+                           {.factors = {{"declared.surface_tension"}, {"{}cosine_deficit"}}}},
+                 .signs = {1, -1}, .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage law residual integral is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_line_friction_dissipation"},
+                 .terms = {{.factors = {{"{}expected_line_friction_dissipation"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage line-friction dissipation identity is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_wall_slip_dissipation"},
+                 .terms = {{.factors = {{"{}declared.dynamic_viscosity"},
+                                        {"{}contact_wall_slip_speed_squared_integral"}},
+                            .divisors = {{"{}declared.slip_length"}},
+                            .leading_factors = 1u}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage wall-slip dissipation identity is inconsistent"},
+                // The scalar means: present exactly on a wall with measure, each the integral per unit measure.
+                {.rule = Rule::PresentIffPositive,
+                 .operands = {"{}contact_mean_dynamic_angle_radians", "{}contact_measure"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage mean presence does not match its measure"},
+                {.rule = Rule::PresentIffPositive, .operands = {"{}contact_mean_dynamic_cosine", "{}contact_measure"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage mean presence does not match its measure"},
+                {.rule = Rule::PresentIffPositive, .operands = {"{}contact_mean_speed", "{}contact_measure"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage mean presence does not match its measure"},
+                {.rule = Rule::PresentIffPositive,
+                 .operands = {"{}contact_mean_constitutive_residual", "{}contact_measure"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage mean presence does not match its measure"},
+                {.rule = Rule::PresentIffPositive,
+                 .operands = {"{}contact_mean_absolute_constitutive_residual", "{}contact_measure"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage mean presence does not match its measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_dynamic_angle_radians"},
+                 .terms = {{.factors = {{"{}contact_dynamic_angle_integral"}, {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean dynamic contact angle is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_dynamic_cosine"},
+                 .terms = {{.factors = {{"{}contact_dynamic_cosine_integral"}, {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean dynamic contact cosine is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_speed"},
+                 .terms = {{.factors = {{"{}contact_speed_integral"}, {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean contact speed is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_constitutive_residual"},
+                 .terms = {{.factors = {{"{}contact_constitutive_residual_integral"}, {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean contact constitutive residual is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_absolute_constitutive_residual"},
+                 .terms = {{.factors = {{"{}contact_absolute_constitutive_residual_integral"},
+                                        {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean absolute contact constitutive residual is inconsistent"},
+                // The vector means, component by component (k outer), on a wall with measure; zero without it.
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_position"},
+                 .terms = {{.factors = {{"{}contact_position_integral", Read::Component},
+                                        {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean contact position is inconsistent",
+                 .when = "{}contact_measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_wall_normal"},
+                 .terms = {{.factors = {{"{}contact_wall_normal_integral", Read::Component},
+                                        {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean contact wall frame is inconsistent",
+                 .when = "{}contact_measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_footprint_direction"},
+                 .terms = {{.factors = {{"{}contact_footprint_direction_integral", Read::Component},
+                                        {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean contact footprint frame is inconsistent",
+                 .when = "{}contact_measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_contact_line_tangent"},
+                 .terms = {{.factors = {{"{}contact_line_tangent_integral", Read::Component},
+                                        {"{}inverse_contact_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean oriented contact-line tangent is inconsistent",
+                 .when = "{}contact_measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_position"}, .terms = {{.scale = 0.0}},
+                 .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "absent contact position is inconsistent",
+                 .when_not = "{}contact_measure", .separate_run = true},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_wall_normal"}, .terms = {{.scale = 0.0}},
+                 .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "absent contact wall frame is inconsistent",
+                 .when_not = "{}contact_measure", .separate_run = true},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_footprint_direction"},
+                 .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "absent contact footprint frame is inconsistent",
+                 .when_not = "{}contact_measure", .separate_run = true},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_contact_line_tangent"},
+                 .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "absent oriented contact-line tangent is inconsistent",
+                 .when_not = "{}contact_measure", .separate_run = true},
+                // The wall-slip means, on a wall with sharp wetted-wall measure.
+                {.rule = Rule::PresentIffPositive,
+                 .operands = {"{}contact_mean_wall_slip_speed", "{}contact_wetted_wall_measure"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage wall-slip mean presence does not match its sharp wetted-wall measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_wall_slip_speed"},
+                 .terms = {{.factors = {{"{}contact_wall_slip_speed_integral"}, {"{}inverse_wetted_wall_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean wall-slip speed is inconsistent",
+                 .when = "{}contact_wetted_wall_measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_wall_tangential_velocity"},
+                 .terms = {{.factors = {{"{}contact_wall_tangential_velocity_integral", Read::Component},
+                                        {"{}inverse_wetted_wall_measure"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "mean wall-tangential velocity is inconsistent",
+                 .when = "{}contact_wetted_wall_measure"},
+                {.rule = Rule::LinearCombination, .operands = {"{}contact_mean_wall_tangential_velocity"},
+                 .terms = {{.scale = 0.0}}, .tolerance = {Tolerance::Agree, 512.0}, .components = 3u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "absent wall-tangential velocity is inconsistent",
+                 .when_not = "{}contact_wetted_wall_measure", .separate_run = true},
+                // The motion label.
+                {.rule = Rule::SignCensusLabel,
+                 .operands = {"{}contact_motion", "{}contact_measure", "{}contact_advancing_qpoints",
+                              "{}contact_receding_qpoints"},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage motion label is inconsistent"},
+                // T3 (5 rows): the stage's totals are the sums of its walls.
+                {.rule = Rule::SumOverInstances, .operands = {"contact_stage_measure"}, .input = "boundary_rows",
+                 .terms = {{.factors = {{"{}contact_measure"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"boundary_row_count", "boundary_row_count"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage total measure is inconsistent"},
+                {.rule = Rule::SumOverInstances, .operands = {"contact_stage_line_friction_dissipation"},
+                 .input = "boundary_rows", .terms = {{.factors = {{"{}contact_line_friction_dissipation"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"boundary_row_count", "boundary_row_count"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage line-friction dissipation is inconsistent"},
+                {.rule = Rule::SumOverInstances, .operands = {"contact_stage_wetted_wall_measure"},
+                 .input = "boundary_rows", .terms = {{.factors = {{"{}contact_wetted_wall_measure"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"boundary_row_count", "boundary_row_count"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage sharp wetted-wall measure is inconsistent"},
+                {.rule = Rule::SumOverInstances, .operands = {"contact_stage_wall_slip_dissipation"},
+                 .input = "boundary_rows", .terms = {{.factors = {{"{}contact_wall_slip_dissipation"}}}},
+                 .tolerance = {.kind = Tolerance::Summation,
+                               .term_counts = {"boundary_row_count", "boundary_row_count"}},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage wall-slip dissipation is inconsistent"},
+                {.rule = Rule::LinearCombination, .operands = {"contact_stage_total_dissipation"},
+                 .terms = {{.factors = {{"contact_stage_line_friction_dissipation"}}},
+                           {.factors = {{"contact_stage_wall_slip_dissipation"}}}},
+                 .tolerance = {Tolerance::Agree, 512.0},
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage total contact and wall dissipation is inconsistent"},
+            },
+            // T1-T3: each step's flags, its row count in checks and its text.
+            .check_steps = {
+                // T1: the stage's totals and its walls against the declared contact walls.
+                {.flags = {"contact_stage_measure", "contact_stage_wetted_wall_measure",
+                           "contact_stage_line_friction_dissipation", "contact_stage_wall_slip_dissipation",
+                           "contact_stage_total_dissipation"},
+                 .rows = 1u,
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage coefficients do not match the declaration"},
+                // T2: each wall.
+                {.flags = {"{}contact_measure", "{}contact_dynamic_angle_integral", "{}contact_dynamic_cosine_integral",
+                           "{}contact_speed_integral", "{}contact_speed_squared_integral",
+                           "{}contact_constitutive_residual_integral",
+                           "{}contact_absolute_constitutive_residual_integral", "{}contact_line_friction_dissipation",
+                           "{}contact_wetted_wall_measure", "{}contact_wall_slip_speed_integral",
+                           "{}contact_wall_slip_speed_squared_integral", "{}contact_wall_slip_dissipation",
+                           "{}contact_wall_tangential_velocity_integral", "{}contact_position_integral",
+                           "{}contact_wall_normal_integral", "{}contact_footprint_direction_integral",
+                           "{}contact_line_tangent_integral"},
+                 .rows = 39u,
+                 .instances = "boundary_rows",
+                 .failure = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                            "contact-stage wall state is inconsistent or non-finite"},
+                // T3: the stage's totals are the sums of its walls.
+                {.rows = 5u},
+            },
+            .instance_group = "contact_walls",
+            // The derives the wall's identities read: cos(theta) A - int cos theta_d; the line-friction residual
+            // int s / M and dissipation int s^2 / M of a constrained wall (exactly +0.0 otherwise); 1 / A and 1 / A_w.
+            .check_derives = {
+                {.name = "{}cosine_deficit",
+                 .identity = {.rule = Rule::LinearCombination,
+                              .terms = {{.factors = {{"{}declared.equilibrium_contact_angle_radians", Read::Cosine},
+                                                     {"{}contact_measure"}}},
+                                        {.factors = {{"{}contact_dynamic_cosine_integral"}}}},
+                              .signs = {1, -1}}},
+                {.name = "{}line_friction_residual",
+                 .identity = {.rule = Rule::LinearCombination,
+                              .terms = {{.factors = {{"{}contact_speed_integral"}},
+                                         .divisors = {{"{}declared.mobility"}}}},
+                              .when = "{}declared.stage_constrained"}},
+                {.name = "{}expected_line_friction_dissipation",
+                 .identity = {.rule = Rule::LinearCombination,
+                              .terms = {{.factors = {{"{}contact_speed_squared_integral"}},
+                                         .divisors = {{"{}declared.mobility"}}}},
+                              .when = "{}declared.stage_constrained"}},
+                {.name = "{}inverse_contact_measure",
+                 .identity = {.rule = Rule::LinearCombination,
+                              .terms = {{.divisors = {{"{}contact_measure"}}}},
+                              .when = "{}contact_measure"}},
+                {.name = "{}inverse_wetted_wall_measure",
+                 .identity = {.rule = Rule::LinearCombination,
+                              .terms = {{.divisors = {{"{}contact_wetted_wall_measure"}}}},
+                              .when = "{}contact_wetted_wall_measure"}},
+            },
+        });
     return catalogue;
 }
 
@@ -1003,12 +1195,12 @@ inline void declareFreeSurfaceDiscreteFunctionals(
                     kind == ContactLineKind::DynamicRenE;
                 wall.tags = static_cast<std::uint32_t>(
                     dynamic_law ? FreeSurfaceContactLaw::DynamicRenE : FreeSurfaceContactLaw::PrescribedAngle);
-                if (dynamic_law) {
-                    wall.coefficients[Wall::mobility] = constantScalarValueOrThrow(
-                        contactLineMobility(contact_line),
-                        "free-surface discrete-functional dynamic "
-                        "contact mobility");
-                }
+                wall.coefficients[Wall::mobility] =
+                    dynamic_law ? std::optional<FE::params::Value>(constantScalarValueOrThrow(
+                                      contactLineMobility(contact_line),
+                                      "free-surface discrete-functional dynamic "
+                                      "contact mobility"))
+                                : std::nullopt;
                 wall.coefficients[Wall::slip_length] = constantScalarValueOrThrow(
                     contactLineSlipLength(contact_line),
                     "free-surface discrete-functional Navier slip "
@@ -1016,21 +1208,18 @@ inline void declareFreeSurfaceDiscreteFunctionals(
                 wall.coefficients[Wall::dynamic_viscosity] = dynamic_viscosity;
             }
         }
-        declaration.switches = active_volume_energy_switch | endpoint_functional_power_switch;
+        const auto* external_pressure = std::get_if<FE::Real>(&bc.external_pressure);
+        declaration.switches = active_volume_energy_switch | endpoint_functional_power_switch |
+                               (static_conservative_body_force_complete ? static_conservative_body_force_switch : 0u) |
+                               (has_constant_dynamic_viscosity ? active_volume_dissipation_switch : 0u) |
+                               (external_pressure != nullptr ? external_pressure_power_switch : 0u);
         coefficients[Coefficient::density] = density;
         coefficients[Coefficient::gravitational_acceleration] = gravitational_acceleration;
         coefficients[Coefficient::gravitational_reference_point] = kGravitationalReferencePoint;
-        if (static_conservative_body_force_complete) {
-            declaration.switches |= static_conservative_body_force_switch;
-        }
         if (has_constant_dynamic_viscosity) {
-            declaration.switches |= active_volume_dissipation_switch;
             coefficients[Coefficient::dynamic_viscosity] = dynamic_viscosity;
         }
-        if (const auto* external_pressure =
-                std::get_if<FE::Real>(&bc.external_pressure);
-            external_pressure != nullptr) {
-            declaration.switches |= external_pressure_power_switch;
+        if (external_pressure != nullptr) {
             coefficients[Coefficient::external_pressure] = *external_pressure;
         }
         FE::level_set::functionalGroupHistory(system).declare(std::move(declaration),
@@ -2103,13 +2292,16 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
 /// The step work of each residual-work channel, the channels in their order (one row).
 [[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceResidualWorkRecord()
 {
-    static const FE::systems::RecordCatalogue record = [] {
-        FE::systems::RecordCatalogue residual_work{.subject = "free-surface residual work"};
-        for (const auto name : free_surface::residualWorkChannelNames) {
-            residual_work.channels.push_back({.name = std::string(name)});
-        }
-        return residual_work;
-    }();
+    using free_surface::residualWorkChannelNames;
+    static const FE::systems::RecordCatalogue record{
+        .subject = "free-surface residual work",
+        .channels = {{.name = std::string(residualWorkChannelNames[0])},
+                     {.name = std::string(residualWorkChannelNames[1])},
+                     {.name = std::string(residualWorkChannelNames[2])},
+                     {.name = std::string(residualWorkChannelNames[3])},
+                     {.name = std::string(residualWorkChannelNames[4])},
+                     {.name = std::string(residualWorkChannelNames[5])},
+                     {.name = std::string(residualWorkChannelNames[6])}}};
     return record;
 }
 

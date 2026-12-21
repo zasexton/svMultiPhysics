@@ -2450,94 +2450,121 @@ inline constexpr FE::analysis::NewtonAnalysisEnvironmentAliases newtonAnalysisAl
 /// The install and record texts, the stage channels a centroid secant reads and the R2.11/R2.6 layouts.
 [[nodiscard]] inline const FE::level_set::FunctionalGroupTexts& freeSurfaceFunctionalGroupTexts()
 {
-    static const FE::level_set::FunctionalGroupTexts texts = [] {
-        const std::string declare = "FESystem::declareFreeSurfaceDiscreteFunctional: ";
-        const std::string record = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: ";
-        const std::string energy = declare +
-                                   "active-volume energy requires the declared liquid side, positive finite density, "
-                                   "and finite gravitational data";
-        FE::level_set::FunctionalGroupTexts t{
-            .declarations_closed = declare + "declarations cannot change after accepted history has begun",
-            .interface_marker = declare + "interface marker must be nonnegative",
-            .level_set_field_unknown = declare + "unknown level-set field",
-            .level_set_field_shape = declare + "level-set field must be a scalar volume field",
-            .domain_id_empty = declare + "geometry domain identifier must be nonempty",
-            .owner_empty = declare + "owner component must be nonempty",
-            .selector_value = {declare + "unknown capillary balance method",
-                               declare + "unknown capillary balance qualification"},
-            .selectors_together = declare + "capillary balance method and qualification must be selected together",
-            .selection_inadmissible =
-                declare + "no capillary balance method is qualified in the current implementation",
-            .selector_dependency =
-                declare + "endpoint functional power requires the discrete-energy capillary method",
-            .active_side = declare + "liquid side must be Negative or Positive",
-            .coefficient = {declare + "surface tension must be finite and nonnegative",
-                            declare + "volume multiplier must be finite", energy, energy, energy,
-                            declare + "active-volume dissipation requires the declared liquid side and positive "
-                                      "finite dynamic viscosity",
-                            declare + "exterior-pressure power requires the declared liquid side and finite pressure"},
-            .switch_dependency = declare + "a complete static conservative body-force declaration requires "
-                                           "active-volume energy parameters",
-            .boundary = declare + "every Young wall coefficient requires a nonnegative marker and a finite angle "
-                                  "strictly in (0, pi)",
-            .boundary_duplicate = declare + "duplicate Young wall coefficient marker",
-            .boundary_tags = declare + "every contact coefficient requires a supported law, a nonnegative marker, a "
-                                       "finite angle strictly in (0, pi), law-consistent mobility, finite positive "
-                                       "slip length, and finite positive dynamic viscosity",
-            .slot_unregistered = declare + "active-volume energy/dissipation, exterior-pressure/endpoint functional "
-                                           "power, and dynamic-contact telemetry require a registered velocity field",
-            .slot_shape = declare + "active-volume energy/dissipation, exterior-pressure/endpoint functional power, "
-                                    "and dynamic-contact telemetry require an unknown vector volume field",
-            .interface_owned = declare + "interface marker {} already has functional owner '{}'",
-            .single_owner = declare + "active-volume energy/dissipation owner is already assigned to interface marker "
-                                      "{} by '{}'; the current one-phase accounting contract permits exactly one bulk "
-                                      "owner",
-            .endpoint_incomplete = record + "accepted time and dt must be finite, dt must be nonnegative, and the "
-                                            "pre-maintenance endpoint, accepted-state, and any present extension-map "
-                                            "revisions must be nonzero",
-            .setup_incomplete = record + "system setup must be complete",
-            .record_count = record + "expected exactly one state for every declaration",
-            .record_order = record + "states must be unique and sorted by declared interface marker",
-            .geometry_revision_incomplete = record + "geometry revision is incomplete",
-            .geometry_provenance = record + "geometry provenance does not match the declaration and state",
-            .stage_presence = record + "contact-stage state presence does not match the declaration",
-            .stage_provenance_incomplete = record + "contact-stage provenance is incomplete",
-            .stage_endpoint_revision =
-                record + "contact-stage endpoint revision does not match the pre-maintenance endpoint revision",
-            .stage_time = record + "contact-stage time is inconsistent",
-            .stage_shape =
-                record + "a non-endpoint contact stage requires authentic first-order generalized-alpha provenance",
-            .stage_parameter_family = record + "contact-stage first-order generalized-alpha provenance is outside "
-                                               "the supported rho-infinity family",
-            .stage_fraction = record + "contact-stage generalized-alpha alpha_f is inconsistent",
-            .stage_step = record + "contact-stage generalized-alpha dt is inconsistent",
-            .stage_geometry = record + "contact-stage geometry provenance does not match the declaration and state",
-            .secants_without_stage = record + "contact-line kinematics require an accepted contact stage",
-            .secant_incomplete = record + "contact-line geometric kinematics are incomplete or non-finite",
-            .secant_check = {record + "contact-line kinematics projection direction is inconsistent",
-                             record + "contact-line kinematics stage interval is inconsistent",
-                             record + "projected contact-centroid speed is inconsistent",
-                             record + "contact-line kinematics fluid speed is inconsistent",
-                             record + "fluid/geometric contact-speed mismatch is inconsistent"},
-            .initial_secants = record + "initial accepted contact history cannot contain geometric kinematics "
-                                        "without a previous accepted stage",
-            .history_incomplete = record + "accepted history is not a complete declaration-aligned group",
-            .history_alignment =
-                record + "latest accepted history rows do not share one provenance and declaration ordering",
-            .history_order = record + "accepted history must be monotone",
-            .secant_binding = record + "contact-line kinematics do not bind to the latest accepted stage and "
-                                       "contact-position history",
-            .replay_provenance = record + "an accepted step cannot be recorded with conflicting provenance",
-            .replay_differs = record + "an accepted step cannot be replayed with different functional state",
-            .secant_channels = {.measure = "contact_measure",
-                                .mean_position = "contact_mean_position",
-                                .mean_direction = "contact_mean_footprint_direction",
-                                .mean_field_speed = "contact_mean_speed"},
-        };
-        t.declaration_layout = freeSurfaceFunctionalDeclarationRecordLayout();
-        t.record_layout = freeSurfaceFunctionalHistoryRecordLayout();
-        return t;
-    }();
+    static const FE::level_set::FunctionalGroupTexts texts{
+        .declarations_closed = "FESystem::declareFreeSurfaceDiscreteFunctional: "
+                               "declarations cannot change after accepted history has begun",
+        .interface_marker = "FESystem::declareFreeSurfaceDiscreteFunctional: interface marker must be nonnegative",
+        .level_set_field_unknown = "FESystem::declareFreeSurfaceDiscreteFunctional: unknown level-set field",
+        .level_set_field_shape =
+            "FESystem::declareFreeSurfaceDiscreteFunctional: level-set field must be a scalar volume field",
+        .domain_id_empty =
+            "FESystem::declareFreeSurfaceDiscreteFunctional: geometry domain identifier must be nonempty",
+        .owner_empty = "FESystem::declareFreeSurfaceDiscreteFunctional: owner component must be nonempty",
+        .selector_value = {"FESystem::declareFreeSurfaceDiscreteFunctional: unknown capillary balance method",
+                           "FESystem::declareFreeSurfaceDiscreteFunctional: unknown capillary balance qualification"},
+        .selectors_together = "FESystem::declareFreeSurfaceDiscreteFunctional: "
+                              "capillary balance method and qualification must be selected together",
+        .selection_inadmissible = "FESystem::declareFreeSurfaceDiscreteFunctional: "
+                                  "no capillary balance method is qualified in the current implementation",
+        .selector_dependency = "FESystem::declareFreeSurfaceDiscreteFunctional: "
+                               "endpoint functional power requires the discrete-energy capillary method",
+        .active_side = "FESystem::declareFreeSurfaceDiscreteFunctional: liquid side must be Negative or Positive",
+        .coefficient = {"FESystem::declareFreeSurfaceDiscreteFunctional: "
+                        "surface tension must be finite and nonnegative",
+                        "FESystem::declareFreeSurfaceDiscreteFunctional: volume multiplier must be finite",
+                        "FESystem::declareFreeSurfaceDiscreteFunctional: active-volume energy requires the declared "
+                        "liquid side, positive finite density, and finite gravitational data",
+                        "FESystem::declareFreeSurfaceDiscreteFunctional: active-volume energy requires the declared "
+                        "liquid side, positive finite density, and finite gravitational data",
+                        "FESystem::declareFreeSurfaceDiscreteFunctional: active-volume energy requires the declared "
+                        "liquid side, positive finite density, and finite gravitational data",
+                        "FESystem::declareFreeSurfaceDiscreteFunctional: active-volume dissipation requires the "
+                        "declared liquid side and positive finite dynamic viscosity",
+                        "FESystem::declareFreeSurfaceDiscreteFunctional: exterior-pressure power requires the "
+                        "declared liquid side and finite pressure"},
+        .switch_dependency = "FESystem::declareFreeSurfaceDiscreteFunctional: a complete static conservative "
+                             "body-force declaration requires active-volume energy parameters",
+        .boundary = "FESystem::declareFreeSurfaceDiscreteFunctional: every Young wall coefficient requires a "
+                    "nonnegative marker and a finite angle strictly in (0, pi)",
+        .boundary_duplicate = "FESystem::declareFreeSurfaceDiscreteFunctional: duplicate Young wall coefficient marker",
+        .boundary_tags = "FESystem::declareFreeSurfaceDiscreteFunctional: every contact coefficient requires a "
+                         "supported law, a nonnegative marker, a finite angle strictly in (0, pi), law-consistent "
+                         "mobility, finite positive slip length, and finite positive dynamic viscosity",
+        .slot_unregistered = "FESystem::declareFreeSurfaceDiscreteFunctional: active-volume energy/dissipation, "
+                             "exterior-pressure/endpoint functional power, and dynamic-contact telemetry require a "
+                             "registered velocity field",
+        .slot_shape = "FESystem::declareFreeSurfaceDiscreteFunctional: active-volume energy/dissipation, "
+                      "exterior-pressure/endpoint functional power, and dynamic-contact telemetry require an unknown "
+                      "vector volume field",
+        .interface_owned =
+            "FESystem::declareFreeSurfaceDiscreteFunctional: interface marker {} already has functional owner '{}'",
+        .single_owner = "FESystem::declareFreeSurfaceDiscreteFunctional: active-volume energy/dissipation owner is "
+                        "already assigned to interface marker {} by '{}'; the current one-phase accounting contract "
+                        "permits exactly one bulk owner",
+        .endpoint_incomplete = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: accepted time and dt must be "
+                               "finite, dt must be nonnegative, and the pre-maintenance endpoint, accepted-state, and "
+                               "any present extension-map revisions must be nonzero",
+        .setup_incomplete = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: system setup must be complete",
+        .record_count =
+            "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: expected exactly one state for every declaration",
+        .record_order = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                        "states must be unique and sorted by declared interface marker",
+        .geometry_revision_incomplete =
+            "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: geometry revision is incomplete",
+        .geometry_provenance = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                               "geometry provenance does not match the declaration and state",
+        .stage_presence = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                          "contact-stage state presence does not match the declaration",
+        .stage_provenance_incomplete =
+            "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: contact-stage provenance is incomplete",
+        .stage_endpoint_revision = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                                   "contact-stage endpoint revision does not match the pre-maintenance endpoint "
+                                   "revision",
+        .stage_time = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: contact-stage time is inconsistent",
+        .stage_shape = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                       "a non-endpoint contact stage requires authentic first-order generalized-alpha provenance",
+        .stage_parameter_family = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: contact-stage first-order "
+                                  "generalized-alpha provenance is outside the supported rho-infinity family",
+        .stage_fraction = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                          "contact-stage generalized-alpha alpha_f is inconsistent",
+        .stage_step = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                      "contact-stage generalized-alpha dt is inconsistent",
+        .stage_geometry = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                          "contact-stage geometry provenance does not match the declaration and state",
+        .secants_without_stage = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                                 "contact-line kinematics require an accepted contact stage",
+        .secant_incomplete = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                             "contact-line geometric kinematics are incomplete or non-finite",
+        .secant_check = {"FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                         "contact-line kinematics projection direction is inconsistent",
+                         "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                         "contact-line kinematics stage interval is inconsistent",
+                         "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                         "projected contact-centroid speed is inconsistent",
+                         "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                         "contact-line kinematics fluid speed is inconsistent",
+                         "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                         "fluid/geometric contact-speed mismatch is inconsistent"},
+        .initial_secants = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: initial accepted contact history "
+                           "cannot contain geometric kinematics without a previous accepted stage",
+        .history_incomplete = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                              "accepted history is not a complete declaration-aligned group",
+        .history_alignment = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                             "latest accepted history rows do not share one provenance and declaration ordering",
+        .history_order = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: accepted history must be monotone",
+        .secant_binding = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: contact-line kinematics do not "
+                          "bind to the latest accepted stage and contact-position history",
+        .replay_provenance = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                             "an accepted step cannot be recorded with conflicting provenance",
+        .replay_differs = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: "
+                          "an accepted step cannot be replayed with different functional state",
+        .secant_channels = {.measure = "contact_measure",
+                            .mean_position = "contact_mean_position",
+                            .mean_direction = "contact_mean_footprint_direction",
+                            .mean_field_speed = "contact_mean_speed"},
+        .declaration_layout = freeSurfaceFunctionalDeclarationRecordLayout(),
+        .record_layout = freeSurfaceFunctionalHistoryRecordLayout(),
+    };
     return texts;
 }
 
