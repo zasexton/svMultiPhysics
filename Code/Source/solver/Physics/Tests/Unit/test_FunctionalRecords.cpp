@@ -32,9 +32,14 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
 #include <vector>
 
 using svmp::Physics::test::acceptedGroupHistory;
@@ -1217,6 +1222,427 @@ TEST(FunctionalRecords, HistoryRecordRefusesYoungEnergyOnAWallWithoutAnAngle)
             recordFunctionalGroups(golden.system, 2u, 0.40, 0.05, 14u, 14u, states_with(-0.0)));
     });
     EXPECT_EQ(acceptedGroupHistory(golden.system).size(), 2u);
+}
+
+// One test per check row of the two record catalogues (M-OD2): the golden
+// records of one step, recorded as the first group of a fresh history, are
+// accepted; each case edits one value of them so that exactly its row fails
+// first, and the record is refused with that row's text (its step's text for
+// a row without its own) and adds no history row.
+namespace row_cases {
+
+using Records = std::vector<svmp::FE::level_set::FunctionalGroupRecord>;
+using Group = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalChannel;
+using Wall = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalBoundaryChannel;
+using Stage = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceContactStageChannel;
+using StageWall = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceContactStageBoundaryChannel;
+
+struct RowCase {
+    std::string row;
+    bool second_step{false};
+    std::function<void(Records&)> edit;
+    std::string text;
+    Real dt{0.05};
+};
+
+/// The text the record raises for the golden records of the first step (the
+/// second step's when @p second_step, whose owner carries the endpoint-difference
+/// work) recorded at step length @p dt after @p edit; "accepted" when it records
+/// them, which the history then holds.
+std::string outcome(bool second_step, const std::function<void(Records&)>& edit, Real dt)
+{
+    testing::internal::CaptureStdout();
+    std::string result = "accepted";
+    {
+        GoldenFunctionalSystem golden;
+        declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+        declareFunctionalGroup(golden.system, golden.plainDeclaration());
+        golden.system.setup({});
+        auto records = svmp::Physics::test::acceptedRecords(golden.system, goldenStates(golden, second_step, nullptr));
+        edit(records);
+        try {
+            svmp::FE::level_set::functionalGroupHistory(golden.system)
+                .record({.stamp = {.step = second_step ? 2u : 1u, .time = second_step ? 0.4 : 0.35, .dt = dt},
+                         .pre_maintenance_state_revision = second_step ? 14u : 13u,
+                         .state_revision = second_step ? 15u : 13u},
+                        records);
+        } catch (const svmp::FE::InvalidArgumentException& e) {
+            result = e.message();
+        }
+        const auto kept = acceptedGroupHistory(golden.system).size();
+        if ((result == "accepted") != (kept == 2u)) {
+            result = "history holds " + std::to_string(kept) + " rows after: " + result;
+        }
+    }
+    (void)testing::internal::GetCapturedStdout();
+    return result;
+}
+
+std::vector<svmp::FE::RecordValue>& owner(Records& records)
+{
+    return records[0].values;
+}
+std::vector<svmp::FE::RecordValue>& wall(Records& records, std::size_t i)
+{
+    return records[0].boundaries[i].values;
+}
+std::vector<svmp::FE::RecordValue>& stage(Records& records)
+{
+    return records[0].stages.back().values;
+}
+std::vector<svmp::FE::RecordValue>& stageWall(Records& records, std::size_t i)
+{
+    return records[0].stages.back().boundaries[i].values;
+}
+
+/// Adds @p delta to a real, or to the first component of a real array.
+void add(svmp::FE::RecordValue& value, Real delta)
+{
+    if (auto* real = std::get_if<Real>(&value)) {
+        *real += delta;
+        return;
+    }
+    std::get<std::vector<Real>>(value)[0] += delta;
+}
+
+/// A value d with L - d and L + d each agreeing with L as a sum of @p terms
+/// nonnegative terms, and not with each other.
+Real straddle(Real L, std::uint64_t terms)
+{
+    using svmp::FE::systems::nonnegativeSummationsAgree;
+    for (Real d = std::numeric_limits<Real>::epsilon() * L; d < L; d *= 1.125) {
+        if (nonnegativeSummationsAgree(L + d, terms, L, terms) && nonnegativeSummationsAgree(L - d, terms, L, terms) &&
+            !nonnegativeSummationsAgree(L - d, terms, L + d, terms)) {
+            return d;
+        }
+    }
+    ADD_FAILURE() << "no straddling pair around " << L;
+    return 0.0;
+}
+
+constexpr std::string_view kPrefix = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: ";
+
+std::string text(std::string_view rest)
+{
+    return std::string(kPrefix) + std::string(rest);
+}
+
+void expectEachRow(const std::vector<RowCase>& cases)
+{
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.row);
+        EXPECT_EQ(outcome(c.second_step, c.edit, c.dt), c.text);
+    }
+}
+
+} // namespace row_cases
+
+TEST(FunctionalRecords, EachGroupCheckRowRaisesItsText)
+{
+    using namespace row_cases;
+    using svmp::FE::RecordValue;
+    const auto keep = [](Records&) {};
+    ASSERT_EQ(outcome(false, keep, 0.05), "accepted");
+    ASSERT_EQ(outcome(true, keep, 0.05), "accepted");
+    const auto bump = [](std::size_t position) {
+        return [position](Records& r) { add(owner(r)[position], 0.01); };
+    };
+    const auto drop = [](std::size_t position) {
+        return [position](Records& r) { owner(r)[position] = RecordValue{}; };
+    };
+    const auto inconsistent = [](std::string_view quantity) { return text(std::string(quantity) + " is inconsistent"); };
+    // The liquid volume L of the golden owner and a pair L -/+ d that each agree with L over its four points.
+    constexpr Real L = 0.25;
+    const Real d = straddle(L, 4u);
+    // The second step's endpoint-difference work with equal endpoint revisions and kinetic energies (dt = 0).
+    const auto zero_duration_baseline = [](Records& r) {
+        owner(r)[Group::endpoint_difference_endpoint_velocity_revision] = RecordValue{std::uint64_t{501u}};
+        owner(r)[Group::endpoint_difference_kinetic_before_on_endpoint_domain] = RecordValue{Real{0.5}};
+        owner(r)[Group::endpoint_difference_kinetic_change_on_endpoint_domain] = RecordValue{Real{0.0}};
+    };
+    std::vector<RowCase> cases{
+        // S1: the record's values.
+        {"S1 flags", false, [](Records& r) { owner(r)[Group::liquid_volume] = RecordValue{Real{-1.0}}; },
+         text("state contains a non-finite value or a negative measure")},
+        // S2: each wall.
+        {"S2 wall order", false, [](Records& r) { std::swap(r[0].boundaries[0], r[0].boundaries[1]); },
+         text("wall states must be finite, nonnegative in measure, unique, and sorted by marker")},
+        {"S2 per-wall Young energy", false, [](Records& r) { add(wall(r, 0)[Wall::wall_young_energy], 0.01); },
+         inconsistent("per-wall Young energy")},
+        // S3: the declared walls, the totals and the endpoint power's presence.
+        {"S3 declared walls", false, [](Records& r) { r[0].boundaries.pop_back(); },
+         text("a configured Young wall is absent from the state")},
+        {"S3 wetted-wall area", false, bump(Group::wetted_wall_area), inconsistent("total wetted-wall area")},
+        {"S3 contact measure", false, bump(Group::contact_measure), inconsistent("total contact measure")},
+        {"S3 surface energy", false, bump(Group::liquid_gas_surface_energy), inconsistent("liquid-gas surface energy")},
+        {"S3 Young energy", false, bump(Group::young_wall_energy), inconsistent("total Young wall energy")},
+        {"S3 volume-constraint potential", false, bump(Group::volume_constraint_potential),
+         inconsistent("volume-constraint potential")},
+        {"S3 total potential", false, bump(Group::total_potential), inconsistent("total potential")},
+        {"S3 endpoint power presence", false, drop(Group::endpoint_liquid_volume_power),
+         text("endpoint functional-power presence does not match the capillary balance method")},
+        // S6: the endpoint power's identities and the active-volume energy's presence.
+        {"S6 wetted-wall area power", false, bump(Group::endpoint_wetted_wall_area_power),
+         inconsistent("endpoint wetted-wall area power")},
+        {"S6 surface-energy power", false, bump(Group::endpoint_liquid_gas_surface_energy_power),
+         inconsistent("endpoint liquid-gas surface-energy power")},
+        {"S6 Young energy power", false, bump(Group::endpoint_young_wall_energy_power),
+         inconsistent("endpoint Young wall-energy power")},
+        {"S6 volume-constraint power", false, bump(Group::endpoint_volume_constraint_power),
+         inconsistent("endpoint volume-constraint power")},
+        {"S6 total power", false, bump(Group::endpoint_total_functional_power),
+         inconsistent("endpoint total functional power")},
+        {"S6 energy presence", false, drop(Group::active_volume_qpoints),
+         text("active-volume energy presence does not match the declaration")},
+        // S8: the active-volume energy's identities and the dissipation's presence.
+        {"S8 energy liquid measure", false, bump(Group::active_volume_liquid_measure),
+         inconsistent("active-volume energy liquid measure")},
+        {"S8 total energy", false, bump(Group::active_volume_total_energy), inconsistent("active-volume total energy")},
+        {"S8 dissipation presence", false, drop(Group::active_volume_dissipation_qpoints),
+         text("active-volume dissipation presence does not match the declaration")},
+        // S10: the dissipation's identities and the exterior power's presence.
+        {"S10 dissipation liquid measure", false, bump(Group::active_volume_dissipation_liquid_measure),
+         inconsistent("active-volume dissipation liquid measure")},
+        {"S10 point coverage", false,
+         [](Records& r) { owner(r)[Group::active_volume_dissipation_qpoints] = RecordValue{std::uint64_t{5u}}; },
+         text("active-volume energy and dissipation quadrature coverage differ")},
+        {"S10 energy and dissipation measures", false,
+         [=](Records& r) {
+             owner(r)[Group::active_volume_liquid_measure] = RecordValue{L + d};
+             owner(r)[Group::active_volume_dissipation_liquid_measure] = RecordValue{L - d};
+         },
+         inconsistent("active-volume energy/dissipation liquid measure")},
+        {"S10 exterior power presence", false, drop(Group::exterior_pressure_surface_qpoints),
+         text("exterior-pressure power presence does not match the declaration")},
+        // S12: the exterior power's identities and the work's declaration.
+        {"S12 exterior surface measure", false, bump(Group::exterior_pressure_surface_area),
+         inconsistent("exterior-pressure surface measure")},
+        {"S12 exterior power identity", false, bump(Group::exterior_pressure_power),
+         inconsistent("exterior-pressure power identity")},
+        {"S12 work without energy", false,
+         [](Records& r) {
+             r[1].values[Group::endpoint_difference_previous_velocity_revision] = RecordValue{std::uint64_t{1u}};
+         },
+         text("backward-Euler kinetic work requires a declared active-volume energy")},
+        // S13: the endpoint-difference work.
+        {"S13 work points", true,
+         [](Records& r) { owner(r)[Group::endpoint_difference_qpoints] = RecordValue{std::uint64_t{5u}}; },
+         text("backward-Euler kinetic work does not match its declaration or contains an invalid value")},
+        // S14: its identities and, at dt = 0, its baseline.
+        {"S14 work liquid measure", true, bump(Group::endpoint_difference_liquid_measure),
+         inconsistent("backward-Euler kinetic-work liquid measure")},
+        {"S14 work and energy measures", true,
+         [=](Records& r) {
+             owner(r)[Group::active_volume_liquid_measure] = RecordValue{L + d};
+             owner(r)[Group::endpoint_difference_liquid_measure] = RecordValue{L - d};
+         },
+         inconsistent("backward-Euler and stored-energy liquid measures")},
+        {"S14 endpoint kinetic energy", true, bump(Group::endpoint_difference_kinetic_after),
+         inconsistent("backward-Euler endpoint kinetic energy")},
+        {"S14 kinetic-energy change", true, bump(Group::endpoint_difference_kinetic_change_on_endpoint_domain),
+         inconsistent("backward-Euler endpoint-domain kinetic-energy change")},
+        {"S14 identity residual", true, bump(Group::endpoint_difference_kinetic_identity_residual),
+         inconsistent("backward-Euler kinetic identity residual")},
+        {"S14 identity", true,
+         [](Records& r) {
+             add(owner(r)[Group::endpoint_difference_step_integrated_inertia_work], 0.01);
+             add(owner(r)[Group::endpoint_difference_kinetic_identity_residual], 0.01);
+         },
+         inconsistent("backward-Euler kinetic identity")},
+        {"S14 zero-duration revisions", true, keep, text("zero-duration kinetic baseline endpoint revisions differ"),
+         0.0},
+        {"S14 zero-duration baseline", true,
+         [](Records& r) {
+             owner(r)[Group::endpoint_difference_endpoint_velocity_revision] = RecordValue{std::uint64_t{501u}};
+         },
+         inconsistent("zero-duration kinetic baseline"), 0.0},
+        {"S14 zero-duration inertia work", true,
+         [=](Records& r) {
+             zero_duration_baseline(r);
+             owner(r)[Group::endpoint_difference_step_integrated_inertia_work] = RecordValue{Real{0.05}};
+             owner(r)[Group::endpoint_difference_kinetic_identity_residual] = RecordValue{Real{0.0}};
+         },
+         inconsistent("zero-duration inertia work"), 0.0},
+        {"S14 zero-duration loss", true,
+         [=](Records& r) {
+             zero_duration_baseline(r);
+             owner(r)[Group::endpoint_difference_step_integrated_inertia_work] = RecordValue{Real{1.0e-13}};
+             owner(r)[Group::endpoint_difference_time_discretization_loss] = RecordValue{Real{2.0e-13}};
+             owner(r)[Group::endpoint_difference_kinetic_identity_residual] = RecordValue{Real{-1.0e-13}};
+         },
+         inconsistent("zero-duration time-discretization loss"), 0.0},
+    };
+    // The all-or-none rows of the optional groups (S4, S5, S7, S9, S11, S13): each further channel absent while
+    // its group's first channel is present.
+    const auto all_or_none = [&](const std::string& step, bool second_step, std::initializer_list<std::size_t> further,
+                                 std::string_view failure) {
+        for (const auto position : further) {
+            cases.push_back({step + " all or none, position " + std::to_string(position), second_step, drop(position),
+                             text(failure)});
+        }
+    };
+    all_or_none("S4", false,
+                {Group::endpoint_liquid_gas_area_power, Group::endpoint_wetted_wall_area_power,
+                 Group::endpoint_liquid_gas_surface_energy_power, Group::endpoint_young_wall_energy_power,
+                 Group::endpoint_volume_constraint_power, Group::endpoint_total_functional_power},
+                "endpoint functional power is inconsistent or non-finite");
+    for (const auto position : {Wall::wall_wetted_area_power, Wall::wall_young_energy_power}) {
+        cases.push_back({"S5 all or none, wall position " + std::to_string(position), false,
+                         [position](Records& r) { wall(r, 0)[position] = RecordValue{}; },
+                         text("endpoint wall-functional power is inconsistent or non-finite")});
+    }
+    all_or_none("S7", false,
+                {Group::active_volume_liquid_measure, Group::kinetic_energy, Group::gravitational_energy,
+                 Group::gravitational_potential_power, Group::active_volume_total_energy},
+                "active-volume energy does not match its declaration or geometry revision");
+    all_or_none("S9", false, {Group::active_volume_dissipation_liquid_measure, Group::bulk_viscous_dissipation_rate},
+                "active-volume dissipation does not match its declaration or geometry revision");
+    all_or_none("S11", false,
+                {Group::exterior_pressure_surface_area, Group::exterior_pressure_outward_liquid_flux_rate,
+                 Group::exterior_pressure_power},
+                "exterior-pressure power does not match its declaration or geometry revision");
+    all_or_none("S13", true,
+                {Group::endpoint_difference_endpoint_velocity_revision, Group::endpoint_difference_qpoints,
+                 Group::endpoint_difference_liquid_measure, Group::endpoint_difference_kinetic_before_on_endpoint_domain,
+                 Group::endpoint_difference_kinetic_after, Group::endpoint_difference_kinetic_change_on_endpoint_domain,
+                 Group::endpoint_difference_step_integrated_inertia_work,
+                 Group::endpoint_difference_time_discretization_loss,
+                 Group::endpoint_difference_kinetic_identity_residual},
+                "backward-Euler kinetic work does not match its declaration or contains an invalid value");
+    expectEachRow(cases);
+}
+
+TEST(FunctionalRecords, EachContactStageCheckRowRaisesItsText)
+{
+    using namespace row_cases;
+    using svmp::FE::RecordValue;
+    // Wall 3 (index 0) is wetted and stationary at the first stage; wall 7
+    // (index 1) advances without a wetted measure, and has no contact at the
+    // second stage.
+    const auto bump = [](std::size_t i, std::size_t position, Real delta = 0.01) {
+        return [=](Records& r) { add(stageWall(r, i)[position], delta); };
+    };
+    const auto set = [](std::size_t i, std::size_t position, RecordValue value) {
+        return [=](Records& r) { stageWall(r, i)[position] = value; };
+    };
+    const auto vector = [](Real x, Real y, Real z) { return RecordValue{std::vector<Real>{x, y, z}}; };
+    const auto inconsistent = [](std::string_view quantity) { return text(std::string(quantity) + " is inconsistent"); };
+    const std::string wall_state = text("contact-stage wall state is inconsistent or non-finite");
+    const std::string bounds = text("contact-stage integral bounds are inconsistent");
+    const std::string mean_presence = text("contact-stage mean presence does not match its measure");
+    const auto residual_of = [](Records& r, std::size_t i) {
+        return std::get<Real>(stageWall(r, i)[StageWall::contact_constitutive_residual_integral]);
+    };
+    const std::vector<RowCase> cases{
+        // T1: the stage's walls against the declared contact walls.
+        {"T1 declared walls", false, [](Records& r) { r[0].stages.back().boundaries.pop_back(); },
+         text("contact-stage coefficients do not match the declaration")},
+        // T2: each wall: its order, point counts and flags.
+        {"T2 wall order", false,
+         [](Records& r) { std::swap(r[0].stages.back().boundaries[0], r[0].stages.back().boundaries[1]); },
+         wall_state},
+        {"T2 point count", false, set(0, StageWall::contact_qpoints, RecordValue{std::uint64_t{2u}}), wall_state},
+        {"T2 points and measure", false,
+         [](Records& r) {
+             stageWall(r, 0)[StageWall::contact_qpoints] = RecordValue{std::uint64_t{0u}};
+             stageWall(r, 0)[StageWall::contact_stationary_qpoints] = RecordValue{std::uint64_t{0u}};
+         },
+         wall_state},
+        {"T2 wetted points and measure", false,
+         set(0, StageWall::contact_wetted_wall_qpoints, RecordValue{std::uint64_t{0u}}), wall_state},
+        {"T2 flags", false, set(0, StageWall::contact_measure, RecordValue{Real{-1.0}}), wall_state},
+        // T2: the integral bounds.
+        {"T2 angle range", false, set(0, StageWall::contact_dynamic_angle_integral, RecordValue{Real{0.4}}), bounds},
+        {"T2 cosine range", false, set(0, StageWall::contact_dynamic_cosine_integral, RecordValue{Real{0.15}}), bounds},
+        {"T2 wall normal", false, set(0, StageWall::contact_wall_normal_integral, vector(0.0, -0.2, 0.0)), bounds},
+        {"T2 footprint direction", false,
+         set(0, StageWall::contact_footprint_direction_integral, vector(0.2, 0.0, 0.0)), bounds},
+        {"T2 contact-line tangent", false, set(0, StageWall::contact_line_tangent_integral, vector(0.0, 0.0, 0.2)),
+         bounds},
+        {"T2 speed moment", false, set(1, StageWall::contact_speed_integral, RecordValue{Real{0.01}}), bounds},
+        {"T2 residual magnitude", false,
+         [=](Records& r) {
+             stageWall(r, 1)[StageWall::contact_absolute_constitutive_residual_integral] =
+                 RecordValue{Real{0.5 * std::abs(residual_of(r, 1))}};
+         },
+         bounds},
+        {"T2 slip moment", false, set(0, StageWall::contact_wall_slip_speed_integral, RecordValue{Real{0.07}}), bounds},
+        {"T2 tangential moment", false,
+         set(0, StageWall::contact_wall_tangential_velocity_integral, vector(0.07, 0.0, 0.0)), bounds},
+        // T2: the law's identities.
+        {"T2 law residual", false,
+         [=](Records& r) {
+             add(stageWall(r, 0)[StageWall::contact_constitutive_residual_integral], 0.001);
+             stageWall(r, 0)[StageWall::contact_absolute_constitutive_residual_integral] =
+                 RecordValue{Real{std::abs(residual_of(r, 0))}};
+         },
+         inconsistent("contact-stage law residual integral")},
+        {"T2 line friction", false, bump(0, StageWall::contact_line_friction_dissipation),
+         inconsistent("contact-stage line-friction dissipation identity")},
+        {"T2 wall slip", false, bump(0, StageWall::contact_wall_slip_dissipation),
+         inconsistent("contact-stage wall-slip dissipation identity")},
+        // T2: the means and their presence.
+        {"T2 angle mean presence", false, set(0, StageWall::contact_mean_dynamic_angle_radians, RecordValue{}),
+         mean_presence},
+        {"T2 cosine mean presence", false, set(0, StageWall::contact_mean_dynamic_cosine, RecordValue{}),
+         mean_presence},
+        {"T2 speed mean presence", false, set(0, StageWall::contact_mean_speed, RecordValue{}), mean_presence},
+        {"T2 residual mean presence", false, set(0, StageWall::contact_mean_constitutive_residual, RecordValue{}),
+         mean_presence},
+        {"T2 absolute residual mean presence", false,
+         set(0, StageWall::contact_mean_absolute_constitutive_residual, RecordValue{}), mean_presence},
+        {"T2 angle mean", false, bump(0, StageWall::contact_mean_dynamic_angle_radians),
+         inconsistent("mean dynamic contact angle")},
+        {"T2 cosine mean", false, bump(0, StageWall::contact_mean_dynamic_cosine),
+         inconsistent("mean dynamic contact cosine")},
+        {"T2 speed mean", false, bump(0, StageWall::contact_mean_speed), inconsistent("mean contact speed")},
+        {"T2 residual mean", false, bump(0, StageWall::contact_mean_constitutive_residual),
+         inconsistent("mean contact constitutive residual")},
+        {"T2 absolute residual mean", false, bump(0, StageWall::contact_mean_absolute_constitutive_residual),
+         inconsistent("mean absolute contact constitutive residual")},
+        {"T2 position mean", false, bump(0, StageWall::contact_mean_position), inconsistent("mean contact position")},
+        {"T2 wall normal mean", false, bump(0, StageWall::contact_mean_wall_normal),
+         inconsistent("mean contact wall frame")},
+        {"T2 footprint mean", false, bump(0, StageWall::contact_mean_footprint_direction),
+         inconsistent("mean contact footprint frame")},
+        {"T2 tangent mean", false, bump(0, StageWall::contact_mean_contact_line_tangent),
+         inconsistent("mean oriented contact-line tangent")},
+        {"T2 absent position", true, set(1, StageWall::contact_mean_position, vector(0.1, 0.0, 0.0)),
+         inconsistent("absent contact position")},
+        {"T2 absent wall normal", true, set(1, StageWall::contact_mean_wall_normal, vector(0.1, 0.0, 0.0)),
+         inconsistent("absent contact wall frame")},
+        {"T2 absent footprint", true, set(1, StageWall::contact_mean_footprint_direction, vector(0.1, 0.0, 0.0)),
+         inconsistent("absent contact footprint frame")},
+        {"T2 absent tangent", true, set(1, StageWall::contact_mean_contact_line_tangent, vector(0.1, 0.0, 0.0)),
+         inconsistent("absent oriented contact-line tangent")},
+        {"T2 slip mean presence", false, set(0, StageWall::contact_mean_wall_slip_speed, RecordValue{}),
+         text("contact-stage wall-slip mean presence does not match its sharp wetted-wall measure")},
+        {"T2 slip mean", false, bump(0, StageWall::contact_mean_wall_slip_speed), inconsistent("mean wall-slip speed")},
+        {"T2 tangential mean", false, bump(0, StageWall::contact_mean_wall_tangential_velocity),
+         inconsistent("mean wall-tangential velocity")},
+        {"T2 absent tangential", false,
+         set(1, StageWall::contact_mean_wall_tangential_velocity, vector(0.1, 0.0, 0.0)),
+         inconsistent("absent wall-tangential velocity")},
+        {"T2 motion label", false,
+         set(0, StageWall::contact_motion,
+             RecordValue{static_cast<std::uint64_t>(svmp::FE::interfaces::SignCensus::Positive)}),
+         text("contact-stage motion label is inconsistent")},
+        // T3: the stage's totals.
+        {"T3 measure", false, [](Records& r) { add(stage(r)[Stage::contact_stage_measure], 0.01); },
+         inconsistent("contact-stage total measure")},
+        {"T3 line friction", false,
+         [](Records& r) { add(stage(r)[Stage::contact_stage_line_friction_dissipation], 0.01); },
+         inconsistent("contact-stage line-friction dissipation")},
+        {"T3 wetted measure", false,
+         [](Records& r) { add(stage(r)[Stage::contact_stage_wetted_wall_measure], 0.01); },
+         inconsistent("contact-stage sharp wetted-wall measure")},
+        {"T3 wall slip", false, [](Records& r) { add(stage(r)[Stage::contact_stage_wall_slip_dissipation], 0.01); },
+         inconsistent("contact-stage wall-slip dissipation")},
+        {"T3 total dissipation", false,
+         [](Records& r) { add(stage(r)[Stage::contact_stage_total_dissipation], 0.01); },
+         inconsistent("contact-stage total contact and wall dissipation")},
+    };
+    expectEachRow(cases);
 }
 
 // The record's check of a contact stage against the accepted step it is
