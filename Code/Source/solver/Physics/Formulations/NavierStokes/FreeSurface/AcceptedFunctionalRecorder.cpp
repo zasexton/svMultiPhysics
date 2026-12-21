@@ -221,8 +221,8 @@ FunctionalGroupRecord functionalGroupRecordOf(const FreeSurfaceFunctionalGroupSt
         .set("exterior_pressure_outward_liquid_flux_rate", pressure.outward_liquid_volume_flux_rate)
         .set("exterior_pressure_power", pressure.external_pressure_power);
   }
-  if (group.backward_euler_kinetic_work.has_value()) {
-    const auto& work = *group.backward_euler_kinetic_work;
+  if (group.endpoint_difference_work.has_value()) {
+    const auto& work = *group.endpoint_difference_work;
     table.set("backward_euler_previous_velocity_revision", work.previous_velocity_revision)
         .set("backward_euler_endpoint_velocity_revision", work.endpoint_velocity_revision)
         .set("endpoint_difference_qpoints", work.owned_quadrature_point_count)
@@ -381,7 +381,7 @@ FreeSurfaceFunctionalGroupStates functionalGroupStatesOf(const FunctionalGroupRe
         .external_pressure_power = real(at(values, Channel::exterior_pressure_power))};
   }
   if (present(at(values, Channel::endpoint_difference_previous_velocity_revision))) {
-    group.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
+    group.endpoint_difference_work = FreeSurfaceBackwardEulerKineticWorkState{
         .snapshot_revision_key = key,
         .previous_velocity_revision = revision(at(values, Channel::endpoint_difference_previous_velocity_revision)),
         .endpoint_velocity_revision = revision(at(values, Channel::endpoint_difference_endpoint_velocity_revision)),
@@ -1063,7 +1063,7 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
   }
   if (previous_solution.empty()) {
     for (const auto& state : accepted_states) {
-      if (state.backward_euler_kinetic_work.has_value()) {
+      if (state.endpoint_difference_work.has_value()) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Backward-Euler kinetic work was supplied without a previous endpoint solution.");
       }
@@ -1098,7 +1098,7 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
     const auto& declaration = declarations[index];
     auto& accepted = accepted_states[index];
     if (!declaration.active_volume_energy_parameters.has_value()) {
-      if (accepted.backward_euler_kinetic_work.has_value()) {
+      if (accepted.endpoint_difference_work.has_value()) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Backward-Euler kinetic work was supplied for a declaration without active-volume energy.");
       }
@@ -1189,7 +1189,7 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
           "[svMultiPhysics::Application] Backward-Euler kinetic work and the accepted stored energy cover different liquid quadrature for marker " +
           std::to_string(declaration.interface_marker) + ".");
     }
-    accepted.backward_euler_kinetic_work = std::move(work);
+    accepted.endpoint_difference_work = std::move(work);
   }
 }
 
@@ -1357,8 +1357,8 @@ bool replaceDeclaredChannel(
     if (accepted.active_volume_dissipation.has_value()) {
       accepted.active_volume_dissipation->owned_liquid_volume = value;
     }
-    if (accepted.backward_euler_kinetic_work.has_value()) {
-      accepted.backward_euler_kinetic_work->owned_liquid_volume = value;
+    if (accepted.endpoint_difference_work.has_value()) {
+      accepted.endpoint_difference_work->owned_liquid_volume = value;
     }
     replaced.volume = true;
     return true;
@@ -1379,8 +1379,8 @@ bool replaceDeclaredChannel(
     auto& energy = *accepted.active_volume_energy;
     if (quantity == "kinetic_energy") {
       energy.kinetic_energy = value;
-      if (accepted.backward_euler_kinetic_work.has_value()) {
-        accepted.backward_euler_kinetic_work->kinetic_energy_after = value;
+      if (accepted.endpoint_difference_work.has_value()) {
+        accepted.endpoint_difference_work->kinetic_energy_after = value;
       }
       replaced.kinetic = true;
       return true;
@@ -1662,7 +1662,7 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
       (void)replaceDeclaredChannel(accepted, quantity, values[k].value, replaced);
       masses.masses.emplace_back(names[k], values[k].absolute_mass);
     }
-    if (accepted.backward_euler_kinetic_work.has_value() && kinetic != nullptr &&
+    if (accepted.endpoint_difference_work.has_value() && kinetic != nullptr &&
         previous_solution.size() == solution.size() && !previous_solution.empty()) {
       std::vector<svmp::FE::Real> change(solution.size());
       for (std::size_t i = 0; i < change.size(); ++i) {
@@ -1679,7 +1679,7 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
       change_state.dt = dt;
       change_state.u = change;
       const auto loss = systems::evaluateFunctionalForms(system, kinetic_form, change_state, comm);
-      auto& work = *accepted.backward_euler_kinetic_work;
+      auto& work = *accepted.endpoint_difference_work;
       work.kinetic_energy_before_on_endpoint_domain = before.front().value;
       work.time_discretization_loss = loss.front().value;
       work.kinetic_energy_change_on_endpoint_domain =

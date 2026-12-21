@@ -6378,35 +6378,35 @@ TEST(ApplicationDriverLevelSetWorkflows,
           baseline.external_pressure_power
               ->outward_liquid_volume_flux_rate,
       1.0e-13);
-  ASSERT_TRUE(baseline.backward_euler_kinetic_work.has_value());
+  ASSERT_TRUE(baseline.endpoint_difference_work.has_value());
   EXPECT_EQ(
-      baseline.backward_euler_kinetic_work
+      baseline.endpoint_difference_work
           ->previous_velocity_revision,
       previous_velocity_revision);
   EXPECT_EQ(
-      baseline.backward_euler_kinetic_work
+      baseline.endpoint_difference_work
           ->endpoint_velocity_revision,
       previous_velocity_revision);
   EXPECT_NEAR(
-      baseline.backward_euler_kinetic_work
+      baseline.endpoint_difference_work
           ->kinetic_energy_before_on_endpoint_domain,
       baseline.active_volume_energy->kinetic_energy,
       1.0e-13);
   EXPECT_NEAR(
-      baseline.backward_euler_kinetic_work
+      baseline.endpoint_difference_work
           ->kinetic_energy_after,
       baseline.active_volume_energy->kinetic_energy,
       1.0e-13);
   EXPECT_DOUBLE_EQ(
-      baseline.backward_euler_kinetic_work
+      baseline.endpoint_difference_work
           ->step_integrated_inertia_work,
       svmp::FE::Real{0.0});
   EXPECT_DOUBLE_EQ(
-      baseline.backward_euler_kinetic_work
+      baseline.endpoint_difference_work
           ->time_discretization_loss,
       svmp::FE::Real{0.0});
   EXPECT_DOUBLE_EQ(
-      baseline.backward_euler_kinetic_work->identity_residual,
+      baseline.endpoint_difference_work->identity_residual,
       svmp::FE::Real{0.0});
   bool backward_euler_kinetic_work_bound = false;
   ASSERT_NO_THROW(recordAcceptedFunctionals(
@@ -6495,41 +6495,41 @@ TEST(ApplicationDriverLevelSetWorkflows,
       record.active_volume_energy->kinetic_energy +
           record.active_volume_energy->gravitational_energy,
       1.0e-13);
-  ASSERT_TRUE(record.backward_euler_kinetic_work.has_value());
+  ASSERT_TRUE(record.endpoint_difference_work.has_value());
   EXPECT_EQ(
-      record.backward_euler_kinetic_work
+      record.endpoint_difference_work
           ->previous_velocity_revision,
       previous_velocity_revision);
   EXPECT_EQ(
-      record.backward_euler_kinetic_work
+      record.endpoint_difference_work
           ->endpoint_velocity_revision,
       endpoint_velocity_revision);
   EXPECT_NEAR(
-      record.backward_euler_kinetic_work
+      record.endpoint_difference_work
           ->kinetic_energy_before_on_endpoint_domain,
       record.state.owned_liquid_volume,
       1.0e-13);
   EXPECT_NEAR(
-      record.backward_euler_kinetic_work->kinetic_energy_after,
+      record.endpoint_difference_work->kinetic_energy_after,
       svmp::FE::Real{5.0} * record.state.owned_liquid_volume,
       1.0e-13);
   EXPECT_NEAR(
-      record.backward_euler_kinetic_work
+      record.endpoint_difference_work
           ->kinetic_energy_change_on_endpoint_domain,
       svmp::FE::Real{4.0} * record.state.owned_liquid_volume,
       1.0e-13);
   EXPECT_NEAR(
-      record.backward_euler_kinetic_work
+      record.endpoint_difference_work
           ->step_integrated_inertia_work,
       svmp::FE::Real{6.0} * record.state.owned_liquid_volume,
       1.0e-13);
   EXPECT_NEAR(
-      record.backward_euler_kinetic_work
+      record.endpoint_difference_work
           ->time_discretization_loss,
       svmp::FE::Real{2.0} * record.state.owned_liquid_volume,
       1.0e-13);
   EXPECT_NEAR(
-      record.backward_euler_kinetic_work->identity_residual,
+      record.endpoint_difference_work->identity_residual,
       svmp::FE::Real{0.0},
       1.0e-13);
   // The logged copies are the declared forms on the accepted state, bit for
@@ -6595,7 +6595,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
               record.state.owned_liquid_volume);
     EXPECT_EQ(record.external_pressure_power->owned_liquid_gas_area,
               record.state.owned_liquid_gas_area);
-    const auto& work = *record.backward_euler_kinetic_work;
+    const auto& work = *record.endpoint_difference_work;
     EXPECT_EQ(work.kinetic_energy_after,
               record.active_volume_energy->kinetic_energy);
     EXPECT_EQ(work.kinetic_energy_before_on_endpoint_domain,
@@ -6649,14 +6649,14 @@ TEST(ApplicationDriverLevelSetWorkflows,
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
   ASSERT_EQ(unbound_history.size(), 3u);
   EXPECT_EQ(svmp::Physics::test::recordedGroup(unbound_history.back()).accepted_step, 4u);
-  ASSERT_TRUE(svmp::Physics::test::recordedGroup(unbound_history.back()).backward_euler_kinetic_work.has_value());
+  ASSERT_TRUE(svmp::Physics::test::recordedGroup(unbound_history.back()).endpoint_difference_work.has_value());
   EXPECT_EQ(
       svmp::Physics::test::recordedGroup(unbound_history.back())
-          .backward_euler_kinetic_work->previous_velocity_revision,
+          .endpoint_difference_work->previous_velocity_revision,
       previous_velocity_revision);
   EXPECT_NE(
       svmp::Physics::test::recordedGroup(unbound_history.back())
-          .backward_euler_kinetic_work->previous_velocity_revision,
+          .endpoint_difference_work->previous_velocity_revision,
       endpoint_velocity_revision);
 #endif
 }

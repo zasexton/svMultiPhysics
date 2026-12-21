@@ -617,7 +617,7 @@ std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> goldenStates(
             work.kinetic_energy_change_on_endpoint_domain + work.time_discretization_loss;
         work.identity_residual = work.step_integrated_inertia_work - work.kinetic_energy_change_on_endpoint_domain -
                                  work.time_discretization_loss;
-        owner.backward_euler_kinetic_work = work;
+        owner.endpoint_difference_work = work;
         // An endpoint stage: the stage is the accepted endpoint, the level the
         // backward-Euler integrator issues for the step.
         stage.stage_level = svmp::FE::timestepping::test::issuedEndpointLevel(
@@ -2143,7 +2143,7 @@ svmp::Physics::test::AcceptedFunctionalGroupStates pinHistoryState(
             work.kinetic_energy_change_on_endpoint_domain + work.time_discretization_loss;
         work.identity_residual = work.step_integrated_inertia_work - work.kinetic_energy_change_on_endpoint_domain -
                                  work.time_discretization_loss;
-        accepted.backward_euler_kinetic_work = work;
+        accepted.endpoint_difference_work = work;
     }
     const auto walls = pinContactWalls(second_step);
     fs::FreeSurfaceDynamicContactState contact;

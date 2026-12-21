@@ -62,7 +62,7 @@ FunctionalGroupRecord acceptedState(
 {
     svmp::Physics::test::AcceptedFunctionalGroupStates result{};
     if (work.has_value()) {
-        result.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
+        result.endpoint_difference_work = FreeSurfaceBackwardEulerKineticWorkState{
             .previous_velocity_revision = work->first,
             .endpoint_velocity_revision = work->second,
         };
@@ -77,7 +77,7 @@ FunctionalGroupRecord historyRecord(
 {
     svmp::Physics::test::AcceptedFunctionalGroupStates states{};
     if (endpoint_revision.has_value()) {
-        states.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
+        states.endpoint_difference_work = FreeSurfaceBackwardEulerKineticWorkState{
             .previous_velocity_revision = *endpoint_revision,
             .endpoint_velocity_revision = *endpoint_revision,
         };

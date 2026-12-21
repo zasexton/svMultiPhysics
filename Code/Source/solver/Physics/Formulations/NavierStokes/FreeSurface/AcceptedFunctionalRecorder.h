@@ -60,7 +60,7 @@ struct FreeSurfaceFunctionalGroupStates {
   std::optional<FreeSurfaceActiveVolumeEnergyState> active_volume_energy{};
   std::optional<FreeSurfaceActiveVolumeDissipationState> active_volume_dissipation{};
   std::optional<FreeSurfaceExternalPressurePowerState> external_pressure_power{};
-  std::optional<FreeSurfaceBackwardEulerKineticWorkState> backward_euler_kinetic_work{};
+  std::optional<FreeSurfaceBackwardEulerKineticWorkState> endpoint_difference_work{};
 };
 
 /// The record of @p group under @p declaration: each value entered under its
