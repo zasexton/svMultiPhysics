@@ -13,7 +13,7 @@
 
 #include <gtest/gtest.h>
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 
 #include "FE/Core/FEException.h"
 #include "FE/Core/RankLog.h"
@@ -37,7 +37,10 @@
 #include <string>
 #include <vector>
 
-using svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords;
+using svmp::Physics::test::acceptedGroupHistory;
+using svmp::Physics::test::declareFunctionalGroup;
+using svmp::Physics::test::groupDeclarations;
+using svmp::Physics::test::recordFunctionalGroups;
 
 using svmp::CellFamily;
 using svmp::CellShape;
@@ -156,37 +159,26 @@ TEST(FunctionalRecords,
                   .space = velocity_space,
                   .components = 2});
 
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration declaration{
-        .interface_marker = 91,
-        .level_set_field = phi,
-        .velocity_field = velocity,
-        .geometry_domain_id = "static_body_force_contract",
-        .parameters =
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters{
-                .active_side =
-                    svmp::FE::geometry::CutIntegrationSide::Negative,
-                .surface_tension = 1.0,
-            },
-        .static_conservative_body_force_complete = true,
-        .owner_component = "FESystemTest.StaticBodyForceContract",
-    };
+    svmp::Physics::test::FunctionalGroupDeclarationBuilder declaration(91, phi, "static_body_force_contract", "FESystemTest.StaticBodyForceContract");
+    declaration.velocityField(velocity)
+        .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+        .coefficient("surface_tension", Real{1.0})
+        .enable("static_conservative_body_force_complete");
 
     EXPECT_THROW(
-        functionalRecords(sys).declareFunctional(declaration),
+        declareFunctionalGroup(sys, declaration.build()),
         svmp::FE::InvalidArgumentException);
-    EXPECT_TRUE(functionalRecords(sys).functionalDeclarations().empty());
+    EXPECT_TRUE(groupDeclarations(sys).empty());
 
-    declaration.active_volume_energy_parameters =
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-            .active_side =
-                svmp::FE::geometry::CutIntegrationSide::Negative,
-            .density = 1.0,
-        };
-    EXPECT_NO_THROW(functionalRecords(sys).declareFunctional(declaration));
-    ASSERT_EQ(functionalRecords(sys).functionalDeclarations().size(), 1u);
-    EXPECT_TRUE(functionalRecords(sys).functionalDeclarations()
-                    .front()
-                    .static_conservative_body_force_complete);
+    declaration.enable("active_volume_energy")
+        .coefficient("density", Real{1.0})
+        .coefficient("gravitational_acceleration", svmp::FE::params::Vector3{{0.0, 0.0, 0.0}})
+        .coefficient("gravitational_reference_point", svmp::FE::params::Vector3{{0.0, 0.0, 0.0}});
+    EXPECT_NO_THROW(declareFunctionalGroup(sys, declaration.build()));
+    ASSERT_EQ(groupDeclarations(sys).size(), 1u);
+    EXPECT_NE(groupDeclarations(sys).front().switches &
+                  svmp::Physics::formulations::navier_stokes::post::static_conservative_body_force_switch,
+              0u);
 }
 
 TEST(FunctionalRecords,
@@ -207,24 +199,16 @@ TEST(FunctionalRecords,
         .name = "phi_rounding_bound", .space = scalar_space, .components = 1});
     const auto velocity = system.addField(systems::FieldSpec{
         .name = "u_rounding_bound", .space = velocity_space, .components = 2});
-    ASSERT_NO_THROW(functionalRecords(system).declareFunctional(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
-            .interface_marker = 91,
-            .level_set_field = phi,
-            .velocity_field = velocity,
-            .geometry_domain_id = "rounding_bound",
-            .parameters =
-                svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters{
-                    .active_side = CutIntegrationSide::Negative,
-                    .surface_tension = 1.0,
-                },
-            .active_volume_energy_parameters =
-                svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-                    .active_side = CutIntegrationSide::Negative,
-                    .density = 1.0,
-                },
-            .owner_component = "FreeSurfaceFunctionalRounding.Record",
-        }));
+    ASSERT_NO_THROW(declareFunctionalGroup(system,
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(91, phi, "rounding_bound", "FreeSurfaceFunctionalRounding.Record")
+            .velocityField(velocity)
+            .side(CutIntegrationSide::Negative)
+            .coefficient("surface_tension", Real{1.0})
+            .enable("active_volume_energy")
+            .coefficient("density", Real{1.0})
+            .coefficient("gravitational_acceleration", svmp::FE::params::Vector3{{0.0, 0.0, 0.0}})
+            .coefficient("gravitational_reference_point", svmp::FE::params::Vector3{{0.0, 0.0, 0.0}})
+            .build()));
     ASSERT_NO_THROW(system.setup({}));
 
     // 300000 equal weights, as on a uniform 3D mesh: the state sums them per
@@ -281,8 +265,8 @@ TEST(FunctionalRecords,
             .owned_quadrature_point_count = point_count,
             .owned_liquid_volume = energy_volume,
         };
-        return std::vector<svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState>{
-            svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState{
+        return std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>{
+            svmp::Physics::test::AcceptedFunctionalGroupStates{
                 .interface_marker = 91,
                 .geometry_revision = revision,
                 .cut_topology_revision = 102u,
@@ -291,17 +275,17 @@ TEST(FunctionalRecords,
             }};
     };
 
-    EXPECT_NO_THROW(functionalRecords(system).recordAcceptedFunctionals(
+    EXPECT_NO_THROW(recordFunctionalGroups(system,
         1u, 0.1, 0.1, 13u, 13u, make_states(pointwise_volume)));
-    ASSERT_EQ(functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
-    EXPECT_EQ(functionalRecords(system).acceptedFunctionalHistory()
-                  .front()
-                  .active_volume_energy->owned_liquid_volume,
+    ASSERT_EQ(acceptedGroupHistory(system).size(), 1u);
+    EXPECT_EQ(std::get<Real>(acceptedGroupHistory(system).front().values
+                                 [svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalChannel::
+                                      active_volume_liquid_measure]),
               pointwise_volume);
 
     for (const Real relative : {Real{1.0e-10}, Real{-1.0e-10}}) {
         try {
-            functionalRecords(system).recordAcceptedFunctionals(
+            recordFunctionalGroups(system,
                 2u,
                 0.2,
                 0.1,
@@ -316,7 +300,7 @@ TEST(FunctionalRecords,
                 << error.what();
         }
     }
-    EXPECT_EQ(functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(acceptedGroupHistory(system).size(), 1u);
 }
 
 namespace {
@@ -346,66 +330,38 @@ struct GoldenFunctionalSystem {
     svmp::FE::FieldId velocity{system.addField(
         FieldSpec{.name = "u_record_golden", .space = velocity_space, .components = 2})};
 
-    [[nodiscard]] fs::FreeSurfaceDiscreteFunctionalDeclaration ownerDeclaration() const
+    [[nodiscard]] svmp::FE::level_set::FunctionalGroupDeclaration ownerDeclaration() const
     {
-        fs::FreeSurfaceDiscreteFunctionalParameters parameters;
-        parameters.active_side = CutIntegrationSide::Negative;
-        parameters.surface_tension = kOwnerTension;
-        parameters.volume_multiplier = kOwnerMultiplier;
-        parameters.young_wall_coefficients = {{.boundary_marker = 3, .equilibrium_contact_angle_radians = kAngleA},
-                                              {.boundary_marker = 7, .equilibrium_contact_angle_radians = kAngleB}};
-        parameters.dynamic_contact_coefficients = {
-            {.boundary_marker = 3,
-             .equilibrium_contact_angle_radians = kAngleA,
-             .law = fs::FreeSurfaceContactLaw::DynamicRenE,
-             .mobility = 0.5,
-             .slip_length = 0.2,
-             .dynamic_viscosity = 0.01},
-            {.boundary_marker = 7,
-             .equilibrium_contact_angle_radians = kAngleB,
-             .law = fs::FreeSurfaceContactLaw::PrescribedAngle,
-             .mobility = 0.0,
-             .slip_length = 0.1,
-             .dynamic_viscosity = 0.02}};
-        return fs::FreeSurfaceDiscreteFunctionalDeclaration{
-            .interface_marker = kOwnerMarker,
-            .level_set_field = phi,
-            .velocity_field = velocity,
-            .geometry_domain_id = "golden_owner",
-            .parameters = parameters,
-            .active_volume_energy_parameters =
-                fs::FreeSurfaceActiveVolumeEnergyParameters{
-                    .active_side = CutIntegrationSide::Negative,
-                    .density = 2.0,
-                    .gravitational_acceleration = {{0.0, -9.81, 0.0}},
-                    .gravitational_reference_point = {{0.0, 0.25, 0.0}},
-                },
-            .static_conservative_body_force_complete = true,
-            .active_volume_dissipation_parameters =
-                fs::FreeSurfaceActiveVolumeDissipationParameters{
-                    .active_side = CutIntegrationSide::Negative, .dynamic_viscosity = 0.5},
-            .external_pressure_power_parameters =
-                fs::FreeSurfaceExternalPressurePowerParameters{
-                    .active_side = CutIntegrationSide::Negative, .external_pressure = 2.5},
-            .endpoint_functional_power_enabled = true,
-            .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
-            .capillary_balance_qualification = fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
-            .owner_component = "FunctionalRecordsGolden.Owner",
-        };
+        return svmp::Physics::test::FunctionalGroupDeclarationBuilder(kOwnerMarker, phi, "golden_owner", "FunctionalRecordsGolden.Owner")
+            .velocityField(velocity)
+            .side(CutIntegrationSide::Negative)
+            .coefficient("surface_tension", kOwnerTension)
+            .coefficient("volume_multiplier", kOwnerMultiplier)
+            .wall(3, kAngleA)
+            .wall(7, kAngleB)
+            .contactWall(3, kAngleA, fs::FreeSurfaceContactLaw::DynamicRenE, 0.5, 0.2, 0.01)
+            .contactWall(7, kAngleB, fs::FreeSurfaceContactLaw::PrescribedAngle, std::nullopt, 0.1, 0.02)
+            .enable("active_volume_energy")
+            .coefficient("density", Real{2.0})
+            .coefficient("gravitational_acceleration", svmp::FE::params::Vector3{{0.0, -9.81, 0.0}})
+            .coefficient("gravitational_reference_point", svmp::FE::params::Vector3{{0.0, 0.25, 0.0}})
+            .enable("static_conservative_body_force_complete")
+            .enable("active_volume_dissipation")
+            .coefficient("dynamic_viscosity", Real{0.5})
+            .enable("external_pressure_power")
+            .coefficient("external_pressure", Real{2.5})
+            .enable("endpoint_functional_power")
+            .select(fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+                    fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)
+            .build();
     }
 
-    [[nodiscard]] fs::FreeSurfaceDiscreteFunctionalDeclaration plainDeclaration() const
+    [[nodiscard]] svmp::FE::level_set::FunctionalGroupDeclaration plainDeclaration() const
     {
-        fs::FreeSurfaceDiscreteFunctionalParameters parameters;
-        parameters.active_side = CutIntegrationSide::Positive;
-        parameters.surface_tension = 1.0;
-        return fs::FreeSurfaceDiscreteFunctionalDeclaration{
-            .interface_marker = kPlainMarker,
-            .level_set_field = phi,
-            .geometry_domain_id = "golden_plain",
-            .parameters = parameters,
-            .owner_component = "FunctionalRecordsGolden.Plain",
-        };
+        return svmp::Physics::test::FunctionalGroupDeclarationBuilder(kPlainMarker, phi, "golden_plain", "FunctionalRecordsGolden.Plain")
+            .side(CutIntegrationSide::Positive)
+            .coefficient("surface_tension", Real{1.0})
+            .build();
     }
 
     [[nodiscard]] svmp::FE::interfaces::LevelSetGeometryRevision revision(
@@ -558,15 +514,15 @@ fs::FreeSurfaceDynamicContactState contactState(std::uint64_t snapshot, bool sec
 /// generalized-alpha contact stage and no backward-Euler work; the second an
 /// endpoint contact stage, the backward-Euler work and the contact-line
 /// kinematics bound to the first step.
-std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> goldenStates(
+std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> goldenStates(
     const GoldenFunctionalSystem& golden,
     bool second_step,
-    const fs::FreeSurfaceDiscreteFunctionalHistoryRecord* previous_owner_record)
+    const svmp::FE::level_set::FunctionalGroupRecord* previous_owner_record)
 {
     const std::uint64_t snapshot = second_step ? 102u : 101u;
     const Real accepted_time = second_step ? 0.4 : 0.35;
     const Real dt = 0.05;
-    fs::AcceptedFreeSurfaceDiscreteFunctionalState owner{
+    svmp::Physics::test::AcceptedFunctionalGroupStates owner{
         .interface_marker = kOwnerMarker,
         .geometry_revision = golden.revision(kOwnerMarker, second_step ? 10u : 9u, snapshot),
         .cut_topology_revision = second_step ? 103u : 102u,
@@ -628,7 +584,7 @@ std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> goldenStates(
         .outward_liquid_volume_flux_rate = 0.1,
         .external_pressure_power = -2.5 * 0.1,
     };
-    fs::FreeSurfaceAcceptedContactStageState stage{
+    svmp::Physics::test::AcceptedContactStageStates stage{
         {
             .previous_state_revision = second_step ? 13u : 12u,
             .endpoint_state_revision = second_step ? 14u : 13u,
@@ -672,9 +628,9 @@ std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> goldenStates(
     owner.contact_stage = stage;
     if (previous_owner_record != nullptr) {
         owner.contact_line_kinematics =
-            fs::deriveAcceptedContactLineKinematics(*previous_owner_record, second_step ? 2u : 1u, stage);
+            svmp::Physics::test::centroidSecants(*previous_owner_record, second_step ? 2u : 1u, stage);
     }
-    fs::AcceptedFreeSurfaceDiscreteFunctionalState plain{
+    svmp::Physics::test::AcceptedFunctionalGroupStates plain{
         .interface_marker = kPlainMarker,
         .geometry_revision = golden.revision(kPlainMarker, second_step ? 10u : 9u, second_step ? 112u : 111u),
         .cut_topology_revision = second_step ? 113u : 112u,
@@ -943,9 +899,9 @@ TEST(FunctionalRecords, DeclarationRecordKeepsItsBytes)
 {
     GoldenFunctionalSystem golden;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
-        functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
-        EXPECT_THROW(functionalRecords(golden.system).declareFunctional(golden.plainDeclaration()),
+        declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+        declareFunctionalGroup(golden.system, golden.plainDeclaration());
+        EXPECT_THROW(declareFunctionalGroup(golden.system, golden.plainDeclaration()),
                      svmp::FE::InvalidArgumentException);
     });
     if (!svmp::FE::rank_log::oopShouldLog()) {
@@ -973,24 +929,24 @@ TEST(FunctionalRecords, DeclarationRecordKeepsItsBytes)
 TEST(FunctionalRecords, HistoryRecordKeepsItsBytes)
 {
     GoldenFunctionalSystem golden;
-    functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
-    functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+    declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+    declareFunctionalGroup(golden.system, golden.plainDeclaration());
     ASSERT_NO_THROW(golden.system.setup({}));
     const auto first = goldenStates(golden, false, nullptr);
-    std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> second;
+    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> second;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ASSERT_NO_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, 0.35, 0.05, 13u, 13u, first));
-        const auto history = functionalRecords(golden.system).acceptedFunctionalHistory();
+        ASSERT_NO_THROW(recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, first));
+        const auto history = acceptedGroupHistory(golden.system);
         ASSERT_EQ(history.size(), 2u);
         second = goldenStates(golden, true, &history.front());
         ASSERT_NO_THROW(
-            functionalRecords(golden.system).recordAcceptedFunctionals(2u, 0.4, 0.05, 14u, 15u, second, 103u));
+            recordFunctionalGroups(golden.system, 2u, 0.4, 0.05, 14u, 15u, second, 103u));
         ASSERT_NO_THROW(
-            functionalRecords(golden.system).recordAcceptedFunctionals(2u, 0.4, 0.05, 14u, 15u, second, 103u));
-        EXPECT_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(2u, 0.4, 0.05, 14u, 16u, second, 103u),
+            recordFunctionalGroups(golden.system, 2u, 0.4, 0.05, 14u, 15u, second, 103u));
+        EXPECT_THROW(recordFunctionalGroups(golden.system, 2u, 0.4, 0.05, 14u, 16u, second, 103u),
                      svmp::FE::InvalidArgumentException);
     });
-    ASSERT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 4u);
+    ASSERT_EQ(acceptedGroupHistory(golden.system).size(), 4u);
     ASSERT_EQ(second.size(), 2u);
     ASSERT_EQ(second.front().contact_line_kinematics.size(), 1u);
     auto expected = historyStepOneGoldenLines();
@@ -1003,18 +959,19 @@ TEST(FunctionalRecords, HistoryRecordKeepsItsBytes)
     EXPECT_EQ(lines, expected);
 }
 
-// A non-finite identity operand, pinned before any change to the record's
-// value comparison (F0.4; PRINCIPLE_MAP G10 notes).  The comparison of a
-// recorded value with its identity accepts a finite value against an
-// expected value that overflowed: here the volume-constraint potential
-// DBL_MAX against volume_multiplier * liquid_volume = 2 * DBL_MAX = inf.  The
-// record is accepted and its line prints the finite recorded values.
-TEST(FunctionalRecords, HistoryRecordAcceptsAnOverflowedIdentityOperand)
+// A non-finite identity operand (F0.4; PRINCIPLE_MAP G10 notes), flipped by
+// OD-F3-3 (b): the comparison of a recorded value with its identity is
+// finiteValuesAgree(..., 512), which refuses an expected value that
+// overflowed.  Here the volume-constraint potential DBL_MAX against
+// volume_multiplier * liquid_volume = 2 * DBL_MAX = inf: the record is
+// refused with the identity's text and adds no history row or line.
+TEST(FunctionalRecords, HistoryRecordRefusesAnOverflowedIdentityOperand)
 {
     GoldenFunctionalSystem golden;
     auto declaration = golden.plainDeclaration();
-    declaration.parameters.volume_multiplier = 2.0;
-    functionalRecords(golden.system).declareFunctional(declaration);
+    declaration.coefficients[svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalCoefficient::
+                                 volume_multiplier] = Real{2.0};
+    declareFunctionalGroup(golden.system, declaration);
     ASSERT_NO_THROW(golden.system.setup({}));
     constexpr Real largest = std::numeric_limits<Real>::max();
     auto state = plainState(111u, 0.8);
@@ -1023,35 +980,206 @@ TEST(FunctionalRecords, HistoryRecordAcceptsAnOverflowedIdentityOperand)
     state.volume_constraint_potential = largest;
     state.total_potential = state.liquid_gas_surface_energy + state.young_wall_energy + largest;
     ASSERT_TRUE(std::isinf(state.volume_multiplier * state.owned_liquid_volume));
-    const std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> states{{
+    const std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> states{{
         .interface_marker = kPlainMarker,
         .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
         .cut_topology_revision = 112u,
         .state = state,
     }};
+    std::string refusal;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ASSERT_NO_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, 0.35, 0.05, 13u, 13u, states));
+        try {
+            recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, states);
+        } catch (const svmp::FE::InvalidArgumentException& e) {
+            refusal = e.message();
+        }
     });
-    ASSERT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 1u);
-    std::vector<std::string> expected{
-        "[INFO] FunctionalRecords: accepted free-surface functionals "
-            "diagnostic=free_surface_discrete_functional_history accepted_step=1 accepted_time=0.35 dt=0.05 "
-            "pre_maintenance_endpoint_state_revision=13 state_revision=13 extension_map_revision_available=false "
-            "extension_map_revision=0 interface_marker=43 level_set_field=0 velocity_field=65535 "
-            "capillary_balance_method=unselected capillary_balance_qualification=unselected "
-            "geometry_source_id='field:0' geometry_domain_id='golden_plain' geometry_isovalue=0 "
-            "source_layout_revision=3 source_value_revision=9 mesh_geometry_revision=4 mesh_topology_revision=5 "
-            "ownership_revision=6 numbering_revision=7 quadrature_policy_key=8 snapshot_revision=111 "
-            "cut_topology_revision=112 geometry_pruning_occurred=false liquid_side=Positive surface_tension=1 "
-            "volume_multiplier=2 liquid_volume=1.7976931348623157e+308 liquid_gas_area=0.8 wetted_wall_area=0 "
-            "contact_measure=0 liquid_gas_surface_energy=0.8 young_wall_energy=0 "
-            "volume_constraint_potential=1.7976931348623157e+308 total_potential=1.7976931348623157e+308 "
-            "wall_count=0 owner='FunctionalRecordsGolden.Plain'",
-    };
+    EXPECT_EQ(refusal,
+              "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: volume-constraint potential is inconsistent");
+    EXPECT_TRUE(acceptedGroupHistory(golden.system).empty());
+    std::vector<std::string> expected;
     if (svmp::FE::rank_log::oopShouldLog()) {
         expected.emplace_back(kConsoleLineAfterPrecisionChange);
     }
     EXPECT_EQ(lines, expected);
+}
+
+// The catalogue position constants (NavierStokesPostProcessing.h) name their
+// entries: each enumerator of a row form is the position of the channel of
+// that name in the catalogue's table or instance selection (the
+// endpoint-difference work group's eight printed entries keep their
+// printed key names), each coefficient position the Spec of that key,
+// each switch bit the switch of that name, each selector and slot position
+// the selector and slot of that name.  A reordered or renamed entry fails
+// here by name, before any golden.
+TEST(FunctionalRecords, PositionsNameTheirCatalogueEntries)
+{
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    namespace systems = svmp::FE::systems;
+    // The channel names of one row form of @p catalogue, in declared order.
+    const auto row_names = [](const systems::RecordCatalogue& catalogue, bool instance_row) {
+        std::vector<std::string> names;
+        for (const auto& channel : catalogue.channels) {
+            const bool instance = channel.name.find("{}") != std::string::npos;
+            if (instance == instance_row) {
+                names.push_back(instance ? channel.name.substr(2) : channel.name);
+            }
+        }
+        return names;
+    };
+    const auto expect_row = [&](const systems::RecordCatalogue& catalogue, bool instance_row,
+                                const std::vector<std::pair<std::size_t, std::string>>& entries, std::size_t count) {
+        const auto names = row_names(catalogue, instance_row);
+        EXPECT_EQ(count, names.size());
+        EXPECT_EQ(count, systems::catalogueRowSize(catalogue, instance_row));
+        EXPECT_EQ(entries.size(), count);
+        for (const auto& [position, name] : entries) {
+            ASSERT_LT(position, names.size()) << name;
+            EXPECT_EQ(names[position], name) << position;
+        }
+    };
+    const auto& group = *post::freeSurfaceFunctionalGroupCatalogue();
+    const auto& stage = *post::freeSurfaceContactStageCatalogue();
+    using C = post::FreeSurfaceFunctionalChannel;
+    expect_row(group, false,
+               {{C::liquid_volume, "liquid_volume"},
+                {C::liquid_gas_area, "liquid_gas_area"},
+                {C::wetted_wall_area, "wetted_wall_area"},
+                {C::contact_measure, "contact_measure"},
+                {C::liquid_gas_surface_energy, "liquid_gas_surface_energy"},
+                {C::young_wall_energy, "young_wall_energy"},
+                {C::volume_constraint_potential, "volume_constraint_potential"},
+                {C::total_potential, "total_potential"},
+                {C::endpoint_liquid_volume_power, "endpoint_liquid_volume_power"},
+                {C::endpoint_liquid_gas_area_power, "endpoint_liquid_gas_area_power"},
+                {C::endpoint_wetted_wall_area_power, "endpoint_wetted_wall_area_power"},
+                {C::endpoint_liquid_gas_surface_energy_power, "endpoint_liquid_gas_surface_energy_power"},
+                {C::endpoint_young_wall_energy_power, "endpoint_young_wall_energy_power"},
+                {C::endpoint_volume_constraint_power, "endpoint_volume_constraint_power"},
+                {C::endpoint_total_functional_power, "endpoint_total_functional_power"},
+                {C::active_volume_qpoints, "active_volume_qpoints"},
+                {C::active_volume_liquid_measure, "active_volume_liquid_measure"},
+                {C::kinetic_energy, "kinetic_energy"},
+                {C::gravitational_energy, "gravitational_energy"},
+                {C::gravitational_potential_power, "gravitational_potential_power"},
+                {C::active_volume_total_energy, "active_volume_total_energy"},
+                {C::active_volume_dissipation_qpoints, "active_volume_dissipation_qpoints"},
+                {C::active_volume_dissipation_liquid_measure, "active_volume_dissipation_liquid_measure"},
+                {C::bulk_viscous_dissipation_rate, "bulk_viscous_dissipation_rate"},
+                {C::exterior_pressure_surface_qpoints, "exterior_pressure_surface_qpoints"},
+                {C::exterior_pressure_surface_area, "exterior_pressure_surface_area"},
+                {C::exterior_pressure_outward_liquid_flux_rate, "exterior_pressure_outward_liquid_flux_rate"},
+                {C::exterior_pressure_power, "exterior_pressure_power"},
+                {C::endpoint_difference_previous_velocity_revision, "backward_euler_previous_velocity_revision"},
+                {C::endpoint_difference_endpoint_velocity_revision, "backward_euler_endpoint_velocity_revision"},
+                {C::endpoint_difference_qpoints, "endpoint_difference_qpoints"},
+                {C::endpoint_difference_liquid_measure, "endpoint_difference_liquid_measure"},
+                {C::endpoint_difference_kinetic_before_on_endpoint_domain,
+                 "backward_euler_kinetic_before_on_endpoint_domain"},
+                {C::endpoint_difference_kinetic_after, "backward_euler_kinetic_after"},
+                {C::endpoint_difference_kinetic_change_on_endpoint_domain,
+                 "backward_euler_kinetic_change_on_endpoint_domain"},
+                {C::endpoint_difference_step_integrated_inertia_work, "backward_euler_step_integrated_inertia_work"},
+                {C::endpoint_difference_time_discretization_loss, "backward_euler_time_discretization_loss"},
+                {C::endpoint_difference_kinetic_identity_residual, "backward_euler_kinetic_identity_residual"}},
+               C::count);
+    using B = post::FreeSurfaceFunctionalBoundaryChannel;
+    expect_row(group, true,
+               {{B::wall_wetted_area, "wall_wetted_area"},
+                {B::wall_contact_measure, "wall_contact_measure"},
+                {B::wall_young_energy, "wall_young_energy"},
+                {B::wall_wetted_area_power, "wall_wetted_area_power"},
+                {B::wall_young_energy_power, "wall_young_energy_power"}},
+               B::count);
+    using S = post::FreeSurfaceContactStageChannel;
+    expect_row(stage, false,
+               {{S::contact_stage_measure, "contact_stage_measure"},
+                {S::contact_stage_wetted_wall_measure, "contact_stage_wetted_wall_measure"},
+                {S::contact_stage_line_friction_dissipation, "contact_stage_line_friction_dissipation"},
+                {S::contact_stage_wall_slip_dissipation, "contact_stage_wall_slip_dissipation"},
+                {S::contact_stage_total_dissipation, "contact_stage_total_dissipation"}},
+               S::count);
+    using W = post::FreeSurfaceContactStageBoundaryChannel;
+    expect_row(stage, true,
+               {{W::contact_qpoints, "contact_qpoints"},
+                {W::contact_advancing_qpoints, "contact_advancing_qpoints"},
+                {W::contact_receding_qpoints, "contact_receding_qpoints"},
+                {W::contact_stationary_qpoints, "contact_stationary_qpoints"},
+                {W::contact_measure, "contact_measure"},
+                {W::contact_dynamic_angle_integral, "contact_dynamic_angle_integral"},
+                {W::contact_dynamic_cosine_integral, "contact_dynamic_cosine_integral"},
+                {W::contact_speed_integral, "contact_speed_integral"},
+                {W::contact_speed_squared_integral, "contact_speed_squared_integral"},
+                {W::contact_constitutive_residual_integral, "contact_constitutive_residual_integral"},
+                {W::contact_absolute_constitutive_residual_integral, "contact_absolute_constitutive_residual_integral"},
+                {W::contact_line_friction_dissipation, "contact_line_friction_dissipation"},
+                {W::contact_wetted_wall_qpoints, "contact_wetted_wall_qpoints"},
+                {W::contact_wetted_wall_measure, "contact_wetted_wall_measure"},
+                {W::contact_wall_slip_speed_integral, "contact_wall_slip_speed_integral"},
+                {W::contact_wall_slip_speed_squared_integral, "contact_wall_slip_speed_squared_integral"},
+                {W::contact_wall_slip_dissipation, "contact_wall_slip_dissipation"},
+                {W::contact_wall_tangential_velocity_integral, "contact_wall_tangential_velocity_integral"},
+                {W::contact_position_integral, "contact_position_integral"},
+                {W::contact_wall_normal_integral, "contact_wall_normal_integral"},
+                {W::contact_footprint_direction_integral, "contact_footprint_direction_integral"},
+                {W::contact_line_tangent_integral, "contact_line_tangent_integral"},
+                {W::contact_mean_dynamic_angle_radians, "contact_mean_dynamic_angle_radians"},
+                {W::contact_mean_dynamic_cosine, "contact_mean_dynamic_cosine"},
+                {W::contact_mean_speed, "contact_mean_speed"},
+                {W::contact_mean_constitutive_residual, "contact_mean_constitutive_residual"},
+                {W::contact_mean_absolute_constitutive_residual, "contact_mean_absolute_constitutive_residual"},
+                {W::contact_mean_wall_slip_speed, "contact_mean_wall_slip_speed"},
+                {W::contact_mean_wall_tangential_velocity, "contact_mean_wall_tangential_velocity"},
+                {W::contact_mean_position, "contact_mean_position"},
+                {W::contact_mean_wall_normal, "contact_mean_wall_normal"},
+                {W::contact_mean_footprint_direction, "contact_mean_footprint_direction"},
+                {W::contact_mean_contact_line_tangent, "contact_mean_contact_line_tangent"},
+                {W::contact_motion, "contact_motion"}},
+               W::count);
+    const auto expect_keys = [](const std::vector<svmp::FE::params::Spec>& specs,
+                                const std::vector<std::pair<std::size_t, std::string>>& entries, std::size_t count) {
+        EXPECT_EQ(specs.size(), count);
+        EXPECT_EQ(entries.size(), count);
+        for (const auto& [position, key] : entries) {
+            ASSERT_LT(position, specs.size()) << key;
+            EXPECT_EQ(specs[position].key, key) << position;
+        }
+    };
+    using K = post::FreeSurfaceFunctionalCoefficient;
+    expect_keys(group.coefficient_specs,
+                {{K::surface_tension, "surface_tension"},
+                 {K::volume_multiplier, "volume_multiplier"},
+                 {K::density, "density"},
+                 {K::gravitational_acceleration, "gravitational_acceleration"},
+                 {K::gravitational_reference_point, "gravitational_reference_point"},
+                 {K::dynamic_viscosity, "dynamic_viscosity"},
+                 {K::external_pressure, "external_pressure"}},
+                K::count);
+    using BK = post::FreeSurfaceBoundaryCoefficient;
+    expect_keys(group.boundary_coefficient_specs,
+                {{BK::equilibrium_contact_angle_radians, "equilibrium_contact_angle_radians"},
+                 {BK::mobility, "mobility"},
+                 {BK::slip_length, "slip_length"},
+                 {BK::dynamic_viscosity, "dynamic_viscosity"}},
+                BK::count);
+    const std::vector<std::pair<std::uint32_t, std::string>> switches{
+        {post::active_volume_energy_switch, "active_volume_energy"},
+        {post::static_conservative_body_force_switch, "static_conservative_body_force_complete"},
+        {post::active_volume_dissipation_switch, "active_volume_dissipation"},
+        {post::external_pressure_power_switch, "external_pressure_power"},
+        {post::endpoint_functional_power_switch, "endpoint_functional_power"}};
+    ASSERT_EQ(group.switch_names.size(), switches.size());
+    for (std::size_t bit = 0; bit < switches.size(); ++bit) {
+        EXPECT_EQ(switches[bit].first, std::uint32_t{1u} << bit);
+        EXPECT_EQ(group.switch_names[bit], switches[bit].second);
+    }
+    ASSERT_EQ(group.selectors.size(), post::FreeSurfaceFunctionalSelector::count);
+    EXPECT_EQ(group.selectors[post::FreeSurfaceFunctionalSelector::capillary_balance_method].name,
+              "capillary_balance_method");
+    EXPECT_EQ(group.selectors[post::FreeSurfaceFunctionalSelector::capillary_balance_qualification].name,
+              "capillary_balance_qualification");
+    ASSERT_EQ(group.slot_needs.size(), post::FreeSurfaceFunctionalSlot::count);
+    EXPECT_EQ(group.slot_needs[post::FreeSurfaceFunctionalSlot::velocity_field].slot, "velocity_field");
 }
 
 // The per-wall Young energy of a wall without a declared angle is checked
@@ -1061,12 +1189,12 @@ TEST(FunctionalRecords, HistoryRecordAcceptsAnOverflowedIdentityOperand)
 TEST(FunctionalRecords, HistoryRecordRefusesYoungEnergyOnAWallWithoutAnAngle)
 {
     GoldenFunctionalSystem golden;
-    functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+    declareFunctionalGroup(golden.system, golden.plainDeclaration());
     ASSERT_NO_THROW(golden.system.setup({}));
     const auto states_with = [&](Real young_energy) {
         auto state = plainState(111u, 0.8);
         state.walls = {{.boundary_marker = 5, .young_wall_energy = young_energy}};
-        return std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState>{{
+        return std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>{{
             .interface_marker = kPlainMarker,
             .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
             .cut_topology_revision = 112u,
@@ -1075,20 +1203,20 @@ TEST(FunctionalRecords, HistoryRecordRefusesYoungEnergyOnAWallWithoutAnAngle)
     };
     const auto refused = states_with(1.0);
     try {
-        functionalRecords(golden.system).recordAcceptedFunctionals(1u, 0.35, 0.05, 13u, 13u, refused);
+        recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, refused);
         ADD_FAILURE() << "a Young energy on a wall without an angle was accepted";
     } catch (const svmp::FE::InvalidArgumentException& e) {
         EXPECT_EQ(e.message(),
                   "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: per-wall Young energy is inconsistent");
     }
-    EXPECT_TRUE(functionalRecords(golden.system).acceptedFunctionalHistory().empty());
+    EXPECT_TRUE(acceptedGroupHistory(golden.system).empty());
     (void)svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
         EXPECT_NO_THROW(
-            functionalRecords(golden.system).recordAcceptedFunctionals(1u, 0.35, 0.05, 13u, 13u, states_with(+0.0)));
+            recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, states_with(+0.0)));
         EXPECT_NO_THROW(
-            functionalRecords(golden.system).recordAcceptedFunctionals(2u, 0.40, 0.05, 14u, 14u, states_with(-0.0)));
+            recordFunctionalGroups(golden.system, 2u, 0.40, 0.05, 14u, 14u, states_with(-0.0)));
     });
-    EXPECT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 2u);
+    EXPECT_EQ(acceptedGroupHistory(golden.system).size(), 2u);
 }
 
 // The record's check of a contact stage against the accepted step it is
@@ -1113,7 +1241,7 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
         rho_half, attempt, accepted_time - (1.0 - rho_half.alpha_f) * dt, accepted_time - (1.0 - rho_half.alpha_m) * dt);
     const auto endpoint_level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempt);
     // The owner interface's contact stage at @p level.
-    const auto with_level = [](fs::AcceptedFreeSurfaceDiscreteFunctionalState& owner, const Level& level) {
+    const auto with_level = [](svmp::Physics::test::AcceptedFunctionalGroupStates& owner, const Level& level) {
         owner.contact_stage->stage_level = level;
     };
     // The text the record raises for the golden states with the owner's stage
@@ -1121,20 +1249,20 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
     // when it records them.
     const auto outcome = [&](const Level& level, const auto& edit_stage) -> std::string {
         GoldenFunctionalSystem golden;
-        functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
-        functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+        declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+        declareFunctionalGroup(golden.system, golden.plainDeclaration());
         EXPECT_NO_THROW(golden.system.setup({}));
         auto states = goldenStates(golden, false, nullptr);
         with_level(states.front(), level);
         edit_stage(*states.front().contact_stage);
         try {
-            functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states);
+            recordFunctionalGroups(golden.system, 1u, accepted_time, dt, 13u, 13u, states);
         } catch (const svmp::FE::InvalidArgumentException& e) {
             return e.message();
         }
         return "accepted";
     };
-    const auto keep = [](fs::FreeSurfaceAcceptedContactStageState&) {};
+    const auto keep = [](svmp::Physics::test::AcceptedContactStageStates&) {};
     const auto at = [&](Level level, const auto& edit_level) {
         edit_level(level);
         return outcome(level, keep);
@@ -1234,23 +1362,23 @@ TEST(FunctionalRecords, ContactStageRecordCheckRaisesEachTextInOrder)
     // A replay compares the stage time, stage fraction and parameters of the
     // recorded level, not its attempt.
     GoldenFunctionalSystem golden;
-    functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
-    functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+    declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+    declareFunctionalGroup(golden.system, golden.plainDeclaration());
     ASSERT_NO_THROW(golden.system.setup({}));
     auto states = goldenStates(golden, false, nullptr);
     with_level(states.front(), parameter_level);
-    ASSERT_NO_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states));
+    ASSERT_NO_THROW(recordFunctionalGroups(golden.system, 1u, accepted_time, dt, 13u, 13u, states));
     auto retried = parameter_level;
     retried.prospective_attempt = 3u;
     with_level(states.front(), retried);
-    EXPECT_NO_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states));
-    EXPECT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 2u);
+    EXPECT_NO_THROW(recordFunctionalGroups(golden.system, 1u, accepted_time, dt, 13u, 13u, states));
+    EXPECT_EQ(acceptedGroupHistory(golden.system).size(), 2u);
     auto other_step = parameter_level;
     other_step.integrator_parameters.at(3).second = std::nextafter(dt, Real{1.0});
     with_level(states.front(), other_step);
-    EXPECT_THROW(functionalRecords(golden.system).recordAcceptedFunctionals(1u, accepted_time, dt, 13u, 13u, states),
+    EXPECT_THROW(recordFunctionalGroups(golden.system, 1u, accepted_time, dt, 13u, 13u, states),
                  svmp::FE::InvalidArgumentException);
-    EXPECT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 2u);
+    EXPECT_EQ(acceptedGroupHistory(golden.system).size(), 2u);
 }
 
 namespace {
@@ -1313,53 +1441,32 @@ struct DistinctValueFunctionalSystem {
 
 /// The history pin's declaration: every optional channel, Young walls 11 and
 /// 13, each with a Ren-E contact wall.
-fs::FreeSurfaceDiscreteFunctionalDeclaration pinOwnerDeclaration(const DistinctValueFunctionalSystem& pin)
+svmp::FE::level_set::FunctionalGroupDeclaration pinOwnerDeclaration(const DistinctValueFunctionalSystem& pin)
 {
-    return fs::FreeSurfaceDiscreteFunctionalDeclaration{
-        .interface_marker = kPinMarker,
-        .level_set_field = pin.phi,
-        .velocity_field = pin.velocity,
-        .geometry_domain_id = "pin_owner",
-        .parameters =
-            fs::FreeSurfaceDiscreteFunctionalParameters{
-                .active_side = CutIntegrationSide::Positive,
-                .surface_tension = kPinTension,
-                .young_wall_coefficients = {{.boundary_marker = 11, .equilibrium_contact_angle_radians = kPinAngle11},
-                                            {.boundary_marker = 13, .equilibrium_contact_angle_radians = kPinAngle13}},
-                .dynamic_contact_coefficients = {{.boundary_marker = 11,
-                                                  .equilibrium_contact_angle_radians = kPinAngle11,
-                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
-                                                  .mobility = 0.625,
-                                                  .slip_length = 0.15625,
-                                                  .dynamic_viscosity = 0.0234375},
-                                                 {.boundary_marker = 13,
-                                                  .equilibrium_contact_angle_radians = kPinAngle13,
-                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
-                                                  .mobility = 0.875,
-                                                  .slip_length = 0.21875,
-                                                  .dynamic_viscosity = 0.0390625}},
-                .volume_multiplier = kPinMultiplier,
-            },
-        .active_volume_energy_parameters =
-            fs::FreeSurfaceActiveVolumeEnergyParameters{
-                .active_side = CutIntegrationSide::Positive,
-                .density = 1.25,
-                .gravitational_acceleration = {{0.375, -9.625, 0.0}},
-                .gravitational_reference_point = {{0.0, 0.5625, 0.0}},
-            },
-        .static_conservative_body_force_complete = true,
-        .active_volume_dissipation_parameters =
-            fs::FreeSurfaceActiveVolumeDissipationParameters{.active_side = CutIntegrationSide::Positive,
-                                                             .dynamic_viscosity = 0.046875},
-        .external_pressure_power_parameters =
-            fs::FreeSurfaceExternalPressurePowerParameters{.active_side = CutIntegrationSide::Positive,
-                                                           .external_pressure = 1.625},
-        .endpoint_functional_power_enabled = true,
-        .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
-        .capillary_balance_qualification = fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
-        .owner_component = "FunctionalRecordsPin.Owner",
-    };
+    return svmp::Physics::test::FunctionalGroupDeclarationBuilder(kPinMarker, pin.phi, "pin_owner", "FunctionalRecordsPin.Owner")
+        .velocityField(pin.velocity)
+        .side(CutIntegrationSide::Positive)
+        .coefficient("surface_tension", kPinTension)
+        .coefficient("volume_multiplier", kPinMultiplier)
+        .wall(11, kPinAngle11)
+        .wall(13, kPinAngle13)
+        .contactWall(11, kPinAngle11, fs::FreeSurfaceContactLaw::DynamicRenE, 0.625, 0.15625, 0.0234375)
+        .contactWall(13, kPinAngle13, fs::FreeSurfaceContactLaw::DynamicRenE, 0.875, 0.21875, 0.0390625)
+        .enable("active_volume_energy")
+        .coefficient("density", Real{1.25})
+        .coefficient("gravitational_acceleration", svmp::FE::params::Vector3{{0.375, -9.625, 0.0}})
+        .coefficient("gravitational_reference_point", svmp::FE::params::Vector3{{0.0, 0.5625, 0.0}})
+        .enable("static_conservative_body_force_complete")
+        .enable("active_volume_dissipation")
+        .coefficient("dynamic_viscosity", Real{0.046875})
+        .enable("external_pressure_power")
+        .coefficient("external_pressure", Real{1.625})
+        .enable("endpoint_functional_power")
+        .select(fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+                fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)
+        .build();
 }
+
 
 /// One Ren-E contact wall of the history pin at one stage: its point counts,
 /// measures, means and additive vector integrals.  The angle, cosine and
@@ -1478,10 +1585,10 @@ std::array<PinContactWall, 2> pinContactWalls(bool second_step)
 /// has no Young coefficient.  The active-volume, dissipation and
 /// exterior-pressure measures lie one or two ulps from the state's, and the
 /// backward-Euler endpoint kinetic energy one ulp from the energy's.
-fs::AcceptedFreeSurfaceDiscreteFunctionalState pinHistoryState(
+svmp::Physics::test::AcceptedFunctionalGroupStates pinHistoryState(
     const DistinctValueFunctionalSystem& pin,
     bool second_step,
-    const fs::FreeSurfaceDiscreteFunctionalHistoryRecord* previous)
+    const svmp::FE::level_set::FunctionalGroupRecord* previous)
 {
     constexpr Real u = kPinUnit;
     const std::uint64_t step = second_step ? 8u : 7u;
@@ -1548,7 +1655,7 @@ fs::AcceptedFreeSurfaceDiscreteFunctionalState pinHistoryState(
     power.total_potential_variation = power.liquid_gas_surface_energy_variation + power.young_wall_energy_variation +
                                       power.volume_constraint_potential_variation;
 
-    fs::AcceptedFreeSurfaceDiscreteFunctionalState accepted{
+    svmp::Physics::test::AcceptedFunctionalGroupStates accepted{
         .interface_marker = kPinMarker,
         .geometry_revision = pin.revision(second_step ? 73u : 72u, snapshot),
         .cut_topology_revision = second_step ? 112u : 111u,
@@ -1619,7 +1726,7 @@ fs::AcceptedFreeSurfaceDiscreteFunctionalState pinHistoryState(
         contact.walls.push_back(pinContactWall(wall));
     }
     fs::finalizeFreeSurfaceDynamicContactState(contact);
-    fs::FreeSurfaceAcceptedContactStageState stage{
+    svmp::Physics::test::AcceptedContactStageStates stage{
         {
             .stage_level = svmp::FE::timestepping::test::issuedParameterLevel(
                 second_step ? 0.4 : 0.5,
@@ -1632,7 +1739,7 @@ fs::AcceptedFreeSurfaceDiscreteFunctionalState pinHistoryState(
         contact,
     };
     if (previous != nullptr) {
-        accepted.contact_line_kinematics = fs::deriveAcceptedContactLineKinematics(*previous, step, stage);
+        accepted.contact_line_kinematics = svmp::Physics::test::centroidSecants(*previous, step, stage);
     }
     accepted.contact_stage = stage;
     return accepted;
@@ -1651,75 +1758,44 @@ fs::AcceptedFreeSurfaceDiscreteFunctionalState pinHistoryState(
 TEST(FunctionalRecords, DeclarationRecordPrintsEachFieldFromItsOwnValue)
 {
     DistinctValueFunctionalSystem pin;
-    const fs::FreeSurfaceDiscreteFunctionalDeclaration bulk{
-        .interface_marker = 23,
-        .level_set_field = pin.phi,
-        .velocity_field = pin.velocity,
-        .geometry_domain_id = "pin_bulk",
-        .parameters =
-            fs::FreeSurfaceDiscreteFunctionalParameters{
-                .active_side = CutIntegrationSide::Negative,
-                .surface_tension = 0.0703125,
-                .young_wall_coefficients = {{.boundary_marker = 7, .equilibrium_contact_angle_radians = 0.9375},
-                                            {.boundary_marker = 9, .equilibrium_contact_angle_radians = 1.3125},
-                                            {.boundary_marker = 12, .equilibrium_contact_angle_radians = 2.4375}},
-                .dynamic_contact_coefficients = {{.boundary_marker = 7,
-                                                  .equilibrium_contact_angle_radians = 0.9375,
-                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
-                                                  .mobility = 0.75,
-                                                  .slip_length = 0.0625,
-                                                  .dynamic_viscosity = 0.03125},
-                                                 {.boundary_marker = 12,
-                                                  .equilibrium_contact_angle_radians = 2.4375,
-                                                  .law = fs::FreeSurfaceContactLaw::PrescribedAngle,
-                                                  .mobility = 0.0,
-                                                  .slip_length = 0.1875,
-                                                  .dynamic_viscosity = 0.015625}},
-                .volume_multiplier = 0.4375,
-            },
-        .active_volume_energy_parameters =
-            fs::FreeSurfaceActiveVolumeEnergyParameters{
-                .active_side = CutIntegrationSide::Negative,
-                .density = 1.5,
-                .gravitational_acceleration = {{0.25, -9.75, 0.5}},
-                .gravitational_reference_point = {{0.125, 0.625, -0.875}},
-            },
-        .static_conservative_body_force_complete = true,
-        .endpoint_functional_power_enabled = true,
-        .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
-        .capillary_balance_qualification = fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
-        .owner_component = "FunctionalRecordsPin.Bulk",
-    };
-    const fs::FreeSurfaceDiscreteFunctionalDeclaration exterior{
-        .interface_marker = 31,
-        .level_set_field = pin.phi,
-        .velocity_field = pin.velocity,
-        .geometry_domain_id = "pin_exterior",
-        .parameters =
-            fs::FreeSurfaceDiscreteFunctionalParameters{
-                .active_side = CutIntegrationSide::Positive,
-                .surface_tension = 0.15625,
-                .young_wall_coefficients = {{.boundary_marker = 3, .equilibrium_contact_angle_radians = 0.6875},
-                                            {.boundary_marker = 6, .equilibrium_contact_angle_radians = 1.8125}},
-                .dynamic_contact_coefficients = {{.boundary_marker = 6,
-                                                  .equilibrium_contact_angle_radians = 1.8125,
-                                                  .law = fs::FreeSurfaceContactLaw::DynamicRenE,
-                                                  .mobility = 1.25,
-                                                  .slip_length = 0.09375,
-                                                  .dynamic_viscosity = 0.046875}},
-                .volume_multiplier = -0.25,
-            },
-        .external_pressure_power_parameters =
-            fs::FreeSurfaceExternalPressurePowerParameters{.active_side = CutIntegrationSide::Positive,
-                                                           .external_pressure = 1.75},
-        .endpoint_functional_power_enabled = true,
-        .capillary_balance_method = fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
-        .capillary_balance_qualification = fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly,
-        .owner_component = "FunctionalRecordsPin.Exterior",
-    };
+    const auto bulk =
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(23, pin.phi, "pin_bulk", "FunctionalRecordsPin.Bulk")
+            .velocityField(pin.velocity)
+            .side(CutIntegrationSide::Negative)
+            .coefficient("surface_tension", Real{0.0703125})
+            .coefficient("volume_multiplier", Real{0.4375})
+            .wall(7, 0.9375)
+            .wall(9, 1.3125)
+            .wall(12, 2.4375)
+            .contactWall(7, 0.9375, fs::FreeSurfaceContactLaw::DynamicRenE, 0.75, 0.0625, 0.03125)
+            .contactWall(12, 2.4375, fs::FreeSurfaceContactLaw::PrescribedAngle, std::nullopt, 0.1875, 0.015625)
+            .enable("active_volume_energy")
+            .coefficient("density", Real{1.5})
+            .coefficient("gravitational_acceleration", svmp::FE::params::Vector3{{0.25, -9.75, 0.5}})
+            .coefficient("gravitational_reference_point", svmp::FE::params::Vector3{{0.125, 0.625, -0.875}})
+            .enable("static_conservative_body_force_complete")
+            .enable("endpoint_functional_power")
+            .select(fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+                    fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)
+            .build();
+    const auto exterior =
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(31, pin.phi, "pin_exterior", "FunctionalRecordsPin.Exterior")
+            .velocityField(pin.velocity)
+            .side(CutIntegrationSide::Positive)
+            .coefficient("surface_tension", Real{0.15625})
+            .coefficient("volume_multiplier", Real{-0.25})
+            .wall(3, 0.6875)
+            .wall(6, 1.8125)
+            .contactWall(6, 1.8125, fs::FreeSurfaceContactLaw::DynamicRenE, 1.25, 0.09375, 0.046875)
+            .enable("external_pressure_power")
+            .coefficient("external_pressure", Real{1.75})
+            .enable("endpoint_functional_power")
+            .select(fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+                    fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)
+            .build();
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        functionalRecords(pin.system).declareFunctional(bulk);
-        functionalRecords(pin.system).declareFunctional(exterior);
+        declareFunctionalGroup(pin.system, bulk);
+        declareFunctionalGroup(pin.system, exterior);
     });
     std::vector<std::string> expected{
         "[INFO] FunctionalRecords: declared free-surface functional "
@@ -1782,17 +1858,17 @@ TEST(FunctionalRecords, DeclarationRecordPrintsEachFieldFromItsOwnValue)
 TEST(FunctionalRecords, HistoryRecordPrintsEachFieldFromItsOwnValue)
 {
     DistinctValueFunctionalSystem pin;
-    functionalRecords(pin.system).declareFunctional(pinOwnerDeclaration(pin));
+    declareFunctionalGroup(pin.system, pinOwnerDeclaration(pin));
     ASSERT_NO_THROW(pin.system.setup({}));
-    const std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> first{pinHistoryState(pin, false, nullptr)};
-    std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState> second;
+    const std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> first{pinHistoryState(pin, false, nullptr)};
+    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> second;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        ASSERT_NO_THROW(functionalRecords(pin.system).recordAcceptedFunctionals(7u, 0.8125, 0.0625, 61u, 62u, first));
-        const auto history = functionalRecords(pin.system).acceptedFunctionalHistory();
+        ASSERT_NO_THROW(recordFunctionalGroups(pin.system, 7u, 0.8125, 0.0625, 61u, 62u, first));
+        const auto history = acceptedGroupHistory(pin.system);
         ASSERT_EQ(history.size(), 1u);
         second = {pinHistoryState(pin, true, &history.front())};
         ASSERT_NO_THROW(
-            functionalRecords(pin.system).recordAcceptedFunctionals(8u, 0.875, 0.0625, 63u, 64u, second, 65u));
+            recordFunctionalGroups(pin.system, 8u, 0.875, 0.0625, 63u, 64u, second, 65u));
     });
     ASSERT_EQ(second.size(), 1u);
     ASSERT_EQ(second.front().contact_line_kinematics.size(), 2u);
@@ -2028,11 +2104,11 @@ TEST(FunctionalRecordsMPI, EveryRankPrintsTheDeclarationAndHistoryRecords)
     }
     GoldenFunctionalSystem golden;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
-        functionalRecords(golden.system).declareFunctional(golden.ownerDeclaration());
-        functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+        declareFunctionalGroup(golden.system, golden.ownerDeclaration());
+        declareFunctionalGroup(golden.system, golden.plainDeclaration());
         ASSERT_NO_THROW(golden.system.setup({}));
-        ASSERT_NO_THROW(functionalRecords(golden.system)
-                            .recordAcceptedFunctionals(1u, 0.35, 0.05, 13u, 13u, goldenStates(golden, false, nullptr)));
+        ASSERT_NO_THROW(
+            recordFunctionalGroups(golden.system, 1u, 0.35, 0.05, 13u, 13u, goldenStates(golden, false, nullptr)));
     });
     auto expected = declarationGoldenLines();
     for (auto& line : historyStepOneGoldenLines()) {

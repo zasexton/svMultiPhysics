@@ -42,7 +42,7 @@ namespace {
 svmp::FE::timestepping::AttemptStageContext dynamicContactAttemptStageContext(
     const svmp::FE::timestepping::StepContext& context,
     bool has_dynamic_contact_stage,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration> declarations,
+    std::span<const svmp::FE::level_set::FunctionalGroupDeclaration> declarations,
     svmp::FE::GlobalIndex state_size)
 {
   return svmp::FE::timestepping::AttemptStageContext{
@@ -68,7 +68,7 @@ svmp::FE::timestepping::AttemptStageContext dynamicContactAttemptStageContext(
 ContactStageParticipant::ContactStageParticipant(
     const svmp::FE::timestepping::StepContext& context,
     bool has_dynamic_contact_stage,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const svmp::FE::level_set::FunctionalGroupDeclaration>
         free_surface_declarations,
     svmp::FE::GlobalIndex fitted_ale_operator_stage_state_size)
     : svmp::FE::timestepping::AttemptStageParticipant(

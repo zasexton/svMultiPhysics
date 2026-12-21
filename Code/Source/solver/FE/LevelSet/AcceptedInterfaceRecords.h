@@ -479,6 +479,17 @@ struct FunctionalGroupCoverage {
                                                        const FunctionalGroupDeclaration& declaration,
                                                        const systems::RecordCatalogue& catalogue);
 
+/**
+ * @brief The centroid secants of @p current, the own stage block of a record
+ *        of @p declaration at @p accepted_step, against the own stage block
+ *        of @p previous (interfaces::deriveCentroidSecantKinematics over the
+ *        stage catalogue's instance channels @p channels names); empty when
+ *        @p previous has no stage block.
+ */
+[[nodiscard]] std::vector<interfaces::CentroidSecantKinematics> functionalGroupCentroidSecants(
+    const FunctionalGroupRecord& previous, std::uint64_t accepted_step, const AcceptedInterfaceStage& current,
+    const FunctionalGroupDeclaration& declaration, const CentroidSecantChannels& channels);
+
 } // namespace level_set
 } // namespace FE
 } // namespace svmp

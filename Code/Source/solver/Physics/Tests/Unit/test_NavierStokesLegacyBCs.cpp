@@ -62,7 +62,8 @@
 #endif
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "FE/Dofs/EntityDofMap.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 namespace {
 // Every small-cut aggregation prolongation report requested in this test
@@ -3383,18 +3384,36 @@ TEST(NavierStokesLegacyBCs,
         system, active_wall_marker));
 
     const auto declarations =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations();
     ASSERT_EQ(declarations.size(), 1u);
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    using Wall = post::FreeSurfaceBoundaryCoefficient;
+    const auto& declaration = declarations.front();
     ASSERT_EQ(
-        declarations.front().parameters.dynamic_contact_coefficients.size(),
-        1u);
-    const auto& coefficient =
-        declarations.front().parameters.dynamic_contact_coefficients.front();
-    EXPECT_EQ(coefficient.law,
+        std::count_if(declaration.boundaries.begin(), declaration.boundaries.end(),
+                      [](const auto& boundary) {
+                          return (boundary.tags & svmp::Physics::formulations::navier_stokes::free_surface::
+                                                      StageEvaluated) != 0u;
+                      }),
+        1);
+    const auto& coefficient = *std::find_if(
+        declaration.boundaries.begin(), declaration.boundaries.end(), [](const auto& boundary) {
+            return (boundary.tags & svmp::Physics::formulations::navier_stokes::free_surface::StageEvaluated) != 0u;
+        });
+    EXPECT_EQ(static_cast<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw>(
+                  coefficient.tags),
               svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::PrescribedAngle);
-    EXPECT_DOUBLE_EQ(coefficient.mobility, 0.0);
-    EXPECT_DOUBLE_EQ(coefficient.slip_length, 0.2);
-    EXPECT_DOUBLE_EQ(coefficient.dynamic_viscosity, 0.01);
+    // The effective value of a coefficient: its declared value or its spec's default.
+    const auto effective = [&](std::size_t k) {
+        return svmp::FE::params::get<svmp::FE::Real>(
+                   svmp::FE::params::valueOrDefault(declaration.catalogue->boundary_coefficient_specs[k],
+                                                    coefficient.coefficients[k])
+                       .value())
+            .value();
+    };
+    EXPECT_DOUBLE_EQ(effective(Wall::mobility), 0.0);
+    EXPECT_DOUBLE_EQ(effective(Wall::slip_length), 0.2);
+    EXPECT_DOUBLE_EQ(effective(Wall::dynamic_viscosity), 0.01);
 
     const auto artifact = module->effectiveConfigurationArtifact();
     ASSERT_TRUE(artifact.has_value());

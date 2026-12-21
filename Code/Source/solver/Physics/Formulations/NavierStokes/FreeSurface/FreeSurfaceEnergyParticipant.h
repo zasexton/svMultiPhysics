@@ -121,7 +121,7 @@ public:
   /// energy record and the accepted residual work (collective).
   void publishAcceptedEnergy(
       svmp::FE::timestepping::TimeHistory& h,
-      std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState>
+      std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
           pending_contact_stages);
 
   /// Records a rejected energy attempt of the step after @p h.
@@ -139,9 +139,9 @@ public:
   std::uint64_t free_surface_energy_attempt{0u};
   std::optional<int> free_surface_energy_attempt_step{};
 
-  std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration>
+  std::span<const svmp::FE::level_set::FunctionalGroupDeclaration>
       free_surface_declarations{};
-  svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFunctionalCoverage
+  svmp::FE::level_set::FunctionalGroupCoverage
       free_surface_acceptance_coverage{};
   bool has_free_surface_functional{false};
   bool has_dynamic_contact_stage{false};

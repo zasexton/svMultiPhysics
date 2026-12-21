@@ -148,20 +148,29 @@ void logLevelSetMaintenancePhysicalEndpointChannels(
 }
 
 FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
-    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalHistoryRecord> records)
+    std::span<const svmp::FE::level_set::FunctionalGroupRecord> records)
 {
+  using Channel = post::FreeSurfaceFunctionalChannel;
+  using StageChannel = post::FreeSurfaceContactStageChannel;
   if (records.empty()) {
     throw std::invalid_argument(
         "A free-surface energy endpoint requires one nonempty accepted functional group.");
   }
+  // The real at @p position of @p row, or null when the row holds none there.
+  const auto real = [](const std::vector<svmp::FE::RecordValue>& row, std::size_t position) -> const svmp::FE::Real* {
+    return position < row.size() ? std::get_if<svmp::FE::Real>(&row[position]) : nullptr;
+  };
+  const auto declared = [](const svmp::FE::level_set::FunctionalGroupRecord& record, std::uint32_t bit) {
+    return (record.declaration.switches & bit) != 0u;
+  };
   FreeSurfaceAcceptedEnergyGroup group;
   static_cast<svmp::FE::systems::EnergyBalanceEndpoint&>(group) = {
-      .accepted_step = records.front().accepted_step,
+      .accepted_step = records.front().stamp.step,
       .accepted_time = static_cast<double>(
-          records.front().accepted_time),
-      .dt = static_cast<double>(records.front().dt),
+          records.front().stamp.time),
+      .dt = static_cast<double>(records.front().stamp.dt),
       .pre_maintenance_endpoint_state_revision =
-          records.front().pre_maintenance_endpoint_state_revision,
+          records.front().pre_maintenance_state_revision,
       .state_revision = records.front().state_revision,
       .extension_map_revision =
           records.front().extension_map_revision,
@@ -181,100 +190,108 @@ FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
   double line_friction_dissipation = 0.0;
   std::size_t active_volume_owner_count = 0u;
   for (const auto& record : records) {
-    if (record.accepted_step != group.accepted_step ||
-        static_cast<double>(record.accepted_time) !=
+    const auto* surface_energy = real(record.values, Channel::liquid_gas_surface_energy);
+    const auto* young_energy = real(record.values, Channel::young_wall_energy);
+    if (record.stamp.step != group.accepted_step ||
+        static_cast<double>(record.stamp.time) !=
             group.accepted_time ||
-        static_cast<double>(record.dt) != group.dt ||
-        record.pre_maintenance_endpoint_state_revision !=
+        static_cast<double>(record.stamp.dt) != group.dt ||
+        record.pre_maintenance_state_revision !=
             group.pre_maintenance_endpoint_state_revision ||
         record.state_revision != group.state_revision ||
         record.extension_map_revision !=
             group.extension_map_revision ||
         record.geometry_revision.snapshot_revision_key == 0u ||
         record.cut_topology_revision == 0u ||
-        !std::isfinite(record.state.liquid_gas_surface_energy) ||
-        !std::isfinite(record.state.young_wall_energy)) {
+        surface_energy == nullptr || young_energy == nullptr ||
+        !std::isfinite(*surface_energy) ||
+        !std::isfinite(*young_energy)) {
       throw std::invalid_argument(
           "Accepted free-surface energy endpoint records have inconsistent metadata, provenance, or stored energy.");
     }
     group.liquid_gas_surface_energy += static_cast<double>(
-        record.state.liquid_gas_surface_energy);
+        *surface_energy);
     group.solid_liquid_wall_energy += static_cast<double>(
-        record.state.young_wall_energy);
+        *young_energy);
     group.geometry_pruning_occurred =
         group.geometry_pruning_occurred ||
         record.geometry_pruning_occurred;
     const auto set_key =
-        static_cast<std::uint64_t>(record.declaration.interface_marker);
+        static_cast<std::uint64_t>(record.declaration.interface.interface_marker);
     snapshot_set.emplace_back(
         set_key, record.geometry_revision.snapshot_revision_key);
     mesh_topology_set.emplace_back(
         set_key, record.geometry_revision.mesh_topology_revision);
     cut_topology_set.emplace_back(set_key, record.cut_topology_revision);
 
-    if (record.declaration.endpoint_functional_power_enabled) {
-      if (!record.endpoint_functional_power.has_value()) {
+    if (declared(record, post::endpoint_functional_power_switch)) {
+      const auto* surface_rate = real(record.values, Channel::endpoint_liquid_gas_surface_energy_power);
+      const auto* young_rate = real(record.values, Channel::endpoint_young_wall_energy_power);
+      if (surface_rate == nullptr || young_rate == nullptr) {
         surface_power_complete = false;
       } else {
         surface_power += static_cast<double>(
-            record.endpoint_functional_power
-                ->liquid_gas_surface_energy_variation +
-            record.endpoint_functional_power
-                ->young_wall_energy_variation);
+            *surface_rate + *young_rate);
       }
     } else {
       surface_power_complete = false;
     }
-    if (record.declaration.external_pressure_power_parameters
-            .has_value()) {
-      if (!record.external_pressure_power.has_value()) {
+    if (declared(record, post::external_pressure_power_switch)) {
+      const auto* exterior = real(record.values, Channel::exterior_pressure_power);
+      if (exterior == nullptr) {
         pressure_power_complete = false;
       } else {
-        pressure_power += static_cast<double>(
-            record.external_pressure_power
-                ->external_pressure_power);
+        pressure_power += static_cast<double>(*exterior);
       }
     } else {
       pressure_power_complete = false;
     }
 
     const bool contact_applicable =
-        !record.declaration.parameters.dynamic_contact_coefficients
-             .empty();
+        svmp::FE::level_set::hasStageBoundary(record.declaration);
     group.contact_dissipation_applicable =
         group.contact_dissipation_applicable || contact_applicable;
     if (contact_applicable) {
-      if (!record.contact_stage.has_value()) {
+      const auto* slip =
+          record.stages.empty() ? nullptr
+                                : real(record.stages.back().values, StageChannel::contact_stage_wall_slip_dissipation);
+      const auto* friction =
+          record.stages.empty()
+              ? nullptr
+              : real(record.stages.back().values, StageChannel::contact_stage_line_friction_dissipation);
+      if (slip == nullptr || friction == nullptr) {
         contact_dissipation_complete = false;
       } else {
-        navier_slip_dissipation += static_cast<double>(
-            record.contact_stage->state.wall_slip_dissipation);
-        line_friction_dissipation += static_cast<double>(
-            record.contact_stage->state.line_friction_dissipation);
+        navier_slip_dissipation += static_cast<double>(*slip);
+        line_friction_dissipation += static_cast<double>(*friction);
       }
     }
 
-    if (record.declaration.active_volume_energy_parameters
-            .has_value()) {
+    if (declared(record, post::active_volume_energy_switch)) {
       ++active_volume_owner_count;
-      if (!record.active_volume_energy.has_value()) {
+      const auto* kinetic = real(record.values, Channel::kinetic_energy);
+      const auto* gravitational = real(record.values, Channel::gravitational_energy);
+      const auto* gravitational_power = real(record.values, Channel::gravitational_potential_power);
+      if (kinetic == nullptr || gravitational == nullptr || gravitational_power == nullptr) {
         throw std::invalid_argument(
             "The accepted free-surface active-volume owner did not publish stored energy.");
       }
-      group.kinetic_energy = static_cast<double>(
-          record.active_volume_energy->kinetic_energy);
-      group.gravitational_energy = static_cast<double>(
-          record.active_volume_energy->gravitational_energy);
-      group.gravitational_potential_power = static_cast<double>(
-          record.active_volume_energy
-              ->gravitational_potential_power);
-      if (record.active_volume_dissipation.has_value()) {
+      group.kinetic_energy = static_cast<double>(*kinetic);
+      group.gravitational_energy = static_cast<double>(*gravitational);
+      group.gravitational_potential_power = static_cast<double>(*gravitational_power);
+      if (const auto* dissipation = real(record.values, Channel::bulk_viscous_dissipation_rate);
+          dissipation != nullptr) {
         group.bulk_viscous_dissipation_rate =
-            static_cast<double>(record.active_volume_dissipation
-                                    ->bulk_viscous_dissipation_rate);
+            static_cast<double>(*dissipation);
       }
-      group.backward_euler_kinetic_work =
-          record.backward_euler_kinetic_work;
+      const auto* before = real(record.values, Channel::endpoint_difference_kinetic_before_on_endpoint_domain);
+      const auto* loss = real(record.values, Channel::endpoint_difference_time_discretization_loss);
+      if (before != nullptr && loss != nullptr) {
+        group.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
+            .kinetic_energy_before_on_endpoint_domain = *before, .time_discretization_loss = *loss};
+      } else {
+        group.backward_euler_kinetic_work.reset();
+      }
     }
   }
   if (active_volume_owner_count != 1u) {
@@ -482,7 +499,7 @@ buildFixedTopologyOnePhaseEnergyCandidate(
         residual_declarations.end(),
         [&](const auto& declaration) {
           return declaration.channel ==
-                 freeSurfaceResidualWorkChannelName(channel);
+                 residualWorkChannelNames[static_cast<std::size_t>(channel)];
         });
   };
   using Channel = FreeSurfaceResidualWorkChannel;
@@ -495,8 +512,8 @@ buildFixedTopologyOnePhaseEnergyCandidate(
            Channel::CutStabilization,
            Channel::GhostPenalty}) {
     build.require(find_residual(channel) != residual_declarations.end(),
-                  std::string("residual_owner_") +
-                      freeSurfaceResidualWorkChannelName(channel));
+                  "residual_owner_" +
+                      std::string(residualWorkChannelNames[static_cast<std::size_t>(channel)]));
   }
   if (!build.complete()) {
     return std::nullopt;

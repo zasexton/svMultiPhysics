@@ -397,32 +397,6 @@ std::vector<interfaces::CentroidSample> centroidSamples(const AcceptedInterfaceS
     return samples;
 }
 
-/// The secants of @p current's own stage against @p previous's.
-std::vector<interfaces::CentroidSecantKinematics> boundSecants(const FunctionalGroupRecord& previous,
-                                                               std::uint64_t accepted_step,
-                                                               const AcceptedInterfaceStage& current,
-                                                               const FunctionalGroupDeclaration& declaration,
-                                                               const CentroidSecantChannels& channels)
-{
-    const AcceptedInterfaceStage* prior = ownStage(previous);
-    if (prior == nullptr) {
-        return {};
-    }
-    const auto& stage_catalogue = stageCatalogueOf(declaration);
-    const auto previous_samples = centroidSamples(*prior, stage_catalogue, channels);
-    const auto current_samples = centroidSamples(current, stage_catalogue, channels);
-    return interfaces::deriveCentroidSecantKinematics(
-        interfaces::CentroidSecantEndpoint{
-            .accepted_step = previous.stamp.step,
-            .accepted_time = previous.stamp.time,
-            .stage_time = prior->stage_level.state_time,
-            .stage_state_revision = prior->stage_state_revision,
-            .snapshot_revision_key = prior->geometry_revision.snapshot_revision_key,
-            .samples = previous_samples,
-        },
-        accepted_step, current.stage_level.state_time, current_samples);
-}
-
 bool sameGeometryRevision(const interfaces::LevelSetGeometryRevision& a,
                           const interfaces::LevelSetGeometryRevision& b) noexcept
 {
@@ -635,6 +609,30 @@ RecordValues functionalGroupRecordValues(const FunctionalGroupRecord& record,
     }
     return values;
 }
+
+std::vector<interfaces::CentroidSecantKinematics> functionalGroupCentroidSecants(
+    const FunctionalGroupRecord& previous, std::uint64_t accepted_step, const AcceptedInterfaceStage& current,
+    const FunctionalGroupDeclaration& declaration, const CentroidSecantChannels& channels)
+{
+    const AcceptedInterfaceStage* prior = ownStage(previous);
+    if (prior == nullptr) {
+        return {};
+    }
+    const auto& stage_catalogue = stageCatalogueOf(declaration);
+    const auto previous_samples = centroidSamples(*prior, stage_catalogue, channels);
+    const auto current_samples = centroidSamples(current, stage_catalogue, channels);
+    return interfaces::deriveCentroidSecantKinematics(
+        interfaces::CentroidSecantEndpoint{
+            .accepted_step = previous.stamp.step,
+            .accepted_time = previous.stamp.time,
+            .stage_time = prior->stage_level.state_time,
+            .stage_state_revision = prior->stage_state_revision,
+            .snapshot_revision_key = prior->geometry_revision.snapshot_revision_key,
+            .samples = previous_samples,
+        },
+        accepted_step, current.stage_level.state_time, current_samples);
+}
+
 
 // ---------------------------------------------------------------------------
 // Coverage
@@ -1095,8 +1093,8 @@ void FunctionalGroupHistory::record(const FunctionalGroupEndpoint& endpoint,
             for (std::size_t i = 0; i < declaration_count; ++i) {
                 const AcceptedInterfaceStage* stage = ownStage(appended[i]);
                 const auto expected =
-                    stage != nullptr ? boundSecants(history[history_begin + i], stamp.step, *stage, declarations[i],
-                                                    texts.secant_channels)
+                    stage != nullptr ? functionalGroupCentroidSecants(history[history_begin + i], stamp.step, *stage,
+                                                                     declarations[i], texts.secant_channels)
                                      : std::vector<interfaces::CentroidSecantKinematics>{};
                 refuseIf(appended[i].centroid_secants != expected, texts.secant_binding);
             }

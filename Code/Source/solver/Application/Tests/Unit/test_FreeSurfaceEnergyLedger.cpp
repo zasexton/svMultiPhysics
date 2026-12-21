@@ -1348,7 +1348,7 @@ TEST(FreeSurfaceEnergyLedger,
 
 // The energy participant's consensus words carry a residual-work
 // declaration's position in the channel-name table; that position is the
-// value of the channel's enumerator, whose name the table holds there.
+// value of the channel's enumerator, whose name the one table holds there.
 TEST(FreeSurfaceEnergyLedger,
      ResidualWorkChannelNamesFollowTheChannelEnumeration)
 {
@@ -1356,15 +1356,14 @@ TEST(FreeSurfaceEnergyLedger,
       svmp::Physics::formulations::navier_stokes::free_surface;
   const auto names = fs::freeSurfaceResidualWorkChannelNames();
   ASSERT_EQ(names.size(), 7u);
+  ASSERT_EQ(fs::residualWorkChannelNames.size(), names.size());
   for (std::size_t position = 0; position < names.size(); ++position) {
     EXPECT_EQ(names[position],
-              fs::freeSurfaceResidualWorkChannelName(
-                  static_cast<fs::FreeSurfaceResidualWorkChannel>(position)))
+              fs::residualWorkChannelNames[static_cast<std::size_t>(
+                  static_cast<fs::FreeSurfaceResidualWorkChannel>(position))])
         << position;
   }
-  EXPECT_STREQ(fs::freeSurfaceResidualWorkChannelName(
-                   static_cast<fs::FreeSurfaceResidualWorkChannel>(names.size())),
-               "unknown");
+  EXPECT_EQ(static_cast<std::size_t>(fs::FreeSurfaceResidualWorkChannel::GhostPenalty) + 1u, names.size());
 }
 
 } // namespace

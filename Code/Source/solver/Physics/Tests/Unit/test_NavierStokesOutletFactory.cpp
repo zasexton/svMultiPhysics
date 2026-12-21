@@ -23,7 +23,8 @@
 
 #include "FE/Backends/FSILS/FsilsFactory.h"
 #include "FE/Analysis/FormExprScanner.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
+#include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
@@ -3944,25 +3945,21 @@ TEST(NavierStokesPostProcessing, StatesTheContactLineChannelsWithTheRuleWallNorm
     using Kind = svmp::FE::systems::FunctionalKind;
     auto scalar = std::make_shared<svmp::FE::spaces::H1Space>(ElementType::Tetra4, 1);
     auto vector = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar, 3);
-    free_surface::FreeSurfaceDiscreteFunctionalDeclaration declaration;
-    declaration.interface_marker = 7;
-    declaration.velocity_field = 0;
-    declaration.parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Positive;
-    declaration.parameters.surface_tension = 0.07;
-    declaration.parameters.young_wall_coefficients = {{.boundary_marker = 9, .equilibrium_contact_angle_radians = 1.5},
-                                                      {.boundary_marker = 3, .equilibrium_contact_angle_radians = 1.0},
-                                                      {.boundary_marker = 5, .equilibrium_contact_angle_radians = 2.0}};
-    declaration.parameters.dynamic_contact_coefficients = {
-        {.boundary_marker = 3, .equilibrium_contact_angle_radians = 1.0, .law = free_surface::FreeSurfaceContactLaw::DynamicRenE,
-         .mobility = 4.0, .slip_length = 0.1, .dynamic_viscosity = 1.0e-3},
-        {.boundary_marker = 5, .equilibrium_contact_angle_radians = 2.0,
-         .law = free_surface::FreeSurfaceContactLaw::PrescribedAngle, .mobility = 0.0, .slip_length = 0.2,
-         .dynamic_viscosity = 1.0e-3}};
-    declaration.active_volume_energy_parameters = free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-        .active_side = svmp::FE::geometry::CutIntegrationSide::Positive,
-        .density = 1000.0,
-        .gravitational_acceleration = {{0.0, 0.0, -9.81}},
-        .gravitational_reference_point = post::kGravitationalReferencePoint};
+    const auto declaration =
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(7, svmp::FE::INVALID_FIELD_ID, "", "")
+            .side(svmp::FE::geometry::CutIntegrationSide::Positive)
+            .velocityField(0)
+            .coefficient("surface_tension", Real{0.07})
+            .wall(9, 1.5)
+            .wall(3, 1.0)
+            .wall(5, 2.0)
+            .contactWall(3, 1.0, free_surface::FreeSurfaceContactLaw::DynamicRenE, 4.0, 0.1, 1.0e-3)
+            .contactWall(5, 2.0, free_surface::FreeSurfaceContactLaw::PrescribedAngle, std::nullopt, 0.2, 1.0e-3)
+            .enable("active_volume_energy")
+            .coefficient("density", Real{1000.0})
+            .coefficient("gravitational_acceleration", svmp::FE::params::Vector3{{0.0, 0.0, -9.81}})
+            .coefficient("gravitational_reference_point", post::kGravitationalReferencePoint)
+            .build();
 
     // The statement of the record declaration.
     const auto statement = post::freeSurfaceEnergyStatement(declaration, *vector, 3);
@@ -3975,7 +3972,7 @@ TEST(NavierStokesPostProcessing, StatesTheContactLineChannelsWithTheRuleWallNorm
     EXPECT_FALSE(statement.external_pressure.has_value());
 
     // The walls by marker, with the line friction 1/M and the slip friction mu/l_s.
-    auto walls = post::freeSurfaceContactWallStatements(declaration.parameters);
+    auto walls = post::freeSurfaceContactWallStatements(declaration);
     ASSERT_EQ(walls.size(), 3u);
     EXPECT_EQ(walls[0].boundary_marker, 3);
     EXPECT_EQ(walls[0].line_friction, std::optional<Real>(0.25));
@@ -4048,11 +4045,12 @@ TEST(NavierStokesPostProcessing, StatesTheWallMeasuresWithTheDeclaredAngles)
     using Kind = svmp::FE::systems::FunctionalKind;
     using Measure = svmp::FE::systems::WallMeasure;
     constexpr Real gamma = 0.07;
-    free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
-    parameters.surface_tension = gamma;
-    parameters.young_wall_coefficients = {{.boundary_marker = 9, .equilibrium_contact_angle_radians = 1.5},
-                                          {.boundary_marker = 3, .equilibrium_contact_angle_radians = 1.0}};
-    const auto walls = post::freeSurfaceContactWallStatements(parameters);
+    const auto declaration = svmp::Physics::test::FunctionalGroupDeclarationBuilder(7, svmp::FE::INVALID_FIELD_ID, "", "")
+                                 .coefficient("surface_tension", gamma)
+                                 .wall(9, 1.5)
+                                 .wall(3, 1.0)
+                                 .build();
+    const auto walls = post::freeSurfaceContactWallStatements(declaration);
     const auto measures = post::freeSurfaceWallMeasureFunctionals(7, gamma, walls);
     ASSERT_EQ(measures.size(), 3u);
     const std::vector<std::string> quantities{"wetted_area", "young_energy", "contact_measure"};
@@ -4114,28 +4112,25 @@ TEST(NavierStokesPostProcessing, DeclaresSelectedEnergiesFromRegisteredFunctiona
     for (const int marker : {7, 8, 9}) {
         const bool optional_channels = marker == 9;
         const auto side = optional_channels ? Side::Positive : Side::Negative;
-        free_surface::FreeSurfaceDiscreteFunctionalDeclaration record;
-        record.interface_marker = marker;
-        record.level_set_field = phi;
-        record.velocity_field = velocity;
-        record.geometry_domain_id = "energy_authority";
-        record.owner_component = "energy_authority_test";
-        record.parameters.active_side = side;
-        record.parameters.surface_tension = 0.25;
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder record(marker, phi, "energy_authority",
+                                                                      "energy_authority_test");
+        record.velocityField(velocity).side(side).coefficient("surface_tension", Real{0.25});
         if (optional_channels) {
             // The registry permits one owner of the bulk energy/dissipation.
-            record.active_volume_energy_parameters = free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-                .active_side = side, .density = 2.5,
-                .gravitational_acceleration = gravity, .gravitational_reference_point = reference};
-            record.active_volume_dissipation_parameters = free_surface::FreeSurfaceActiveVolumeDissipationParameters{
-                .active_side = side, .dynamic_viscosity = 0.125};
-            record.external_pressure_power_parameters = free_surface::FreeSurfaceExternalPressurePowerParameters{
-                .active_side = side, .external_pressure = 3.0};
-            record.endpoint_functional_power_enabled = true;
-            record.capillary_balance_method = free_surface::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity;
-            record.capillary_balance_qualification = free_surface::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly;
+            record.enable("active_volume_energy")
+                .coefficient("density", Real{2.5})
+                .coefficient("gravitational_acceleration", gravity)
+                .coefficient("gravitational_reference_point", reference)
+                .enable("active_volume_dissipation")
+                .coefficient("dynamic_viscosity", Real{0.125})
+                .enable("external_pressure_power")
+                .coefficient("external_pressure", Real{3.0})
+                .enable("endpoint_functional_power")
+                .select(free_surface::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+                        free_surface::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly);
         }
-        free_surface::functionalRecords(system).declareFunctional(std::move(record));
+        svmp::FE::level_set::functionalGroupHistory(system).declare(record.build(),
+                                                                    free_surface::freeSurfaceFunctionalGroupTexts());
     }
     const auto boundary = [](int marker) {
         ns::FreeSurfaceBoundary selected;

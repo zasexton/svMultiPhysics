@@ -111,7 +111,7 @@
 #include "tinyxml2.h"
 #include "FE/Systems/ALEBinding.h"
 #include "FE/Systems/FieldBinding.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
 
 #include <algorithm>
@@ -2718,12 +2718,9 @@ std::uint64_t collectiveLevelSetMaintenanceAlgebraicRevision(
 
 // The accepted discrete functionals are Navier-Stokes free-surface physics
 // (FE/LevelSet/AcceptedFunctionalRecorder.h).
-using svmp::Physics::formulations::navier_stokes::free_surface::acceptedFunctionalDeclarationContentKey;
 using svmp::Physics::formulations::navier_stokes::free_surface::currentAcceptedFunctionalLayouts;
 using svmp::Physics::formulations::navier_stokes::free_surface::evaluateDeclaredAcceptedFunctionals;
 using svmp::Physics::formulations::navier_stokes::free_surface::levelSetMaintenanceFunctionalValues;
-using svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFunctionalCoverage;
-using svmp::Physics::formulations::navier_stokes::free_surface::requireCommunicatorConsistentAcceptedFunctionalCoverage;
 using svmp::Physics::formulations::navier_stokes::free_surface::recordAcceptedFunctionals;
 
 /// The named sums of the declared functionals of one free surface on @p solution at (time, dt) (D49 step E4): FE's
@@ -2743,13 +2740,12 @@ std::optional<std::vector<svmp::FE::Real>> evaluateDeclaredFreeSurfaceFunctional
   }
   namespace post = svmp::Physics::formulations::navier_stokes::post;
   const auto& system = *sim.fe_system;
-  const auto records =
-      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations();
+  const auto records = svmp::FE::level_set::functionalGroupHistory(system).declarations();
   const auto record = std::find_if(records.begin(), records.end(), [&](const auto& declaration) {
-    return declaration.interface_marker == interface_marker;
+    return declaration.interface.interface_marker == interface_marker;
   });
   const auto active_side = record != records.end()
-                               ? std::optional<svmp::FE::geometry::CutIntegrationSide>(record->parameters.active_side)
+                               ? std::optional<svmp::FE::geometry::CutIntegrationSide>(record->active_side)
                                : std::nullopt;
   return svmp::FE::systems::evaluateNamedFunctionalSums(
       system, post::freeSurfaceFunctionalName(interface_marker, ""), interface_marker, active_side,
@@ -3138,49 +3134,67 @@ resolveLevelSetWallAwareMaintenanceContext(
     svmp::FE::timestepping::TimeHistory& history,
     svmp::FE::FieldId level_set_field,
     svmp::FE::Real endpoint_time,
-    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState>
+    std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
         accepted_contact_stages,
     std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
         accepted_contact_stage_constraints)
 {
+  namespace post = svmp::Physics::formulations::navier_stokes::post;
+  using Selector = post::FreeSurfaceFunctionalSelector;
+  using Wall = post::FreeSurfaceBoundaryCoefficient;
+  using StageWall = post::FreeSurfaceContactStageBoundaryChannel;
+  using svmp::Physics::formulations::navier_stokes::free_surface::StageConstrained;
+  using svmp::Physics::formulations::navier_stokes::free_surface::StageEvaluated;
   LevelSetWallAwareMaintenanceContext resolved;
-  const auto declarations =
-      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations();
+  const auto declarations = svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
   const auto comm = activeFESystemCommunicator(*sim.fe_system);
+  // The effective value of a wall's coefficient (its declared value or its spec's default).
+  const auto wall_coefficient = [](const svmp::FE::level_set::FunctionalGroupDeclaration& declaration,
+                                   const svmp::FE::level_set::GroupBoundaryDeclaration& boundary, std::size_t k) {
+    const auto value =
+        svmp::FE::params::valueOrDefault(declaration.catalogue->boundary_coefficient_specs[k], boundary.coefficients[k]);
+    return value.has_value() ? svmp::FE::params::get<svmp::FE::Real>(*value).value_or(svmp::FE::Real{0.0})
+                             : svmp::FE::Real{0.0};
+  };
+  const auto has_stage_wall = [](const svmp::FE::level_set::FunctionalGroupDeclaration& declaration) {
+    return svmp::FE::level_set::hasStageBoundary(declaration);
+  };
   svmp::FE::WordDigest declaration_signature(svmp::FE::kWordsShortBasis);
   declaration_signature.append(static_cast<std::uint64_t>(declarations.size()));
   for (const auto& declaration : declarations) {
     declaration_signature.append(static_cast<std::uint64_t>(
-        static_cast<std::int64_t>(declaration.level_set_field)));
+        static_cast<std::int64_t>(declaration.interface.level_set_field)));
     declaration_signature.append(static_cast<std::uint64_t>(
-        static_cast<std::int64_t>(declaration.interface_marker)));
+        static_cast<std::int64_t>(declaration.interface.interface_marker)));
     declaration_signature.append(static_cast<std::uint64_t>(
-        declaration.parameters.active_side));
+        declaration.active_side));
     declaration_signature.append(static_cast<std::uint64_t>(
-        declaration.capillary_balance_method));
+        declaration.selectors[Selector::capillary_balance_method].value));
     declaration_signature.append(static_cast<std::uint64_t>(
-        declaration.capillary_balance_qualification));
+        declaration.selectors[Selector::capillary_balance_qualification].value));
     declaration_signature.append(static_cast<std::uint64_t>(
-        declaration.parameters.young_wall_coefficients.size()));
-    for (const auto& coefficient :
-         declaration.parameters.young_wall_coefficients) {
+        declaration.boundaries.size()));
+    for (const auto& boundary : declaration.boundaries) {
       declaration_signature.append(static_cast<std::uint64_t>(
-          static_cast<std::int64_t>(coefficient.boundary_marker)));
+          static_cast<std::int64_t>(boundary.marker)));
       declaration_signature.append(
-          coefficient.equilibrium_contact_angle_radians);
+          wall_coefficient(declaration, boundary, Wall::equilibrium_contact_angle_radians));
     }
-    declaration_signature.append(static_cast<std::uint64_t>(
-        declaration.parameters.dynamic_contact_coefficients.size()));
-    for (const auto& coefficient :
-         declaration.parameters.dynamic_contact_coefficients) {
+    declaration_signature.append(static_cast<std::uint64_t>(std::count_if(
+        declaration.boundaries.begin(), declaration.boundaries.end(),
+        [](const auto& boundary) { return (boundary.tags & StageEvaluated) != 0u; })));
+    for (const auto& boundary : declaration.boundaries) {
+      if ((boundary.tags & StageEvaluated) == 0u) {
+        continue;
+      }
       declaration_signature.append(static_cast<std::uint64_t>(
-          static_cast<std::int64_t>(coefficient.boundary_marker)));
+          static_cast<std::int64_t>(boundary.marker)));
       declaration_signature.append(
-          coefficient.equilibrium_contact_angle_radians);
-      declaration_signature.append(static_cast<std::uint64_t>(coefficient.law));
-      declaration_signature.append(coefficient.mobility);
-      declaration_signature.append(coefficient.slip_length);
-      declaration_signature.append(coefficient.dynamic_viscosity);
+          wall_coefficient(declaration, boundary, Wall::equilibrium_contact_angle_radians));
+      declaration_signature.append(static_cast<std::uint64_t>(boundary.tags));
+      declaration_signature.append(wall_coefficient(declaration, boundary, Wall::mobility));
+      declaration_signature.append(wall_coefficient(declaration, boundary, Wall::slip_length));
+      declaration_signature.append(wall_coefficient(declaration, boundary, Wall::dynamic_viscosity));
     }
   }
   const auto [minimum_declaration_signature,
@@ -3192,9 +3206,8 @@ resolveLevelSetWallAwareMaintenanceContext(
   }
   const bool has_matching_wall_law = std::any_of(
       declarations.begin(), declarations.end(), [&](const auto& declaration) {
-        return declaration.level_set_field == level_set_field &&
-               (!declaration.parameters.young_wall_coefficients.empty() ||
-                !declaration.parameters.dynamic_contact_coefficients.empty());
+        return declaration.interface.level_set_field == level_set_field &&
+               !declaration.boundaries.empty();
       });
   if (globalMinDouble(has_matching_wall_law ? 1.0 : 0.0, comm) !=
       globalMaxDouble(has_matching_wall_law ? 1.0 : 0.0, comm)) {
@@ -3214,7 +3227,7 @@ resolveLevelSetWallAwareMaintenanceContext(
   }
   std::map<
       int,
-      const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState*>
+      const svmp::FE::level_set::AcceptedInterfaceStage*>
       stage_by_interface;
   bool local_stage_map_valid = true;
   for (const auto& stage : accepted_contact_stages) {
@@ -3238,47 +3251,45 @@ resolveLevelSetWallAwareMaintenanceContext(
   svmp::FE::level_set::LevelSetWallAwareMaintenanceInput input;
   bool dynamic_stage_initialized = false;
   for (const auto& declaration : declarations) {
-    if (declaration.level_set_field != level_set_field ||
-        (declaration.parameters.young_wall_coefficients.empty() &&
-         declaration.parameters.dynamic_contact_coefficients.empty())) {
+    const int interface_marker = declaration.interface.interface_marker;
+    if (declaration.interface.level_set_field != level_set_field ||
+        declaration.boundaries.empty()) {
       continue;
     }
+    // A constrained (dynamic-law) wall's tag word holds both stage bits.
+    const auto constrained = [](const svmp::FE::level_set::GroupBoundaryDeclaration& boundary) {
+      return (boundary.tags & (StageEvaluated | StageConstrained)) == (StageEvaluated | StageConstrained);
+    };
     std::map<int, LevelSetWallContactSource> contact_source_by_wall;
-    for (const auto& coefficient :
-         declaration.parameters.young_wall_coefficients) {
+    for (const auto& boundary : declaration.boundaries) {
       contact_source_by_wall.emplace(
-          coefficient.boundary_marker,
+          boundary.marker,
           LevelSetWallContactSource::EndpointSnapshot);
     }
-    for (const auto& coefficient :
-         declaration.parameters.dynamic_contact_coefficients) {
-      if (coefficient.law !=
-          svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE) {
+    for (const auto& boundary : declaration.boundaries) {
+      if (!constrained(boundary)) {
         continue;
       }
       // A dynamic law supersedes the equilibrium Young datum on the same
       // wall.  The latter remains the momentum-side energy coefficient; the
       // accepted stage owns the redistancing geometry.
-      contact_source_by_wall[coefficient.boundary_marker] =
+      contact_source_by_wall[boundary.marker] =
           LevelSetWallContactSource::AcceptedStage;
     }
     auto& field_interface = input.interfaces.emplace_back();
-    field_interface.interface_marker = declaration.interface_marker;
+    field_interface.interface_marker = interface_marker;
     if (contact_source_by_wall.empty()) {
       continue;
     }
     std::map<int, bool> owned_contact_by_wall;
 
     const bool has_dynamic_contact_law = std::any_of(
-        declaration.parameters.dynamic_contact_coefficients.begin(),
-        declaration.parameters.dynamic_contact_coefficients.end(),
-        [](const auto& coefficient) {
-          return coefficient.law ==
-                 svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE;
-        });
+        declaration.boundaries.begin(),
+        declaration.boundaries.end(),
+        constrained);
     if (has_dynamic_contact_law) {
       const auto stage_it =
-          stage_by_interface.find(declaration.interface_marker);
+          stage_by_interface.find(interface_marker);
       const auto* accepted_dynamic_stage =
           stage_it != stage_by_interface.end() ? stage_it->second : nullptr;
       // The stage's time level against the step it was accepted on: complete,
@@ -3298,14 +3309,11 @@ resolveLevelSetWallAwareMaintenanceContext(
           accepted_dynamic_stage->stage_state_revision != 0u &&
           accepted_dynamic_stage->geometry_revision.complete() &&
           accepted_dynamic_stage->geometry_revision.interface_marker ==
-              declaration.interface_marker &&
-          accepted_dynamic_stage->state.snapshot_revision_key ==
-              accepted_dynamic_stage->geometry_revision
-                  .snapshot_revision_key;
+              interface_marker;
       if (globalMinDouble(local_stage_valid ? 1.0 : 0.0, comm) != 1.0) {
         throw std::runtime_error(
             "[svMultiPhysics::Application] Wall-aware level-set maintenance rejected incomplete, stale, or time-inconsistent accepted dynamic contact provenance for interface marker " +
-            std::to_string(declaration.interface_marker) + ".");
+            std::to_string(interface_marker) + ".");
       }
       const auto& stage_level = accepted_dynamic_stage->stage_level;
       const auto stage_comm = feCollectiveCommunicator(comm);
@@ -3313,10 +3321,10 @@ resolveLevelSetWallAwareMaintenanceContext(
       // first of them, so no rank allocates between two of them.
       const std::string stage_text =
           "[svMultiPhysics::Application] Wall-aware level-set maintenance received different accepted dynamic stages across ranks for interface marker " +
-          std::to_string(declaration.interface_marker) + ".";
+          std::to_string(interface_marker) + ".";
       const std::string parameter_text =
           "[svMultiPhysics::Application] Wall-aware level-set maintenance received different generalized-alpha contact-stage parameters across ranks for interface marker " +
-          std::to_string(declaration.interface_marker) + ".";
+          std::to_string(interface_marker) + ".";
       std::vector<svmp::FE::Real> stage_parameters;
       for (const auto& parameter : stage_level.integrator_parameters) {
         stage_parameters.push_back(parameter.second);
@@ -3346,11 +3354,7 @@ resolveLevelSetWallAwareMaintenanceContext(
         // One stage: the same stage time, stage fraction and integrator
         // parameters (names and values in list order), whatever the attempt.
         const bool local_same_stage_provenance =
-            resolved.stage.stage_level.state_time == stage_level.state_time &&
-            resolved.stage.stage_level.stage_fraction ==
-                stage_level.stage_fraction &&
-            resolved.stage.stage_level.integrator_parameters ==
-                stage_level.integrator_parameters &&
+            svmp::FE::timestepping::sameRecordedTimeLevel(resolved.stage.stage_level, stage_level) &&
             resolved.stage.previous_state_revision ==
                 accepted_dynamic_stage->previous_state_revision &&
             resolved.stage.endpoint_state_revision ==
@@ -3369,22 +3373,34 @@ resolveLevelSetWallAwareMaintenanceContext(
         }
         const int dynamic_boundary_marker = boundary_marker;
         const auto wall_count = static_cast<std::size_t>(std::count_if(
-            accepted_dynamic_stage->state.walls.begin(),
-            accepted_dynamic_stage->state.walls.end(),
+            accepted_dynamic_stage->boundaries.begin(),
+            accepted_dynamic_stage->boundaries.end(),
             [dynamic_boundary_marker](const auto& wall) {
-              return wall.boundary_marker == dynamic_boundary_marker;
+              return wall.marker == dynamic_boundary_marker;
             }));
         const auto wall_it = std::find_if(
-            accepted_dynamic_stage->state.walls.begin(),
-            accepted_dynamic_stage->state.walls.end(),
+            accepted_dynamic_stage->boundaries.begin(),
+            accepted_dynamic_stage->boundaries.end(),
             [dynamic_boundary_marker](const auto& wall) {
-              return wall.boundary_marker == dynamic_boundary_marker;
+              return wall.marker == dynamic_boundary_marker;
             });
+        // The wall's contact measure and point count, by catalogue position.
+        const auto* contact_measure =
+            wall_it != accepted_dynamic_stage->boundaries.end() &&
+                    StageWall::contact_measure < wall_it->values.size()
+                ? std::get_if<svmp::FE::Real>(&wall_it->values[StageWall::contact_measure])
+                : nullptr;
+        const auto* contact_points =
+            wall_it != accepted_dynamic_stage->boundaries.end() &&
+                    StageWall::contact_qpoints < wall_it->values.size()
+                ? std::get_if<std::uint64_t>(&wall_it->values[StageWall::contact_qpoints])
+                : nullptr;
         const bool local_wall_state_valid =
             wall_count == 1u &&
-            wall_it != accepted_dynamic_stage->state.walls.end() &&
-            std::isfinite(wall_it->owned_contact_measure) &&
-            wall_it->owned_contact_measure >= svmp::FE::Real{0.0};
+            wall_it != accepted_dynamic_stage->boundaries.end() &&
+            contact_measure != nullptr && contact_points != nullptr &&
+            std::isfinite(*contact_measure) &&
+            *contact_measure >= svmp::FE::Real{0.0};
         if (globalMinDouble(local_wall_state_valid ? 1.0 : 0.0, comm) !=
             1.0) {
           throw std::runtime_error(
@@ -3392,8 +3408,8 @@ resolveLevelSetWallAwareMaintenanceContext(
               std::to_string(boundary_marker) + ".");
         }
         owned_contact_by_wall[boundary_marker] =
-            wall_it->owned_quadrature_point_count > 0u ||
-            wall_it->owned_contact_measure > svmp::FE::Real{0.0};
+            *contact_points > 0u ||
+            *contact_measure > svmp::FE::Real{0.0};
       }
     }
     for (const auto& [boundary_marker, source] : contact_source_by_wall) {
@@ -3448,7 +3464,7 @@ bool applyLevelSetMaintenance(
     // The accepted contact-stage inputs fed the retired projection
     // reinitialization (decision D47); the slots stay while the driver keeps
     // its call sites.
-    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState>
+    std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
         /*accepted_contact_stages*/ = {},
     std::span<const svmp::FE::level_set::LevelSetWallContactConstraint>
         /*accepted_contact_stage_constraints*/ = {},
@@ -4208,7 +4224,7 @@ const char* levelSetMaintenancePublicationStateName(
 using svmp::FE::level_set::ConservativePhaseCandidateResult;
 using svmp::FE::level_set::ConservativePhaseCandidateStageSnapshot;
 struct ConservativePhaseContactStageCandidate {
-  std::vector<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState> stages{};
+  std::vector<svmp::FE::level_set::AcceptedInterfaceStage> stages{};
   std::vector<svmp::FE::level_set::LevelSetWallContactConstraint> constraints{};
   std::vector<svmp::FE::Real> stage_solution{};
 };
@@ -4318,7 +4334,7 @@ buildAcceptedFreeSurfaceContactStageCandidate(
               observation,
               sim.fe_system->meshAccess(),
               [&mesh = sim.fe_system->meshAccess(),
-               declarations = svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations()] {
+               declarations = svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations()] {
                 return dynamicContactWallBoundaryFingerprint(mesh, declarations);
               })) {
         throw std::runtime_error(
@@ -4330,7 +4346,7 @@ buildAcceptedFreeSurfaceContactStageCandidate(
       svmp::FE::systems::overlayFieldSlices(
           *sim.fe_system,
           svmp::Physics::formulations::navier_stokes::free_surface::dynamicContactStageFields(
-              svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations()),
+              svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations()),
           observation.slices,
           contact_stage.stage_solution,
           svmp::Physics::formulations::navier_stokes::free_surface::kDynamicContactStageSliceTexts);
@@ -4385,7 +4401,7 @@ buildAcceptedFreeSurfaceContactStageCandidate(
             contact_stage.stage_solution.size()));
     contact_stage.stages = evaluateAcceptedFreeSurfaceContactStages(
         *sim.fe_system,
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
         stage_level,
         step_length,
         previous_state_revision,
@@ -4394,7 +4410,7 @@ buildAcceptedFreeSurfaceContactStageCandidate(
     contact_stage.constraints =
         captureAcceptedContactStageWallConstraints(
             *sim.fe_system,
-            svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
             contact_stage.stages);
   } catch (...) {
     local_stage_failure = std::current_exception();
@@ -5411,7 +5427,7 @@ evaluateStaticCapillaryFunctionalCandidate(
     application::core::SimulationComponents& sim,
     const Parameters& params,
     const LevelSetMaintenanceRequest& request,
-    const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration&
+    const svmp::FE::level_set::FunctionalGroupDeclaration&
         declaration,
     std::span<const svmp::FE::Real> baseline,
     LevelSetMaintenanceGeometryTransaction& transaction,
@@ -5424,8 +5440,8 @@ evaluateStaticCapillaryFunctionalCandidate(
   auto& system = *sim.fe_system;
   auto& history = *sim.time_history;
   const auto comm = activeFESystemCommunicator(system);
-  const auto level_set_field = declaration.level_set_field;
-  const auto marker = declaration.interface_marker;
+  const auto level_set_field = declaration.interface.level_set_field;
+  const auto marker = declaration.interface.interface_marker;
   const auto raw_field_offset = system.fieldDofOffset(level_set_field);
   const auto raw_field_count =
       system.fieldDofHandler(level_set_field).getNumDofs();
@@ -5516,7 +5532,7 @@ evaluateStaticCapillaryFunctionalCandidate(
   }
   const bool local_functional_available =
       states.size() == 1u &&
-      states.front().interface_marker == marker;
+      states.front().declaration.interface.interface_marker == marker;
   if (globalAnyBool(!local_functional_available, comm)) {
     evaluation.diagnostic =
         "candidate_authoritative_functional_unavailable";
@@ -5742,24 +5758,31 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
   }
 
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations();
+      svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations();
+  namespace post = svmp::Physics::formulations::navier_stokes::post;
+  namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
+  // The declared surface tension, when the declaration holds a real there.
+  const auto surface_tension = [](const svmp::FE::level_set::FunctionalGroupDeclaration& declaration) {
+    const auto& value = declaration.coefficients[post::FreeSurfaceFunctionalCoefficient::surface_tension];
+    return value.has_value() ? svmp::FE::params::get<svmp::FE::Real>(*value) : std::nullopt;
+  };
   const bool local_declaration_matches =
       declarations.size() == 1u &&
-      declarations.front().interface_marker == *marker &&
-      declarations.front().level_set_field == level_set_field &&
-      declarations.front().geometry_domain_id ==
+      declarations.front().interface.interface_marker == *marker &&
+      declarations.front().interface.level_set_field == level_set_field &&
+      declarations.front().interface.domain_id ==
           request.configuration->volume_cut_request->domain_id &&
-      declarations.front().parameters.active_side ==
+      declarations.front().active_side ==
           cutIntegrationSide(
               request.configuration->volume_cut_request->active_side) &&
-      declarations.front().parameters.surface_tension >
+      surface_tension(declarations.front()).value_or(svmp::FE::Real{0.0}) >
           svmp::FE::Real{0.0} &&
-      declarations.front().capillary_balance_method ==
-          svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
-              DiscreteEnergyVolumeStationarity &&
-      declarations.front().capillary_balance_qualification ==
-          svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-              PrerequisiteOnly;
+      declarations.front().selectors[post::FreeSurfaceFunctionalSelector::capillary_balance_method].value ==
+          static_cast<std::uint32_t>(
+              free_surface::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity) &&
+      declarations.front().selectors[post::FreeSurfaceFunctionalSelector::capillary_balance_qualification].value ==
+          static_cast<std::uint32_t>(
+              free_surface::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly);
   if (globalAnyBool(!local_declaration_matches, comm)) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Static capillary initialization requires one matching positive-tension, active-side-consistent, prerequisite-only discrete-energy free-surface declaration.");
@@ -5767,7 +5790,7 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
   const auto& declaration = declarations.front();
 
   const auto declaration_content_key =
-      acceptedFunctionalDeclarationContentKey(declaration);
+      svmp::FE::level_set::functionalGroupContentKey(declaration);
   const auto [minimum_declaration_content_key,
               maximum_declaration_content_key] =
       globalMinMaxUint64(declaration_content_key, comm);
@@ -5778,18 +5801,18 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
   }
 
   const bool local_body_force_contract_incomplete =
-      !declaration.active_volume_energy_parameters.has_value() ||
-      !declaration.static_conservative_body_force_complete;
+      (declaration.switches & post::active_volume_energy_switch) == 0u ||
+      (declaration.switches & post::static_conservative_body_force_switch) == 0u;
   if (globalAnyBool(local_body_force_contract_incomplete, comm)) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Static capillary initialization requires an active-volume energy declaration whose gravitational acceleration is the complete velocity-independent body acceleration in the production static momentum residual.");
   }
+  const auto gravitational_acceleration = svmp::FE::params::get<svmp::FE::params::Vector3>(
+      declaration.coefficients[post::FreeSurfaceFunctionalCoefficient::gravitational_acceleration].value());
   const bool gravitational_acceleration_is_zero =
       std::all_of(
-          declaration.active_volume_energy_parameters
-              ->gravitational_acceleration.begin(),
-          declaration.active_volume_energy_parameters
-              ->gravitational_acceleration.end(),
+          gravitational_acceleration->begin(),
+          gravitational_acceleration->end(),
           [](svmp::FE::Real value) {
             return value == svmp::FE::Real{0.0};
           });
@@ -5798,7 +5821,7 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
       captureFeOrderedVectorCollectively(
           history.u(), comm);
   const bool local_velocity_field_declared =
-      declaration.velocity_field != svmp::FE::INVALID_FIELD_ID;
+      declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field != svmp::FE::INVALID_FIELD_ID;
   if (globalMinDouble(
           local_velocity_field_declared ? 1.0 : 0.0, comm) !=
       globalMaxDouble(
@@ -5822,19 +5845,19 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
         std::find(
             unknown_fields.begin(),
             unknown_fields.end(),
-            declaration.velocity_field) != unknown_fields.end();
+            declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field) != unknown_fields.end();
     if (velocity_is_unknown) {
       const auto& velocity_record =
-          system.fieldRecord(declaration.velocity_field);
+          system.fieldRecord(declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field);
       const auto& velocity_dofs =
-          system.fieldDofHandler(declaration.velocity_field);
+          system.fieldDofHandler(declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field);
       raw_velocity_offset =
-          system.fieldDofOffset(declaration.velocity_field);
+          system.fieldDofOffset(declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field);
       raw_velocity_count = velocity_dofs.getNumDofs();
       const int dimension = system.meshAccess().dimension();
       local_velocity_metadata_valid =
           dimension >= 1 && dimension <= 3 &&
-          velocity_record.id == declaration.velocity_field &&
+          velocity_record.id == declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field &&
           velocity_record.scope ==
               svmp::FE::systems::FieldScope::VolumeCell &&
           velocity_record.space != nullptr &&
@@ -5883,7 +5906,7 @@ bool initializeDiscreteStaticCapillaryEquilibrium(
       currentAcceptedFunctionalLayouts(sim);
   const bool local_initial_functional_available =
       initial_states.size() == 1u &&
-      initial_states.front().interface_marker == *marker;
+      initial_states.front().declaration.interface.interface_marker == *marker;
   if (globalAnyBool(
           !local_initial_functional_available, comm)) {
     throw std::runtime_error(
@@ -6686,17 +6709,20 @@ const svmp::FE::systems::ShadowField* scheduleRequiredShadow(
   // SurfaceStress free surface; all of them name the lagged velocity.
   std::set<FieldId> level_set_fields;
   for (const auto& declaration :
-       svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations()) {
-    if (declaration.velocity_field == INVALID_FIELD_ID) {
+       svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations()) {
+    const auto velocity_field =
+        declaration.fields[svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalSlot::velocity_field]
+            .requirement.field;
+    if (velocity_field == INVALID_FIELD_ID) {
       continue;
     }
-    if (declaration.velocity_field != reference->source) {
+    if (velocity_field != reference->source) {
       rejectShadowSchedule(
           requirement,
           "requires all unfitted free surfaces to share one velocity field");
     }
-    if (declaration.level_set_field != INVALID_FIELD_ID) {
-      level_set_fields.insert(declaration.level_set_field);
+    if (declaration.interface.level_set_field != INVALID_FIELD_ID) {
+      level_set_fields.insert(declaration.interface.level_set_field);
     }
   }
   if (level_set_fields.empty()) {
@@ -7208,10 +7234,11 @@ void ApplicationDriver::runSteadyState(SimulationComponents& sim, const Paramete
   (void)updateLevelSetAdvectionVelocities(
       sim, *sim.time_history, steady_level_set_advection_velocity);
   const auto steady_free_surface_coverage =
-      requireCommunicatorConsistentAcceptedFunctionalCoverage(
-          svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
-          activeFESystemCommunicator(*sim.fe_system));
-  if (steady_free_surface_coverage.has_functional) {
+      svmp::FE::level_set::requireFunctionalGroupCoverage(
+          svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
+          activeFESystemCommunicator(*sim.fe_system),
+          svmp::Physics::formulations::navier_stokes::free_surface::functionalGroupCoverageTexts);
+  if (steady_free_surface_coverage.has_group) {
     const auto steady_comm =
         activeFESystemCommunicator(*sim.fe_system);
     const auto steady_solution = gatherFeOrderedSolution(
@@ -7224,7 +7251,7 @@ void ApplicationDriver::runSteadyState(SimulationComponents& sim, const Paramete
     const auto steady_contact_stages =
         evaluateAcceptedFreeSurfaceContactStages(
             *sim.fe_system,
-            svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
             svmp::FE::timestepping::endpointTimeLevel(
                 static_cast<svmp::FE::Real>(solve_time)),
             sim.time_history->dt(),
@@ -9186,7 +9213,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
       cut_report = accepted_endpoint_report;
     }
     std::vector<
-        svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState>
+        svmp::FE::level_set::FunctionalGroupRecord>
         pre_maintenance_functionals;
     std::vector<svmp::FE::Real> pre_maintenance_solution;
     if (maintenance_work_due) {

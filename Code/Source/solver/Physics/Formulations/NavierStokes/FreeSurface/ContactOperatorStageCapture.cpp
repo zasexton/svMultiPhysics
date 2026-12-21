@@ -8,19 +8,21 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
 
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
 std::uint64_t dynamicContactWallBoundaryFingerprint(
     const svmp::FE::assembly::IMeshAccess& mesh,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const svmp::FE::level_set::FunctionalGroupDeclaration>
         declarations)
 {
   std::vector<int> wall_markers;
   for (const auto& declaration : declarations) {
-    for (const auto& coefficient :
-         declaration.parameters.dynamic_contact_coefficients) {
-      wall_markers.push_back(coefficient.boundary_marker);
+    for (const auto& boundary : declaration.boundaries) {
+      if ((boundary.tags & StageEvaluated) != 0u) {
+        wall_markers.push_back(boundary.marker);
+      }
     }
   }
   constexpr std::uint64_t contract_tag =
@@ -38,17 +40,18 @@ std::uint64_t dynamicContactWallBoundaryFingerprint(
 }
 
 std::vector<svmp::FE::FieldId> dynamicContactStageFields(
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const svmp::FE::level_set::FunctionalGroupDeclaration>
         declarations)
 {
   std::vector<svmp::FE::FieldId> fields;
   fields.reserve(declarations.size() * 2u);
   for (const auto& declaration : declarations) {
-    if (declaration.parameters.dynamic_contact_coefficients.empty()) {
+    if (!svmp::FE::level_set::hasStageBoundary(declaration)) {
       continue;
     }
-    fields.push_back(declaration.level_set_field);
-    fields.push_back(declaration.velocity_field);
+    fields.push_back(declaration.interface.level_set_field);
+    fields.push_back(
+        declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field);
   }
   return fields;
 }

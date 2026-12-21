@@ -34,7 +34,8 @@
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/FunctionalFormEvaluator.h"
 #include "FE/Systems/FunctionalForms.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
+#include "FE/LevelSet/LevelSetGeometry.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/Systems/SystemState.h"
 #include "FE/TimeStepping/StepIntegration.h"
@@ -71,102 +72,345 @@ using svmp::FE::systems::collectiveMinDouble;
 using svmp::FE::systems::collectiveMinMaxUint64;
 using svmp::FE::systems::collectiveSumSize;
 
-std::uint64_t acceptedFunctionalDeclarationContentKey(
-    const FreeSurfaceDiscreteFunctionalDeclaration&
-        declaration) noexcept
+namespace {
+
+using svmp::FE::level_set::AcceptedInterfaceStage;
+using svmp::FE::level_set::FunctionalGroupDeclaration;
+using svmp::FE::level_set::FunctionalGroupRecord;
+
+/**
+ * The recorder's view of one declared functional group: the declaration's
+ * values in the form the recorder's evaluations read them (the coefficient
+ * types of SnapshotFunctionals).  Built from the FE declaration, which is
+ * the one stored declaration.
+ */
+struct RecorderDeclaration {
+  int interface_marker{-1};
+  svmp::FE::FieldId level_set_field{svmp::FE::INVALID_FIELD_ID};
+  svmp::FE::FieldId velocity_field{svmp::FE::INVALID_FIELD_ID};
+  FreeSurfaceDiscreteFunctionalParameters parameters{};
+  std::optional<FreeSurfaceActiveVolumeEnergyParameters> active_volume_energy_parameters{};
+  bool static_conservative_body_force_complete{false};
+  std::optional<FreeSurfaceActiveVolumeDissipationParameters> active_volume_dissipation_parameters{};
+  std::optional<FreeSurfaceExternalPressurePowerParameters> external_pressure_power_parameters{};
+  bool endpoint_functional_power_enabled{false};
+  FreeSurfaceCapillaryBalanceMethod capillary_balance_method{FreeSurfaceCapillaryBalanceMethod::Unselected};
+  FreeSurfaceCapillaryBalanceQualification capillary_balance_qualification{
+      FreeSurfaceCapillaryBalanceQualification::Unselected};
+};
+
+RecorderDeclaration recorderDeclarationOf(const FunctionalGroupDeclaration& declaration)
 {
-  std::uint64_t key = kCutContextHashOffset;
-  const auto mix_signed = [&key](auto value) {
-    mixCutContextHash(
-        key,
-        static_cast<std::uint64_t>(
-            static_cast<std::int64_t>(value)));
+  using Coefficient = post::FreeSurfaceFunctionalCoefficient;
+  using Selector = post::FreeSurfaceFunctionalSelector;
+  const auto& coefficients = declaration.coefficients;
+  const auto real = [&](std::size_t k) {
+    return coefficients[k].has_value() ? params::get<Real>(*coefficients[k]).value_or(Real{0.0}) : Real{0.0};
   };
-  const auto mix_real = [&key](svmp::FE::Real value) {
-    if (value == svmp::FE::Real{0.0}) {
-      value = svmp::FE::Real{0.0};
-    }
-    std::uint64_t bits = 0u;
-    static_assert(sizeof(value) <= sizeof(bits));
-    std::memcpy(&bits, &value, sizeof(value));
-    mixCutContextHash(key, bits);
+  const auto vector = [&](std::size_t k) {
+    return coefficients[k].has_value() ? params::get<params::Vector3>(*coefficients[k]).value_or(params::Vector3{})
+                                       : params::Vector3{};
   };
-
-  mix_signed(declaration.interface_marker);
-  mix_signed(declaration.level_set_field);
-  mix_signed(declaration.velocity_field);
-  mixCutContextHash(key, declaration.geometry_domain_id);
-  mix_signed(declaration.parameters.active_side);
-  mix_real(declaration.parameters.surface_tension);
-  mix_real(declaration.parameters.volume_multiplier);
-  mixCutContextHash(
-      key,
-      static_cast<std::uint64_t>(
-          declaration.parameters.young_wall_coefficients.size()));
-  for (const auto& coefficient :
-       declaration.parameters.young_wall_coefficients) {
-    mix_signed(coefficient.boundary_marker);
-    mix_real(coefficient.equilibrium_contact_angle_radians);
+  const auto on = [&](std::uint32_t bit) { return (declaration.switches & bit) != 0u; };
+  RecorderDeclaration view;
+  view.interface_marker = declaration.interface.interface_marker;
+  view.level_set_field = declaration.interface.level_set_field;
+  if (post::FreeSurfaceFunctionalSlot::velocity_field < declaration.fields.size()) {
+    view.velocity_field = declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field;
   }
-  mixCutContextHash(
-      key,
-      static_cast<std::uint64_t>(
-          declaration.parameters.dynamic_contact_coefficients.size()));
-  for (const auto& coefficient :
-       declaration.parameters.dynamic_contact_coefficients) {
-    mix_signed(coefficient.boundary_marker);
-    mix_real(coefficient.equilibrium_contact_angle_radians);
-    mix_signed(coefficient.law);
-    mix_real(coefficient.mobility);
-    mix_real(coefficient.slip_length);
-    mix_real(coefficient.dynamic_viscosity);
+  view.parameters = freeSurfaceDiscreteFunctionalParameters(declaration);
+  const auto side = declaration.active_side;
+  if (on(post::active_volume_energy_switch)) {
+    view.active_volume_energy_parameters = FreeSurfaceActiveVolumeEnergyParameters{
+        .active_side = side,
+        .density = real(Coefficient::density),
+        .gravitational_acceleration = vector(Coefficient::gravitational_acceleration),
+        .gravitational_reference_point = vector(Coefficient::gravitational_reference_point)};
   }
-
-  const auto& energy =
-      declaration.active_volume_energy_parameters;
-  mixCutContextHash(key, energy.has_value() ? 1u : 0u);
-  if (energy.has_value()) {
-    mix_signed(energy->active_side);
-    mix_real(energy->density);
-    for (const auto value : energy->gravitational_acceleration) {
-      mix_real(value);
-    }
-    for (const auto value : energy->gravitational_reference_point) {
-      mix_real(value);
-    }
+  view.static_conservative_body_force_complete = on(post::static_conservative_body_force_switch);
+  if (on(post::active_volume_dissipation_switch)) {
+    view.active_volume_dissipation_parameters = FreeSurfaceActiveVolumeDissipationParameters{
+        .active_side = side, .dynamic_viscosity = real(Coefficient::dynamic_viscosity)};
   }
-  mixCutContextHash(
-      key,
-      declaration.static_conservative_body_force_complete ? 1u : 0u);
-  const auto& dissipation =
-      declaration.active_volume_dissipation_parameters;
-  mixCutContextHash(key, dissipation.has_value() ? 1u : 0u);
-  if (dissipation.has_value()) {
-    mix_signed(dissipation->active_side);
-    mix_real(dissipation->dynamic_viscosity);
+  if (on(post::external_pressure_power_switch)) {
+    view.external_pressure_power_parameters = FreeSurfaceExternalPressurePowerParameters{
+        .active_side = side, .external_pressure = real(Coefficient::external_pressure)};
   }
-  const auto& pressure =
-      declaration.external_pressure_power_parameters;
-  mixCutContextHash(key, pressure.has_value() ? 1u : 0u);
-  if (pressure.has_value()) {
-    mix_signed(pressure->active_side);
-    mix_real(pressure->external_pressure);
-  }
-  mixCutContextHash(
-      key,
-      declaration.endpoint_functional_power_enabled ? 1u : 0u);
-  mix_signed(declaration.capillary_balance_method);
-  mix_signed(declaration.capillary_balance_qualification);
-  mixCutContextHash(key, declaration.owner_component);
-  return key == 0u ? 1u : key;
+  view.endpoint_functional_power_enabled = on(post::endpoint_functional_power_switch);
+  view.capillary_balance_method = static_cast<FreeSurfaceCapillaryBalanceMethod>(
+      declaration.selectors[Selector::capillary_balance_method].value);
+  view.capillary_balance_qualification = static_cast<FreeSurfaceCapillaryBalanceQualification>(
+      declaration.selectors[Selector::capillary_balance_qualification].value);
+  return view;
 }
 
-std::vector<AcceptedFreeSurfaceDiscreteFunctionalState>
-currentAcceptedFunctionalLayouts(
+/// The recorder's view of every declared functional group of @p system, in declaration order.
+std::vector<RecorderDeclaration> recorderDeclarations(const svmp::FE::systems::FESystem& system)
+{
+  std::vector<RecorderDeclaration> views;
+  for (const auto& declaration : functionalGroupHistory(system).declarations()) {
+    views.push_back(recorderDeclarationOf(declaration));
+  }
+  return views;
+}
+
+/// The texts of the agreed snapshot of a functional group's interface; "{}" the interface marker.
+constexpr InterfaceSnapshotAgreementTexts kFunctionalGroupSnapshotTexts{
+    .missing = "[svMultiPhysics::Application] Free-surface functional marker {} is missing an authoritative geometry "
+               "snapshot on at least one rank.",
+    .revision_differs = "[svMultiPhysics::Application] Free-surface geometry revision differs across the FE "
+                        "communicator for marker {}",
+    .revision_detail = true,
+    .storage_incomplete = "[svMultiPhysics::Application] Free-surface geometry snapshot storage is incomplete across "
+                          "the FE communicator for marker {}.",
+};
+
+} // namespace
+
+/// The record of @p group under @p declaration: each value entered under its
+/// channel name in a table that starts from the all-absent row, converted
+/// once (FE::systems::rowFromValues); one boundary row per wall.
+FunctionalGroupRecord functionalGroupRecordOf(const FreeSurfaceFunctionalGroupStates& group,
+                                              const FunctionalGroupDeclaration& declaration)
+{
+  const auto& catalogue = *declaration.catalogue;
+  FunctionalGroupRecord record;
+  record.declaration = declaration;
+  record.geometry_revision = group.geometry_revision;
+  record.geometry_pruning_occurred = group.geometry_pruning_occurred;
+  const auto& state = group.state;
+  RecordValues table;
+  systems::setRowValues(table, catalogue, std::vector<RecordValue>(systems::catalogueRowSize(catalogue)));
+  table.set("liquid_volume", state.owned_liquid_volume)
+      .set("liquid_gas_area", state.owned_liquid_gas_area)
+      .set("wetted_wall_area", state.owned_wetted_wall_area)
+      .set("contact_measure", state.owned_contact_measure)
+      .set("liquid_gas_surface_energy", state.liquid_gas_surface_energy)
+      .set("young_wall_energy", state.young_wall_energy)
+      .set("volume_constraint_potential", state.volume_constraint_potential)
+      .set("total_potential", state.total_potential);
+  if (group.endpoint_functional_power.has_value()) {
+    const auto& power = *group.endpoint_functional_power;
+    table.set("endpoint_liquid_volume_power", power.owned_liquid_volume_variation)
+        .set("endpoint_liquid_gas_area_power", power.owned_liquid_gas_area_variation)
+        .set("endpoint_wetted_wall_area_power", power.owned_wetted_wall_area_variation)
+        .set("endpoint_liquid_gas_surface_energy_power", power.liquid_gas_surface_energy_variation)
+        .set("endpoint_young_wall_energy_power", power.young_wall_energy_variation)
+        .set("endpoint_volume_constraint_power", power.volume_constraint_potential_variation)
+        .set("endpoint_total_functional_power", power.total_potential_variation);
+  }
+  if (group.active_volume_energy.has_value()) {
+    const auto& energy = *group.active_volume_energy;
+    table.set("active_volume_qpoints", energy.owned_quadrature_point_count)
+        .set("active_volume_liquid_measure", energy.owned_liquid_volume)
+        .set("kinetic_energy", energy.kinetic_energy)
+        .set("gravitational_energy", energy.gravitational_energy)
+        .set("gravitational_potential_power", energy.gravitational_potential_power)
+        .set("active_volume_total_energy", energy.total_energy);
+  }
+  if (group.active_volume_dissipation.has_value()) {
+    const auto& dissipation = *group.active_volume_dissipation;
+    table.set("active_volume_dissipation_qpoints", dissipation.owned_quadrature_point_count)
+        .set("active_volume_dissipation_liquid_measure", dissipation.owned_liquid_volume)
+        .set("bulk_viscous_dissipation_rate", dissipation.bulk_viscous_dissipation_rate);
+  }
+  if (group.external_pressure_power.has_value()) {
+    const auto& pressure = *group.external_pressure_power;
+    table.set("exterior_pressure_surface_qpoints", pressure.owned_quadrature_point_count)
+        .set("exterior_pressure_surface_area", pressure.owned_liquid_gas_area)
+        .set("exterior_pressure_outward_liquid_flux_rate", pressure.outward_liquid_volume_flux_rate)
+        .set("exterior_pressure_power", pressure.external_pressure_power);
+  }
+  if (group.backward_euler_kinetic_work.has_value()) {
+    const auto& work = *group.backward_euler_kinetic_work;
+    table.set("backward_euler_previous_velocity_revision", work.previous_velocity_revision)
+        .set("backward_euler_endpoint_velocity_revision", work.endpoint_velocity_revision)
+        .set("endpoint_difference_qpoints", work.owned_quadrature_point_count)
+        .set("endpoint_difference_liquid_measure", work.owned_liquid_volume)
+        .set("backward_euler_kinetic_before_on_endpoint_domain", work.kinetic_energy_before_on_endpoint_domain)
+        .set("backward_euler_kinetic_after", work.kinetic_energy_after)
+        .set("backward_euler_kinetic_change_on_endpoint_domain", work.kinetic_energy_change_on_endpoint_domain)
+        .set("backward_euler_step_integrated_inertia_work", work.step_integrated_inertia_work)
+        .set("backward_euler_time_discretization_loss", work.time_discretization_loss)
+        .set("backward_euler_kinetic_identity_residual", work.identity_residual);
+  }
+  record.values = systems::rowFromValues<RecordValue>(catalogue, table);
+  for (const auto& wall : state.walls) {
+    RecordValues row;
+    systems::setRowValues(row, catalogue, std::vector<RecordValue>(systems::catalogueRowSize(catalogue, true)), {},
+                          "");
+    row.set("wall_wetted_area", wall.owned_wetted_wall_area)
+        .set("wall_contact_measure", wall.owned_contact_measure)
+        .set("wall_young_energy", wall.young_wall_energy);
+    if (group.endpoint_functional_power.has_value()) {
+      for (const auto& power : group.endpoint_functional_power->walls) {
+        if (power.boundary_marker == wall.boundary_marker) {
+          row.set("wall_wetted_area_power", power.owned_wetted_wall_area_variation)
+              .set("wall_young_energy_power", power.young_wall_energy_variation);
+          break;
+        }
+      }
+    }
+    record.boundaries.push_back(svmp::FE::level_set::GroupBoundaryRow{
+        .marker = wall.boundary_marker,
+        .values = systems::rowFromValues<RecordValue>(catalogue, row, {}, "")});
+  }
+  return record;
+}
+
+/// The recorder's working values of @p record, read by catalogue position:
+/// an absent optional group is absent; an absent plain value is a quiet NaN,
+/// which the checks of every value the recorder publishes refuse.
+FreeSurfaceFunctionalGroupStates functionalGroupStatesOf(const FunctionalGroupRecord& record)
+{
+  using Channel = post::FreeSurfaceFunctionalChannel;
+  using BoundaryChannel = post::FreeSurfaceFunctionalBoundaryChannel;
+  const auto declaration = recorderDeclarationOf(record.declaration);
+  const auto real = [](const RecordValue& value) {
+    const auto* x = std::get_if<Real>(&value);
+    return x != nullptr ? *x : std::numeric_limits<Real>::quiet_NaN();
+  };
+  const auto count = [](const RecordValue& value) {
+    const auto* n = std::get_if<std::uint64_t>(&value);
+    return n != nullptr ? static_cast<std::size_t>(*n) : std::size_t{0u};
+  };
+  const auto revision = [](const RecordValue& value) {
+    const auto* n = std::get_if<std::uint64_t>(&value);
+    return n != nullptr ? *n : std::uint64_t{0u};
+  };
+  const auto present = [](const RecordValue& value) { return !std::holds_alternative<std::monostate>(value); };
+  const auto at = [](const std::vector<RecordValue>& row, std::size_t position) -> const RecordValue& {
+    static const RecordValue absent{};
+    return position < row.size() ? row[position] : absent;
+  };
+  const auto declared_angle = [&](int marker) -> std::optional<Real> {
+    for (const auto& young : declaration.parameters.young_wall_coefficients) {
+      if (young.boundary_marker == marker) {
+        return young.equilibrium_contact_angle_radians;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto& values = record.values;
+  const auto key = record.geometry_revision.snapshot_revision_key;
+  const auto side = declaration.parameters.active_side;
+  FreeSurfaceFunctionalGroupStates group;
+  group.interface_marker = declaration.interface_marker;
+  group.geometry_revision = record.geometry_revision;
+  group.geometry_pruning_occurred = record.geometry_pruning_occurred;
+  auto& state = group.state;
+  state.snapshot_revision_key = key;
+  state.active_side = side;
+  state.surface_tension = declaration.parameters.surface_tension;
+  state.volume_multiplier = declaration.parameters.volume_multiplier;
+  state.owned_liquid_volume = real(at(values, Channel::liquid_volume));
+  state.owned_liquid_gas_area = real(at(values, Channel::liquid_gas_area));
+  state.owned_wetted_wall_area = real(at(values, Channel::wetted_wall_area));
+  state.owned_contact_measure = real(at(values, Channel::contact_measure));
+  state.liquid_gas_surface_energy = real(at(values, Channel::liquid_gas_surface_energy));
+  state.young_wall_energy = real(at(values, Channel::young_wall_energy));
+  state.volume_constraint_potential = real(at(values, Channel::volume_constraint_potential));
+  state.total_potential = real(at(values, Channel::total_potential));
+  for (const auto& row : record.boundaries) {
+    state.walls.push_back(FreeSurfaceDiscreteWallFunctionalState{
+        .boundary_marker = row.marker,
+        .equilibrium_contact_angle_radians = declared_angle(row.marker),
+        .owned_wetted_wall_area = real(at(row.values, BoundaryChannel::wall_wetted_area)),
+        .owned_contact_measure = real(at(row.values, BoundaryChannel::wall_contact_measure)),
+        .young_wall_energy = real(at(row.values, BoundaryChannel::wall_young_energy))});
+  }
+  if (present(at(values, Channel::endpoint_liquid_volume_power))) {
+    FreeSurfaceDiscreteFunctionalVariationState power{
+        .snapshot_revision_key = key,
+        .active_side = side,
+        .surface_tension = state.surface_tension,
+        .volume_multiplier = state.volume_multiplier,
+        .owned_liquid_volume_variation = real(at(values, Channel::endpoint_liquid_volume_power)),
+        .owned_liquid_gas_area_variation = real(at(values, Channel::endpoint_liquid_gas_area_power)),
+        .owned_wetted_wall_area_variation = real(at(values, Channel::endpoint_wetted_wall_area_power)),
+        .liquid_gas_surface_energy_variation = real(at(values, Channel::endpoint_liquid_gas_surface_energy_power)),
+        .young_wall_energy_variation = real(at(values, Channel::endpoint_young_wall_energy_power)),
+        .volume_constraint_potential_variation = real(at(values, Channel::endpoint_volume_constraint_power)),
+        .total_potential_variation = real(at(values, Channel::endpoint_total_functional_power))};
+    for (const auto& row : record.boundaries) {
+      power.walls.push_back(FreeSurfaceDiscreteWallFunctionalVariationState{
+          .boundary_marker = row.marker,
+          .equilibrium_contact_angle_radians = declared_angle(row.marker),
+          .owned_wetted_wall_area_variation = real(at(row.values, BoundaryChannel::wall_wetted_area_power)),
+          .young_wall_energy_variation = real(at(row.values, BoundaryChannel::wall_young_energy_power))});
+    }
+    group.endpoint_functional_power = std::move(power);
+  }
+  const auto energy_parameters =
+      declaration.active_volume_energy_parameters.value_or(FreeSurfaceActiveVolumeEnergyParameters{});
+  if (present(at(values, Channel::active_volume_qpoints))) {
+    group.active_volume_energy = FreeSurfaceActiveVolumeEnergyState{
+        .snapshot_revision_key = key,
+        .active_side = side,
+        .density = energy_parameters.density,
+        .gravitational_acceleration = energy_parameters.gravitational_acceleration,
+        .gravitational_reference_point = energy_parameters.gravitational_reference_point,
+        .owned_quadrature_point_count = count(at(values, Channel::active_volume_qpoints)),
+        .owned_liquid_volume = real(at(values, Channel::active_volume_liquid_measure)),
+        .kinetic_energy = real(at(values, Channel::kinetic_energy)),
+        .gravitational_energy = real(at(values, Channel::gravitational_energy)),
+        .gravitational_potential_power = real(at(values, Channel::gravitational_potential_power)),
+        .total_energy = real(at(values, Channel::active_volume_total_energy))};
+  }
+  if (present(at(values, Channel::active_volume_dissipation_qpoints))) {
+    group.active_volume_dissipation = FreeSurfaceActiveVolumeDissipationState{
+        .snapshot_revision_key = key,
+        .active_side = side,
+        .dynamic_viscosity = declaration.active_volume_dissipation_parameters.has_value()
+                                 ? declaration.active_volume_dissipation_parameters->dynamic_viscosity
+                                 : Real{0.0},
+        .owned_quadrature_point_count = count(at(values, Channel::active_volume_dissipation_qpoints)),
+        .owned_liquid_volume = real(at(values, Channel::active_volume_dissipation_liquid_measure)),
+        .bulk_viscous_dissipation_rate = real(at(values, Channel::bulk_viscous_dissipation_rate))};
+  }
+  if (present(at(values, Channel::exterior_pressure_surface_qpoints))) {
+    group.external_pressure_power = FreeSurfaceExternalPressurePowerState{
+        .snapshot_revision_key = key,
+        .active_side = side,
+        .external_pressure = declaration.external_pressure_power_parameters.has_value()
+                                 ? declaration.external_pressure_power_parameters->external_pressure
+                                 : Real{0.0},
+        .owned_quadrature_point_count = count(at(values, Channel::exterior_pressure_surface_qpoints)),
+        .owned_liquid_gas_area = real(at(values, Channel::exterior_pressure_surface_area)),
+        .outward_liquid_volume_flux_rate = real(at(values, Channel::exterior_pressure_outward_liquid_flux_rate)),
+        .external_pressure_power = real(at(values, Channel::exterior_pressure_power))};
+  }
+  if (present(at(values, Channel::endpoint_difference_previous_velocity_revision))) {
+    group.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
+        .snapshot_revision_key = key,
+        .previous_velocity_revision = revision(at(values, Channel::endpoint_difference_previous_velocity_revision)),
+        .endpoint_velocity_revision = revision(at(values, Channel::endpoint_difference_endpoint_velocity_revision)),
+        .active_side = side,
+        .density = energy_parameters.density,
+        .owned_quadrature_point_count = count(at(values, Channel::endpoint_difference_qpoints)),
+        .owned_liquid_volume = real(at(values, Channel::endpoint_difference_liquid_measure)),
+        .kinetic_energy_before_on_endpoint_domain =
+            real(at(values, Channel::endpoint_difference_kinetic_before_on_endpoint_domain)),
+        .kinetic_energy_after = real(at(values, Channel::endpoint_difference_kinetic_after)),
+        .kinetic_energy_change_on_endpoint_domain =
+            real(at(values, Channel::endpoint_difference_kinetic_change_on_endpoint_domain)),
+        .step_integrated_inertia_work = real(at(values, Channel::endpoint_difference_step_integrated_inertia_work)),
+        .time_discretization_loss = real(at(values, Channel::endpoint_difference_time_discretization_loss)),
+        .identity_residual = real(at(values, Channel::endpoint_difference_kinetic_identity_residual))};
+  }
+  return group;
+}
+
+namespace {
+
+/// The recorder's working values of every declared group of the current geometry, without values (the layouts of
+/// currentAcceptedFunctionalLayouts).
+std::vector<FreeSurfaceFunctionalGroupStates>
+recorderLayouts(
     const FESystemHandle& sim)
 {
-  const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+  const auto group_declarations = functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+  const auto declarations = recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
   const auto local_declaration_count =
       static_cast<double>(declarations.size());
@@ -185,13 +429,13 @@ currentAcceptedFunctionalLayouts(
         "[svMultiPhysics::Application] Free-surface functional evaluation requires an authoritative cut-integration context on every rank.");
   }
 
-  std::vector<AcceptedFreeSurfaceDiscreteFunctionalState>
+  std::vector<FreeSurfaceFunctionalGroupStates>
       states;
   states.reserve(declarations.size());
-  for (const auto& declaration : declarations) {
+  for (std::size_t index = 0; index < declarations.size(); ++index) {
+    const auto& declaration = declarations[index];
     const auto declaration_content_key =
-        acceptedFunctionalDeclarationContentKey(
-            declaration);
+        functionalGroupContentKey(group_declarations[index]);
     const auto [minimum_declaration_content_key,
                 maximum_declaration_content_key] =
         collectiveMinMaxUint64(declaration_content_key, comm);
@@ -272,53 +516,12 @@ currentAcceptedFunctionalLayouts(
       throw std::runtime_error(
           "[svMultiPhysics::Application] Free-surface functional declaration ordering or scalar parameters differ across the FE communicator.");
     }
-    const bool local_marker_available =
-        context->hasLevelSetGeometrySnapshotForMarker(
-            declaration.interface_marker);
-    if (collectiveMinDouble(local_marker_available ? 1.0 : 0.0, comm) != 1.0) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Free-surface functional marker " +
-          std::to_string(declaration.interface_marker) +
-          " is missing an authoritative geometry snapshot on at least one rank.");
-    }
-    const auto snapshot_revision =
-        context->levelSetGeometrySnapshotRevisionForMarker(
-            declaration.interface_marker);
-    const auto found =
-        context->levelSetGeometrySnapshotForRevision(snapshot_revision);
-    const auto [minimum_revision, maximum_revision] =
-        collectiveMinMaxUint64(snapshot_revision, comm);
-    if (minimum_revision != maximum_revision) {
-      std::ostringstream diagnostic;
-      diagnostic
-          << "[svMultiPhysics::Application] Free-surface geometry revision differs across the FE communicator for marker "
-          << declaration.interface_marker
-          << ": local=" << snapshot_revision
-          << " minimum=" << minimum_revision
-          << " maximum=" << maximum_revision;
-      if (found != nullptr) {
-        const auto& revision = found->revision();
-        diagnostic
-            << " source_layout=" << revision.source_layout_revision
-            << " source_value=" << revision.source_value_revision
-            << " mesh_geometry=" << revision.mesh_geometry_revision
-            << " mesh_topology=" << revision.mesh_topology_revision
-            << " ownership=" << revision.ownership_revision
-            << " numbering=" << revision.numbering_revision
-            << " quadrature_policy=" << revision.quadrature_policy_key;
-      }
-      diagnostic << ".";
-      throw std::runtime_error(diagnostic.str());
-    }
-    const bool local_snapshot_available = found != nullptr;
-    if (collectiveMinDouble(local_snapshot_available ? 1.0 : 0.0, comm) != 1.0) {
-      throw std::runtime_error(
-          "[svMultiPhysics::Application] Free-surface geometry snapshot storage is incomplete across the FE communicator for marker " +
-          std::to_string(declaration.interface_marker) + ".");
-    }
+    // The agreed snapshot of the interface (presence, revision, storage); the
+    // currency of every snapshot is this rank's own assertion (OD-P1R-1 (b)).
+    const auto& snapshot = agreedInterfaceSnapshot(
+        *context, sim.fe_system->meshAccess(), declaration.interface_marker, comm, kFunctionalGroupSnapshotTexts);
     context->assertAllLevelSetGeometrySnapshotsCurrent(
         sim.fe_system->meshAccess());
-    const auto& snapshot = *found;
     const bool geometry_pruning_occurred =
         collectiveMaxDouble(
             snapshot.ledger().pruned_rule_count != 0u ? 1.0 : 0.0,
@@ -362,16 +565,38 @@ currentAcceptedFunctionalLayouts(
 
     // The values are the declared functionals (applyDeclaredFunctionalForms).
     states.push_back(
-        AcceptedFreeSurfaceDiscreteFunctionalState{
+        FreeSurfaceFunctionalGroupStates{
             .interface_marker = declaration.interface_marker,
             .geometry_revision = snapshot.revision(),
             .geometry_pruning_occurred =
                 geometry_pruning_occurred,
             .state = std::move(global_state),
-            .contact_stage = std::nullopt,
         });
   }
   return states;
+}
+
+/// The records of @p groups, one per declaration in declaration order.
+std::vector<FunctionalGroupRecord> functionalGroupRecordsOf(std::span<const FreeSurfaceFunctionalGroupStates> groups,
+                                                            const FESystemHandle& sim)
+{
+  const auto declarations = functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+  std::vector<FunctionalGroupRecord> records;
+  records.reserve(groups.size());
+  for (std::size_t index = 0; index < groups.size(); ++index) {
+    records.push_back(functionalGroupRecordOf(groups[index], declarations[index]));
+  }
+  return records;
+}
+
+} // namespace
+
+std::vector<FunctionalGroupRecord>
+currentAcceptedFunctionalLayouts(
+    const FESystemHandle& sim)
+{
+  const auto layouts = recorderLayouts(sim);
+  return functionalGroupRecordsOf(layouts, sim);
 }
 
 namespace {
@@ -380,11 +605,11 @@ void attachAcceptedFreeSurfaceEndpointFunctionalPowers(
     const FESystemHandle& sim,
     std::span<const svmp::FE::Real> accepted_solution,
     std::span<
-        AcceptedFreeSurfaceDiscreteFunctionalState>
+        FreeSurfaceFunctionalGroupStates>
         accepted_states)
 {
   const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
   const auto declared_count = std::count_if(
       declarations.begin(), declarations.end(), [](const auto& declaration) {
@@ -469,11 +694,11 @@ void attachAcceptedActiveVolumeEnergies(
     const FESystemHandle& sim,
     std::span<const svmp::FE::Real> accepted_solution,
     std::span<
-        AcceptedFreeSurfaceDiscreteFunctionalState>
+        FreeSurfaceFunctionalGroupStates>
         accepted_states)
 {
   const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
   const auto local_state_coverage =
       accepted_states.size() == declarations.size() ? 1.0 : 0.0;
@@ -624,11 +849,11 @@ void attachAcceptedFreeSurfaceActiveVolumeDissipation(
     const FESystemHandle& sim,
     std::span<const svmp::FE::Real> accepted_solution,
     std::span<
-        AcceptedFreeSurfaceDiscreteFunctionalState>
+        FreeSurfaceFunctionalGroupStates>
         accepted_states)
 {
   const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
   const auto declared_count = std::count_if(
       declarations.begin(), declarations.end(), [](const auto& declaration) {
@@ -722,11 +947,11 @@ void attachAcceptedFreeSurfaceExternalPressurePowers(
     const FESystemHandle& sim,
     std::span<const svmp::FE::Real> accepted_solution,
     std::span<
-        AcceptedFreeSurfaceDiscreteFunctionalState>
+        FreeSurfaceFunctionalGroupStates>
         accepted_states)
 {
   const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
   const auto declared_count = std::count_if(
       declarations.begin(), declarations.end(), [](const auto& declaration) {
@@ -823,11 +1048,11 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
     std::span<const svmp::FE::Real> previous_solution,
     std::span<const svmp::FE::Real> accepted_solution,
     std::span<
-        AcceptedFreeSurfaceDiscreteFunctionalState>
+        FreeSurfaceFunctionalGroupStates>
         accepted_states)
 {
   const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
   const auto local_previous_present =
       previous_solution.empty() ? 0.0 : 1.0;
@@ -1070,7 +1295,7 @@ template <class Walls>
 /// Writes the value of one declared quantity into its record field(s);
 /// false when the record has no such field.
 bool replaceDeclaredChannel(
-    AcceptedFreeSurfaceDiscreteFunctionalState& accepted,
+    FreeSurfaceFunctionalGroupStates& accepted,
     std::string_view quantity,
     svmp::FE::Real value,
     ReplacedChannels& replaced)
@@ -1203,7 +1428,7 @@ bool replaceDeclaredChannel(
 /// The totals of a record whose channels were replaced: sums of channels, in
 /// the order the pointwise evaluators form them.
 void recomputeTotals(
-    AcceptedFreeSurfaceDiscreteFunctionalState& accepted,
+    FreeSurfaceFunctionalGroupStates& accepted,
     const ReplacedChannels& replaced)
 {
   auto& state = accepted.state;
@@ -1282,7 +1507,7 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
     const FESystemHandle& sim,
     std::span<const svmp::FE::Real> solution,
     std::span<const svmp::FE::Real> previous_solution,
-    std::span<AcceptedFreeSurfaceDiscreteFunctionalState> states,
+    std::span<FreeSurfaceFunctionalGroupStates> states,
     svmp::FE::Real time,
     svmp::FE::Real dt)
 {
@@ -1294,7 +1519,7 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
   const auto& system = *sim.fe_system;
   const auto comm = systems::activeCollectiveCommunicator(system);
   const auto record_declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const auto* context = system.cutIntegrationContext();
   for (auto& accepted : states) {
     const std::string prefix = "free_surface." + std::to_string(accepted.interface_marker) + ".";
@@ -1476,16 +1701,16 @@ std::vector<DeclaredFunctionalMasses> applyDeclaredFunctionalForms(
 
 } // namespace
 
-std::vector<AcceptedFreeSurfaceDiscreteFunctionalState>
+std::vector<FunctionalGroupRecord>
 evaluateDeclaredAcceptedFunctionals(
     const FESystemHandle& sim,
     std::span<const svmp::FE::Real> solution,
     svmp::FE::Real time,
     svmp::FE::Real dt)
 {
-  auto states = currentAcceptedFunctionalLayouts(sim);
+  auto states = recorderLayouts(sim);
   if (states.empty()) {
-    return states;
+    return {};
   }
   if (!solution.empty()) {
     attachAcceptedFreeSurfaceEndpointFunctionalPowers(sim, solution, states);
@@ -1494,13 +1719,13 @@ evaluateDeclaredAcceptedFunctionals(
     attachAcceptedFreeSurfaceExternalPressurePowers(sim, solution, states);
   }
   (void)applyDeclaredFunctionalForms(sim, solution, {}, states, time, dt);
-  return states;
+  return functionalGroupRecordsOf(states, sim);
 }
 
 std::vector<LevelSetAuthoritativeFunctionalValue>
 levelSetMaintenanceFunctionalValues(
     const FESystemHandle& sim,
-    std::span<const AcceptedFreeSurfaceDiscreteFunctionalState> states,
+    std::span<const FunctionalGroupRecord> states,
     std::span<const svmp::FE::Real> solution,
     svmp::FE::Real time,
     svmp::FE::Real dt)
@@ -1530,10 +1755,14 @@ levelSetMaintenanceFunctionalValues(
         "[svMultiPhysics::Application] Level-set maintenance work provenance requires an authoritative cut-integration context.");
   }
   std::vector<
-      AcceptedFreeSurfaceDiscreteFunctionalState>
-      enriched_states(states.begin(), states.end());
+      FreeSurfaceFunctionalGroupStates>
+      enriched_states;
+  enriched_states.reserve(states.size());
+  for (const auto& record : states) {
+    enriched_states.push_back(functionalGroupStatesOf(record));
+  }
   const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const bool solution_channel_declared = std::any_of(
       declarations.begin(),
       declarations.end(),
@@ -1684,86 +1913,44 @@ levelSetMaintenanceFunctionalValues(
   return values;
 }
 
-AcceptedFunctionalCoverage
-requireCommunicatorConsistentAcceptedFunctionalCoverage(
-    std::span<
-        const FreeSurfaceDiscreteFunctionalDeclaration>
-        declarations,
-    const svmp::MeshComm& comm)
-{
-  std::vector<std::array<svmp::FE::Real, 3>> method_metadata;
-  method_metadata.reserve(declarations.size());
-  for (const auto& declaration : declarations) {
-    method_metadata.push_back({
-        static_cast<double>(declaration.interface_marker),
-        static_cast<double>(declaration.capillary_balance_method),
-        static_cast<double>(
-            declaration.capillary_balance_qualification)});
-  }
-  std::vector<systems::DeclarationWords> words;
-  words.reserve(declarations.size());
-  for (std::size_t index = 0u; index < declarations.size(); ++index) {
-    words.push_back(systems::DeclarationWords{
-        .content_key =
-            acceptedFunctionalDeclarationContentKey(declarations[index]),
-        .coefficients = method_metadata[index],
-    });
-  }
-  const auto local_dynamic_contact_count = static_cast<std::size_t>(
-      std::count_if(
-          declarations.begin(),
-          declarations.end(),
-          [](const auto& declaration) {
-            return !declaration.parameters.dynamic_contact_coefficients
-                        .empty();
-          }));
-  systems::requireCollectiveDeclarationCoverage(
-      words,
-      local_dynamic_contact_count,
-      comm,
-      systems::DeclarationCoverageTexts{
-          .count =
-              "[svMultiPhysics::Application] Free-surface functional declaration coverage differs across the FE communicator.",
-          .content =
-              "[svMultiPhysics::Application] Free-surface functional declaration content differs across the FE communicator.",
-          .coefficients =
-              "[svMultiPhysics::Application] Free-surface capillary-balance method declarations differ across the FE communicator.",
-          .selected_count =
-              "[svMultiPhysics::Application] Dynamic contact-stage declaration coverage differs across the FE communicator.",
-      });
-  return AcceptedFunctionalCoverage{
-      .has_functional = !declarations.empty(),
-      .has_dynamic_contact = local_dynamic_contact_count > 0u,
-  };
-}
-
 std::string kineticWorkBindingFailure(
     std::uint64_t accepted_step,
     svmp::FE::Real dt,
-    std::span<const AcceptedFreeSurfaceDiscreteFunctionalState>
+    std::span<const FunctionalGroupRecord>
         accepted_states,
-    std::span<const FreeSurfaceDiscreteFunctionalHistoryRecord>
+    std::span<const FunctionalGroupRecord>
         existing_history,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const FunctionalGroupDeclaration>
         declarations)
 {
+  using Channel = post::FreeSurfaceFunctionalChannel;
+  // The endpoint-difference work's previous and endpoint revisions of a record,
+  // when it carries the work group.
+  const auto revision = [](const FunctionalGroupRecord& record, std::size_t position) -> const std::uint64_t* {
+    return position < record.values.size() ? std::get_if<std::uint64_t>(&record.values[position]) : nullptr;
+  };
+  const auto previous_revision = [&](const FunctionalGroupRecord& record) {
+    return revision(record, Channel::endpoint_difference_previous_velocity_revision);
+  };
+  const auto endpoint_revision = [&](const FunctionalGroupRecord& record) {
+    return revision(record, Channel::endpoint_difference_endpoint_velocity_revision);
+  };
   const bool has_backward_euler_work = std::any_of(
       accepted_states.begin(),
       accepted_states.end(),
-      [](const auto& state) {
-        return state.backward_euler_kinetic_work.has_value();
+      [&](const auto& state) {
+        return previous_revision(state) != nullptr;
       });
   std::string local_binding_failure;
   if (has_backward_euler_work) {
     if (dt == svmp::FE::Real{0.0}) {
       for (const auto& state : accepted_states) {
-        if (!state.backward_euler_kinetic_work.has_value()) {
+        const auto* previous = previous_revision(state);
+        if (previous == nullptr) {
           continue;
         }
-        const auto& work =
-            *state.backward_euler_kinetic_work;
-        if (work.previous_velocity_revision !=
-            work.endpoint_velocity_revision) {
+        const auto* endpoint = endpoint_revision(state);
+        if (endpoint == nullptr || *previous != *endpoint) {
           local_binding_failure =
               "zero_duration_baseline_with_distinct_velocity_endpoints";
         }
@@ -1771,40 +1958,36 @@ std::string kineticWorkBindingFailure(
     } else if (existing_history.empty()) {
       local_binding_failure = "no_previously_accepted_endpoint";
     } else if (accepted_step >
-               existing_history.back().accepted_step) {
+               existing_history.back().stamp.step) {
       if (existing_history.size() < declarations.size()) {
         local_binding_failure = "incomplete_accepted_functional_history";
       } else {
         const auto previous_group_begin =
             existing_history.size() - declarations.size();
         const auto previous_group_step =
-            existing_history[previous_group_begin].accepted_step;
+            existing_history[previous_group_begin].stamp.step;
         const auto previous_group_time =
-            existing_history[previous_group_begin].accepted_time;
+            existing_history[previous_group_begin].stamp.time;
         for (std::size_t index = 0u;
              index < accepted_states.size();
              ++index) {
-          const auto& current =
-              accepted_states[index].backward_euler_kinetic_work;
-          if (!current.has_value()) {
+          const auto* current = previous_revision(accepted_states[index]);
+          if (current == nullptr) {
             continue;
           }
           const auto& previous =
               existing_history[previous_group_begin + index];
-          if (previous.accepted_step != previous_group_step ||
-              previous.accepted_time != previous_group_time ||
-              acceptedFunctionalDeclarationContentKey(
-                  previous.declaration) !=
-                  acceptedFunctionalDeclarationContentKey(
-                      declarations[index])) {
+          const auto* recorded_endpoint = endpoint_revision(previous);
+          if (previous.stamp.step != previous_group_step ||
+              previous.stamp.time != previous_group_time ||
+              functionalGroupContentKey(previous.declaration) !=
+                  functionalGroupContentKey(declarations[index])) {
             local_binding_failure =
                 "latest_accepted_group_not_declaration_aligned";
-          } else if (!previous.backward_euler_kinetic_work.has_value()) {
+          } else if (previous_revision(previous) == nullptr) {
             local_binding_failure =
                 "previous_endpoint_without_kinetic_work";
-          } else if (current->previous_velocity_revision !=
-                     previous.backward_euler_kinetic_work
-                         ->endpoint_velocity_revision) {
+          } else if (recorded_endpoint == nullptr || *current != *recorded_endpoint) {
             local_binding_failure =
                 "previous_velocity_differs_from_recorded_endpoint";
           }
@@ -1830,8 +2013,7 @@ svmp::FE::LogRecord kineticWorkBindingRecord(
   return record;
 }
 
-std::vector<
-    AcceptedFreeSurfaceDiscreteFunctionalState>
+std::vector<FunctionalGroupRecord>
 recordAcceptedFunctionals(
     const FESystemHandle& sim,
     std::uint64_t accepted_step,
@@ -1839,7 +2021,7 @@ recordAcceptedFunctionals(
     svmp::FE::Real dt,
     std::uint64_t pre_maintenance_endpoint_state_revision,
     std::uint64_t state_revision,
-    std::span<const FreeSurfaceAcceptedContactStageState>
+    std::span<const AcceptedInterfaceStage>
         contact_stages,
     std::span<const svmp::FE::Real> accepted_solution,
     std::span<const svmp::FE::Real>
@@ -1851,13 +2033,13 @@ recordAcceptedFunctionals(
   if (backward_euler_kinetic_work_bound != nullptr) {
     *backward_euler_kinetic_work_bound = true;
   }
+  const auto group_declarations =
+      functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
   const auto declarations =
-      functionalRecords(*sim.fe_system).functionalDeclarations();
+      recorderDeclarations(*sim.fe_system);
   const auto comm = activeMeshCommunicator(*sim.fe_system);
-  const auto coverage =
-      requireCommunicatorConsistentAcceptedFunctionalCoverage(
-          declarations, comm);
-  if (!coverage.has_functional) {
+  const auto coverage = requireFunctionalGroupCoverage(group_declarations, comm, functionalGroupCoverageTexts);
+  if (!coverage.has_group) {
     if (!contact_stages.empty()) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Contact-stage states were supplied without free-surface functional declarations.");
@@ -1890,7 +2072,7 @@ recordAcceptedFunctionals(
   }
   std::map<
       int,
-      const FreeSurfaceAcceptedContactStageState*>
+      const AcceptedInterfaceStage*>
       contact_stage_by_marker;
   bool local_contact_stages_valid = true;
   for (const auto& stage : contact_stages) {
@@ -1911,7 +2093,7 @@ recordAcceptedFunctionals(
     throw std::runtime_error(
         "[svMultiPhysics::Application] Accepted contact-stage states must have communicator-consistent unique nonnegative interface markers and must bind to the pre-maintenance endpoint revision.");
   }
-  auto accepted_states = currentAcceptedFunctionalLayouts(sim);
+  auto accepted_states = recorderLayouts(sim);
   if (accepted_states.size() != declarations.size()) {
     throw std::runtime_error(
         "[svMultiPhysics::Application] Accepted free-surface functional evaluation returned incomplete declaration coverage.");
@@ -1925,7 +2107,7 @@ recordAcceptedFunctionals(
   attachAcceptedFreeSurfaceExternalPressurePowers(
       sim, accepted_solution, accepted_states);
   const auto existing_history =
-      functionalRecords(*sim.fe_system).acceptedFunctionalHistory();
+      functionalGroupHistory(std::as_const(*sim.fe_system)).history();
   attachAcceptedFreeSurfaceBackwardEulerKineticWork(
       sim,
       backward_euler_previous_solution,
@@ -1941,8 +2123,10 @@ recordAcceptedFunctionals(
   // whose new constraints re-project the previous state), the binding is
   // reported unavailable and the run continues; the caller then treats the
   // complete energy history as non-contiguous.
+  // The records of the evaluated groups, each value entered by its channel name.
+  auto accepted_records = functionalGroupRecordsOf(accepted_states, sim);
   const auto local_binding_failure = kineticWorkBindingFailure(
-      accepted_step, dt, accepted_states, existing_history, declarations);
+      accepted_step, dt, accepted_records, existing_history, group_declarations);
   const bool binding_available =
       collectiveMinDouble(local_binding_failure.empty() ? 1.0 : 0.0, comm) ==
       1.0;
@@ -1964,20 +2148,20 @@ recordAcceptedFunctionals(
   }
   for (std::size_t index = 0; index < declarations.size(); ++index) {
     const auto& declaration = declarations[index];
-    auto& accepted_state = accepted_states[index];
-    if (accepted_state.interface_marker != declaration.interface_marker) {
+    auto& accepted_record = accepted_records[index];
+    if (accepted_states[index].interface_marker != declaration.interface_marker) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted free-surface functional evaluation changed declaration order.");
     }
     const auto accepted_snapshot =
         accepted_cut_context->levelSetGeometrySnapshotForRevision(
-            accepted_state.geometry_revision.snapshot_revision_key);
+            accepted_record.geometry_revision.snapshot_revision_key);
     if (collectiveMinDouble(
             accepted_snapshot != nullptr ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted free-surface functional history cannot resolve its authoritative geometry snapshot.");
     }
-    accepted_state.cut_topology_revision =
+    accepted_record.cut_topology_revision =
         snapshotOwnedRuleTopologyRevision(
             *accepted_snapshot, comm);
     const auto contact_stage =
@@ -1991,7 +2175,7 @@ recordAcceptedFunctionals(
           std::to_string(declaration.interface_marker) + ".");
     }
     if (contact_stage != contact_stage_by_marker.end()) {
-      accepted_state.contact_stage = *contact_stage->second;
+      accepted_record.stages = {*contact_stage->second};
     }
   }
 
@@ -2020,18 +2204,18 @@ recordAcceptedFunctionals(
         const auto& record =
             existing_history[previous_group_begin + index];
         local_latest_group_valid =
-            record.accepted_step == latest.accepted_step &&
-            record.accepted_time == latest.accepted_time &&
-            record.dt == latest.dt &&
-            record.pre_maintenance_endpoint_state_revision ==
-                latest.pre_maintenance_endpoint_state_revision &&
+            record.stamp.step == latest.stamp.step &&
+            record.stamp.time == latest.stamp.time &&
+            record.stamp.dt == latest.stamp.dt &&
+            record.pre_maintenance_state_revision ==
+                latest.pre_maintenance_state_revision &&
             record.state_revision == latest.state_revision &&
             record.extension_map_revision ==
                 latest.extension_map_revision &&
-            acceptedFunctionalDeclarationContentKey(
+            functionalGroupContentKey(
                 record.declaration) ==
-                acceptedFunctionalDeclarationContentKey(
-                    declarations[index]) &&
+                functionalGroupContentKey(
+                    group_declarations[index]) &&
             local_latest_group_valid;
       }
     }
@@ -2045,45 +2229,46 @@ recordAcceptedFunctionals(
     constexpr std::string_view latest_provenance_text =
         "[svMultiPhysics::Application] Latest accepted free-surface history provenance differs across the FE communicator.";
     const std::array<std::uint64_t, 4> latest_words{
-        latest.accepted_step,
-        latest.pre_maintenance_endpoint_state_revision,
+        latest.stamp.step,
+        latest.pre_maintenance_state_revision,
         latest.state_revision,
         latest.extension_map_revision.value_or(0u)};
     systems::requireWordConsensus(latest_words, comm, latest_provenance_text);
     const std::array<svmp::FE::Real, 3> latest_values{
-        latest.accepted_time,
-        latest.dt,
+        latest.stamp.time,
+        latest.stamp.dt,
         latest.extension_map_revision.has_value() ? 1.0 : 0.0};
     systems::requireCoefficientWordConsensus(
         latest_values, comm, latest_provenance_text);
-    for (std::size_t index = 0u; index < accepted_states.size(); ++index) {
-      auto& accepted = accepted_states[index];
-      if (!accepted.contact_stage.has_value()) {
+    for (std::size_t index = 0u; index < accepted_records.size(); ++index) {
+      auto& accepted = accepted_records[index];
+      if (accepted.stages.empty()) {
         continue;
       }
       const auto& previous =
           existing_history[previous_group_begin + index];
-      if (accepted_step == latest.accepted_step) {
-        accepted.contact_line_kinematics =
-            previous.contact_line_kinematics;
-      } else if (accepted_step > latest.accepted_step) {
-        accepted.contact_line_kinematics =
-            deriveAcceptedContactLineKinematics(
+      if (accepted_step == latest.stamp.step) {
+        accepted.centroid_secants =
+            previous.centroid_secants;
+      } else if (accepted_step > latest.stamp.step) {
+        accepted.centroid_secants =
+            functionalGroupCentroidSecants(
                 previous,
                 accepted_step,
-                *accepted.contact_stage);
+                accepted.stages.back(),
+                group_declarations[index],
+                freeSurfaceFunctionalGroupTexts().secant_channels);
       }
     }
   }
 
-  functionalRecords(*sim.fe_system).recordAcceptedFunctionals(
-      accepted_step,
-      accepted_time,
-      dt,
-      pre_maintenance_endpoint_state_revision,
-      state_revision,
-      accepted_states,
-      accepted_extension_map_revision);
+  functionalGroupHistory(*sim.fe_system).record(
+      FunctionalGroupEndpoint{
+          .stamp = {.step = accepted_step, .time = accepted_time, .dt = dt},
+          .pre_maintenance_state_revision = pre_maintenance_endpoint_state_revision,
+          .state_revision = state_revision,
+          .extension_map_revision = accepted_extension_map_revision},
+      accepted_records);
   // The absolute mass sum |w f| of each declared functional, the scale of the
   // E3 tolerance gate (D49).
   // Map entry R2.12: the quantities of "free_surface.<m>.<quantity>" on the
@@ -2113,9 +2298,9 @@ recordAcceptedFunctionals(
       add(name, mass);
     }
     // Then the wall functionals the contact stage evaluated on its stage state.
-    for (const auto& accepted : accepted_states) {
-      if (accepted.interface_marker == record.interface_marker && accepted.contact_stage.has_value()) {
-        for (const auto& [name, mass] : accepted.contact_stage->declared_functional_masses) {
+    for (const auto& accepted : accepted_records) {
+      if (accepted.declaration.interface.interface_marker == record.interface_marker && !accepted.stages.empty()) {
+        for (const auto& [name, mass] : accepted.stages.back().declared_functional_masses) {
           add(name, mass);
         }
       }
@@ -2129,7 +2314,7 @@ recordAcceptedFunctionals(
     }
     svmp::FE::logRecord(log_line);
   }
-  return accepted_states;
+  return accepted_records;
 }
 
 void recordInitialAcceptedFunctionalBaseline(
@@ -2150,7 +2335,7 @@ void recordInitialAcceptedFunctionalBaseline(
   const auto initial_contact_stages =
       evaluateAcceptedFreeSurfaceContactStages(
           *sim.fe_system,
-          functionalRecords(*sim.fe_system).functionalDeclarations(),
+          functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
           svmp::FE::timestepping::endpointTimeLevel(initial_time),
           svmp::FE::Real{0.0},
           initial_state_revision,

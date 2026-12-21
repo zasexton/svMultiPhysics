@@ -20,7 +20,7 @@
  */
 
 #include "FE/Core/Types.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Systems/SystemCollectives.h"
 #include "FE/TimeStepping/StepParticipants.h"
 
@@ -40,13 +40,13 @@ namespace svmp::Physics::formulations::navier_stokes::free_surface {
 /// of @p declarations.
 [[nodiscard]] std::uint64_t dynamicContactWallBoundaryFingerprint(
     const FE::assembly::IMeshAccess& mesh,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const FE::level_set::FunctionalGroupDeclaration>
         declarations);
 
 /// The level-set and velocity fields of the declarations with a dynamic
 /// contact law: the fields whose operator-stage slices are captured.
 [[nodiscard]] std::vector<FE::FieldId> dynamicContactStageFields(
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const FE::level_set::FunctionalGroupDeclaration>
         declarations);
 
 /// The texts of the capture, overlay and consensus of the dynamic-contact

@@ -13,7 +13,7 @@
  * @brief Evaluation and recording of the declared discrete functionals of
  *        an FE system on its authoritative level-set geometry snapshot.
  *
- * The declared functionals (FunctionalRecords) are evaluated on
+ * The declared functional groups (FE level_set AcceptedInterfaceRecords) are evaluated on
  * the snapshot of the system's cut-integration context at an accepted
  * endpoint: the stored functionals, endpoint powers, active-volume energies
  * and dissipation, exterior-pressure powers and backward-Euler kinetic
@@ -33,8 +33,8 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/LevelSetMaintenanceWorkLedger.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/FESystemHandle.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
-#include "Mesh/Core/MeshComm.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
 #include <cstdint>
 #include <optional>
@@ -45,27 +45,52 @@
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
-/// A content key of one functional declaration (stable across ranks).
-std::uint64_t acceptedFunctionalDeclarationContentKey(
-    const FreeSurfaceDiscreteFunctionalDeclaration&
-        declaration) noexcept;
+/**
+ * The values of one declared group in the recorder's own form
+ * (SnapshotFunctionals' states), as it evaluates them: the interface, its
+ * geometry provenance, the eight values with one state per wall, and each
+ * optional channel group.  functionalGroupRecordOf writes the record.
+ */
+struct FreeSurfaceFunctionalGroupStates {
+  int interface_marker{-1};
+  FE::interfaces::LevelSetGeometryRevision geometry_revision{};
+  bool geometry_pruning_occurred{false};
+  FreeSurfaceDiscreteFunctionalState state{};
+  std::optional<FreeSurfaceDiscreteFunctionalVariationState> endpoint_functional_power{};
+  std::optional<FreeSurfaceActiveVolumeEnergyState> active_volume_energy{};
+  std::optional<FreeSurfaceActiveVolumeDissipationState> active_volume_dissipation{};
+  std::optional<FreeSurfaceExternalPressurePowerState> external_pressure_power{};
+  std::optional<FreeSurfaceBackwardEulerKineticWorkState> backward_euler_kinetic_work{};
+};
+
+/// The record of @p group under @p declaration: each value entered under its
+/// channel name in a table that starts from the catalogue's all-absent row,
+/// converted once (FE::systems::rowFromValues); one boundary row per wall.
+[[nodiscard]] FE::level_set::FunctionalGroupRecord functionalGroupRecordOf(
+    const FreeSurfaceFunctionalGroupStates& group,
+    const FE::level_set::FunctionalGroupDeclaration& declaration);
+
+/// The recorder's values of @p record, read by catalogue position: an absent
+/// optional group is absent; an absent plain value is a quiet NaN.
+[[nodiscard]] FreeSurfaceFunctionalGroupStates functionalGroupStatesOf(
+    const FE::level_set::FunctionalGroupRecord& record);
 
 /**
- * @brief The accepted-functional states of the current geometry without
- *        their values (collective).
+ * @brief The accepted records of the declared functional groups of the
+ *        current geometry without their values (collective).
  *
- * One state per declaration, in declaration order: the interface, the
- * geometry revision of its snapshot, the parameters and the walls, with
+ * One record per declaration, in declaration order: the geometry revision of
+ * the interface's snapshot and one boundary row per wall, with
  * communicator-consistent declarations and snapshots.  Every value is zero;
  * the values are the declared functionals (evaluateDeclaredAcceptedFunctionals,
  * recordAcceptedFunctionals, levelSetMaintenanceFunctionalValues).
  */
-std::vector<AcceptedFreeSurfaceDiscreteFunctionalState>
+std::vector<FE::level_set::FunctionalGroupRecord>
 currentAcceptedFunctionalLayouts(const FE::systems::FESystemHandle& sim);
 
 /**
- * @brief The accepted-functional states of the current geometry with the
- *        values of the declared functionals on @p solution (collective).
+ * @brief The accepted records of the current geometry with the values of the
+ *        declared functionals on @p solution (collective).
  *
  * The layouts, the solution channels the declarations name (endpoint power,
  * active-volume energy, dissipation, exterior-pressure power; only with a
@@ -73,62 +98,50 @@ currentAcceptedFunctionalLayouts(const FE::systems::FESystemHandle& sim);
  * formulation declares, with the exact reduction.  Throws when a recorded
  * quantity has no declared functional.
  */
-std::vector<AcceptedFreeSurfaceDiscreteFunctionalState>
+std::vector<FE::level_set::FunctionalGroupRecord>
 evaluateDeclaredAcceptedFunctionals(
     const FE::systems::FESystemHandle& sim,
     std::span<const FE::Real> solution,
     FE::Real time = 0.0,
     FE::Real dt = 0.0);
 
-/// The functional values that the level-set maintenance ledger reads.
+/// The functional values that the level-set maintenance ledger reads, from
+/// @p records (one per declaration, in declaration order) evaluated on
+/// @p solution.
 std::vector<LevelSetAuthoritativeFunctionalValue>
 levelSetMaintenanceFunctionalValues(
     const FE::systems::FESystemHandle& sim,
-    std::span<const AcceptedFreeSurfaceDiscreteFunctionalState>
-        states,
+    std::span<const FE::level_set::FunctionalGroupRecord> records,
     std::span<const FE::Real> solution,
     FE::Real time = 0.0,
     FE::Real dt = 0.0);
 
-/// Which accepted functionals the declarations require on every rank.
-struct AcceptedFunctionalCoverage {
-    bool has_functional{false};
-    bool has_dynamic_contact{false};
-};
-
-/// The coverage of @p declarations, required equal on every rank.
-AcceptedFunctionalCoverage
-requireCommunicatorConsistentAcceptedFunctionalCoverage(
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
-        declarations,
-    const svmp::MeshComm& comm);
-
 /**
  * @brief Map entry R2.113, without collectives: the reason this rank cannot
  *        bind the kinetic work of the accepted group to the latest accepted
- *        group, or empty when it binds or no state carries kinetic work.
+ *        group, or empty when it binds or no record carries kinetic work.
  *
- * The rule, for each state with kinetic work: with a zero step length its
+ * The rule, for each record with kinetic work: with a zero step length its
  * previous and endpoint revisions are equal.  Otherwise a step after the
  * latest accepted one needs a history of at least one record per
  * declaration, whose last records share one step and time and hold the
- * declarations in order (content keys), and the state's record among them
- * carries kinetic work whose endpoint revision is the state's previous
+ * declarations in order (content keys), and the record's row among them
+ * carries kinetic work whose endpoint revision is the record's previous
  * revision.  A step that is not after the latest accepted one has no reason;
- * when several states fail, the last one names it.  Reads the accepted step
- * and dt; each state's kinetic work (previous and endpoint revisions); the
- * latest records' step, time, declaration and kinetic work (endpoint
+ * when several records fail, the last one names it.  Reads the accepted step
+ * and dt; each record's kinetic work (previous and endpoint revisions); the
+ * latest rows' step, time, declaration and kinetic work (endpoint
  * revision); each declaration's content key.  Requires
- * accepted_states.size() == declarations.size().
+ * accepted_records.size() == declarations.size().
  */
 [[nodiscard]] std::string kineticWorkBindingFailure(
     std::uint64_t accepted_step,
     FE::Real dt,
-    std::span<const AcceptedFreeSurfaceDiscreteFunctionalState>
-        accepted_states,
-    std::span<const FreeSurfaceDiscreteFunctionalHistoryRecord>
+    std::span<const FE::level_set::FunctionalGroupRecord>
+        accepted_records,
+    std::span<const FE::level_set::FunctionalGroupRecord>
         existing_history,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const FE::level_set::FunctionalGroupDeclaration>
         declarations);
 
 /**
@@ -142,11 +155,11 @@ requireCommunicatorConsistentAcceptedFunctionalCoverage(
 
 /**
  * @brief Evaluate the declared functionals at an accepted endpoint and
- *        record the group in the functional records.
+ *        record the group (FE::level_set::FunctionalGroupHistory::record).
  *
- * @return the recorded states, in declaration order
+ * @return the recorded records, in declaration order
  */
-std::vector<AcceptedFreeSurfaceDiscreteFunctionalState>
+std::vector<FE::level_set::FunctionalGroupRecord>
 recordAcceptedFunctionals(
     const FE::systems::FESystemHandle& sim,
     std::uint64_t accepted_step,
@@ -154,7 +167,7 @@ recordAcceptedFunctionals(
     FE::Real dt,
     std::uint64_t pre_maintenance_endpoint_state_revision,
     std::uint64_t state_revision,
-    std::span<const FreeSurfaceAcceptedContactStageState>
+    std::span<const FE::level_set::AcceptedInterfaceStage>
         contact_stages = {},
     std::span<const FE::Real> accepted_solution = {},
     std::span<const FE::Real> backward_euler_previous_solution = {},

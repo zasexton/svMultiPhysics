@@ -71,7 +71,7 @@
 #include <variant>
 #include <vector>
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 
 using svmp::FE::systems::meshNormalConstraintStageMeasurements;
 
@@ -1542,7 +1542,7 @@ void expectInvalidPreinstalledContactGeometryRejectedBeforeMutation(
     const auto field_count = system.fieldMap().numFields();
     const auto formulation_count = system.formulationRecords().size();
     const auto functional_count =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size();
     const auto policy_count =
         system.meshTangentialBoundaryPolicies().size();
     ASSERT_FALSE(
@@ -1567,7 +1567,7 @@ void expectInvalidPreinstalledContactGeometryRejectedBeforeMutation(
     EXPECT_EQ(system.findFieldByName("u"), FE::INVALID_FIELD_ID);
     EXPECT_EQ(system.findFieldByName("p"), FE::INVALID_FIELD_ID);
     EXPECT_EQ(system.formulationRecords().size(), formulation_count);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size(),
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size(),
               functional_count);
     EXPECT_EQ(system.meshTangentialBoundaryPolicies().size(), policy_count);
     EXPECT_FALSE(
@@ -1646,7 +1646,7 @@ struct DynamicContactAngleAssembly {
     std::vector<FE::Real> conservative_balance_residual{};
     std::vector<FE::Real> pressure_representability_pair_jacobian{};
     std::vector<FE::Real> jacobian{};
-    std::vector<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration>
+    std::vector<svmp::FE::level_set::FunctionalGroupDeclaration>
         discrete_functional_declarations{};
 };
 
@@ -1775,8 +1775,8 @@ DynamicContactAngleAssembly assembleDynamicContactAngleCase(
         out.pressure_field = pressure;
         out.level_set_field = phi;
         out.discrete_functional_declarations.assign(
-            svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().begin(),
-            svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().end());
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().begin(),
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().end());
         return out;
     }
     const int contact_marker =
@@ -1843,8 +1843,8 @@ DynamicContactAngleAssembly assembleDynamicContactAngleCase(
     out.pressure_offset = system.fieldDofOffset(pressure);
     out.pressure_dofs = system.fieldDofHandler(pressure).getNumDofs();
     out.discrete_functional_declarations.assign(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().begin(),
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().end());
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().begin(),
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().end());
     out.solution.assign(static_cast<std::size_t>(out.total_dofs), 0.0);
 
     const std::array<FE::Real, 3> scaled_level_set_gradient{
@@ -5209,40 +5209,25 @@ TEST(MovingDomainPhysics,
         .components = 3,
     });
 
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration first;
-    first.interface_marker = 191;
-    first.level_set_field = phi_first;
-    first.velocity_field = velocity;
-    first.geometry_domain_id = "first_bulk_owner_domain";
-    first.active_volume_energy_parameters =
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-            .active_side =
-                FE::geometry::CutIntegrationSide::Negative,
-            .density = FE::Real{1.0},
-        };
-    first.owner_component =
-        "MovingDomainPhysics.FirstBulkOwnerFixture";
+    auto first = svmp::Physics::test::FunctionalGroupDeclarationBuilder(191, phi_first, "first_bulk_owner_domain", "MovingDomainPhysics.FirstBulkOwnerFixture")
+                     .velocityField(velocity)
+                     .enable("active_volume_energy")
+                     .coefficient("density", FE::Real{1.0})
+                     .coefficient("gravitational_acceleration", FE::params::Vector3{{0.0, 0.0, 0.0}})
+                     .coefficient("gravitational_reference_point", FE::params::Vector3{{0.0, 0.0, 0.0}})
+                     .build();
     ASSERT_NO_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(std::move(first)));
+        svmp::Physics::test::declareFunctionalGroup(system, std::move(first)));
     ASSERT_EQ(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size(), 1u);
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size(), 1u);
 
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration duplicate;
-    duplicate.interface_marker = 192;
-    duplicate.level_set_field = phi_second;
-    duplicate.velocity_field = velocity;
-    duplicate.geometry_domain_id = "second_bulk_owner_domain";
-    duplicate.active_volume_dissipation_parameters =
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeDissipationParameters{
-            .active_side =
-                FE::geometry::CutIntegrationSide::Negative,
-            .dynamic_viscosity = FE::Real{0.01},
-        };
-    duplicate.owner_component =
-        "MovingDomainPhysics.SecondBulkOwnerFixture";
+    auto duplicate = svmp::Physics::test::FunctionalGroupDeclarationBuilder(192, phi_second, "second_bulk_owner_domain", "MovingDomainPhysics.SecondBulkOwnerFixture")
+                         .velocityField(velocity)
+                         .enable("active_volume_dissipation")
+                         .coefficient("dynamic_viscosity", FE::Real{0.01})
+                         .build();
     try {
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-            std::move(duplicate));
+        svmp::Physics::test::declareFunctionalGroup(system, std::move(duplicate));
         FAIL() << "Expected duplicate active-volume ownership to fail";
     } catch (const FE::InvalidArgumentException& error) {
         EXPECT_NE(
@@ -5252,26 +5237,21 @@ TEST(MovingDomainPhysics,
             << error.what();
     }
     ASSERT_EQ(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size(), 1u);
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size(), 1u);
     EXPECT_EQ(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations()
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations()
             .front()
-            .interface_marker,
+            .interface.interface_marker,
         191);
 
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration surface_only;
-    surface_only.interface_marker = 193;
-    surface_only.level_set_field = phi_second;
-    surface_only.geometry_domain_id = "surface_only_domain";
-    surface_only.owner_component =
-        "MovingDomainPhysics.SurfaceOnlyFixture";
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-        std::move(surface_only)));
+    auto surface_only =
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(193, phi_second, "surface_only_domain", "MovingDomainPhysics.SurfaceOnlyFixture").build();
+    ASSERT_NO_THROW(svmp::Physics::test::declareFunctionalGroup(system, std::move(surface_only)));
     ASSERT_EQ(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size(), 2u);
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size(), 2u);
     EXPECT_EQ(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations()[1]
-            .interface_marker,
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations()[1]
+            .interface.interface_marker,
         193);
 }
 
@@ -5310,46 +5290,31 @@ TEST(MovingDomainPhysics,
         .source = "Transient scalar owner for functional history fixture",
     });
 
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
-    parameters.active_side =
-        FE::geometry::CutIntegrationSide::Negative;
-    parameters.surface_tension = gamma;
-    parameters.young_wall_coefficients.push_back(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceYoungWallCoefficient{
-            .boundary_marker = wall_marker,
-            .equilibrium_contact_angle_radians = theta,
-        });
-    const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration declaration{
-        .interface_marker = interface_marker,
-        .level_set_field = phi,
-        .geometry_domain_id = "history_surface",
-        .parameters = parameters,
-        .capillary_balance_method =
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
-                DiscreteEnergyVolumeStationarity,
-        .capillary_balance_qualification =
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-                PrerequisiteOnly,
-        .owner_component = "MovingDomainPhysics.FunctionalHistoryFixture",
-    };
+    const auto declaration =
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(interface_marker, phi, "history_surface", "MovingDomainPhysics.FunctionalHistoryFixture")
+            .side(FE::geometry::CutIntegrationSide::Negative)
+            .coefficient("surface_tension", gamma)
+            .wall(wall_marker, theta)
+            .select(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+                    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)
+            .build();
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    using Selector = post::FreeSurfaceFunctionalSelector;
     auto mismatched_balance_declaration = declaration;
-    mismatched_balance_declaration.capillary_balance_qualification =
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-            Unselected;
+    mismatched_balance_declaration.selectors[Selector::capillary_balance_qualification].value =
+        static_cast<std::uint32_t>(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::Unselected);
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-            std::move(mismatched_balance_declaration)),
+        svmp::Physics::test::declareFunctionalGroup(system, std::move(mismatched_balance_declaration)),
         FE::InvalidArgumentException);
     auto premature_balance_declaration = declaration;
-    premature_balance_declaration.capillary_balance_qualification =
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::Qualified;
+    premature_balance_declaration.selectors[Selector::capillary_balance_qualification].value =
+        static_cast<std::uint32_t>(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::Qualified);
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-            std::move(premature_balance_declaration)),
+        svmp::Physics::test::declareFunctionalGroup(system, std::move(premature_balance_declaration)),
         FE::InvalidArgumentException);
     EXPECT_TRUE(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().empty());
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(declaration));
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().empty());
+    ASSERT_NO_THROW(svmp::Physics::test::declareFunctionalGroup(system, declaration));
     ASSERT_NO_THROW(system.setup({}, makeSingleTetraSetupInputs()));
 
     constexpr FE::Real active_measure = FE::Real{0.25};
@@ -5396,55 +5361,49 @@ TEST(MovingDomainPhysics,
         .volume_constraint_potential = FE::Real{0.0},
         .total_potential = total_potential,
     };
-    std::vector<svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState>
+    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>
         accepted_states{
-            svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState{
+            svmp::Physics::test::AcceptedFunctionalGroupStates{
                 .interface_marker = interface_marker,
                 .geometry_revision = geometry_revision,
                 .cut_topology_revision = 102u,
                 .state = functional_state,
             }};
 
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-        7u,
+    ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
         FE::Real{0.35},
         FE::Real{0.05},
         13u,
         13u,
         accepted_states));
-    auto history = svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory();
+    auto history = svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history();
     ASSERT_EQ(history.size(), 1u);
-    EXPECT_EQ(history.front().accepted_step, 7u);
-    EXPECT_DOUBLE_EQ(history.front().accepted_time, FE::Real{0.35});
+    EXPECT_EQ(history.front().stamp.step, 7u);
+    EXPECT_DOUBLE_EQ(history.front().stamp.time, FE::Real{0.35});
     EXPECT_EQ(
-        history.front().pre_maintenance_endpoint_state_revision, 13u);
+        history.front().pre_maintenance_state_revision, 13u);
     EXPECT_EQ(history.front().state_revision, 13u);
     EXPECT_EQ(history.front().geometry_revision.snapshot_revision_key, 101u);
     EXPECT_EQ(history.front().cut_topology_revision, 102u);
     EXPECT_FALSE(history.front().extension_map_revision.has_value());
-    EXPECT_EQ(history.front().state.snapshot_revision_key,
-              history.front().geometry_revision.snapshot_revision_key);
-    EXPECT_DOUBLE_EQ(history.front().state.total_potential, total_potential);
+    EXPECT_DOUBLE_EQ(std::get<FE::Real>(history.front().values[post::FreeSurfaceFunctionalChannel::total_potential]),
+                     total_potential);
     EXPECT_EQ(
-        history.front().declaration.capillary_balance_method,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
-            DiscreteEnergyVolumeStationarity);
+        history.front().declaration.selectors[Selector::capillary_balance_method].value,
+        static_cast<std::uint32_t>(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity));
     EXPECT_EQ(
-        history.front().declaration.capillary_balance_qualification,
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-            PrerequisiteOnly);
+        history.front().declaration.selectors[Selector::capillary_balance_qualification].value,
+        static_cast<std::uint32_t>(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly));
 
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-        7u,
+    ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
         FE::Real{0.35},
         FE::Real{0.05},
         13u,
         13u,
         accepted_states));
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
@@ -5453,50 +5412,46 @@ TEST(MovingDomainPhysics,
             103u),
         FE::InvalidArgumentException);
     auto mismatched_snapshot_states = accepted_states;
-    mismatched_snapshot_states.front().state.snapshot_revision_key = 102u;
+    mismatched_snapshot_states.front().geometry_revision.snapshot_revision_key = 102u;
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
             13u,
             mismatched_snapshot_states),
         FE::InvalidArgumentException);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
     RecordProperty("functional_snapshot_mismatch_rejected", 1);
     auto conflicting_states = accepted_states;
     conflicting_states.front().geometry_revision.source_value_revision = 10u;
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
             13u,
             conflicting_states),
         FE::InvalidArgumentException);
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-        8u,
+    ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 8u,
         FE::Real{0.40},
         FE::Real{0.05},
         14u,
         14u,
         accepted_states,
         103u));
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 2u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 2u);
     ASSERT_TRUE(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory()
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history()
             .back()
             .extension_map_revision.has_value());
     EXPECT_EQ(
-        *svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory()
+        *svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history()
              .back()
              .extension_map_revision,
         103u);
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            6u,
+        svmp::Physics::test::recordFunctionalGroups(system, 6u,
             FE::Real{0.30},
             FE::Real{0.05},
             12u,
@@ -5504,7 +5459,7 @@ TEST(MovingDomainPhysics,
             accepted_states),
         FE::InvalidArgumentException);
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(declaration),
+        svmp::Physics::test::declareFunctionalGroup(system, declaration),
         FE::InvalidArgumentException);
 }
 
@@ -5550,60 +5505,34 @@ TEST(MovingDomainPhysics,
             FE::forms::inner(FE::forms::dt(velocity_state), velocity_test)
                 .dx());
 
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
-    parameters.active_side =
-        FE::geometry::CutIntegrationSide::Negative;
-    parameters.surface_tension = gamma;
-    parameters.young_wall_coefficients.push_back(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceYoungWallCoefficient{
-            .boundary_marker = wall_marker,
-            .equilibrium_contact_angle_radians = theta,
-        });
-    parameters.dynamic_contact_coefficients.push_back(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDynamicContactCoefficient{
-            .boundary_marker = wall_marker,
-            .equilibrium_contact_angle_radians = theta,
-            .mobility = mobility,
-            .slip_length = slip_length,
-            .dynamic_viscosity = dynamic_viscosity,
-        });
-    auto incomplete_parameters = parameters;
-    incomplete_parameters.young_wall_coefficients.clear();
+    svmp::Physics::test::FunctionalGroupDeclarationBuilder declaration(interface_marker, phi, "dynamic_contact_history_surface",
+                    "MovingDomainPhysics.DynamicContactHistoryFixture");
+    declaration.side(FE::geometry::CutIntegrationSide::Negative)
+        .coefficient("surface_tension", gamma)
+        .wall(wall_marker, theta)
+        .contactWall(wall_marker, theta, svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE, mobility, slip_length,
+                     dynamic_viscosity);
+    // A contact wall without its Young angle.
+    auto incomplete = declaration.build();
+    incomplete.owner = "MovingDomainPhysics.IncompleteDynamicContactFixture";
+    incomplete.boundaries.front().coefficients[svmp::Physics::formulations::navier_stokes::post::
+                                                   FreeSurfaceBoundaryCoefficient::equilibrium_contact_angle_radians] =
+        std::nullopt;
+    incomplete.fields.clear();
+    {
+        auto with_velocity = declaration;
+        with_velocity.velocityField(velocity);
+        incomplete.fields = with_velocity.build().fields;
+    }
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
-                .interface_marker = interface_marker,
-                .level_set_field = phi,
-                .velocity_field = velocity,
-                .geometry_domain_id =
-                    "dynamic_contact_history_surface",
-                .parameters = incomplete_parameters,
-                .owner_component =
-                    "MovingDomainPhysics.IncompleteDynamicContactFixture",
-            }),
+        svmp::Physics::test::declareFunctionalGroup(system, incomplete),
         FE::InvalidArgumentException);
+    auto missing_velocity = declaration.build();
+    missing_velocity.owner = "MovingDomainPhysics.MissingVelocityFixture";
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
-                .interface_marker = interface_marker,
-                .level_set_field = phi,
-                .geometry_domain_id =
-                    "dynamic_contact_history_surface",
-                .parameters = parameters,
-                .owner_component =
-                    "MovingDomainPhysics.MissingVelocityFixture",
-            }),
+        svmp::Physics::test::declareFunctionalGroup(system, missing_velocity),
         FE::InvalidArgumentException);
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
-            .interface_marker = interface_marker,
-            .level_set_field = phi,
-            .velocity_field = velocity,
-            .geometry_domain_id = "dynamic_contact_history_surface",
-            .parameters = parameters,
-            .owner_component =
-                "MovingDomainPhysics.DynamicContactHistoryFixture",
-        }));
+    ASSERT_NO_THROW(svmp::Physics::test::declareFunctionalGroup(system, declaration.velocityField(velocity).build()));
     ASSERT_NO_THROW(system.setup({}, makeSingleTetraSetupInputs()));
 
     FE::interfaces::LevelSetGeometryRevision geometry_revision{
@@ -5691,15 +5620,15 @@ TEST(MovingDomainPhysics,
             {.step = 7u, .attempt = 0u, .start = FE::Real{0.30}, .end = FE::Real{0.35}, .dt = dt},
             FE::Real{0.325}, FE::Real{0.325});
     };
-    std::vector<svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState>
+    std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>
         accepted_states{
-            svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState{
+            svmp::Physics::test::AcceptedFunctionalGroupStates{
                 .interface_marker = interface_marker,
                 .geometry_revision = geometry_revision,
                 .cut_topology_revision = 102u,
                 .state = functional_state,
                 .contact_stage =
-                    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState{
+                    svmp::Physics::test::AcceptedContactStageStates{
                         {
                             .stage_level = stage_level_of_step(FE::Real{0.05}),
                             .previous_state_revision = 12u,
@@ -5710,23 +5639,23 @@ TEST(MovingDomainPhysics,
                         contact_state,
                     },
             }};
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-        7u,
+    ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
         FE::Real{0.35},
         FE::Real{0.05},
         13u,
         13u,
         accepted_states));
-    const auto history = svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory();
+    const auto history = svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history();
     ASSERT_EQ(history.size(), 1u);
     EXPECT_EQ(
-        history.front().pre_maintenance_endpoint_state_revision, 13u);
+        history.front().pre_maintenance_state_revision, 13u);
     EXPECT_EQ(history.front().state_revision, 13u);
     EXPECT_EQ(history.front().cut_topology_revision, 102u);
-    ASSERT_TRUE(history.front().contact_stage.has_value());
-    const auto& stage = *history.front().contact_stage;
-    EXPECT_EQ(stage.state.snapshot_revision_key,
-              stage.geometry_revision.snapshot_revision_key);
+    ASSERT_FALSE(history.front().stages.empty());
+    const auto& stage = history.front().stages.back();
+    EXPECT_EQ(stage.geometry_revision.snapshot_revision_key, geometry_revision.snapshot_revision_key);
+    using StageWall = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceContactStageBoundaryChannel;
+    using StageTotal = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceContactStageChannel;
     EXPECT_DOUBLE_EQ(stage.stage_level.state_time, FE::Real{0.325});
     EXPECT_DOUBLE_EQ(stage.stage_level.stage_fraction, FE::Real{0.5});
     ASSERT_EQ(stage.stage_level.integrator_parameters.size(), 4u);
@@ -5738,34 +5667,34 @@ TEST(MovingDomainPhysics,
         stage.stage_level.integrator_parameters[2].second, FE::Real{0.5});
     EXPECT_DOUBLE_EQ(
         stage.stage_level.integrator_parameters[3].second, FE::Real{0.05});
-    ASSERT_EQ(stage.state.walls.size(), 1u);
-    ASSERT_TRUE(
-        stage.state.walls.front().mean_dynamic_angle_radians.has_value());
+    ASSERT_EQ(stage.boundaries.size(), 1u);
+    const auto& wall = stage.boundaries.front().values;
+    ASSERT_FALSE(
+        std::holds_alternative<std::monostate>(wall[StageWall::contact_mean_dynamic_angle_radians]));
     EXPECT_NEAR(
-        *stage.state.walls.front().mean_dynamic_angle_radians,
+        std::get<FE::Real>(wall[StageWall::contact_mean_dynamic_angle_radians]),
         theta,
         1.0e-14);
-    EXPECT_EQ(stage.state.walls.front().motion,
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactMotion::Stationary);
-    ASSERT_TRUE(stage.state.walls.front().mean_wall_slip_speed.has_value());
-    EXPECT_NEAR(*stage.state.walls.front().mean_wall_slip_speed,
+    EXPECT_EQ(std::get<std::uint64_t>(wall[StageWall::contact_motion]),
+              static_cast<std::uint64_t>(FE::interfaces::SignCensus::Zero));
+    ASSERT_FALSE(std::holds_alternative<std::monostate>(wall[StageWall::contact_mean_wall_slip_speed]));
+    EXPECT_NEAR(std::get<FE::Real>(wall[StageWall::contact_mean_wall_slip_speed]),
                 FE::Real{0.2},
                 1.0e-14);
-    EXPECT_NEAR(stage.state.wall_slip_dissipation,
+    EXPECT_NEAR(std::get<FE::Real>(stage.values[StageTotal::contact_stage_wall_slip_dissipation]),
                 FE::Real{0.0006},
                 1.0e-14);
-    EXPECT_NEAR(stage.state.total_dissipation,
+    EXPECT_NEAR(std::get<FE::Real>(stage.values[StageTotal::contact_stage_total_dissipation]),
                 FE::Real{0.0006},
                 1.0e-14);
-    EXPECT_NEAR(stage.state.walls.front().mean_contact_position[0],
+    EXPECT_NEAR(std::get<std::vector<FE::Real>>(wall[StageWall::contact_mean_position])[0],
                 FE::Real{0.2},
                 1.0e-14);
     EXPECT_NEAR(
-        stage.state.walls.front().mean_contact_line_tangent[1],
+        std::get<std::vector<FE::Real>>(wall[StageWall::contact_mean_contact_line_tangent])[1],
         FE::Real{-1.0},
         1.0e-14);
-    ASSERT_NO_THROW(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-        7u,
+    ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
         FE::Real{0.35},
         FE::Real{0.05},
         13u,
@@ -5777,86 +5706,79 @@ TEST(MovingDomainPhysics,
         .contact_stage->stage_level = stage_level_of_step(std::nextafter(
             FE::Real{0.05}, FE::Real{0.10}));
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
             13u,
             generalized_alpha_replay_mismatch),
         FE::InvalidArgumentException);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     auto generalized_alpha_replay_drop = accepted_states;
     generalized_alpha_replay_drop.front()
         .contact_stage->stage_level.integrator_parameters.clear();
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
             13u,
             generalized_alpha_replay_drop),
         FE::InvalidArgumentException);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             0u,
             13u,
             accepted_states),
         FE::InvalidArgumentException);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     auto endpoint_mismatch = accepted_states;
     endpoint_mismatch.front().contact_stage->endpoint_state_revision = 14u;
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
             13u,
             endpoint_mismatch),
         FE::InvalidArgumentException);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     auto conflicting_replay = accepted_states;
     conflicting_replay.front().contact_stage->endpoint_state_revision =
         14u;
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             14u,
             13u,
             conflicting_replay),
         FE::InvalidArgumentException);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
 
     auto invalid = accepted_states;
-    invalid.front().contact_stage->state.snapshot_revision_key = 103u;
+    invalid.front().contact_stage->geometry_revision.snapshot_revision_key = 103u;
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
             13u,
             invalid),
         FE::InvalidArgumentException);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).acceptedFunctionalHistory().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).history().size(), 1u);
     RecordProperty("contact_snapshot_mismatch_rejected", 1);
     invalid = accepted_states;
     invalid.front().contact_stage.reset();
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
@@ -5868,8 +5790,7 @@ TEST(MovingDomainPhysics,
         .contact_stage->state.walls.front()
         .constitutive_residual_integral = FE::Real{0.01};
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
@@ -5881,8 +5802,7 @@ TEST(MovingDomainPhysics,
         .contact_stage->state.walls.front()
         .mean_contact_speed.reset();
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
@@ -5896,8 +5816,7 @@ TEST(MovingDomainPhysics,
     invalid.front().contact_stage->state.line_friction_dissipation =
         FE::Real{0.01};
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
@@ -5913,8 +5832,7 @@ TEST(MovingDomainPhysics,
     invalid.front().contact_stage->state.total_dissipation =
         FE::Real{0.01};
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).recordAcceptedFunctionals(
-            7u,
+        svmp::Physics::test::recordFunctionalGroups(system, 7u,
             FE::Real{0.35},
             FE::Real{0.05},
             13u,
@@ -7246,10 +7164,10 @@ TEST(MovingDomainPhysics, NavierStokesUnfittedFreeSurfaceAddsCutCellStabilizatio
     EXPECT_TRUE(formulationRecordsContain(system, FormExprType::Average));
     EXPECT_FALSE(formulationRecordsContain(system, FormExprType::ParameterRef));
     const auto residual_work =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).workChannelDeclarations();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).residualWork();
     ASSERT_EQ(residual_work.size(), 7u);
     const auto& boundary_energy =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).externalBoundaryEnergyDeclaration();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).externalWorkCoverage();
     ASSERT_TRUE(boundary_energy.has_value());
     EXPECT_EQ(
         boundary_energy->applicability("imposed_traction"),
@@ -7269,7 +7187,7 @@ TEST(MovingDomainPhysics, NavierStokesUnfittedFreeSurfaceAddsCutCellStabilizatio
                 residual_work.end(),
                 [&](const auto& declaration) {
                     return declaration.channel ==
-                           svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(channel);
+                           svmp::Physics::formulations::navier_stokes::free_surface::residualWorkChannelNames[static_cast<std::size_t>(channel)];
                 });
         };
     const auto weak_boundary_work = find_residual_work(
@@ -7658,15 +7576,14 @@ TEST(MovingDomainPhysics,
 {
     FE::systems::FESystem system(makeMesh());
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareWorkChannel(
-            svmp::FE::systems::ResidualWorkDeclaration{
+        svmp::FE::level_set::functionalGroupHistory(system).declareResidualWork(svmp::FE::systems::ResidualWorkDeclaration{
                 .channel = "unknown_channel",
                 .source = {.applicability = svmp::FE::systems::EnergyChannelApplicability::NotApplicable,
                            .owner = "invalid.channel.fixture"},
                 .operator_tag = {},
-            }),
+            }, svmp::Physics::formulations::navier_stokes::free_surface::residualWorkChannelNames, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkTexts()),
         FE::InvalidArgumentException);
-    EXPECT_TRUE(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).workChannelDeclarations().empty());
+    EXPECT_TRUE(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).residualWork().empty());
 }
 
 TEST(MovingDomainPhysics,
@@ -7676,49 +7593,45 @@ TEST(MovingDomainPhysics,
     using Applicability = svmp::FE::systems::EnergyChannelApplicability;
     using Declaration = svmp::FE::systems::ExternalWorkCoverage;
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
-            Declaration{
+        svmp::FE::level_set::functionalGroupHistory(system).declareExternalWorkCoverage(Declaration{
                 .channels = {{"imposed_traction", static_cast<Applicability>(255)},
                              {"open_boundary_flux", Applicability::NotApplicable}},
                 .facts = {{"homogeneous_velocity_data", true},
                           {"pressure_dirichlet_absent", true}},
                 .owner = "invalid.fixture",
-            }),
+            }, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceExternalBoundaryEnergyTexts()),
         FE::InvalidArgumentException);
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
-            Declaration{
+        svmp::FE::level_set::functionalGroupHistory(system).declareExternalWorkCoverage(Declaration{
                 .channels = {{"imposed_traction", Applicability::NotApplicable},
                              {"open_boundary_flux", Applicability::Produced}},
                 .facts = {{"homogeneous_velocity_data", true},
                           {"pressure_dirichlet_absent", true}},
                 .owner = "invalid.fixture",
-            }),
+            }, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceExternalBoundaryEnergyTexts()),
         FE::InvalidArgumentException);
     EXPECT_FALSE(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).externalBoundaryEnergyDeclaration()
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).externalWorkCoverage()
             .has_value());
 
-    svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
-        Declaration{
+    svmp::FE::level_set::functionalGroupHistory(system).declareExternalWorkCoverage(Declaration{
             .channels = {{"imposed_traction", Applicability::NotApplicable},
                          {"open_boundary_flux", Applicability::Unspecified}},
             .facts = {{"homogeneous_velocity_data", false},
                       {"pressure_dirichlet_absent", true}},
             .owner = "boundary.energy.fixture",
-        });
+        }, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceExternalBoundaryEnergyTexts());
     ASSERT_TRUE(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).externalBoundaryEnergyDeclaration()
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).externalWorkCoverage()
             .has_value());
     EXPECT_THROW(
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareExternalBoundaryEnergy(
-            Declaration{
+        svmp::FE::level_set::functionalGroupHistory(system).declareExternalWorkCoverage(Declaration{
                 .channels = {{"imposed_traction", Applicability::NotApplicable},
                              {"open_boundary_flux", Applicability::NotApplicable}},
                 .facts = {{"homogeneous_velocity_data", true},
                           {"pressure_dirichlet_absent", true}},
                 .owner = "duplicate.fixture",
-            }),
+            }, svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceExternalBoundaryEnergyTexts()),
         FE::InvalidArgumentException);
 }
 
@@ -7777,7 +7690,7 @@ TEST(MovingDomainPhysics,
     module.registerOn(system);
 
     const auto& declaration =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).externalBoundaryEnergyDeclaration();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).externalWorkCoverage();
     ASSERT_TRUE(declaration.has_value());
     EXPECT_EQ(
         declaration->applicability("imposed_traction"),
@@ -8227,8 +8140,7 @@ TEST(MovingDomainPhysics, NavierStokesUnfittedFreeSurfaceRejectsUnknownLevelSet)
         FE::systems::FESystem system(mesh);
         const auto field_count = system.registeredFieldCount();
         const auto formulation_count = system.formulationRecords().size();
-        const auto functional_count = svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system)
-                                          .functionalDeclarations().size();
+        const auto functional_count = svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size();
         ns::IncompressibleNavierStokesVMSModule module(u_space, p_space, opts);
         try {
             module.registerOn(system);
@@ -8240,7 +8152,7 @@ TEST(MovingDomainPhysics, NavierStokesUnfittedFreeSurfaceRejectsUnknownLevelSet)
         EXPECT_EQ(system.findFieldByName(opts.velocity_field_name), FE::INVALID_FIELD_ID);
         EXPECT_EQ(system.findFieldByName(opts.pressure_field_name), FE::INVALID_FIELD_ID);
         EXPECT_EQ(system.formulationRecords().size(), formulation_count);
-        EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size(),
+        EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size(),
                   functional_count);
         EXPECT_TRUE(system.meshNormalBoundaryConstraints().empty());
         EXPECT_TRUE(system.meshTangentialBoundaryPolicies().empty());
@@ -8344,45 +8256,39 @@ TEST(MovingDomainPhysics,
     module.registerOn(system);
 
     const auto declarations =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations();
     ASSERT_EQ(declarations.size(), 1u);
-    EXPECT_EQ(declarations.front().interface_marker, interface_marker);
-    EXPECT_EQ(declarations.front().level_set_field, phi);
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    using Coefficient = post::FreeSurfaceFunctionalCoefficient;
+    EXPECT_EQ(declarations.front().interface.interface_marker, interface_marker);
+    EXPECT_EQ(declarations.front().interface.level_set_field, phi);
     EXPECT_EQ(
-        declarations.front().velocity_field,
+        declarations.front().fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field,
         system.findFieldByName(opts.velocity_field_name));
     ASSERT_TRUE(
-        declarations.front().active_volume_energy_parameters.has_value());
+        svmp::Physics::test::switchOn(declarations.front(), post::active_volume_energy_switch));
     EXPECT_DOUBLE_EQ(
-        declarations.front().active_volume_energy_parameters->density,
+        svmp::Physics::test::declaredReal(declarations.front(), Coefficient::density),
         opts.density);
     EXPECT_EQ(
-        declarations.front()
-            .active_volume_energy_parameters
-            ->gravitational_acceleration,
+        svmp::FE::params::get<svmp::FE::params::Vector3>(
+            declarations.front().coefficients[Coefficient::gravitational_acceleration].value())
+            .value(),
         opts.body_force);
     ASSERT_TRUE(
-        declarations.front()
-            .active_volume_dissipation_parameters
-            .has_value());
+        svmp::Physics::test::switchOn(declarations.front(), post::active_volume_dissipation_switch));
     EXPECT_DOUBLE_EQ(
-        declarations.front()
-            .active_volume_dissipation_parameters
-            ->dynamic_viscosity,
+        svmp::Physics::test::declaredReal(declarations.front(), Coefficient::dynamic_viscosity),
         opts.viscosity);
     ASSERT_TRUE(
-        declarations.front()
-            .external_pressure_power_parameters
-            .has_value());
+        svmp::Physics::test::switchOn(declarations.front(), post::external_pressure_power_switch));
     EXPECT_DOUBLE_EQ(
-        declarations.front()
-            .external_pressure_power_parameters
-            ->external_pressure,
+        svmp::Physics::test::declaredReal(declarations.front(), Coefficient::external_pressure),
         FE::Real{0.0});
     EXPECT_TRUE(
-        declarations.front().endpoint_functional_power_enabled);
+        svmp::Physics::test::switchOn(declarations.front(), post::endpoint_functional_power_switch));
     const auto residual_work =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).workChannelDeclarations();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).residualWork();
     ASSERT_EQ(residual_work.size(), 7u);
     const auto find_residual_work =
         [&](svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel channel) {
@@ -8391,7 +8297,7 @@ TEST(MovingDomainPhysics,
                 residual_work.end(),
                 [&](const auto& declaration) {
                     return declaration.channel ==
-                           svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(channel);
+                           svmp::Physics::formulations::navier_stokes::free_surface::residualWorkChannelNames[static_cast<std::size_t>(channel)];
                 });
         };
     const auto convection_work = find_residual_work(
@@ -8447,19 +8353,18 @@ TEST(MovingDomainPhysics,
         svmp::FE::systems::EnergyChannelApplicability::NotApplicable);
     EXPECT_TRUE(ghost_penalty_work->operator_tag.empty());
     ASSERT_EQ(
-        declarations.front().parameters.young_wall_coefficients.size(),
+        declarations.front().boundaries.size(),
         1u);
     EXPECT_EQ(
-        declarations.front()
-            .parameters.young_wall_coefficients.front()
-            .boundary_marker,
+        declarations.front().boundaries.front().marker,
         wall_marker);
     // The required Navier slip records the wall's slip dissipation law.
     ASSERT_EQ(
-        declarations.front().parameters.dynamic_contact_coefficients.size(),
+        svmp::Physics::test::stageBoundaries(declarations.front()).size(),
         1u);
     EXPECT_EQ(
-        declarations.front().parameters.dynamic_contact_coefficients.front().law,
+        static_cast<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw>(
+            svmp::Physics::test::stageBoundaries(declarations.front()).front()->tags),
         svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::PrescribedAngle);
     EXPECT_TRUE(system.hasOperator("equations"));
     EXPECT_FALSE(system.hasOperator("level_set"));
@@ -8540,21 +8445,11 @@ TEST(MovingDomainPhysics,
         {phi},
         (phi_state * eta).dx());
 
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
-    parameters.active_side = FE::geometry::CutIntegrationSide::Negative;
-    parameters.young_wall_coefficients.push_back(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceYoungWallCoefficient{
-            .boundary_marker = wall_marker,
-            .equilibrium_contact_angle_radians = angle,
-        });
-    svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).declareFunctional(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
-            .interface_marker = interface_marker,
-            .level_set_field = phi,
-            .geometry_domain_id = "existing_functional",
-            .parameters = std::move(parameters),
-            .owner_component = "existing_functional_owner",
-        });
+    svmp::Physics::test::declareFunctionalGroup(
+        system, svmp::Physics::test::FunctionalGroupDeclarationBuilder(interface_marker, phi, "existing_functional", "existing_functional_owner")
+                    .side(FE::geometry::CutIntegrationSide::Negative)
+                    .wall(wall_marker, angle)
+                    .build());
 
     const auto field_count = system.fieldMap().numFields();
     const auto formulation_count = system.formulationRecords().size();
@@ -8576,10 +8471,10 @@ TEST(MovingDomainPhysics,
     EXPECT_EQ(system.findFieldByName("u"), FE::INVALID_FIELD_ID);
     EXPECT_EQ(system.findFieldByName("p"), FE::INVALID_FIELD_ID);
     EXPECT_EQ(system.formulationRecords().size(), formulation_count);
-    ASSERT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size(), 1u);
-    EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations()
+    ASSERT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size(), 1u);
+    EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations()
                   .front()
-                  .owner_component,
+                  .owner,
               "existing_functional_owner");
 }
 
@@ -9580,59 +9475,42 @@ TEST(MovingDomainPhysics,
         ASSERT_EQ(result.discrete_functional_declarations.size(), 1u);
         const auto& declaration =
             result.discrete_functional_declarations.front();
-        EXPECT_EQ(declaration.interface_marker, interface_marker);
-        EXPECT_EQ(declaration.level_set_field, result.level_set_field);
-        EXPECT_EQ(declaration.velocity_field, result.velocity_field);
-        EXPECT_EQ(declaration.geometry_domain_id, "free_surface");
+        namespace post = svmp::Physics::formulations::navier_stokes::post;
+        using Coefficient = post::FreeSurfaceFunctionalCoefficient;
+        using Wall = post::FreeSurfaceBoundaryCoefficient;
+        EXPECT_EQ(declaration.interface.interface_marker, interface_marker);
+        EXPECT_EQ(declaration.interface.level_set_field, result.level_set_field);
+        EXPECT_EQ(declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field,
+                  result.velocity_field);
+        EXPECT_EQ(declaration.interface.domain_id, "free_surface");
         EXPECT_EQ(
-            declaration.parameters.active_side,
+            declaration.active_side,
             active_domain == ns::FreeSurfaceActiveDomain::LevelSetNegative
                 ? FE::geometry::CutIntegrationSide::Negative
                 : FE::geometry::CutIntegrationSide::Positive);
-        EXPECT_DOUBLE_EQ(declaration.parameters.surface_tension, gamma);
-        EXPECT_DOUBLE_EQ(declaration.parameters.volume_multiplier, 0.0);
-        ASSERT_EQ(
-            declaration.parameters.young_wall_coefficients.size(), 1u);
+        EXPECT_DOUBLE_EQ(svmp::Physics::test::declaredReal(declaration, Coefficient::surface_tension), gamma);
+        EXPECT_DOUBLE_EQ(svmp::Physics::test::declaredReal(declaration, Coefficient::volume_multiplier), 0.0);
+        ASSERT_EQ(declaration.boundaries.size(), 1u);
+        const auto& wall = declaration.boundaries.front();
+        EXPECT_EQ(wall.marker, wall_marker);
+        EXPECT_DOUBLE_EQ(
+            svmp::Physics::test::boundaryReal(declaration, wall, Wall::equilibrium_contact_angle_radians), theta);
+        ASSERT_EQ(svmp::Physics::test::stageBoundaries(declaration).size(), 1u);
+        EXPECT_EQ(svmp::Physics::test::stageBoundaries(declaration).front()->marker, wall_marker);
+        EXPECT_DOUBLE_EQ(svmp::Physics::test::boundaryReal(declaration, wall, Wall::mobility), 0.5);
+        EXPECT_DOUBLE_EQ(svmp::Physics::test::boundaryReal(declaration, wall, Wall::slip_length), 0.2);
+        EXPECT_DOUBLE_EQ(svmp::Physics::test::boundaryReal(declaration, wall, Wall::dynamic_viscosity), 0.01);
         EXPECT_EQ(
-            declaration.parameters.young_wall_coefficients.front()
-                .boundary_marker,
-            wall_marker);
-        EXPECT_DOUBLE_EQ(
-            declaration.parameters.young_wall_coefficients.front()
-                .equilibrium_contact_angle_radians,
-            theta);
-        ASSERT_EQ(
-            declaration.parameters.dynamic_contact_coefficients.size(),
-            1u);
+            declaration.selectors[post::FreeSurfaceFunctionalSelector::capillary_balance_method].value,
+            static_cast<std::uint32_t>(
+                svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
+                    DiscreteEnergyVolumeStationarity));
         EXPECT_EQ(
-            declaration.parameters.dynamic_contact_coefficients.front()
-                .boundary_marker,
-            wall_marker);
-        EXPECT_DOUBLE_EQ(
-            declaration.parameters.dynamic_contact_coefficients.front()
-                .equilibrium_contact_angle_radians,
-            theta);
-        EXPECT_DOUBLE_EQ(
-            declaration.parameters.dynamic_contact_coefficients.front()
-                .mobility,
-            0.5);
-        EXPECT_DOUBLE_EQ(
-            declaration.parameters.dynamic_contact_coefficients.front()
-                .slip_length,
-            0.2);
-        EXPECT_DOUBLE_EQ(
-            declaration.parameters.dynamic_contact_coefficients.front()
-                .dynamic_viscosity,
-            0.01);
-        EXPECT_EQ(
-            declaration.capillary_balance_method,
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
-                DiscreteEnergyVolumeStationarity);
-        EXPECT_EQ(
-            declaration.capillary_balance_qualification,
-            svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-                PrerequisiteOnly);
-        EXPECT_FALSE(declaration.owner_component.empty());
+            declaration.selectors[post::FreeSurfaceFunctionalSelector::capillary_balance_qualification].value,
+            static_cast<std::uint32_t>(
+                svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
+                    PrerequisiteOnly));
+        EXPECT_FALSE(declaration.owner.empty());
     }
 }
 
@@ -9699,15 +9577,12 @@ TEST(MovingDomainPhysics,
     ASSERT_EQ(assembled.discrete_functional_declarations.size(), 1u);
     const auto& declaration =
         assembled.discrete_functional_declarations.front();
-    EXPECT_TRUE(
-        declaration.active_volume_energy_parameters.has_value());
-    EXPECT_TRUE(
-        declaration.static_conservative_body_force_complete);
-    EXPECT_FALSE(
-        declaration.active_volume_dissipation_parameters.has_value());
-    EXPECT_TRUE(
-        declaration.external_pressure_power_parameters.has_value());
-    EXPECT_TRUE(declaration.endpoint_functional_power_enabled);
+    namespace post = svmp::Physics::formulations::navier_stokes::post;
+    EXPECT_TRUE(svmp::Physics::test::switchOn(declaration, post::active_volume_energy_switch));
+    EXPECT_TRUE(svmp::Physics::test::switchOn(declaration, post::static_conservative_body_force_switch));
+    EXPECT_FALSE(svmp::Physics::test::switchOn(declaration, post::active_volume_dissipation_switch));
+    EXPECT_TRUE(svmp::Physics::test::switchOn(declaration, post::external_pressure_power_switch));
+    EXPECT_TRUE(svmp::Physics::test::switchOn(declaration, post::endpoint_functional_power_switch));
 }
 
 TEST(MovingDomainPhysics,
@@ -9986,8 +9861,8 @@ TEST(MovingDomainPhysics,
         vectorNorm(loaded.conservative_gravitational_potential_residual),
         FE::Real{1.0e-10});
     ASSERT_EQ(loaded.discrete_functional_declarations.size(), 1u);
-    EXPECT_TRUE(loaded.discrete_functional_declarations.front()
-                    .static_conservative_body_force_complete);
+    EXPECT_TRUE(svmp::Physics::test::switchOn(loaded.discrete_functional_declarations.front(),
+                                            svmp::Physics::formulations::navier_stokes::post::static_conservative_body_force_switch));
 
     const auto incomplete = assembleDynamicContactAngleCase(
         theta,
@@ -10010,8 +9885,8 @@ TEST(MovingDomainPhysics,
         gravity,
         /*include_additional_spacetime_body_force=*/true);
     ASSERT_EQ(incomplete.discrete_functional_declarations.size(), 1u);
-    EXPECT_FALSE(incomplete.discrete_functional_declarations.front()
-                     .static_conservative_body_force_complete);
+    EXPECT_FALSE(svmp::Physics::test::switchOn(incomplete.discrete_functional_declarations.front(),
+                                            svmp::Physics::formulations::navier_stokes::post::static_conservative_body_force_switch));
 
     const auto incomplete_prescribed_field =
         assembleDynamicContactAngleCase(
@@ -10039,8 +9914,8 @@ TEST(MovingDomainPhysics,
         incomplete_prescribed_field.discrete_functional_declarations.size(),
         1u);
     EXPECT_FALSE(
-        incomplete_prescribed_field.discrete_functional_declarations.front()
-            .static_conservative_body_force_complete);
+        svmp::Physics::test::switchOn(incomplete_prescribed_field.discrete_functional_declarations.front(),
+                                            svmp::Physics::formulations::navier_stokes::post::static_conservative_body_force_switch));
 
     for (std::size_t dof = 0u; dof < loaded.residual.size(); ++dof) {
         const auto production_body_force =
@@ -10852,8 +10727,7 @@ TEST(MovingDomainPhysics,
             phi, interface_marker, wall_marker);
         const auto field_count = system.registeredFieldCount();
         const auto formulation_count = system.formulationRecords().size();
-        const auto functional_count = svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system)
-                                          .functionalDeclarations().size();
+        const auto functional_count = svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size();
         ns::IncompressibleNavierStokesVMSModule module(u_space, p_space, opts);
         try {
             module.registerOn(system);
@@ -10866,7 +10740,7 @@ TEST(MovingDomainPhysics,
         EXPECT_EQ(system.findFieldByName(opts.velocity_field_name), FE::INVALID_FIELD_ID);
         EXPECT_EQ(system.findFieldByName(opts.pressure_field_name), FE::INVALID_FIELD_ID);
         EXPECT_EQ(system.formulationRecords().size(), formulation_count);
-        EXPECT_EQ(svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).functionalDeclarations().size(),
+        EXPECT_EQ(svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().size(),
                   functional_count);
         EXPECT_TRUE(system.meshNormalBoundaryConstraints().empty());
         EXPECT_TRUE(system.meshTangentialBoundaryPolicies().empty());
@@ -11397,15 +11271,15 @@ TEST(MovingDomainPhysics,
         system.findFieldByName("u");
     ASSERT_NE(velocity, FE::INVALID_FIELD_ID);
     const auto residual_work =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(system).workChannelDeclarations();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).residualWork();
     ASSERT_EQ(residual_work.size(), 7u);
     const auto weak_boundary_work = std::find_if(
         residual_work.begin(),
         residual_work.end(),
         [](const auto& declaration) {
             return declaration.channel ==
-                svmp::Physics::formulations::navier_stokes::free_surface::freeSurfaceResidualWorkChannelName(
-                    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::WeakBoundary);
+                svmp::Physics::formulations::navier_stokes::free_surface::residualWorkChannelNames[static_cast<std::size_t>(
+                    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceResidualWorkChannel::WeakBoundary)];
         });
     ASSERT_NE(weak_boundary_work, residual_work.end());
     EXPECT_EQ(

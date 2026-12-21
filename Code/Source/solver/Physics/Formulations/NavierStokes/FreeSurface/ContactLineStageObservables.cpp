@@ -8,6 +8,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "FE/LevelSet/Maintenance/LevelSetWallAwareMaintenance.h"
 #include <map>
 #include <set>
@@ -57,24 +58,23 @@ using svmp::FE::systems::snapshotFieldAccess;
  */
 void applyDeclaredStageWallSlipDissipation(
     const svmp::FE::systems::FESystem& system,
-    const FreeSurfaceDiscreteFunctionalDeclaration& declaration,
+    const svmp::FE::level_set::FunctionalGroupDeclaration& declaration,
     const LevelSetGeometrySnapshot& snapshot,
     std::span<const svmp::FE::Real> stage_solution,
-    FreeSurfaceAcceptedContactStageState& stage,
+    const svmp::FE::systems::OperatorStageMeasurementMetadata& stage_level,
+    FreeSurfaceDynamicContactState& state,
+    std::vector<std::pair<std::string, svmp::FE::Real>>& declared_functional_masses,
     svmp::FE::Real step_length,
     const svmp::FE::systems::CollectiveCommunicator& comm)
 {
-  auto& state = stage.state;
   std::vector<int> walls;
   walls.reserve(state.walls.size());
   for (const auto& wall : state.walls) {
     walls.push_back(wall.boundary_marker);
   }
   constexpr std::string_view kWallSlip = "wall_slip_dissipation";
-  const std::string prefix =
-      "free_surface." + std::to_string(declaration.interface_marker) + ".";
   const auto declared = FE::systems::declaredBoundaryFunctionalForms(
-      system, prefix, snapshot, walls, declaration.parameters.active_side,
+      system, declaration.prefix, snapshot, walls, declaration.active_side,
       std::span<const std::string_view>(&kWallSlip, 1u));
   std::vector<svmp::FE::forms::FormExpr> forms;
   forms.reserve(declared.size());
@@ -82,9 +82,9 @@ void applyDeclaredStageWallSlipDissipation(
     forms.push_back(entry.form);
   }
   const auto values = svmp::FE::systems::evaluateFunctionalFormsAtLevel(
-      system, forms, stage_solution, stage.stage_level, step_length, comm,
+      system, forms, stage_solution, stage_level, step_length, comm,
       "[svMultiPhysics::Application] The declared contact-stage wall functionals of interface " +
-          std::to_string(declaration.interface_marker) +
+          std::to_string(declaration.interface.interface_marker) +
           " differ across the FE communicator.");
   if (declared.empty()) {
     return;
@@ -95,8 +95,8 @@ void applyDeclaredStageWallSlipDissipation(
         wall.wall_slip_dissipation = values[k].value;
       }
     }
-    stage.declared_functional_masses.emplace_back(declared[k].name,
-                                                  values[k].absolute_mass);
+    declared_functional_masses.emplace_back(declared[k].name,
+                                            values[k].absolute_mass);
   }
   // As finalizeFreeSurfaceDynamicContactState forms them.
   state.wall_slip_dissipation = svmp::FE::Real{0.0};
@@ -107,12 +107,97 @@ void applyDeclaredStageWallSlipDissipation(
       state.line_friction_dissipation + state.wall_slip_dissipation;
 }
 
+/// The census value of a contact motion (FE::interfaces::SignCensus).
+std::uint64_t contactMotionCensus(FreeSurfaceContactMotion motion) noexcept
+{
+  switch (motion) {
+  case FreeSurfaceContactMotion::Absent:
+    break;
+  case FreeSurfaceContactMotion::Stationary:
+    return static_cast<std::uint64_t>(SignCensus::Zero);
+  case FreeSurfaceContactMotion::Advancing:
+    return static_cast<std::uint64_t>(SignCensus::Positive);
+  case FreeSurfaceContactMotion::Receding:
+    return static_cast<std::uint64_t>(SignCensus::Negative);
+  case FreeSurfaceContactMotion::Mixed:
+    return static_cast<std::uint64_t>(SignCensus::Mixed);
+  }
+  return static_cast<std::uint64_t>(SignCensus::Absent);
+}
+
 } // namespace
 
-std::vector<FreeSurfaceAcceptedContactStageState>
+/// The accepted contact stage of @p provenance and @p state as the contact-stage
+/// catalogue's rows: its totals and one row per wall, each value entered under its
+/// channel name and converted once (FE::systems::rowFromValues).
+svmp::FE::level_set::AcceptedInterfaceStage acceptedContactStageOf(
+    const svmp::FE::systems::AcceptedStageProvenance& provenance,
+    const FreeSurfaceDynamicContactState& state,
+    std::vector<std::pair<std::string, svmp::FE::Real>> declared_functional_masses)
+{
+  const auto& catalogue = *post::freeSurfaceContactStageCatalogue();
+  svmp::FE::level_set::AcceptedInterfaceStage stage;
+  static_cast<svmp::FE::systems::AcceptedStageProvenance&>(stage) = provenance;
+  svmp::FE::RecordValues table;
+  svmp::FE::systems::setRowValues(
+      table, catalogue, std::vector<svmp::FE::RecordValue>(svmp::FE::systems::catalogueRowSize(catalogue)));
+  table.set("contact_stage_measure", state.owned_contact_measure)
+      .set("contact_stage_wetted_wall_measure", state.owned_wetted_wall_measure)
+      .set("contact_stage_line_friction_dissipation", state.line_friction_dissipation)
+      .set("contact_stage_wall_slip_dissipation", state.wall_slip_dissipation)
+      .set("contact_stage_total_dissipation", state.total_dissipation);
+  stage.values = svmp::FE::systems::rowFromValues<svmp::FE::RecordValue>(catalogue, table);
+  for (const auto& wall : state.walls) {
+    svmp::FE::RecordValues row;
+    svmp::FE::systems::setRowValues(
+        row, catalogue,
+        std::vector<svmp::FE::RecordValue>(svmp::FE::systems::catalogueRowSize(catalogue, true)), {}, "");
+    row.set("contact_qpoints", wall.owned_quadrature_point_count)
+        .set("contact_advancing_qpoints", wall.owned_advancing_point_count)
+        .set("contact_receding_qpoints", wall.owned_receding_point_count)
+        .set("contact_stationary_qpoints", wall.owned_stationary_point_count)
+        .set("contact_measure", wall.owned_contact_measure)
+        .set("contact_dynamic_angle_integral", wall.dynamic_angle_integral)
+        .set("contact_dynamic_cosine_integral", wall.dynamic_cosine_integral)
+        .set("contact_speed_integral", wall.contact_speed_integral)
+        .set("contact_speed_squared_integral", wall.contact_speed_squared_integral)
+        .set("contact_constitutive_residual_integral", wall.constitutive_residual_integral)
+        .set("contact_absolute_constitutive_residual_integral", wall.absolute_constitutive_residual_integral)
+        .set("contact_line_friction_dissipation", wall.line_friction_dissipation)
+        .set("contact_wetted_wall_qpoints", wall.owned_wetted_wall_quadrature_point_count)
+        .set("contact_wetted_wall_measure", wall.owned_wetted_wall_measure)
+        .set("contact_wall_slip_speed_integral", wall.wall_slip_speed_integral)
+        .set("contact_wall_slip_speed_squared_integral", wall.wall_slip_speed_squared_integral)
+        .set("contact_wall_slip_dissipation", wall.wall_slip_dissipation)
+        .set("contact_wall_tangential_velocity_integral", wall.wall_tangential_velocity_integral)
+        .set("contact_position_integral", wall.contact_position_integral)
+        .set("contact_wall_normal_integral", wall.wall_normal_integral)
+        .set("contact_footprint_direction_integral", wall.footprint_direction_integral)
+        .set("contact_line_tangent_integral", wall.contact_line_tangent_integral)
+        .set("contact_mean_dynamic_angle_radians", wall.mean_dynamic_angle_radians)
+        .set("contact_mean_dynamic_cosine", wall.mean_dynamic_cosine)
+        .set("contact_mean_speed", wall.mean_contact_speed)
+        .set("contact_mean_constitutive_residual", wall.mean_constitutive_residual)
+        .set("contact_mean_absolute_constitutive_residual", wall.mean_absolute_constitutive_residual)
+        .set("contact_mean_wall_slip_speed", wall.mean_wall_slip_speed)
+        .set("contact_mean_wall_tangential_velocity", wall.mean_wall_tangential_velocity)
+        .set("contact_mean_position", wall.mean_contact_position)
+        .set("contact_mean_wall_normal", wall.mean_wall_normal)
+        .set("contact_mean_footprint_direction", wall.mean_footprint_direction)
+        .set("contact_mean_contact_line_tangent", wall.mean_contact_line_tangent)
+        .set("contact_motion", contactMotionCensus(wall.motion));
+    stage.boundaries.push_back(svmp::FE::level_set::GroupBoundaryRow{
+        .marker = wall.boundary_marker,
+        .values = svmp::FE::systems::rowFromValues<svmp::FE::RecordValue>(catalogue, row, {}, "")});
+  }
+  stage.declared_functional_masses = std::move(declared_functional_masses);
+  return stage;
+}
+
+std::vector<svmp::FE::level_set::AcceptedInterfaceStage>
 evaluateAcceptedFreeSurfaceContactStages(
     const svmp::FE::systems::FESystem& system,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration> declarations,
+    std::span<const svmp::FE::level_set::FunctionalGroupDeclaration> declarations,
     const svmp::FE::systems::OperatorStageMeasurementMetadata& stage_level,
     svmp::FE::Real step_length,
     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
@@ -123,9 +208,9 @@ evaluateAcceptedFreeSurfaceContactStages(
       declarations.begin(),
       declarations.end(),
       [](const auto& declaration) {
-        return !declaration.parameters.dynamic_contact_coefficients.empty();
+        return svmp::FE::level_set::hasStageBoundary(declaration);
       }));
-  std::vector<FreeSurfaceAcceptedContactStageState>
+  std::vector<svmp::FE::level_set::AcceptedInterfaceStage>
       stages;
   std::exception_ptr local_preparation_failure;
   try {
@@ -180,25 +265,30 @@ evaluateAcceptedFreeSurfaceContactStages(
   }
 
   for (const auto& declaration : declarations) {
-    if (declaration.parameters.dynamic_contact_coefficients.empty()) {
+    if (!svmp::FE::level_set::hasStageBoundary(declaration)) {
       continue;
     }
+    const int interface_marker = declaration.interface.interface_marker;
+    const auto velocity_field =
+        declaration.fields[post::FreeSurfaceFunctionalSlot::velocity_field].requirement.field;
+    // The contact-stage evaluator's coefficients of the declaration.
+    const auto parameters = freeSurfaceDiscreteFunctionalParameters(declaration);
     const double local_marker =
-        static_cast<double>(declaration.interface_marker);
+        static_cast<double>(interface_marker);
     const double local_velocity_field =
-        static_cast<double>(declaration.velocity_field);
+        static_cast<double>(velocity_field);
     const double local_contact_count = static_cast<double>(
-        declaration.parameters.dynamic_contact_coefficients.size());
+        parameters.dynamic_contact_coefficients.size());
     const std::array<double, 3> ordering{
         local_marker, local_velocity_field, local_contact_count};
     const std::string wall_text =
         "[svMultiPhysics::Application] Dynamic contact-stage wall coefficients differ across the FE communicator for marker " +
-        std::to_string(declaration.interface_marker) + ".";
+        std::to_string(interface_marker) + ".";
     svmp::FE::systems::requireCoefficientWordConsensus(
         ordering, comm,
         "[svMultiPhysics::Application] Dynamic contact-stage declaration ordering differs across the FE communicator.");
     for (const auto& coefficient :
-         declaration.parameters.dynamic_contact_coefficients) {
+         parameters.dynamic_contact_coefficients) {
       const std::array<double, 6> wall{
           static_cast<double>(coefficient.boundary_marker),
           static_cast<double>(
@@ -212,22 +302,22 @@ evaluateAcceptedFreeSurfaceContactStages(
     }
     const bool local_marker_available =
         context->hasLevelSetGeometrySnapshotForMarker(
-            declaration.interface_marker);
+            interface_marker);
     if (collectiveMinDouble(local_marker_available ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage marker " +
-          std::to_string(declaration.interface_marker) +
+          std::to_string(interface_marker) +
           " is missing an authoritative geometry snapshot on at least one rank.");
     }
     const auto snapshot_revision =
         context->levelSetGeometrySnapshotRevisionForMarker(
-            declaration.interface_marker);
+            interface_marker);
     const auto [minimum_revision, maximum_revision] =
         collectiveMinMaxUint64(snapshot_revision, comm);
     if (minimum_revision != maximum_revision) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage geometry revision differs across the FE communicator for marker " +
-          std::to_string(declaration.interface_marker) + ".");
+          std::to_string(interface_marker) + ".");
     }
     const auto found =
         context->levelSetGeometrySnapshotForRevision(snapshot_revision);
@@ -235,7 +325,7 @@ evaluateAcceptedFreeSurfaceContactStages(
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage snapshot storage is incomplete across the FE communicator for marker " +
-          std::to_string(declaration.interface_marker) + ".");
+          std::to_string(interface_marker) + ".");
     }
     bool local_snapshot_current = true;
     try {
@@ -247,7 +337,7 @@ evaluateAcceptedFreeSurfaceContactStages(
     if (collectiveMinDouble(local_snapshot_current ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage snapshot is stale or incomplete on at least one rank for marker " +
-          std::to_string(declaration.interface_marker) + ".");
+          std::to_string(interface_marker) + ".");
     }
     const auto& snapshot = *found;
     std::optional<
@@ -255,20 +345,20 @@ evaluateAcceptedFreeSurfaceContactStages(
         local_state;
     try {
       const auto velocity = makeSnapshotVectorFieldEvaluator(
-          snapshotFieldAccess(system, declaration.velocity_field),
+          snapshotFieldAccess(system, velocity_field),
           stage_solution,
           "[svMultiPhysics::Application] Accepted contact-stage",
           /*allow_scalar_product_fast_path=*/true, "velocity");
       local_state =
           evaluateFreeSurfaceDynamicContactState(
-              snapshot, declaration.parameters, velocity);
+              snapshot, parameters, velocity);
     } catch (const std::exception&) {
       local_state.reset();
     }
     if (collectiveMinDouble(local_state.has_value() ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Dynamic contact-stage evaluation failed on at least one rank for marker " +
-          std::to_string(declaration.interface_marker) + ".");
+          std::to_string(interface_marker) + ".");
     }
     auto state = std::move(*local_state);
     const double local_wall_count =
@@ -277,30 +367,27 @@ evaluateAcceptedFreeSurfaceContactStages(
         collectiveMaxDouble(local_wall_count, comm)) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Dynamic contact-stage wall ordering differs across the FE communicator for marker " +
-          std::to_string(declaration.interface_marker) + ".");
+          std::to_string(interface_marker) + ".");
     }
 
     reduceFreeSurfaceDynamicContactState(state, comm);
     std::exception_ptr local_completion_failure;
+    svmp::FE::systems::AcceptedStageProvenance provenance;
     try {
       finalizeFreeSurfaceDynamicContactState(state);
-      stages.push_back(
-          FreeSurfaceAcceptedContactStageState{
-              {
-                  .stage_level = stage_level,
-                  .previous_state_revision = previous_state_revision,
-                  .endpoint_state_revision = endpoint_state_revision,
-                  .stage_state_revision =
-                      svmp::FE::systems::acceptedStageRevision(
-                          previous_state_revision,
-                          endpoint_state_revision,
-                          snapshot_revision,
-                          stage_level,
-                          stage_solution),
-                  .geometry_revision = snapshot.revision(),
-              },
-              std::move(state),
-          });
+      provenance = svmp::FE::systems::AcceptedStageProvenance{
+          .stage_level = stage_level,
+          .previous_state_revision = previous_state_revision,
+          .endpoint_state_revision = endpoint_state_revision,
+          .stage_state_revision =
+              svmp::FE::systems::acceptedStageRevision(
+                  previous_state_revision,
+                  endpoint_state_revision,
+                  snapshot_revision,
+                  stage_level,
+                  stage_solution),
+          .geometry_revision = snapshot.revision(),
+      };
     } catch (...) {
       local_completion_failure = std::current_exception();
     }
@@ -308,8 +395,11 @@ evaluateAcceptedFreeSurfaceContactStages(
         local_completion_failure,
         comm,
         "accepted_contact_stage_evaluation_completion");
+    std::vector<std::pair<std::string, svmp::FE::Real>> declared_functional_masses;
     applyDeclaredStageWallSlipDissipation(
-        system, declaration, snapshot, stage_solution, stages.back(), step_length, comm);
+        system, declaration, snapshot, stage_solution, stage_level, state, declared_functional_masses,
+        step_length, comm);
+    stages.push_back(acceptedContactStageOf(provenance, state, std::move(declared_functional_masses)));
   }
   return stages;
 }
@@ -317,9 +407,9 @@ evaluateAcceptedFreeSurfaceContactStages(
 std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
 captureAcceptedContactStageWallConstraints(
     const svmp::FE::systems::FESystem& system,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const svmp::FE::level_set::FunctionalGroupDeclaration>
         declarations,
-    std::span<const FreeSurfaceAcceptedContactStageState>
+    std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
         accepted_contact_stages)
 {
   std::vector<svmp::FE::level_set::LevelSetWallContactConstraint> captured;
@@ -342,7 +432,7 @@ captureAcceptedContactStageWallConstraints(
   }
   std::map<
       int,
-      const FreeSurfaceAcceptedContactStageState*>
+      const svmp::FE::level_set::AcceptedInterfaceStage*>
       stage_by_interface;
   bool local_stage_map_valid = true;
   for (const auto& stage : accepted_contact_stages) {
@@ -358,21 +448,21 @@ captureAcceptedContactStageWallConstraints(
 
   for (const auto& declaration : declarations) {
     const bool has_dynamic_contact_law = std::any_of(
-        declaration.parameters.dynamic_contact_coefficients.begin(),
-        declaration.parameters.dynamic_contact_coefficients.end(),
-        [](const auto& coefficient) {
-          return coefficient.law ==
+        declaration.boundaries.begin(),
+        declaration.boundaries.end(),
+        [](const auto& boundary) {
+          return static_cast<FreeSurfaceContactLaw>(boundary.tags) ==
                  FreeSurfaceContactLaw::DynamicRenE;
         });
     if (!has_dynamic_contact_law) {
       continue;
     }
-    const auto stage_it = stage_by_interface.find(declaration.interface_marker);
+    const auto stage_it = stage_by_interface.find(declaration.interface.interface_marker);
     const bool local_stage_available = stage_it != stage_by_interface.end();
     if (collectiveMinDouble(local_stage_available ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage constraint capture is missing interface marker " +
-          std::to_string(declaration.interface_marker) + ".");
+          std::to_string(declaration.interface.interface_marker) + ".");
     }
     const auto& stage = *stage_it->second;
     const auto found = context->levelSetGeometrySnapshotForRevision(
@@ -381,27 +471,26 @@ captureAcceptedContactStageWallConstraints(
         1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage constraint capture cannot retain the stage geometry for interface marker " +
-          std::to_string(declaration.interface_marker) + ".");
+          std::to_string(declaration.interface.interface_marker) + ".");
     }
     const auto& snapshot = *found;
     const bool local_revision_valid =
         stage.geometry_revision.complete() &&
         snapshot.revision().snapshot_revision_key ==
             stage.geometry_revision.snapshot_revision_key &&
-        snapshot.revision().interface_marker == declaration.interface_marker;
+        snapshot.revision().interface_marker == declaration.interface.interface_marker;
     if (collectiveMinDouble(local_revision_valid ? 1.0 : 0.0, comm) != 1.0) {
       throw std::runtime_error(
           "[svMultiPhysics::Application] Accepted contact-stage constraint capture found mismatched stage geometry provenance.");
     }
 
     std::set<int> dynamic_contact_walls;
-    for (const auto& coefficient :
-         declaration.parameters.dynamic_contact_coefficients) {
-      if (coefficient.law !=
+    for (const auto& boundary : declaration.boundaries) {
+      if (static_cast<FreeSurfaceContactLaw>(boundary.tags) !=
           FreeSurfaceContactLaw::DynamicRenE) {
         continue;
       }
-      dynamic_contact_walls.insert(coefficient.boundary_marker);
+      dynamic_contact_walls.insert(boundary.marker);
     }
     bool local_parent_ids_valid = true;
     bool local_rules_valid = true;
@@ -425,7 +514,7 @@ captureAcceptedContactStageWallConstraints(
       try {
         declaration_constraints.push_back(svmp::FE::level_set::makeAcceptedSnapshotWallConstraint(
             record,
-            declaration.interface_marker,
+            declaration.interface.interface_marker,
             stage.geometry_revision.snapshot_revision_key));
       } catch (const std::exception& error) {
         local_rules_valid = false;

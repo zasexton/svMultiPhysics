@@ -8,6 +8,7 @@
 #pragma once
 
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
+#include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
 
 #include <array>
 #include <cstdint>
@@ -17,6 +18,10 @@
 namespace svmp::FE::systems {
 class CollectiveCommunicator;
 } // namespace svmp::FE::systems
+
+namespace svmp::FE::level_set {
+struct FunctionalGroupDeclaration;
+} // namespace svmp::FE::level_set
 
 namespace svmp::Physics::formulations::navier_stokes::free_surface {
 
@@ -33,11 +38,6 @@ namespace svmp::Physics::formulations::navier_stokes::free_surface {
 struct FreeSurfaceYoungWallCoefficient {
     int boundary_marker{-1};
     FE::Real equilibrium_contact_angle_radians{0.0};
-};
-
-enum class FreeSurfaceContactLaw : std::uint8_t {
-    PrescribedAngle,
-    DynamicRenE
 };
 
 struct FreeSurfaceDynamicContactCoefficient {
@@ -58,6 +58,13 @@ struct FreeSurfaceDiscreteFunctionalParameters {
         dynamic_contact_coefficients{};
     FE::Real volume_multiplier{0.0};
 };
+
+/// The coefficients of the declared functional group @p declaration in the
+/// recorder's and the contact-stage evaluator's own form: every declared wall
+/// a Young wall, each wall evaluated at the contact stage a dynamic-contact
+/// wall whose law is its tag word.
+[[nodiscard]] FreeSurfaceDiscreteFunctionalParameters freeSurfaceDiscreteFunctionalParameters(
+    const FE::level_set::FunctionalGroupDeclaration& declaration);
 
 struct FreeSurfaceDiscreteWallFunctionalState {
     int boundary_marker{-1};

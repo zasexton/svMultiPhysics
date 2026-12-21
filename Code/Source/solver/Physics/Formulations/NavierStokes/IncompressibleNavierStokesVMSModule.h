@@ -48,12 +48,14 @@
 #include "FE/Forms/DynamicSubscale.h"
 #include "FE/Forms/FormExpr.h"
 #include "FE/Interfaces/ContactLineGeometryCertificate.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/LevelSet/ConservativePhaseRecordSchema.h"
 #include "FE/LevelSet/LevelSetRecordLabels.h"
 #include "FE/Spaces/FunctionSpace.h"
 #include "FE/Systems/FormsInstaller.h"
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialP1Field.h"
+#include "FE/Systems/SystemCollectives.h"
 #include "FE/Systems/TimeSeries.h"
 #include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 
@@ -1615,39 +1617,123 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
 }
 
 // ---------------------------------------------------------------------------
+// The free-surface functional groups' selectors, boundary tags, contact law and
+// residual-work channels (data of the declared functional group, FE level_set
+// AcceptedInterfaceRecords)
+// ---------------------------------------------------------------------------
+
+namespace free_surface {
+
+/** Static one-phase capillary-balance construction selected by the owner. */
+enum class FreeSurfaceCapillaryBalanceMethod : std::uint8_t {
+    Unselected,
+    /** Snapshot energy variation plus a fixed-volume stationary geometry. */
+    DiscreteEnergyVolumeStationarity
+    // KinematicAreaGradientEnergyTraction, the total energy gradient as a
+    // traction on a projected curvature field, was retired with its
+    // traction (decision D48).
+};
+
+/** Evidence boundary for the selected capillary-balance construction. */
+enum class FreeSurfaceCapillaryBalanceQualification : std::uint8_t {
+    Unselected,
+    /** Low-level identities only; static-cap qualification is still open. */
+    PrerequisiteOnly,
+    Qualified
+};
+
+/// The tag bits of a declared wall: evaluated at the accepted contact stage, and
+/// constrained by a dynamic contact law there.
+enum FreeSurfaceBoundaryTag : std::uint32_t { StageEvaluated = 1u << 0, StageConstrained = 1u << 1 };
+
+/// The contact law of a contact-stage wall; each law's value is its wall's tag word.
+enum class FreeSurfaceContactLaw : std::uint32_t {
+    PrescribedAngle = StageEvaluated,
+    DynamicRenE = StageEvaluated | StageConstrained
+};
+
+/**
+ * Residual components whose accepted operator-stage pairing contributes to
+ * the free-surface work account.
+ *
+ * These channels contain only assembled residual work.  Stored-energy,
+ * physical-dissipation, maintenance, aggregation-projection, extension, and
+ * pruning contributions have separate owners and must not be folded into one
+ * of these declarations.
+ */
+enum class FreeSurfaceResidualWorkChannel : std::uint8_t {
+    Convection,
+    PressureContinuity,
+    NonconservativeBodyForce,
+    WeakBoundary,
+    VmsPspg,
+    CutStabilization,
+    GhostPenalty
+};
+
+/// The name of each residual-work channel, at its enumerator's value (a declared channel is
+/// FE::systems::ResidualWorkDeclaration with this name).
+inline constexpr std::array<std::string_view, 7> residualWorkChannelNames{
+    "convection", "pressure_continuity", "nonconservative_body_force", "weak_boundary", "vms_pspg",
+    "cut_stabilization", "ghost_penalty"};
+
+} // namespace free_surface
+
+// ---------------------------------------------------------------------------
 // Record layouts of the free-surface functional records (map entries R2.11,
-// R2.6), printed from the functional records' values by key
+// R2.6), printed from the functional groups' named values by key
+// (FE::level_set::functionalGroupDeclarationValues, functionalGroupRecordValues)
 // ---------------------------------------------------------------------------
 
 /// R2.11: a declared functional, then one child line per Young wall and one per contact-stage wall.
 [[nodiscard]] inline const FE::RecordLayout& freeSurfaceFunctionalDeclarationRecordLayout()
 {
+    using free_surface::StageEvaluated;
+    // The printed word of a declared switch bit.
+    const std::vector<std::pair<std::string, std::string>> switch_words{{"true", "enabled"}};
     static const FE::RecordLayout layout{
         .owner = "FunctionalRecords",
         .message = "declared free-surface functional",
         .diagnostic = "free_surface_discrete_functional_declaration",
         .entries = {
             FE::recordField("interface_marker"), FE::recordField("level_set_field"), FE::recordField("velocity_field"),
-            FE::recordField("geometry_domain_id", FE::RecordFormat::Quoted), FE::recordField("liquid_side"),
-            FE::recordField("surface_tension"), FE::recordField("volume_multiplier"),
-            FE::recordCount("young_wall_count", "young_walls"), FE::recordCount("contact_stage_count", "contact_walls"),
-            FE::recordField("active_volume_energy"),
-            FE::recordField("static_conservative_body_force_complete", FE::RecordFormat::Integer),
-            FE::recordField("active_volume_dissipation"), FE::recordField("external_pressure_power"),
-            FE::recordField("endpoint_functional_power"), FE::recordField("capillary_balance_method"),
-            FE::recordField("capillary_balance_qualification"), FE::recordField("owner", FE::RecordFormat::Quoted),
-            FE::recordGroup(FE::recordPresent("active_volume_density"),
-                            {FE::recordField("active_volume_density"), FE::recordTuple("gravitational_acceleration"),
-                             FE::recordTuple("gravitational_reference_point")}),
-            FE::recordChildren("young_walls", "free_surface_wall_declaration", {"interface_marker"},
-                               {FE::recordField("young_wall_marker"),
-                                FE::recordField("equilibrium_contact_angle_radians")}),
-            FE::recordChildren("contact_walls", "free_surface_contact_stage_wall_declaration", {"interface_marker"},
-                               {FE::recordField("contact_stage_marker"), FE::recordField("contact_stage_law"),
-                                FE::recordField("contact_stage_equilibrium_angle_radians"),
-                                FE::recordField("contact_stage_mobility"),
-                                FE::recordField("contact_stage_slip_length"),
-                                FE::recordField("contact_stage_viscosity")})}};
+            FE::recordField("geometry_domain_id", FE::RecordFormat::Quoted),
+            FE::recordLabel("liquid_side", {{"0", "Negative"}}, "Positive", "active_side"),
+            FE::recordField("surface_tension", FE::RecordFormat::ByType, "declared.surface_tension"),
+            FE::recordField("volume_multiplier", FE::RecordFormat::ByType, "declared.volume_multiplier"),
+            FE::recordCount("young_wall_count", "boundaries"),
+            FE::recordCount("contact_stage_count", "boundaries", FE::recordBitsSet("tags", StageEvaluated)),
+            FE::recordLabel("active_volume_energy", switch_words, "disabled", "declared.active_volume_energy"),
+            FE::recordField("static_conservative_body_force_complete", FE::RecordFormat::Integer,
+                            "declared.static_conservative_body_force_complete"),
+            FE::recordLabel("active_volume_dissipation", switch_words, "disabled",
+                            "declared.active_volume_dissipation"),
+            FE::recordLabel("external_pressure_power", switch_words, "disabled",
+                            "declared.external_pressure_power"),
+            FE::recordLabel("endpoint_functional_power", switch_words, "disabled",
+                            "declared.endpoint_functional_power"),
+            FE::recordLabel("capillary_balance_method", {{"1", "discrete_energy_volume_stationarity"}}, "unselected"),
+            FE::recordLabel("capillary_balance_qualification", {{"1", "prerequisite_only"}, {"2", "qualified"}},
+                            "unselected"),
+            FE::recordField("owner", FE::RecordFormat::Quoted),
+            FE::recordGroup(FE::recordPresent("declared.density"),
+                            {FE::recordField("active_volume_density", FE::RecordFormat::ByType, "declared.density"),
+                             FE::recordTuple("gravitational_acceleration", "declared.gravitational_acceleration"),
+                             FE::recordTuple("gravitational_reference_point", "declared.gravitational_reference_point")}),
+            FE::recordChildren("boundaries", "free_surface_wall_declaration", {"interface_marker"},
+                               {FE::recordField("young_wall_marker", FE::RecordFormat::ByType, "marker"),
+                                FE::recordField("equilibrium_contact_angle_radians", FE::RecordFormat::ByType,
+                                                "declared.equilibrium_contact_angle_radians")}),
+            FE::recordChildren(
+                "boundaries", "free_surface_contact_stage_wall_declaration", {"interface_marker"},
+                {FE::recordField("contact_stage_marker", FE::RecordFormat::ByType, "marker"),
+                 FE::recordLabel("contact_stage_law", {{"3", "DynamicRenE"}}, "PrescribedAngle", "tags"),
+                 FE::recordField("contact_stage_equilibrium_angle_radians", FE::RecordFormat::ByType,
+                                 "declared.equilibrium_contact_angle_radians"),
+                 FE::recordField("contact_stage_mobility", FE::RecordFormat::ByType, "declared.mobility"),
+                 FE::recordField("contact_stage_slip_length", FE::RecordFormat::ByType, "declared.slip_length"),
+                 FE::recordField("contact_stage_viscosity", FE::RecordFormat::ByType, "declared.dynamic_viscosity")},
+                FE::recordBitsSet("tags", StageEvaluated))}};
     return layout;
 }
 
@@ -1661,12 +1747,17 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
         .message = "accepted free-surface functionals",
         .diagnostic = "free_surface_discrete_functional_history",
         .entries = {
-            FE::recordField("accepted_step"), FE::recordField("accepted_time"), FE::recordField("dt"),
-            FE::recordField("pre_maintenance_endpoint_state_revision"), FE::recordField("state_revision"),
+            FE::recordField("accepted_step"), FE::recordField("accepted_time"),
+            FE::recordField("dt", FE::RecordFormat::ByType, "step_length"),
+            FE::recordField("pre_maintenance_endpoint_state_revision", FE::RecordFormat::ByType,
+                            "pre_maintenance_state_revision"),
+            FE::recordField("state_revision"),
             FE::recordPresence("extension_map_revision_available", "extension_map_revision"),
             FE::recordFieldOr("extension_map_revision", std::uint64_t{0}), FE::recordField("interface_marker"),
             FE::recordField("level_set_field"), FE::recordField("velocity_field"),
-            FE::recordField("capillary_balance_method"), FE::recordField("capillary_balance_qualification"),
+            FE::recordLabel("capillary_balance_method", {{"1", "discrete_energy_volume_stationarity"}}, "unselected"),
+            FE::recordLabel("capillary_balance_qualification", {{"1", "prerequisite_only"}, {"2", "qualified"}},
+                            "unselected"),
             FE::recordField("geometry_source_id", FE::RecordFormat::Quoted),
             FE::recordField("geometry_domain_id", FE::RecordFormat::Quoted), FE::recordField("geometry_isovalue"),
             FE::recordField("source_layout_revision"), FE::recordField("source_value_revision"),
@@ -1674,7 +1765,9 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
             FE::recordField("ownership_revision"), FE::recordField("numbering_revision"),
             FE::recordField("quadrature_policy_key"), FE::recordField("snapshot_revision"),
             FE::recordField("cut_topology_revision"), FE::recordField("geometry_pruning_occurred"),
-            FE::recordField("liquid_side"), FE::recordField("surface_tension"), FE::recordField("volume_multiplier"),
+            FE::recordLabel("liquid_side", {{"0", "Negative"}}, "Positive", "active_side"),
+            FE::recordField("surface_tension", FE::RecordFormat::ByType, "declared.surface_tension"),
+            FE::recordField("volume_multiplier", FE::RecordFormat::ByType, "declared.volume_multiplier"),
             FE::recordField("liquid_volume"), FE::recordField("liquid_gas_area"), FE::recordField("wetted_wall_area"),
             FE::recordField("contact_measure"), FE::recordField("liquid_gas_surface_energy"),
             FE::recordField("young_wall_energy"), FE::recordField("volume_constraint_potential"),
@@ -1701,7 +1794,9 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
                             {FE::recordField("exterior_pressure_surface_qpoints"),
                              FE::recordField("exterior_pressure_surface_area"),
                              FE::recordField("exterior_pressure_outward_liquid_flux_rate"),
-                             FE::recordField("exterior_pressure"), FE::recordField("exterior_pressure_power")}),
+                             FE::recordField("exterior_pressure", FE::RecordFormat::ByType,
+                                             "declared.external_pressure"),
+                             FE::recordField("exterior_pressure_power")}),
             FE::recordGroup(FE::recordPresent("backward_euler_previous_velocity_revision"),
                             {FE::recordField("backward_euler_previous_velocity_revision"),
                              FE::recordField("backward_euler_endpoint_velocity_revision"),
@@ -1712,48 +1807,74 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
                              FE::recordField("backward_euler_time_discretization_loss"),
                              FE::recordField("backward_euler_kinetic_identity_residual")}),
             FE::recordChildren("walls", "free_surface_wall_history", {"accepted_step", "interface_marker"},
-                               {FE::recordField("wall_marker"),
-                                FE::recordFieldOrText("wall_equilibrium_contact_angle_radians", "none"),
+                               {FE::recordField("wall_marker", FE::RecordFormat::ByType, "marker"),
+                                FE::recordFieldOrText("wall_equilibrium_contact_angle_radians", "none",
+                                                      FE::RecordFormat::ByType,
+                                                      "declared.equilibrium_contact_angle_radians"),
                                 FE::recordField("wall_wetted_area"), FE::recordField("wall_contact_measure"),
                                 FE::recordField("wall_young_energy")}),
             FE::recordGroup(
-                FE::recordPresent("contact_stage_time"),
-                {FE::recordField("contact_stage_time"), FE::recordField("contact_stage_alpha_f"),
-                 FE::recordField("contact_stage_previous_state_revision"),
-                 FE::recordField("contact_stage_endpoint_state_revision"),
-                 FE::recordField("contact_stage_state_revision"), FE::recordField("contact_stage_snapshot_revision"),
-                 FE::recordField("contact_stage_source_value_revision"), FE::recordField("contact_stage_measure"),
+                FE::recordPresent("stage_time"),
+                {FE::recordField("contact_stage_time", FE::RecordFormat::ByType, "stage_time"),
+                 FE::recordField("contact_stage_alpha_f", FE::RecordFormat::ByType, "stage_fraction"),
+                 FE::recordField("contact_stage_previous_state_revision", FE::RecordFormat::ByType,
+                                 "stage_previous_state_revision"),
+                 FE::recordField("contact_stage_endpoint_state_revision", FE::RecordFormat::ByType,
+                                 "stage_endpoint_state_revision"),
+                 FE::recordField("contact_stage_state_revision", FE::RecordFormat::ByType, "stage_state_revision"),
+                 FE::recordField("contact_stage_snapshot_revision", FE::RecordFormat::ByType,
+                                 "stage_snapshot_revision"),
+                 FE::recordField("contact_stage_source_value_revision", FE::RecordFormat::ByType,
+                                 "stage_source_value_revision"),
+                 FE::recordField("contact_stage_measure"),
                  FE::recordField("contact_stage_wetted_wall_measure"),
                  FE::recordField("contact_stage_line_friction_dissipation"),
                  FE::recordField("contact_stage_wall_slip_dissipation"),
                  FE::recordField("contact_stage_total_dissipation"),
-                 FE::recordNamedReals("contact_stage_generalized_alpha"),
+                 FE::recordNamedReals("contact_stage_generalized_alpha", "stage_integrator_parameters"),
                  FE::recordChildren(
                      "contact_walls", "free_surface_contact_stage_wall_history", {"accepted_step", "interface_marker"},
-                     {FE::recordField("contact_wall_marker"), FE::recordField("contact_law"),
-                      FE::recordField("contact_equilibrium_angle_radians"), FE::recordField("contact_mobility"),
-                      FE::recordField("contact_slip_length"), FE::recordField("contact_dynamic_viscosity"),
+                     {FE::recordField("contact_wall_marker", FE::RecordFormat::ByType, "marker"),
+                      FE::recordLabel("contact_law", {{"3", "DynamicRenE"}}, "PrescribedAngle", "tags"),
+                      FE::recordField("contact_equilibrium_angle_radians", FE::RecordFormat::ByType,
+                                      "declared.equilibrium_contact_angle_radians"),
+                      FE::recordField("contact_mobility", FE::RecordFormat::ByType, "declared.mobility"),
+                      FE::recordField("contact_slip_length", FE::RecordFormat::ByType, "declared.slip_length"),
+                      FE::recordField("contact_dynamic_viscosity", FE::RecordFormat::ByType,
+                                      "declared.dynamic_viscosity"),
                       FE::recordField("contact_qpoints"), FE::recordField("contact_advancing_qpoints"),
                       FE::recordField("contact_receding_qpoints"), FE::recordField("contact_stationary_qpoints"),
-                      FE::recordField("contact_measure"), FE::recordField("contact_motion"),
+                      FE::recordField("contact_measure"),
+                      FE::recordLabel("contact_motion",
+                                      {{"1", "Stationary"}, {"2", "Advancing"}, {"3", "Receding"}, {"4", "Mixed"}},
+                                      "Absent"),
                       FE::recordField("contact_line_friction_dissipation"),
                       FE::recordField("contact_speed_squared_integral"), FE::recordField("contact_wetted_wall_qpoints"),
                       FE::recordField("contact_wetted_wall_measure"),
                       FE::recordField("contact_wall_slip_speed_integral"),
                       FE::recordField("contact_wall_slip_speed_squared_integral"),
                       FE::recordField("contact_wall_slip_dissipation"),
-                      FE::recordPresence("contact_geometric_kinematics_available",
-                                         "contact_geometric_previous_accepted_step"),
-                      FE::recordGroup(FE::recordPresent("contact_geometric_previous_accepted_step"),
-                                      {FE::recordField("contact_geometric_previous_accepted_step"),
-                                       FE::recordField("contact_geometric_previous_accepted_time"),
-                                       FE::recordField("contact_geometric_previous_stage_time"),
-                                       FE::recordField("contact_geometric_previous_stage_state_revision"),
-                                       FE::recordField("contact_geometric_previous_snapshot_revision"),
-                                       FE::recordField("contact_geometric_stage_time_interval"),
-                                       FE::recordField("contact_projected_centroid_speed"),
-                                       FE::recordField("contact_geometric_mean_fluid_speed"),
-                                       FE::recordField("contact_fluid_minus_geometric_speed")}),
+                      FE::recordPresence("contact_geometric_kinematics_available", "secant.previous_accepted_step"),
+                      FE::recordGroup(
+                          FE::recordPresent("secant.previous_accepted_step"),
+                          {FE::recordField("contact_geometric_previous_accepted_step", FE::RecordFormat::ByType,
+                                           "secant.previous_accepted_step"),
+                           FE::recordField("contact_geometric_previous_accepted_time", FE::RecordFormat::ByType,
+                                           "secant.previous_accepted_time"),
+                           FE::recordField("contact_geometric_previous_stage_time", FE::RecordFormat::ByType,
+                                           "secant.previous_stage_time"),
+                           FE::recordField("contact_geometric_previous_stage_state_revision", FE::RecordFormat::ByType,
+                                           "secant.previous_stage_state_revision"),
+                           FE::recordField("contact_geometric_previous_snapshot_revision", FE::RecordFormat::ByType,
+                                           "secant.previous_snapshot_revision"),
+                           FE::recordField("contact_geometric_stage_time_interval", FE::RecordFormat::ByType,
+                                           "secant.stage_time_interval"),
+                           FE::recordField("contact_projected_centroid_speed", FE::RecordFormat::ByType,
+                                           "secant.projected_centroid_speed"),
+                           FE::recordField("contact_geometric_mean_fluid_speed", FE::RecordFormat::ByType,
+                                           "secant.mean_field_speed"),
+                           FE::recordField("contact_fluid_minus_geometric_speed", FE::RecordFormat::ByType,
+                                           "secant.field_minus_geometric_speed")}),
                       FE::recordFieldOrText("contact_mean_dynamic_angle_radians", "none"),
                       FE::recordFieldOrText("contact_mean_dynamic_cosine", "none"),
                       FE::recordFieldOrText("contact_mean_speed", "none"),
@@ -1765,9 +1886,13 @@ inline constexpr std::array<std::string_view, 2> kTwoFluidPhaseNames{"negative",
                               FE::recordField("contact_mean_footprint_direction"),
                               FE::recordField("contact_mean_contact_line_tangent"),
                               FE::recordField("contact_mean_wall_tangential_velocity"),
-                              FE::recordGroup(FE::recordPresent("contact_geometric_previous_accepted_step"),
-                                              {FE::recordField("contact_geometric_previous_mean_position"),
-                                               FE::recordField("contact_geometric_projection_direction")})})})})}};
+                              FE::recordGroup(FE::recordPresent("secant.previous_accepted_step"),
+                                              {FE::recordField("contact_geometric_previous_mean_position",
+                                                               FE::RecordFormat::ByType,
+                                                               "secant.previous_mean_position"),
+                                               FE::recordField("contact_geometric_projection_direction",
+                                                               FE::RecordFormat::ByType,
+                                                               "secant.projection_direction")})})})})}};
     return layout;
 }
 
@@ -2315,6 +2440,147 @@ inline constexpr FE::analysis::NewtonAnalysisEnvironmentAliases newtonAnalysisAl
                          .constant_kkt_distance = constantKktDistanceAliases,
                          .initialize = initializeAliases,
                          .record_vocabulary = &certificateRecords}};
+
+// ---------------------------------------------------------------------------
+// The texts of the declared free-surface functional groups (FE level_set
+// FunctionalGroupHistory): install, record, the work-channel declarations and
+// the communicator coverage, each in the order of its checks
+// ---------------------------------------------------------------------------
+
+/// The install and record texts, the stage channels a centroid secant reads and the R2.11/R2.6 layouts.
+[[nodiscard]] inline const FE::level_set::FunctionalGroupTexts& freeSurfaceFunctionalGroupTexts()
+{
+    static const FE::level_set::FunctionalGroupTexts texts = [] {
+        const std::string declare = "FESystem::declareFreeSurfaceDiscreteFunctional: ";
+        const std::string record = "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: ";
+        const std::string energy = declare +
+                                   "active-volume energy requires the declared liquid side, positive finite density, "
+                                   "and finite gravitational data";
+        FE::level_set::FunctionalGroupTexts t{
+            .declarations_closed = declare + "declarations cannot change after accepted history has begun",
+            .interface_marker = declare + "interface marker must be nonnegative",
+            .level_set_field_unknown = declare + "unknown level-set field",
+            .level_set_field_shape = declare + "level-set field must be a scalar volume field",
+            .domain_id_empty = declare + "geometry domain identifier must be nonempty",
+            .owner_empty = declare + "owner component must be nonempty",
+            .selector_value = {declare + "unknown capillary balance method",
+                               declare + "unknown capillary balance qualification"},
+            .selectors_together = declare + "capillary balance method and qualification must be selected together",
+            .selection_inadmissible =
+                declare + "no capillary balance method is qualified in the current implementation",
+            .selector_dependency =
+                declare + "endpoint functional power requires the discrete-energy capillary method",
+            .active_side = declare + "liquid side must be Negative or Positive",
+            .coefficient = {declare + "surface tension must be finite and nonnegative",
+                            declare + "volume multiplier must be finite", energy, energy, energy,
+                            declare + "active-volume dissipation requires the declared liquid side and positive "
+                                      "finite dynamic viscosity",
+                            declare + "exterior-pressure power requires the declared liquid side and finite pressure"},
+            .switch_dependency = declare + "a complete static conservative body-force declaration requires "
+                                           "active-volume energy parameters",
+            .boundary = declare + "every Young wall coefficient requires a nonnegative marker and a finite angle "
+                                  "strictly in (0, pi)",
+            .boundary_duplicate = declare + "duplicate Young wall coefficient marker",
+            .boundary_tags = declare + "every contact coefficient requires a supported law, a nonnegative marker, a "
+                                       "finite angle strictly in (0, pi), law-consistent mobility, finite positive "
+                                       "slip length, and finite positive dynamic viscosity",
+            .slot_unregistered = declare + "active-volume energy/dissipation, exterior-pressure/endpoint functional "
+                                           "power, and dynamic-contact telemetry require a registered velocity field",
+            .slot_shape = declare + "active-volume energy/dissipation, exterior-pressure/endpoint functional power, "
+                                    "and dynamic-contact telemetry require an unknown vector volume field",
+            .interface_owned = declare + "interface marker {} already has functional owner '{}'",
+            .single_owner = declare + "active-volume energy/dissipation owner is already assigned to interface marker "
+                                      "{} by '{}'; the current one-phase accounting contract permits exactly one bulk "
+                                      "owner",
+            .endpoint_incomplete = record + "accepted time and dt must be finite, dt must be nonnegative, and the "
+                                            "pre-maintenance endpoint, accepted-state, and any present extension-map "
+                                            "revisions must be nonzero",
+            .setup_incomplete = record + "system setup must be complete",
+            .record_count = record + "expected exactly one state for every declaration",
+            .record_order = record + "states must be unique and sorted by declared interface marker",
+            .geometry_revision_incomplete = record + "geometry revision is incomplete",
+            .geometry_provenance = record + "geometry provenance does not match the declaration and state",
+            .stage_presence = record + "contact-stage state presence does not match the declaration",
+            .stage_provenance_incomplete = record + "contact-stage provenance is incomplete",
+            .stage_endpoint_revision =
+                record + "contact-stage endpoint revision does not match the pre-maintenance endpoint revision",
+            .stage_time = record + "contact-stage time is inconsistent",
+            .stage_shape =
+                record + "a non-endpoint contact stage requires authentic first-order generalized-alpha provenance",
+            .stage_parameter_family = record + "contact-stage first-order generalized-alpha provenance is outside "
+                                               "the supported rho-infinity family",
+            .stage_fraction = record + "contact-stage generalized-alpha alpha_f is inconsistent",
+            .stage_step = record + "contact-stage generalized-alpha dt is inconsistent",
+            .stage_geometry = record + "contact-stage geometry provenance does not match the declaration and state",
+            .secants_without_stage = record + "contact-line kinematics require an accepted contact stage",
+            .secant_incomplete = record + "contact-line geometric kinematics are incomplete or non-finite",
+            .secant_check = {record + "contact-line kinematics projection direction is inconsistent",
+                             record + "contact-line kinematics stage interval is inconsistent",
+                             record + "projected contact-centroid speed is inconsistent",
+                             record + "contact-line kinematics fluid speed is inconsistent",
+                             record + "fluid/geometric contact-speed mismatch is inconsistent"},
+            .initial_secants = record + "initial accepted contact history cannot contain geometric kinematics "
+                                        "without a previous accepted stage",
+            .history_incomplete = record + "accepted history is not a complete declaration-aligned group",
+            .history_alignment =
+                record + "latest accepted history rows do not share one provenance and declaration ordering",
+            .history_order = record + "accepted history must be monotone",
+            .secant_binding = record + "contact-line kinematics do not bind to the latest accepted stage and "
+                                       "contact-position history",
+            .replay_provenance = record + "an accepted step cannot be recorded with conflicting provenance",
+            .replay_differs = record + "an accepted step cannot be replayed with different functional state",
+            .secant_channels = {.measure = "contact_measure",
+                                .mean_position = "contact_mean_position",
+                                .mean_direction = "contact_mean_footprint_direction",
+                                .mean_field_speed = "contact_mean_speed"},
+        };
+        t.declaration_layout = freeSurfaceFunctionalDeclarationRecordLayout();
+        t.record_layout = freeSurfaceFunctionalHistoryRecordLayout();
+        return t;
+    }();
+    return texts;
+}
+
+/// The texts of a residual-work channel declaration ("{}": the operator, then the channel).
+[[nodiscard]] inline const FE::level_set::WorkChannelTexts& freeSurfaceResidualWorkTexts()
+{
+    static const FE::level_set::WorkChannelTexts texts{
+        .after_setup = "FESystem::declareFreeSurfaceResidualWork: declarations cannot change after setup",
+        .channel_invalid = "FESystem::declareFreeSurfaceResidualWork: channel is invalid",
+        .owner_empty = "FESystem::declareFreeSurfaceResidualWork: owner component must be nonempty",
+        .applicability_invalid = "FESystem::declareFreeSurfaceResidualWork: applicability is invalid",
+        .operator_missing = "FESystem::declareFreeSurfaceResidualWork: a produced channel requires an operator tag",
+        .operator_not_installed = "FESystem::declareFreeSurfaceResidualWork: produced operator '{}' is not installed",
+        .operator_named = "FESystem::declareFreeSurfaceResidualWork: an inapplicable channel cannot name an operator",
+        .duplicate = "FESystem::declareFreeSurfaceResidualWork: channel '{}' already has an owner",
+    };
+    return texts;
+}
+
+/// The texts of the system's external boundary-energy coverage.
+[[nodiscard]] inline const FE::level_set::WorkChannelTexts& freeSurfaceExternalBoundaryEnergyTexts()
+{
+    static const FE::level_set::WorkChannelTexts texts{
+        .after_setup = "FESystem::declareFreeSurfaceExternalBoundaryEnergy: declaration cannot change after setup",
+        .owner_empty = "FESystem::declareFreeSurfaceExternalBoundaryEnergy: owner component must be nonempty",
+        .applicability_invalid = "FESystem::declareFreeSurfaceExternalBoundaryEnergy: channel applicability is invalid",
+        .duplicate = "FESystem::declareFreeSurfaceExternalBoundaryEnergy: the system already has an "
+                     "external-boundary energy owner",
+    };
+    return texts;
+}
+
+/// The texts of the communicator coverage of the declared functional groups.
+inline constexpr FE::systems::DeclarationCoverageTexts functionalGroupCoverageTexts{
+    .count = "[svMultiPhysics::Application] Free-surface functional declaration coverage differs across the FE "
+             "communicator.",
+    .content = "[svMultiPhysics::Application] Free-surface functional declaration content differs across the FE "
+               "communicator.",
+    .coefficients = "[svMultiPhysics::Application] Free-surface capillary-balance method declarations differ across "
+                    "the FE communicator.",
+    .selected_count = "[svMultiPhysics::Application] Dynamic contact-stage declaration coverage differs across the FE "
+                      "communicator.",
+};
 
 } // namespace free_surface
 

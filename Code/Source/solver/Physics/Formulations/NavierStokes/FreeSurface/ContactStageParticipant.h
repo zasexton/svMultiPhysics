@@ -25,7 +25,7 @@
 
 #include "FE/Core/Types.h"
 #include "FE/LevelSet/LevelSetWallContactConstraint.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Systems/AcceptedStageRecords.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 #include "FE/Systems/SystemCollectives.h"
@@ -75,7 +75,7 @@ public:
   ContactStageParticipant(
       const svmp::FE::timestepping::StepContext& context,
       bool has_dynamic_contact_stage,
-      std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+      std::span<const svmp::FE::level_set::FunctionalGroupDeclaration>
           free_surface_declarations,
       svmp::FE::GlobalIndex fitted_ale_operator_stage_state_size);
 
@@ -99,7 +99,7 @@ public:
       std::uint64_t pending_pre_maintenance_endpoint_state_revision);
 
   bool has_dynamic_contact_stage{false};
-  std::vector<FreeSurfaceAcceptedContactStageState>
+  std::vector<svmp::FE::level_set::AcceptedInterfaceStage>
       pending_contact_stages;
   std::vector<svmp::FE::level_set::LevelSetWallContactConstraint>
       pending_contact_stage_constraints;

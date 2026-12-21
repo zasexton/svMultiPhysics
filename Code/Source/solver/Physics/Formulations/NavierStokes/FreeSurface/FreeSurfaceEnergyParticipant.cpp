@@ -19,8 +19,9 @@
 #include "FE/Systems/MeshBoundaryRecordSupport.h"
 #include "FE/TimeStepping/StepController.h"
 #include "FE/TimeStepping/StepIntegration.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "Physics/Formulations/NavierStokes/IncompressibleNavierStokesVMSModule.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include <algorithm>
 #include <array>
@@ -80,26 +81,35 @@ void keepConsolePrecision()
   oopCout() << std::setprecision(17);
 }
 
+using FunctionalChannel = post::FreeSurfaceFunctionalChannel;
+
+/// The real at @p position of a functional-group record row, or null when the row holds none there.
+const svmp::FE::Real* recordReal(const std::vector<svmp::FE::RecordValue>& row, std::size_t position) noexcept
+{
+  return position < row.size() ? std::get_if<svmp::FE::Real>(&row[position]) : nullptr;
+}
+
 } // namespace
 
 EnergyParticipant::EnergyParticipant(const svmp::FE::timestepping::StepContext& context)
     : svmp::FE::timestepping::StepContext(context),
       free_surface_boundary_energy_declaration(
-          svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*context.sim.fe_system)
-              .externalBoundaryEnergyDeclaration())
+          svmp::FE::level_set::functionalGroupHistory(std::as_const(*context.sim.fe_system))
+              .externalWorkCoverage())
 {
   free_surface_declarations =
-      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations();
+      svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
   free_surface_acceptance_coverage =
-      requireCommunicatorConsistentAcceptedFunctionalCoverage(
+      svmp::FE::level_set::requireFunctionalGroupCoverage(
           free_surface_declarations,
-          active_comm);
+          active_comm,
+          functionalGroupCoverageTexts);
   has_free_surface_functional =
-      free_surface_acceptance_coverage.has_functional;
+      free_surface_acceptance_coverage.has_group;
   has_dynamic_contact_stage =
-      free_surface_acceptance_coverage.has_dynamic_contact;
+      free_surface_acceptance_coverage.has_stage_group;
   free_surface_residual_work_declarations =
-      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).workChannelDeclarations();
+      svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).residualWork();
   const auto [minimum_residual_work_declaration_count,
               maximum_residual_work_declaration_count] =
       collectiveMinMaxUint64(
@@ -662,8 +672,8 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
           account);
       if (account.post_transport.has_value()) {
         const auto history =
-            svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system)
-                .acceptedFunctionalHistory();
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system))
+                .history();
         const auto declaration_count =
             free_surface_declarations.size();
         if (declaration_count == 0u ||
@@ -675,10 +685,10 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
         const auto preceding_group =
             history.last(declaration_count);
         const auto preceding_step =
-            preceding_group.front().accepted_step;
+            preceding_group.front().stamp.step;
         const auto preceding_time =
             static_cast<double>(
-                preceding_group.front().accepted_time);
+                preceding_group.front().stamp.time);
         const auto preceding_state_revision =
             preceding_group.front().state_revision;
         const auto preceding_extension_map_revision =
@@ -713,58 +723,58 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
           const auto& record = preceding_group[index];
           const auto& declaration =
               free_surface_declarations[index];
-          if (record.accepted_step != preceding_step ||
-              record.accepted_time !=
-                  preceding_group.front().accepted_time ||
+          const auto* surface_energy = recordReal(record.values, FunctionalChannel::liquid_gas_surface_energy);
+          const auto* young_energy = recordReal(record.values, FunctionalChannel::young_wall_energy);
+          const auto* gravitational_energy = recordReal(record.values, FunctionalChannel::gravitational_energy);
+          if (record.stamp.step != preceding_step ||
+              record.stamp.time !=
+                  preceding_group.front().stamp.time ||
               record.state_revision !=
                   preceding_state_revision ||
               record.extension_map_revision !=
                   preceding_extension_map_revision ||
-              record.declaration.interface_marker !=
-                  declaration.interface_marker ||
-              acceptedFunctionalDeclarationContentKey(
+              record.declaration.interface.interface_marker !=
+                  declaration.interface.interface_marker ||
+              svmp::FE::level_set::functionalGroupContentKey(
                   record.declaration) !=
-                  acceptedFunctionalDeclarationContentKey(
+                  svmp::FE::level_set::functionalGroupContentKey(
                   declaration) ||
-              !std::isfinite(
-                  record.state.liquid_gas_surface_energy) ||
-              !std::isfinite(record.state.young_wall_energy) ||
+              surface_energy == nullptr || young_energy == nullptr ||
+              !std::isfinite(*surface_energy) ||
+              !std::isfinite(*young_energy) ||
               record.geometry_revision.snapshot_revision_key ==
                   0u ||
               record.cut_topology_revision == 0u ||
-              record.active_volume_energy.has_value() !=
-                  declaration.active_volume_energy_parameters
-                      .has_value()) {
+              (gravitational_energy != nullptr) !=
+                  ((declaration.switches & post::active_volume_energy_switch) != 0u)) {
             throw std::logic_error(
                 "[svMultiPhysics::Application] The preceding accepted functional group has inconsistent ownership, order, provenance, or energy values.");
           }
           preceding_surface_wall_energy +=
               static_cast<double>(
-                  record.state.liquid_gas_surface_energy) +
+                  *surface_energy) +
               static_cast<double>(
-                  record.state.young_wall_energy);
+                  *young_energy);
           const auto set_key = static_cast<std::uint64_t>(
-              record.declaration.interface_marker);
+              record.declaration.interface.interface_marker);
           preceding_snapshot_set.emplace_back(
               set_key, record.geometry_revision.snapshot_revision_key);
           preceding_mesh_topology_set.emplace_back(
               set_key, record.geometry_revision.mesh_topology_revision);
           preceding_cut_topology_set.emplace_back(
               set_key, record.cut_topology_revision);
-          if (record.active_volume_energy.has_value()) {
+          if (gravitational_energy != nullptr) {
             if (preceding_gravitational_energy.has_value() ||
                 !std::isfinite(
-                    record.active_volume_energy
-                        ->gravitational_energy)) {
+                    *gravitational_energy)) {
               throw std::logic_error(
                   "[svMultiPhysics::Application] Physical maintenance endpoint channels require at most one finite active-volume energy owner.");
             }
             preceding_gravitational_energy =
                 static_cast<double>(
-                    record.active_volume_energy
-                        ->gravitational_energy);
+                    *gravitational_energy);
             active_volume_owner_interface_marker =
-                record.declaration.interface_marker;
+                record.declaration.interface.interface_marker;
           }
         }
         if (!std::isfinite(
@@ -840,7 +850,7 @@ void EnergyParticipant::recordAcceptedStepMaintenanceAccount(
 
 void EnergyParticipant::publishAcceptedEnergy(
     svmp::FE::timestepping::TimeHistory& h,
-    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState>
+    std::span<const svmp::FE::level_set::AcceptedInterfaceStage>
         pending_contact_stages)
 {
   bool accepted_complete_energy_record_connected = false;
@@ -954,49 +964,51 @@ void EnergyParticipant::publishAcceptedEnergy(
             accepted_functional_states[index];
         const auto& declaration =
             free_surface_declarations[index];
-        if (state.interface_marker !=
-                declaration.interface_marker ||
-            !std::isfinite(
-                state.state.liquid_gas_surface_energy) ||
-            !std::isfinite(state.state.young_wall_energy) ||
+        const auto* surface_energy = recordReal(state.values, FunctionalChannel::liquid_gas_surface_energy);
+        const auto* young_energy = recordReal(state.values, FunctionalChannel::young_wall_energy);
+        const auto* kinetic_energy = recordReal(state.values, FunctionalChannel::kinetic_energy);
+        const auto* gravitational_energy = recordReal(state.values, FunctionalChannel::gravitational_energy);
+        const bool energy_present = kinetic_energy != nullptr && gravitational_energy != nullptr;
+        if (state.declaration.interface.interface_marker !=
+                declaration.interface.interface_marker ||
+            surface_energy == nullptr || young_energy == nullptr ||
+            !std::isfinite(*surface_energy) ||
+            !std::isfinite(*young_energy) ||
             state.cut_topology_revision == 0u ||
-            state.active_volume_energy.has_value() !=
-                declaration.active_volume_energy_parameters
-                    .has_value()) {
+            energy_present !=
+                ((declaration.switches & post::active_volume_energy_switch) != 0u)) {
           throw std::logic_error(
               "[svMultiPhysics::Application] The current accepted functional group cannot be paired with the maintenance endpoint.");
         }
         current_liquid_gas_surface_energy +=
             static_cast<double>(
-                state.state.liquid_gas_surface_energy);
+                *surface_energy);
         current_solid_liquid_wall_energy +=
             static_cast<double>(
-                state.state.young_wall_energy);
+                *young_energy);
         const auto set_key =
-            static_cast<std::uint64_t>(state.interface_marker);
+            static_cast<std::uint64_t>(state.declaration.interface.interface_marker);
         current_snapshot_set.emplace_back(
             set_key, state.geometry_revision.snapshot_revision_key);
         current_mesh_topology_set.emplace_back(
             set_key, state.geometry_revision.mesh_topology_revision);
         current_cut_topology_set.emplace_back(
             set_key, state.cut_topology_revision);
-        if (state.active_volume_energy.has_value()) {
+        if (energy_present) {
           if (current_kinetic_energy.has_value() ||
               !std::isfinite(
-                  state.active_volume_energy->kinetic_energy) ||
+                  *kinetic_energy) ||
               !std::isfinite(
-                  state.active_volume_energy
-                      ->gravitational_energy)) {
+                  *gravitational_energy)) {
             throw std::logic_error(
                 "[svMultiPhysics::Application] The current accepted endpoint requires at most one finite active-volume energy owner.");
           }
           current_kinetic_energy =
               static_cast<double>(
-                  state.active_volume_energy->kinetic_energy);
+                  *kinetic_energy);
           current_gravitational_energy =
               static_cast<double>(
-                  state.active_volume_energy
-                      ->gravitational_energy);
+                  *gravitational_energy);
         }
       }
       if (!std::isfinite(
@@ -1177,7 +1189,7 @@ void EnergyParticipant::publishAcceptedEnergy(
         aggregation_residual, active_comm, aggregation_text);
 
     const auto functional_history =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).acceptedFunctionalHistory();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
     const auto declaration_count =
         free_surface_declarations.size();
     const bool functional_history_aligned =
@@ -1345,7 +1357,7 @@ void EnergyParticipant::recordRejectedAttempt(
   if (complete_free_surface_energy_connector_available &&
       free_surface_energy_history_contiguous) {
     const auto functional_history =
-        svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).acceptedFunctionalHistory();
+        svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
     const auto declaration_count =
         free_surface_declarations.size();
     if (h.stepIndex() < 0 ||

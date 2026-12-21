@@ -26,7 +26,7 @@
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "FE/Core/Types.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
@@ -34,7 +34,6 @@
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/OperatorStageMetadata.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
 #include "FE/TimeStepping/StepController.h"
 
 #include <cstddef>
@@ -150,7 +149,7 @@ struct FreeSurfaceAcceptedEnergyGroup
 };
 
 FreeSurfaceAcceptedEnergyGroup summarizeAcceptedFreeSurfaceEnergyGroup(
-    std::span<const svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalHistoryRecord> records);
+    std::span<const svmp::FE::level_set::FunctionalGroupRecord> records);
 
 /**
  * The complete record of the accepted step from @p before to @p after on

@@ -70,7 +70,7 @@
 #include <utility>
 #include <vector>
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FunctionalRecords.h"
+#include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 #include "../Support/DeclaredFreeSurfaceFunctionals.h"
 #include "../Support/TwoFluidConstantStateDeck.h"
 
@@ -78,6 +78,11 @@
 // (FE/LevelSet/Extension/LevelSetVelocityExtensionSeed.h).
 using svmp::FE::level_set::markVelocityExtensionTraceSupportCells;
 using svmp::FE::level_set::synchronizeVelocityExtensionTraceSupportMask;
+
+// Catalogue positions of the free-surface records (NavierStokesPostProcessing.h data).
+using StageWall = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceContactStageBoundaryChannel;
+using StageTotal = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceContactStageChannel;
+using svmp::Physics::test::rowValue;
 
 namespace {
 // Every small-cut aggregation prolongation report requested in this test
@@ -1799,7 +1804,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   functional_parameters.surface_tension = 1.0;
   application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
       *system,
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
+      svmp::Physics::test::FunctionalGroupDeclarationValues{
           .interface_marker = interface_marker,
           .level_set_field = phi,
           .velocity_field = velocity,
@@ -2958,16 +2963,16 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
         const auto expected_volume =
             svmp::FE::Real{3.0} * normal_offset;
         EXPECT_NEAR(
-            initial_functionals.front().state.owned_liquid_volume,
+            svmp::Physics::test::recordedGroup(initial_functionals.front()).state.owned_liquid_volume,
             expected_volume,
             1.0e-13);
         EXPECT_NEAR(
-            initial_functionals.front().state
+            svmp::Physics::test::recordedGroup(initial_functionals.front()).state
                 .liquid_gas_surface_energy,
             svmp::FE::Real{3.0},
             1.0e-13);
         EXPECT_NEAR(
-            initial_functionals.front().state.young_wall_energy,
+            svmp::Physics::test::recordedGroup(initial_functionals.front()).state.young_wall_energy,
             svmp::FE::Real{0.0},
             1.0e-13);
 
@@ -3013,16 +3018,16 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
             evaluateDeclaredAcceptedFunctionals(sim, {});
         ASSERT_EQ(final_functionals.size(), 1u);
         const auto volume_error = std::abs(
-            final_functionals.front().state.owned_liquid_volume -
+            svmp::Physics::test::recordedGroup(final_functionals.front()).state.owned_liquid_volume -
             expected_volume);
         const auto surface_energy_error = std::abs(
-            final_functionals.front().state
+            svmp::Physics::test::recordedGroup(final_functionals.front()).state
                 .liquid_gas_surface_energy -
             svmp::FE::Real{3.0});
         EXPECT_LE(volume_error, 1.0e-11);
         EXPECT_LE(surface_energy_error, 2.0e-10);
         EXPECT_NEAR(
-            final_functionals.front().state.young_wall_energy,
+            svmp::Physics::test::recordedGroup(final_functionals.front()).state.young_wall_energy,
             svmp::FE::Real{0.0},
             1.0e-13);
 
@@ -4066,7 +4071,7 @@ void runHydrostaticFixedGaugeMpiCase(
       evaluateDeclaredAcceptedFunctionals(sim, current);
   ASSERT_EQ(initial_functionals.size(), 1u);
   ASSERT_TRUE(
-      initial_functionals.front().active_volume_energy.has_value());
+      svmp::Physics::test::recordedGroup(initial_functionals.front()).active_volume_energy.has_value());
   const auto tangent_measure =
       spatial_dimension == 2 ? svmp::FE::Real{3.0}
                              : svmp::FE::Real{6.0};
@@ -4084,18 +4089,18 @@ void runHydrostaticFixedGaugeMpiCase(
   const auto expected_gravitational_energy =
       -density * gravity * active_first_moment;
   EXPECT_NEAR(
-      initial_functionals.front().state.owned_liquid_volume,
+      svmp::Physics::test::recordedGroup(initial_functionals.front()).state.owned_liquid_volume,
       expected_volume,
       1.0e-13);
   EXPECT_NEAR(
-      initial_functionals.front().state.liquid_gas_surface_energy,
+      svmp::Physics::test::recordedGroup(initial_functionals.front()).state.liquid_gas_surface_energy,
       tangent_measure,
       1.0e-13);
-  EXPECT_NEAR(initial_functionals.front().state.young_wall_energy,
+  EXPECT_NEAR(svmp::Physics::test::recordedGroup(initial_functionals.front()).state.young_wall_energy,
               svmp::FE::Real{0.0},
               1.0e-13);
   EXPECT_NEAR(
-      initial_functionals.front()
+      svmp::Physics::test::recordedGroup(initial_functionals.front())
           .active_volume_energy->gravitational_energy,
       expected_gravitational_energy,
       2.0e-13);
@@ -4223,21 +4228,21 @@ void runHydrostaticFixedGaugeMpiCase(
       evaluateDeclaredAcceptedFunctionals(sim, certified_solution);
   ASSERT_EQ(final_functionals.size(), 1u);
   ASSERT_TRUE(
-      final_functionals.front().active_volume_energy.has_value());
+      svmp::Physics::test::recordedGroup(final_functionals.front()).active_volume_energy.has_value());
   const auto gravitational_energy_error = std::abs(
-      final_functionals.front()
+      svmp::Physics::test::recordedGroup(final_functionals.front())
           .active_volume_energy->gravitational_energy -
       expected_gravitational_energy);
   const auto volume_error = std::abs(
-      final_functionals.front().state.owned_liquid_volume -
+      svmp::Physics::test::recordedGroup(final_functionals.front()).state.owned_liquid_volume -
       expected_volume);
   const auto surface_energy_error = std::abs(
-      final_functionals.front().state.liquid_gas_surface_energy -
+      svmp::Physics::test::recordedGroup(final_functionals.front()).state.liquid_gas_surface_energy -
       tangent_measure);
   EXPECT_LE(gravitational_energy_error, 2.0e-10);
   EXPECT_LE(volume_error, 1.0e-11);
   EXPECT_LE(surface_energy_error, 2.0e-10);
-  EXPECT_NEAR(final_functionals.front().state.young_wall_energy,
+  EXPECT_NEAR(svmp::Physics::test::recordedGroup(final_functionals.front()).state.young_wall_energy,
               svmp::FE::Real{0.0},
               1.0e-13);
 
@@ -4851,7 +4856,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   }
   application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
       *system,
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration{
+      svmp::Physics::test::FunctionalGroupDeclarationValues{
           .interface_marker = 721,
           .level_set_field = phi,
           .velocity_field = velocity,
@@ -5300,8 +5305,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
               accepted_endpoint.size()),
           activeFESystemCommunicator(*sim.fe_system));
   const auto declarations =
-      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system)
-          .functionalDeclarations();
+      svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
   EXPECT_THROW((void)evaluateAcceptedFreeSurfaceContactStages(
       *sim.fe_system, declarations,
       svmp::FE::timestepping::endpointTimeLevel(0.10),
@@ -5319,7 +5323,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto contact_stage_constraints =
       captureAcceptedContactStageWallConstraints(
           *sim.fe_system,
-          svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).functionalDeclarations(),
+          svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
           contact_stages);
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration contact_protection_request_configuration;
   contact_protection_request_configuration.transport.conservative_phase.phase_indicator.field_name =
@@ -5426,9 +5430,9 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       accepted_state_revision,
       contact_stages));
   const auto functional_history =
-      svmp::Physics::formulations::navier_stokes::free_surface::functionalRecords(*sim.fe_system).acceptedFunctionalHistory();
+      svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
   ASSERT_EQ(functional_history.size(), 1u);
-  const auto& functional_record = functional_history.front();
+  const auto functional_record = svmp::Physics::test::recordedGroup(functional_history.front());
   EXPECT_EQ(functional_record.accepted_step, 2u);
   EXPECT_EQ(
       functional_record.pre_maintenance_endpoint_state_revision,
@@ -5456,43 +5460,45 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   }
   ASSERT_TRUE(functional_record.contact_stage.has_value());
   const auto& contact_stage = *functional_record.contact_stage;
+  const auto stage_total = [&](std::size_t position) { return rowValue<svmp::FE::Real>(contact_stage.values, position); };
   EXPECT_EQ(
       contact_stage.endpoint_state_revision,
       functional_record.pre_maintenance_endpoint_state_revision);
   EXPECT_DOUBLE_EQ(contact_stage.stage_level.state_time, svmp::FE::Real{0.10});
   EXPECT_DOUBLE_EQ(contact_stage.stage_level.stage_fraction, svmp::FE::Real{1.0});
-  EXPECT_NEAR(contact_stage.state.owned_contact_measure, 2.0, 1.0e-12);
-  EXPECT_NEAR(contact_stage.state.line_friction_dissipation,
+  EXPECT_NEAR(stage_total(StageTotal::contact_stage_measure), 2.0, 1.0e-12);
+  EXPECT_NEAR(stage_total(StageTotal::contact_stage_line_friction_dissipation),
               0.25,
               1.0e-12);
-  EXPECT_NEAR(contact_stage.state.owned_wetted_wall_measure,
+  EXPECT_NEAR(stage_total(StageTotal::contact_stage_wetted_wall_measure),
               1.0,
               1.0e-12);
-  EXPECT_NEAR(contact_stage.state.wall_slip_dissipation,
+  EXPECT_NEAR(stage_total(StageTotal::contact_stage_wall_slip_dissipation),
               0.125,
               1.0e-12);
-  EXPECT_NEAR(contact_stage.state.total_dissipation,
+  EXPECT_NEAR(stage_total(StageTotal::contact_stage_total_dissipation),
               0.375,
               1.0e-12);
-  ASSERT_EQ(contact_stage.state.walls.size(), 2u);
+  ASSERT_EQ(contact_stage.boundaries.size(), 2u);
   std::size_t contact_qpoints = 0u;
-  for (const auto& wall : contact_stage.state.walls) {
-    contact_qpoints += wall.owned_quadrature_point_count;
-    EXPECT_EQ(wall.motion,
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactMotion::Advancing);
-    ASSERT_TRUE(wall.mean_contact_speed.has_value());
-    ASSERT_TRUE(wall.mean_constitutive_residual.has_value());
-    EXPECT_NEAR(*wall.mean_contact_speed, 0.25, 1.0e-12);
-    EXPECT_NEAR(*wall.mean_constitutive_residual, 0.0, 1.0e-12);
-    EXPECT_NEAR(wall.contact_speed_squared_integral, 0.0625, 1.0e-12);
-    EXPECT_EQ(wall.owned_wetted_wall_quadrature_point_count, 2u);
-    EXPECT_NEAR(wall.owned_wetted_wall_measure, 0.5, 1.0e-12);
-    EXPECT_NEAR(wall.wall_slip_speed_squared_integral,
+  for (const auto& row : contact_stage.boundaries) {
+    const auto& wall = row.values;
+    contact_qpoints += rowValue<std::uint64_t>(wall, StageWall::contact_qpoints);
+    EXPECT_EQ(rowValue<std::uint64_t>(wall, StageWall::contact_motion),
+              static_cast<std::uint64_t>(svmp::FE::interfaces::SignCensus::Positive));
+    ASSERT_FALSE(std::holds_alternative<std::monostate>(wall[StageWall::contact_mean_speed]));
+    ASSERT_FALSE(std::holds_alternative<std::monostate>(wall[StageWall::contact_mean_constitutive_residual]));
+    EXPECT_NEAR(rowValue<svmp::FE::Real>(wall, StageWall::contact_mean_speed), 0.25, 1.0e-12);
+    EXPECT_NEAR(rowValue<svmp::FE::Real>(wall, StageWall::contact_mean_constitutive_residual), 0.0, 1.0e-12);
+    EXPECT_NEAR(rowValue<svmp::FE::Real>(wall, StageWall::contact_speed_squared_integral), 0.0625, 1.0e-12);
+    EXPECT_EQ(rowValue<std::uint64_t>(wall, StageWall::contact_wetted_wall_qpoints), 2u);
+    EXPECT_NEAR(rowValue<svmp::FE::Real>(wall, StageWall::contact_wetted_wall_measure), 0.5, 1.0e-12);
+    EXPECT_NEAR(rowValue<svmp::FE::Real>(wall, StageWall::contact_wall_slip_speed_squared_integral),
                 0.03125,
                 1.0e-12);
-    EXPECT_NEAR(wall.wall_slip_dissipation, 0.0625, 1.0e-12);
-    ASSERT_TRUE(wall.mean_wall_slip_speed.has_value());
-    EXPECT_NEAR(*wall.mean_wall_slip_speed, 0.25, 1.0e-12);
+    EXPECT_NEAR(rowValue<svmp::FE::Real>(wall, StageWall::contact_wall_slip_dissipation), 0.0625, 1.0e-12);
+    ASSERT_FALSE(std::holds_alternative<std::monostate>(wall[StageWall::contact_mean_wall_slip_speed]));
+    EXPECT_NEAR(rowValue<svmp::FE::Real>(wall, StageWall::contact_mean_wall_slip_speed), 0.25, 1.0e-12);
   }
   EXPECT_EQ(contact_qpoints, 2u);
 
@@ -5769,8 +5775,7 @@ void buildRecorderScopeRun(RecorderScopeRun& run, int rank, int size)
   application_test::declared_free_surface_functionals::
       declareFreeSurfaceFunctionalWithForms(
           *system,
-          svmp::Physics::formulations::navier_stokes::free_surface::
-              FreeSurfaceDiscreteFunctionalDeclaration{
+          svmp::Physics::test::FunctionalGroupDeclarationValues{
                   .interface_marker = interface_marker,
                   .level_set_field = phi,
                   .velocity_field = velocity,
@@ -6025,8 +6030,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                                     {}, accepted, kinetic_previous);
   };
   // The functional history, written here as no production call writes it.
-  auto& history = run.sim.fe_system->attachment<fs::FunctionalRecordStore>()
-                      .functionals.history;
+  auto& history = run.sim.fe_system->attachment<svmp::FE::level_set::FunctionalGroupStore>()
+                      .groups.history;
   const bool printing_rank = svmp::FE::rank_log::oopShouldLog();
   std::vector<std::size_t> history_sizes;
   std::string refusal;
@@ -6044,11 +6049,16 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     EXPECT_NO_THROW(record(5u, 0.25, 0.05, accepted));
     history_sizes.push_back(history.size());
     if (!printing_rank) {
-      history.back().backward_euler_kinetic_work.reset();
+      // The endpoint-difference work group, absent.
+      using Channel = svmp::Physics::formulations::navier_stokes::post::FreeSurfaceFunctionalChannel;
+      for (std::size_t k = Channel::endpoint_difference_previous_velocity_revision;
+           k <= Channel::endpoint_difference_kinetic_identity_residual; ++k) {
+        history.back().values[k] = svmp::FE::RecordValue{};
+      }
     }
     EXPECT_NO_THROW(record(6u, 0.3, 0.05, accepted));
     history_sizes.push_back(history.size());
-    history.back().declaration.owner_component =
+    history.back().declaration.owner =
         "ApplicationDriverLevelSetWorkflowsMPI.RecorderScope.Changed";
     try {
       record(7u, 0.35, 0.05, accepted);
@@ -6138,29 +6148,29 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   const auto phi = system->addField(svmp::FE::systems::FieldSpec{
       .name = "phi", .space = scalar_space, .components = 1});
   {
-    auto records = fs::functionalRecords(*system);
+    auto records = svmp::FE::level_set::functionalGroupHistory(*system);
     fs::FreeSurfaceDiscreteFunctionalParameters parameters;
     parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
     parameters.surface_tension = svmp::FE::Real{0.65};
-    records.declareFunctional(fs::FreeSurfaceDiscreteFunctionalDeclaration{
+    svmp::Physics::test::declareFunctionalGroup(*system, svmp::Physics::test::FunctionalGroupDeclarationValues{
         .interface_marker = 733,
         .level_set_field = phi,
         .geometry_domain_id = "mpi_energy_scope",
         .parameters = parameters,
         .owner_component = "ApplicationDriverLevelSetWorkflowsMPI.EnergyScope",
-    });
+    }.build());
     using Channel = fs::FreeSurfaceResidualWorkChannel;
     for (const auto channel :
          {Channel::Convection, Channel::PressureContinuity,
           Channel::NonconservativeBodyForce, Channel::WeakBoundary,
           Channel::VmsPspg, Channel::CutStabilization, Channel::GhostPenalty}) {
-      records.declareWorkChannel(svmp::FE::systems::ResidualWorkDeclaration{
-          .channel = fs::freeSurfaceResidualWorkChannelName(channel),
+      records.declareResidualWork(svmp::FE::systems::ResidualWorkDeclaration{
+          .channel = std::string(svmp::Physics::formulations::navier_stokes::free_surface::residualWorkChannelNames[static_cast<std::size_t>(channel)]),
           .source = {.applicability =
                          svmp::FE::systems::EnergyChannelApplicability::NotApplicable,
                      .owner = std::string("EnergyScope.") +
-                              fs::freeSurfaceResidualWorkChannelName(channel)},
-      });
+                              std::string(svmp::Physics::formulations::navier_stokes::free_surface::residualWorkChannelNames[static_cast<std::size_t>(channel)])},
+      }, fs::residualWorkChannelNames, fs::freeSurfaceResidualWorkTexts());
     }
   }
   ASSERT_NO_THROW(
@@ -7364,7 +7374,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     GTEST_SKIP() << "This collective provenance fixture requires two ranks.";
   }
 
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration
+  svmp::Physics::test::FunctionalGroupDeclarationValues
       inconsistent_declaration;
   if (rank == 0) {
     inconsistent_declaration.parameters.dynamic_contact_coefficients
@@ -7372,13 +7382,14 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
             svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDynamicContactCoefficient{});
   }
   const std::array<
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration,
+      svmp::FE::level_set::FunctionalGroupDeclaration,
       1u>
       inconsistent_declarations{{inconsistent_declaration}};
   bool local_declaration_mismatch_rejected = false;
   try {
-    (void)requireCommunicatorConsistentAcceptedFunctionalCoverage(
-        inconsistent_declarations, svmp::MeshComm::world());
+    (void)svmp::FE::level_set::requireFunctionalGroupCoverage(
+        inconsistent_declarations, svmp::MeshComm::world(),
+        svmp::Physics::formulations::navier_stokes::free_surface::functionalGroupCoverageTexts);
   } catch (const std::runtime_error&) {
     local_declaration_mismatch_rejected = true;
   }
@@ -7393,7 +7404,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                 MPI_COMM_WORLD);
   EXPECT_EQ(communicator_declaration_rejection, 1);
 
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration
+  svmp::Physics::test::FunctionalGroupDeclarationValues
       inconsistent_method_declaration;
   inconsistent_method_declaration.interface_marker = 701;
   if (rank == 0) {
@@ -7405,14 +7416,15 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
             PrerequisiteOnly;
   }
   const std::array<
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration,
+      svmp::FE::level_set::FunctionalGroupDeclaration,
       1u>
       inconsistent_method_declarations{{
           inconsistent_method_declaration}};
   bool local_method_mismatch_rejected = false;
   try {
-    (void)requireCommunicatorConsistentAcceptedFunctionalCoverage(
-        inconsistent_method_declarations, svmp::MeshComm::world());
+    (void)svmp::FE::level_set::requireFunctionalGroupCoverage(
+        inconsistent_method_declarations, svmp::MeshComm::world(),
+        svmp::Physics::formulations::navier_stokes::free_surface::functionalGroupCoverageTexts);
   } catch (const std::runtime_error&) {
     local_method_mismatch_rejected = true;
   }
@@ -7557,13 +7569,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
                 MPI_COMM_WORLD);
   EXPECT_EQ(communicator_signed_zero_rejection, 1);
 
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState stage;
+  svmp::Physics::test::AcceptedContactStageStates stage;
   stage.stage_level = rank_inconsistent_operator_stage.time_level;
   stage.previous_state_revision = content_revision;
   stage.endpoint_state_revision = 17u;
   stage.stage_state_revision = 19u;
   stage.geometry_revision.snapshot_revision_key = 23u;
-  std::vector<svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceAcceptedContactStageState>
+  std::vector<svmp::Physics::test::AcceptedContactStageStates>
       stages{stage};
   const auto endpoint_revision_before_rejected_bind =
       stages.front().endpoint_state_revision;
@@ -7724,8 +7736,8 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
        .mobility = 0.5,
        .slip_length = 0.2,
        .dynamic_viscosity = 0.4});
-  fs::functionalRecords(*system).declareFunctional(
-      fs::FreeSurfaceDiscreteFunctionalDeclaration{
+  svmp::Physics::test::declareFunctionalGroup(*system,
+      svmp::Physics::test::FunctionalGroupDeclarationValues{
           .interface_marker = interface_marker,
           .level_set_field = phi,
           .velocity_field = velocity,
@@ -7764,7 +7776,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   // The text the context raises on this rank when this rank's stage is at
   // @p level.
   const auto outcome = [&](const Level& level) {
-    fs::FreeSurfaceAcceptedContactStageState stage;
+    svmp::Physics::test::AcceptedContactStageStates stage;
     stage.stage_level = level;
     stage.previous_state_revision = 11u;
     stage.endpoint_state_revision = 12u;
@@ -7774,13 +7786,13 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
     stage.geometry_revision.interface_marker = interface_marker;
     stage.geometry_revision.source_value_revision = 5u;
     stage.geometry_revision.snapshot_revision_key = 17u;
-    stage.state.snapshot_revision_key = 17u;
     stage.state.walls.emplace_back();
     stage.state.walls.back().boundary_marker = wall_marker;
-    const std::vector<fs::FreeSurfaceAcceptedContactStageState> stages{stage};
+    const std::vector<svmp::Physics::test::AcceptedContactStageStates> stages{stage};
     try {
       (void)resolveLevelSetWallAwareMaintenanceContext(
-          sim, history, phi, svmp::FE::Real{0.10}, stages, {});
+          sim, history, phi, svmp::FE::Real{0.10},
+          svmp::Physics::test::feForms<svmp::FE::level_set::AcceptedInterfaceStage>(stages), {});
     } catch (const std::exception& e) {
       return std::string(e.what());
     }

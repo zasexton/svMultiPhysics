@@ -8,6 +8,7 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactOperatorStageCapture.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/ContactStageParticipant.h"
+#include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 
 #include "FE/Backends/Interfaces/BackendFactory.h"
 #include "FE/Backends/Interfaces/GenericVector.h"
@@ -316,15 +317,17 @@ ts::TimeHistory attemptClock(std::uint64_t start,
     return history;
 }
 
-free_surface::FreeSurfaceDiscreteFunctionalDeclaration contactDeclaration(
+/// A declaration whose walls @p wall_markers (in this order) are evaluated at
+/// the contact stage under a dynamic law, with no level-set or velocity field.
+svmp::FE::level_set::FunctionalGroupDeclaration contactDeclaration(
     const std::vector<int>& wall_markers)
 {
-    free_surface::FreeSurfaceDiscreteFunctionalDeclaration declaration;
+    svmp::Physics::test::FunctionalGroupDeclarationBuilder declaration(0, svmp::FE::INVALID_FIELD_ID, "", "");
+    declaration.velocityField(svmp::FE::INVALID_FIELD_ID);
     for (const int marker : wall_markers) {
-        declaration.parameters.dynamic_contact_coefficients.push_back(
-            free_surface::FreeSurfaceDynamicContactCoefficient{.boundary_marker = marker});
+        declaration.contactWall(marker, 0.0, free_surface::FreeSurfaceContactLaw::DynamicRenE, 0.0, 0.0, 0.0);
     }
-    return declaration;
+    return declaration.build();
 }
 
 } // namespace
@@ -486,7 +489,7 @@ TEST(OperatorStageCapture, AcceptedStageRevisionGoldens)
               0x91d1bfba855c1606u);
 
     // Before and after binding to the accepted endpoint revision 11.
-    std::vector<free_surface::FreeSurfaceAcceptedContactStageState> stages(2u);
+    std::vector<svmp::FE::level_set::AcceptedInterfaceStage> stages(2u);
     stages[0].stage_level = ts::endpointTimeLevel(fromBits(kT11));
     stages[1].stage_level = half_level;
     for (auto& stage : stages) {
@@ -521,7 +524,7 @@ TEST(OperatorStageCapture, WallBoundaryFingerprintGoldens)
 {
     using svmp::FE::testing::quad_cut::SingleQuadBoundaryMesh;
     const SingleQuadBoundaryMesh one_face(/*marker=*/7);
-    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> one_wall{
+    const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> one_wall{
         contactDeclaration({7})};
     EXPECT_EQ(free_surface::dynamicContactWallBoundaryFingerprint(one_face, one_wall),
               0x1ccd8e7184669dfdu);
@@ -530,7 +533,7 @@ TEST(OperatorStageCapture, WallBoundaryFingerprintGoldens)
                                            /*owner_rank=*/0, /*owned=*/true,
                                            svmp::FE::ElementType::Quad4, {},
                                            /*expose_opposite_face=*/true);
-    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> two_walls{
+    const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> two_walls{
         contactDeclaration({9, 7}), contactDeclaration({7})};
     EXPECT_EQ(free_surface::dynamicContactWallBoundaryFingerprint(two_faces, two_walls),
               0x0f9dcd3c614c0d11u);
@@ -558,9 +561,9 @@ TEST(OperatorStageCapture, OverlayWritesTheCapturedSlicesBitForBit)
         systems::FieldSpec{.name = "q", .space = scalar, .components = 1});
     system.setup();
     auto declaration = contactDeclaration({1});
-    declaration.level_set_field = level_set;
-    declaration.velocity_field = transported;
-    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> declarations{
+    declaration.interface.level_set_field = level_set;
+    declaration.fields.front().requirement.field = transported;
+    const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> declarations{
         declaration};
 
     const auto size = static_cast<std::size_t>(system.dofHandler().getNumDofs());
@@ -645,16 +648,16 @@ TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
     (void)system.addField(systems::FieldSpec{.name = "q", .space = scalar, .components = 1});
     system.setup();
     auto declaration = contactDeclaration({1});
-    declaration.level_set_field = level_set;
-    declaration.velocity_field = transported;
-    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> declarations{declaration};
+    declaration.interface.level_set_field = level_set;
+    declaration.fields.front().requirement.field = transported;
+    const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> declarations{declaration};
     const auto size = static_cast<std::size_t>(system.dofHandler().getNumDofs());
     std::vector<Real> values(size);
     for (std::size_t i = 0u; i < size; ++i) {
         values[i] = Real{0.5} + static_cast<Real>(i);
     }
     const systems::CollectiveCommunicator one_rank{};
-    const auto capture = [&](std::span<const free_surface::FreeSurfaceDiscreteFunctionalDeclaration> fields,
+    const auto capture = [&](std::span<const svmp::FE::level_set::FunctionalGroupDeclaration> fields,
                              const svmp::FE::backends::GenericVector& state) {
         try {
             (void)systems::captureFieldSlicesCollectively(system, free_surface::dynamicContactStageFields(fields),
@@ -673,14 +676,14 @@ TEST(OperatorStageCapture, SliceCaptureAndOverlayRefusalsKeepTheirTexts)
     const auto other_size = factory->createVector(static_cast<svmp::FE::GlobalIndex>(size + 1u));
     EXPECT_EQ(capture(declarations, *other_size),
               "invalid_argument: Dynamic-contact operator-stage retention requires the current full FE state layout.");
-    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> without_contact{
-        free_surface::FreeSurfaceDiscreteFunctionalDeclaration{}};
+    const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> without_contact{
+        contactDeclaration({})};
     EXPECT_EQ(capture(without_contact, *state),
               "invalid_argument: Dynamic-contact operator-stage retention requires at least one declared "
               "level-set/velocity field pair.");
     auto invalid = declaration;
-    invalid.velocity_field = svmp::FE::INVALID_FIELD_ID;
-    EXPECT_EQ(capture(std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration>{invalid}, *state),
+    invalid.fields.front().requirement.field = svmp::FE::INVALID_FIELD_ID;
+    EXPECT_EQ(capture(std::vector<svmp::FE::level_set::FunctionalGroupDeclaration>{invalid}, *state),
               "invalid_argument: Dynamic-contact operator-stage retention found an invalid field.");
 
     // Owned rows through a sparse test vector: reversed, or without row 0 of
@@ -986,9 +989,9 @@ TEST(OperatorStageCapture, StageEvaluationRefusesAnIncompleteProvenance)
     const auto transported = system.addField(systems::FieldSpec{.name = "u", .space = vector, .components = 3});
     system.setup();
     auto declaration = contactDeclaration({1});
-    declaration.level_set_field = level_set;
-    declaration.velocity_field = transported;
-    const std::vector<free_surface::FreeSurfaceDiscreteFunctionalDeclaration> declarations{declaration};
+    declaration.interface.level_set_field = level_set;
+    declaration.fields.front().requirement.field = transported;
+    const std::vector<svmp::FE::level_set::FunctionalGroupDeclaration> declarations{declaration};
     const std::vector<Real> solution(static_cast<std::size_t>(system.dofHandler().getNumDofs()), 0.0);
 
     const std::string incomplete =

@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include "Physics/Formulations/NavierStokes/FreeSurface/AcceptedFunctionalRecorder.h"
+#include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 
 #include "FE/Core/LogRecord.h"
 #include "FE/Core/RankLog.h"
@@ -27,79 +28,71 @@
 
 namespace {
 
-using svmp::Physics::formulations::navier_stokes::free_surface::acceptedFunctionalDeclarationContentKey;
-using svmp::Physics::formulations::navier_stokes::free_surface::AcceptedFreeSurfaceDiscreteFunctionalState;
+using svmp::FE::level_set::FunctionalGroupDeclaration;
+using svmp::FE::level_set::FunctionalGroupRecord;
 using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceBackwardEulerKineticWorkState;
 using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod;
-using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalDeclaration;
-using svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalHistoryRecord;
 using svmp::Physics::formulations::navier_stokes::free_surface::kineticWorkBindingFailure;
 using svmp::Physics::formulations::navier_stokes::free_surface::kineticWorkBindingRecord;
 
-FreeSurfaceDiscreteFunctionalDeclaration declaration()
+/// The declaration's content key (the FE functional group's).
+std::uint64_t acceptedFunctionalDeclarationContentKey(const FunctionalGroupDeclaration& declaration)
 {
-    FreeSurfaceDiscreteFunctionalDeclaration result{};
-    result.interface_marker = 4;
-    result.level_set_field = 2;
-    result.velocity_field = 0;
-    result.geometry_domain_id = "liquid";
-    result.parameters.surface_tension = 0.07;
-    result.parameters.volume_multiplier = 1.0;
-    result.owner_component = "test";
-    return result;
+    return svmp::FE::level_set::functionalGroupContentKey(declaration);
 }
 
-/// A second declaration, on another interface.
-FreeSurfaceDiscreteFunctionalDeclaration secondDeclaration()
+FunctionalGroupDeclaration declaration()
+{
+    return svmp::Physics::test::FunctionalGroupDeclarationBuilder(4, 2, "liquid", "test")
+        .velocityField(0)
+        .coefficient("surface_tension", svmp::FE::Real{0.07})
+        .coefficient("volume_multiplier", svmp::FE::Real{1.0})
+        .build();
+}
+
+FunctionalGroupDeclaration secondDeclaration()
 {
     auto result = declaration();
-    result.interface_marker = 5;
+    result.interface.interface_marker = 5;
     return result;
 }
 
-/// An accepted state, with kinetic work from the previous revision to the
-/// endpoint revision of @p work when it is given.
-AcceptedFreeSurfaceDiscreteFunctionalState acceptedState(
+FunctionalGroupRecord acceptedState(
     std::optional<std::pair<std::uint64_t, std::uint64_t>> work = std::nullopt)
 {
-    AcceptedFreeSurfaceDiscreteFunctionalState result{};
+    svmp::Physics::test::AcceptedFunctionalGroupStates result{};
     if (work.has_value()) {
         result.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
             .previous_velocity_revision = work->first,
             .endpoint_velocity_revision = work->second,
         };
     }
-    return result;
+    return result.record(declaration());
 }
 
-/// The history record of @p step for @p declared, with kinetic work whose
-/// endpoint revision is @p endpoint_revision when it is given.
-FreeSurfaceDiscreteFunctionalHistoryRecord historyRecord(
+FunctionalGroupRecord historyRecord(
     std::uint64_t step,
-    FreeSurfaceDiscreteFunctionalDeclaration declared,
+    FunctionalGroupDeclaration declared,
     std::optional<std::uint64_t> endpoint_revision = std::nullopt)
 {
-    FreeSurfaceDiscreteFunctionalHistoryRecord result{};
-    result.accepted_step = step;
-    result.accepted_time = 0.05 * static_cast<double>(step);
-    result.dt = 0.05;
-    result.declaration = std::move(declared);
+    svmp::Physics::test::AcceptedFunctionalGroupStates states{};
     if (endpoint_revision.has_value()) {
-        result.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
+        states.backward_euler_kinetic_work = FreeSurfaceBackwardEulerKineticWorkState{
             .previous_velocity_revision = *endpoint_revision,
             .endpoint_velocity_revision = *endpoint_revision,
         };
     }
+    auto result = states.record(declared);
+    result.stamp = {.step = step, .time = 0.05 * static_cast<double>(step), .dt = 0.05};
     return result;
 }
 
-/// kineticWorkBindingFailure on owned inputs.
 std::string bindingFailure(
     std::uint64_t accepted_step,
     double dt,
-    const std::vector<AcceptedFreeSurfaceDiscreteFunctionalState>& states,
-    const std::vector<FreeSurfaceDiscreteFunctionalHistoryRecord>& history,
-    const std::vector<FreeSurfaceDiscreteFunctionalDeclaration>& declarations)
+    const std::vector<FunctionalGroupRecord>& states,
+    const std::vector<FunctionalGroupRecord>& history,
+    const std::vector<FunctionalGroupDeclaration>& declarations)
 {
     return kineticWorkBindingFailure(accepted_step, dt, states, history, declarations);
 }
@@ -114,20 +107,20 @@ TEST(AcceptedFunctionalRecorder, ContentKeyIsDeterministicAndSeesTheDeclaredCont
 
     std::set<std::uint64_t> keys{key};
     auto marker = base;
-    marker.interface_marker = 5;
+    marker.interface.interface_marker = 5;
     keys.insert(acceptedFunctionalDeclarationContentKey(marker));
     auto field = base;
-    field.level_set_field = 7;
+    field.interface.level_set_field = 7;
     keys.insert(acceptedFunctionalDeclarationContentKey(field));
     auto domain = base;
-    domain.geometry_domain_id = "gas";
+    domain.interface.domain_id = "gas";
     keys.insert(acceptedFunctionalDeclarationContentKey(domain));
     auto tension = base;
-    tension.parameters.surface_tension = 0.0725;
+    tension.coefficients.front() = svmp::FE::Real{0.0725};
     keys.insert(acceptedFunctionalDeclarationContentKey(tension));
     auto wall = base;
-    wall.parameters.young_wall_coefficients.push_back({});
-    wall.parameters.young_wall_coefficients.back().boundary_marker = 2;
+    wall.boundaries.push_back({});
+    wall.boundaries.back().marker = 2;
     keys.insert(acceptedFunctionalDeclarationContentKey(wall));
     EXPECT_EQ(keys.size(), 6u);
 }
@@ -135,9 +128,9 @@ TEST(AcceptedFunctionalRecorder, ContentKeyIsDeterministicAndSeesTheDeclaredCont
 TEST(AcceptedFunctionalRecorder, ContentKeyTreatsSignedZeroAsZero)
 {
     auto positive = declaration();
-    positive.parameters.surface_tension = 0.0;
+    positive.coefficients.front() = svmp::FE::Real{0.0};
     auto negative = declaration();
-    negative.parameters.surface_tension = -0.0;
+    negative.coefficients.front() = svmp::FE::Real{-0.0};
     EXPECT_EQ(acceptedFunctionalDeclarationContentKey(positive),
               acceptedFunctionalDeclarationContentKey(negative));
 }
@@ -146,11 +139,11 @@ TEST(AcceptedFunctionalRecorder, ContentKeySeesTheOwnerAndTheCapillaryMethod)
 {
     const auto key = acceptedFunctionalDeclarationContentKey(declaration());
     auto owner = declaration();
-    owner.owner_component = "another owner";
+    owner.owner = "another owner";
     EXPECT_NE(acceptedFunctionalDeclarationContentKey(owner), key);
     auto method = declaration();
-    method.capillary_balance_method =
-        FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity;
+    method.selectors.front().value =
+        static_cast<std::uint32_t>(FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity);
     EXPECT_NE(acceptedFunctionalDeclarationContentKey(method), key);
     EXPECT_NE(key, 0u);
 }
@@ -162,13 +155,13 @@ TEST(AcceptedFunctionalRecorder, ContentKeySeesTheOwnerAndTheCapillaryMethod)
 // failing state naming the reason.
 TEST(AcceptedFunctionalRecorder, KineticWorkBindingFailureNamesEachLocalReason)
 {
-    const std::vector<FreeSurfaceDiscreteFunctionalDeclaration> one{declaration()};
-    const std::vector<FreeSurfaceDiscreteFunctionalDeclaration> two{declaration(), secondDeclaration()};
+    const std::vector<FunctionalGroupDeclaration> one{declaration()};
+    const std::vector<FunctionalGroupDeclaration> two{declaration(), secondDeclaration()};
     const auto work = [](std::uint64_t previous, std::uint64_t endpoint) {
         return acceptedState(std::pair{previous, endpoint});
     };
     auto moved = declaration();
-    moved.owner_component = "another owner";
+    moved.owner = "another owner";
 
     // No state carries kinetic work.
     EXPECT_EQ(bindingFailure(2u, 0.05, {acceptedState()}, {historyRecord(1u, declaration(), 9u)}, one), "");
@@ -219,11 +212,11 @@ TEST(AcceptedFunctionalRecorderMPI, KineticWorkBindingRecordPrintsEachReasonOnTh
     if (svmp::FE::rank_log::oopTraceEnabled()) {
         GTEST_SKIP() << "SVMP_OOP_SOLVER_TRACE makes every rank print the root's records.";
     }
-    const std::vector<FreeSurfaceDiscreteFunctionalDeclaration> one{declaration()};
-    const std::vector<FreeSurfaceDiscreteFunctionalDeclaration> two{declaration(), secondDeclaration()};
+    const std::vector<FunctionalGroupDeclaration> one{declaration()};
+    const std::vector<FunctionalGroupDeclaration> two{declaration(), secondDeclaration()};
     const auto work = [] { return acceptedState(std::pair{std::uint64_t{7u}, std::uint64_t{8u}}); };
     auto moved = declaration();
-    moved.owner_component = "another owner";
+    moved.owner = "another owner";
     const bool printing_rank = svmp::FE::rank_log::oopShouldLog();
     const auto print = [](std::uint64_t step, const std::string& reason) {
         svmp::FE::logRecord(kineticWorkBindingRecord(step, reason));

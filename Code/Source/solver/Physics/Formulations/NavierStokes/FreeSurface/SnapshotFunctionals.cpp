@@ -8,6 +8,8 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 
 #include "FE/Interfaces/SnapshotFieldEvaluator.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -272,6 +274,37 @@ void assignContactMeans(const SnapshotSampleSummary::Marker& summary,
 }
 
 } // namespace
+
+FreeSurfaceDiscreteFunctionalParameters freeSurfaceDiscreteFunctionalParameters(
+    const FE::level_set::FunctionalGroupDeclaration& declaration)
+{
+    using Coefficient = post::FreeSurfaceFunctionalCoefficient;
+    using Wall = post::FreeSurfaceBoundaryCoefficient;
+    // A declared value, or the coefficient's default when the declaration gives none.
+    const auto real = [](const std::optional<FE::params::Value>& value) {
+        return value.has_value() ? FE::params::get<Real>(*value).value_or(Real{0.0}) : Real{0.0};
+    };
+    FreeSurfaceDiscreteFunctionalParameters parameters;
+    parameters.active_side = declaration.active_side;
+    parameters.surface_tension = real(declaration.coefficients[Coefficient::surface_tension]);
+    parameters.volume_multiplier = real(declaration.coefficients[Coefficient::volume_multiplier]);
+    for (const auto& boundary : declaration.boundaries) {
+        const Real angle = real(boundary.coefficients[Wall::equilibrium_contact_angle_radians]);
+        parameters.young_wall_coefficients.push_back(
+            {.boundary_marker = boundary.marker, .equilibrium_contact_angle_radians = angle});
+        if ((boundary.tags & StageEvaluated) == 0u) {
+            continue;
+        }
+        parameters.dynamic_contact_coefficients.push_back(
+            {.boundary_marker = boundary.marker,
+             .equilibrium_contact_angle_radians = angle,
+             .law = static_cast<FreeSurfaceContactLaw>(boundary.tags),
+             .mobility = real(boundary.coefficients[Wall::mobility]),
+             .slip_length = real(boundary.coefficients[Wall::slip_length]),
+             .dynamic_viscosity = real(boundary.coefficients[Wall::dynamic_viscosity])});
+    }
+    return parameters;
+}
 
 FreeSurfaceDiscreteFunctionalState freeSurfaceDiscreteFunctionalLayout(
     const LevelSetGeometrySnapshot& snapshot,

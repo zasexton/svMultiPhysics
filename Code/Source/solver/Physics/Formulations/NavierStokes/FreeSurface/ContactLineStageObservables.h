@@ -30,7 +30,8 @@
 #include "FE/Core/Types.h"
 #include "FE/LevelSet/LevelSetWallContactConstraint.h"
 #include "FE/Forms/FormExpr.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/FreeSurfaceRecordTypes.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
+#include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
 #include "FE/Systems/OperatorStageMetadata.h"
 #include "FE/Systems/SystemCollectives.h"
 
@@ -58,10 +59,23 @@ namespace svmp::Physics::formulations::navier_stokes::free_surface {
 /// stage time and the step length @p step_length.  Each stage's revision is
 /// FE::systems::acceptedStageRevision.  Collective over the system
 /// communicator.
-[[nodiscard]] std::vector<FreeSurfaceAcceptedContactStageState>
+/**
+ * @brief The accepted contact stage of @p provenance and the evaluator's
+ *        @p state, as the contact-stage catalogue's rows
+ *        (post::freeSurfaceContactStageCatalogue): its totals and one row per
+ *        wall, each value entered under its channel name and converted once
+ *        (FE::systems::rowFromValues).  The contact evaluator's thin mapping
+ *        onto the FE stage block.
+ */
+[[nodiscard]] FE::level_set::AcceptedInterfaceStage acceptedContactStageOf(
+    const FE::systems::AcceptedStageProvenance& provenance,
+    const FreeSurfaceDynamicContactState& state,
+    std::vector<std::pair<std::string, FE::Real>> declared_functional_masses);
+
+[[nodiscard]] std::vector<FE::level_set::AcceptedInterfaceStage>
 evaluateAcceptedFreeSurfaceContactStages(
     const FE::systems::FESystem& system,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration> declarations,
+    std::span<const FE::level_set::FunctionalGroupDeclaration> declarations,
     const FE::systems::OperatorStageMeasurementMetadata& stage_level,
     FE::Real step_length,
     std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision,
@@ -80,9 +94,9 @@ evaluateAcceptedFreeSurfaceContactStages(
 [[nodiscard]] std::vector<FE::level_set::LevelSetWallContactConstraint>
 captureAcceptedContactStageWallConstraints(
     const FE::systems::FESystem& system,
-    std::span<const FreeSurfaceDiscreteFunctionalDeclaration>
+    std::span<const FE::level_set::FunctionalGroupDeclaration>
         declarations,
-    std::span<const FreeSurfaceAcceptedContactStageState>
+    std::span<const FE::level_set::AcceptedInterfaceStage>
         accepted_contact_stages);
 
 } // namespace svmp::Physics::formulations::navier_stokes::free_surface
