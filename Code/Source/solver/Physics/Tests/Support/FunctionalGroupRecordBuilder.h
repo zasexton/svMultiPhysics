@@ -184,100 +184,6 @@ private:
 };
 
 /**
- * @brief A free-surface functional-group declaration of a test in the
- *        evaluators' coefficient form (SnapshotFunctionals' parameter
- *        types): build() states it by name (FunctionalGroupDeclarationBuilder).
- *
- * Every Young wall is a declared wall; a dynamic-contact coefficient is the
- * stage evaluation of the Young wall of its marker (its law the tag word;
- * a prescribed angle's zero mobility is no mobility), and of no wall when no
- * Young wall of that marker has its angle, so that the declaration is
- * refused as the evaluators' form refused it.  The velocity field is the
- * declaration's one field slot.
- */
-struct FunctionalGroupDeclarationValues {
-    int interface_marker{-1};
-    FE::FieldId level_set_field{FE::INVALID_FIELD_ID};
-    FE::FieldId velocity_field{FE::INVALID_FIELD_ID};
-    std::string geometry_domain_id{};
-    functional_group_detail::fs::FreeSurfaceDiscreteFunctionalParameters parameters{};
-    std::optional<functional_group_detail::fs::FreeSurfaceActiveVolumeEnergyParameters>
-        active_volume_energy_parameters{};
-    bool static_conservative_body_force_complete{false};
-    std::optional<functional_group_detail::fs::FreeSurfaceActiveVolumeDissipationParameters>
-        active_volume_dissipation_parameters{};
-    std::optional<functional_group_detail::fs::FreeSurfaceExternalPressurePowerParameters>
-        external_pressure_power_parameters{};
-    bool endpoint_functional_power_enabled{false};
-    functional_group_detail::fs::FreeSurfaceCapillaryBalanceMethod capillary_balance_method{
-        functional_group_detail::fs::FreeSurfaceCapillaryBalanceMethod::Unselected};
-    functional_group_detail::fs::FreeSurfaceCapillaryBalanceQualification capillary_balance_qualification{
-        functional_group_detail::fs::FreeSurfaceCapillaryBalanceQualification::Unselected};
-    std::string owner_component{};
-
-    // NOLINTNEXTLINE(google-explicit-constructor): a test passes either form where a declaration is taken.
-    operator FE::level_set::FunctionalGroupDeclaration() const { return build(); }
-
-    [[nodiscard]] FE::level_set::FunctionalGroupDeclaration build() const
-    {
-        namespace fs = functional_group_detail::fs;
-        using Wall = functional_group_detail::post::FreeSurfaceBoundaryCoefficient;
-        FunctionalGroupDeclarationBuilder builder(interface_marker, level_set_field, geometry_domain_id,
-                                                  owner_component);
-        builder.velocityField(velocity_field)
-            .side(parameters.active_side)
-            .coefficient("surface_tension", parameters.surface_tension)
-            .coefficient("volume_multiplier", parameters.volume_multiplier)
-            .select(capillary_balance_method, capillary_balance_qualification);
-        for (const auto& young : parameters.young_wall_coefficients) {
-            builder.wall(young.boundary_marker, young.equilibrium_contact_angle_radians);
-        }
-        for (const auto& contact : parameters.dynamic_contact_coefficients) {
-            const bool prescribed = contact.law == fs::FreeSurfaceContactLaw::PrescribedAngle;
-            builder.contactWall(contact.boundary_marker, contact.equilibrium_contact_angle_radians, contact.law,
-                                prescribed && contact.mobility == FE::Real{0.0}
-                                    ? std::nullopt
-                                    : std::optional<FE::Real>(contact.mobility),
-                                contact.slip_length, contact.dynamic_viscosity);
-        }
-        if (active_volume_energy_parameters.has_value()) {
-            builder.enable("active_volume_energy")
-                .coefficient("density", active_volume_energy_parameters->density)
-                .coefficient("gravitational_acceleration", active_volume_energy_parameters->gravitational_acceleration)
-                .coefficient("gravitational_reference_point",
-                             active_volume_energy_parameters->gravitational_reference_point);
-        }
-        builder.enable("static_conservative_body_force_complete", static_conservative_body_force_complete);
-        if (active_volume_dissipation_parameters.has_value()) {
-            builder.enable("active_volume_dissipation")
-                .coefficient("dynamic_viscosity", active_volume_dissipation_parameters->dynamic_viscosity);
-        }
-        if (external_pressure_power_parameters.has_value()) {
-            builder.enable("external_pressure_power")
-                .coefficient("external_pressure", external_pressure_power_parameters->external_pressure);
-        }
-        builder.enable("endpoint_functional_power", endpoint_functional_power_enabled);
-        auto declaration = builder.build();
-        // A stage wall without a Young wall of its marker and angle has no angle.
-        for (auto& boundary : declaration.boundaries) {
-            const bool young = std::any_of(
-                parameters.young_wall_coefficients.begin(), parameters.young_wall_coefficients.end(),
-                [&](const auto& candidate) {
-                    return candidate.boundary_marker == boundary.marker &&
-                           FE::params::get<FE::Real>(
-                               boundary.coefficients[Wall::equilibrium_contact_angle_radians].value_or(
-                                   FE::params::Value{FE::Real{-1.0}}))
-                                   .value_or(FE::Real{-1.0}) == candidate.equilibrium_contact_angle_radians;
-                });
-            if (!young) {
-                boundary.coefficients[Wall::equilibrium_contact_angle_radians] = std::nullopt;
-            }
-        }
-        return declaration;
-    }
-};
-
-/**
  * @brief An accepted contact stage of a test in the contact evaluator's form
  *        (SnapshotFunctionals' FreeSurfaceDynamicContactState): stage() is its
  *        FE stage block, through the evaluator's own mapping
@@ -297,41 +203,21 @@ struct AcceptedContactStageStates : FE::systems::AcceptedStageProvenance {
 };
 
 /**
- * @brief An accepted group of a test in the recorder's form (the states of
- *        free_surface::FreeSurfaceFunctionalGroupStates), with the record's
+ * @brief An accepted group of a test: the recorder's own form
+ *        (free_surface::FreeSurfaceFunctionalGroupStates), with the record's
  *        cut-topology revision, its contact stage and its centroid secants:
  *        record() is its FE record, through the recorder's own mapping
  *        (free_surface::functionalGroupRecordOf).
  */
-struct AcceptedFunctionalGroupStates {
-    int interface_marker{-1};
-    FE::interfaces::LevelSetGeometryRevision geometry_revision{};
+struct AcceptedFunctionalGroupStates : functional_group_detail::fs::FreeSurfaceFunctionalGroupStates {
     std::uint64_t cut_topology_revision{0};
-    bool geometry_pruning_occurred{false};
-    functional_group_detail::fs::FreeSurfaceDiscreteFunctionalState state{};
-    std::optional<functional_group_detail::fs::FreeSurfaceDiscreteFunctionalVariationState> endpoint_functional_power{};
-    std::optional<functional_group_detail::fs::FreeSurfaceActiveVolumeEnergyState> active_volume_energy{};
-    std::optional<functional_group_detail::fs::FreeSurfaceActiveVolumeDissipationState> active_volume_dissipation{};
-    std::optional<functional_group_detail::fs::FreeSurfaceExternalPressurePowerState> external_pressure_power{};
-    std::optional<functional_group_detail::fs::FreeSurfaceBackwardEulerKineticWorkState> backward_euler_kinetic_work{};
     std::optional<AcceptedContactStageStates> contact_stage{};
     std::vector<FE::interfaces::CentroidSecantKinematics> contact_line_kinematics{};
 
     [[nodiscard]] FE::level_set::FunctionalGroupRecord record(
         const FE::level_set::FunctionalGroupDeclaration& declaration) const
     {
-        auto record = functional_group_detail::fs::functionalGroupRecordOf(
-            functional_group_detail::fs::FreeSurfaceFunctionalGroupStates{
-                .interface_marker = interface_marker,
-                .geometry_revision = geometry_revision,
-                .geometry_pruning_occurred = geometry_pruning_occurred,
-                .state = state,
-                .endpoint_functional_power = endpoint_functional_power,
-                .active_volume_energy = active_volume_energy,
-                .active_volume_dissipation = active_volume_dissipation,
-                .external_pressure_power = external_pressure_power,
-                .backward_euler_kinetic_work = backward_euler_kinetic_work},
-            declaration);
+        auto record = functional_group_detail::fs::functionalGroupRecordOf(*this, declaration);
         record.cut_topology_revision = cut_topology_revision;
         if (contact_stage.has_value()) {
             record.stages = {contact_stage->stage()};
@@ -381,7 +267,7 @@ inline RecordedFunctionalGroup recordedGroup(const FE::level_set::FunctionalGrou
     return group;
 }
 
-/// The FE forms of the test forms @p values (declarations, stages).
+/// The FE forms of the test forms @p values (contact stages).
 template <class FeType, class TestType>
 inline std::vector<FeType> feForms(const std::vector<TestType>& values)
 {

@@ -272,11 +272,11 @@ TEST(FunctionalRecords,
         };
         return std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>{
             svmp::Physics::test::AcceptedFunctionalGroupStates{
-                .interface_marker = 91,
-                .geometry_revision = revision,
-                .cut_topology_revision = 102u,
-                .state = state,
-                .active_volume_energy = energy,
+                {.interface_marker = 91,
+                 .geometry_revision = revision,
+                 .state = state,
+                 .active_volume_energy = energy},
+                /*cut_topology_revision=*/102u,
             }};
     };
 
@@ -528,11 +528,11 @@ std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> goldenStates(
     const Real accepted_time = second_step ? 0.4 : 0.35;
     const Real dt = 0.05;
     svmp::Physics::test::AcceptedFunctionalGroupStates owner{
-        .interface_marker = kOwnerMarker,
-        .geometry_revision = golden.revision(kOwnerMarker, second_step ? 10u : 9u, snapshot),
-        .cut_topology_revision = second_step ? 103u : 102u,
-        .geometry_pruning_occurred = !second_step,
-        .state = ownerState(snapshot, 0.4),
+        {.interface_marker = kOwnerMarker,
+         .geometry_revision = golden.revision(kOwnerMarker, second_step ? 10u : 9u, snapshot),
+         .geometry_pruning_occurred = !second_step,
+         .state = ownerState(snapshot, 0.4)},
+        /*cut_topology_revision=*/second_step ? 103u : 102u,
     };
     fs::FreeSurfaceDiscreteFunctionalVariationState power{
         .snapshot_revision_key = snapshot,
@@ -636,10 +636,10 @@ std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> goldenStates(
             svmp::Physics::test::centroidSecants(*previous_owner_record, second_step ? 2u : 1u, stage);
     }
     svmp::Physics::test::AcceptedFunctionalGroupStates plain{
-        .interface_marker = kPlainMarker,
-        .geometry_revision = golden.revision(kPlainMarker, second_step ? 10u : 9u, second_step ? 112u : 111u),
-        .cut_topology_revision = second_step ? 113u : 112u,
-        .state = plainState(second_step ? 112u : 111u, second_step ? 0.81 : 0.8),
+        {.interface_marker = kPlainMarker,
+         .geometry_revision = golden.revision(kPlainMarker, second_step ? 10u : 9u, second_step ? 112u : 111u),
+         .state = plainState(second_step ? 112u : 111u, second_step ? 0.81 : 0.8)},
+        /*cut_topology_revision=*/second_step ? 113u : 112u,
     };
     return {owner, plain};
 }
@@ -985,12 +985,13 @@ TEST(FunctionalRecords, HistoryRecordRefusesAnOverflowedIdentityOperand)
     state.volume_constraint_potential = largest;
     state.total_potential = state.liquid_gas_surface_energy + state.young_wall_energy + largest;
     ASSERT_TRUE(std::isinf(state.volume_multiplier * state.owned_liquid_volume));
-    const std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> states{{
-        .interface_marker = kPlainMarker,
-        .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
-        .cut_topology_revision = 112u,
-        .state = state,
-    }};
+    const std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> states{
+        svmp::Physics::test::AcceptedFunctionalGroupStates{
+            {.interface_marker = kPlainMarker,
+             .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
+             .state = state},
+            /*cut_topology_revision=*/112u,
+        }};
     std::string refusal;
     const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
         try {
@@ -1199,12 +1200,13 @@ TEST(FunctionalRecords, HistoryRecordRefusesYoungEnergyOnAWallWithoutAnAngle)
     const auto states_with = [&](Real young_energy) {
         auto state = plainState(111u, 0.8);
         state.walls = {{.boundary_marker = 5, .young_wall_energy = young_energy}};
-        return std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>{{
-            .interface_marker = kPlainMarker,
-            .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
-            .cut_topology_revision = 112u,
-            .state = state,
-        }};
+        return std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>{
+            svmp::Physics::test::AcceptedFunctionalGroupStates{
+                {.interface_marker = kPlainMarker,
+                 .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
+                 .state = state},
+                /*cut_topology_revision=*/112u,
+            }};
     };
     const auto refused = states_with(1.0);
     try {
@@ -2082,45 +2084,45 @@ svmp::Physics::test::AcceptedFunctionalGroupStates pinHistoryState(
                                       power.volume_constraint_potential_variation;
 
     svmp::Physics::test::AcceptedFunctionalGroupStates accepted{
-        .interface_marker = kPinMarker,
-        .geometry_revision = pin.revision(second_step ? 73u : 72u, snapshot),
-        .cut_topology_revision = second_step ? 112u : 111u,
-        .geometry_pruning_occurred = !second_step,
-        .state = state,
-        .endpoint_functional_power = power,
-        .active_volume_energy =
-            fs::FreeSurfaceActiveVolumeEnergyState{
-                .snapshot_revision_key = snapshot,
-                .active_side = CutIntegrationSide::Positive,
-                .density = 1.25,
-                .gravitational_acceleration = {{0.375, -9.625, 0.0}},
-                .gravitational_reference_point = {{0.0, 0.5625, 0.0}},
-                .owned_quadrature_point_count = 6u,
-                .owned_liquid_volume = std::nextafter(Real{0.3125}, Real{1.0}),
-                .kinetic_energy = 0.40625,
-                .gravitational_energy = -1.15625,
-                .gravitational_potential_power = 0.28125,
-                .total_energy = 0.40625 + -1.15625,
-            },
-        .active_volume_dissipation =
-            fs::FreeSurfaceActiveVolumeDissipationState{
-                .snapshot_revision_key = snapshot,
-                .active_side = CutIntegrationSide::Positive,
-                .dynamic_viscosity = 0.046875,
-                .owned_quadrature_point_count = 6u,
-                .owned_liquid_volume = std::nextafter(std::nextafter(Real{0.3125}, Real{1.0}), Real{1.0}),
-                .bulk_viscous_dissipation_rate = 53 * u,
-            },
-        .external_pressure_power =
-            fs::FreeSurfaceExternalPressurePowerState{
-                .snapshot_revision_key = snapshot,
-                .active_side = CutIntegrationSide::Positive,
-                .external_pressure = 1.625,
-                .owned_quadrature_point_count = 12u,
-                .owned_liquid_gas_area = std::nextafter(Real{0.4375}, Real{1.0}),
-                .outward_liquid_volume_flux_rate = 0.09375,
-                .external_pressure_power = -1.625 * 0.09375,
-            },
+        {.interface_marker = kPinMarker,
+         .geometry_revision = pin.revision(second_step ? 73u : 72u, snapshot),
+         .geometry_pruning_occurred = !second_step,
+         .state = state,
+         .endpoint_functional_power = power,
+         .active_volume_energy =
+             fs::FreeSurfaceActiveVolumeEnergyState{
+                 .snapshot_revision_key = snapshot,
+                 .active_side = CutIntegrationSide::Positive,
+                 .density = 1.25,
+                 .gravitational_acceleration = {{0.375, -9.625, 0.0}},
+                 .gravitational_reference_point = {{0.0, 0.5625, 0.0}},
+                 .owned_quadrature_point_count = 6u,
+                 .owned_liquid_volume = std::nextafter(Real{0.3125}, Real{1.0}),
+                 .kinetic_energy = 0.40625,
+                 .gravitational_energy = -1.15625,
+                 .gravitational_potential_power = 0.28125,
+                 .total_energy = 0.40625 + -1.15625,
+             },
+         .active_volume_dissipation =
+             fs::FreeSurfaceActiveVolumeDissipationState{
+                 .snapshot_revision_key = snapshot,
+                 .active_side = CutIntegrationSide::Positive,
+                 .dynamic_viscosity = 0.046875,
+                 .owned_quadrature_point_count = 6u,
+                 .owned_liquid_volume = std::nextafter(std::nextafter(Real{0.3125}, Real{1.0}), Real{1.0}),
+                 .bulk_viscous_dissipation_rate = 53 * u,
+             },
+         .external_pressure_power =
+             fs::FreeSurfaceExternalPressurePowerState{
+                 .snapshot_revision_key = snapshot,
+                 .active_side = CutIntegrationSide::Positive,
+                 .external_pressure = 1.625,
+                 .owned_quadrature_point_count = 12u,
+                 .owned_liquid_gas_area = std::nextafter(Real{0.4375}, Real{1.0}),
+                 .outward_liquid_volume_flux_rate = 0.09375,
+                 .external_pressure_power = -1.625 * 0.09375,
+             }},
+        /*cut_topology_revision=*/second_step ? 112u : 111u,
     };
     if (second_step) {
         fs::FreeSurfaceBackwardEulerKineticWorkState work{

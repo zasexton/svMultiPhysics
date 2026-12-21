@@ -84,14 +84,4 @@ inline void declareFreeSurfaceFunctionalWithForms(
     }
 }
 
-/// The same for a declaration stated in the evaluators' coefficient form.
-inline void declareFreeSurfaceFunctionalWithForms(
-    svmp::FE::systems::FESystem& system,
-    const svmp::Physics::test::FunctionalGroupDeclarationValues& declaration,
-    const svmp::FE::spaces::FunctionSpace* velocity_space,
-    int dimension)
-{
-    declareFreeSurfaceFunctionalWithForms(system, declaration.build(), velocity_space, dimension);
-}
-
 } // namespace application_test::declared_free_surface_functionals

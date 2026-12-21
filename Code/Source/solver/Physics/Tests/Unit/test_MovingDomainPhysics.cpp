@@ -5364,10 +5364,10 @@ TEST(MovingDomainPhysics,
     std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>
         accepted_states{
             svmp::Physics::test::AcceptedFunctionalGroupStates{
-                .interface_marker = interface_marker,
-                .geometry_revision = geometry_revision,
-                .cut_topology_revision = 102u,
-                .state = functional_state,
+                {.interface_marker = interface_marker,
+                 .geometry_revision = geometry_revision,
+                 .state = functional_state},
+                /*cut_topology_revision=*/102u,
             }};
 
     ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
@@ -5623,21 +5623,20 @@ TEST(MovingDomainPhysics,
     std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates>
         accepted_states{
             svmp::Physics::test::AcceptedFunctionalGroupStates{
-                .interface_marker = interface_marker,
-                .geometry_revision = geometry_revision,
-                .cut_topology_revision = 102u,
-                .state = functional_state,
-                .contact_stage =
-                    svmp::Physics::test::AcceptedContactStageStates{
-                        {
-                            .stage_level = stage_level_of_step(FE::Real{0.05}),
-                            .previous_state_revision = 12u,
-                            .endpoint_state_revision = 13u,
-                            .stage_state_revision = 201u,
-                            .geometry_revision = geometry_revision,
-                        },
-                        contact_state,
+                {.interface_marker = interface_marker,
+                 .geometry_revision = geometry_revision,
+                 .state = functional_state},
+                /*cut_topology_revision=*/102u,
+                /*contact_stage=*/svmp::Physics::test::AcceptedContactStageStates{
+                    {
+                        .stage_level = stage_level_of_step(FE::Real{0.05}),
+                        .previous_state_revision = 12u,
+                        .endpoint_state_revision = 13u,
+                        .stage_state_revision = 201u,
+                        .geometry_revision = geometry_revision,
                     },
+                    contact_state,
+                },
             }};
     ASSERT_NO_THROW(svmp::Physics::test::recordFunctionalGroups(system, 7u,
         FE::Real{0.35},

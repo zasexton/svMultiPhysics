@@ -2940,14 +2940,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
       .coordinate_configuration_key =
           live_mesh.coordinateConfigurationKey(),
   };
-  svmp::Physics::test::FunctionalGroupDeclarationValues declaration;
-  declaration.parameters.dynamic_contact_coefficients.push_back({
-      .boundary_marker = contact_wall_marker,
-      .equilibrium_contact_angle_radians = svmp::FE::Real{1.0},
-      .mobility = svmp::FE::Real{1.0},
-      .slip_length = svmp::FE::Real{1.0},
-      .dynamic_viscosity = svmp::FE::Real{1.0},
-  });
+  // A contact-stage wall without a Young angle.
+  auto declaration =
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          -1, svmp::FE::INVALID_FIELD_ID, "", "")
+          .velocityField(svmp::FE::INVALID_FIELD_ID)
+          .contactWall(contact_wall_marker, svmp::FE::Real{1.0},
+                       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE,
+                       svmp::FE::Real{1.0}, svmp::FE::Real{1.0},
+                       svmp::FE::Real{1.0})
+          .build();
+  declaration.boundaries.front().coefficients
+      [svmp::Physics::formulations::navier_stokes::post::FreeSurfaceBoundaryCoefficient::equilibrium_contact_angle_radians] =
+          std::nullopt;
   const std::vector<
       svmp::FE::level_set::FunctionalGroupDeclaration>
       declarations{declaration};
@@ -5879,53 +5884,29 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .name = "Velocity",
           .space = velocity_space,
           .components = 2});
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
-  parameters.active_side =
-      svmp::FE::geometry::CutIntegrationSide::Negative;
-  parameters.surface_tension = gamma;
   svmp::Physics::test::declareFunctionalGroup(*system,
-      svmp::Physics::test::FunctionalGroupDeclarationValues{
-          .interface_marker = interface_marker,
-          .level_set_field = phi,
-          .velocity_field = velocity,
-          .geometry_domain_id = "functional_interface",
-          .parameters = parameters,
-          .active_volume_energy_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .density = svmp::FE::Real{2.0},
-                      .gravitational_acceleration =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{-1.0},
-                            svmp::FE::Real{0.0}}},
-                      .gravitational_reference_point =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0}}},
-                  },
-          .active_volume_dissipation_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeDissipationParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .dynamic_viscosity = svmp::FE::Real{0.5},
-                  },
-          .external_pressure_power_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalPressurePowerParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .external_pressure = svmp::FE::Real{2.5},
-                  },
-          .endpoint_functional_power_enabled = true,
-          .capillary_balance_method =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "functional_interface",
+          "ApplicationDriverLevelSetWorkflows.FunctionalFixture")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", gamma)
+          .select(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
                       DiscreteEnergyVolumeStationarity,
-          .capillary_balance_qualification =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-                      PrerequisiteOnly,
-          .owner_component =
-              "ApplicationDriverLevelSetWorkflows.FunctionalFixture",
-      });
+                  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
+                      PrerequisiteOnly)
+          .enable("active_volume_energy")
+          .coefficient("density", svmp::FE::Real{2.0})
+          .coefficient("gravitational_acceleration",
+                       std::array<svmp::FE::Real, 3>{0.0, -1.0, 0.0})
+          .coefficient("gravitational_reference_point",
+                       std::array<svmp::FE::Real, 3>{0.0, 0.0, 0.0})
+          .enable("active_volume_dissipation")
+          .coefficient("dynamic_viscosity", svmp::FE::Real{0.5})
+          .enable("external_pressure_power")
+          .coefficient("external_pressure", svmp::FE::Real{2.5})
+          .enable("endpoint_functional_power")
+          .build());
   // The energy functionals the Navier-Stokes formulation declares for this
   // free surface (D49 step E3): the record logs their values.
   {
@@ -6130,53 +6111,29 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .name = "Velocity",
           .space = velocity_space,
           .components = 2});
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
-  parameters.active_side =
-      svmp::FE::geometry::CutIntegrationSide::Negative;
-  parameters.surface_tension = gamma;
   svmp::Physics::test::declareFunctionalGroup(*system,
-      svmp::Physics::test::FunctionalGroupDeclarationValues{
-          .interface_marker = interface_marker,
-          .level_set_field = phi,
-          .velocity_field = velocity,
-          .geometry_domain_id = "functional_interface",
-          .parameters = parameters,
-          .active_volume_energy_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .density = svmp::FE::Real{2.0},
-                      .gravitational_acceleration =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{-1.0},
-                            svmp::FE::Real{0.0}}},
-                      .gravitational_reference_point =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0}}},
-                  },
-          .active_volume_dissipation_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeDissipationParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .dynamic_viscosity = svmp::FE::Real{0.5},
-                  },
-          .external_pressure_power_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceExternalPressurePowerParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .external_pressure = svmp::FE::Real{2.5},
-                  },
-          .endpoint_functional_power_enabled = true,
-          .capillary_balance_method =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "functional_interface",
+          "ApplicationDriverLevelSetWorkflows.FunctionalFixture")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", gamma)
+          .select(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
                       DiscreteEnergyVolumeStationarity,
-          .capillary_balance_qualification =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-                      PrerequisiteOnly,
-          .owner_component =
-              "ApplicationDriverLevelSetWorkflows.FunctionalFixture",
-      });
+                  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
+                      PrerequisiteOnly)
+          .enable("active_volume_energy")
+          .coefficient("density", svmp::FE::Real{2.0})
+          .coefficient("gravitational_acceleration",
+                       std::array<svmp::FE::Real, 3>{0.0, -1.0, 0.0})
+          .coefficient("gravitational_reference_point",
+                       std::array<svmp::FE::Real, 3>{0.0, 0.0, 0.0})
+          .enable("active_volume_dissipation")
+          .coefficient("dynamic_viscosity", svmp::FE::Real{0.5})
+          .enable("external_pressure_power")
+          .coefficient("external_pressure", svmp::FE::Real{2.5})
+          .enable("endpoint_functional_power")
+          .build());
   // The energy functionals the Navier-Stokes formulation declares for this
   // free surface (D49 step E3): the record logs their values.
   {
@@ -6964,43 +6921,26 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .name = "synthetic_velocity",
           .space = velocity_space,
           .components = 2});
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters
-      functional_parameters;
-  functional_parameters.active_side =
-      svmp::FE::geometry::CutIntegrationSide::Negative;
-  functional_parameters.surface_tension = 1.0;
   application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
       *system,
-      svmp::Physics::test::FunctionalGroupDeclarationValues{
-          .interface_marker = interface_marker,
-          .level_set_field = phi,
-          .velocity_field = velocity,
-          .geometry_domain_id = "static_capillary_rollback",
-          .parameters = functional_parameters,
-          .active_volume_energy_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .density = svmp::FE::Real{1.0},
-                      .gravitational_acceleration =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0}}},
-                      .gravitational_reference_point =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0}}},
-                  },
-          .static_conservative_body_force_complete = true,
-          .capillary_balance_method =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "static_capillary_rollback",
+          "ApplicationDriverLevelSetWorkflows.StaticCapillaryRollback")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", svmp::FE::Real{1.0})
+          .select(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
                       DiscreteEnergyVolumeStationarity,
-          .capillary_balance_qualification =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-                      PrerequisiteOnly,
-          .owner_component =
-              "ApplicationDriverLevelSetWorkflows.StaticCapillaryRollback",
-      },
+                  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
+                      PrerequisiteOnly)
+          .enable("active_volume_energy")
+          .coefficient("density", svmp::FE::Real{1.0})
+          .coefficient("gravitational_acceleration",
+                       std::array<svmp::FE::Real, 3>{0.0, 0.0, 0.0})
+          .coefficient("gravitational_reference_point",
+                       std::array<svmp::FE::Real, 3>{0.0, 0.0, 0.0})
+          .enable("static_conservative_body_force_complete")
+          .build(),
       velocity_space.get(),
       /*dimension=*/2);
   // The production residual is intentionally empty. The acceptance probe can
@@ -7419,43 +7359,26 @@ TEST(ApplicationDriverLevelSetWorkflows,
           .space = scalar_space,
           .components = 1});
 
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters
-      functional_parameters;
-  functional_parameters.active_side =
-      svmp::FE::geometry::CutIntegrationSide::Negative;
-  functional_parameters.surface_tension = 1.0;
   application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
       *system,
-      svmp::Physics::test::FunctionalGroupDeclarationValues{
-          .interface_marker = interface_marker,
-          .level_set_field = phi,
-          .velocity_field = velocity,
-          .geometry_domain_id = "static_capillary_publication",
-          .parameters = functional_parameters,
-          .active_volume_energy_parameters =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceActiveVolumeEnergyParameters{
-                      .active_side =
-                          svmp::FE::geometry::CutIntegrationSide::Negative,
-                      .density = svmp::FE::Real{1.0},
-                      .gravitational_acceleration =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0}}},
-                      .gravitational_reference_point =
-                          {{svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0},
-                            svmp::FE::Real{0.0}}},
-                  },
-          .static_conservative_body_force_complete = true,
-          .capillary_balance_method =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "static_capillary_publication",
+          "ApplicationDriverLevelSetWorkflows.StaticCapillaryPublication")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", svmp::FE::Real{1.0})
+          .select(svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceMethod::
                       DiscreteEnergyVolumeStationarity,
-          .capillary_balance_qualification =
-              svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
-                      PrerequisiteOnly,
-          .owner_component =
-              "ApplicationDriverLevelSetWorkflows.StaticCapillaryPublication",
-      },
+                  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceCapillaryBalanceQualification::
+                      PrerequisiteOnly)
+          .enable("active_volume_energy")
+          .coefficient("density", svmp::FE::Real{1.0})
+          .coefficient("gravitational_acceleration",
+                       std::array<svmp::FE::Real, 3>{0.0, 0.0, 0.0})
+          .coefficient("gravitational_reference_point",
+                       std::array<svmp::FE::Real, 3>{0.0, 0.0, 0.0})
+          .enable("static_conservative_body_force_complete")
+          .build(),
       velocity_space.get(),
       /*dimension=*/2);
   system->addOperator("equations");
@@ -8998,37 +8921,20 @@ TEST(ApplicationDriverLevelSetWorkflows,
   const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
       .name = "velocity", .space = velocity_space, .components = 2 });
 
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters
-      functional_parameters;
-  functional_parameters.active_side =
-      svmp::FE::geometry::CutIntegrationSide::Negative;
-  functional_parameters.surface_tension = svmp::FE::Real{ 0.8 };
-  functional_parameters.young_wall_coefficients.push_back(
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceYoungWallCoefficient{
-          .boundary_marker = wall_marker,
-          .equilibrium_contact_angle_radians =
-              svmp::FE::Real{ 1.04719755119659774615421446109316763 },
-      });
-  functional_parameters.dynamic_contact_coefficients.push_back(
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDynamicContactCoefficient{
-          .boundary_marker = wall_marker,
-          .equilibrium_contact_angle_radians =
-              svmp::FE::Real{ 1.04719755119659774615421446109316763 },
-          .mobility = svmp::FE::Real{ 0.5 },
-          .slip_length = svmp::FE::Real{ 0.2 },
-          .dynamic_viscosity = svmp::FE::Real{ 0.4 },
-      });
   application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
       *system,
-      svmp::Physics::test::FunctionalGroupDeclarationValues{
-          .interface_marker = interface_marker,
-          .level_set_field = phi,
-          .velocity_field = velocity,
-          .geometry_domain_id = "degenerate_contact",
-          .parameters = functional_parameters,
-          .owner_component =
-              "ApplicationDriverLevelSetWorkflows.ContactStageFixture",
-      },
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "degenerate_contact",
+          "ApplicationDriverLevelSetWorkflows.ContactStageFixture")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", svmp::FE::Real{0.8})
+          .wall(wall_marker, svmp::FE::Real{1.04719755119659774615421446109316763})
+          .contactWall(wall_marker, svmp::FE::Real{1.04719755119659774615421446109316763},
+                       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE,
+                       svmp::FE::Real{0.5}, svmp::FE::Real{0.2},
+                       svmp::FE::Real{0.4})
+          .build(),
       velocity_space.get(),
       /*dimension=*/2);
   using svmp::FE::forms::FormExpr;
@@ -9825,37 +9731,20 @@ TEST(ApplicationDriverLevelSetWorkflows, ContactStageSolutionKeepsItsBits)
   const auto passive = system->addField(svmp::FE::systems::FieldSpec{
       .name = "passive", .space = scalar_space, .components = 1});
 
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters
-      functional_parameters;
-  functional_parameters.active_side =
-      svmp::FE::geometry::CutIntegrationSide::Negative;
-  functional_parameters.surface_tension = svmp::FE::Real{0.8};
-  functional_parameters.young_wall_coefficients.push_back(
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceYoungWallCoefficient{
-          .boundary_marker = wall_marker,
-          .equilibrium_contact_angle_radians =
-              svmp::FE::Real{1.04719755119659774615421446109316763},
-      });
-  functional_parameters.dynamic_contact_coefficients.push_back(
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDynamicContactCoefficient{
-          .boundary_marker = wall_marker,
-          .equilibrium_contact_angle_radians =
-              svmp::FE::Real{1.04719755119659774615421446109316763},
-          .mobility = svmp::FE::Real{0.5},
-          .slip_length = svmp::FE::Real{0.2},
-          .dynamic_viscosity = svmp::FE::Real{0.4},
-      });
   application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
       *system,
-      svmp::Physics::test::FunctionalGroupDeclarationValues{
-          .interface_marker = interface_marker,
-          .level_set_field = phi,
-          .velocity_field = velocity,
-          .geometry_domain_id = "contact_stage_bits",
-          .parameters = functional_parameters,
-          .owner_component =
-              "ApplicationDriverLevelSetWorkflows.ContactStageBits",
-      },
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "contact_stage_bits",
+          "ApplicationDriverLevelSetWorkflows.ContactStageBits")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", svmp::FE::Real{0.8})
+          .wall(wall_marker, svmp::FE::Real{1.04719755119659774615421446109316763})
+          .contactWall(wall_marker, svmp::FE::Real{1.04719755119659774615421446109316763},
+                       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE,
+                       svmp::FE::Real{0.5}, svmp::FE::Real{0.2},
+                       svmp::FE::Real{0.4})
+          .build(),
       velocity_space.get(),
       /*dimension=*/2);
   svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
@@ -10176,7 +10065,7 @@ namespace {
 /// context is refreshed at the accepted state.  A derived golden may edit
 /// the interface's declaration and declare more before setup.
 struct RecorderGoldenFixture {
-  using Declaration = svmp::Physics::test::FunctionalGroupDeclarationValues;
+  using Declaration = svmp::FE::level_set::FunctionalGroupDeclaration;
   /// Declarations made before setup, given the system, the velocity field
   /// and its space.
   using BeforeSetup = std::function<void(
@@ -10208,26 +10097,20 @@ struct RecorderGoldenFixture {
         .name = "phi", .space = scalar_space, .components = 1});
     const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
         .name = "Velocity", .space = velocity_space, .components = 2});
-    svmp::Physics::formulations::navier_stokes::free_surface::
-        FreeSurfaceDiscreteFunctionalParameters parameters;
-    parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
-    parameters.surface_tension = svmp::FE::Real{0.65};
-    Declaration declaration{
-        .interface_marker = interface_marker,
-        .level_set_field = phi,
-        .velocity_field = velocity,
-        .geometry_domain_id = "functional_interface",
-        .parameters = parameters,
-        .active_volume_energy_parameters =
-            svmp::Physics::formulations::navier_stokes::free_surface::
-                FreeSurfaceActiveVolumeEnergyParameters{
-                    .active_side =
-                        svmp::FE::geometry::CutIntegrationSide::Negative,
-                    .density = svmp::FE::Real{2.0},
-                    .gravitational_acceleration = {{0.0, -1.0, 0.0}},
-                },
-        .owner_component = "ApplicationDriverLevelSetWorkflows.RecorderGolden",
-    };
+    Declaration declaration =
+        svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+            interface_marker, phi, "functional_interface",
+            "ApplicationDriverLevelSetWorkflows.RecorderGolden")
+            .velocityField(velocity)
+            .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+            .coefficient("surface_tension", svmp::FE::Real{0.65})
+            .enable("active_volume_energy")
+            .coefficient("density", svmp::FE::Real{2.0})
+            .coefficient("gravitational_acceleration",
+                         std::array<svmp::FE::Real, 3>{0.0, -1.0, 0.0})
+            .coefficient("gravitational_reference_point",
+                         std::array<svmp::FE::Real, 3>{0.0, 0.0, 0.0})
+            .build();
     if (edit_declaration) {
       edit_declaration(declaration);
     }
@@ -10574,34 +10457,23 @@ TEST(ApplicationDriverLevelSetWorkflows,
       .name = "phi", .space = scalar_space, .components = 1});
   const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
       .name = "velocity", .space = velocity_space, .components = 2});
-  svmp::Physics::formulations::navier_stokes::free_surface::
-      FreeSurfaceDiscreteFunctionalParameters parameters;
-  parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
-  parameters.surface_tension = svmp::FE::Real{0.8};
   constexpr svmp::FE::Real angle = 1.04719755119659774615421446109316763;
-  parameters.young_wall_coefficients.push_back(
-      {.boundary_marker = wall_marker,
-       .equilibrium_contact_angle_radians = angle});
-  parameters.dynamic_contact_coefficients.push_back(
-      {.boundary_marker = wall_marker,
-       .equilibrium_contact_angle_radians = angle,
-       .mobility = 0.5,
-       .slip_length = 0.2,
-       .dynamic_viscosity = 0.4});
-  application_test::declared_free_surface_functionals::
-      declareFreeSurfaceFunctionalWithForms(
-          *system,
-          svmp::Physics::test::FunctionalGroupDeclarationValues{
-                  .interface_marker = interface_marker,
-                  .level_set_field = phi,
-                  .velocity_field = velocity,
-                  .geometry_domain_id = "golden_contact",
-                  .parameters = parameters,
-                  .owner_component =
-                      "ApplicationDriverLevelSetWorkflows.MassGolden",
-              },
-          velocity_space.get(),
-          /*dimension=*/2);
+  application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
+      *system,
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "golden_contact",
+          "ApplicationDriverLevelSetWorkflows.MassGolden")
+          .velocityField(velocity)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", svmp::FE::Real{0.8})
+          .wall(wall_marker, angle)
+          .contactWall(wall_marker, angle,
+                       svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceContactLaw::DynamicRenE,
+                       svmp::FE::Real{0.5}, svmp::FE::Real{0.2},
+                       svmp::FE::Real{0.4})
+          .build(),
+      velocity_space.get(),
+      /*dimension=*/2);
   using svmp::FE::forms::FormExpr;
   const auto stage_velocity =
       FormExpr::discreteField(velocity, *velocity_space, "u");
@@ -10856,26 +10728,17 @@ TEST(ApplicationDriverLevelSetWorkflows,
       .name = "phi",
       .space = scalar_space,
       .components = 1});
-  svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDiscreteFunctionalParameters parameters;
-  parameters.active_side =
-      svmp::FE::geometry::CutIntegrationSide::Negative;
-  parameters.surface_tension = svmp::FE::Real{1.0};
-  parameters.young_wall_coefficients.push_back(
-      svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceYoungWallCoefficient{
-          .boundary_marker = wall_marker,
-          .equilibrium_contact_angle_radians =
-              svmp::FE::Real{1.57079632679489661923132169163975144},
-      });
   application_test::declared_free_surface_functionals::declareFreeSurfaceFunctionalWithForms(
       *system,
-      svmp::Physics::test::FunctionalGroupDeclarationValues{
-          .interface_marker = interface_marker,
-          .level_set_field = phi,
-          .geometry_domain_id = "prescribed_wall_maintenance",
-          .parameters = parameters,
-          .owner_component =
-              "ApplicationDriverLevelSetWorkflows.PrescribedWallFixture",
-      },
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+          interface_marker, phi, "prescribed_wall_maintenance",
+          "ApplicationDriverLevelSetWorkflows.PrescribedWallFixture")
+          .velocityField(svmp::FE::INVALID_FIELD_ID)
+          .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+          .coefficient("surface_tension", svmp::FE::Real{1.0})
+          .wall(wall_marker,
+                svmp::FE::Real{1.57079632679489661923132169163975144})
+          .build(),
       nullptr,
       /*dimension=*/2);
   svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
@@ -11015,33 +10878,24 @@ TEST(ApplicationDriverLevelSetWorkflows,
       .name = "phi", .space = scalar_space, .components = 1});
   const auto velocity = system->addField(svmp::FE::systems::FieldSpec{
       .name = "velocity", .space = velocity_space, .components = 2});
-  fs::FreeSurfaceDiscreteFunctionalParameters parameters;
-  parameters.active_side = svmp::FE::geometry::CutIntegrationSide::Negative;
-  parameters.surface_tension = svmp::FE::Real{0.8};
   constexpr svmp::FE::Real angle = 1.04719755119659774615421446109316763;
-  parameters.young_wall_coefficients.push_back(
-      {.boundary_marker = wall_marker,
-       .equilibrium_contact_angle_radians = angle});
-  parameters.dynamic_contact_coefficients.push_back(
-      {.boundary_marker = wall_marker,
-       .equilibrium_contact_angle_radians = angle,
-       .mobility = 0.5,
-       .slip_length = 0.2,
-       .dynamic_viscosity = 0.4});
   for (const int marker : interface_markers) {
     const std::string domain = "wall_aware_stage_" + std::to_string(marker);
     application_test::declared_free_surface_functionals::
         declareFreeSurfaceFunctionalWithForms(
             *system,
-            svmp::Physics::test::FunctionalGroupDeclarationValues{
-                .interface_marker = marker,
-                .level_set_field = phi,
-                .velocity_field = velocity,
-                .geometry_domain_id = domain,
-                .parameters = parameters,
-                .owner_component =
-                    "ApplicationDriverLevelSetWorkflows.WallAwareStage",
-            },
+            svmp::Physics::test::FunctionalGroupDeclarationBuilder(
+                marker, phi, domain,
+                "ApplicationDriverLevelSetWorkflows.WallAwareStage")
+                .velocityField(velocity)
+                .side(svmp::FE::geometry::CutIntegrationSide::Negative)
+                .coefficient("surface_tension", svmp::FE::Real{0.8})
+                .wall(wall_marker, angle)
+                .contactWall(wall_marker, angle,
+                             fs::FreeSurfaceContactLaw::DynamicRenE,
+                             svmp::FE::Real{0.5}, svmp::FE::Real{0.2},
+                             svmp::FE::Real{0.4})
+                .build(),
             velocity_space.get(),
             /*dimension=*/2);
     svmp::FE::interfaces::GeneratedInterfaceBoundaryIntersectionMarkerKey key{};
@@ -14179,21 +14033,17 @@ std::vector<std::string> linesFromDefaultPrecision(Emit&& emit)
 void declareCompleteEnergyChannels(
     RecorderGoldenFixture::Declaration& declaration)
 {
-  declaration.active_volume_dissipation_parameters =
-      fs::FreeSurfaceActiveVolumeDissipationParameters{
-          .active_side = CutIntegrationSide::Negative,
-          .dynamic_viscosity = Real{0.5}};
-  declaration.external_pressure_power_parameters =
-      fs::FreeSurfaceExternalPressurePowerParameters{
-          .active_side = CutIntegrationSide::Negative,
-          .external_pressure = Real{2.5}};
-  declaration.endpoint_functional_power_enabled = true;
-  declaration.capillary_balance_method =
-      fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity;
-  declaration.capillary_balance_qualification =
-      fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly;
-  declaration.owner_component =
-      "ApplicationDriverLevelSetWorkflows.EnergyGolden";
+  declaration =
+      svmp::Physics::test::FunctionalGroupDeclarationBuilder(std::move(declaration))
+          .enable("active_volume_dissipation")
+          .coefficient("dynamic_viscosity", Real{0.5})
+          .enable("external_pressure_power")
+          .coefficient("external_pressure", Real{2.5})
+          .enable("endpoint_functional_power")
+          .select(fs::FreeSurfaceCapillaryBalanceMethod::DiscreteEnergyVolumeStationarity,
+                  fs::FreeSurfaceCapillaryBalanceQualification::PrerequisiteOnly)
+          .build();
+  declaration.owner = "ApplicationDriverLevelSetWorkflows.EnergyGolden";
 }
 
 /// The recorder golden (RecorderGoldenFixture) with every channel a complete
@@ -14319,7 +14169,7 @@ struct CancellingGroupRun : RunComponents, ParticipantRun {
         .space = std::make_shared<svmp::FE::spaces::ProductSpace>(scalar_space, 2),
         .components = 2});
     for (const int marker : {701, 703, 705}) {
-      svmp::Physics::test::declareFunctionalGroup(*system, declaration(marker).build());
+      svmp::Physics::test::declareFunctionalGroup(*system, declaration(marker));
     }
     system->setup({});
     sim.primary_mesh = mesh;
@@ -14327,34 +14177,25 @@ struct CancellingGroupRun : RunComponents, ParticipantRun {
     start(sim);
   }
 
-  [[nodiscard]] svmp::Physics::test::FunctionalGroupDeclarationValues declaration(
+  [[nodiscard]] svmp::FE::level_set::FunctionalGroupDeclaration declaration(
       int marker) const
   {
-    fs::FreeSurfaceDiscreteFunctionalParameters parameters;
-    parameters.active_side = CutIntegrationSide::Negative;
-    parameters.surface_tension = Real{1.0};
+    svmp::Physics::test::FunctionalGroupDeclarationBuilder builder(
+        marker, phi, "cancelling_" + std::to_string(marker),
+        "ApplicationDriverLevelSetWorkflows.CancellingGroup");
+    builder.velocityField(marker == 701 ? velocity : svmp::FE::INVALID_FIELD_ID)
+        .side(CutIntegrationSide::Negative)
+        .coefficient("surface_tension", Real{1.0});
     if (marker != 705) {
-      parameters.young_wall_coefficients = {
-          {.boundary_marker = 11,
-           .equilibrium_contact_angle_radians = kNearlyWettingAngle}};
+      builder.wall(11, kNearlyWettingAngle);
     }
-    svmp::Physics::test::FunctionalGroupDeclarationValues result{
-        .interface_marker = marker,
-        .level_set_field = phi,
-        .geometry_domain_id = "cancelling_" + std::to_string(marker),
-        .parameters = parameters,
-        .owner_component = "ApplicationDriverLevelSetWorkflows.CancellingGroup",
-    };
     if (marker == 701) {
-      result.velocity_field = velocity;
-      result.active_volume_energy_parameters =
-          fs::FreeSurfaceActiveVolumeEnergyParameters{
-              .active_side = CutIntegrationSide::Negative,
-              .density = Real{2.0},
-              .gravitational_acceleration = {{0.0, -1.0, 0.0}},
-          };
+      builder.enable("active_volume_energy")
+          .coefficient("density", Real{2.0})
+          .coefficient("gravitational_acceleration", std::array<Real, 3>{0.0, -1.0, 0.0})
+          .coefficient("gravitational_reference_point", std::array<Real, 3>{0.0, 0.0, 0.0});
     }
-    return result;
+    return builder.build();
   }
 
   /// The accepted state of interface @p marker in the group.
@@ -14363,23 +14204,23 @@ struct CancellingGroupRun : RunComponents, ParticipantRun {
   {
     const std::uint64_t snapshot = 800u + static_cast<std::uint64_t>(marker);
     svmp::Physics::test::AcceptedFunctionalGroupStates result{
-        .interface_marker = marker,
-        .geometry_revision =
-            svmp::FE::interfaces::LevelSetGeometryRevision{
-                .source_id = "field:" + std::to_string(phi),
-                .domain_id = "cancelling_" + std::to_string(marker),
-                .interface_marker = marker,
-                .isovalue = 0.0,
-                .source_layout_revision = 3u,
-                .source_value_revision = 4u,
-                .mesh_geometry_revision = 5u,
-                .mesh_topology_revision = 6u,
-                .ownership_revision = 7u,
-                .numbering_revision = 8u,
-                .quadrature_policy_key = 9u,
-                .snapshot_revision_key = snapshot,
-            },
-        .cut_topology_revision = 900u + static_cast<std::uint64_t>(marker),
+        {.interface_marker = marker,
+         .geometry_revision =
+             svmp::FE::interfaces::LevelSetGeometryRevision{
+                 .source_id = "field:" + std::to_string(phi),
+                 .domain_id = "cancelling_" + std::to_string(marker),
+                 .interface_marker = marker,
+                 .isovalue = 0.0,
+                 .source_layout_revision = 3u,
+                 .source_value_revision = 4u,
+                 .mesh_geometry_revision = 5u,
+                 .mesh_topology_revision = 6u,
+                 .ownership_revision = 7u,
+                 .numbering_revision = 8u,
+                 .quadrature_policy_key = 9u,
+                 .snapshot_revision_key = snapshot,
+             }},
+        /*cut_topology_revision=*/900u + static_cast<std::uint64_t>(marker),
     };
     auto& state = result.state;
     state.snapshot_revision_key = snapshot;
