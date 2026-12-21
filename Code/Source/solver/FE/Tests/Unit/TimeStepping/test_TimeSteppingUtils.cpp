@@ -943,6 +943,122 @@ TEST(TimeLevel, MembershipChecksTheAttemptInterval)
     EXPECT_FALSE(ts::timeLevelBelongsToAttempt(non_finite, history, 1));
 }
 
+// The observed end of an attempt.  The row part reads exactly two answers, an
+// observation and the end as the stage, on each of the sixteen rows; on the
+// rows the integrators issue, at any temporal order, it holds exactly where
+// endpoint work does, so a gate that reads it in place of endpoint work admits
+// the same integrators today.  The level part is the row part on the level's
+// row and the end level's own terms: each term refuses on its own, the start
+// time, the rate time, the fractions and the order member are not read, and
+// +0 and -0 agree.  Endpoint work is the level part and one more answer, on
+// every row of every level below.
+TEST(TimeLevel, ObservedEndLevelIsTheObservedEndpointOfAFinitePositiveStep)
+{
+    std::vector<Capabilities> every_row;
+    for (unsigned answers = 0u; answers < 16u; ++answers) {
+        every_row.push_back({.observation_available = (answers & 1u) != 0u,
+                             .endpoint_stage = (answers & 2u) != 0u,
+                             .exact_capture_required = (answers & 4u) != 0u,
+                             .endpoint_work_eligible = (answers & 8u) != 0u});
+    }
+    for (std::size_t answers = 0u; answers < every_row.size(); ++answers) {
+        const auto& row = every_row[answers];
+        EXPECT_EQ(ts::capabilitiesObserveAttemptEnd(row), row.observation_available && row.endpoint_stage)
+            << answers;
+    }
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        for (const int temporal_order : {1, 0, 2}) {
+            const auto row = ts_test::issuedRow(scheme, temporal_order).capabilities;
+            EXPECT_EQ(ts::capabilitiesObserveAttemptEnd(row), row.endpoint_work_eligible) << temporal_order;
+            EXPECT_EQ(ts::capabilitiesObserveAttemptEnd(row),
+                      scheme == ts::SchemeKind::BackwardEuler && temporal_order == 1)
+                << temporal_order;
+        }
+        EXPECT_EQ(ts::timeLevelObservesAttemptEnd(ts_test::issuedEndpointLevel(scheme)),
+                  scheme == ts::SchemeKind::BackwardEuler);
+    }
+    for (const double rho_inf : {1.0, 0.5, 0.0}) {
+        EXPECT_FALSE(ts::timeLevelObservesAttemptEnd(ts_test::issuedParameterLevel(rho_inf))) << rho_inf;
+    }
+
+    const auto end_level = ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler);
+    struct Change {
+        const char* name;
+        void (*edit)(Level&);
+        bool observes;          ///< the level part on the changed level
+        bool level_terms_hold;  ///< the end level's own terms on the changed level
+    };
+    const std::vector<Change> changes{
+        {"the issued end level", [](Level&) {}, true, true},
+        {"no endpoint work", [](Level& l) { l.capabilities.endpoint_work_eligible = false; }, true, true},
+        {"no observation", [](Level& l) { l.capabilities.observation_available = false; }, false, true},
+        {"the stage is not the end", [](Level& l) { l.capabilities.endpoint_stage = false; }, false, true},
+        // A level of a system of another temporal order carries the row its integrator answers for that order.
+        {"temporal order zero",
+         [](Level& l) {
+             l.temporal_order = 0;
+             l.capabilities = ts_test::issuedRow(ts::SchemeKind::BackwardEuler, 0).capabilities;
+         },
+         false, true},
+        {"temporal order two",
+         [](Level& l) {
+             l.temporal_order = 2;
+             l.capabilities = ts_test::issuedRow(ts::SchemeKind::BackwardEuler, 2).capabilities;
+         },
+         false, true},
+        {"integrator parameters", [](Level& l) { l.integrator_parameters.emplace_back("dt", l.dt); }, false, false},
+        {"a zero step", [](Level& l) { l.dt = 0.0; }, false, false},
+        {"a negative step", [](Level& l) { l.dt = -0.1; }, false, false},
+        {"an infinite step", [](Level& l) { l.dt = std::numeric_limits<double>::infinity(); }, false, false},
+        {"a NaN step", [](Level& l) { l.dt = std::numeric_limits<double>::quiet_NaN(); }, false, false},
+        {"an infinite state time at an infinite end",
+         [](Level& l) { l.state_time = l.step_end_time = std::numeric_limits<double>::infinity(); }, false, false},
+        {"a NaN state time at a NaN end",
+         [](Level& l) { l.state_time = l.step_end_time = std::numeric_limits<double>::quiet_NaN(); }, false, false},
+        {"a state time one ulp before the end",
+         [](Level& l) { l.state_time = std::nextafter(l.step_end_time, 0.0); }, false, false},
+        {"NaN start, rate time, fractions and stencil time",
+         [](Level& l) {
+             const double nan = std::numeric_limits<double>::quiet_NaN();
+             l.step_start_time = nan;
+             l.rate_time = nan;
+             l.stage_fraction = nan;
+             l.rate_fraction = nan;
+             l.rate_stencil_time = nan;
+         },
+         true, true},
+        {"a +0 state time at a -0 end",
+         [](Level& l) {
+             l.state_time = 0.0;
+             l.step_end_time = -0.0;
+         },
+         true, true},
+        {"a -0 state time at a +0 end",
+         [](Level& l) {
+             l.state_time = -0.0;
+             l.step_end_time = 0.0;
+         },
+         true, true},
+    };
+    for (const auto& change : changes) {
+        SCOPED_TRACE(change.name);
+        auto level = end_level;
+        change.edit(level);
+        EXPECT_EQ(ts::timeLevelObservesAttemptEnd(level), change.observes);
+        for (std::size_t answers = 0u; answers < every_row.size(); ++answers) {
+            const auto& row = every_row[answers];
+            level.capabilities = row;
+            EXPECT_EQ(ts::timeLevelObservesAttemptEnd(level),
+                      ts::capabilitiesObserveAttemptEnd(row) && change.level_terms_hold)
+                << answers;
+            EXPECT_EQ(ts::timeLevelCertifiesEndpointWork(level),
+                      ts::timeLevelObservesAttemptEnd(level) && row.endpoint_work_eligible)
+                << answers;
+        }
+    }
+}
+
 // An endpoint-work level: of the levels the integrators issue, only the
 // endpoint level of the one that certifies endpoint work is one, and no
 // parameter level is.  Each term refuses on its own; the start time, the rate

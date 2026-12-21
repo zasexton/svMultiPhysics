@@ -197,9 +197,19 @@ struct StagePath {
 [[nodiscard]] bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level,
                                              const TimeHistory& history, int attempt) noexcept;
 
-/// Whether @p level is an endpoint-work level: its integrator certifies endpoint work (for the level's system, so
-/// never off temporal order one), with no parameters, over a finite positive step, with the state at the step's
-/// end (state_time == step_end_time).
+/// Whether the integrator that answered @p capabilities observes every attempt at its end: it hands every converged
+/// attempt to the candidate-stage hook (observation_available) and the stage of every attempt is its end
+/// (endpoint_stage).  A consumer that reads only the end state of an attempt needs nothing more of the integrator.
+/// The row is answered for the system's temporal order (operatorStageCapabilities), so this reads the row only.
+[[nodiscard]] bool capabilitiesObserveAttemptEnd(const systems::OperatorStageCapabilities& capabilities) noexcept;
+
+/// Whether @p level observes its attempt's end state: its capabilities observe every attempt at its end
+/// (capabilitiesObserveAttemptEnd), and it is the end level those capabilities promise, with no parameters, over a
+/// finite positive step, with the state at the step's end (state_time == step_end_time).
+[[nodiscard]] bool timeLevelObservesAttemptEnd(const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
+/// Whether @p level is an endpoint-work level: it observes its attempt's end state (timeLevelObservesAttemptEnd)
+/// and its integrator also certifies endpoint work (endpoint_work_eligible).
 [[nodiscard]] bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept;
 
 /// The outcome of resolveAttemptTimeLevel.
