@@ -427,6 +427,23 @@ struct CentroidSecantKinematics {
     Real current_stage_time,
     std::span<const CentroidSample> current);
 
+/**
+ * The first of the five consistency checks of a recorded @p secant against
+ * the current sample @p current that fails, each finiteValuesAgree with
+ * @p factor: 0 the projection direction has unit norm (the square root of
+ * the sum of its squared components from +0.0); 1 the interval is
+ * @p current_stage_time minus the earlier stage time; 2 the projected speed
+ * is the projected displacement (the sum from +0.0 of the components of the
+ * mean position's change times the direction) over the interval; 3 the
+ * field speed is the current mean field speed; 4 the mismatch is the field
+ * speed minus the projected speed.  std::nullopt when all five hold.
+ */
+[[nodiscard]] std::optional<std::size_t> centroidSecantKinematicsFailure(
+    const CentroidSecantKinematics& secant,
+    const CentroidSample& current,
+    Real current_stage_time,
+    Real factor) noexcept;
+
 } // namespace interfaces
 } // namespace FE
 } // namespace svmp

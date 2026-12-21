@@ -8,6 +8,7 @@
 #include "Interfaces/SnapshotFieldEvaluator.h"
 
 #include "PostProcessing/Reduction.h"
+#include "Systems/SummationRounding.h"
 #include "Systems/SystemCollectives.h"
 
 #include "Assembly/Assembler.h"
@@ -1012,6 +1013,44 @@ std::vector<CentroidSecantKinematics> deriveCentroidSecantKinematics(
     });
   }
   return result;
+}
+
+std::optional<std::size_t> centroidSecantKinematicsFailure(
+    const CentroidSecantKinematics& secant,
+    const CentroidSample& current,
+    svmp::FE::Real current_stage_time,
+    svmp::FE::Real factor) noexcept
+{
+  using svmp::FE::Real;
+  Real direction_norm_squared = Real{0.0};
+  Real projected_displacement = Real{0.0};
+  for (std::size_t component = 0u; component < 3u; ++component) {
+    direction_norm_squared +=
+        secant.projection_direction[component] * secant.projection_direction[component];
+    projected_displacement +=
+        (current.mean_position[component] - secant.previous_mean_position[component]) *
+        secant.projection_direction[component];
+  }
+  if (!systems::finiteValuesAgree(std::sqrt(direction_norm_squared), Real{1.0}, factor)) {
+    return 0u;
+  }
+  if (!systems::finiteValuesAgree(secant.stage_time_interval,
+                                  current_stage_time - secant.previous_stage_time, factor)) {
+    return 1u;
+  }
+  if (!systems::finiteValuesAgree(secant.projected_centroid_speed,
+                                  projected_displacement / secant.stage_time_interval, factor)) {
+    return 2u;
+  }
+  if (!current.mean_field_speed.has_value() ||
+      !systems::finiteValuesAgree(secant.mean_field_speed, *current.mean_field_speed, factor)) {
+    return 3u;
+  }
+  if (!systems::finiteValuesAgree(secant.field_minus_geometric_speed,
+                                  secant.mean_field_speed - secant.projected_centroid_speed, factor)) {
+    return 4u;
+  }
+  return std::nullopt;
 }
 
 } // namespace interfaces

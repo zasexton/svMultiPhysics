@@ -275,6 +275,11 @@ struct RecordedTimeLevelCheck {
                                                             Real accepted_end_time, Real accepted_step,
                                                             Real stage_time_factor) noexcept;
 
+/// Whether two recorded levels name the same stage: equal state times, equal stage fractions and equal integrator
+/// parameter lists (names and values, in list order).  The attempt and the other members are not compared.
+[[nodiscard]] bool sameRecordedTimeLevel(const systems::OperatorStageMeasurementMetadata& a,
+                                         const systems::OperatorStageMeasurementMetadata& b) noexcept;
+
 } // namespace timestepping
 } // namespace FE
 } // namespace svmp

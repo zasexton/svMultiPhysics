@@ -334,6 +334,13 @@ RecordedTimeLevelCheck checkRecordedTimeLevel(const systems::OperatorStageMeasur
             .parameters = timeLevelParametersAgree(level, accepted_step)};
 }
 
+bool sameRecordedTimeLevel(const systems::OperatorStageMeasurementMetadata& a,
+                           const systems::OperatorStageMeasurementMetadata& b) noexcept
+{
+    return a.state_time == b.state_time && a.stage_fraction == b.stage_fraction &&
+           a.integrator_parameters == b.integrator_parameters;
+}
+
 } // namespace timestepping
 } // namespace FE
 } // namespace svmp

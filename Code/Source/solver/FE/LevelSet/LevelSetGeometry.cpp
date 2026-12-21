@@ -8,12 +8,16 @@
 #include "LevelSet/LevelSetGeometry.h"
 #include "LevelSet/LevelSetRecordLabels.h"
 
+#include "Assembly/CutIntegrationContext.h"
+#include "Core/LogRecord.h"
 #include "Spaces/FunctionSpace.h"
 #include "Systems/FESystem.h"
+#include "Systems/SystemCollectives.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -27,6 +31,66 @@ const LevelSetRecordLabels& levelSetRecordLabels(const systems::FESystem& system
 {
   const auto* labels = system.findAttachment<LevelSetRecordLabels>();
   return labels ? *labels : defaultLevelSetRecordLabels;
+}
+
+const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
+    const assembly::CutIntegrationContext& context,
+    const assembly::IMeshAccess& mesh,
+    int interface_marker,
+    const systems::CollectiveCommunicator& comm,
+    const InterfaceSnapshotAgreementTexts& texts)
+{
+  const auto marker_text = std::to_string(interface_marker);
+  const auto fail = [&](std::string_view text) {
+    throw std::runtime_error(RecordValues::instanceText(text, marker_text));
+  };
+  const bool local_marker_available =
+      context.hasLevelSetGeometrySnapshotForMarker(interface_marker);
+  if (systems::collectiveMinDouble(local_marker_available ? 1.0 : 0.0, comm) != 1.0) {
+    fail(texts.missing);
+  }
+  const auto snapshot_revision =
+      context.levelSetGeometrySnapshotRevisionForMarker(interface_marker);
+  const auto found = context.levelSetGeometrySnapshotForRevision(snapshot_revision);
+  const auto [minimum_revision, maximum_revision] =
+      systems::collectiveMinMaxUint64(snapshot_revision, comm);
+  if (minimum_revision != maximum_revision) {
+    if (!texts.revision_detail) {
+      fail(texts.revision_differs);
+    }
+    std::ostringstream diagnostic;
+    diagnostic << RecordValues::instanceText(texts.revision_differs, marker_text)
+               << ": local=" << snapshot_revision
+               << " minimum=" << minimum_revision
+               << " maximum=" << maximum_revision;
+    if (found != nullptr) {
+      const auto& revision = found->revision();
+      diagnostic << " source_layout=" << revision.source_layout_revision
+                 << " source_value=" << revision.source_value_revision
+                 << " mesh_geometry=" << revision.mesh_geometry_revision
+                 << " mesh_topology=" << revision.mesh_topology_revision
+                 << " ownership=" << revision.ownership_revision
+                 << " numbering=" << revision.numbering_revision
+                 << " quadrature_policy=" << revision.quadrature_policy_key;
+    }
+    diagnostic << ".";
+    throw std::runtime_error(diagnostic.str());
+  }
+  if (systems::collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+    fail(texts.storage_incomplete);
+  }
+  if (!texts.stale.empty()) {
+    bool local_snapshots_current = true;
+    try {
+      context.assertAllLevelSetGeometrySnapshotsCurrent(mesh);
+    } catch (const std::exception&) {
+      local_snapshots_current = false;
+    }
+    if (systems::collectiveMinDouble(local_snapshots_current ? 1.0 : 0.0, comm) != 1.0) {
+      fail(texts.stale);
+    }
+  }
+  return *found;
 }
 
 svmp::FE::geometry::CutIntegrationSide cutIntegrationSide(

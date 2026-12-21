@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "Analysis/ConstraintRangeCertificate.h"
+#include "Assembly/CutIntegrationContext.h"
 #include "Assembly/GlobalSystemView.h"
 #include "Constraints/AffineConstraints.h"
 #include "Constraints/ConstraintPlan.h"
@@ -26,6 +27,7 @@
 #include "Systems/FunctionalFormEvaluator.h"
 #include "Systems/SystemCollectives.h"
 #include "Systems/SystemManifest.h"
+#include "Tests/Support/QuadCutSnapshotFixture.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 
 #if SVMP_FE_WITH_MESH
@@ -1853,6 +1855,64 @@ TEST(ConstantModeWork, TheKernelCertifiesBoundStagesOnlyAndCarriesTheOwnersNames
 }
 
 #endif // SVMP_FE_WITH_MESH && FE_HAS_EIGEN
+
+// The agreed snapshot of an interface on one rank: the marker's snapshot, or
+// the caller's texts with the marker, in order; the currency step only when
+// the caller gives its text.  On a simplex and on a quadrilateral parent.
+TEST(InterfaceSnapshotAgreement, ReturnsTheMarkersSnapshotOrThrowsTheCallersTexts)
+{
+  namespace quad_cut = svmp::FE::testing::quad_cut;
+  const InterfaceSnapshotAgreementTexts texts{
+      .missing = "marker {} has no snapshot",
+      .revision_differs = "marker {} differs",
+      .revision_detail = true,
+      .storage_incomplete = "marker {} is not stored",
+      .stale = "marker {} is stale",
+  };
+  InterfaceSnapshotAgreementTexts unchecked_currency = texts;
+  unchecked_currency.stale = {};
+  const systems::CollectiveCommunicator serial;
+  const auto check = [&](quad_cut::SingleQuadBoundaryMesh& mesh,
+                         const std::shared_ptr<const interfaces::LevelSetGeometrySnapshot>& snapshot,
+                         int interface_marker) {
+    ASSERT_TRUE(snapshot);
+    assembly::CutIntegrationContext context;
+    context.addLevelSetGeometrySnapshot(snapshot);
+    EXPECT_EQ(&agreedInterfaceSnapshot(context, mesh, interface_marker, serial, texts), snapshot.get());
+    try {
+      (void)agreedInterfaceSnapshot(context, mesh, interface_marker + 1000, serial, texts);
+      ADD_FAILURE() << "a marker without a snapshot is agreed";
+    } catch (const std::runtime_error& error) {
+      EXPECT_EQ(std::string(error.what()), "marker " + std::to_string(interface_marker + 1000) + " has no snapshot");
+    }
+    // A mesh whose revisions moved after the snapshot: stale, unless the caller checks currency itself.
+    mesh.enableRevisionTracking(99u, 98u, 97u, 96u);
+    try {
+      (void)agreedInterfaceSnapshot(context, mesh, interface_marker, serial, texts);
+      ADD_FAILURE() << "a stale snapshot is agreed";
+    } catch (const std::runtime_error& error) {
+      EXPECT_EQ(std::string(error.what()), "marker " + std::to_string(interface_marker) + " is stale");
+    }
+    EXPECT_EQ(&agreedInterfaceSnapshot(context, mesh, interface_marker, serial, unchecked_currency),
+              snapshot.get());
+  };
+  {
+    SCOPED_TRACE("Quad4");
+    quad_cut::SingleQuadBoundaryMesh mesh(/*marker=*/13);
+    mesh.enableRevisionTracking();
+    check(mesh, quad_cut::verticalCutSnapshot(mesh, /*interface_marker=*/107, /*boundary_marker=*/13), 107);
+  }
+  {
+    SCOPED_TRACE("Triangle3");
+    quad_cut::SingleQuadBoundaryMesh mesh(
+        /*marker=*/17, 0, 1, 0, true, ElementType::Triangle3,
+        std::vector<std::array<Real, 3>>{{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}},
+        /*expose_opposite_face=*/true);
+    mesh.enableRevisionTracking();
+    check(mesh, quad_cut::triangleCutSnapshot(mesh, /*interface_marker=*/151, /*boundary_marker=*/17, {{-0.5, -0.5, 0.5}}),
+          151);
+  }
+}
 
 } // namespace
 } // namespace svmp::FE::level_set::test

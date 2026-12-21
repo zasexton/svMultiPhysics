@@ -64,13 +64,24 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace svmp {
 namespace FE {
 
+namespace assembly {
+class CutIntegrationContext;
+class IMeshAccess;
+}
+
+namespace interfaces {
+class LevelSetGeometrySnapshot;
+}
+
 namespace systems {
+class CollectiveCommunicator;
 class FESystem;
 }
 
@@ -185,6 +196,42 @@ struct LevelSetGeometryDeclaration {
     /// generated marker of (field, domain_id, isovalue).
     int interface_marker{-1};
 };
+
+/// The texts of agreedInterfaceSnapshot, each thrown as std::runtime_error on
+/// every rank; "{}" takes the interface marker (RecordValues::instanceText).
+struct InterfaceSnapshotAgreementTexts {
+    /// The marker has no snapshot on some rank.
+    std::string_view missing{};
+    /// The marker's snapshot revision differs across ranks.
+    std::string_view revision_differs{};
+    /// Append ": local=<l> minimum=<min> maximum=<max>", the local snapshot's
+    /// revision words when it is stored, and "." to revision_differs.
+    bool revision_detail{false};
+    /// The agreed revision's snapshot is not stored on some rank.
+    std::string_view storage_incomplete{};
+    /// Some registered snapshot is not current on some rank.  Empty: the
+    /// caller checks the currency of the snapshots itself.
+    std::string_view stale{};
+};
+
+/**
+ * @brief The authoritative snapshot of the interface @p interface_marker,
+ *        agreed across @p comm.
+ *
+ * In order: the marker has a snapshot on every rank (texts.missing); its
+ * snapshot revision is the same on every rank (texts.revision_differs); the
+ * snapshot of that revision is stored on every rank
+ * (texts.storage_incomplete); and, when texts.stale is not empty, every
+ * snapshot of @p context is current for @p mesh on every rank.  Presence,
+ * storage and currency agree on the collective minimum of a flag, the
+ * revision on its minimum and maximum.  Collective over @p comm.
+ */
+[[nodiscard]] const interfaces::LevelSetGeometrySnapshot& agreedInterfaceSnapshot(
+    const assembly::CutIntegrationContext& context,
+    const assembly::IMeshAccess& mesh,
+    int interface_marker,
+    const systems::CollectiveCommunicator& comm,
+    const InterfaceSnapshotAgreementTexts& texts);
 
 /**
  * The outward normal of one side of a generated interface, as the rule normal

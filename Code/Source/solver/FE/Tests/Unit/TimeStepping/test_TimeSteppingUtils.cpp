@@ -1249,3 +1249,48 @@ TEST(TimeLevel, RecordedCheckReportsEachPart)
     EXPECT_FALSE(ts::checkRecordedTimeLevel(off, end, dt, 256.0).stage_time);
     EXPECT_TRUE(ts::checkRecordedTimeLevel(off, end, dt, 512.0).stage_time);
 }
+
+// Two recorded levels name the same stage when their state times, stage
+// fractions and integrator parameter lists are equal (+0 equals -0, NaN equals
+// nothing); the attempt and the other members are not compared.
+TEST(TimeLevel, SameRecordedLevelComparesTheStageTimeFractionAndParameters)
+{
+    const auto level = ts_test::issuedParameterLevel(0.5);
+    auto same = level;
+    same.prospective_attempt += 3u;
+    same.step_start_time += 1.0;
+    same.rate_time = -1.0;
+    same.state_revision = 77u;
+    same.scheme_name = "another record name";
+    EXPECT_TRUE(ts::sameRecordedTimeLevel(level, same));
+    EXPECT_TRUE(ts::sameRecordedTimeLevel(level, level));
+
+    auto other = level;
+    other.state_time += 0.125;
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(level, other));
+    other = level;
+    other.stage_fraction = 1.0;
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(level, other));
+    other = level;
+    other.integrator_parameters.back().second += 0.125;
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(level, other));
+    other = level;
+    other.integrator_parameters.front().first += "_renamed";
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(level, other));
+    other = level;
+    std::swap(other.integrator_parameters.front(), other.integrator_parameters.back());
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(level, other));
+    other = level;
+    other.integrator_parameters.pop_back();
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(level, other));
+
+    // A level without parameters, and the signed zero and NaN of a state time.
+    auto endpoint = ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler);
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(level, endpoint));
+    endpoint.state_time = 0.0;
+    auto negative_zero = endpoint;
+    negative_zero.state_time = -0.0;
+    EXPECT_TRUE(ts::sameRecordedTimeLevel(endpoint, negative_zero));
+    negative_zero.state_time = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(ts::sameRecordedTimeLevel(negative_zero, negative_zero));
+}

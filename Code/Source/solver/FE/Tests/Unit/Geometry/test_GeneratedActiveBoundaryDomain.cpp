@@ -8957,6 +8957,63 @@ TEST(CentroidSecantKinematics, ReturnsNothingForAnInvalidEndpointAndSkipsInvalid
     EXPECT_TRUE(skipped([](auto& sample) { sample.mean_direction = {{-0.8, -0.1, 0.0}}; }, keep));
 }
 
+// A secant derived from two samples is consistent with the current sample;
+// each of the five checks fails on its own, first failing check reported, in
+// 2D and 3D.
+TEST(CentroidSecantKinematics, TheConsistencyCheckReportsTheFirstFailingIdentity)
+{
+    const std::vector<interfaces::CentroidSample> previous{
+        {.marker = 5, .measure = 0.5, .mean_position = {{0.25, 0.0, 0.0}},
+         .mean_direction = {{0.8, 0.1, 0.0}}, .mean_field_speed = 0.3},
+        {.marker = 7, .measure = 2.0, .mean_position = {{0.1, 0.2, 0.3}},
+         .mean_direction = {{0.0, 0.6, 0.8}}, .mean_field_speed = -0.2}};
+    const std::vector<interfaces::CentroidSample> current{
+        {.marker = 5, .measure = 0.75, .mean_position = {{0.3125, 0.01, 0.0}},
+         .mean_direction = {{0.9, -0.05, 0.0}}, .mean_field_speed = 0.35},
+        {.marker = 7, .measure = 1.5, .mean_position = {{0.1, 0.18, 0.27}},
+         .mean_direction = {{0.1, 0.5, 0.9}}, .mean_field_speed = -0.25}};
+    const interfaces::CentroidSecantEndpoint endpoint{
+        .accepted_step = 3, .accepted_time = 0.1, .stage_time = 0.095,
+        .stage_state_revision = 11, .snapshot_revision_key = 13, .samples = previous};
+    constexpr FE::Real stage_time = 0.145;
+    const auto secants = interfaces::deriveCentroidSecantKinematics(endpoint, 4, stage_time, current);
+    ASSERT_EQ(secants.size(), 2u);
+    const FE::Real eps = std::numeric_limits<FE::Real>::epsilon();
+    for (std::size_t s = 0u; s < secants.size(); ++s) {
+        SCOPED_TRACE(::testing::Message() << "marker " << secants[s].boundary_marker);
+        const auto& sample = current[s];
+        EXPECT_FALSE(interfaces::centroidSecantKinematicsFailure(secants[s], sample, stage_time, 512.0).has_value());
+        const auto failure = [&](const interfaces::CentroidSecantKinematics& secant,
+                                 const interfaces::CentroidSample& at, FE::Real time) {
+            return interfaces::centroidSecantKinematicsFailure(secant, at, time, 512.0);
+        };
+        auto secant = secants[s];
+        secant.projection_direction[0] += 1.0e-6;
+        EXPECT_EQ(failure(secant, sample, stage_time), std::optional<std::size_t>(0u));
+        EXPECT_EQ(failure(secants[s], sample, stage_time + 1.0e-6), std::optional<std::size_t>(1u));
+        secant = secants[s];
+        secant.projected_centroid_speed += 1.0e-9;
+        EXPECT_EQ(failure(secant, sample, stage_time), std::optional<std::size_t>(2u));
+        auto moved = sample;
+        moved.mean_position[1] += 1.0e-9;
+        EXPECT_EQ(failure(secants[s], moved, stage_time), std::optional<std::size_t>(2u));
+        moved = sample;
+        moved.mean_field_speed = *sample.mean_field_speed + 1.0e-9;
+        EXPECT_EQ(failure(secants[s], moved, stage_time), std::optional<std::size_t>(3u));
+        moved.mean_field_speed.reset();
+        EXPECT_EQ(failure(secants[s], moved, stage_time), std::optional<std::size_t>(3u));
+        secant = secants[s];
+        secant.field_minus_geometric_speed += 1.0e-9;
+        EXPECT_EQ(failure(secant, sample, stage_time), std::optional<std::size_t>(4u));
+        // A tolerance factor that is too tight for the rounding of the recomputed values.
+        secant = secants[s];
+        secant.projected_centroid_speed *= 1.0 + 300.0 * eps;
+        EXPECT_FALSE(failure(secant, sample, stage_time).has_value());
+        EXPECT_EQ(interfaces::centroidSecantKinematicsFailure(secant, sample, stage_time, 64.0),
+                  std::optional<std::size_t>(2u));
+    }
+}
+
 // The classification finalizeSnapshotSamples makes, on its own.
 TEST(SnapshotSampling, TheSignCensusOfCountsUnderAMeasure)
 {
