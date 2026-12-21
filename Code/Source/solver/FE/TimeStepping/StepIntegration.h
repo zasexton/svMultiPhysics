@@ -146,15 +146,16 @@ generalizedAlphaTimeLevel(const systems::OperatorStageCapabilities& capabilities
  * @brief The level of the next attempt after the accepted state @p committed, for a caller that prepares
  *        geometry before the solve
  *
- * Step committed.stepIndex() + 1, attempt 0, start committed.time(), end @p end_time, step @p dt.  With exact
- * capture (GeneralizedAlpha) the parameters of utils::generalizedAlphaFirstOrderForAttempt, with the rate
- * continuing when committed.stepIndex() > 0 and the history holds a rate, and their stage and rate times;
- * otherwise, for an observed scheme (BackwardEuler, DG0), the endpoint body.  Refused: every scheme that issues
- * no observed level, and exact capture at a temporal order other than one.
+ * Step committed.stepIndex() + 1, attempt @p attempt (the attempt's solve ordinal in its step), start
+ * committed.time(), end @p end_time, step @p dt.  With exact capture (GeneralizedAlpha) the parameters of
+ * utils::generalizedAlphaFirstOrderForAttempt, with the rate continuing when committed.stepIndex() > 0 and the
+ * history holds a rate, and their stage and rate times; otherwise, for an observed scheme (BackwardEuler, DG0), the
+ * endpoint body.  Refused: every scheme that issues no observed level, and exact capture at a temporal order other
+ * than one.
  */
 [[nodiscard]] systems::OperatorStageMeasurementMetadata
 nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const TimeHistory& committed, Real dt,
-                     Real end_time);
+                     Real end_time, std::uint64_t attempt);
 
 /// The state at the stage of @p level: out = (1 - stage_fraction) start + stage_fraction end, through
 /// blendStates (the expression, not an interpolant: see there).

@@ -549,7 +549,7 @@ TEST(TimeLevel, NextAttemptLevelFollowsTheTimeLoopClock)
         SCOPED_TRACE(row.name);
         const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, row.rho_inf);
         const auto history = committed(row.start, row.step_index, row.carries_rate);
-        const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(row.dt), fromBits(row.end));
+        const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(row.dt), fromBits(row.end), 0u);
         EXPECT_EQ(level.capabilities, ts::operatorStageCapabilities(options));
         EXPECT_EQ(level.scheme_name, ts::operatorStageRecordName(options));
         EXPECT_EQ(level.scheme_name, "GeneralizedAlphaFirstOrder");
@@ -573,7 +573,7 @@ TEST(TimeLevel, NextAttemptLevelFollowsTheTimeLoopClock)
     for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
         const auto options = schemeOptions(scheme);
         const auto history = committed(kT02, 4, true);
-        const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(kT07), fromBits(kT09));
+        const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(kT07), fromBits(kT09), 0u);
         EXPECT_EQ(level, ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
                                                ts::operatorStageRecordName(options), 1, 5u, 0u, fromBits(kT02),
                                                fromBits(kT09), fromBits(kT07)));
@@ -584,16 +584,44 @@ TEST(TimeLevel, NextAttemptLevelFollowsTheTimeLoopClock)
     const auto history = committed(kOne, 0, false);
     for (const auto scheme : {ts::SchemeKind::BDF2, ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod,
                               ts::SchemeKind::Newmark, ts::SchemeKind::CG}) {
-        EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(scheme), 1, history, 0.1, 1.1),
+        EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(scheme), 1, history, 0.1, 1.1, 0u),
                      svmp::FE::InvalidArgumentException);
     }
     EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5), 2, history,
-                                                0.1, 1.1),
+                                                0.1, 1.1, 0u),
                  svmp::FE::InvalidArgumentException);
     // The carried-rate rule keeps the step checks of the parameter function.
     EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5), 1, history,
-                                                0.0, 1.0),
+                                                0.0, 1.0, 0u),
                  svmp::FE::InvalidArgumentException);
+}
+
+// The attempt word of the next attempt's level is the one its caller gives (the attempt's solve ordinal in its
+// step), and it changes nothing else of the level.  Every integrator whose row observes its attempts is covered,
+// read from its row.
+TEST(TimeLevel, NextAttemptLevelCarriesTheAttemptWordItIsGiven)
+{
+    const auto history = historyAt(fromBits(kT12), 2, fromBits(kRemainder), fromBits(kT125));
+    int observed = 0;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto options = schemeOptions(scheme, 0.5);
+        if (!ts::operatorStageCapabilities(options).observation_available) {
+            continue;
+        }
+        ++observed;
+        SCOPED_TRACE(std::string(ts::operatorStageRecordName(options)));
+        const auto first = ts::nextAttemptTimeLevel(options, 1, history, fromBits(kRemainder), fromBits(kT125), 0u);
+        EXPECT_EQ(first.prospective_accepted_step, 3u);
+        EXPECT_EQ(first.prospective_attempt, 0u);
+        for (const std::uint64_t attempt : {std::uint64_t{1}, std::uint64_t{7}, std::uint64_t{1} << 40}) {
+            auto level =
+                ts::nextAttemptTimeLevel(options, 1, history, fromBits(kRemainder), fromBits(kT125), attempt);
+            EXPECT_EQ(level.prospective_attempt, attempt);
+            level.prospective_attempt = 0u;
+            EXPECT_EQ(level, first);
+        }
+    }
+    EXPECT_GT(observed, 0);
 }
 
 // The shape of every issued row: backward Euler and DG0 levels carry no

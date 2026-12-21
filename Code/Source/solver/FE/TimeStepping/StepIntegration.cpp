@@ -203,7 +203,7 @@ generalizedAlphaTimeLevel(const systems::OperatorStageCapabilities& capabilities
 
 systems::OperatorStageMeasurementMetadata
 nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const TimeHistory& committed, Real dt,
-                     Real end_time)
+                     Real end_time, std::uint64_t attempt)
 {
     const auto capabilities = operatorStageCapabilities(options);
     const auto record_name = operatorStageRecordName(options);
@@ -215,13 +215,13 @@ nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const T
         const bool continuing_rate = committed.stepIndex() > 0 && committed.hasUDotState();
         const auto params = utils::generalizedAlphaFirstOrderForAttempt(options.generalized_alpha_rho_inf,
                                                                         continuing_rate, committed.dtPrev(), dt);
-        return generalizedAlphaTimeLevel(capabilities, record_name, params, temporal_order, step, 0u, start,
+        return generalizedAlphaTimeLevel(capabilities, record_name, params, temporal_order, step, attempt, start,
                                          end_time, dt, utils::stageCoordinateTime(params.alpha_f, start, dt, end_time),
                                          utils::stageCoordinateTime(params.alpha_m, start, dt, end_time));
     }
     FE_THROW_IF(!capabilities.observation_available, InvalidArgumentException,
                 "nextAttemptTimeLevel: the scheme issues no time level for its attempts");
-    return endpointTimeLevel(capabilities, record_name, temporal_order, step, 0u, start, end_time, dt);
+    return endpointTimeLevel(capabilities, record_name, temporal_order, step, attempt, start, end_time, dt);
 }
 
 void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& level, std::span<const Real> start,
