@@ -177,7 +177,7 @@ struct LevelSetGeometrySnapshotPolicy {
     std::optional<geometry::CutIntegrationSide>
         classification_only_full_cell_side{};
     // Store the full-cell rules of both sides classification-only.  The
-    // active-volume energy, dissipation and backward-Euler kinetic-work
+    // active-volume energy, dissipation and endpoint-difference kinetic-work
     // evaluators then rematerialize them from the mesh they are given.
     bool classification_only_full_cells_on_both_sides{false};
     // Volume side (Negative or Positive) whose interface and contact rules

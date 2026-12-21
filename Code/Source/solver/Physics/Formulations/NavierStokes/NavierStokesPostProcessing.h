@@ -796,8 +796,8 @@ inline void installDiagnosticOperators(FE::systems::FormulationBuilder& F,
 // read their values (E1's evaluator, exact reduction) instead of the
 // pointwise sums; the static-capillary minimizer keeps the pointwise path
 // until E4.  The record's other copies come from the same forms:
-// active_liquid_volume = active_measure, and the backward-Euler kinetic work
-// evaluates kinetic_energy on the accepted, the previous and the difference
+// active_liquid_volume = active_measure, and the endpoint-difference kinetic
+// work evaluates kinetic_energy on the accepted, the previous and the difference
 // states (kinetic_energy_after, kinetic_energy_before_on_endpoint_domain,
 // time_discretization_loss).  The per-wall quantities (wetted wall area,
 // contact measure, solid-liquid wall energy) live on the generated domains
@@ -1364,7 +1364,7 @@ inline void declareFreeSurfaceEnergyFunctionals(FE::systems::FormulationBuilder&
     return record;
 }
 
-/// The backward-Euler kinetic work of the accepted endpoint (one row).
+/// The endpoint-difference kinetic work of the accepted endpoint (one row).
 [[nodiscard]] inline const FE::systems::RecordCatalogue& freeSurfaceKineticWorkRecord()
 {
     static const FE::systems::RecordCatalogue record{

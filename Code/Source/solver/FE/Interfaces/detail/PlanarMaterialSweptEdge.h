@@ -35,7 +35,7 @@ struct PlanarContactSpan {
     std::array<bool,2> junction{}; // separate boundary branches meet at this material vertex
     boost::multiprecision::cpp_rational step_origin; // normalized time of the accepted state on this leg
     // For each incoming edge, the material coordinates of the two span
-    // endpoints at physical step start, including a GA continuation's pullback.
+    // endpoints at physical step start, including a stage continuation's pullback.
     std::array<std::array<ExactPlanarPoint, 2>, 2> departure;
 };
 struct PlanarMaterialContactEvidence {

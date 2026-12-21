@@ -272,10 +272,10 @@ public:
     if (inconsistent) {
       return true;
     }
-    // A solved-state scheme (backward Euler) accepts exactly the state whose
-    // topology the solve converged in, unless the solve finished on a frozen
-    // epoch after a cycle.  A stage scheme may finalize its endpoint in a new
-    // topology (see the class comment).
+    // An attempt whose solved state is its endpoint (no endpoint_candidate
+    // refresh) accepts exactly the state whose topology the solve converged
+    // in, unless the solve finished on a frozen epoch after a cycle.  A stage
+    // scheme may finalize its endpoint in a new topology (see the class comment).
     return !endpoint_phase_ && !frozen_epoch_ &&
            *cached_topology_key != *attempt_topology_key_;
   }
