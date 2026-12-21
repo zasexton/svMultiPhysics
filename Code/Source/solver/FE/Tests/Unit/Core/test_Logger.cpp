@@ -695,6 +695,57 @@ TEST(RecordLayout, ChildrenInheritIdentifyingKeysAtTheirPlace)
     EXPECT_THROW((void)renderRecord(layout, parent_only), std::logic_error);
 }
 
+// A row filter (BitsSet over each row's own integer) selects the rows a
+// Count counts and a Children entry prints, in row order; mask 0 selects
+// every row, as the default Always does, and an absent value meets no mask.
+TEST(RecordLayout, RowFiltersSelectCountedAndPrintedRows)
+{
+    const auto layout = layoutOf({
+        recordField("step"),
+        recordCount("all", "rows", recordBitsSet("bits", 0u)),
+        recordCount("first", "rows", recordBitsSet("bits", 1u)),
+        recordCount("both", "rows", recordBitsSet("bits", 3u)),
+        recordChildren("rows", "probe_all", {"step"}, {recordField("marker")}),
+        recordChildren("rows", "probe_first", {"step"}, {recordField("marker")}, recordBitsSet("bits", 1u)),
+        recordGroup(recordBitsSet("flags", 2u), {recordLiteral("second", "set")}),
+    });
+    RecordValues values;
+    values.set("step", std::uint64_t{5}).set("flags", std::uint64_t{6});
+    values.addRow("rows").set("marker", 1).set("bits", std::uint64_t{0});
+    values.addRow("rows").set("marker", 2).set("bits", std::uint64_t{3});
+    values.addRow("rows").set("marker", 3).set("bits", std::uint64_t{1});
+    values.addRow("rows").set("marker", 4).setAbsent("bits");
+    values.addRow("rows").set("marker", 5).set("bits", std::int64_t{2});
+
+    LogRecord expected("Owner", "laid out");
+    expected.diagnostic("probe").rootOnly(false).value("step", std::uint64_t{5});
+    expected.integer("all", std::size_t{5}).integer("first", std::size_t{2}).integer("both", std::size_t{1});
+    for (const int marker : {1, 2, 3, 4, 5}) {
+        expected.child("probe_all", {"step"}).value("marker", marker);
+    }
+    for (const int marker : {2, 3}) {
+        expected.child("probe_first", {"step"}).value("marker", marker);
+    }
+    expected.text("second", "set");
+    const auto rendered = renderRecord(layout, values);
+    EXPECT_EQ(rendered.lines(), expected.lines());
+    EXPECT_EQ(rendered.lines().front(),
+              "Owner: laid out diagnostic=probe step=5 all=5 first=2 both=1 second=set");
+
+    // The default condition keeps every row, as before.
+    EXPECT_EQ(renderRecord(layoutOf({recordCount("n", "rows")}), values).str(),
+              renderRecord(layoutOf({recordCount("n", "rows", recordBitsSet("bits", 0u))}), values).str());
+
+    // A filter over a value that holds no integer, or over two sources, is a defect.
+    RecordValues texts;
+    texts.addRow("rows").set("bits", std::string("x"));
+    EXPECT_THROW((void)renderRecord(layoutOf({recordCount("n", "rows", recordBitsSet("bits", 1u))}), texts),
+                 std::logic_error);
+    RecordCondition two{.kind = RecordCondition::Kind::BitsSet, .sources = {"a", "b"}, .mask = 1u};
+    EXPECT_THROW((void)renderRecord(layoutOf({recordGroup(two, {recordLiteral("k", "v")})}), values),
+                 std::logic_error);
+}
+
 // Children inside a conditional group, as a hand-built chain writes them
 // under an if: when the group holds, their lines follow the earlier
 // children and the group's parent fields print before a parent field after

@@ -480,15 +480,18 @@ enum class RecordFormat : std::uint8_t {
     DoubleQuoted, ///< text() of std::quoted: "..." with \" and \\ escaped
 };
 
-/// When a Group prints its entries.
+/// When a Group prints its entries, and which rows a Count counts and a
+/// Children entry prints.
 struct RecordCondition {
     enum class Kind : std::uint8_t {
         Always,     ///< always
         Present,    ///< the one source holds a value (not the absent value)
         AllPresent, ///< every source holds a value
+        BitsSet,    ///< the integer of the one source has every bit of `mask` (mask 0: always)
     };
     Kind kind{Kind::Always};
     std::vector<std::string> sources{};
+    std::uint32_t mask{0};
 };
 
 /**
@@ -506,10 +509,10 @@ struct RecordEntry {
         Literal,    ///< key=`text`
         Presence,   ///< key=true when the source holds a value, else key=false
         Label,      ///< key=the label of the source's ByType text, else key=`text`
-        Count,      ///< key=the number of rows of the child group `source`
+        Count,      ///< key=the number of rows of the child group `source` for which `condition` holds
         Group,      ///< `entries` when `condition` holds
-        Children,   ///< per row of the child group `source`: a child line (word `text`, keys `identifying`)
-                    ///< printing `entries` from the row's values
+        Children,   ///< per row of the child group `source` for which `condition` holds: a child line
+                    ///< (word `text`, keys `identifying`) printing `entries` from the row's values
         Instances,  ///< `entries` once per name (`names`, else the name list `source`)
         Components, ///< `entries` once per component c < `count`, reading component c of real arrays
         Tuple,      ///< key=(x0,x1,...) of a real array (LogRecord::shortestRealTuple)
@@ -522,7 +525,7 @@ struct RecordEntry {
     std::string text{};                                        ///< Literal; absent text; Label default; child word
     std::optional<RecordValue> absent_value{};                 ///< Field: printed in `format` when absent
     std::vector<std::pair<std::string, std::string>> labels{}; ///< Label: (ByType text, printed text)
-    RecordCondition condition{};                               ///< Group
+    RecordCondition condition{};                               ///< Group; the rows of Count and Children
     std::vector<std::string> identifying{};                    ///< Children: keys copied from the parent line
     std::vector<std::string> names{};                          ///< Instances: fixed names
     std::size_t count{0};                                      ///< Components
@@ -589,10 +592,11 @@ struct RecordLayout {
                        .text = std::move(fallback), .labels = std::move(labels)};
 }
 
-/// key=the number of rows of the child group @p group.
-[[nodiscard]] inline RecordEntry recordCount(std::string key, std::string group)
+/// key=the number of rows of the child group @p group for which @p rows holds (each row's own values).
+[[nodiscard]] inline RecordEntry recordCount(std::string key, std::string group, RecordCondition rows = {})
 {
-    return RecordEntry{.kind = RecordEntry::Kind::Count, .key = std::move(key), .source = std::move(group)};
+    return RecordEntry{.kind = RecordEntry::Kind::Count, .key = std::move(key), .source = std::move(group),
+                       .condition = std::move(rows)};
 }
 
 /// @p entries, printed in place when @p condition holds.
@@ -614,14 +618,22 @@ struct RecordLayout {
     return RecordCondition{.kind = RecordCondition::Kind::AllPresent, .sources = std::move(sources)};
 }
 
-/// Per row of the child group @p group: a child line with diagnostic=@p word and the parent's fields named by
-/// @p identifying (LogRecord::child), then @p entries printed from the row's values.
+/// The condition "the integer held by @p source has every bit of @p mask set" (mask 0: always).
+[[nodiscard]] inline RecordCondition recordBitsSet(std::string source, std::uint32_t mask)
+{
+    return RecordCondition{.kind = RecordCondition::Kind::BitsSet, .sources = {std::move(source)}, .mask = mask};
+}
+
+/// Per row of the child group @p group for which @p rows holds (the row's own values): a child line with
+/// diagnostic=@p word and the parent's fields named by @p identifying (LogRecord::child), then @p entries printed
+/// from the row's values.
 [[nodiscard]] inline RecordEntry recordChildren(std::string group, std::string word,
                                                 std::vector<std::string> identifying,
-                                                std::vector<RecordEntry> entries)
+                                                std::vector<RecordEntry> entries, RecordCondition rows = {})
 {
     return RecordEntry{.kind = RecordEntry::Kind::Children, .source = std::move(group), .text = std::move(word),
-                       .identifying = std::move(identifying), .entries = std::move(entries)};
+                       .condition = std::move(rows), .identifying = std::move(identifying),
+                       .entries = std::move(entries)};
 }
 
 /// @p entries once per name of @p names, in order.
@@ -742,6 +754,25 @@ private:
                     }
                 }
                 return true;
+            case RecordCondition::Kind::BitsSet: {
+                if (condition.sources.size() != 1u) {
+                    defect("declares a BitsSet condition without exactly one source");
+                }
+                if (condition.mask == 0u) {
+                    return true;
+                }
+                const auto source = instanced(condition.sources.front(), scope);
+                const RecordValue& value = valueOf(source, scope);
+                std::uint64_t bits = 0u;
+                if (const auto* u = std::get_if<std::uint64_t>(&value)) {
+                    bits = *u;
+                } else if (const auto* i = std::get_if<std::int64_t>(&value)) {
+                    bits = static_cast<std::uint64_t>(*i);
+                } else if (present(value)) {
+                    defect("tests the bits of the source '" + source + "', which holds no integer");
+                }
+                return (bits & condition.mask) == condition.mask;
+            }
         }
         defect("declares an unknown condition");
     }
@@ -895,9 +926,16 @@ private:
                 scope.line->text(keyOf(entry, scope), *printed);
                 return;
             }
-            case RecordEntry::Kind::Count:
-                scope.line->integer(keyOf(entry, scope), scope.values->rows(instanced(entry.source, scope)).size());
+            case RecordEntry::Kind::Count: {
+                std::size_t count = 0u;
+                for (const auto& row : scope.values->rows(instanced(entry.source, scope))) {
+                    if (holds(entry.condition, RenderScope{&row, scope.line, scope.instance, scope.component})) {
+                        ++count;
+                    }
+                }
+                scope.line->integer(keyOf(entry, scope), count);
                 return;
+            }
             case RecordEntry::Kind::Group:
                 if (holds(entry.condition, scope)) {
                     render(entry.entries, scope);
@@ -906,6 +944,9 @@ private:
             case RecordEntry::Kind::Children: {
                 const std::vector<std::string_view> keys(entry.identifying.begin(), entry.identifying.end());
                 for (const auto& row : scope.values->rows(instanced(entry.source, scope))) {
+                    if (!holds(entry.condition, RenderScope{&row, scope.line, scope.instance, scope.component})) {
+                        continue;
+                    }
                     LogRecord& child = scope.line->child(entry.text, std::span<const std::string_view>(keys));
                     render(entry.entries, RenderScope{&row, &child, scope.instance, scope.component});
                 }
