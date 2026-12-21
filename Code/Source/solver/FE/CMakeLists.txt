@@ -1017,6 +1017,7 @@ set(FE_LEVELSET_HEADERS
     LevelSet/LevelSetWallContactConstraint.h
     LevelSet/LevelSetDiagnostics.h
     LevelSet/LevelSetGeometry.h
+    LevelSet/AcceptedInterfaceRecords.h
     LevelSet/LevelSetSideSupport.h
     LevelSet/LevelSetRestart.h
 )
@@ -1048,6 +1049,7 @@ set(FE_LEVELSET_SOURCES
     LevelSet/LevelSetInterfacePreservingRedistancing3D.cpp
     LevelSet/LevelSetDiagnostics.cpp
     LevelSet/LevelSetGeometry.cpp
+    LevelSet/AcceptedInterfaceRecords.cpp
     LevelSet/LevelSetSideSupport.cpp
     LevelSet/LevelSetRestart.cpp
 )
@@ -2616,6 +2618,7 @@ if(FE_BUILD_TESTS)
             Tests/Unit/LevelSet/test_LevelSetConservativePhaseWorkflow.cpp
             Tests/Unit/LevelSet/test_LevelSetDiagnostics.cpp
             Tests/Unit/LevelSet/test_LevelSetGeometry.cpp
+            Tests/Unit/LevelSet/test_AcceptedInterfaceRecords.cpp
             Tests/Unit/LevelSet/test_LevelSetSnapshotCompactRecords.cpp
             Tests/Unit/LevelSet/test_LevelSetSnapshotReuse.cpp
             Tests/Unit/LevelSet/test_LevelSetCutTopology.cpp
