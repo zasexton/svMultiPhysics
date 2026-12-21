@@ -1054,6 +1054,43 @@ TEST(FunctionalRecords, HistoryRecordAcceptsAnOverflowedIdentityOperand)
     EXPECT_EQ(lines, expected);
 }
 
+// The per-wall Young energy of a wall without a declared angle is checked
+// against exactly zero: a wall the declaration does not configure, carrying a
+// Young energy of 1, is refused with the per-wall text and adds no row; the
+// same wall with +0 and with -0 is accepted.
+TEST(FunctionalRecords, HistoryRecordRefusesYoungEnergyOnAWallWithoutAnAngle)
+{
+    GoldenFunctionalSystem golden;
+    functionalRecords(golden.system).declareFunctional(golden.plainDeclaration());
+    ASSERT_NO_THROW(golden.system.setup({}));
+    const auto states_with = [&](Real young_energy) {
+        auto state = plainState(111u, 0.8);
+        state.walls = {{.boundary_marker = 5, .young_wall_energy = young_energy}};
+        return std::vector<fs::AcceptedFreeSurfaceDiscreteFunctionalState>{{
+            .interface_marker = kPlainMarker,
+            .geometry_revision = golden.revision(kPlainMarker, 9u, 111u),
+            .cut_topology_revision = 112u,
+            .state = state,
+        }};
+    };
+    const auto refused = states_with(1.0);
+    try {
+        functionalRecords(golden.system).recordAcceptedFunctionals(1u, 0.35, 0.05, 13u, 13u, refused);
+        ADD_FAILURE() << "a Young energy on a wall without an angle was accepted";
+    } catch (const svmp::FE::InvalidArgumentException& e) {
+        EXPECT_EQ(e.message(),
+                  "FESystem::recordAcceptedFreeSurfaceDiscreteFunctionals: per-wall Young energy is inconsistent");
+    }
+    EXPECT_TRUE(functionalRecords(golden.system).acceptedFunctionalHistory().empty());
+    (void)svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+        EXPECT_NO_THROW(
+            functionalRecords(golden.system).recordAcceptedFunctionals(1u, 0.35, 0.05, 13u, 13u, states_with(+0.0)));
+        EXPECT_NO_THROW(
+            functionalRecords(golden.system).recordAcceptedFunctionals(2u, 0.40, 0.05, 14u, 14u, states_with(-0.0)));
+    });
+    EXPECT_EQ(functionalRecords(golden.system).acceptedFunctionalHistory().size(), 2u);
+}
+
 // The record's check of a contact stage against the accepted step it is
 // recorded for (accepted time 0.35, dt = 0.05), pinned on the stage's time
 // level before the stage holds that level (F1.7).  Each failing part raises
