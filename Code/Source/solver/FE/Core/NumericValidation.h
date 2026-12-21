@@ -11,6 +11,7 @@
 #include "Core/Types.h"
 
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,6 +26,19 @@ namespace svmp::FE::numeric {
 /// Call isFinite separately when the model also requires a finite value.
 [[nodiscard]] inline bool isNonnegative(Real value) noexcept { return value >= Real{0.0}; }
 [[nodiscard]] inline bool isPositive(Real value) noexcept { return value > Real{0.0}; }
+
+/// Whether @p value lies within the bounds: below is lower && (lower_open ?
+/// !(value > *lower) : value < *lower), above is upper && (upper_open ?
+/// !(value < *upper) : value > *upper), in that order; true unless below or
+/// above.  A missing bound holds; NaN is below an open lower bound and above
+/// an open upper one, and within closed ones.
+[[nodiscard]] inline bool withinBounds(Real value, std::optional<Real> lower, bool lower_open,
+                                       std::optional<Real> upper, bool upper_open) noexcept
+{
+    const bool below = lower && (lower_open ? !(value > *lower) : value < *lower);
+    const bool above = upper && (upper_open ? !(value < *upper) : value > *upper);
+    return !(below || above);
+}
 
 /// Checks a raw value with a predicate accepting Real. The caller owns the
 /// complete diagnostic and the order of independent checks. The message is

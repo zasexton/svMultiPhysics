@@ -191,6 +191,42 @@ TEST(ParameterRegistry, ThrowsOnTypeMismatch)
     EXPECT_THROW((void)sys.assemble(req, bad, &A, nullptr), InvalidArgumentException);
 }
 
+TEST(ParameterRegistry, MergedSpecsKeepTheTighterBoundWithItsOpenFlag)
+{
+    ParameterRegistry registry;
+    registry.add(params::Spec{.key = "a", .type = params::ValueType::Real, .lower_bound = 0.0,
+                              .upper_bound = 2.0, .upper_bound_open = true});
+    registry.add(params::Spec{.key = "a", .type = params::ValueType::Real, .lower_bound = 1.0,
+                              .upper_bound = 3.0, .lower_bound_open = true});
+    const auto* merged = registry.find("a");
+    ASSERT_NE(merged, nullptr);
+    EXPECT_EQ(merged->lower_bound, std::optional<Real>(1.0));
+    EXPECT_TRUE(merged->lower_bound_open);
+    EXPECT_EQ(merged->upper_bound, std::optional<Real>(2.0));
+    EXPECT_TRUE(merged->upper_bound_open);
+    EXPECT_FALSE(merged->require_finite);
+
+    // Equal bounds are open when either is; a finite requirement is kept.
+    registry.add(params::Spec{.key = "b", .type = params::ValueType::Real, .lower_bound = 0.0});
+    registry.add(params::Spec{.key = "b", .type = params::ValueType::Real, .lower_bound = 0.0,
+                              .lower_bound_open = true, .require_finite = true});
+    registry.add(params::Spec{.key = "b", .type = params::ValueType::Real, .lower_bound = 0.0});
+    const auto* equal = registry.find("b");
+    ASSERT_NE(equal, nullptr);
+    EXPECT_EQ(equal->lower_bound, std::optional<Real>(0.0));
+    EXPECT_TRUE(equal->lower_bound_open);
+    EXPECT_TRUE(equal->require_finite);
+
+    // A looser bound leaves the open flag of the tighter one.
+    registry.add(params::Spec{.key = "c", .type = params::ValueType::Real, .upper_bound = 1.0});
+    registry.add(params::Spec{.key = "c", .type = params::ValueType::Real, .upper_bound = 5.0,
+                              .upper_bound_open = true});
+    const auto* looser = registry.find("c");
+    ASSERT_NE(looser, nullptr);
+    EXPECT_EQ(looser->upper_bound, std::optional<Real>(1.0));
+    EXPECT_FALSE(looser->upper_bound_open);
+}
+
 // ---- Time series and time-function parameters ----
 
 TEST(TimeSeries, InterpolatesLinearlyAndClampsOrRepeatsOutside)

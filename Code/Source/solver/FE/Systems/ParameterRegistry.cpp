@@ -16,16 +16,6 @@ namespace svmp {
 namespace FE {
 namespace systems {
 
-namespace {
-
-bool valueTypesCompatible(params::ValueType expected, params::ValueType actual) noexcept
-{
-    if (expected == params::ValueType::Any || actual == params::ValueType::Any) return true;
-    return expected == actual;
-}
-
-} // namespace
-
 void ParameterRegistry::clear()
 {
     specs_.clear();
@@ -48,7 +38,7 @@ void ParameterRegistry::validateDefaultType(const params::Spec& spec)
     if (!spec.default_value.has_value()) return;
     if (spec.type == params::ValueType::Any) return;
     const auto t = params::typeOf(*spec.default_value);
-    FE_THROW_IF(!valueTypesCompatible(spec.type, t), InvalidArgumentException,
+    FE_THROW_IF(!params::valueTypesCompatible(spec.type, t), InvalidArgumentException,
                 "ParameterRegistry: default for '" + spec.key + "' has type " +
                     std::string(params::typeName(t)) + " but Spec expects " +
                     std::string(params::typeName(spec.type)));
@@ -82,16 +72,25 @@ void ParameterRegistry::mergeInto(params::Spec& dst, const params::Spec& src)
         dst.doc = src.doc;
     }
 
+    // The tighter bound keeps its own open flag; equal bounds are open when
+    // either is.
     if (src.lower_bound.has_value()) {
-        dst.lower_bound = dst.lower_bound.has_value()
-            ? std::max(*dst.lower_bound, *src.lower_bound)
-            : src.lower_bound;
+        if (!dst.lower_bound.has_value() || *dst.lower_bound < *src.lower_bound) {
+            dst.lower_bound = src.lower_bound;
+            dst.lower_bound_open = src.lower_bound_open;
+        } else if (*dst.lower_bound == *src.lower_bound) {
+            dst.lower_bound_open = dst.lower_bound_open || src.lower_bound_open;
+        }
     }
     if (src.upper_bound.has_value()) {
-        dst.upper_bound = dst.upper_bound.has_value()
-            ? std::min(*dst.upper_bound, *src.upper_bound)
-            : src.upper_bound;
+        if (!dst.upper_bound.has_value() || *src.upper_bound < *dst.upper_bound) {
+            dst.upper_bound = src.upper_bound;
+            dst.upper_bound_open = src.upper_bound_open;
+        } else if (*dst.upper_bound == *src.upper_bound) {
+            dst.upper_bound_open = dst.upper_bound_open || src.upper_bound_open;
+        }
     }
+    dst.require_finite = dst.require_finite || src.require_finite;
     if (dst.units.empty() && !src.units.empty()) {
         dst.units = src.units;
     }
@@ -187,7 +186,7 @@ void ParameterRegistry::validate(const SystemStateView& state) const
 
         if (spec.type == params::ValueType::Any) continue;
         const auto actual = params::typeOf(*v);
-        FE_THROW_IF(!valueTypesCompatible(spec.type, actual), InvalidArgumentException,
+        FE_THROW_IF(!params::valueTypesCompatible(spec.type, actual), InvalidArgumentException,
                     "ParameterRegistry: parameter '" + spec.key + "' has type " +
                         std::string(params::typeName(actual)) + " but expected " +
                         std::string(params::typeName(spec.type)));

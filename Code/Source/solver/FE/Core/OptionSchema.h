@@ -50,6 +50,7 @@
  * FE/Core types; physics schemas live next to their option structs.
  */
 
+#include "Core/NumericValidation.h"
 #include "Core/Types.h"
 
 #include <algorithm>
@@ -455,9 +456,7 @@ struct RealCodec {
             error = "expected a finite number, got '" + copy + "'";
             return Real{0};
         }
-        const bool below = minimum && (open_minimum ? !(value > *minimum) : value < *minimum);
-        const bool above = maximum && (open_maximum ? !(value < *maximum) : value > *maximum);
-        if (below || above) {
+        if (!numeric::withinBounds(value, minimum, open_minimum, maximum, open_maximum)) {
             error = "number " + detail::formatReal(value) + " outside " + range();
         }
         return static_cast<Real>(value);

@@ -1,8 +1,10 @@
 #ifndef SVMP_FE_CORE_PARAMETER_VALUE_H
 #define SVMP_FE_CORE_PARAMETER_VALUE_H
 
+#include "Core/NumericValidation.h"
 #include "Core/Types.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -113,6 +115,14 @@ struct Spec {
     std::string scale_role{};
     std::string theorem_id{};
     std::string admissible_range_scope{};
+    /// An exclusive lower or upper bound (as options::RealCodec's open_minimum
+    /// and open_maximum).
+    bool lower_bound_open{false};
+    bool upper_bound_open{false};
+    /// Every real the value holds is finite (as options::RealCodec::require_finite).
+    bool require_finite{false};
+
+    bool operator==(const Spec&) const = default;
 };
 
 template <class T>
@@ -120,6 +130,77 @@ template <class T>
 {
     if (const auto* p = std::get_if<T>(&v)) return *p;
     return std::nullopt;
+}
+
+/// Whether a value of type @p actual fills a slot of type @p expected: Any on
+/// either side, or the same type.
+[[nodiscard]] inline bool valueTypesCompatible(ValueType expected, ValueType actual) noexcept
+{
+    if (expected == ValueType::Any || actual == ValueType::Any) return true;
+    return expected == actual;
+}
+
+namespace detail {
+
+/// Whether every real @p value holds is finite; a value without reals is.
+[[nodiscard]] inline bool realsFinite(const Value& value) noexcept
+{
+    const auto finite = [](Real x) { return numeric::isFinite(x); };
+    if (const auto* x = std::get_if<Real>(&value)) return finite(*x);
+    if (const auto* v = std::get_if<Vector3>(&value)) return std::all_of(v->begin(), v->end(), finite);
+    if (const auto* m = std::get_if<Matrix3x3>(&value)) {
+        return std::all_of(m->begin(), m->end(),
+                           [&](const auto& row) { return std::all_of(row.begin(), row.end(), finite); });
+    }
+    if (const auto* v = std::get_if<std::vector<Real>>(&value)) return std::all_of(v->begin(), v->end(), finite);
+    if (const auto* d = std::get_if<DenseMatrix>(&value)) return std::all_of(d->data.begin(), d->data.end(), finite);
+    return true;
+}
+
+} // namespace detail
+
+/**
+ * @brief Whether the present value @p value is admissible under @p spec;
+ *        false with @p error set at the first rule that fails.
+ *
+ * The rules, in order: the value's type is the spec's (valueTypesCompatible:
+ * any type when the spec expects Any); every real it holds is finite when the
+ * spec requires it; a Real or Int value lies within the spec's bounds
+ * (numeric::withinBounds with the bounds' open flags).  Presence is the
+ * caller's rule, checked before.  The spatial dimension is read by no rule yet.
+ */
+[[nodiscard]] inline bool admits(const Spec& spec, const Value& value, int /*dimension*/, std::string& error)
+{
+    const ValueType type = typeOf(value);
+    if (!valueTypesCompatible(spec.type, type)) {
+        error = "'" + spec.key + "' holds a " + std::string(typeName(type)) + " where its spec expects a " +
+                std::string(typeName(spec.type));
+        return false;
+    }
+    if (spec.require_finite && !detail::realsFinite(value)) {
+        error = "'" + spec.key + "' holds a value that is not finite";
+        return false;
+    }
+    std::optional<Real> number;
+    if (const auto* x = std::get_if<Real>(&value)) {
+        number = *x;
+    } else if (const auto* i = std::get_if<int>(&value)) {
+        number = static_cast<Real>(*i);
+    }
+    if (number.has_value() &&
+        !numeric::withinBounds(*number, spec.lower_bound, spec.lower_bound_open, spec.upper_bound,
+                               spec.upper_bound_open)) {
+        error = "'" + spec.key + "' lies outside the bounds of its spec";
+        return false;
+    }
+    return true;
+}
+
+/// The effective value of a slot: @p value when present, otherwise the
+/// spec's default (std::nullopt when the spec has none).
+[[nodiscard]] inline std::optional<Value> valueOrDefault(const Spec& spec, const std::optional<Value>& value)
+{
+    return value.has_value() ? value : spec.default_value;
 }
 
 } // namespace params
