@@ -39,13 +39,14 @@ namespace assembly {
  * The stencil is expressed as a linear combination of the current and
  * historical states:
  *
- *   d^k u / dt^k ≈ a0 * u^n + a1 * u^{n-1} + a2 * u^{n-2}
+ *   d^k u / dt^k ≈ a0 * u^n + a1 * u^{n-1} + ... + am * u^{n-m}
  *
- * where `u^n` is the "current" state during assembly and `u^{n-1}`, `u^{n-2}`
- * are historical states (if needed).
+ * where `u^n` is the "current" state during assembly and `u^{n-1}`, ...,
+ * `u^{n-m}` are historical states (if needed).
  *
- * Note: This structure is intentionally minimal and only supports up to two
- * history states because Systems currently exposes `u_prev` and `u_prev2`.
+ * The stencil may hold any number of history states (requiredHistoryStates);
+ * the state view supplies the first two as `u_prev` and `u_prev2` and any
+ * number through `u_history` (systems::SystemStateView).
  */
 struct TimeDerivativeStencil {
     int order{0};
