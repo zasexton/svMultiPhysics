@@ -36,6 +36,7 @@
 #include <exception>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1148,6 +1149,141 @@ private:
     Real dt2_term_weight_{1.0};
 };
 
+/// The collocation buffers of a layout, created on first use.
+struct CollocationWorkspace {
+    int stages{0};
+
+    std::unique_ptr<backends::GenericMatrix> jacobian{};
+    std::unique_ptr<backends::GenericVector> residual{};
+    std::unique_ptr<backends::GenericVector> delta{};
+    std::unique_ptr<backends::GenericVector> stage_values{};   // concatenated U (size stages*n_dofs)
+    std::unique_ptr<backends::GenericVector> stage_combination{}; // scratch (size n_dofs)
+    std::unique_ptr<backends::GenericVector> dv0{}; // scratch dt*v_n (size n_dofs)
+
+    std::shared_ptr<const systems::TimeIntegrator> dt_integrator{};
+};
+
+/**
+ * @brief The layout epoch of a run: the set-up and the resources of one DOF layout the run solves on
+ *
+ * A layout is the system's installed DOF layout with the history and the algebra (backend factory and linear
+ * solver) given for it.  Constructing the epoch does, in this order, the part of a run's set-up that is sized by or
+ * bound to that layout:
+ *  - the history's clock: time @p time, step @p dt, and @p dt as the previous step when the history holds none;
+ *  - the Newton solver, its workspace allocated on the layout, the stage solver over it, and the sparsity revision
+ *    the workspace was allocated for;
+ *  - the history repacked for the factory and the linear solver's options completed by the system;
+ *  - the step history checked for a variable-step restart and primed;
+ *  - the strong constraints at @p time, distributed into every stored state at step 0, and their rows marked on
+ *    the linear solver;
+ *  - the scratch vectors, and the stage-observation vectors when @p observes_candidate_stages.
+ *
+ * The buffers that attempts fill on first use (the attempt snapshots and the collocation buffers) start empty.  The
+ * rest of a run's set-up (its option checks, integrators, collective agreements, refusals, clock tolerance and
+ * retry budget) does not depend on the layout and is made once per run.  The epoch is not movable: the stage solver
+ * refers to the Newton solver.
+ */
+struct LayoutEpoch {
+    LayoutEpoch(systems::TransientSystem& transient, const backends::BackendFactory& factory,
+                backends::LinearSolver& linear, TimeHistory& history, const TimeLoopOptions& options, double time,
+                double dt, bool observes_candidate_stages)
+        : n_dofs(transient.system().dofHandler().getNumDofs())
+    {
+        history.setTime(time);
+        history.setDt(dt);
+        if (!(history.dtPrev() > 0.0)) {
+            history.setPrevDt(dt);
+        }
+
+        newton.emplace(options.newton);
+        newton->allocateWorkspace(transient.system(), factory, workspace);
+        stages.emplace(*newton);
+        workspace_sparsity_revision = transient.system().sparsityPatternRevision();
+
+        // Ensure time-history vectors use the same backend layout as the solver workspace.
+        // For backends like FSILS, vectors created before any matrix exists may not share
+        // the matrix's internal ordering, which would corrupt updates like u <- u - du.
+        history.repack(factory);
+        linear.setOptions(transient.system().augmentSolverOptions(linear.getOptions()));
+
+        if (options.scheme == SchemeKind::VSVO_BDF && history.stepIndex() > 0) {
+            // Restart sanity check: variable-step schemes require dtHistory() to match the provided
+            // displacement history. Avoid silently fabricating older dt values via primeDtHistory().
+            const int required_dt_history = std::min(history.stepIndex(), history.historyDepth());
+            FE_THROW_IF(!history.dtHistoryIsValid(required_dt_history),
+                        InvalidArgumentException,
+                        "TimeLoop: VSVO_BDF restart requires a consistent dtHistory() (use TimeHistory::setDtHistory)");
+        }
+        history.primeDtHistory(history.dtPrev() > 0.0 ? history.dtPrev() : history.dt());
+
+        // Ensure the stored time-history states satisfy strong constraints (Dirichlet, etc.).
+        //
+        // Many transient formulations include dt(u) terms that use uPrev/uPrev2. If the history
+        // states do not satisfy inhomogeneous Dirichlet data at the epoch's time (e.g., a nonzero
+        // boundary value), the first nonlinear solve can start from an inconsistent dt(u) jump and
+        // fail to converge.
+        //
+        // For fresh runs (stepIndex==0), treat all allocated history states as the initial condition
+        // at that time and distribute constraints accordingly.  A restart evaluates the constraints at
+        // the restored time before any stage-entry distribution; its stored history keeps its own
+        // times' values.
+        {
+            auto& sys = transient.system();
+            const auto& constraints = sys.constraints();
+            // Constraint lines are rank-local; the update and the ghost exchange
+            // below are collective.
+            if (candidateStageBooleanMinMax(sys, !constraints.empty()).second) {
+                sys.updateConstraints(time, history.dt());
+                if (history.stepIndex() == 0) {
+                    updateGhostsAndDistributeHistory(constraints, history);
+                }
+            }
+        }
+        setLinearDirichletDofs(linear, transient.system().constraints());
+
+        scratch_vec0 = factory.createVector(n_dofs);
+        scratch_vec1 = factory.createVector(n_dofs);
+        scratch_vec2 = factory.createVector(n_dofs);
+        generalized_alpha_rate_n = factory.createVector(n_dofs);
+        if (observes_candidate_stages) {
+            candidate_stage_state = factory.createVector(n_dofs);
+            candidate_stage_rate = factory.createVector(n_dofs);
+        }
+        FE_CHECK_NOT_NULL(scratch_vec0.get(), "TimeLoop scratch_vec0");
+        FE_CHECK_NOT_NULL(scratch_vec1.get(), "TimeLoop scratch_vec1");
+        FE_CHECK_NOT_NULL(scratch_vec2.get(), "TimeLoop scratch_vec2");
+        FE_CHECK_NOT_NULL(generalized_alpha_rate_n.get(),
+                          "TimeLoop generalized-alpha rate_n scratch");
+        if (observes_candidate_stages) {
+            FE_CHECK_NOT_NULL(candidate_stage_state.get(),
+                              "TimeLoop candidate-stage state scratch");
+            FE_CHECK_NOT_NULL(candidate_stage_rate.get(),
+                              "TimeLoop candidate-stage rate scratch");
+        }
+    }
+
+    LayoutEpoch(const LayoutEpoch&) = delete;
+    LayoutEpoch& operator=(const LayoutEpoch&) = delete;
+
+    GlobalIndex n_dofs;
+    std::optional<NewtonSolver> newton{};       // created after the clock is set
+    NewtonWorkspace workspace{};
+    std::optional<MultiStageSolver> stages{};   // refers to *newton
+    std::uint64_t workspace_sparsity_revision{0};
+    std::unique_ptr<backends::GenericVector> scratch_vec0{};
+    std::unique_ptr<backends::GenericVector> scratch_vec1{};
+    std::unique_ptr<backends::GenericVector> scratch_vec2{};
+    std::unique_ptr<backends::GenericVector> generalized_alpha_rate_n{};
+    std::unique_ptr<backends::GenericVector> candidate_stage_state{};
+    std::unique_ptr<backends::GenericVector> candidate_stage_rate{};
+    // Reused by every attempt. Once rate state exists, this owns at most one
+    // checkpoint vector per rate, so adaptive runs pay O(n_dofs) copies but no
+    // per-step backend-vector allocation.
+    TimeHistory::RateStateSnapshot attempt_rate_state_snapshot{};
+    std::vector<std::unique_ptr<backends::GenericVector>> attempt_solution_snapshot{};
+    CollocationWorkspace collocation{};
+};
+
 } // namespace
 
 void utils::distributeAcceptedMasterBearingState(systems::FESystem& system, TimeHistory& history)
@@ -1336,8 +1472,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         });
     }
 
-    const auto n_dofs = transient.system().dofHandler().getNumDofs();
-    FE_THROW_IF(n_dofs <= 0, systems::InvalidStateException, "TimeLoop: system has no DOFs");
+    FE_THROW_IF(transient.system().dofHandler().getNumDofs() <= 0, systems::InvalidStateException,
+                "TimeLoop: system has no DOFs");
 
     // An endpoint callback may be installed only on ranks that have local
     // geometry. Those without one still participate in the endpoint decision.
@@ -1408,75 +1544,39 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 
     const double t0 = options_.t0;
     const double t_end = options_.t_end;
-    history.setTime(t0);
-    history.setDt(options_.dt);
-    if (!(history.dtPrev() > 0.0)) {
-        history.setPrevDt(options_.dt);
-    }
 
-    NewtonSolver newton(options_.newton);
-    NewtonWorkspace workspace;
-    newton.allocateWorkspace(transient.system(), factory, workspace);
-    MultiStageSolver stages(newton);
+    // The run's layout epoch (LayoutEpoch), on the history and algebra it is given, from t0 with the nominal step.
+    // The run reads the layout's count and resources through the names below.
+    LayoutEpoch layout(transient, factory, linear, history, options_, t0, options_.dt,
+                       static_cast<bool>(callbacks.on_candidate_stage));
+    const GlobalIndex& n_dofs = layout.n_dofs;
+    NewtonSolver& newton = *layout.newton;
+    NewtonWorkspace& workspace = layout.workspace;
+    MultiStageSolver& stages = *layout.stages;
+    auto& scratch_vec0 = layout.scratch_vec0;
+    auto& scratch_vec1 = layout.scratch_vec1;
+    auto& scratch_vec2 = layout.scratch_vec2;
+    auto& generalized_alpha_rate_n = layout.generalized_alpha_rate_n;
+    auto& candidate_stage_state = layout.candidate_stage_state;
+    auto& candidate_stage_rate = layout.candidate_stage_rate;
 
     // Interface-tracking constraints can change their slave/master topology
     // between steps, which re-augments the system sparsity patterns. The
-    // workspace Jacobian was allocated from the setup-time pattern; backends
+    // workspace Jacobian was allocated from the epoch's pattern; backends
     // with immutable stored patterns (Eigen CSR) silently drop writes outside
     // it, so the matrix must be reallocated whenever the pattern revision moves.
-    std::uint64_t workspace_sparsity_revision = transient.system().sparsityPatternRevision();
     auto ensure_workspace_matches_sparsity = [&]() {
         const auto revision = transient.system().sparsityPatternRevision();
         // The pattern revision follows the rank-local constraint structure,
         // while allocateWorkspace() is collective.
         if (!candidateStageBooleanMinMax(
-                 transient.system(), revision != workspace_sparsity_revision)
+                 transient.system(), revision != layout.workspace_sparsity_revision)
                  .second) {
             return;
         }
         newton.allocateWorkspace(transient.system(), factory, workspace);
-        workspace_sparsity_revision = revision;
+        layout.workspace_sparsity_revision = revision;
     };
-
-    // Ensure time-history vectors use the same backend layout as the solver workspace.
-    // For backends like FSILS, vectors created before any matrix exists may not share
-    // the matrix's internal ordering, which would corrupt updates like u <- u - du.
-    history.repack(factory);
-    linear.setOptions(transient.system().augmentSolverOptions(linear.getOptions()));
-
-    if (options_.scheme == SchemeKind::VSVO_BDF && history.stepIndex() > 0) {
-        // Restart sanity check: variable-step schemes require dtHistory() to match the provided
-        // displacement history. Avoid silently fabricating older dt values via primeDtHistory().
-        const int required_dt_history = std::min(history.stepIndex(), history.historyDepth());
-        FE_THROW_IF(!history.dtHistoryIsValid(required_dt_history),
-                    InvalidArgumentException,
-                    "TimeLoop: VSVO_BDF restart requires a consistent dtHistory() (use TimeHistory::setDtHistory)");
-    }
-    history.primeDtHistory(history.dtPrev() > 0.0 ? history.dtPrev() : history.dt());
-
-    // Ensure the initial time-history states satisfy strong constraints (Dirichlet, etc.).
-    //
-    // Many transient formulations include dt(u) terms that use uPrev/uPrev2. If the history
-    // states do not satisfy inhomogeneous Dirichlet data at t0 (e.g., nonzero inlet velocity),
-    // the first nonlinear solve can start from an inconsistent dt(u) jump and fail to converge.
-    //
-    // For fresh runs (stepIndex==0), treat all allocated history states as the initial condition
-    // at t0 and distribute constraints accordingly.  A restart evaluates the constraints at the
-    // restored time t0 before any stage-entry distribution; its stored history keeps its own
-    // times' values.
-    {
-        auto& sys = transient.system();
-        const auto& constraints = sys.constraints();
-        // Constraint lines are rank-local; the update and the ghost exchange
-        // below are collective.
-        if (candidateStageBooleanMinMax(sys, !constraints.empty()).second) {
-            sys.updateConstraints(t0, history.dt());
-            if (history.stepIndex() == 0) {
-                updateGhostsAndDistributeHistory(constraints, history);
-            }
-        }
-    }
-    setLinearDirichletDofs(linear, transient.system().constraints());
 
     // A formulation that requires constant steps refuses a run that changes
     // the step by design.
@@ -1505,28 +1605,6 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             !transient.system().timeDerivativeFields(options_.newton.residual_op).empty()) {
             refuseMassOnlyStartUpRate(transient.system(), *overlap);
         }
-    }
-
-    auto scratch_vec0 = factory.createVector(n_dofs);
-    auto scratch_vec1 = factory.createVector(n_dofs);
-    auto scratch_vec2 = factory.createVector(n_dofs);
-    auto generalized_alpha_rate_n = factory.createVector(n_dofs);
-    std::unique_ptr<backends::GenericVector> candidate_stage_state{};
-    std::unique_ptr<backends::GenericVector> candidate_stage_rate{};
-    if (callbacks.on_candidate_stage) {
-        candidate_stage_state = factory.createVector(n_dofs);
-        candidate_stage_rate = factory.createVector(n_dofs);
-    }
-    FE_CHECK_NOT_NULL(scratch_vec0.get(), "TimeLoop scratch_vec0");
-    FE_CHECK_NOT_NULL(scratch_vec1.get(), "TimeLoop scratch_vec1");
-    FE_CHECK_NOT_NULL(scratch_vec2.get(), "TimeLoop scratch_vec2");
-    FE_CHECK_NOT_NULL(generalized_alpha_rate_n.get(),
-                      "TimeLoop generalized-alpha rate_n scratch");
-    if (callbacks.on_candidate_stage) {
-        FE_CHECK_NOT_NULL(candidate_stage_state.get(),
-                          "TimeLoop candidate-stage state scratch");
-        FE_CHECK_NOT_NULL(candidate_stage_rate.get(),
-                          "TimeLoop candidate-stage rate scratch");
     }
 
     auto dt12_nohistory = std::make_shared<const Dt12NoHistoryIntegrator>();
@@ -1924,20 +2002,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
 	        return ins_it->second;
 	    };
 
-    struct CollocationWorkspace {
-        int stages{0};
-
-        std::unique_ptr<backends::GenericMatrix> jacobian{};
-        std::unique_ptr<backends::GenericVector> residual{};
-        std::unique_ptr<backends::GenericVector> delta{};
-        std::unique_ptr<backends::GenericVector> stage_values{};   // concatenated U (size stages*n_dofs)
-        std::unique_ptr<backends::GenericVector> stage_combination{}; // scratch (size n_dofs)
-        std::unique_ptr<backends::GenericVector> dv0{}; // scratch dt*v_n (size n_dofs)
-
-        std::shared_ptr<const systems::TimeIntegrator> dt_integrator{};
-    };
-
-    CollocationWorkspace collocation{};
+    auto& collocation = layout.collocation;
 
     auto ensureCollocationWorkspace = [&](int stages_needed, bool need_block_system) {
         const bool stage_ok =
@@ -2715,11 +2780,8 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
     const bool adaptive = static_cast<bool>(options_.step_controller);
     const int max_retries = adaptive ? std::max(0, options_.step_controller->maxRetries()) : 0;
     double dt_next = options_.dt;
-    // Reused by every attempt. Once rate state exists, this owns at most one
-    // checkpoint vector per rate, so adaptive runs pay O(n_dofs) copies but no
-    // per-step backend-vector allocation.
-    TimeHistory::RateStateSnapshot attempt_rate_state_snapshot;
-    std::vector<std::unique_ptr<backends::GenericVector>> attempt_solution_snapshot;
+    auto& attempt_rate_state_snapshot = layout.attempt_rate_state_snapshot;
+    auto& attempt_solution_snapshot = layout.attempt_solution_snapshot;
 
 	    if (options_.scheme == SchemeKind::VSVO_BDF) {
 	        FE_THROW_IF(!adaptive, InvalidArgumentException,
