@@ -7,6 +7,7 @@
 
 #include "Systems/EnergyBalanceLedger.h"
 #include "Core/LogRecord.h"
+#include "Interfaces/SnapshotFieldEvaluator.h"
 #include "Systems/SummationRounding.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
@@ -17,6 +18,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <random>
@@ -2127,6 +2129,490 @@ TEST(EnergyBalanceCandidateBuilder, SetRefusesAValueTheReadoutOrTheLedgerGives)
     EXPECT_EQ(built.values.numerical_work[2], 1.0);
 }
 
+
+// ---------------------------------------------------------------------------
+// The vocabulary rules a record family's checks add: bounds per measure, the
+// sign census, bounded differences, presence against a positive value, sums
+// over instances, integer sums, the summation tolerance, row selection and
+// rows that run alone (firstChannelCheckFailure, deriveChannels)
+// ---------------------------------------------------------------------------
+
+ChannelTerm constantTerm(double value)
+{
+    return ChannelTerm{.scale = value};
+}
+
+ChannelIdentity rangeRow(double lower, double upper, std::string failure = "range")
+{
+    return ChannelIdentity{
+        .rule = Rule::RangePerMeasure,
+        .operands = {"x", "A"},
+        .terms = {constantTerm(lower), constantTerm(upper)},
+        .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0},
+        .failure = std::move(failure),
+    };
+}
+
+RecordValues measured(double x, double measure)
+{
+    RecordValues values;
+    values.set("x", x).set("A", measure);
+    return values;
+}
+
+// The range of x over a measure A: an exact zero bound, a tolerance
+// (f * eps) * max(1, A) on every other bound; NaN holds.
+TEST(ChannelVocabulary, RangePerMeasureBoundsEachSideAsTheInlineCheck)
+{
+    constexpr double pi = 3.141592653589793238462643383279502884;
+    const auto inline_angle = [&](double x, double a) {
+        const double t = 1024.0 * kEps * std::max(1.0, a);
+        return !(x < 0.0 || x > pi * a + t);
+    };
+    const auto inline_cosine = [&](double x, double a) {
+        const double t = 1024.0 * kEps * std::max(1.0, a);
+        return !(std::abs(x) > a + t);
+    };
+    const auto angle = rangeRow(0.0, pi);
+    const auto cosine = rangeRow(-1.0, 1.0);
+    const std::vector<double> measures{0.0, 0.25, 1.0, 3.0, 1.0e6};
+    std::size_t compared = 0u;
+    for (const double a : measures) {
+        const double t = 1024.0 * kEps * std::max(1.0, a);
+        for (const double x : {-t, -0.5 * t, -0.0, 0.0, 0.5 * a, pi * a, pi * a + 0.5 * t, pi * a + 2.0 * t,
+                               -a - 2.0 * t, -a - 0.5 * t, -a, a, a + 0.5 * t, a + 2.0 * t, kNaN}) {
+            EXPECT_EQ(rowHolds(angle, measured(x, a)), inline_angle(x, a)) << x << " " << a;
+            EXPECT_EQ(rowHolds(cosine, measured(x, a)), inline_cosine(x, a)) << x << " " << a;
+            ++compared;
+        }
+    }
+    EXPECT_EQ(compared, measures.size() * 15u);
+    // The zero bound takes no tolerance; the nonzero one does.
+    EXPECT_FALSE(rowHolds(angle, measured(-std::numeric_limits<double>::denorm_min(), 1.0)));
+    EXPECT_TRUE(rowHolds(cosine, measured(-1.0 - 0.5 * 1024.0 * kEps, 1.0)));
+    // An absent observed value holds; an absent measure fails.
+    RecordValues absent;
+    absent.setAbsent("x").set("A", 1.0);
+    EXPECT_TRUE(rowHolds(angle, absent));
+    absent.set("x", 1.0).setAbsent("A");
+    EXPECT_FALSE(rowHolds(angle, absent));
+}
+
+TEST(ChannelVocabulary, UnitVectorPerMeasureBoundsTheNorm)
+{
+    const ChannelIdentity row{
+        .rule = Rule::UnitVectorPerMeasure,
+        .operands = {"v", "A"},
+        .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0},
+    };
+    const auto inline_check = [](const std::vector<double>& v, double a) {
+        double norm_squared = 0.0;
+        for (const double x : v) {
+            norm_squared += x * x;
+        }
+        return !(std::sqrt(norm_squared) > a + 1024.0 * kEps * std::max(1.0, a));
+    };
+    for (const double a : {0.0, 0.5, 2.0}) {
+        const std::vector<std::vector<double>> vectors{
+            {0.0, 0.0, 0.0}, {0.3, -0.4, 0.0}, {a, 0.0, 0.0}, {0.6 * a, 0.8 * a, 1e-13}, {a, a, 0.0},
+            {0.0, 0.0, -a - 1e-12}};
+        for (const auto& v : vectors) {
+            RecordValues values;
+            values.set("v", v).set("A", a);
+            EXPECT_EQ(rowHolds(row, values), inline_check(v, a)) << a;
+        }
+    }
+    RecordValues values;
+    values.set("v", std::vector<double>{3.0, 4.0, 0.0}).set("A", 5.0);
+    EXPECT_TRUE(rowHolds(row, values));
+    values.set("A", 4.999);
+    EXPECT_FALSE(rowHolds(row, values));
+}
+
+TEST(ChannelVocabulary, SignCensusLabelIsTheCensusOfTheCounts)
+{
+    namespace interfaces = svmp::FE::interfaces;
+    using Census = interfaces::SignCensus;
+    const ChannelIdentity row{
+        .rule = Rule::SignCensusLabel,
+        .operands = {"label", "A", "above", "below"},
+        .failure = "census",
+    };
+    struct Case {
+        double measure;
+        std::uint64_t above;
+        std::uint64_t below;
+        Census census;
+    };
+    for (const auto& c : {Case{0.0, 3u, 2u, Census::Absent}, Case{-0.0, 0u, 0u, Census::Absent},
+                          Case{1.0, 0u, 0u, Census::Zero}, Case{1.0, 2u, 0u, Census::Positive},
+                          Case{1.0, 0u, 5u, Census::Negative}, Case{2.0, 1u, 1u, Census::Mixed}}) {
+        EXPECT_EQ(interfaces::signCensusOf(c.measure, c.above, c.below), c.census);
+        RecordValues values;
+        values.set("A", c.measure).set("above", c.above).set("below", c.below);
+        values.set("label", static_cast<std::uint64_t>(c.census));
+        EXPECT_TRUE(rowHolds(row, values)) << c.measure;
+        values.set("label", static_cast<std::uint64_t>(c.census) == 4u ? std::uint64_t{0} : std::uint64_t{4});
+        EXPECT_FALSE(rowHolds(row, values)) << c.measure;
+    }
+}
+
+TEST(ChannelVocabulary, BoundedDifferenceIsTheInlineCauchyBound)
+{
+    // s2 * A - s1 * s1 < -1024 eps max{1, |s2 * A|, s1 * s1} fails, as the inline check.
+    const ChannelIdentity row{
+        .rule = Rule::BoundedDifference,
+        .terms = {termOf({valueOf("s2"), valueOf("A")}), termOf({valueOf("s1"), valueOf("s1")}),
+                  ChannelTerm{.factors = {valueOf("s2"), valueOf("A")}, .absolute = true},
+                  termOf({valueOf("s1"), valueOf("s1")})},
+        .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0},
+    };
+    const auto inline_check = [](double s2, double a, double s1) {
+        const double scale = std::max({1.0, std::abs(s2 * a), s1 * s1});
+        return !(s2 * a - s1 * s1 < -1024.0 * kEps * scale);
+    };
+    std::size_t compared = 0u;
+    for (const double s2 : {0.0, 1.0, 4.0, 1.0e8, -1.0}) {
+        for (const double a : {0.0, 0.5, 1.0, 3.0}) {
+            for (const double s1 : {0.0, 1.0, 2.0, 1.0e4, std::sqrt(4.0 * 3.0) * (1.0 + 4.0 * kEps)}) {
+                RecordValues values;
+                values.set("s2", s2).set("A", a).set("s1", s1);
+                EXPECT_EQ(rowHolds(row, values), inline_check(s2, a, s1)) << s2 << " " << a << " " << s1;
+                ++compared;
+            }
+        }
+    }
+    EXPECT_EQ(compared, 100u);
+    // Each scale term can be the largest; NaN holds.
+    RecordValues values;
+    values.set("s2", 1.0e8).set("A", 1.0).set("s1", 1.0e4 * (1.0 + 300.0 * kEps));
+    EXPECT_TRUE(rowHolds(row, values));
+    values.set("s1", 1.0e4 * (1.0 + 2000.0 * kEps));
+    EXPECT_FALSE(rowHolds(row, values));
+    values.set("s2", kNaN);
+    EXPECT_TRUE(rowHolds(row, values));
+}
+
+TEST(ChannelVocabulary, PresentIffPositiveReadsPresenceOrASign)
+{
+    // {a, b}: "a present" equals "b positive"; b an integer or a real.
+    const ChannelIdentity presence{.rule = Rule::PresentIffPositive, .operands = {"mean", "count"}};
+    // {b} and one term: "the term positive" equals "b positive".
+    const ChannelIdentity sign{.rule = Rule::PresentIffPositive, .operands = {"count"}, .terms = {termOf({valueOf("A")})}};
+    const auto with = [](std::optional<double> mean, auto count, double a) {
+        RecordValues values;
+        values.set("mean", mean).set("count", count).set("A", a);
+        return values;
+    };
+    EXPECT_TRUE(rowHolds(presence, with(-0.5, std::uint64_t{3}, 1.0)));
+    EXPECT_TRUE(rowHolds(presence, with(std::nullopt, std::uint64_t{0}, 0.0)));
+    EXPECT_FALSE(rowHolds(presence, with(std::nullopt, std::uint64_t{3}, 1.0)));
+    EXPECT_FALSE(rowHolds(presence, with(0.0, std::uint64_t{0}, 0.0)));
+    EXPECT_TRUE(rowHolds(presence, with(1.0, 2.0, 0.0)));
+    EXPECT_FALSE(rowHolds(presence, with(1.0, -2.0, 0.0)));
+    EXPECT_TRUE(rowHolds(sign, with(std::nullopt, std::uint64_t{4}, 0.5)));
+    EXPECT_TRUE(rowHolds(sign, with(std::nullopt, std::uint64_t{0}, 0.0)));
+    EXPECT_TRUE(rowHolds(sign, with(std::nullopt, std::uint64_t{0}, -0.0)));
+    EXPECT_FALSE(rowHolds(sign, with(std::nullopt, std::uint64_t{0}, 0.5)));
+    EXPECT_FALSE(rowHolds(sign, with(std::nullopt, std::uint64_t{1}, 0.0)));
+    EXPECT_FALSE(rowHolds(sign, with(std::nullopt, std::int64_t{1}, kNaN)));
+}
+
+TEST(ChannelVocabulary, IntegerSumComparesExactly)
+{
+    const ChannelIdentity sum{.rule = Rule::IntegerSum, .operands = {"n", "a", "b", "c"}};
+    const ChannelIdentity zero{.rule = Rule::IntegerSum, .operands = {"n"}};
+    const ChannelIdentity same{.rule = Rule::IntegerSum, .operands = {"r", "s"}};
+    RecordValues values;
+    values.set("n", std::uint64_t{7}).set("a", std::uint64_t{3}).set("b", std::int64_t{4}).set("c", false);
+    EXPECT_TRUE(rowHolds(sum, values));
+    values.set("c", true);
+    EXPECT_FALSE(rowHolds(sum, values));
+    values.setAbsent("c");
+    EXPECT_FALSE(rowHolds(sum, values));
+    values.setAbsent("n");
+    EXPECT_TRUE(rowHolds(sum, values));
+    values.set("n", std::uint64_t{0});
+    EXPECT_TRUE(rowHolds(zero, values));
+    values.set("n", std::uint64_t{1});
+    EXPECT_FALSE(rowHolds(zero, values));
+    // Two revisions above 2^53 that differ in the last bit differ; as reals they would not.
+    values.set("r", std::uint64_t{10040642133661320134u}).set("s", std::uint64_t{10040642133661320135u});
+    EXPECT_FALSE(rowHolds(same, values));
+    values.set("s", std::uint64_t{10040642133661320134u});
+    EXPECT_TRUE(rowHolds(same, values));
+    // A real operand is a defect of the producer.
+    values.set("s", 1.0);
+    EXPECT_THROW((void)rowHolds(same, values), std::logic_error);
+}
+
+// Two sums of nonnegative terms, each with its own term count.
+TEST(ChannelVocabulary, SummationReadsEachSidesTermCount)
+{
+    const ChannelIdentity row{
+        .rule = Rule::LinearCombination,
+        .operands = {"observed"},
+        .terms = {termOf({valueOf("expected")})},
+        .tolerance = {.kind = Tolerance::Summation, .term_counts = {"n_observed", "n_expected"}},
+        .failure = "summation",
+    };
+    const auto with = [](double observed, double expected, std::uint64_t n_o, std::uint64_t n_e) {
+        RecordValues values;
+        values.set("observed", observed).set("expected", expected).set("n_observed", n_o).set("n_expected", n_e);
+        return values;
+    };
+    EXPECT_TRUE(rowHolds(row, with(1.0, 1.0 + 256.0 * kEps, 1u, 1001u)));
+    EXPECT_EQ(rowHolds(row, with(1.0, 1.0 + 256.0 * kEps, 1u, 1001u)),
+              systems::nonnegativeSummationsAgree(1.0, 1u, 1.0 + 256.0 * kEps, 1001u));
+    EXPECT_FALSE(rowHolds(row, with(1.0, 1.0 + 256.0 * kEps, 1u, 1u)));
+    EXPECT_FALSE(rowHolds(row, with(1.0, 1.0 + 1024.0 * kEps, 1u, 1001u)));
+    // An absent observed value holds; an absent count fails.
+    RecordValues absent = with(1.0, 1.0, 1u, 1u);
+    absent.setAbsent("observed");
+    EXPECT_TRUE(rowHolds(row, absent));
+    absent.set("observed", 1.0).setAbsent("n_expected");
+    EXPECT_FALSE(rowHolds(row, absent));
+    // Over instances, the counts read like any other value.
+    const ChannelIdentity total{
+        .rule = Rule::SumOverInstances,
+        .operands = {"total"},
+        .input = "rows",
+        .terms = {termOf({valueOf("{}measure")})},
+        .tolerance = {.kind = Tolerance::Summation, .term_counts = {"row_count", "row_count"}},
+    };
+    RecordValues rows;
+    rows.setNames("rows", {"r0.", "r1.", "r2."});
+    rows.set("r0.measure", 0.1).set("r1.measure", 0.2).set("r2.measure", 0.3).set("row_count", std::uint64_t{3});
+    rows.set("total", 0.1 + 0.2 + 0.3);
+    EXPECT_TRUE(rowHolds(total, rows));
+    rows.set("total", 0.7);
+    EXPECT_FALSE(rowHolds(total, rows));
+}
+
+TEST(ChannelVocabulary, SumOverInstancesAddsFromZeroInListOrder)
+{
+    const ChannelIdentity row{
+        .rule = Rule::SumOverInstances,
+        .operands = {"total"},
+        .input = "rows",
+        .terms = {termOf({valueOf("{}x")})},
+        .tolerance = {.kind = Tolerance::Exact},
+    };
+    RecordValues values;
+    values.set("a.x", 1.0).set("b.x", 1.0e16).set("c.x", -1.0e16).set("total", 0.0);
+    values.setNames("rows", {"a.", "b.", "c."});
+    EXPECT_TRUE(rowHolds(row, values));   // ((0 + 1) + 1e16) - 1e16 = 0
+    values.setNames("rows", {"b.", "c.", "a."});
+    EXPECT_FALSE(rowHolds(row, values));  // ((0 + 1e16) - 1e16) + 1 = 1
+    values.set("total", 1.0);
+    EXPECT_TRUE(rowHolds(row, values));
+    values.setNames("rows", {});
+    values.set("total", 0.0);
+    EXPECT_TRUE(rowHolds(row, values));
+    // A missing list is a producer defect.
+    RecordValues no_list;
+    no_list.set("total", 0.0);
+    EXPECT_THROW((void)rowHolds(row, no_list), std::logic_error);
+}
+
+// A selected row: on when its value is present and the boolean true or a
+// number above zero; an unselected check row holds and an unselected derive
+// is exactly +0.0 without reading its terms.
+TEST(ChannelVocabulary, RowsAreSelectedByWhenAndWhenNot)
+{
+    ChannelIdentity row{
+        .rule = Rule::LinearCombination,
+        .operands = {"o"},
+        .terms = {termOf({valueOf("e")})},
+        .tolerance = {.kind = Tolerance::Exact},
+        .when = "selector",
+    };
+    RecordValues values;
+    values.set("o", 1.0).set("e", 2.0);
+    for (const auto& [on, setter] : std::vector<std::pair<bool, std::function<void(RecordValues&)>>>{
+             {true, [](RecordValues& v) { v.set("selector", true); }},
+             {false, [](RecordValues& v) { v.set("selector", false); }},
+             {false, [](RecordValues& v) { v.setAbsent("selector"); }},
+             {true, [](RecordValues& v) { v.set("selector", 0.5); }},
+             {false, [](RecordValues& v) { v.set("selector", 0.0); }},
+             {false, [](RecordValues& v) { v.set("selector", -1.0); }},
+             {true, [](RecordValues& v) { v.set("selector", std::uint64_t{2}); }},
+             {false, [](RecordValues& v) { v.set("selector", std::uint64_t{0}); }},
+             {false, [](RecordValues& v) { v.set("selector", std::int64_t{-3}); }}}) {
+        setter(values);
+        row.when = "selector";
+        row.when_not.clear();
+        EXPECT_EQ(rowHolds(row, values), !on);   // the row fails whenever it runs
+        row.when.clear();
+        row.when_not = "selector";
+        EXPECT_EQ(rowHolds(row, values), on);
+    }
+    values.set("selector", std::string("text"));
+    EXPECT_THROW((void)rowHolds(row, values), std::logic_error);
+
+    // An unselected derive is +0.0 and does not read its absent term.
+    const ChannelDeclaration selected{
+        .name = "d",
+        .identity = {.rule = Rule::LinearCombination, .terms = {termOf({valueOf("t")})}, .signs = {-1},
+                     .when = "selector"},
+    };
+    RecordValues derive_values;
+    derive_values.set("selector", false).setAbsent("t");
+    systems::deriveChannels(std::span<const ChannelDeclaration>(&selected, 1u), derive_values);
+    ASSERT_TRUE(derive_values.real("d").has_value());
+    EXPECT_TRUE(sameBits(*derive_values.real("d"), 0.0));
+    RecordValues on_values;
+    on_values.set("selector", true).set("t", 0.0);
+    systems::deriveChannels(std::span<const ChannelDeclaration>(&selected, 1u), on_values);
+    EXPECT_TRUE(sameBits(*on_values.real("d"), -0.0));
+}
+
+// A row that runs alone ends a component run: its components all run before
+// the next row's.
+TEST(ChannelVocabulary, ARowThatRunsAloneIsItsOwnRun)
+{
+    const auto absent_row = [](std::string observed, std::string failure, bool alone) {
+        return ChannelIdentity{
+            .rule = Rule::LinearCombination,
+            .operands = {std::move(observed)},
+            .terms = {ChannelTerm{.scale = 0.0}},
+            .tolerance = {.kind = Tolerance::Agree, .factor = 512.0},
+            .components = 3u,
+            .failure = std::move(failure),
+            .separate_run = alone,
+        };
+    };
+    RecordValues values;
+    values.set("p", std::vector<Real>{0.0, 0.0, 1.0}).set("q", std::vector<Real>{0.0, 1.0, 0.0});
+    const std::vector<ChannelIdentity> together{absent_row("p", "first", false), absent_row("q", "second", false)};
+    EXPECT_EQ(checked({}, together, values), "second");
+    const std::vector<ChannelIdentity> alone{absent_row("p", "first", true), absent_row("q", "second", true)};
+    EXPECT_EQ(checked({}, alone, values), "first");
+    const std::vector<ChannelIdentity> first_alone{absent_row("p", "first", true), absent_row("q", "second", false)};
+    EXPECT_EQ(checked({}, first_alone, values), "first");
+}
+
+// (mu / l) * s with one leading factor, |s2 * A| with absolute, the norm and
+// the cosine reads: each the bits of the inline expression.
+TEST(ChannelVocabulary, TermsWithLeadingFactorsAbsoluteValuesNormsAndCosines)
+{
+    const auto quotient = derived("q", {ChannelTerm{.factors = {valueOf("mu"), valueOf("s")},
+                                                    .divisors = {valueOf("l")},
+                                                    .leading_factors = 1u}});
+    const auto magnitude = derived("m", {ChannelTerm{.factors = {valueOf("a"), valueOf("b")}, .absolute = true}});
+    const auto norm = derived("n", {termOf({ChannelFactor{.name = "v", .read = Read::Norm},
+                                            ChannelFactor{.name = "v", .read = Read::Norm}})});
+    const auto cosine_product =
+        derived("y", {termOf({valueOf("g"), ChannelFactor{.name = "theta", .read = Read::Cosine}, valueOf("A")})},
+                {-1});
+    const std::vector<double> grid{0.1, 7.0 / 3.0, -0.3, 1.0e-200, 3.0e150, 2.0};
+    for (const double x : grid) {
+        for (const double y : grid) {
+            for (const double z : grid) {
+                RecordValues values;
+                values.set("mu", x).set("s", y).set("l", z).set("a", x).set("b", y);
+                values.set("v", std::vector<Real>{x, y, z}).set("g", x).set("theta", y).set("A", z);
+                EXPECT_TRUE(sameBits(*derive(quotient, values), x / z * y));
+                EXPECT_TRUE(sameBits(*derive(magnitude, values), std::abs(x * y)));
+                const double norm_value = std::sqrt(((0.0 + x * x) + y * y) + z * z);
+                EXPECT_TRUE(sameBits(*derive(norm, values), norm_value * norm_value));
+                EXPECT_TRUE(sameBits(*derive(cosine_product, values), -x * std::cos(y) * z));
+            }
+        }
+    }
+    // More leading factors than factors is a declaration defect.
+    const auto too_many = derived("t", {ChannelTerm{.factors = {valueOf("a")}, .leading_factors = 2u}});
+    RecordValues values;
+    values.set("a", 1.0);
+    EXPECT_THROW(systems::deriveChannels(std::span<const ChannelDeclaration>(&too_many, 1u), values),
+                 std::invalid_argument);
+}
+
+TEST(ChannelVocabulary, DerivesRunOncePerInstanceOrOnce)
+{
+    const std::vector<ChannelDeclaration> derives{
+        derived("{}twice", {termOf({valueOf("{}x"), valueOf("scale")})}),
+        derived("total", {termOf({valueOf("a.twice")}), termOf({valueOf("b.twice")})}),
+    };
+    RecordValues values;
+    values.set("scale", 2.0).set("a.x", 1.5).set("b.x", -4.0);
+    const std::vector<std::string_view> instances{"a.", "b."};
+    systems::deriveChannels(derives, values, instances);
+    EXPECT_EQ(values.real("a.twice"), std::optional<Real>(3.0));
+    EXPECT_EQ(values.real("b.twice"), std::optional<Real>(-8.0));
+    EXPECT_EQ(values.real("total"), std::optional<Real>(-5.0));
+    EXPECT_EQ(values.find("{}twice"), nullptr);
+    // Without instances the names keep their "{}", as before.
+    RecordValues plain;
+    plain.set("{}x", 1.0).set("scale", 2.0).set("a.twice", 0.0).set("b.twice", 0.0);
+    systems::deriveChannels(derives, plain);
+    EXPECT_EQ(plain.real("{}twice"), std::optional<Real>(2.0));
+    // A derived instance name the table holds is a defect.
+    EXPECT_THROW(systems::deriveChannels(derives, values, instances), std::invalid_argument);
+}
+
+TEST(ChannelVocabulary, NewRulesRefuseShapesTheyDoNotTake)
+{
+    const ChannelTolerance agree{.kind = Tolerance::Agree, .factor = 1024.0};
+    const std::vector<ChannelTerm> two{constantTerm(0.0), constantTerm(1.0)};
+    const std::vector<std::pair<std::string, ChannelIdentity>> bad_rows{
+        {"range without tolerance", {.rule = Rule::RangePerMeasure, .operands = {"x", "A"}, .terms = two}},
+        {"range with one bound", {.rule = Rule::RangePerMeasure, .operands = {"x", "A"}, .terms = {constantTerm(1.0)},
+                                  .tolerance = agree}},
+        {"range with components",
+         {.rule = Rule::RangePerMeasure, .operands = {"x", "A"}, .terms = two, .tolerance = agree, .components = 3u}},
+        {"unit vector with a term",
+         {.rule = Rule::UnitVectorPerMeasure, .operands = {"v", "A"}, .terms = two, .tolerance = agree}},
+        {"census with three operands", {.rule = Rule::SignCensusLabel, .operands = {"l", "A", "p"}}},
+        {"bounded difference with an operand",
+         {.rule = Rule::BoundedDifference, .operands = {"o"}, .terms = two, .tolerance = agree}},
+        {"presence with two terms",
+         {.rule = Rule::PresentIffPositive, .operands = {"b"}, .terms = two}},
+        {"presence with a term and two operands",
+         {.rule = Rule::PresentIffPositive, .operands = {"a", "b"}, .terms = {constantTerm(1.0)}}},
+        {"sum without a list",
+         {.rule = Rule::SumOverInstances, .operands = {"o"}, .terms = two, .tolerance = agree}},
+        {"integer sum with a tolerance", {.rule = Rule::IntegerSum, .operands = {"n"}, .tolerance = agree}},
+        {"summation with one count",
+         {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = two,
+          .tolerance = {.kind = Tolerance::Summation, .term_counts = {"n"}}}},
+        {"counts on agree",
+         {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = two,
+          .tolerance = {.kind = Tolerance::Agree, .factor = 1.0, .term_counts = {"n", "m"}}}},
+        {"alone without components",
+         {.rule = Rule::LinearCombination, .operands = {"o"}, .terms = two, .tolerance = agree, .separate_run = true}},
+    };
+    const RecordValues empty;
+    for (const auto& [name, row] : bad_rows) {
+        EXPECT_THROW((void)systems::firstChannelCheckFailure({}, std::vector<ChannelIdentity>{row}, empty, kCallText),
+                     std::invalid_argument)
+            << name;
+    }
+    // A row the vocabulary already had keeps the order of its texts: a presence
+    // condition with components and one operand names its components first.
+    const auto defect = [&](const ChannelIdentity& row) -> std::string {
+        try {
+            (void)systems::firstChannelCheckFailure({}, std::vector<ChannelIdentity>{row}, empty, kCallText);
+        } catch (const std::invalid_argument& error) {
+            return error.what();
+        }
+        return "accepted";
+    };
+    const auto presence = defect({.rule = Rule::PresentIff, .operands = {"o"}, .components = 3u});
+    EXPECT_NE(presence.find("declares components for a presence condition"), std::string::npos) << presence;
+    const auto range = defect({.rule = Rule::RangePerMeasure, .operands = {"x"}, .terms = two, .tolerance = agree,
+                               .components = 3u});
+    EXPECT_NE(range.find("declares an operand count its rule does not take"), std::string::npos) << range;
+    // The ledger's catalogue refuses the selection and the run members.
+    using Channels = std::array<std::vector<ChannelDeclaration>, 4>;
+    for (const auto& identity : {ChannelIdentity{.when = "w"}, ChannelIdentity{.when_not = "w"},
+                                 ChannelIdentity{.separate_run = true}}) {
+        EXPECT_THROW((void)EnergyBalanceCatalogue("test energy",
+                                                  Channels{{{{.name = "kinetic"}}, {}, {}, {{.name = "n", .identity = identity}}}}),
+                     std::invalid_argument);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The record catalogue: coefficient admissibility, the one positional/named
 // row conversion, replay equality and the ordered checks
@@ -2364,6 +2850,5 @@ TEST(RecordCatalogueChecks, CatalogueAndCallDefectsAreRefusedBeforeAnyStep)
     EXPECT_THROW((void)systems::firstCatalogueCheckFailure(catalogue, step_flags, no_list), std::invalid_argument);
     EXPECT_EQ(*systems::firstCatalogueCheckFailure(catalogue, step_flags, values), "x is not finite");
 }
-
 
 } // namespace

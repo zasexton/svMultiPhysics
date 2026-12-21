@@ -310,6 +310,12 @@ struct SnapshotSampleAccumulators {
 /// measure (or there is no census), otherwise from the above/below counts.
 enum class SignCensus : std::uint8_t { Absent, Zero, Positive, Negative, Mixed };
 
+/// The sign census of counts @p above and @p below over a frame of measure
+/// @p measure: Absent unless the measure is positive; otherwise Mixed when
+/// both counts are nonzero, Positive or Negative when only that one is, and
+/// Zero when neither is.
+[[nodiscard]] SignCensus signCensusOf(Real measure, std::uint64_t above, std::uint64_t below) noexcept;
+
 /// The finalised samples: the means (sum * (1 / measure) of the moment's
 /// frame; absent unless that measure is positive), one per accumulator, and
 /// the sign census.

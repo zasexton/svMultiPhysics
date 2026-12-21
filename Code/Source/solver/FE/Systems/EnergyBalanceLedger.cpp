@@ -8,11 +8,14 @@
 #include "Systems/EnergyBalanceLedger.h"
 
 #include "Core/LogRecord.h"
+#include "Interfaces/SnapshotFieldEvaluator.h"
 #include "Systems/SummationRounding.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -387,7 +390,7 @@ void requireVocabularyShape(const ChannelIdentity& identity,
                             const std::string& label,
                             bool per_component)
 {
-    if (!identity.input.empty()) {
+    if (!identity.input.empty() && identity.rule != IdentityRule::SumOverInstances) {
         declarationDefect(label, "names an input, which only the energy ledger reads");
     }
     if (!identity.signs.empty() && identity.signs.size() != identity.terms.size()) {
@@ -406,6 +409,9 @@ void requireVocabularyShape(const ChannelIdentity& identity,
                 }
             }
         }
+        if (term.leading_factors.has_value() && *term.leading_factors > term.factors.size()) {
+            declarationDefect(label, "declares more leading factors than factors");
+        }
     }
     const auto kind = identity.tolerance.kind;
     const Real factor = identity.tolerance.factor;
@@ -413,6 +419,9 @@ void requireVocabularyShape(const ChannelIdentity& identity,
                               kind == ToleranceKind::DifferenceIdentity;
     if (takes_factor ? !(finite(factor) && factor >= 0.0) : factor != 0.0) {
         declarationDefect(label, "declares a tolerance factor its comparison does not take");
+    }
+    if (identity.tolerance.term_counts.size() != (kind == ToleranceKind::Summation ? 2u : 0u)) {
+        declarationDefect(label, "declares term counts its comparison does not take");
     }
 }
 
@@ -430,8 +439,62 @@ void requireCheckRow(const ChannelIdentity& row)
             if (kind == ToleranceKind::None) {
                 declarationDefect(label, "declares a derive as a check row");
             }
-            if (kind != ToleranceKind::Exact && kind != ToleranceKind::Agree) {
+            if (kind != ToleranceKind::Exact && kind != ToleranceKind::Agree && kind != ToleranceKind::Summation) {
                 declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            operands_valid = operand_count == 1u;
+            reads_terms = true;
+            break;
+        case IdentityRule::RangePerMeasure:
+            if (kind != ToleranceKind::Agree) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            if (row.terms.size() != 2u || !row.signs.empty()) {
+                declarationDefect(label, "declares a range other than two unsigned bound terms");
+            }
+            operands_valid = operand_count == 2u;
+            reads_terms = true;
+            break;
+        case IdentityRule::UnitVectorPerMeasure:
+            if (kind != ToleranceKind::Agree) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            operands_valid = operand_count == 2u;
+            break;
+        case IdentityRule::SignCensusLabel:
+        case IdentityRule::IntegerSum:
+            if (kind != ToleranceKind::None) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            operands_valid = row.rule == IdentityRule::SignCensusLabel ? operand_count == 4u : operand_count >= 1u;
+            break;
+        case IdentityRule::BoundedDifference:
+            if (kind != ToleranceKind::Agree) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            if (row.terms.size() < 2u || !row.signs.empty()) {
+                declarationDefect(label, "declares a bounded difference without its two unsigned terms");
+            }
+            operands_valid = operand_count == 0u;
+            reads_terms = true;
+            break;
+        case IdentityRule::PresentIffPositive:
+            if (kind != ToleranceKind::None) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            if (!row.signs.empty() || row.terms.size() > 1u) {
+                declarationDefect(label, "declares terms its rule does not take");
+            }
+            // {a, b}: the presence of a; {b} with one term: the term's sign.
+            operands_valid = operand_count == (row.terms.empty() ? 2u : 1u);
+            reads_terms = !row.terms.empty();
+            break;
+        case IdentityRule::SumOverInstances:
+            if (kind != ToleranceKind::Exact && kind != ToleranceKind::Agree && kind != ToleranceKind::Summation) {
+                declarationDefect(label, "declares a tolerance its rule does not take");
+            }
+            if (row.input.empty()) {
+                declarationDefect(label, "sums over instances without naming their list");
             }
             operands_valid = operand_count == 1u;
             reads_terms = true;
@@ -473,6 +536,16 @@ void requireCheckRow(const ChannelIdentity& row)
     if (reads_terms ? row.terms.empty() : (!row.terms.empty() || !row.signs.empty())) {
         declarationDefect(label, "declares terms its rule does not take");
     }
+    // Only the three comparing rules are evaluated per component.
+    const bool takes_components = row.rule == IdentityRule::LinearCombination ||
+                                  row.rule == IdentityRule::MomentBound ||
+                                  row.rule == IdentityRule::DifferenceIdentity;
+    if (row.components != 0u && !takes_components) {
+        declarationDefect(label, "declares components its rule does not take");
+    }
+    if (row.separate_run && row.components == 0u) {
+        declarationDefect(label, "runs alone without components");
+    }
     requireVocabularyShape(row, label, row.components > 0u);
 }
 
@@ -491,7 +564,7 @@ void requireChannelDeclaration(const ChannelDeclaration& channel)
         declarationDefect(channel.name, "declares an identity other than a derive");
     }
     if (!identity.operands.empty() || identity.terms.empty() || identity.components != 0u ||
-        !identity.failure.empty()) {
+        !identity.failure.empty() || identity.separate_run) {
         declarationDefect(channel.name, "declares a derive other than terms of scalar reads");
     }
     requireVocabularyShape(identity, channel.name, false);
@@ -525,9 +598,9 @@ std::optional<Real> readReal(const std::string& pattern, FactorRead read, const 
     if (std::holds_alternative<std::monostate>(value)) {
         return std::nullopt;
     }
-    if (read == FactorRead::Value) {
+    if (read == FactorRead::Value || read == FactorRead::Cosine) {
         if (const auto* real = std::get_if<Real>(&value)) {
-            return *real;
+            return read == FactorRead::Cosine ? std::cos(*real) : *real;
         }
         valueDefect(name, "is read as a real and holds another type");
     }
@@ -547,27 +620,32 @@ std::optional<Real> readReal(const std::string& pattern, FactorRead read, const 
     for (const Real component : *array) {
         sum = sum + component * component;
     }
-    return sum;
+    return read == FactorRead::Norm ? std::sqrt(sum) : sum;
 }
 
 std::optional<Real> evaluateTerm(const ChannelTerm& term, const ReadScope& scope)
 {
     bool absent = false;
     Real value = term.scale;
-    for (const auto& factor : term.factors) {
-        const auto x = readReal(factor.name, factor.read, scope);
-        absent = absent || !x.has_value();
-        value = x.has_value() ? value * *x : value;
-    }
+    const std::size_t leading = term.leading_factors.value_or(term.factors.size());
+    const auto multiply = [&](std::size_t begin, std::size_t end) {
+        for (std::size_t i = begin; i < end; ++i) {
+            const auto x = readReal(term.factors[i].name, term.factors[i].read, scope);
+            absent = absent || !x.has_value();
+            value = x.has_value() ? value * *x : value;
+        }
+    };
+    multiply(0u, leading);
     for (const auto& divisor : term.divisors) {
         const auto x = readReal(divisor.name, divisor.read, scope);
         absent = absent || !x.has_value();
         value = x.has_value() ? value / *x : value;
     }
+    multiply(leading, term.factors.size());
     if (absent) {
         return std::nullopt;
     }
-    return value;
+    return term.absolute ? std::abs(value) : value;
 }
 
 /// Every term in order; std::nullopt when any is absent (each is still read).
@@ -603,6 +681,115 @@ std::pair<bool, bool> conditionOf(const std::string& pattern, const ReadScope& s
         return {true, true};
     }
     valueDefect(name, "is read as a condition and holds an integer, a text or named reals");
+}
+
+/// The unsigned integer named @p pattern (a boolean is 0 or 1, a signed
+/// integer is converted); std::nullopt for the absent value.
+std::optional<std::uint64_t> readCount(const std::string& pattern, const ReadScope& scope)
+{
+    std::string name;
+    const RecordValue& value = lookup(pattern, scope, name);
+    if (std::holds_alternative<std::monostate>(value)) {
+        return std::nullopt;
+    }
+    if (const auto* flag = std::get_if<bool>(&value)) {
+        return *flag ? 1u : 0u;
+    }
+    if (const auto* signed_integer = std::get_if<std::int64_t>(&value)) {
+        return static_cast<std::uint64_t>(*signed_integer);
+    }
+    if (const auto* unsigned_integer = std::get_if<std::uint64_t>(&value)) {
+        return *unsigned_integer;
+    }
+    valueDefect(name, "is read as an integer and holds another type");
+}
+
+/// Whether the value named @p pattern is present and the boolean true or a
+/// number above zero.
+bool positiveValue(const std::string& pattern, const ReadScope& scope)
+{
+    std::string name;
+    const RecordValue& value = lookup(pattern, scope, name);
+    if (std::holds_alternative<std::monostate>(value)) {
+        return false;
+    }
+    if (const auto* flag = std::get_if<bool>(&value)) {
+        return *flag;
+    }
+    if (const auto* signed_integer = std::get_if<std::int64_t>(&value)) {
+        return *signed_integer > 0;
+    }
+    if (const auto* unsigned_integer = std::get_if<std::uint64_t>(&value)) {
+        return *unsigned_integer > 0u;
+    }
+    if (const auto* real = std::get_if<Real>(&value)) {
+        return *real > 0.0;
+    }
+    valueDefect(name, "is read as a condition and holds no boolean or number");
+}
+
+/// Whether @p identity is selected: its when value on, its when_not value not.
+bool rowActive(const ChannelIdentity& identity, const ReadScope& scope)
+{
+    return (identity.when.empty() || positiveValue(identity.when, scope)) &&
+           (identity.when_not.empty() || !positiveValue(identity.when_not, scope));
+}
+
+/// t = (factor * epsilon) * max(1, scale).
+Real boundTolerance(Real factor, Real scale) noexcept
+{
+    return factor * std::numeric_limits<Real>::epsilon() * std::max(Real{1.0}, scale);
+}
+
+/// The expected value of a SumOverInstances row: +0.0, then per name of the
+/// list in order the signed sum of the terms at that instance.
+std::optional<Real> sumOverInstances(const ChannelIdentity& row, const ReadScope& scope)
+{
+    if (scope.instance.has_value()) {
+        declarationDefect(rowLabel(row), "sums over instances inside an instance");
+    }
+    const auto* names = scope.values->findNames(row.input);
+    if (names == nullptr) {
+        valueDefect(row.input, "is not a name list of the table");
+    }
+    Real sum{0.0};
+    bool absent = false;
+    for (const auto& name : *names) {
+        ReadScope instance_scope = scope;
+        instance_scope.instance = name;
+        const auto terms = evaluateTerms(row.terms, instance_scope);
+        absent = absent || !terms.has_value();
+        if (terms.has_value()) {
+            sum = sum + sumInOrder(*terms, row.signs);
+        }
+    }
+    if (absent) {
+        return std::nullopt;
+    }
+    return sum;
+}
+
+/// Whether @p observed agrees with @p expected under the row's tolerance
+/// (Exact, Agree or Summation).
+bool comparisonHolds(const ChannelIdentity& row, Real observed, Real expected, const ReadScope& scope)
+{
+    switch (row.tolerance.kind) {
+        case ToleranceKind::Exact:
+            return observed == expected;
+        case ToleranceKind::Agree:
+            return finiteValuesAgree(observed, expected, row.tolerance.factor);
+        case ToleranceKind::Summation: {
+            const auto observed_terms = readCount(row.tolerance.term_counts[0], scope);
+            const auto expected_terms = readCount(row.tolerance.term_counts[1], scope);
+            return observed_terms.has_value() && expected_terms.has_value() &&
+                   nonnegativeSummationsAgree(observed, *observed_terms, expected, *expected_terms);
+        }
+        case ToleranceKind::None:
+        case ToleranceKind::MomentBound:
+        case ToleranceKind::DifferenceIdentity:
+            break;
+    }
+    throw std::logic_error("A channel check row reached a comparison its rule does not take.");
 }
 
 bool flagsHold(const ChannelDeclaration& channel, const ReadScope& scope)
@@ -643,6 +830,9 @@ bool flagsHold(const ChannelDeclaration& channel, const ReadScope& scope)
 
 bool rowHolds(const ChannelIdentity& row, const ReadScope& scope)
 {
+    if (!rowActive(row, scope)) {
+        return true;
+    }
     const FactorRead observed_read = scope.components > 0u ? FactorRead::Component : FactorRead::Value;
     const Real factor = row.tolerance.factor;
     switch (row.rule) {
@@ -655,9 +845,85 @@ bool rowHolds(const ChannelIdentity& row, const ReadScope& scope)
             if (!terms.has_value()) {
                 return false;
             }
-            const double sum = sumInOrder(*terms, row.signs);
-            return row.tolerance.kind == ToleranceKind::Exact ? *observed == sum
-                                                              : finiteValuesAgree(*observed, sum, factor);
+            return comparisonHolds(row, *observed, sumInOrder(*terms, row.signs), scope);
+        }
+        case IdentityRule::SumOverInstances: {
+            const auto observed = readReal(row.operands.front(), FactorRead::Value, scope);
+            const auto expected = sumOverInstances(row, scope);
+            if (!observed.has_value()) {
+                return true;
+            }
+            return expected.has_value() && comparisonHolds(row, *observed, *expected, scope);
+        }
+        case IdentityRule::RangePerMeasure: {
+            const auto observed = readReal(row.operands[0], FactorRead::Value, scope);
+            const auto measure = readReal(row.operands[1], FactorRead::Value, scope);
+            const auto bounds = evaluateTerms(row.terms, scope);
+            if (!observed.has_value()) {
+                return true;
+            }
+            if (!measure.has_value() || !bounds.has_value()) {
+                return false;
+            }
+            const Real t = boundTolerance(factor, *measure);
+            const Real lower = (*bounds)[0];
+            const Real upper = (*bounds)[1];
+            const bool below = lower == 0.0 ? *observed < lower * *measure : *observed < lower * *measure - t;
+            const bool above = upper == 0.0 ? *observed > upper * *measure : *observed > upper * *measure + t;
+            return !(below || above);
+        }
+        case IdentityRule::UnitVectorPerMeasure: {
+            const auto norm = readReal(row.operands[0], FactorRead::Norm, scope);
+            const auto measure = readReal(row.operands[1], FactorRead::Value, scope);
+            if (!norm.has_value()) {
+                return true;
+            }
+            return measure.has_value() && !(*norm > *measure + boundTolerance(factor, *measure));
+        }
+        case IdentityRule::SignCensusLabel: {
+            const auto observed = readCount(row.operands[0], scope);
+            const auto measure = readReal(row.operands[1], FactorRead::Value, scope);
+            const auto above = readCount(row.operands[2], scope);
+            const auto below = readCount(row.operands[3], scope);
+            if (!observed.has_value()) {
+                return true;
+            }
+            return measure.has_value() && above.has_value() && below.has_value() &&
+                   *observed == static_cast<std::uint64_t>(interfaces::signCensusOf(*measure, *above, *below));
+        }
+        case IdentityRule::BoundedDifference: {
+            const auto terms = evaluateTerms(row.terms, scope);
+            if (!terms.has_value()) {
+                return false;
+            }
+            Real scale{1.0};
+            for (std::size_t i = 2; i < terms->size(); ++i) {
+                if (scale < (*terms)[i]) {
+                    scale = (*terms)[i];
+                }
+            }
+            return !((*terms)[0] - (*terms)[1] < -(factor * std::numeric_limits<Real>::epsilon() * scale));
+        }
+        case IdentityRule::PresentIffPositive: {
+            if (row.terms.empty()) {
+                return conditionOf(row.operands[0], scope).first == positiveValue(row.operands[1], scope);
+            }
+            const auto term = evaluateTerm(row.terms.front(), scope);
+            return (term.has_value() && *term > 0.0) == positiveValue(row.operands[0], scope);
+        }
+        case IdentityRule::IntegerSum: {
+            const auto observed = readCount(row.operands[0], scope);
+            std::uint64_t sum = 0u;
+            bool absent = false;
+            for (std::size_t i = 1; i < row.operands.size(); ++i) {
+                const auto addend = readCount(row.operands[i], scope);
+                absent = absent || !addend.has_value();
+                sum += addend.value_or(0u);
+            }
+            if (!observed.has_value()) {
+                return true;
+            }
+            return !absent && *observed == sum;
         }
         case IdentityRule::MomentBound: {
             const auto terms = evaluateTerms(row.terms, scope);
@@ -692,23 +958,41 @@ bool rowHolds(const ChannelIdentity& row, const ReadScope& scope)
 
 } // namespace
 
-void deriveChannels(std::span<const ChannelDeclaration> channels, RecordValues& values)
+void deriveChannels(std::span<const ChannelDeclaration> channels,
+                    RecordValues& values,
+                    std::span<const std::string_view> instances)
 {
     for (const auto& channel : channels) {
         requireChannelDeclaration(channel);
     }
+    const auto derive = [&](const ChannelDeclaration& channel, std::optional<std::string_view> instance) {
+        const ReadScope scope{.values = &values, .instance = instance};
+        const std::string name = instance.has_value() ? RecordValues::instanceText(channel.name, *instance)
+                                                      : channel.name;
+        if (values.find(name) != nullptr) {
+            declarationDefect(name, "is derived, and the table already holds it");
+        }
+        if (!rowActive(channel.identity, scope)) {
+            values.set(name, Real{0.0});
+            return;
+        }
+        const auto terms = evaluateTerms(channel.identity.terms, scope);
+        if (terms.has_value()) {
+            values.set(name, sumInOrder(*terms, channel.identity.signs));
+        } else {
+            values.setAbsent(name);
+        }
+    };
     for (const auto& channel : channels) {
         if (!deriveIdentity(channel.identity)) {
             continue;
         }
-        if (values.find(channel.name) != nullptr) {
-            declarationDefect(channel.name, "is derived, and the table already holds it");
+        if (instances.empty() || channel.name.find("{}") == std::string::npos) {
+            derive(channel, std::nullopt);
+            continue;
         }
-        const auto terms = evaluateTerms(channel.identity.terms, ReadScope{.values = &values});
-        if (terms.has_value()) {
-            values.set(channel.name, sumInOrder(*terms, channel.identity.signs));
-        } else {
-            values.setAbsent(channel.name);
+        for (const auto instance : instances) {
+            derive(channel, instance);
         }
     }
 }
@@ -734,11 +1018,13 @@ std::optional<std::string_view> firstChannelCheckFailure(std::span<const Channel
             }
         }
         // A maximal run of rows with the same component count n > 0 is
-        // evaluated component by component; a row of scalars is a run alone.
+        // evaluated component by component; a row of scalars, and a row that
+        // runs alone, is a run alone.
         for (std::size_t begin = 0; begin < checks.size();) {
             const std::size_t components = checks[begin].components;
             std::size_t end = begin + 1u;
-            while (components > 0u && end < checks.size() && checks[end].components == components) {
+            while (components > 0u && !checks[begin].separate_run && end < checks.size() &&
+                   checks[end].components == components && !checks[end].separate_run) {
                 ++end;
             }
             scope.components = components;
@@ -1244,7 +1530,8 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
             if (channel.components != 1u || channel.positive || !channel.finite ||
                 channel.presence != ChannelPresence::Always || !identity.terms.empty() ||
                 !identity.signs.empty() || identity.tolerance != ChannelTolerance{} ||
-                identity.components != 0u || !identity.failure.empty()) {
+                identity.components != 0u || !identity.failure.empty() || !identity.when.empty() ||
+                !identity.when_not.empty() || identity.separate_run) {
                 throw std::invalid_argument(sentence(balance) + " channel '" + qualified +
                                             "' declares a member the ledger does not evaluate.");
             }
@@ -1791,6 +2078,13 @@ void EnergyBalanceLedger::stageBalance(EnergyBalanceValues values,
                 case Rule::MomentBound:
                 case Rule::DifferenceIdentity:
                 case Rule::PresentIff:
+                case Rule::RangePerMeasure:
+                case Rule::UnitVectorPerMeasure:
+                case Rule::SignCensusLabel:
+                case Rule::BoundedDifference:
+                case Rule::PresentIffPositive:
+                case Rule::SumOverInstances:
+                case Rule::IntegerSum:
                     continue;
             }
             slots[i] = sumInOrder(terms, signs);

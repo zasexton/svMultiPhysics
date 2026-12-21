@@ -8956,3 +8956,16 @@ TEST(CentroidSecantKinematics, ReturnsNothingForAnInvalidEndpointAndSkipsInvalid
     // the alignment test before the projection test.
     EXPECT_TRUE(skipped([](auto& sample) { sample.mean_direction = {{-0.8, -0.1, 0.0}}; }, keep));
 }
+
+// The classification finalizeSnapshotSamples makes, on its own.
+TEST(SnapshotSampling, TheSignCensusOfCountsUnderAMeasure)
+{
+    using Census = interfaces::SignCensus;
+    EXPECT_EQ(interfaces::signCensusOf(0.0, 1u, 1u), Census::Absent);
+    EXPECT_EQ(interfaces::signCensusOf(-1.0, 1u, 0u), Census::Absent);
+    EXPECT_EQ(interfaces::signCensusOf(std::numeric_limits<FE::Real>::quiet_NaN(), 1u, 0u), Census::Absent);
+    EXPECT_EQ(interfaces::signCensusOf(1.0e-300, 0u, 0u), Census::Zero);
+    EXPECT_EQ(interfaces::signCensusOf(1.0, 3u, 0u), Census::Positive);
+    EXPECT_EQ(interfaces::signCensusOf(1.0, 0u, 3u), Census::Negative);
+    EXPECT_EQ(interfaces::signCensusOf(1.0, 2u, 5u), Census::Mixed);
+}

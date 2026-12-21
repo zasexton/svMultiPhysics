@@ -131,31 +131,51 @@ enum class ChannelPresence : std::uint8_t { Always, Optional };
  *
  * Value reads a real; Component reads component k of a real array, k being
  * the component the row is evaluated for; SquaredNorm reads a real array as
- * s = +0.0, then s = s + x_k * x_k for each component in ascending order.
+ * s = +0.0, then s = s + x_k * x_k for each component in ascending order;
+ * Norm is the square root of that sum; Cosine is std::cos of a real.
  */
 struct ChannelFactor {
     std::string name{};
-    enum class Read : std::uint8_t { Value, Component, SquaredNorm } read{Read::Value};
+    enum class Read : std::uint8_t { Value, Component, SquaredNorm, Norm, Cosine } read{Read::Value};
 
     bool operator==(const ChannelFactor&) const = default;
 };
 
-/// One term, evaluated left to right: ((scale * f1) * f2 * ...) / d1 / d2 ...
+/**
+ * @brief One term, evaluated left to right: ((scale * f1) * f2 * ...) / d1 /
+ *        d2 ...
+ *
+ * With @p leading_factors = k only the first k factors precede the divisors:
+ * (((scale * f1) ... * fk) / d1 / ...) * f(k+1) * ...  With @p absolute the
+ * term is the magnitude of that value.
+ */
 struct ChannelTerm {
     Real scale{1.0};
     std::vector<ChannelFactor> factors{};
     std::vector<ChannelFactor> divisors{};
+    std::optional<std::size_t> leading_factors{};
+    bool absolute{false};
 
     bool operator==(const ChannelTerm&) const = default;
 };
 
-/// How a check row compares: Exact (==), Agree (finiteValuesAgree),
-/// MomentBound (momentBoundHolds) or DifferenceIdentity
-/// (differenceIdentityHolds), the last three with @p factor; None for a
-/// derive and for a presence condition.
+/**
+ * @brief How a check row compares: Exact (==), Agree (finiteValuesAgree),
+ *        MomentBound (momentBoundHolds), DifferenceIdentity
+ *        (differenceIdentityHolds), the last three with @p factor, or
+ *        Summation; None for a derive and for a presence condition.
+ *
+ * Summation compares two sums of nonnegative terms
+ * (nonnegativeSummationsAgree), each with its term count: @p term_counts
+ * names the two integer values that hold the observed and the expected
+ * sum's counts.  The bound rules (RangePerMeasure, UnitVectorPerMeasure,
+ * BoundedDifference) take Agree's factor f as the tolerance
+ * t = (f * epsilon) * max(1, scale).
+ */
 struct ChannelTolerance {
-    enum class Kind : std::uint8_t { None, Exact, Agree, MomentBound, DifferenceIdentity } kind{Kind::None};
+    enum class Kind : std::uint8_t { None, Exact, Agree, MomentBound, DifferenceIdentity, Summation } kind{Kind::None};
     Real factor{0.0};
+    std::vector<std::string> term_counts{};
 
     bool operator==(const ChannelTolerance&) const = default;
 };
@@ -184,9 +204,39 @@ struct ChannelTolerance {
  * - PresentIff: operands {observed, condition, ...}; holds when "the
  *   observed value is present" equals "some condition is on", a condition
  *   being on when it is present and is not the boolean false.
+ * - RangePerMeasure: operands {observed x, measure A}, terms {lower, upper}
+ *   (each the bound per unit measure); fails when x < lower * A - t or
+ *   x > upper * A + t, t = (f * epsilon) * max(1, A), a side whose bound is
+ *   zero taking no tolerance (a rounded sum of terms of one sign keeps that
+ *   sign).  NaN holds.
+ * - UnitVectorPerMeasure: operands {vector v, measure A}; fails when the
+ *   norm of v exceeds A + t, t as above.
+ * - SignCensusLabel: operands {observed census, measure, above, below};
+ *   the observed value, an integer, must be interfaces::signCensusOf of the
+ *   measure and the two counts.
+ * - BoundedDifference: terms {minuend, subtrahend, scale...}; fails when
+ *   minuend - subtrahend < -((f * epsilon) * max(1, scale...)), the maximum
+ *   taken left to right.  NaN holds.
+ * - PresentIffPositive: holds when a equals "b is positive" (b present and
+ *   true or a number above zero, an integer read as such); with operands
+ *   {a, b} a is "a is present", with operands {b} and one term a is "the
+ *   term is positive".
+ * - SumOverInstances: operands {observed}, input the name list of the
+ *   instances; the expected value is +0.0 plus, per instance in list order,
+ *   the signed sum of the terms with "{}" taking the instance.
+ * - IntegerSum: operands {observed, addend...}, read as unsigned 64-bit
+ *   integers (a boolean is 0 or 1); holds when the observed value is absent,
+ *   otherwise when every addend is present and the observed value equals
+ *   their sum (zero without addends).
  * A check row with components n > 0 is evaluated for k = 0..n-1; its
  * operands and Component factors read component k.  Any other absent value
  * fails a check row, and makes a derived value absent.
+ *
+ * A row is selected by @p when and @p when_not: it is active when the value
+ * named by @p when is on and the value named by @p when_not is not (an empty
+ * name places no condition), a value being on when it is present and is the
+ * boolean true or a number above zero.  An inactive check row holds; an
+ * inactive derive is exactly +0.0, its terms not evaluated.
  */
 struct ChannelIdentity {
     enum class Rule : std::uint8_t {
@@ -197,7 +247,14 @@ struct ChannelIdentity {
         LinearCombination,
         MomentBound,
         DifferenceIdentity,
-        PresentIff
+        PresentIff,
+        RangePerMeasure,
+        UnitVectorPerMeasure,
+        SignCensusLabel,
+        BoundedDifference,
+        PresentIffPositive,
+        SumOverInstances,
+        IntegerSum
     };
 
     Rule rule{Rule::Supplied};
@@ -213,6 +270,12 @@ struct ChannelIdentity {
     std::size_t components{0};
     /// The check row's own failure text; empty: the text of the call.
     std::string failure{};
+    /// The row's selection (see above); empty names select every row.
+    std::string when{};
+    std::string when_not{};
+    /// A check row with components n > 0 that runs alone: all its components
+    /// before the next row.
+    bool separate_run{false};
 
     bool operator==(const ChannelIdentity&) const = default;
 };
@@ -568,12 +631,17 @@ private:
  *        None, under the channel's name: the absent value when any value it
  *        reads is absent.
  *
- * A derive may read a channel derived before it.  Throws
+ * A channel whose name holds "{}" is derived once per name of @p instances,
+ * in order, "{}" in every name it reads or writes taking the instance; any
+ * other channel once, its names unchanged (every channel, without
+ * instances).  A derive may read a channel derived before it.  Throws
  * std::invalid_argument for a declaration defect or for a derived name the
  * table already holds, and std::logic_error for a value the table does not
  * hold or holds in a form its read does not take.
  */
-void deriveChannels(std::span<const ChannelDeclaration> channels, RecordValues& values);
+void deriveChannels(std::span<const ChannelDeclaration> channels,
+                    RecordValues& values,
+                    std::span<const std::string_view> instances = {});
 
 /**
  * @brief The text of the first failure among the flags of @p channels and the

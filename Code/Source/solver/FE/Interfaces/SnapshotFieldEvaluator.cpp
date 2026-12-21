@@ -861,6 +861,23 @@ void reduceSnapshotSamples(SnapshotSampleAccumulators& samples,
   }
 }
 
+SignCensus signCensusOf(svmp::FE::Real measure, std::uint64_t above, std::uint64_t below) noexcept
+{
+  if (!(measure > svmp::FE::Real{0.0})) {
+    return SignCensus::Absent;
+  }
+  if (above != 0u && below != 0u) {
+    return SignCensus::Mixed;
+  }
+  if (above != 0u) {
+    return SignCensus::Positive;
+  }
+  if (below != 0u) {
+    return SignCensus::Negative;
+  }
+  return SignCensus::Zero;
+}
+
 SnapshotSampleSummary finalizeSnapshotSamples(
     const SnapshotSampleAccumulators& samples)
 {
@@ -887,17 +904,9 @@ SnapshotSampleSummary finalizeSnapshotSamples(
       }
       offset += width;
     }
-    if (samples.census_frame.has_value() &&
-        marker.measures[frameIndex(*samples.census_frame)] > Real{0.0}) {
-      if (marker.census_above != 0u && marker.census_below != 0u) {
-        entry.census = SignCensus::Mixed;
-      } else if (marker.census_above != 0u) {
-        entry.census = SignCensus::Positive;
-      } else if (marker.census_below != 0u) {
-        entry.census = SignCensus::Negative;
-      } else {
-        entry.census = SignCensus::Zero;
-      }
+    if (samples.census_frame.has_value()) {
+      entry.census = signCensusOf(marker.measures[frameIndex(*samples.census_frame)],
+                                  marker.census_above, marker.census_below);
     }
     summary.markers.push_back(std::move(entry));
   }
