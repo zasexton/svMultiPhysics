@@ -7680,8 +7680,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   std::map<std::string, svmp::FE::Real> initial_wet_volume_by_key;
   (void)cut_geometry->refreshCached(sim.time_history->u(), "initial");
   if (restart) {
-    if (!svmp::FE::timestepping::integratorWordsMatch(opts, restart->scheme, restart->spectral_radius) ||
-        restart->density != carried_flow->transfer_weight)
+    if (!materialRestartIntegratorMatches(*restart, opts) || restart->density != carried_flow->transfer_weight)
       throw std::invalid_argument("Carried material checkpoint has a different time scheme or density");
     auto& system = *sim.fe_system;
     const auto seed = cut_geometry->captureMaterialSource(carried_flow->generated_domain_id);
@@ -10348,8 +10347,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
         }
         const svmp::FE::assembly::MeshAccess mesh(*sim.primary_mesh);
         PlanarMaterialRestart accepted;
-        accepted.scheme = static_cast<std::uint64_t>(opts.scheme);
-        accepted.spectral_radius = opts.generalized_alpha_rho_inf;
+        accepted.integrator = svmp::FE::timestepping::integratorIdentityWords(opts);
         accepted.density = carried_flow->transfer_weight;
         accepted.map_elapsed = map_elapsed;
         accepted.next_dt = next_dt;

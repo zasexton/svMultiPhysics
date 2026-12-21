@@ -5,11 +5,17 @@
 
 #include "FE/Systems/SystemCollectives.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
+
+namespace svmp::FE::timestepping {
+struct TimeLoopOptions;
+}
 
 namespace application::core {
 struct SimulationComponents;
@@ -42,9 +48,17 @@ struct PlanarMaterialRestartPolicy {
   std::optional<PlanarMaterialScheduleOrigin> budget_origin;
 };
 
-struct PlanarMaterialRestart {
+/// The integrator words of V1-V6: the scheme word and a spectral radius.
+struct PlanarMaterialRestartTwoWordIntegrator {
   std::uint64_t scheme{};
-  double spectral_radius{}, density{}, map_elapsed{}, next_dt{};
+  double spectral_radius{};
+};
+
+struct PlanarMaterialRestart {
+  // V7 holds the identity words FE/TimeStepping issues for the run's integrator
+  // (svmp::FE::timestepping::integratorIdentityWords) and every section of V6.
+  std::variant<std::vector<std::uint64_t>, PlanarMaterialRestartTwoWordIntegrator> integrator;
+  double density{}, map_elapsed{}, next_dt{};
   int accepted_step{};
   std::vector<std::uint64_t> geometry, history, background;
   std::map<std::string, double> initial_wet_volume;
@@ -70,6 +84,10 @@ void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwr
     const PlanarMaterialRestart&, const svmp::FE::systems::CollectiveCommunicator&);
 PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& prefix,
     const svmp::FE::systems::CollectiveCommunicator&);
+
+/// Whether the integrator words of a restart were written under the integrator of the options:
+/// V7's identity words through integratorIdentityWordsMatch, the two words of V1-V6 through integratorWordsMatch.
+bool materialRestartIntegratorMatches(const PlanarMaterialRestart&, const svmp::FE::timestepping::TimeLoopOptions&);
 std::size_t restoreMaterialOutputCollection(VtkTimeSeriesCollection&, const PlanarMaterialRestart&,
     const std::filesystem::path& prefix, const svmp::FE::systems::CollectiveCommunicator&);
 

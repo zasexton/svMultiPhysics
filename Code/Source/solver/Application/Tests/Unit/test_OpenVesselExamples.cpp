@@ -20,6 +20,8 @@
 #include "FE/Systems/PlanarMaterialComponentBalance.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
 #include "FE/TimeStepping/TimeHistory.h"
+#include "FE/TimeStepping/TimeHistoryCheckpoint.h"
+#include "FE/TimeStepping/TimeLoop.h"
 #include "Mesh/Core/MeshBase.h"
 #include "Mesh/Fields/MeshFields.h"
 #include "Mesh/Mesh.h"
@@ -48,11 +50,13 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 #include "FE/Constraints/SmallCutAggregationConstraint.h"
 #include "Physics/Formulations/NavierStokes/TwoFluid/TwoFluidStageRecords.h"
@@ -1824,6 +1828,14 @@ void makeScalarHistoryUnreadable(const fs::path& path)
   }
 }
 
+// The integrator words of @p record as a file before V7 held them: the scheme word of its identity words and
+// @p spectral_radius, the deck's radius, which those writers stored for every scheme.
+application::core::PlanarMaterialRestartTwoWordIntegrator
+twoWordIntegrator(const application::core::PlanarMaterialRestart& record, double spectral_radius)
+{
+  return {std::get<std::vector<std::uint64_t>>(record.integrator).front(), spectral_radius};
+}
+
 template<class Run>
 void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm, Run run)
 {
@@ -1865,8 +1877,9 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
   };
   ContinuationDeck fixed;
   if (test == ContinuationCheck::IntegratorIdentity) {
-    // A checkpoint resumes only under the integrator that wrote it: the scheme word and, for the integrator whose
-    // restart identity holds it, the spectral radius.
+    // A checkpoint resumes only under the integrator that wrote it: the identity words FE/TimeStepping issues, the
+    // scheme word and every option of the scheme's identity (the spectral radius, for the integrator whose identity
+    // holds it).  A file before V7 holds two words, the scheme word and the deck's radius, and decides the same.
     const auto resumed = [&](const std::string& folder, const ContinuationDeck& deck) -> std::string {
       try {
         run(2, true, folder, "state", &deck);
@@ -1875,19 +1888,39 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
       }
       return "resumed";
     };
+    const auto identityWords = [&](const std::string& folder) {
+      return std::get<std::vector<std::uint64_t>>(readPlanarMaterialRestart(fs::path(folder)/"state", fe_comm).integrator);
+    };
     const std::string refused = "Carried material checkpoint has a different time scheme or density";
     for (const std::string written : {"GeneralizedAlpha", "BackwardEuler"}) {
       SCOPED_TRACE(written);
+      const bool alpha = written == "GeneralizedAlpha";
       const std::string folder = "identity_" + written;
       fixed.scheme = written;
       fixed.spectral_radius = .5;
       run(1, false, folder, "state", &fixed);
+      const std::vector<std::uint64_t> issued =
+          alpha ? std::vector<std::uint64_t>{4, std::bit_cast<std::uint64_t>(.5)} : std::vector<std::uint64_t>{0};
+      EXPECT_EQ(identityWords(folder), issued);
+      // The same checkpoint as a V6 file: the two words an earlier writer stored with every other word unchanged.
+      const std::string legacy = "identity_v6_" + written;
+      stage(fs::path(folder)/"state_001.bin", legacy);
+      auto record = readPlanarMaterialRestart(fs::path(legacy)/"state", fe_comm);
+      record.integrator = twoWordIntegrator(record, .5);
+      writePlanarMaterialRestart(fs::path(legacy)/"state", true, record, fe_comm);
+      ASSERT_TRUE(std::holds_alternative<PlanarMaterialRestartTwoWordIntegrator>(
+          readPlanarMaterialRestart(fs::path(legacy)/"state", fe_comm).integrator));
       auto other = fixed;
-      other.scheme = written == "GeneralizedAlpha" ? "BackwardEuler" : "GeneralizedAlpha";
-      EXPECT_EQ(resumed(folder, other), refused);
+      other.scheme = alpha ? "BackwardEuler" : "GeneralizedAlpha";
       auto radius = fixed;
       radius.spectral_radius = .25;
-      EXPECT_EQ(resumed(folder, radius), written == "GeneralizedAlpha" ? refused : "resumed");
+      for (const auto& checkpoint : {folder, legacy}) {
+        SCOPED_TRACE(checkpoint);
+        EXPECT_EQ(resumed(checkpoint, other), refused);
+        EXPECT_EQ(resumed(checkpoint, radius), alpha ? refused : "resumed");
+      }
+      // A checkpoint written after resuming from either holds the identity words.
+      if (!alpha) EXPECT_EQ(identityWords(legacy), std::vector<std::uint64_t>{0});
     }
     return;
   }
@@ -1917,6 +1950,7 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     run(2, false, directory.string(), "state", &fixed);
     auto legacy = readPlanarMaterialRestart(prefix, fe_comm);
     ASSERT_TRUE(legacy.policy && legacy.policy->budget_origin);
+    legacy.integrator = twoWordIntegrator(legacy, .5);
     legacy.scalar_endpoint.reset(); // V5 with no embedded observations
     ASSERT_FALSE(legacy.scalar_history);
     writePlanarMaterialRestart(prefix, true, legacy, fe_comm);
@@ -2214,14 +2248,17 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     EXPECT_EQ(rows("clipped").back().second, 9*unit);
     return;
   }
-  // Encode the legacy outer layout around a real four-cell mesh, field and history.
+  // Encode the legacy outer layout around a real four-cell mesh, field and history. Its two integrator words are the
+  // two identity words of the deck's integrator: the scheme word and the radius.
+  const auto& identity = std::get<std::vector<std::uint64_t>>(first.integrator);
+  ASSERT_EQ(identity.size(), 2u);
   for (unsigned version : {1u,2u,3u}) {
     for (const bool bounded : {false,true}) {
       const auto name = "legacy"+std::to_string(version)+(bounded?"a":"f");
       stage("adaptive/state_001.bin", name);
       if (root) {
-        std::vector<std::uint64_t> w{0x53564d5046525330ull+version, first.scheme,
-          std::bit_cast<std::uint64_t>(first.spectral_radius), std::bit_cast<std::uint64_t>(first.density),
+        std::vector<std::uint64_t> w{0x53564d5046525330ull+version, identity[0],
+          identity[1], std::bit_cast<std::uint64_t>(first.density),
           std::bit_cast<std::uint64_t>(first.map_elapsed), std::bit_cast<std::uint64_t>(first.next_dt),
           1,first.maintenance_sequence,first.energy_sequence,first.energy_history_contiguous};
         for (const auto* part : {&first.geometry,&first.history,&first.background}) {
@@ -2742,8 +2779,8 @@ TEST(OpenVesselExamples,
   } cleanup{temp};
   const auto prefix = temp/"state", csv = temp/"scalar_history.csv";
   PlanarMaterialRestart s;
-  s.scheme = 1;
-  s.density = s.spectral_radius = 1.;
+  s.integrator = PlanarMaterialRestartTwoWordIntegrator{1, 1.};
+  s.density = 1.;
   s.map_elapsed = s.next_dt = .125;
   s.accepted_step = 7;
   s.geometry = {1}; s.history = {2}; s.background = {3};
@@ -2845,8 +2882,7 @@ TEST(OpenVesselExamples, MaterialRestartFileWordsKeepTheirBytes)
   } cleanup{temp};
   const auto prefix = temp/"state";
   PlanarMaterialRestart s;
-  s.scheme = 2;
-  s.spectral_radius = .5;
+  s.integrator = PlanarMaterialRestartTwoWordIntegrator{2, .5};
   s.density = 998.25;
   s.map_elapsed = .375;
   s.next_dt = .125;
@@ -2887,6 +2923,151 @@ TEST(OpenVesselExamples, MaterialRestartFileWordsKeepTheirBytes)
   ASSERT_EQ(words.size(), expected.size());
   for (std::size_t i = 0; i < words.size(); ++i)
     EXPECT_EQ(words[i], expected[i]) << "word " << i;
+}
+
+// V7 holds the identity words FE/TimeStepping issues where V1-V6 held two integrator words: the format word, the
+// counted identity words, then every word of V6 from the density on, and its digest.  A V7 record holds every section
+// of V6; a record read from an earlier file keeps its two words and is written back in its own format, byte for byte.
+TEST(OpenVesselExamples, MaterialRestartFileWordsHoldTheIntegratorIdentityWords)
+{
+  using namespace application::core;
+  namespace ts = svmp::FE::timestepping;
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto temp = fs::temp_directory_path() / ("svmp_restart_identity_" + std::to_string(stamp));
+  ASSERT_TRUE(fs::create_directory(temp));
+  struct Cleanup {
+    fs::path directory;
+    ~Cleanup() { std::error_code ec; fs::remove_all(directory, ec); }
+  } cleanup{temp};
+  const auto prefix = temp/"state";
+  const auto words = [&] {
+    std::ifstream in(prefix.string() + "_last.bin", std::ios::binary);
+    const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    std::vector<std::uint64_t> out(bytes.size() / 8);
+    for (std::size_t i = 0; i < bytes.size(); ++i) out[i / 8] |= static_cast<std::uint64_t>(bytes[i]) << (8 * (i % 8));
+    return out;
+  };
+  const auto refusal = [&](const PlanarMaterialRestart& record) -> std::string {
+    try {
+      writePlanarMaterialRestart(prefix, true, record, {});
+    } catch (const std::invalid_argument& error) {
+      return error.what();
+    }
+    return "written";
+  };
+  // The record of MaterialRestartFileWordsKeepTheirBytes.
+  PlanarMaterialRestart s;
+  s.integrator = PlanarMaterialRestartTwoWordIntegrator{2, .5};
+  s.density = 998.25;
+  s.map_elapsed = .375;
+  s.next_dt = .125;
+  s.accepted_step = 3;
+  s.geometry = {11, 12};
+  s.history = {21, 22, 23};
+  s.background = {31};
+  s.initial_wet_volume = {{"7", 2.5}};
+  s.maintenance_sequence = 4;
+  s.energy_sequence = 5;
+  s.energy_history_contiguous = true;
+  s.output_directory = temp/"frames";
+  s.outputs = {{.5, "a.vtu", 1}};
+  s.policy = PlanarMaterialRestartPolicy{.25, .75, "fixed", PlanarMaterialScheduleOrigin{2, .5}};
+  s.scalar_history = "step,time,m\n1,0.25,2\n2,0.5,3.25\n";
+  s.scalar_endpoint = PlanarMaterialStepTime{2, .5};
+  writePlanarMaterialRestart(prefix, true, s, {});
+  const auto v6 = words();
+  ASSERT_GT(v6.size(), 4u);
+  EXPECT_EQ(v6.front(), 0x53564d5046525336ull);
+  // Read back, a V6 record keeps its two words and writes the same bytes (its frame directory, read relative to the
+  // prefix, is given back as written).
+  auto read6 = readPlanarMaterialRestart(prefix, {});
+  ASSERT_TRUE(std::holds_alternative<PlanarMaterialRestartTwoWordIntegrator>(read6.integrator));
+  EXPECT_EQ(std::get<PlanarMaterialRestartTwoWordIntegrator>(read6.integrator).scheme, 2u);
+  EXPECT_EQ(std::get<PlanarMaterialRestartTwoWordIntegrator>(read6.integrator).spectral_radius, .5);
+  read6.output_directory = s.output_directory;
+  writePlanarMaterialRestart(prefix, true, read6, {});
+  EXPECT_EQ(words(), v6);
+
+  // The identity words of scheme word 4 with a radius of 0.5, then V6's words from the density on.
+  s.integrator = std::vector<std::uint64_t>{4, 0x3fe0000000000000ull};
+  writePlanarMaterialRestart(prefix, true, s, {});
+  std::vector<std::uint64_t> expected{0x53564d5046525337ull, 2, 4, 0x3fe0000000000000ull};
+  expected.insert(expected.end(), v6.begin() + 3, v6.end() - 1);
+  expected.push_back(0x03a2e378071e671full);                // restart digest
+  const auto v7 = words();
+  ASSERT_EQ(v7.size(), expected.size());
+  for (std::size_t i = 0; i < v7.size(); ++i)
+    EXPECT_EQ(v7[i], expected[i]) << "word " << i;
+  auto read7 = readPlanarMaterialRestart(prefix, {});
+  EXPECT_EQ(std::get<std::vector<std::uint64_t>>(read7.integrator), (std::vector<std::uint64_t>{4, 0x3fe0000000000000ull}));
+  EXPECT_EQ(read7.scalar_history, s.scalar_history);
+  ASSERT_TRUE(read7.scalar_endpoint);
+  EXPECT_EQ(read7.scalar_endpoint->step, 2);
+  read7.output_directory = s.output_directory;
+  writePlanarMaterialRestart(prefix, true, read7, {});
+  EXPECT_EQ(words(), v7);
+
+  // A V7 record holds every section of V6 and at least the scheme word; a format past V7 is not read.
+  const std::string sections = "material restart identity words require the schedule, step budget origin and "
+                               "retained scalar endpoint";
+  auto partial = s;
+  partial.scalar_endpoint.reset();
+  partial.scalar_history.reset();
+  EXPECT_EQ(refusal(partial), sections);
+  partial = s;
+  partial.policy->budget_origin.reset();
+  EXPECT_EQ(refusal(partial), sections);
+  partial = s;
+  partial.integrator = std::vector<std::uint64_t>{};
+  EXPECT_EQ(refusal(partial), "invalid accepted material restart state");
+  EXPECT_EQ(words(), v7);
+  auto later = v7;
+  later.front() = 0x53564d5046525338ull;
+  later.back() = svmp::FE::systems::planarMaterialWordDigest(std::span(later).first(later.size() - 1));
+  {
+    std::ofstream out(prefix.string() + "_last.bin", std::ios::binary | std::ios::trunc);
+    for (const auto word : later)
+      for (unsigned byte = 0; byte < 8; ++byte) out.put(static_cast<char>(word >> (8 * byte)));
+  }
+  try {
+    (void)readPlanarMaterialRestart(prefix, {});
+    ADD_FAILURE() << "read a format past V7";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_STREQ(error.what(), "unrecognized material restart format");
+  }
+
+  // The identity words identify every scheme; the two words of an earlier file still decide through the two-word
+  // comparison, which identifies only the schemes whose identity is at most a spectral radius.
+  ts::TimeLoopOptions alpha;
+  alpha.scheme = ts::SchemeKind::GeneralizedAlpha;
+  alpha.generalized_alpha_rho_inf = .5;
+  ts::TimeLoopOptions theta;
+  theta.scheme = ts::SchemeKind::ThetaMethod;
+  theta.theta = .75;
+  ts::TimeLoopOptions euler;
+  euler.scheme = ts::SchemeKind::BackwardEuler;
+  auto other_radius = alpha;
+  other_radius.generalized_alpha_rho_inf = .25;
+  auto other_theta = theta;
+  other_theta.theta = .5;
+  EXPECT_TRUE(materialRestartIntegratorMatches(read7, alpha));
+  EXPECT_FALSE(materialRestartIntegratorMatches(read7, other_radius));
+  EXPECT_FALSE(materialRestartIntegratorMatches(read7, euler));
+  PlanarMaterialRestart record;
+  record.integrator = ts::integratorIdentityWords(theta);
+  EXPECT_TRUE(materialRestartIntegratorMatches(record, theta));
+  EXPECT_FALSE(materialRestartIntegratorMatches(record, other_theta));
+  record.integrator = ts::integratorIdentityWords(euler);
+  EXPECT_TRUE(materialRestartIntegratorMatches(record, euler));
+  EXPECT_FALSE(materialRestartIntegratorMatches(record, alpha));
+  record.integrator = PlanarMaterialRestartTwoWordIntegrator{4, .5};
+  EXPECT_TRUE(materialRestartIntegratorMatches(record, alpha));
+  EXPECT_FALSE(materialRestartIntegratorMatches(record, other_radius));
+  record.integrator = PlanarMaterialRestartTwoWordIntegrator{0, .25};
+  EXPECT_TRUE(materialRestartIntegratorMatches(record, euler));
+  EXPECT_FALSE(materialRestartIntegratorMatches(record, alpha));
+  record.integrator = PlanarMaterialRestartTwoWordIntegrator{2, .75};
+  EXPECT_FALSE(materialRestartIntegratorMatches(record, theta));
 }
 
 TEST(OpenVesselExamples,

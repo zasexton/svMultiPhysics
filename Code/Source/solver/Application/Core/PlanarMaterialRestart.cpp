@@ -8,6 +8,7 @@
 #include "FE/Dofs/EntityDofMap.h"
 #include "FE/Systems/FESystem.h"
 #include "FE/Systems/PlanarMaterialTransport.h"
+#include "FE/TimeStepping/TimeHistoryCheckpoint.h"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,9 @@ constexpr std::uint64_t physical_format = 0x53564d5046525333ull; // SVMPFRS3
 constexpr std::uint64_t policy_format = 0x53564d5046525334ull; // SVMPFRS4
 constexpr std::uint64_t budget_format = 0x53564d5046525335ull; // SVMPFRS5
 constexpr std::uint64_t scalar_endpoint_format = 0x53564d5046525336ull; // SVMPFRS6
+constexpr std::uint64_t integrator_identity_format = 0x53564d5046525337ull; // SVMPFRS7
+using IdentityWords = std::vector<std::uint64_t>;
+using TwoWordIntegrator = PlanarMaterialRestartTwoWordIntegrator;
 
 std::uint64_t take(View& words)
 {
@@ -180,11 +184,17 @@ double number(std::uint64_t value) { return std::bit_cast<double>(value); }
 
 void validate(const PlanarMaterialRestart& s)
 {
+    const auto* identity = std::get_if<IdentityWords>(&s.integrator);
+    const auto* two_words = std::get_if<TwoWordIntegrator>(&s.integrator);
     if (s.accepted_step < 1 || !std::isfinite(s.map_elapsed) || s.map_elapsed <= 0 ||
-        !std::isfinite(s.next_dt) || s.next_dt <= 0 || !std::isfinite(s.spectral_radius) ||
+        !std::isfinite(s.next_dt) || s.next_dt <= 0 || (identity && identity->empty()) ||
+        (two_words && !std::isfinite(two_words->spectral_radius)) ||
         !std::isfinite(s.density) || s.density <= 0 || s.geometry.empty() ||
         s.history.empty() || s.background.empty())
         throw std::invalid_argument("invalid accepted material restart state");
+    if (identity && (!s.policy || !s.policy->budget_origin || !s.scalar_endpoint))
+        throw std::invalid_argument("material restart identity words require the schedule, step budget origin and "
+                                    "retained scalar endpoint");
     if (s.policy && (!(s.policy->nominal_dt > 0) || !std::isfinite(s.policy->nominal_dt) ||
                      !std::isfinite(s.policy->accepted_time) || s.policy->controller.empty()))
         throw std::invalid_argument("invalid material restart schedule");
@@ -224,13 +234,21 @@ fs::path relativeTo(const fs::path& absolute_path, const fs::path& directory)
 Words encode(const PlanarMaterialRestart& s, const fs::path& prefix)
 {
     validate(s);
-    auto format = physical_format;
-    if (s.policy) format = s.policy->budget_origin ? budget_format : policy_format;
-    if (s.scalar_endpoint) format = scalar_endpoint_format;
-    Words w{format, s.scheme, canonicalRealWord(s.spectral_radius), canonicalRealWord(s.density),
-            canonicalRealWord(s.map_elapsed), canonicalRealWord(s.next_dt),
-            static_cast<std::uint64_t>(s.accepted_step), s.maintenance_sequence, s.energy_sequence,
-            s.energy_history_contiguous};
+    Words w;
+    if (const auto* identity = std::get_if<IdentityWords>(&s.integrator)) {
+        w.push_back(integrator_identity_format);
+        appendCanonicalSequence(w, *identity, appendCanonicalWord);
+    } else {
+        // The two words keep the format of the sections present.
+        auto format = physical_format;
+        if (s.policy) format = s.policy->budget_origin ? budget_format : policy_format;
+        if (s.scalar_endpoint) format = scalar_endpoint_format;
+        const auto& two_words = std::get<TwoWordIntegrator>(s.integrator);
+        w.insert(w.end(), {format, two_words.scheme, canonicalRealWord(two_words.spectral_radius)});
+    }
+    w.insert(w.end(), {canonicalRealWord(s.density), canonicalRealWord(s.map_elapsed), canonicalRealWord(s.next_dt),
+                       static_cast<std::uint64_t>(s.accepted_step), s.maintenance_sequence, s.energy_sequence,
+                       s.energy_history_contiguous});
     for (const auto* block : {&s.geometry, &s.history, &s.background})
         appendCanonicalSequence(w, *block, appendCanonicalWord);
     w.push_back(s.initial_wet_volume.size());
@@ -273,11 +291,16 @@ PlanarMaterialRestart decode(View w)
         throw std::invalid_argument("corrupt or incomplete material restart file");
     w = w.first(w.size() - 1);
     const auto format = take(w);
-    if (format < first_format || format > scalar_endpoint_format)
+    if (format < first_format || format > integrator_identity_format)
         throw std::invalid_argument("unrecognized material restart format");
     PlanarMaterialRestart s;
-    s.scheme = take(w);
-    s.spectral_radius = number(take(w));
+    if (format == integrator_identity_format) {
+        const auto identity = takeBlock(w);
+        s.integrator = IdentityWords(identity.begin(), identity.end());
+    } else {
+        const auto scheme = take(w);
+        s.integrator = TwoWordIntegrator{scheme, number(take(w))};
+    }
     s.density = number(take(w));
     s.map_elapsed = number(take(w));
     s.next_dt = number(take(w));
@@ -321,7 +344,7 @@ PlanarMaterialRestart decode(View w)
             if (origin_step > step) throw std::invalid_argument("invalid material restart step budget origin");
             s.policy->budget_origin = PlanarMaterialScheduleOrigin{static_cast<int>(origin_step), number(take(w))};
         }
-        if (format == scalar_endpoint_format) {
+        if (format >= scalar_endpoint_format) {
             const auto scalar_step = take(w);
             if (scalar_step > step) throw std::invalid_argument("invalid retained scalar endpoint in material restart");
             s.scalar_endpoint = PlanarMaterialStepTime{static_cast<int>(scalar_step), number(take(w))};
@@ -538,6 +561,14 @@ void writePlanarMaterialRestart(const std::filesystem::path& prefix, bool overwr
     systems::runCollectivePreparation(comm, "publish accepted material restart file", [&] {
         if (comm.rank() == 0) publish(prefix, overwrite, state.accepted_step, encode(state, prefix));
     });
+}
+
+bool materialRestartIntegratorMatches(const PlanarMaterialRestart& state, const timestepping::TimeLoopOptions& options)
+{
+    if (const auto* identity = std::get_if<IdentityWords>(&state.integrator))
+        return timestepping::integratorIdentityWordsMatch(options, *identity);
+    const auto& two_words = std::get<TwoWordIntegrator>(state.integrator);
+    return timestepping::integratorWordsMatch(options, two_words.scheme, two_words.spectral_radius);
 }
 
 PlanarMaterialRestart readPlanarMaterialRestart(const std::filesystem::path& prefix, const Comm& comm)
