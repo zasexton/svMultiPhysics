@@ -112,8 +112,12 @@ struct TimeIntegrationContext {
     // - index 0 corresponds to order 3, index 1 -> order 4, etc.
     std::vector<std::optional<TimeDerivativeStencil>> dt_extra{};
 
-    // Optional per-term scaling, set from the weights of the integrator's stage
-    // to weight dt-containing vs dt-free contributions without re-compiling kernels.
+    // Optional per-term scaling, to weight dt-containing vs dt-free
+    // contributions without re-compiling kernels.  Set from the weights of the
+    // integrator's stage, or by an assembly of only the rate terms or only the
+    // rate-free terms, which sets the other weight to 0 (for example the
+    // initialization of rates and of overlapping fields, residual splits, a
+    // rate-only matrix).
     Real time_derivative_term_weight{1.0};
     Real non_time_derivative_term_weight{1.0};
 

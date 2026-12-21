@@ -64,11 +64,12 @@ struct OperatorStageCapabilities {
     /// The stage of every attempt may be taken from the accepted endpoint
     /// (stage fraction one, no integrator parameters).
     bool endpoint_stage{false};
-    /// The stage the operator evaluated, at the level's stage fraction, cannot
-    /// be rebuilt from the accepted endpoint states alone (for example, the
-    /// integrator carries its rate from step to step), so the stage state must
-    /// be captured from the observation (also at stage fraction one); the
-    /// level carries the integrator's parameters.
+    /// The stage the operator evaluated at the level's stage fraction (its
+    /// state bit for bit, or its rate) cannot be rebuilt from the accepted
+    /// endpoint states alone (for example, the integrator carries its rate from
+    /// step to step), so the stage state must be captured from the observation
+    /// (also at stage fraction one); the level carries the integrator's
+    /// parameters.
     bool exact_capture_required{false};
     /// The work done over each attempt may be staged at the accepted endpoint
     /// from the step's two accepted endpoint states: the stage is the endpoint,
