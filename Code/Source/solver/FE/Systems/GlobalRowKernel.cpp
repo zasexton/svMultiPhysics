@@ -613,8 +613,8 @@ assembly::AssemblyResult GlobalRowKernel::assemble(const FESystem& system,
         }
         Real value = Real(0.0);
         if (measured_value_form_.isValid()) {
-            // Under weights other than 1 (the stages of the theta method and
-            // the rate initialization), each group of measured terms takes
+            // Under weights other than 1 (a stage that weights its rate and rate-free
+            // terms, or the rate initialization), each group of measured terms takes
             // the term weight of its time-derivative order.
             const bool unweighted =
                 time_ctx == nullptr ||

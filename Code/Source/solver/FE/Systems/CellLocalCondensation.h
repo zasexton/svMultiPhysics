@@ -14,10 +14,11 @@
  *
  * A cell-local field has DOFs that belong to one cell each and couple only
  * within that cell: a discontinuous space without face terms (a subscale), a
- * bubble, the interior unknowns of a hybridized method.  Order the unknowns of
- * a Newton system J du = r (the solver updates u -= du) as (x, z), z the DOFs
- * of the cell-local fields.  The z rows and columns of each cell K form a
- * block H_K of their own, and the monolithic solution is
+ * space that vanishes on the cell boundary, the interior unknowns of a
+ * hybridized method.  Order the unknowns of a Newton system J du = r (the
+ * solver updates u -= du) as (x, z), z the DOFs of the cell-local fields.  The
+ * z rows and columns of each cell K form a block H_K of their own, and the
+ * monolithic solution is
  *
  *     (J_xx - J_xz H^-1 J_zx) dx = r_x - J_xz H^-1 r_z,
  *     dz = H^-1 (r_z - J_zx dx)                          (cell by cell).
@@ -35,7 +36,7 @@
  * rank).  The residual goes to the backend in full: the solver's norms and
  * line search read every row, and the condensed right-hand side and the
  * recovery read r_z from the residual the solver holds (with any residual
- * addition of the scheme, e.g. the old spatial residual of a trapezoidal
+ * addition of the stage, e.g. a spatial residual evaluated at the step's
  * start), never from a cached kernel output.  A condensed assembly computes
  * each cell once, on its owner, and gives that rank every row of the cell: the
  * rank condenses the cell whole and sends every retained row it does not own

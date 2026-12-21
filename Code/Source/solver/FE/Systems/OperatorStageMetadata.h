@@ -64,14 +64,15 @@ struct OperatorStageCapabilities {
     /// The stage of every attempt may be taken from the accepted endpoint
     /// (stage fraction one, no integrator parameters).
     bool endpoint_stage{false};
-    /// The operator sampled the state at the level's stage fraction with a
-    /// carried first-order rate, so the stage state must be captured from the
-    /// observation (also at stage fraction one); the level carries the
-    /// integrator's parameters.
+    /// The stage the operator evaluated, at the level's stage fraction, cannot
+    /// be rebuilt from the accepted endpoint states alone (for example, the
+    /// integrator carries its rate from step to step), so the stage state must
+    /// be captured from the observation (also at stage fraction one); the
+    /// level carries the integrator's parameters.
     bool exact_capture_required{false};
-    /// The stage is the endpoint and the rate is the one-step backward
-    /// difference of accepted endpoints, so work over the step may be staged
-    /// at the endpoint.
+    /// The work done over each attempt may be staged at the accepted endpoint
+    /// from the step's two accepted endpoint states: the stage is the endpoint,
+    /// and the rate the operator applied is their difference over the step.
     bool endpoint_work_eligible{false};
 
     [[nodiscard]] friend bool operator==(
@@ -113,9 +114,10 @@ struct OperatorStageMeasurementMetadata {
     std::uint64_t rate_revision{0};
     std::vector<FieldId> derivative_fields{};
     /**
-     * The stage fraction theta: the stage state is (1 - theta) u_start +
-     * theta u_end, and state_time = step_start_time + theta dt (step_end_time
-     * when theta is one).
+     * The stage fraction f of the step at which the operator was evaluated:
+     * state_time = step_start_time + f dt (step_end_time when f is one).  A
+     * stage state rebuilt from the step's endpoint states is
+     * (1 - f) u_start + f u_end (timestepping::operatorStageStateAtStage).
      */
     Real stage_fraction{1.0};
     /** The step fraction at which the rate is sampled: rate_time =

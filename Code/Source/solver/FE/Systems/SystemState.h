@@ -36,7 +36,7 @@ struct SystemStateView {
     double time{0.0};
     double dt{0.0};
     // The offset of the stage time from the start of the step in a Newton
-    // stage view (theta dt at the stage fraction theta), the step otherwise.  Not
+    // stage view (f dt at the stage fraction f), the step otherwise.  Not
     // deltat_eff(), which is 1/|a0| of the dt(.) stencil (assembly::effectiveTimeStep).
     double effective_dt{0.0};
     double dt_prev{0.0};
@@ -65,9 +65,9 @@ struct SystemStateView {
     // Under the bordered lowering of global fields: the values of the bordered
     // global DOFs in this state, in index order.  Empty means the system's
     // current values (FESystem::borderedGlobalValues()); a state at the
-    // previous step (the explicit part of a theta step) names the committed
-    // values.  The history slots of the bordered DOFs are the system's
-    // (FESystem::borderedGlobalHistoryValues()).
+    // previous step (the part of a stage residual evaluated at the step's
+    // start) names the committed values.  The history slots of the bordered
+    // DOFs are the system's (FESystem::borderedGlobalHistoryValues()).
     std::span<const Real> bordered_global_values{};
 
     // Optional transient time-integration context (set by Systems/TimeStepping).

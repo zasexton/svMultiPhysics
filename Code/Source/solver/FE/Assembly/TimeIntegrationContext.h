@@ -111,7 +111,7 @@ struct TimeIntegrationContext {
     // - index 0 corresponds to order 3, index 1 -> order 4, etc.
     std::vector<std::optional<TimeDerivativeStencil>> dt_extra{};
 
-    // Optional per-term scaling, used by some time-stepping schemes (e.g. θ-method)
+    // Optional per-term scaling, set from the weights of the integrator's stage
     // to weight dt-containing vs dt-free contributions without re-compiling kernels.
     Real time_derivative_term_weight{1.0};
     Real non_time_derivative_term_weight{1.0};

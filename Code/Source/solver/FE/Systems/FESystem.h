@@ -817,8 +817,8 @@ public:
     /**
      * @brief The bordered rows' part of a residual addition
      *
-     * A stage solve with a residual addition (the explicit part of a theta
-     * step, assembled at the old state) adds the field part to the field
+     * A stage solve with a residual addition (the part of its residual
+     * assembled at the step's start state) adds the field part to the field
      * residual; the part of the bordered global rows lands in the bordered
      * residual g of that assembly.  The stage keeps it here while it solves,
      * and Newton adds it to g after each residual assembly; empty: none.
@@ -1962,7 +1962,7 @@ public:
      * @brief The values a monolithic block applied at the stage of the last accepted step
      *
      * A monolithic block solves its states at the stage of the time
-     * integrator (t_n + theta dt at its stage fraction theta), where the fields
+     * integrator (t_n + f dt at its stage fraction f), where the fields
      * it is coupled to apply its outputs, and is then converted to the step
      * end.  For an instance whose accepted stage is recorded
      * (recordAuxiliaryAcceptedStage), finalizeMonolithicAuxiliaryStageState()
