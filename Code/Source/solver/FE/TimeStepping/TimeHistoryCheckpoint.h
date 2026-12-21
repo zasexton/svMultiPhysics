@@ -76,11 +76,33 @@ struct TimeHistoryResume {
  * option of the scheme's restart identity must be the spectral radius and equal (==) to the recorded one, so
  * -0 equals +0 and NaN never matches.  Schemes whose identity holds other options (theta, TRBDF2, Newmark,
  * the collocation schemes) are refused, because two words cannot identify them; the integrator name of the
- * one-step schemes is not recorded and not compared.
+ * one-step schemes is not recorded and not compared.  A record written from integratorIdentityWords compares
+ * through integratorIdentityWordsMatch, which identifies every scheme.
  */
 [[nodiscard]] bool integratorWordsMatch(const TimeLoopOptions& options,
                                         std::uint64_t recorded_scheme,
                                         double recorded_spectral_radius) noexcept;
+
+/**
+ * @brief The words that identify the integrator of @p options in a persisted record.
+ *
+ * The scheme word (the SchemeKind value), then one canonical word (Core/WordDigest.h) per option of the
+ * scheme's restart identity, in signature order, through the per-scheme switch of integratorSignature: a real
+ * option by its IEEE bits, an integral or enumeration option sign-extended.  As in integratorWordsMatch, the
+ * integrator name of the one-step schemes is not part of the words, and neither are the system's temporal
+ * order and the step controller, which a record keeps or checks on its own.
+ */
+[[nodiscard]] std::vector<std::uint64_t> integratorIdentityWords(const TimeLoopOptions& options);
+
+/**
+ * @brief Whether @p recorded, written by integratorIdentityWords, identifies the integrator of @p options.
+ *
+ * The scheme words must be equal and @p recorded must hold exactly one word per option of the scheme's
+ * identity.  A real option compares by value (==), so -0 equals +0 and NaN never matches, as in
+ * integratorWordsMatch; any other option compares by its word.
+ */
+[[nodiscard]] bool integratorIdentityWordsMatch(const TimeLoopOptions& options,
+                                                std::span<const std::uint64_t> recorded);
 
 /**
  * @brief Write the accepted state of @p history to @p directory (collective).

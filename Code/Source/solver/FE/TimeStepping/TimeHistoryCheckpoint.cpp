@@ -246,6 +246,46 @@ bool integratorWordsMatch(const TimeLoopOptions& options,
     return match;
 }
 
+std::vector<std::uint64_t> integratorIdentityWords(const TimeLoopOptions& options)
+{
+    CanonicalWords words;
+    appendCanonicalSignExtended(words, options.scheme);
+    visitIntegratorIdentity(
+        options,
+        [] {},
+        [&](std::string_view, auto member) {
+            if constexpr (std::is_same_v<decltype(member), double TimeLoopOptions::*>) {
+                appendCanonicalReal(words, options.*member);
+            } else {
+                appendCanonicalSignExtended(words, options.*member);
+            }
+        });
+    return words;
+}
+
+bool integratorIdentityWordsMatch(const TimeLoopOptions& options, std::span<const std::uint64_t> recorded)
+{
+    const auto issued = integratorIdentityWords(options);
+    if (recorded.size() != issued.size() || recorded.front() != issued.front()) {
+        return false;
+    }
+    // Option i of the switch is word i + 1 of both lists.
+    std::size_t word = 0;
+    bool match = true;
+    visitIntegratorIdentity(
+        options,
+        [] {},
+        [&](std::string_view, auto member) {
+            ++word;
+            if constexpr (std::is_same_v<decltype(member), double TimeLoopOptions::*>) {
+                match = match && std::bit_cast<double>(recorded[word]) == options.*member;
+            } else {
+                match = match && recorded[word] == issued[word];
+            }
+        });
+    return match;
+}
+
 void writeTimeHistoryCheckpoint(const systems::TransientSystem& transient,
                                 const TimeHistory& history,
                                 const TimeLoopOptions& options,

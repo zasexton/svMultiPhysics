@@ -120,6 +120,12 @@ step-size/order interface (`TimeStepping::StepController`).
   - `VSVO_BDF_Controller::restoreCheckpointState` restores the PI history and the next order
     (`startOrder()`); its one-shot flag lets the first resumed step use the restored error although the
     loop's per-run step counter restarts at 0.
+- **A record of its own identifies the integrator by the words FE/TimeStepping issues**
+  (`integratorIdentityWords`, `TimeStepping/TimeHistoryCheckpoint.h`): the scheme word, then one canonical word per
+  option of the scheme's identity, through the same per-scheme switch as `integratorSignature`. The record stores
+  them and compares them through `integratorIdentityWordsMatch`, so every scheme is identified and the caller reads
+  no scheme option. `integratorWordsMatch` reads only records that kept a scheme word and a spectral radius, which
+  cannot identify a scheme with other options.
 
 ## Pointers
 

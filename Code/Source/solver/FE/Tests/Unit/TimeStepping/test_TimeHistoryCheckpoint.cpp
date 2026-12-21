@@ -44,6 +44,7 @@
 #include "TimeStepping/TimeLoop.h"
 #include "TimeStepping/VSVO_BDF_Controller.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -734,6 +735,144 @@ TEST(TimeHistoryCheckpoint, IntegratorWordsMatchThroughTheSignatureSwitch)
         EXPECT_FALSE(ts::integratorWordsMatch(opts, word(scheme), opts.generalized_alpha_rho_inf));
         EXPECT_TRUE(replaced(opts, word(scheme), opts.generalized_alpha_rho_inf));
     }
+}
+
+// The options of every identity the signature switch visits, each set to a value other than its default (those of
+// IntegratorSignatureTextKeepsItsBytes).
+ts::TimeLoopOptions identityTestOptions(ts::SchemeKind scheme)
+{
+    ts::TimeLoopOptions opts;
+    opts.scheme = scheme;
+    opts.theta = 0.75;
+    opts.trbdf2_gamma = 0.25;
+    opts.generalized_alpha_rho_inf = 0.5;
+    opts.newmark_beta = 0.375;
+    opts.newmark_gamma = 0.625;
+    opts.dg_degree = 2;
+    opts.cg_degree = 3;
+    opts.collocation_solve = ts::CollocationSolveStrategy::StageGaussSeidel;
+    opts.collocation_max_outer_iterations = 5;
+    opts.collocation_outer_tolerance = 0.1;
+    return opts;
+}
+
+// The identity words of every scheme, word for word: the SchemeKind value, then one word per option the signature
+// prints, in its order (a real by its bits, an integer or strategy sign-extended).  The integrator name of the
+// one-step schemes, the temporal order and the controller are not words of the identity.
+TEST(TimeHistoryCheckpoint, IntegratorIdentityWordsKeepTheirBytes)
+{
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    const std::vector<std::uint64_t> collocation{2, 3, 1, 5, bits(0.1)};
+    const auto with = [&](std::uint64_t scheme, std::vector<std::uint64_t> options) {
+        options.insert(options.begin(), scheme);
+        return options;
+    };
+    const std::vector<std::pair<ts::SchemeKind, std::vector<std::uint64_t>>> expected{
+        {ts::SchemeKind::BackwardEuler, {0}},
+        {ts::SchemeKind::BDF2, {1}},
+        {ts::SchemeKind::ThetaMethod, {2, bits(0.75)}},
+        {ts::SchemeKind::TRBDF2, {3, bits(0.25)}},
+        {ts::SchemeKind::GeneralizedAlpha, {4, bits(0.5)}},
+        {ts::SchemeKind::Newmark, {5, bits(0.375), bits(0.625)}},
+        {ts::SchemeKind::VSVO_BDF, {6}},
+        {ts::SchemeKind::DG0, {7}},
+        {ts::SchemeKind::DG1, with(8, collocation)},
+        {ts::SchemeKind::DG, with(9, collocation)},
+        {ts::SchemeKind::CG1, with(10, collocation)},
+        {ts::SchemeKind::CG2, with(11, collocation)},
+        {ts::SchemeKind::CG, with(12, collocation)},
+    };
+    ASSERT_EQ(expected.size(), ts_test::kSchemeKinds.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto& [scheme, words] = expected[i];
+        SCOPED_TRACE(std::string(ts::schemeName(scheme)));
+        EXPECT_EQ(scheme, ts_test::kSchemeKinds[i]);
+        EXPECT_EQ(ts::integratorIdentityWords(identityTestOptions(scheme)), words);
+    }
+    // A negative integer option is its value modulo 2^64.
+    auto negative = identityTestOptions(ts::SchemeKind::CG);
+    negative.collocation_max_outer_iterations = -1;
+    EXPECT_EQ(ts::integratorIdentityWords(negative)[4], ~std::uint64_t{0});
+}
+
+// integratorIdentityWordsMatch identifies every scheme by every option of its identity: a record matches the options
+// that wrote it, and no other value of any of its options; an option outside the scheme's identity is not compared.
+// Real options compare by value, so -0 equals +0 and NaN never matches; the word count and the scheme word must agree.
+TEST(TimeHistoryCheckpoint, IntegratorIdentityWordsMatchEveryOptionOfEveryScheme)
+{
+    using Edit = void (*)(ts::TimeLoopOptions&);
+    // Each identity option, by its TimeLoopOptions member, moved off its test value.
+    const std::vector<std::pair<const char*, Edit>> edits{
+        {"theta", [](ts::TimeLoopOptions& o) { o.theta = 0.875; }},
+        {"trbdf2_gamma", [](ts::TimeLoopOptions& o) { o.trbdf2_gamma = 0.125; }},
+        {"generalized_alpha_rho_inf", [](ts::TimeLoopOptions& o) { o.generalized_alpha_rho_inf = 0.25; }},
+        {"newmark_beta", [](ts::TimeLoopOptions& o) { o.newmark_beta = 0.25; }},
+        {"newmark_gamma", [](ts::TimeLoopOptions& o) { o.newmark_gamma = 0.5; }},
+        {"dg_degree", [](ts::TimeLoopOptions& o) { o.dg_degree = 1; }},
+        {"cg_degree", [](ts::TimeLoopOptions& o) { o.cg_degree = 2; }},
+        {"collocation_solve",
+         [](ts::TimeLoopOptions& o) { o.collocation_solve = ts::CollocationSolveStrategy::Monolithic; }},
+        {"collocation_max_outer_iterations", [](ts::TimeLoopOptions& o) { o.collocation_max_outer_iterations = 4; }},
+        {"collocation_outer_tolerance", [](ts::TimeLoopOptions& o) { o.collocation_outer_tolerance = 0.0; }},
+    };
+    // The members each scheme's identity holds.
+    const auto identityOptions = [](ts::SchemeKind scheme) -> std::vector<std::string> {
+        switch (scheme) {
+            case ts::SchemeKind::ThetaMethod: return {"theta"};
+            case ts::SchemeKind::TRBDF2: return {"trbdf2_gamma"};
+            case ts::SchemeKind::GeneralizedAlpha: return {"generalized_alpha_rho_inf"};
+            case ts::SchemeKind::Newmark: return {"newmark_beta", "newmark_gamma"};
+            case ts::SchemeKind::DG1:
+            case ts::SchemeKind::DG:
+            case ts::SchemeKind::CG1:
+            case ts::SchemeKind::CG2:
+            case ts::SchemeKind::CG:
+                return {"dg_degree", "cg_degree", "collocation_solve", "collocation_max_outer_iterations",
+                        "collocation_outer_tolerance"};
+            default: return {};
+        }
+    };
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        SCOPED_TRACE(std::string(ts::schemeName(scheme)));
+        const auto opts = identityTestOptions(scheme);
+        const auto recorded = ts::integratorIdentityWords(opts);
+        EXPECT_TRUE(ts::integratorIdentityWordsMatch(opts, recorded));
+        const auto compared = identityOptions(scheme);
+        EXPECT_EQ(recorded.size(), compared.size() + 1);
+        for (const auto& [name, edit] : edits) {
+            SCOPED_TRACE(name);
+            auto other = opts;
+            edit(other);
+            const bool in_identity = std::find(compared.begin(), compared.end(), name) != compared.end();
+            EXPECT_EQ(ts::integratorIdentityWordsMatch(other, recorded), !in_identity);
+        }
+        // Another scheme's words, and a list one word short or long.
+        for (const auto another : ts_test::kSchemeKinds) {
+            if (another != scheme) {
+                EXPECT_FALSE(ts::integratorIdentityWordsMatch(identityTestOptions(another), recorded));
+            }
+        }
+        auto longer = recorded;
+        longer.push_back(0);
+        EXPECT_FALSE(ts::integratorIdentityWordsMatch(opts, longer));
+        EXPECT_FALSE(ts::integratorIdentityWordsMatch(
+            opts, std::span<const std::uint64_t>(recorded).first(recorded.size() - 1)));
+    }
+    // A real option compares by value.
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    const auto word = [](ts::SchemeKind scheme) { return static_cast<std::uint64_t>(scheme); };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto alpha = ts_test::schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.0);
+    EXPECT_TRUE(ts::integratorIdentityWordsMatch(alpha, std::vector<std::uint64_t>{word(alpha.scheme), bits(-0.0)}));
+    EXPECT_FALSE(ts::integratorIdentityWordsMatch(alpha, std::vector<std::uint64_t>{word(alpha.scheme), bits(nan)}));
+    alpha.generalized_alpha_rho_inf = nan;
+    EXPECT_FALSE(ts::integratorIdentityWordsMatch(alpha, ts::integratorIdentityWords(alpha)));
+    auto tolerance = identityTestOptions(ts::SchemeKind::CG);
+    tolerance.collocation_outer_tolerance = 0.0;
+    auto negative_zero = ts::integratorIdentityWords(tolerance);
+    negative_zero.back() = bits(-0.0);
+    EXPECT_TRUE(ts::integratorIdentityWordsMatch(tolerance, negative_zero));
+    EXPECT_FALSE(ts::integratorIdentityWordsMatch(alpha, std::span<const std::uint64_t>{}));
 }
 
 // ---- Time-history packets ----
