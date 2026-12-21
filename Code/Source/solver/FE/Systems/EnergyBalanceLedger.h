@@ -472,6 +472,10 @@ struct RecordCatalogue {
     std::span<const std::optional<params::Value>> values,
     int dimension);
 
+/// Whether @p channel is an instance channel: its name holds "{}", which
+/// each instance's name takes (RecordCatalogue; RecordValues::instanceText).
+[[nodiscard]] bool isInstanceChannel(const ChannelDeclaration& channel) noexcept;
+
 /**
  * @brief The entry count of one row of @p catalogue: an instance row
  *        (@p instance_row) holds the channels whose name holds "{}", a table

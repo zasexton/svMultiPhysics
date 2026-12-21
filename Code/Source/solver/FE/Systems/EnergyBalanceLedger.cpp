@@ -985,7 +985,7 @@ void deriveChannels(std::span<const ChannelDeclaration> channels,
         if (!deriveIdentity(channel.identity)) {
             continue;
         }
-        if (instances.empty() || channel.name.find("{}") == std::string::npos) {
+        if (instances.empty() || !isInstanceChannel(channel)) {
             derive(channel, std::nullopt);
             continue;
         }
@@ -1126,12 +1126,12 @@ void readChannels(const RecordCatalogue& reader,
 // Catalogue rows, coefficient admissibility and ordered checks
 // ---------------------------------------------------------------------------
 
-namespace {
-
-bool instanceChannel(const ChannelDeclaration& channel) noexcept
+bool isInstanceChannel(const ChannelDeclaration& channel) noexcept
 {
     return channel.name.find("{}") != std::string::npos;
 }
+
+namespace {
 
 /// The channels of one row form of @p catalogue, in declared order: the
 /// instance channels for an instance row, the others for a table row.
@@ -1140,7 +1140,7 @@ std::vector<const ChannelDeclaration*> rowChannels(const RecordCatalogue& catalo
     std::vector<const ChannelDeclaration*> selected;
     selected.reserve(catalogue.channels.size());
     for (const auto& channel : catalogue.channels) {
-        if (instanceChannel(channel) == instance_row) {
+        if (isInstanceChannel(channel) == instance_row) {
             selected.push_back(&channel);
         }
     }
@@ -1222,7 +1222,7 @@ std::size_t catalogueRowSize(const RecordCatalogue& catalogue, bool instance_row
 {
     return static_cast<std::size_t>(std::count_if(
         catalogue.channels.begin(), catalogue.channels.end(),
-        [&](const ChannelDeclaration& channel) { return instanceChannel(channel) == instance_row; }));
+        [&](const ChannelDeclaration& channel) { return isInstanceChannel(channel) == instance_row; }));
 }
 
 void setRowValues(RecordValues& values,

@@ -2717,6 +2717,11 @@ TEST(RecordCatalogueRows, ATableRowAndAnInstanceRowRoundTripByName)
     const auto catalogue = rowCatalogue();
     EXPECT_EQ(systems::catalogueRowSize(catalogue), 3u);
     EXPECT_EQ(systems::catalogueRowSize(catalogue, true), 2u);
+    std::vector<bool> instance_channels;
+    for (const auto& channel : catalogue.channels) {
+        instance_channels.push_back(systems::isInstanceChannel(channel));
+    }
+    EXPECT_EQ(instance_channels, (std::vector<bool>{false, true, false, true, false}));
     const std::vector<RecordValue> table{RecordValue(0.25), RecordValue(std::uint64_t{1000000}),
                                          RecordValue(std::uint64_t{10040642133661320134u})};
     const std::vector<RecordValue> instance{RecordValue(-0.0), RecordValue(std::vector<Real>{1.0, 2.0, 3.0})};

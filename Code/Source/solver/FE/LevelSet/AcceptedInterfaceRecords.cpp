@@ -325,7 +325,7 @@ void enterCheckDerives(const RecordCatalogue& catalogue, RecordValues& table)
     }
     std::vector<systems::ChannelDeclaration> table_derives;
     std::copy_if(catalogue.check_derives.begin(), catalogue.check_derives.end(), std::back_inserter(table_derives),
-                 [](const systems::ChannelDeclaration& derive) { return derive.name.find("{}") == std::string::npos; });
+                 [](const systems::ChannelDeclaration& derive) { return !systems::isInstanceChannel(derive); });
     systems::deriveChannels(table_derives, table);
 }
 
@@ -347,7 +347,7 @@ const RecordValue& rowValue(const RecordCatalogue& catalogue, const GroupBoundar
 {
     std::size_t position = 0;
     for (const auto& channel : catalogue.channels) {
-        if (channel.name.find("{}") == std::string::npos) {
+        if (!systems::isInstanceChannel(channel)) {
             continue;
         }
         if (RecordValues::instanceText(channel.name, "") == name) {
