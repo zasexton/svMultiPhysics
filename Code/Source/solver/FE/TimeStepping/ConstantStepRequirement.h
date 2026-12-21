@@ -20,8 +20,10 @@
  * refuses, before its step loop, a run that changes the step by design: one
  * with a step controller (adaptive steps, retries with another step) or with
  * the variable-step, variable-order BDF scheme.  A run with a fixed step is
- * accepted, together with the one step change such a run can make: a last
- * step shortened to end exactly at t_end (the constant-step statement then
+ * accepted, together with the one step change such a run can make: its last
+ * step, which adjustStepToFinalInterval sets to end exactly at t_end, either
+ * shortened or lengthened by at most the clock tolerance or by
+ * last_step_absorb_fraction of the step (the constant-step statement then
  * holds up to that step).
  */
 

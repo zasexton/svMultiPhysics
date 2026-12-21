@@ -2371,7 +2371,9 @@ identity of BDF2 or of the carried-rate generalized-alpha scheme, whose weights 
 with the step ratio. `TimeLoop::run` then refuses, before its step loop, a run that
 changes the step by design: a step controller (adaptive steps, retries with another
 step) or the variable-step, variable-order BDF scheme. A fixed step is accepted,
-including a last step shortened to end exactly at t_end.
+including its last step, which `timestepping::adjustStepToFinalInterval` sets to end
+exactly at t_end: shortened, or lengthened by at most the clock tolerance or by
+`last_step_absorb_fraction` of the step.
 
 #### Available Integrators
 
