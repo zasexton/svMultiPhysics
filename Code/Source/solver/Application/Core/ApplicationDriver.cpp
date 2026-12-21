@@ -7861,9 +7861,12 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
   const auto stage_capabilities =
       svmp::FE::timestepping::operatorStageCapabilities(
           opts, sim.fe_system->temporalOrder());
+  // The split reads only each attempt's end state, so it runs under every
+  // integrator that observes its attempts at their end.
   const bool local_conservative_phase_scheme_supported =
       !local_has_conservative_phase ||
-      stage_capabilities.endpoint_work_eligible;
+      svmp::FE::timestepping::capabilitiesObserveAttemptEnd(
+          stage_capabilities);
   const auto [minimum_conservative_phase_scheme_supported,
               maximum_conservative_phase_scheme_supported] =
       globalMinMaxUint64(

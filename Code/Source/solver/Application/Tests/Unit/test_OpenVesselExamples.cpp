@@ -1892,8 +1892,8 @@ void checkCarriedContinuation(ContinuationCheck test, const svmp::MeshComm& comm
     return;
   }
   if (test == ContinuationCheck::OrdinaryPhaseIntegrator) {
-    // The conservative-phase split transport runs only under an integrator whose endpoint is its stage and whose
-    // rate is the one-step difference of accepted endpoints; any other is refused before the time loop.
+    // The conservative-phase split transport reads only each attempt's end state, so it runs only under an integrator
+    // that observes every attempt at its end; any other is refused before the time loop.
     fixed.ordinary_phase = true;
     fixed.scheme = "GeneralizedAlpha";
     try {
@@ -2569,7 +2569,7 @@ TEST(OpenVesselExamples, DisabledLegacyScalarNoOpLeavesAnUnreadableHistoryAlone)
   checkCarriedFreeSurfaceOutput("BackwardEuler", false, true, true, ContinuationCheck::DisabledLegacyNoOp);
 }
 
-TEST(OpenVesselExamples, OrdinaryConservativePhaseRefusesAnIntegratorWithoutEndpointWork)
+TEST(OpenVesselExamples, OrdinaryConservativePhaseRefusesAnIntegratorWithoutAnObservedEnd)
 {
   checkCarriedFreeSurfaceOutput("BackwardEuler", false, true, true, ContinuationCheck::OrdinaryPhaseIntegrator);
 }

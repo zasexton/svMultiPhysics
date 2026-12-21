@@ -1366,9 +1366,10 @@ buildConservativePhaseCandidateStageSnapshot(
       comm,
       "candidate_stage_fixed_background_preflight");
 
-  // The split stage is an endpoint-work level
-  // (timestepping::timeLevelCertifiesEndpointWork) of the history's next
-  // step; its times are the history's own words.
+  // The split reads only the end state of the history's next attempt, so its
+  // stage is a level that observes that attempt's end
+  // (timestepping::timeLevelObservesAttemptEnd); its times are the history's
+  // own words.
   const auto& level = observation.time_level;
   bool local_observation_ready = false;
   std::exception_ptr local_observation_failure;
@@ -1376,7 +1377,7 @@ buildConservativePhaseCandidateStageSnapshot(
     const auto& mesh = host.fe_system->meshAccess();
     const auto expected_end_time = history.attemptEndTime();
     local_observation_ready =
-        svmp::FE::timestepping::timeLevelCertifiesEndpointWork(level) &&
+        svmp::FE::timestepping::timeLevelObservesAttemptEnd(level) &&
         level.prospective_accepted_step ==
             static_cast<std::uint64_t>(history.stepIndex() + 1) &&
         svmp::FE::timestepping::candidateStageStateReady(

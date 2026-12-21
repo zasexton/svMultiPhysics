@@ -19007,12 +19007,15 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   result.geometry_transaction.reset();
 }
 
-// The conservative-phase transport binds one candidate stage: the exact
-// endpoint stage of a temporal-order-one integrator eligible for endpoint
-// work, issued for the history's next step.  The snapshot copies its words bit
-// for bit; every other stage is refused with one text, whichever word differs.
+// The conservative-phase transport binds one candidate stage: the exact end
+// stage of the history's next attempt, issued by an integrator that observes
+// every attempt at its end.  The split reads only that end state, so it asks
+// the integrator for nothing more: a row that also certifies endpoint work is
+// not needed, and a row that certifies endpoint work without observing the
+// end is refused.  The snapshot copies its words bit for bit; every other
+// stage is refused with one text, whichever word differs.
 TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
-       CandidateStageSnapshotTakesOnlyAnExactOrderOneEndpointWorkStage)
+       CandidateStageSnapshotTakesOnlyAnExactObservedEndpointStage)
 {
   namespace ts = svmp::FE::timestepping;
   using Level = svmp::FE::systems::OperatorStageMeasurementMetadata;
@@ -19056,6 +19059,24 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   retry.attempt = 2u;
   EXPECT_EQ(snapshot(endpoint(ts::SchemeKind::BackwardEuler, retry)).attempt,
             3u);
+  {
+    // A row that observes every attempt at its end and certifies no endpoint
+    // work (no integrator issues it today) binds the same words.
+    auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+                                               attempt);
+    level.capabilities.endpoint_work_eligible = false;
+    const auto observed_end = snapshot(observed(std::move(level)));
+    EXPECT_EQ(observed_end.temporal_order, accepted.temporal_order);
+    EXPECT_EQ(observed_end.prospective_step, accepted.prospective_step);
+    EXPECT_EQ(observed_end.attempt, accepted.attempt);
+    EXPECT_EQ(bits(observed_end.step_start_time),
+              bits(accepted.step_start_time));
+    EXPECT_EQ(bits(observed_end.step_end_time), bits(accepted.step_end_time));
+    EXPECT_EQ(bits(observed_end.q_input_time), bits(accepted.q_input_time));
+    EXPECT_EQ(bits(observed_end.stage_state_time),
+              bits(accepted.stage_state_time));
+    EXPECT_EQ(bits(observed_end.time_step), bits(accepted.time_step));
+  }
 
   const std::string refusal =
       "[svMultiPhysics::Application] Conservative phase transport requires "
@@ -19073,8 +19094,22 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
   };
   const auto parameters =
       ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
-  refused("an observed endpoint stage without endpoint work (DG0)",
+  refused("an observed stage that is not the end (DG0)",
           endpoint(ts::SchemeKind::DG0, attempt));
+  // Endpoint work alone does not admit a stage: rows that certify it without
+  // observing the end (no integrator issues them) are refused.
+  for (const auto& [name, row] :
+       std::vector<std::pair<const char*,
+                             svmp::FE::systems::OperatorStageCapabilities>>{
+           {"endpoint work without an observation",
+            {.endpoint_stage = true, .endpoint_work_eligible = true}},
+           {"endpoint work at an observed stage that is not the end",
+            {.observation_available = true, .endpoint_work_eligible = true}}}) {
+    auto level = ts::test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler,
+                                               attempt);
+    level.capabilities = row;
+    refused(name, observed(std::move(level)));
+  }
   refused("a captured stage",
           observed(ts::test::issuedParameterLevel(parameters, attempt)));
   {
