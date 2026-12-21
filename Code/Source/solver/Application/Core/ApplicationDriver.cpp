@@ -7863,8 +7863,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
           opts, sim.fe_system->temporalOrder());
   const bool local_conservative_phase_scheme_supported =
       !local_has_conservative_phase ||
-      (stage_capabilities.endpoint_work_eligible &&
-       sim.fe_system->temporalOrder() == 1);
+      stage_capabilities.endpoint_work_eligible;
   const auto [minimum_conservative_phase_scheme_supported,
               maximum_conservative_phase_scheme_supported] =
       globalMinMaxUint64(

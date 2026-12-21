@@ -969,8 +969,13 @@ TEST(TimeLevel, EndpointWorkLevelIsTheEligibleEndpointOfAFinitePositiveStep)
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
     EXPECT_FALSE(certifies([](Level& l) { l.capabilities.endpoint_work_eligible = false; }));
-    EXPECT_FALSE(certifies([](Level& l) { l.temporal_order = 0; }));
-    EXPECT_FALSE(certifies([](Level& l) { l.temporal_order = 2; }));
+    // A level of a system of another temporal order carries the row its integrator answers for that order.
+    for (const int temporal_order : {0, 2}) {
+        EXPECT_FALSE(certifies([&](Level& l) {
+            l.temporal_order = temporal_order;
+            l.capabilities = ts_test::issuedRow(ts::SchemeKind::BackwardEuler, temporal_order).capabilities;
+        })) << temporal_order;
+    }
     EXPECT_FALSE(certifies([](Level& l) { l.integrator_parameters.emplace_back("dt", l.dt); }));
     EXPECT_FALSE(certifies([](Level& l) { l.dt = 0.0; }));
     EXPECT_FALSE(certifies([](Level& l) { l.dt = -0.1; }));

@@ -156,9 +156,11 @@ public:
  *
  * The observation is ready (candidateStageObservationReady), its level
  * carries the run's capability row @p run_capabilities, that row hands every
- * attempt to the candidate-stage hook, the level holds integrator parameters
- * exactly when the row requires exact capture, and the level is of temporal
- * order one.  The terms are tested in that order.
+ * attempt to the candidate-stage hook, and the level holds integrator
+ * parameters exactly when the row requires exact capture.  The terms are
+ * tested in that order.  The row answers for the system's temporal order
+ * (operatorStageCapabilities), so a level of a system the integrator does not
+ * observe fails on its row.
  */
 [[nodiscard]] bool candidateStageIssuedLevelReady(const CandidateStageObservation& observation,
                                                   GlobalIndex expected_size,

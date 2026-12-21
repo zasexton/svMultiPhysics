@@ -635,7 +635,10 @@ TEST(MeshNormalConstraintStageMeasurements, StageAcceptsEveryObservedLevelAndKee
     };
     const double later = 1.0e-6;
     with("a scheme without observed levels", certified(issuedEndpointLevel(SchemeKind::BDF2)), unsupported, none);
-    with("temporal order two", dg0, unsupported, [](Level& l) { l.temporal_order = 2; });
+    with("temporal order two", dg0, unsupported, [](Level& l) {
+        l.temporal_order = 2;
+        l.capabilities = svmp::FE::timestepping::test::issuedRow(SchemeKind::DG0, 2).capabilities;
+    });
     with("prospective step 0", rho_half, unsupported, [](Level& l) { l.prospective_accepted_step = 0u; });
     with("a zero state revision", backward_euler, unsupported, [](Level& l) { l.state_revision = 0u; });
     with("a zero rate revision", rho_half, unsupported, [](Level& l) { l.rate_revision = 0u; });
@@ -773,6 +776,7 @@ TEST(MeshNormalConstraintStageMeasurements, ParticipantStagesOnlyTheLevelOfTheRu
     });
     with("temporal order two", SchemeKind::DG0, dg0, [](auto& o) {
         o.time_level.temporal_order = 2;
+        o.time_level.capabilities = ts::test::issuedRow(SchemeKind::DG0, 2).capabilities;
     });
     with("the rate vector is the state vector", SchemeKind::BackwardEuler, backward_euler,
          [](auto& o) { o.rate_vector = o.state_vector; });

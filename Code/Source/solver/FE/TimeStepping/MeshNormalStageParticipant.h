@@ -15,8 +15,8 @@
  *
  * Before the transient loop it checks, collectively, that the ranks agree on
  * the number of measurements and on the integrator's support, and that the
- * integrator observes its attempts at temporal order one when measurements
- * are declared.  At the converged operator stage of a candidate it stages the
+ * integrator observes the system's attempts (its row, which answers for the
+ * system's temporal order) when measurements are declared.  At the converged operator stage of a candidate it stages the
  * measurements with the time level the integrator issued for the attempt, a
  * discarded candidate drops them, and an accepted step publishes them.
  */

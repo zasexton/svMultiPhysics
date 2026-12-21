@@ -63,7 +63,6 @@ MeshNormalStageParticipant::MeshNormalStageParticipant(
         "communicator.");
   }
   const bool local_fitted_ale_operator_stage_scheme_supported =
-      context_.system->temporalOrder() == 1 &&
       context_.stage_capabilities.observation_available;
   const auto [minimum_fitted_ale_scheme_supported,
               maximum_fitted_ale_scheme_supported] =

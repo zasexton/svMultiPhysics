@@ -625,7 +625,6 @@ void MeshNormalConstraintStageMeasurements::stageFittedALENormalOperatorStageMea
             metadata.capabilities.exact_capture_required;
         FE_THROW_IF(
             !metadata.capabilities.observation_available ||
-                metadata.temporal_order != 1 ||
                 metadata.prospective_accepted_step == 0u ||
                 !identities.finite_times || !identities.positive_step ||
                 !identities.stage_fraction ||

@@ -410,8 +410,18 @@ TEST(StepParticipants, CandidateStageIssuedLevelReadinessFollowsTheRunsRow)
          [](auto& o) { o.time_level.integrator_parameters.clear(); });
     with("parameters without exact capture", endpoint, endpoint_run,
          [&](auto& o) { o.time_level.integrator_parameters = parameters.time_level.integrator_parameters; });
-    with("temporal order two", observed_only, observed_only_run, [](auto& o) { o.time_level.temporal_order = 2; });
-    with("temporal order zero", parameters, parameter_run, [](auto& o) { o.time_level.temporal_order = 0; });
+    // A level of a system of another temporal order carries the row its integrator answers for that order, in a
+    // run whose row is the same.
+    const auto second_order_run = tt::issuedRow(ts::SchemeKind::DG0, 2).capabilities;
+    const auto stationary_run = tt::issuedRow(ts::SchemeKind::GeneralizedAlpha, 0).capabilities;
+    with("temporal order two", observed_only, second_order_run, [&](auto& o) {
+        o.time_level.temporal_order = 2;
+        o.time_level.capabilities = second_order_run;
+    });
+    with("temporal order zero", parameters, stationary_run, [&](auto& o) {
+        o.time_level.temporal_order = 0;
+        o.time_level.capabilities = stationary_run;
+    });
     for (const auto& row : rows) {
         SCOPED_TRACE(row.name);
         EXPECT_EQ(ts::candidateStageIssuedLevelReady(row.observation, 4, row.run), row.ready);

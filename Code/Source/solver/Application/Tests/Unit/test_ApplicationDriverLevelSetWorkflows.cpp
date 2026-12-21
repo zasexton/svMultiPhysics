@@ -15147,7 +15147,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
 // the readiness text before any assembly: the levels of other integrators
 // (DG0, generalized-alpha, BDF2), a backward-Euler row carrying integrator
 // parameters (at alpha_f = 1, so its stage time is the endpoint), temporal
-// order two, a stage time one epsilon past the endpoint or not finite, a
+// order two (with the row the integrator answers for that order), a stage
+// time one epsilon past the endpoint or not finite, a
 // step of zero length or not finite; and the state part: step 0, attempt
 // -1, no state vector, a state vector of another size, no stage stamp, a
 // stamp of another geometry revision, and a second stage of the attempt.
@@ -15216,6 +15217,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
   }
   refused.emplace_back("temporal order 2", backward_euler([](Level& level) {
                          level.temporal_order = 2;
+                         level.capabilities =
+                             ts::test::issuedRow(ts::SchemeKind::BackwardEuler,
+                                                 2)
+                                 .capabilities;
                        }));
   refused.emplace_back("stage time past the endpoint",
                        backward_euler([](Level& level) {
@@ -19081,7 +19086,8 @@ TEST_F(ApplicationDriverConservativePhaseCandidatesTest,
             observed(std::move(level)));
   }
   {
-    const auto run_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler);
+    // The row the integrator answers for a system of temporal order two.
+    const auto run_row = ts::test::issuedRow(ts::SchemeKind::BackwardEuler, 2);
     refused("temporal order two",
             observed(ts::endpointTimeLevel(
                          run_row.capabilities, run_row.record_name, 2,

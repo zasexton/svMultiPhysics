@@ -46,8 +46,7 @@ bool candidateStageIssuedLevelReady(const CandidateStageObservation& observation
     const auto& level = observation.time_level;
     return candidateStageObservationReady(observation, expected_size) && level.capabilities == run_capabilities &&
            level.capabilities.observation_available &&
-           level.capabilities.exact_capture_required == !level.integrator_parameters.empty() &&
-           level.temporal_order == 1;
+           level.capabilities.exact_capture_required == !level.integrator_parameters.empty();
 }
 
 systems::OperatorStageMeasurementMetadata certifiedStageLevel(const CandidateStageObservation& observation,

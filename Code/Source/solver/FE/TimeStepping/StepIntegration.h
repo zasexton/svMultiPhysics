@@ -197,8 +197,9 @@ struct StagePath {
 [[nodiscard]] bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level,
                                              const TimeHistory& history, int attempt) noexcept;
 
-/// Whether @p level is an endpoint-work level: its integrator certifies endpoint work, at temporal order one, with
-/// no parameters, over a finite positive step, with the state at the step's end (state_time == step_end_time).
+/// Whether @p level is an endpoint-work level: its integrator certifies endpoint work (for the level's system, so
+/// never off temporal order one), with no parameters, over a finite positive step, with the state at the step's
+/// end (state_time == step_end_time).
 [[nodiscard]] bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept;
 
 /// The outcome of resolveAttemptTimeLevel.

@@ -214,8 +214,6 @@ nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const T
     const auto step = static_cast<std::uint64_t>(committed.stepIndex() + 1);
     const auto start = static_cast<Real>(committed.time());
     if (capabilities.exact_capture_required) {
-        FE_THROW_IF(temporal_order != 1, InvalidArgumentException,
-                    "nextAttemptTimeLevel: a level with integrator parameters is issued for temporal order one only");
         const bool continuing_rate = committed.stepIndex() > 0 && committed.hasUDotState();
         const auto params = utils::generalizedAlphaFirstOrderForAttempt(options.generalized_alpha_rho_inf,
                                                                         continuing_rate, committed.dtPrev(), dt);
@@ -255,8 +253,8 @@ bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& 
 
 bool timeLevelCertifiesEndpointWork(const systems::OperatorStageMeasurementMetadata& level) noexcept
 {
-    return level.capabilities.endpoint_work_eligible && level.temporal_order == 1 &&
-           level.integrator_parameters.empty() && std::isfinite(level.dt) && level.dt > 0.0 &&
+    return level.capabilities.endpoint_work_eligible && level.integrator_parameters.empty() &&
+           std::isfinite(level.dt) && level.dt > 0.0 &&
            std::isfinite(level.state_time) && level.state_time == level.step_end_time;
 }
 

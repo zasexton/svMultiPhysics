@@ -4504,6 +4504,8 @@ TEST(IncompressibleTwoFluidModule,
        });
   with("temporal order two", ts::SchemeKind::DG0, dg0, [](auto& o) {
     o.time_level.temporal_order = 2;
+    o.time_level.capabilities =
+        ts::test::issuedRow(ts::SchemeKind::DG0, 2).capabilities;
   });
   with("the rate vector is the state vector", ts::SchemeKind::BackwardEuler,
        backward_euler, [](auto& o) { o.rate_vector = o.state_vector; });
