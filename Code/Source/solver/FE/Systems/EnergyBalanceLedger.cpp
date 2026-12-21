@@ -220,6 +220,25 @@ void validateRejectionReason(const std::string& subject,
     }
 }
 
+/// The first declaration of @p channels named @p name, or nullptr.
+const ChannelDeclaration* declarationNamed(std::span<const ChannelDeclaration> channels,
+                                           std::string_view name) noexcept
+{
+    for (const auto& channel : channels) {
+        if (channel.name == name) {
+            return &channel;
+        }
+    }
+    return nullptr;
+}
+
+/// A positional row of @p subject that does not hold one entry per channel.
+[[noreturn]] void rowSizeDefect(const std::string& subject, std::size_t entries, std::size_t channels)
+{
+    throw std::logic_error("A row of " + subject + " holds " + std::to_string(entries) + " entries for " +
+                           std::to_string(channels) + " channels.");
+}
+
 const EnergyBalanceInput* findInput(std::span<const EnergyBalanceInput> inputs,
                                     std::string_view name) noexcept
 {
@@ -769,28 +788,24 @@ void readChannels(const RecordCatalogue& reader,
             continue;
         }
         const auto& readout = *channel.readout;
-        const auto named = std::find_if(source.channels.begin(), source.channels.end(),
-                                        [&](const ChannelDeclaration& candidate) {
-                                            return candidate.name == readout.channel;
-                                        });
+        const ChannelDeclaration* named = declarationNamed(source.channels, readout.channel);
         const auto reads = [&] {
             return sentence(reader.subject) + " channel '" + channel.name + "' reads '" + readout.channel + "'";
         };
-        if (named == source.channels.end()) {
+        if (named == nullptr) {
             throw std::invalid_argument(reads() + ", which '" + source.subject + "' does not declare.");
         }
         if (channel.components != 1u || named->components != 1u) {
             throw std::invalid_argument(reads() + " of '" + source.subject +
                                         "', and one of the two has more than one component.");
         }
-        named_reads.push_back(Read{i, static_cast<std::size_t>(named - source.channels.begin()), &channel});
+        named_reads.push_back(Read{i, static_cast<std::size_t>(named - source.channels.data()), &channel});
     }
     if (named_reads.empty()) {
         throw std::invalid_argument(sentence(reader.subject) + " reads no channel of '" + source.subject + "'.");
     }
     if (reader_row.size() != reader.channels.size()) {
-        throw std::logic_error("A row of " + reader.subject + " holds " + std::to_string(reader_row.size()) +
-                               " entries for " + std::to_string(reader.channels.size()) + " channels.");
+        rowSizeDefect(reader.subject, reader_row.size(), reader.channels.size());
     }
     // The row counts each reduction takes, in reader order.
     for (const auto& read : named_reads) {
@@ -810,8 +825,7 @@ void readChannels(const RecordCatalogue& reader,
     }
     for (const auto& row : rows) {
         if (row.size() != source.channels.size()) {
-            throw std::logic_error("A row of " + source.subject + " holds " + std::to_string(row.size()) +
-                                   " entries for " + std::to_string(source.channels.size()) + " channels.");
+            rowSizeDefect(source.subject, row.size(), source.channels.size());
         }
     }
     // The results.
@@ -822,6 +836,255 @@ void readChannels(const RecordCatalogue& reader,
         }
         reader_row[read.reader_position] = value;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Catalogue rows, coefficient admissibility and ordered checks
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool instanceChannel(const ChannelDeclaration& channel) noexcept
+{
+    return channel.name.find("{}") != std::string::npos;
+}
+
+/// The channels of one row form of @p catalogue, in declared order: the
+/// instance channels for an instance row, the others for a table row.
+std::vector<const ChannelDeclaration*> rowChannels(const RecordCatalogue& catalogue, bool instance_row)
+{
+    std::vector<const ChannelDeclaration*> selected;
+    selected.reserve(catalogue.channels.size());
+    for (const auto& channel : catalogue.channels) {
+        if (instanceChannel(channel) == instance_row) {
+            selected.push_back(&channel);
+        }
+    }
+    return selected;
+}
+
+/// "<prefix><name>", "{}" in the name taking @p instance when there is one.
+std::string rowEntryName(const ChannelDeclaration& channel, std::string_view prefix,
+                         std::optional<std::string_view> instance)
+{
+    std::string name(prefix);
+    name += instance.has_value() ? RecordValues::instanceText(channel.name, *instance) : channel.name;
+    return name;
+}
+
+const params::Spec* specKeyed(std::span<const params::Spec> specs, std::string_view key) noexcept
+{
+    for (const auto& spec : specs) {
+        if (spec.key == key) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+std::optional<params::Spec> effectiveSpec(std::span<const params::Spec> specs,
+                                          std::span<const ConditionalSpec> conditions,
+                                          std::string_view key,
+                                          std::uint32_t word)
+{
+    const params::Spec* base = specKeyed(specs, key);
+    if (base == nullptr) {
+        throw std::invalid_argument("The record catalogue declares no coefficient '" + std::string(key) + "'.");
+    }
+    for (const auto& condition : conditions) {
+        if (condition.key == key && (word & condition.when) == condition.when) {
+            return condition.spec;
+        }
+    }
+    return *base;
+}
+
+std::optional<std::size_t> firstInadmissibleCoefficient(std::span<const params::Spec> specs,
+                                                        std::span<const ConditionalSpec> conditions,
+                                                        std::uint32_t word,
+                                                        std::span<const std::optional<params::Value>> values,
+                                                        int dimension)
+{
+    if (values.size() != specs.size()) {
+        throw std::invalid_argument("A declaration holds " + std::to_string(values.size()) +
+                                    " coefficient values for " + std::to_string(specs.size()) + " specs.");
+    }
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const auto spec = effectiveSpec(specs, conditions, specs[i].key, word);
+        const auto& value = values[i];
+        if (!spec.has_value()) {
+            if (value.has_value()) {
+                return i;
+            }
+            continue;
+        }
+        if (!value.has_value()) {
+            if (spec->required && !spec->default_value.has_value()) {
+                return i;
+            }
+            continue;
+        }
+        std::string error;
+        if (!params::admits(*spec, *value, dimension, error)) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+std::size_t catalogueRowSize(const RecordCatalogue& catalogue, bool instance_row) noexcept
+{
+    return static_cast<std::size_t>(std::count_if(
+        catalogue.channels.begin(), catalogue.channels.end(),
+        [&](const ChannelDeclaration& channel) { return instanceChannel(channel) == instance_row; }));
+}
+
+void setRowValues(RecordValues& values,
+                  const RecordCatalogue& catalogue,
+                  std::span<const RecordValue> row,
+                  std::string_view prefix,
+                  std::optional<std::string_view> instance)
+{
+    const auto channels = rowChannels(catalogue, instance.has_value());
+    if (row.size() != channels.size()) {
+        rowSizeDefect(catalogue.subject, row.size(), channels.size());
+    }
+    for (std::size_t j = 0; j < channels.size(); ++j) {
+        values.set(rowEntryName(*channels[j], prefix, instance), row[j]);
+    }
+}
+
+template <class Entry>
+std::vector<Entry> rowFromValues(const RecordCatalogue& catalogue,
+                                 const RecordValues& values,
+                                 std::string_view prefix,
+                                 std::optional<std::string_view> instance)
+{
+    const auto channels = rowChannels(catalogue, instance.has_value());
+    std::vector<Entry> row;
+    row.reserve(channels.size());
+    for (const auto* channel : channels) {
+        const auto name = rowEntryName(*channel, prefix, instance);
+        const RecordValue* value = values.find(name);
+        if (value == nullptr) {
+            valueDefect(name, "is not in the table");
+        }
+        row.push_back(*value);
+    }
+    return row;
+}
+
+template std::vector<RecordValue> rowFromValues<RecordValue>(const RecordCatalogue&,
+                                                             const RecordValues&,
+                                                             std::string_view,
+                                                             std::optional<std::string_view>);
+
+bool catalogueRowsEqualForReplay(const RecordCatalogue& catalogue,
+                                 std::span<const RecordValue> a,
+                                 std::span<const RecordValue> b,
+                                 bool instance_row)
+{
+    const auto channels = rowChannels(catalogue, instance_row);
+    for (const auto row : {a, b}) {
+        if (row.size() != channels.size()) {
+            rowSizeDefect(catalogue.subject, row.size(), channels.size());
+        }
+    }
+    for (std::size_t j = 0; j < channels.size(); ++j) {
+        const bool excluded = std::find(catalogue.replay_exclusions.begin(), catalogue.replay_exclusions.end(),
+                                        channels[j]->name) != catalogue.replay_exclusions.end();
+        if (!excluded && !(a[j] == b[j])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+
+/// The number of check rows the steps of @p catalogue read, refused when it
+/// is not the number of its check rows.
+void requireStepRows(const RecordCatalogue& catalogue)
+{
+    std::size_t rows = 0;
+    for (const auto& step : catalogue.check_steps) {
+        rows += step.rows;
+    }
+    if (rows != catalogue.checks.size()) {
+        throw std::invalid_argument(sentence(catalogue.subject) + " check steps read " + std::to_string(rows) +
+                                    " check rows of " + std::to_string(catalogue.checks.size()) + ".");
+    }
+}
+
+} // namespace
+
+std::vector<std::vector<ChannelDeclaration>> gatherCheckStepFlags(const RecordCatalogue& catalogue)
+{
+    if (catalogue.check_steps.empty()) {
+        throw std::invalid_argument(sentence(catalogue.subject) + " declares no check steps.");
+    }
+    std::vector<std::vector<ChannelDeclaration>> step_flags;
+    step_flags.reserve(catalogue.check_steps.size());
+    for (const auto& step : catalogue.check_steps) {
+        auto& flags = step_flags.emplace_back();
+        flags.reserve(step.flags.size());
+        for (const auto& name : step.flags) {
+            const ChannelDeclaration* channel = declarationNamed(catalogue.channels, name);
+            if (channel == nullptr) {
+                throw std::invalid_argument(sentence(catalogue.subject) + " check step flags the undeclared channel '" +
+                                            name + "'.");
+            }
+            flags.push_back(*channel);
+        }
+    }
+    requireStepRows(catalogue);
+    return step_flags;
+}
+
+std::optional<std::string_view> firstCatalogueCheckFailure(const RecordCatalogue& catalogue,
+                                                           std::span<const std::vector<ChannelDeclaration>> step_flags,
+                                                           const RecordValues& values)
+{
+    const auto& steps = catalogue.check_steps;
+    if (step_flags.size() != steps.size()) {
+        throw std::invalid_argument(sentence(catalogue.subject) + " check flags were gathered for " +
+                                    std::to_string(step_flags.size()) + " steps of " + std::to_string(steps.size()) +
+                                    ".");
+    }
+    for (std::size_t s = 0; s < steps.size(); ++s) {
+        if (step_flags[s].size() != steps[s].flags.size()) {
+            throw std::invalid_argument(sentence(catalogue.subject) + " check step " + std::to_string(s) +
+                                        " was gathered with " + std::to_string(step_flags[s].size()) + " flags of " +
+                                        std::to_string(steps[s].flags.size()) + ".");
+        }
+        if (!steps[s].instances.empty() && values.findNames(steps[s].instances) == nullptr) {
+            throw std::invalid_argument(sentence(catalogue.subject) + " check step " + std::to_string(s) +
+                                        " reads the name list '" + steps[s].instances +
+                                        "', which the table does not hold.");
+        }
+    }
+    requireStepRows(catalogue);
+    const std::span<const ChannelIdentity> checks(catalogue.checks);
+    std::size_t offset = 0;
+    for (std::size_t s = 0; s < steps.size(); ++s) {
+        const auto& step = steps[s];
+        const auto rows = checks.subspan(offset, step.rows);
+        offset += step.rows;
+        std::vector<std::string_view> instances;
+        if (!step.instances.empty()) {
+            const auto names = values.names(step.instances);
+            if (names.empty()) {
+                continue;   // a step over a list without names checks nothing
+            }
+            instances.assign(names.begin(), names.end());
+        }
+        if (const auto failure = firstChannelCheckFailure(step_flags[s], rows, values, step.failure, instances)) {
+            return failure;
+        }
+    }
+    return std::nullopt;
 }
 
 // Evaluate the residual-work channels in declaration order.
@@ -1009,11 +1272,7 @@ EnergyBalanceCatalogue::EnergyBalanceCatalogue(
     for (const auto kind : kEnergyChannelKinds) {
         for (const auto& channel : channels[energyChannelKindIndex(kind)]) {
             for (const auto& name : channel.identity.operands) {
-                const bool declared =
-                    std::any_of(stored.begin(), stored.end(), [&](const auto& candidate) {
-                        return candidate.name == name;
-                    });
-                if (!declared) {
+                if (declarationNamed(stored, name) == nullptr) {
                     throw std::invalid_argument(
                         sentence(balance) + " channel '" +
                         std::string(energyChannelKindPrefix(kind)) + "." + channel.name +
@@ -1064,12 +1323,11 @@ std::optional<std::size_t> EnergyBalanceCatalogue::find(EnergyChannelKind kind,
                                                         std::string_view name) const noexcept
 {
     const auto declared = channels(kind);
-    for (std::size_t i = 0; i < declared.size(); ++i) {
-        if (declared[i].name == name) {
-            return i;
-        }
+    const ChannelDeclaration* named = declarationNamed(declared, name);
+    if (named == nullptr) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return static_cast<std::size_t>(named - declared.data());
 }
 
 std::size_t EnergyBalanceCatalogue::position(EnergyChannelKind kind, std::string_view name) const

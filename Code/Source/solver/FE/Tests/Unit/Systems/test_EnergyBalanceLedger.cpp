@@ -2127,4 +2127,243 @@ TEST(EnergyBalanceCandidateBuilder, SetRefusesAValueTheReadoutOrTheLedgerGives)
     EXPECT_EQ(built.values.numerical_work[2], 1.0);
 }
 
+// ---------------------------------------------------------------------------
+// The record catalogue: coefficient admissibility, the one positional/named
+// row conversion, replay equality and the ordered checks
+// ---------------------------------------------------------------------------
+
+namespace params = svmp::FE::params;
+using svmp::FE::RecordValue;
+using systems::CheckStep;
+using systems::ConditionalSpec;
+
+constexpr std::uint32_t kEvaluated = 1u;
+constexpr std::uint32_t kConstrained = 2u;
+
+/// An angle in (0, 3) required; a rate present (0, inf) only under both bits, absent otherwise, default 0.
+std::vector<params::Spec> boundarySpecs()
+{
+    return {
+        params::Spec{.key = "angle", .type = params::ValueType::Real, .lower_bound = 0.0, .upper_bound = 3.0,
+                     .lower_bound_open = true, .upper_bound_open = true, .require_finite = true},
+        params::Spec{.key = "rate", .type = params::ValueType::Real, .required = false,
+                     .default_value = params::Value{0.0}},
+    };
+}
+
+std::vector<ConditionalSpec> boundaryConditions()
+{
+    return {
+        ConditionalSpec{.key = "rate", .when = kEvaluated | kConstrained,
+                        .spec = params::Spec{.key = "rate", .type = params::ValueType::Real, .lower_bound = 0.0,
+                                             .lower_bound_open = true, .require_finite = true}},
+        ConditionalSpec{.key = "rate", .when = 0u, .spec = std::nullopt},
+    };
+}
+
+TEST(RecordCatalogueAdmission, TheFirstMatchingConditionDecidesTheSpec)
+{
+    const auto specs = boundarySpecs();
+    const auto conditions = boundaryConditions();
+    EXPECT_EQ(systems::effectiveSpec(specs, conditions, "angle", 0u), specs[0]);
+    const auto constrained = systems::effectiveSpec(specs, conditions, "rate", kEvaluated | kConstrained);
+    ASSERT_TRUE(constrained.has_value());
+    EXPECT_TRUE(constrained->lower_bound_open);
+    EXPECT_FALSE(systems::effectiveSpec(specs, conditions, "rate", kEvaluated).has_value());
+    EXPECT_FALSE(systems::effectiveSpec(specs, conditions, "rate", 0u).has_value());
+    // Without conditions the base spec decides; an unknown key is a defect.
+    EXPECT_EQ(systems::effectiveSpec(specs, {}, "rate", 3u), specs[1]);
+    EXPECT_THROW((void)systems::effectiveSpec(specs, conditions, "unknown", 0u), std::invalid_argument);
+}
+
+TEST(RecordCatalogueAdmission, TheFirstInadmissibleSlotIsReportedInSpecOrder)
+{
+    const auto specs = boundarySpecs();
+    const auto conditions = boundaryConditions();
+    using Values = std::vector<std::optional<params::Value>>;
+    const auto first = [&](std::uint32_t tags, Values values) {
+        return systems::firstInadmissibleCoefficient(specs, conditions, tags, values, 2);
+    };
+    EXPECT_FALSE(first(0u, Values{params::Value{1.0}, std::nullopt}).has_value());
+    EXPECT_FALSE(first(kEvaluated | kConstrained, Values{params::Value{1.0}, params::Value{0.5}}).has_value());
+    // Each rule of the spec, then each condition.
+    EXPECT_EQ(first(0u, Values{std::nullopt, std::nullopt}), std::optional<std::size_t>(0u));      // required
+    EXPECT_EQ(first(0u, Values{params::Value{0.0}, std::nullopt}), std::optional<std::size_t>(0u));  // open lower
+    EXPECT_EQ(first(0u, Values{params::Value{3.0}, std::nullopt}), std::optional<std::size_t>(0u));  // open upper
+    EXPECT_EQ(first(0u, Values{params::Value{kNaN}, std::nullopt}), std::optional<std::size_t>(0u)); // finite
+    EXPECT_EQ(first(0u, Values{params::Value{1}, std::nullopt}), std::optional<std::size_t>(0u));    // type
+    EXPECT_EQ(first(kEvaluated, Values{params::Value{1.0}, params::Value{0.0}}),
+              std::optional<std::size_t>(1u)); // must be absent
+    EXPECT_EQ(first(kEvaluated | kConstrained, Values{params::Value{1.0}, std::nullopt}),
+              std::optional<std::size_t>(1u)); // required under the condition
+    EXPECT_EQ(first(kEvaluated | kConstrained, Values{params::Value{1.0}, params::Value{0.0}}),
+              std::optional<std::size_t>(1u)); // open lower under the condition
+    // The first failing slot wins.
+    EXPECT_EQ(first(kEvaluated, Values{params::Value{0.0}, params::Value{1.0}}), std::optional<std::size_t>(0u));
+    EXPECT_THROW((void)first(0u, Values{params::Value{1.0}}), std::invalid_argument);
+}
+
+/// A catalogue of three table channels and two instance channels.
+RecordCatalogue rowCatalogue()
+{
+    return RecordCatalogue{
+        .subject = "test record",
+        .channels = {{.name = "measure"}, {.name = "{}area"}, {.name = "count"}, {.name = "{}mean", .components = 3u},
+                     {.name = "revision"}},
+        .replay_exclusions = {"count"},
+    };
+}
+
+TEST(RecordCatalogueRows, ATableRowAndAnInstanceRowRoundTripByName)
+{
+    const auto catalogue = rowCatalogue();
+    EXPECT_EQ(systems::catalogueRowSize(catalogue), 3u);
+    EXPECT_EQ(systems::catalogueRowSize(catalogue, true), 2u);
+    const std::vector<RecordValue> table{RecordValue(0.25), RecordValue(std::uint64_t{1000000}),
+                                         RecordValue(std::uint64_t{10040642133661320134u})};
+    const std::vector<RecordValue> instance{RecordValue(-0.0), RecordValue(std::vector<Real>{1.0, 2.0, 3.0})};
+    const std::vector<RecordValue> absent_instance{RecordValue{}, RecordValue{}};
+    RecordValues values;
+    systems::setRowValues(values, catalogue, table);
+    systems::setRowValues(values, catalogue, table, "copy.");
+    systems::setRowValues(values, catalogue, instance, {}, "row.0.");
+    systems::setRowValues(values, catalogue, absent_instance, {}, "row.1.");
+    systems::setRowValues(values.addRow("rows"), catalogue, instance, {}, "");
+    EXPECT_EQ(std::get<std::uint64_t>(*values.find("revision")), 10040642133661320134u);
+    EXPECT_EQ(std::get<std::uint64_t>(*values.find("copy.count")), 1000000u);
+    EXPECT_TRUE(std::signbit(std::get<Real>(*values.find("row.0.area"))));
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(*values.find("row.1.mean")));
+    EXPECT_NE(values.rows("rows").front().find("area"), nullptr);
+    EXPECT_EQ(systems::rowFromValues<RecordValue>(catalogue, values), table);
+    EXPECT_EQ(systems::rowFromValues<RecordValue>(catalogue, values, "copy."), table);
+    EXPECT_EQ(systems::rowFromValues<RecordValue>(catalogue, values, {}, "row.0."), instance);
+    EXPECT_EQ(systems::rowFromValues<RecordValue>(catalogue, values, {}, "row.1."), absent_instance);
+    EXPECT_EQ(systems::rowFromValues<RecordValue>(catalogue, values.rows("rows").front(), {}, ""), instance);
+    // A row of another size and a missing name are producer defects.
+    EXPECT_THROW(systems::setRowValues(values, catalogue, instance), std::logic_error);
+    try {
+        systems::setRowValues(values, catalogue, instance);
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "A row of test record holds 2 entries for 3 channels.");
+    }
+    try {
+        (void)systems::rowFromValues<RecordValue>(catalogue, values, {}, "row.2.");
+        ADD_FAILURE() << "a missing name is read";
+    } catch (const std::logic_error& error) {
+        EXPECT_STREQ(error.what(), "The channel value 'row.2.area' is not in the table.");
+    }
+    // RecordValues::set enters a RecordValue as it is.
+    RecordValues direct;
+    direct.set("v", RecordValue(std::uint64_t{7}));
+    EXPECT_EQ(std::get<std::uint64_t>(*direct.find("v")), 7u);
+}
+
+TEST(RecordCatalogueRows, ReplayEqualityComparesEveryEntryButTheExcluded)
+{
+    const auto catalogue = rowCatalogue();
+    const std::vector<RecordValue> a{RecordValue(0.0), RecordValue(std::uint64_t{1}), RecordValue(std::uint64_t{9})};
+    auto b = a;
+    EXPECT_TRUE(systems::catalogueRowsEqualForReplay(catalogue, a, b));
+    b[1] = RecordValue(std::uint64_t{2});   // "count" is excluded
+    EXPECT_TRUE(systems::catalogueRowsEqualForReplay(catalogue, a, b));
+    b[0] = RecordValue(-0.0);               // +0 equals -0
+    EXPECT_TRUE(systems::catalogueRowsEqualForReplay(catalogue, a, b));
+    b[2] = RecordValue(std::uint64_t{8});
+    EXPECT_FALSE(systems::catalogueRowsEqualForReplay(catalogue, a, b));
+    b = a;
+    b[0] = RecordValue(kNaN);
+    EXPECT_FALSE(systems::catalogueRowsEqualForReplay(catalogue, b, b));   // NaN equals nothing
+    b[0] = RecordValue(Real{9.0});
+    b[2] = RecordValue(Real{9.0});                                          // another kind
+    EXPECT_FALSE(systems::catalogueRowsEqualForReplay(catalogue, a, b));
+    const std::vector<RecordValue> i{RecordValue(1.0), RecordValue(std::vector<Real>{1.0, 2.0, 3.0})};
+    auto j = i;
+    EXPECT_TRUE(systems::catalogueRowsEqualForReplay(catalogue, i, j, true));
+    j[1] = RecordValue{};
+    EXPECT_FALSE(systems::catalogueRowsEqualForReplay(catalogue, i, j, true));
+    EXPECT_THROW((void)systems::catalogueRowsEqualForReplay(catalogue, a, i), std::logic_error);
+}
+
+/// Two steps: step 0 flags "x" and has one row of its own text; step 1 flags
+/// "y" per instance of "rows", with the step's text.
+RecordCatalogue steppedCatalogue()
+{
+    return RecordCatalogue{
+        .subject = "test record",
+        .channels = {{.name = "x"}, {.name = "{}y"}, {.name = "z"}},
+        .checks = {ChannelIdentity{.rule = Rule::LinearCombination, .operands = {"z"}, .terms = {termOf({valueOf("x")})},
+                                   .tolerance = {.kind = Tolerance::Exact}, .failure = "z is not x"}},
+        .check_steps = {CheckStep{.flags = {"x"}, .rows = 1u, .failure = "x is not finite"},
+                        CheckStep{.flags = {"{}y"}, .instances = "rows", .failure = "a y is not finite"}},
+    };
+}
+
+TEST(RecordCatalogueChecks, StepsRunInOrderAndTheirOrderDecidesTheFirstFailure)
+{
+    const auto catalogue = steppedCatalogue();
+    const auto step_flags = systems::gatherCheckStepFlags(catalogue);
+    ASSERT_EQ(step_flags.size(), 2u);
+    EXPECT_EQ(step_flags[0].front().name, "x");
+    EXPECT_EQ(step_flags[1].front().name, "{}y");
+    RecordValues values;
+    values.set("x", 1.0).set("z", 2.0).set("a.y", kNaN).set("b.y", 0.0);
+    values.setNames("rows", {"a.", "b."});
+    const auto text = [&](const RecordValues& table) {
+        const auto failure = systems::firstCatalogueCheckFailure(catalogue, step_flags, table);
+        return failure.has_value() ? std::string(*failure) : std::string("holds");
+    };
+    // The row of step 0 and the flag of step 1 both fail: step 0's text.  One call over
+    // every flag and every row would return the flag's text first.
+    EXPECT_EQ(text(values), "z is not x");
+    const std::vector<ChannelDeclaration> every_flag{{.name = "x"}, {.name = "a.y"}};
+    EXPECT_EQ(std::string(*systems::firstChannelCheckFailure(every_flag, catalogue.checks, values, "one call")),
+              "one call");
+    values.set("z", 1.0);
+    EXPECT_EQ(text(values), "a y is not finite");
+    values.set("a.y", 0.0);
+    EXPECT_EQ(text(values), "holds");
+    // A step over an entered empty list checks nothing; the inline gather gives the same text.
+    values.set("x", kInf).setNames("rows", {});
+    EXPECT_EQ(text(values), "x is not finite");
+    EXPECT_EQ(*systems::firstCatalogueCheckFailure(catalogue, systems::gatherCheckStepFlags(catalogue), values),
+              "x is not finite");
+    values.set("x", 1.0);
+    EXPECT_EQ(text(values), "holds");
+}
+
+TEST(RecordCatalogueChecks, CatalogueAndCallDefectsAreRefusedBeforeAnyStep)
+{
+    auto no_steps = steppedCatalogue();
+    no_steps.check_steps.clear();
+    EXPECT_THROW((void)systems::gatherCheckStepFlags(no_steps), std::invalid_argument);
+    auto unknown_flag = steppedCatalogue();
+    unknown_flag.check_steps[1].flags = {"{}w"};
+    EXPECT_THROW((void)systems::gatherCheckStepFlags(unknown_flag), std::invalid_argument);
+    auto rows_left = steppedCatalogue();
+    rows_left.check_steps[0].rows = 0u;
+    EXPECT_THROW((void)systems::gatherCheckStepFlags(rows_left), std::invalid_argument);
+    auto rows_missing = steppedCatalogue();
+    rows_missing.check_steps[1].rows = 1u;
+    EXPECT_THROW((void)systems::gatherCheckStepFlags(rows_missing), std::invalid_argument);
+
+    const auto catalogue = steppedCatalogue();
+    auto step_flags = systems::gatherCheckStepFlags(catalogue);
+    RecordValues values;
+    values.set("x", kNaN).set("z", 0.0);
+    values.setNames("rows", {});
+    // Flags of another shape: a step count, then a step's flag count.
+    auto fewer_steps = step_flags;
+    fewer_steps.pop_back();
+    EXPECT_THROW((void)systems::firstCatalogueCheckFailure(catalogue, fewer_steps, values), std::invalid_argument);
+    auto more_flags = step_flags;
+    more_flags[0].push_back({.name = "z"});
+    EXPECT_THROW((void)systems::firstCatalogueCheckFailure(catalogue, more_flags, values), std::invalid_argument);
+    // A name list the table does not hold.
+    RecordValues no_list;
+    no_list.set("x", kNaN).set("z", 0.0);
+    EXPECT_THROW((void)systems::firstCatalogueCheckFailure(catalogue, step_flags, no_list), std::invalid_argument);
+    EXPECT_EQ(*systems::firstCatalogueCheckFailure(catalogue, step_flags, values), "x is not finite");
+}
+
+
 } // namespace

@@ -56,6 +56,7 @@
  */
 
 #include "Core/LogRecord.h"
+#include "Core/ParameterValue.h"
 #include "Systems/OperatorStageMetadata.h"
 
 #include <array>
@@ -265,14 +266,226 @@ struct ChannelDeclaration {
     bool operator==(const ChannelDeclaration&) const = default;
 };
 
-/// A record family's channels in declared order, the order of its rows'
-/// entries; @p subject names the record in messages and in readouts.
+/// A selector and a value: in a declaration the value chosen for it; in
+/// RecordCatalogue::selectors the number of values it takes.
+struct SelectorChoice {
+    std::string name{};
+    std::uint32_t value{0};
+
+    bool operator==(const SelectorChoice&) const = default;
+};
+
+/**
+ * @brief The spec of one coefficient slot under a condition on a word.
+ *
+ * When every bit of @p when is set in the owner's word (a declaration's
+ * switch word, a boundary's tag word), slot @p key follows @p spec; an empty
+ * @p spec means the value must be absent.  A key's conditions are tried in
+ * declared order and the first match decides; when none matches, the base
+ * spec of the key does.  @p when = 0 always matches.
+ */
+struct ConditionalSpec {
+    std::string key{};
+    std::uint32_t when{0};
+    std::optional<params::Spec> spec{};
+
+    bool operator==(const ConditionalSpec&) const = default;
+};
+
+/// A declared field slot is needed when any bit of @p switches is set in the
+/// declaration's switch word, or some boundary's tag word holds every bit of
+/// @p boundary_tags (0: no boundary condition).
+struct FieldSlotNeed {
+    std::string slot{};
+    std::uint32_t switches{0};
+    std::uint32_t boundary_tags{0};
+
+    bool operator==(const FieldSlotNeed&) const = default;
+};
+
+/**
+ * @brief One call of a record's ordered checks (firstCatalogueCheckFailure).
+ *
+ * firstChannelCheckFailure over the channels named in @p flags (in that
+ * order), the next @p rows rows of RecordCatalogue::checks and @p failure,
+ * for each name of the table's name list @p instances (empty: the table's
+ * own values).  A step whose rows all carry their own text may leave
+ * @p failure empty.
+ */
+struct CheckStep {
+    std::vector<std::string> flags{};
+    std::size_t rows{0};
+    std::string instances{};
+    std::string failure{};
+
+    bool operator==(const CheckStep&) const = default;
+};
+
+/**
+ * @brief A record family's channels in declared order, the order of its rows'
+ *        entries; @p subject names the record in messages and in readouts.
+ *
+ * A channel whose name holds "{}" is an instance channel, read once per
+ * instance (a row of per-boundary values, for example); the others are table
+ * channels.  The members after @p channels describe, as data, the checks of a
+ * record and the admissibility of the declarations a family records under:
+ * - @p checks: stand-alone check rows, run in the order of @p check_steps;
+ *   @p check_derives: the derives those rows read, evaluated before the
+ *   steps and never part of a row;
+ * - @p replay_exclusions: channels a replayed record need not repeat;
+ * - @p coefficient_specs, @p coefficient_conditions: a declaration's
+ *   coefficients in order, and their specs under its switch word;
+ *   @p boundary_coefficient_specs, @p boundary_coefficient_conditions: a
+ *   boundary's, under its tag word;
+ * - @p admissible_boundary_tags: the tag words a boundary may hold;
+ *   @p selectors: the selectors a declaration chooses, in order, each with
+ *   the number of values it takes (0 meaning not chosen);
+ *   @p admissible_selections: every admissible combination of them;
+ * - @p switch_dependencies: (bit, the bit it requires);
+ *   @p selector_dependencies: (switch bit, the selector it requires to be
+ *   chosen, that is nonzero); @p single_owner_switches: at most one
+ *   declaration may hold any of these bits;
+ * - @p slot_needs: when a declared field slot is needed;
+ * - @p switch_names: bit i of a declaration's switch word is entered as
+ *   "declared.<name>"; @p tag_names: bit i of a boundary's tag word as
+ *   "{}declared.<name>"; @p stage_boundary_tags: a boundary whose tag word
+ *   holds any of these bits is evaluated at a stage;
+ * - @p instance_group: the child group whose rows print the instance rows.
+ */
 struct RecordCatalogue {
     std::string subject{};
     std::vector<ChannelDeclaration> channels{};
+    std::vector<ChannelIdentity> checks{};
+    std::vector<std::string> replay_exclusions{};
+    std::vector<params::Spec> coefficient_specs{};
+    std::vector<ConditionalSpec> coefficient_conditions{};
+    std::vector<params::Spec> boundary_coefficient_specs{};
+    std::vector<ConditionalSpec> boundary_coefficient_conditions{};
+    std::vector<std::uint32_t> admissible_boundary_tags{};
+    std::vector<SelectorChoice> selectors{};  ///< value: the number of values the selector takes
+    std::vector<std::vector<SelectorChoice>> admissible_selections{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> switch_dependencies{};
+    std::vector<std::pair<std::uint32_t, std::string>> selector_dependencies{};
+    std::uint32_t single_owner_switches{0};
+    std::vector<FieldSlotNeed> slot_needs{};
+    std::vector<CheckStep> check_steps{};
+    std::vector<std::string> switch_names{};
+    std::vector<std::string> tag_names{};
+    std::uint32_t stage_boundary_tags{0};
+    std::string instance_group{};
+    std::vector<ChannelDeclaration> check_derives{};
 
     bool operator==(const RecordCatalogue&) const = default;
 };
+
+/**
+ * @brief The effective spec of coefficient @p key for the word @p word:
+ *        the first condition of the key that @p word meets, else the base
+ *        spec; std::nullopt when the value must be absent.
+ *
+ * Throws std::invalid_argument for a key @p specs does not hold (a catalogue
+ * defect).
+ */
+[[nodiscard]] std::optional<params::Spec> effectiveSpec(std::span<const params::Spec> specs,
+                                                        std::span<const ConditionalSpec> conditions,
+                                                        std::string_view key,
+                                                        std::uint32_t word);
+
+/**
+ * @brief The position of the first slot of @p values, in spec order, whose
+ *        presence or value its effective spec under @p word refuses;
+ *        std::nullopt when every slot holds.
+ *
+ * A slot whose effective spec says absent must be absent.  Otherwise an
+ * absent value holds when the spec is not required or has a default, and a
+ * present one when params::admits does.  Throws std::invalid_argument when
+ * @p values does not hold one entry per spec.
+ */
+[[nodiscard]] std::optional<std::size_t> firstInadmissibleCoefficient(
+    std::span<const params::Spec> specs,
+    std::span<const ConditionalSpec> conditions,
+    std::uint32_t word,
+    std::span<const std::optional<params::Value>> values,
+    int dimension);
+
+/**
+ * @brief The entry count of one row of @p catalogue: an instance row
+ *        (@p instance_row) holds the channels whose name holds "{}", a table
+ *        row the others, each in declared order.
+ */
+[[nodiscard]] std::size_t catalogueRowSize(const RecordCatalogue& catalogue, bool instance_row = false) noexcept;
+
+/**
+ * @brief Enters each entry of the positional row @p row of @p catalogue into
+ *        @p values under its name, the absent entry as the absent value.
+ *
+ * Without @p instance the row is a table row; with it an instance row, "{}"
+ * in each name taking the instance (RecordValues::instanceText; the empty
+ * instance removes it).  Entry j is named "<prefix><name of the row's
+ * channel j>".  Throws std::logic_error when @p row does not hold
+ * catalogueRowSize entries.
+ */
+void setRowValues(RecordValues& values,
+                  const RecordCatalogue& catalogue,
+                  std::span<const RecordValue> row,
+                  std::string_view prefix = {},
+                  std::optional<std::string_view> instance = std::nullopt);
+
+/**
+ * @brief The positional row of @p catalogue named as setRowValues names it,
+ *        read from @p values.
+ *
+ * Throws std::logic_error for a name the table does not hold.  Entry is
+ * RecordValue (explicitly instantiated).
+ */
+template <class Entry>
+[[nodiscard]] std::vector<Entry> rowFromValues(const RecordCatalogue& catalogue,
+                                               const RecordValues& values,
+                                               std::string_view prefix = {},
+                                               std::optional<std::string_view> instance = std::nullopt);
+
+/**
+ * @brief Whether two positional rows of @p catalogue record the same values:
+ *        every entry whose channel @p catalogue.replay_exclusions does not
+ *        name is equal (RecordValue ==: the same kind and equal values, so
+ *        +0 equals -0 and NaN equals nothing).
+ *
+ * Throws std::logic_error when a row does not hold catalogueRowSize entries.
+ */
+[[nodiscard]] bool catalogueRowsEqualForReplay(const RecordCatalogue& catalogue,
+                                               std::span<const RecordValue> a,
+                                               std::span<const RecordValue> b,
+                                               bool instance_row = false);
+
+/**
+ * @brief The declarations each step of @p catalogue.check_steps flags, in
+ *        step order: each vector holds the channels named in the step's
+ *        flags, in that order.
+ *
+ * Throws std::invalid_argument, before any record is read, for a catalogue
+ * defect: no steps; a flag name the catalogue does not declare; steps whose
+ * rows do not add up to the size of checks.
+ */
+[[nodiscard]] std::vector<std::vector<ChannelDeclaration>> gatherCheckStepFlags(const RecordCatalogue& catalogue);
+
+/**
+ * @brief The text of the first failure of @p catalogue's checks over
+ *        @p values; std::nullopt when all hold.
+ *
+ * The steps run in order, step s being one firstChannelCheckFailure call
+ * over @p step_flags[s], the step's next rows of checks and its failure, for
+ * each name of its name list (none: the table's own values; a list without
+ * names: the step checks nothing).
+ * @p step_flags is gatherCheckStepFlags(@p catalogue).  Throws
+ * std::invalid_argument before any step runs for step flags of another shape
+ * (a step count, or a step's flag count, that is not the catalogue's) and
+ * for a name list the table does not hold.  The returned text views a
+ * string of @p catalogue (a step's failure or a row's own text).
+ */
+[[nodiscard]] std::optional<std::string_view> firstCatalogueCheckFailure(
+    const RecordCatalogue& catalogue,
+    std::span<const std::vector<ChannelDeclaration>> step_flags,
+    const RecordValues& values);
 
 /**
  * @brief Writes into @p reader_row (one entry per channel of @p reader) the

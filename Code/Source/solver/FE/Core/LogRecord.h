@@ -325,7 +325,7 @@ class RecordValues {
 public:
     /**
      * @brief Enters @p value under @p source, replacing a value already there:
-     *        bool as a boolean, a signed or unsigned integer as a 64-bit
+     *        a RecordValue as it is, bool as a boolean, a signed or unsigned integer as a 64-bit
      *        integer of the same signedness, a floating value as a Real, a
      *        string-like value as a text, a range of Real as a real array, a
      *        range of (name, Real) pairs as named reals.
@@ -438,7 +438,9 @@ private:
     template <class T>
     [[nodiscard]] static RecordValue valueOf(const T& value)
     {
-        if constexpr (std::is_same_v<T, bool>) {
+        if constexpr (std::is_same_v<T, RecordValue>) {
+            return value;
+        } else if constexpr (std::is_same_v<T, bool>) {
             return RecordValue(std::in_place_type<bool>, value);
         } else if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
             return RecordValue(std::in_place_type<std::int64_t>, static_cast<std::int64_t>(value));
