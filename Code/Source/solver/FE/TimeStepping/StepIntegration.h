@@ -93,15 +93,18 @@ struct StepIntegration {
 // ---------------------------------------------------------------------------
 
 /**
- * @brief What the integrator of a run with @p options certifies about every attempt, for a system of temporal
- *        order one (a consumer keeps its own order test)
+ * @brief What the integrator of a run with @p options certifies about every attempt of a system of temporal order
+ *        @p temporal_order (the highest time derivative its forms hold)
  *
+ * The answers below were qualified for systems of temporal order one only, so for every other order no answer is
+ * true: this is the one statement of that limit, and a consumer reads the row, never the order.  At order one:
  * BackwardEuler: observed, endpoint stage, endpoint work.  DG0: observed only (it runs the backward-Euler step,
  * but its endpoint reconstruction and endpoint work are not qualified).  GeneralizedAlpha: observed, exact capture
  * (also at alpha_f = 1).  BDF2 and VSVO_BDF: endpoint stage only (BDF2 step 0, the Crank-Nicolson start, is
  * reported nominally).  Every other scheme: no answer is true.
  */
-[[nodiscard]] systems::OperatorStageCapabilities operatorStageCapabilities(const TimeLoopOptions& options) noexcept;
+[[nodiscard]] systems::OperatorStageCapabilities operatorStageCapabilities(const TimeLoopOptions& options,
+                                                                           int temporal_order) noexcept;
 
 /// The record name of a level issued under @p options: "GeneralizedAlphaFirstOrder" for GeneralizedAlpha,
 /// otherwise schemeName(options.scheme) ("BackwardEuler", "DG0", "BDF2", ...).
@@ -147,11 +150,11 @@ generalizedAlphaTimeLevel(const systems::OperatorStageCapabilities& capabilities
  *        geometry before the solve
  *
  * Step committed.stepIndex() + 1, attempt @p attempt (the attempt's solve ordinal in its step), start
- * committed.time(), end @p end_time, step @p dt.  With exact capture (GeneralizedAlpha) the parameters of
- * utils::generalizedAlphaFirstOrderForAttempt, with the rate continuing when committed.stepIndex() > 0 and the
- * history holds a rate, and their stage and rate times; otherwise, for an observed scheme (BackwardEuler, DG0), the
- * endpoint body.  Refused: every scheme that issues no observed level, and exact capture at a temporal order other
- * than one.
+ * committed.time(), end @p end_time, step @p dt, and the row operatorStageCapabilities(options, temporal_order).
+ * With exact capture (GeneralizedAlpha) the parameters of utils::generalizedAlphaFirstOrderForAttempt, with the
+ * rate continuing when committed.stepIndex() > 0 and the history holds a rate, and their stage and rate times;
+ * otherwise, for an observed scheme (BackwardEuler, DG0), the endpoint body.  Refused: every row that does not
+ * observe its attempts (every scheme off temporal order one).
  */
 [[nodiscard]] systems::OperatorStageMeasurementMetadata
 nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const TimeHistory& committed, Real dt,

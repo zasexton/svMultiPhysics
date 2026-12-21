@@ -100,8 +100,12 @@ bool issuedFirstOrderEntries(const std::vector<std::pair<std::string, Real>>& pa
 
 } // namespace
 
-systems::OperatorStageCapabilities operatorStageCapabilities(const TimeLoopOptions& options) noexcept
+systems::OperatorStageCapabilities operatorStageCapabilities(const TimeLoopOptions& options,
+                                                             int temporal_order) noexcept
 {
+    if (temporal_order != 1) {
+        return {};
+    }
     switch (options.scheme) {
         case SchemeKind::BackwardEuler:
             return {.observation_available = true, .endpoint_stage = true, .endpoint_work_eligible = true};
@@ -205,7 +209,7 @@ systems::OperatorStageMeasurementMetadata
 nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const TimeHistory& committed, Real dt,
                      Real end_time, std::uint64_t attempt)
 {
-    const auto capabilities = operatorStageCapabilities(options);
+    const auto capabilities = operatorStageCapabilities(options, temporal_order);
     const auto record_name = operatorStageRecordName(options);
     const auto step = static_cast<std::uint64_t>(committed.stepIndex() + 1);
     const auto start = static_cast<Real>(committed.time());

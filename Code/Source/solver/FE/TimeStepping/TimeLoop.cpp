@@ -1506,26 +1506,19 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         "TimeLoop: final candidate acceptance-gate presence differs across "
         "the active FE communicator");
 
-    if (candidate_stage_observer_enabled) {
-        const bool endpoint_stage_scheme =
-            options_.scheme == SchemeKind::BackwardEuler ||
-            options_.scheme == SchemeKind::DG0;
-        const bool first_order_generalized_alpha =
-            options_.scheme == SchemeKind::GeneralizedAlpha &&
-            transient.system().temporalOrder() == 1;
-        FE_THROW_IF(
-            ((!endpoint_stage_scheme &&
-              !first_order_generalized_alpha) ||
-             transient.system().temporalOrder() != 1),
-            NotImplementedException,
-            "TimeLoop: candidate-stage observation currently supports "
-            "Backward Euler, the explicit DG0 route, and first-order "
-            "generalized-alpha only when the system temporal order is "
-            "exactly one");
-    }
-    // The one capability row and record name of every time level of this run (options_ is fixed in a run).
-    const auto stage_capabilities = operatorStageCapabilities(options_);
+    // The one capability row and record name of every time level of this run (options_ and the system's temporal
+    // order are fixed in a run).
+    const auto stage_capabilities = operatorStageCapabilities(options_, transient.system().temporalOrder());
     const auto stage_record_name = operatorStageRecordName(options_);
+    // A candidate-stage observer needs an integrator that hands it every converged attempt of this system.
+    FE_THROW_IF(
+        candidate_stage_observer_enabled &&
+            !stage_capabilities.observation_available,
+        NotImplementedException,
+        "TimeLoop: candidate-stage observation currently supports "
+        "Backward Euler, the explicit DG0 route, and first-order "
+        "generalized-alpha only when the system temporal order is "
+        "exactly one");
 
     if (transient.system().hasBorderedGlobalFields()) {
         // The bordered global DOFs keep their history in the system, and this

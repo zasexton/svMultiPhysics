@@ -7857,9 +7857,10 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
     throw std::runtime_error(
         "[svMultiPhysics::Application] Conservative_phase_impermeable_normal_velocity_tolerance requests a pointwise velocity-normal wall contract that the current conservative-phase split does not implement; the configured boundary policy enforces only discrete q-flux and can be blind where q=0.");
   }
-  // What the run's integrator certifies about every attempt.
+  // What the run's integrator certifies about every attempt of the system.
   const auto stage_capabilities =
-      svmp::FE::timestepping::operatorStageCapabilities(opts);
+      svmp::FE::timestepping::operatorStageCapabilities(
+          opts, sim.fe_system->temporalOrder());
   const bool local_conservative_phase_scheme_supported =
       !local_has_conservative_phase ||
       (stage_capabilities.endpoint_work_eligible &&

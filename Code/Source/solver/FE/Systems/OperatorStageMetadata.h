@@ -51,11 +51,12 @@ struct OperatorStageGeometryMetadata {
 
 /**
  * @brief What the integrator that issued a time level certifies about every
- *        attempt of its run, for a system of temporal order one.
+ *        attempt of its run, for the system it runs.
  *
- * Filled only by FE/TimeStepping (timestepping::operatorStageCapabilities).
- * Consumers branch on these answers, never on a scheme, and keep their own
- * temporal-order test.
+ * Filled only by FE/TimeStepping (timestepping::operatorStageCapabilities),
+ * which answers for the system's temporal order: off the orders the
+ * integrator serves, no answer is true.  Consumers branch on these answers,
+ * never on a scheme or on the system's temporal order.
  */
 struct OperatorStageCapabilities {
     /// Every converged attempt is handed to the candidate-stage hook.

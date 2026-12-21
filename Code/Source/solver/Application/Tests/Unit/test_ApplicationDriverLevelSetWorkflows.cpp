@@ -14069,13 +14069,15 @@ void declareWorkAndBoundaryEnergy(
 
 /// What a time loop adds to a set-up FE system for its step participants:
 /// the backend, a two-slot solution history and a backward-Euler transient
-/// system.
+/// system.  The context carries the row the run's integrator answers for the
+/// system's temporal order, as the driver fills it.
 class ParticipantRun {
 public:
   [[nodiscard]] ts::StepContext context(ts::SchemeKind scheme,
                                         std::string_view scheme_name)
   {
-    const auto run_row = ts::test::issuedRow(scheme);
+    const auto run_row =
+        ts::test::issuedRow(scheme, sim_->fe_system->temporalOrder());
     return ts::StepContext{
         .sim = *sim_,
         .transient = *transient_,
@@ -15461,8 +15463,10 @@ TEST(ApplicationDriverLevelSetWorkflows,
 // contact law is declared and the run's integrator requires exact capture of
 // its stages (generalized-alpha) on a system of temporal order one.  Every
 // other integrator, or a run without a dynamic contact law, takes no hook.
-// Exact capture on a system of another temporal order is refused at
-// construction with its text.
+// On a system of another temporal order the integrator's row certifies
+// nothing, so no integrator takes the hook and none is refused; a row that
+// requires exact capture on such a system, which no integrator issues, is
+// refused at construction with its text.
 TEST(ApplicationDriverLevelSetWorkflows,
      ContactStageParticipantHooksTheCandidateStageOnlyForExactCapture)
 {
@@ -15499,10 +15503,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
       "[svMultiPhysics::Application] Dynamic-contact generalized-alpha "
       "provenance currently requires a temporal-order-one FE system.";
   try {
-    const fs::ContactStageParticipant contact(
-        stationary.context(ts::SchemeKind::GeneralizedAlpha,
-                           "GeneralizedAlphaFirstOrder"),
-        true, {}, stationary_n);
+    auto order_one_row = stationary.context(ts::SchemeKind::GeneralizedAlpha,
+                                            "GeneralizedAlphaFirstOrder");
+    order_one_row.transient_scheme.stage_capabilities =
+        ts::test::issuedRow(ts::SchemeKind::GeneralizedAlpha, 1).capabilities;
+    const fs::ContactStageParticipant contact(order_one_row, true, {},
+                                              stationary_n);
     ADD_FAILURE() << "exact capture on a stationary system was accepted";
   } catch (const std::runtime_error& error) {
     EXPECT_EQ(error.what(), refused);
@@ -15510,12 +15516,12 @@ TEST(ApplicationDriverLevelSetWorkflows,
   for (const auto scheme : ts::test::kSchemeKinds) {
     const auto name = ts::test::issuedRow(scheme).record_name;
     SCOPED_TRACE(std::string(name));
-    const bool exact = scheme == ts::SchemeKind::GeneralizedAlpha;
-    if (!exact) {
-      const fs::ContactStageParticipant contact(
-          stationary.context(scheme, name), true, {}, stationary_n);
-      EXPECT_EQ(contact.hooks(), ts::StepHook::None);
-    }
+    EXPECT_EQ(stationary.context(scheme, name).transient_scheme
+                  .stage_capabilities,
+              svmp::FE::systems::OperatorStageCapabilities{});
+    const fs::ContactStageParticipant contact(
+        stationary.context(scheme, name), true, {}, stationary_n);
+    EXPECT_EQ(contact.hooks(), ts::StepHook::None);
     const fs::ContactStageParticipant without_contact(
         stationary.context(scheme, name), false, {}, stationary_n);
     EXPECT_EQ(without_contact.hooks(), ts::StepHook::None);

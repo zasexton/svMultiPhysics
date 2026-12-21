@@ -217,13 +217,14 @@ struct IssuedRow {
     std::string_view record_name{};
 };
 
-/// The row of the integrator of @p scheme: operatorStageCapabilities and
-/// operatorStageRecordName of schemeOptions(scheme).  The record name views
-/// static storage.
-[[nodiscard]] inline IssuedRow issuedRow(SchemeKind scheme)
+/// The row of the integrator of @p scheme for a system of temporal order
+/// @p temporal_order (one unless a test says otherwise):
+/// operatorStageCapabilities and operatorStageRecordName of
+/// schemeOptions(scheme).  The record name views static storage.
+[[nodiscard]] inline IssuedRow issuedRow(SchemeKind scheme, int temporal_order = 1)
 {
     const auto options = schemeOptions(scheme);
-    return {operatorStageCapabilities(options), operatorStageRecordName(options)};
+    return {operatorStageCapabilities(options, temporal_order), operatorStageRecordName(options)};
 }
 
 // The bit words of every real of a level, in member order, then its

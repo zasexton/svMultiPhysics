@@ -83,7 +83,8 @@ struct StepContext {
         /// The host's name of the integrator (a configuration word).
         std::string_view canonical_name{};
         /// What the run's integrator certifies about every attempt
-        /// (operatorStageCapabilities of the run's options).
+        /// (operatorStageCapabilities of the run's options and the system's
+        /// temporal order).
         systems::OperatorStageCapabilities stage_capabilities{};
         /// The record name of the levels it issues
         /// (operatorStageRecordName of the run's options).

@@ -264,10 +264,12 @@ ts::TimeHistory historyAt(double time, int step_index, double dt, double end_tim
 
 } // namespace
 
-// The capability table for every scheme, with its record name.  The rows are
-// for a temporal-order-one system: DG0 is observed only (its endpoint stage and
+// The capability table for every scheme, with its record name.  For a
+// temporal-order-one system: DG0 is observed only (its endpoint stage and
 // endpoint work are not qualified), BDF2 and VSVO-BDF certify an endpoint stage
-// without an observation, and generalized-alpha requires exact capture.
+// without an observation, and generalized-alpha requires exact capture.  For a
+// system of any other temporal order (a stationary one, one of second order)
+// no scheme certifies anything, and the record name is the same.
 TEST(TimeLevel, CapabilityTableCoversEveryScheme)
 {
     struct Row {
@@ -298,7 +300,7 @@ TEST(TimeLevel, CapabilityTableCoversEveryScheme)
     for (const auto& row : rows) {
         SCOPED_TRACE(row.record_name);
         const auto options = schemeOptions(row.scheme);
-        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto capabilities = ts::operatorStageCapabilities(options, 1);
         EXPECT_EQ(capabilities, row.capabilities);
         EXPECT_EQ(ts::operatorStageRecordName(options), row.record_name);
         // An endpoint stage carries no parameters, so it never needs exact capture.
@@ -306,6 +308,13 @@ TEST(TimeLevel, CapabilityTableCoversEveryScheme)
         // Endpoint work needs an observed endpoint stage.
         EXPECT_TRUE(!capabilities.endpoint_work_eligible ||
                     (capabilities.observation_available && capabilities.endpoint_stage));
+        for (const int temporal_order : {0, 2, 3, -1}) {
+            SCOPED_TRACE("temporal order " + std::to_string(temporal_order));
+            EXPECT_EQ(ts::operatorStageCapabilities(options, temporal_order), none);
+            EXPECT_EQ(ts_test::issuedRow(row.scheme, temporal_order).capabilities, none);
+            EXPECT_EQ(ts_test::issuedRow(row.scheme, temporal_order).record_name, row.record_name);
+        }
+        EXPECT_EQ(ts_test::issuedRow(row.scheme).capabilities, row.capabilities);
     }
 }
 
@@ -386,7 +395,7 @@ TEST(TimeLevel, EndpointWrappersAreTheBodyOnTheirOperands)
 {
     for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::BDF2, ts::SchemeKind::VSVO_BDF}) {
         const auto options = schemeOptions(scheme);
-        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto capabilities = ts::operatorStageCapabilities(options, 1);
         const auto name = ts::operatorStageRecordName(options);
         struct Interval {
             const char* label;
@@ -448,7 +457,7 @@ TEST(TimeLevel, EndpointWrappersAreTheBodyOnTheirOperands)
 TEST(TimeLevel, ParameterBodyIssuesTheListInRecordOrder)
 {
     const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
-    const auto capabilities = ts::operatorStageCapabilities(options);
+    const auto capabilities = ts::operatorStageCapabilities(options, 1);
     const auto name = ts::operatorStageRecordName(options);
     const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, fromBits(kRemainder));
     const auto level = ts::generalizedAlphaTimeLevel(capabilities, name, params, 1, 3u, 1u, fromBits(kT12),
@@ -550,7 +559,7 @@ TEST(TimeLevel, NextAttemptLevelFollowsTheTimeLoopClock)
         const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, row.rho_inf);
         const auto history = committed(row.start, row.step_index, row.carries_rate);
         const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(row.dt), fromBits(row.end), 0u);
-        EXPECT_EQ(level.capabilities, ts::operatorStageCapabilities(options));
+        EXPECT_EQ(level.capabilities, ts::operatorStageCapabilities(options, 1));
         EXPECT_EQ(level.scheme_name, ts::operatorStageRecordName(options));
         EXPECT_EQ(level.scheme_name, "GeneralizedAlphaFirstOrder");
         EXPECT_TRUE(level.capabilities.exact_capture_required);
@@ -574,22 +583,29 @@ TEST(TimeLevel, NextAttemptLevelFollowsTheTimeLoopClock)
         const auto options = schemeOptions(scheme);
         const auto history = committed(kT02, 4, true);
         const auto level = ts::nextAttemptTimeLevel(options, 1, history, fromBits(kT07), fromBits(kT09), 0u);
-        EXPECT_EQ(level, ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
+        EXPECT_EQ(level, ts::endpointTimeLevel(ts::operatorStageCapabilities(options, 1),
                                                ts::operatorStageRecordName(options), 1, 5u, 0u, fromBits(kT02),
                                                fromBits(kT09), fromBits(kT07)));
         EXPECT_EQ(level.scheme_name, scheme == ts::SchemeKind::DG0 ? "DG0" : "BackwardEuler");
     }
 
-    // Refused: schemes without an observed level, and exact capture at another order.
+    // Refused: schemes without an observed level, and every scheme for a system of another temporal order (its
+    // row observes nothing there).
     const auto history = committed(kOne, 0, false);
     for (const auto scheme : {ts::SchemeKind::BDF2, ts::SchemeKind::VSVO_BDF, ts::SchemeKind::ThetaMethod,
                               ts::SchemeKind::Newmark, ts::SchemeKind::CG}) {
         EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(scheme), 1, history, 0.1, 1.1, 0u),
                      svmp::FE::InvalidArgumentException);
     }
-    EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5), 2, history,
-                                                0.1, 1.1, 0u),
-                 svmp::FE::InvalidArgumentException);
+    for (const int temporal_order : {0, 2}) {
+        SCOPED_TRACE("temporal order " + std::to_string(temporal_order));
+        for (const auto scheme :
+             {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0, ts::SchemeKind::GeneralizedAlpha}) {
+            EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(scheme, 0.5), temporal_order, history, 0.1, 1.1,
+                                                        0u),
+                         svmp::FE::InvalidArgumentException);
+        }
+    }
     // The carried-rate rule keeps the step checks of the parameter function.
     EXPECT_THROW((void)ts::nextAttemptTimeLevel(schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5), 1, history,
                                                 0.0, 1.0, 0u),
@@ -605,7 +621,7 @@ TEST(TimeLevel, NextAttemptLevelCarriesTheAttemptWordItIsGiven)
     int observed = 0;
     for (const auto scheme : ts_test::kSchemeKinds) {
         const auto options = schemeOptions(scheme, 0.5);
-        if (!ts::operatorStageCapabilities(options).observation_available) {
+        if (!ts::operatorStageCapabilities(options, 1).observation_available) {
             continue;
         }
         ++observed;
@@ -633,7 +649,7 @@ TEST(TimeLevel, IssuedRowsHaveTheirShape)
     const auto history = historyAt(1.0, 0, 0.1, 1.1);
     for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::DG0}) {
         const auto options = schemeOptions(scheme);
-        const auto level = ts::endpointTimeLevel(ts::operatorStageCapabilities(options),
+        const auto level = ts::endpointTimeLevel(ts::operatorStageCapabilities(options, 1),
                                                  ts::operatorStageRecordName(options), 1, history, 0);
         EXPECT_TRUE(level.integrator_parameters.empty());
         EXPECT_EQ(level.stage_fraction, 1.0);
@@ -649,8 +665,8 @@ TEST(TimeLevel, IssuedRowsHaveTheirShape)
         const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, rho_inf);
         const auto params = ts::utils::generalizedAlphaFirstOrderFromRhoInf(rho_inf);
         const auto level = ts::generalizedAlphaTimeLevel(
-            ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), params, 1, 1u, 0u, 1.0, 1.1,
-            0.1, ts::utils::stageCoordinateTime(params.alpha_f, 1.0, 0.1, 1.1),
+            ts::operatorStageCapabilities(options, 1), ts::operatorStageRecordName(options), params, 1, 1u, 0u, 1.0,
+            1.1, 0.1, ts::utils::stageCoordinateTime(params.alpha_f, 1.0, 0.1, 1.1),
             ts::utils::stageCoordinateTime(params.alpha_m, 1.0, 0.1, 1.1));
         EXPECT_FALSE(level.integrator_parameters.empty());
         EXPECT_TRUE(level.capabilities.exact_capture_required);
@@ -817,7 +833,7 @@ TEST(TimeLevel, CarriedRateRuleSelectsTheStep)
 TEST(TimeLevel, ParameterAgreementReportsEachPart)
 {
     const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
-    const auto capabilities = ts::operatorStageCapabilities(options);
+    const auto capabilities = ts::operatorStageCapabilities(options, 1);
     const auto name = ts::operatorStageRecordName(options);
     const double dt = fromBits(kRemainder);
     const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, dt);
@@ -854,8 +870,9 @@ TEST(TimeLevel, ParameterAgreementReportsEachPart)
     auto longer = level;
     longer.integrator_parameters.emplace_back("dt", dt);
     EXPECT_EQ(parts(ts::timeLevelParametersAgree(longer, dt)), (std::array<bool, 3>{false, false, false}));
-    const auto endpoint = ts::endpointTimeLevel(ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler)),
-                                                "BackwardEuler", 1, 1u, 0u, 1.0, 1.1, 0.1);
+    const auto endpoint =
+        ts::endpointTimeLevel(ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler), 1),
+                              "BackwardEuler", 1, 1u, 0u, 1.0, 1.1, 0.1);
     EXPECT_EQ(parts(ts::timeLevelParametersAgree(endpoint, 123.0)), (std::array<bool, 3>{true, true, true}));
     // Agreement within 512 epsilons of scale, not beyond.
     const double eps = std::numeric_limits<double>::epsilon();
@@ -906,7 +923,7 @@ TEST(TimeLevel, MembershipChecksTheAttemptInterval)
     const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
     const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, fromBits(kRemainder));
     const auto level = ts::generalizedAlphaTimeLevel(
-        ts::operatorStageCapabilities(options), ts::operatorStageRecordName(options), params, 1, 3u, 1u,
+        ts::operatorStageCapabilities(options, 1), ts::operatorStageRecordName(options), params, 1, 3u, 1u,
         fromBits(kT12), fromBits(kT125), fromBits(kRemainder), 1.23, 1.24);
     EXPECT_TRUE(ts::timeLevelBelongsToAttempt(level, history, 1));
     EXPECT_FALSE(ts::timeLevelBelongsToAttempt(level, history, 0));
@@ -988,14 +1005,14 @@ TEST(TimeLevel, ResolutionMapsEveryCase)
     using Status = ts::AttemptTimeLevelStatus;
     const auto history = historyAt(fromBits(kT12), 2, fromBits(kRemainder), fromBits(kT125));
     const auto ga = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
-    const auto ga_capabilities = ts::operatorStageCapabilities(ga);
+    const auto ga_capabilities = ts::operatorStageCapabilities(ga, 1);
     const auto params = ts::utils::generalizedAlphaFirstOrderForStep(0.5, 0.1, fromBits(kRemainder));
     const auto captured = ts::generalizedAlphaTimeLevel(ga_capabilities, ts::operatorStageRecordName(ga), params, 1,
                                                         3u, 1u, fromBits(kT12), fromBits(kT125), fromBits(kRemainder),
                                                         1.23, 1.24);
     for (const auto scheme : {ts::SchemeKind::BackwardEuler, ts::SchemeKind::BDF2, ts::SchemeKind::VSVO_BDF}) {
         const auto options = schemeOptions(scheme);
-        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto capabilities = ts::operatorStageCapabilities(options, 1);
         const auto name = ts::operatorStageRecordName(options);
         const auto resolved = ts::resolveAttemptTimeLevel(capabilities, name, 1, history, 1, nullptr);
         EXPECT_EQ(resolved.status, Status::Resolved);
@@ -1018,7 +1035,7 @@ TEST(TimeLevel, ResolutionMapsEveryCase)
     for (const auto scheme : {ts::SchemeKind::DG0, ts::SchemeKind::ThetaMethod, ts::SchemeKind::TRBDF2,
                               ts::SchemeKind::Newmark, ts::SchemeKind::CG}) {
         const auto options = schemeOptions(scheme);
-        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto capabilities = ts::operatorStageCapabilities(options, 1);
         EXPECT_EQ(ts::resolveAttemptTimeLevel(capabilities, ts::operatorStageRecordName(options), 1, history, 1,
                                               nullptr)
                       .status,
@@ -1037,7 +1054,7 @@ TEST(TimeLevel, ResolutionMapsEveryCase)
 TEST(TimeLevel, RecordedCheckReportsEachPart)
 {
     const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, 0.5);
-    const auto capabilities = ts::operatorStageCapabilities(options);
+    const auto capabilities = ts::operatorStageCapabilities(options, 1);
     const auto name = ts::operatorStageRecordName(options);
     const double start = fromBits(kT12);
     const double end = fromBits(kT125);
@@ -1046,8 +1063,9 @@ TEST(TimeLevel, RecordedCheckReportsEachPart)
     const auto level = ts::generalizedAlphaTimeLevel(capabilities, name, params, 1, 3u, 0u, start, end, dt,
                                                      ts::utils::stageCoordinateTime(params.alpha_f, start, dt, end),
                                                      ts::utils::stageCoordinateTime(params.alpha_m, start, dt, end));
-    const auto endpoint = ts::endpointTimeLevel(ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler)),
-                                                "BackwardEuler", 1, 3u, 0u, start, end, dt);
+    const auto endpoint =
+        ts::endpointTimeLevel(ts::operatorStageCapabilities(schemeOptions(ts::SchemeKind::BackwardEuler), 1),
+                              "BackwardEuler", 1, 3u, 0u, start, end, dt);
     using Parts = std::array<bool, 6>;  // complete, shape, stage_time, family, stage fraction, step
     const auto parts = [](const ts::RecordedTimeLevelCheck& c) {
         return Parts{c.complete, c.shape, c.stage_time, c.parameters.family, c.parameters.stage_fraction,

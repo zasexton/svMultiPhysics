@@ -58,7 +58,8 @@ struct MeshNormalStageContext {
     /// The FE system whose measurements the participant stages.
     systems::FESystem* system{nullptr};
     /// What the run's integrator certifies about every attempt
-    /// (operatorStageCapabilities of the time-loop options, StepIntegration.h).
+    /// (operatorStageCapabilities of the time-loop options and the system's
+    /// temporal order, StepIntegration.h).
     systems::OperatorStageCapabilities stage_capabilities{};
     /// The name of the selected scheme, for the coverage error.
     std::string_view scheme_name{};

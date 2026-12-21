@@ -182,7 +182,8 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
         if (!region || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
             !std::isfinite(dt) || dt <= 0 || !std::isfinite(displacement_tolerance) || displacement_tolerance < 0 ||
             !std::isfinite(committed.time()+dt) || !(committed.time()+dt > committed.time()) ||
-            system.temporalOrder() != 1 || !ts::operatorStageCapabilities(requested).observation_available)
+            system.temporalOrder() != 1 ||
+            !ts::operatorStageCapabilities(requested, system.temporalOrder()).observation_available)
             throw std::invalid_argument("invalid first-order planar material fluid step");
         level = ts::nextAttemptTimeLevel(requested, system.temporalOrder(), committed, dt, end_time, 0u);
         path = ts::operatorStagePath(level);

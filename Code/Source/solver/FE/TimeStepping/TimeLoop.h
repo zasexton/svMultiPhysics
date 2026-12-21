@@ -257,9 +257,11 @@ struct TimeLoopCallbacks {
     /**
      * @brief Observe a converged operator stage before endpoint finalization.
      *
-     * This hook is currently supported for temporal-order-one systems under
-     * Backward Euler, the explicit `SchemeKind::DG0` route, and first-order
-     * generalized-alpha. It runs before @ref on_before_step_accept. The
+     * This hook is supported when the run's integrator observes the attempts
+     * of the system (`observation_available` of operatorStageCapabilities for
+     * the options and the system's temporal order): today Backward Euler, the
+     * explicit `SchemeKind::DG0` route and first-order generalized-alpha, on
+     * temporal-order-one systems. It runs before @ref on_before_step_accept. The
      * observer must only stage rollback-capable data: clear it from @ref
      * on_step_candidate_discarded, validate it without publishing from @ref
      * on_step_commit_ready, and publish accepted semantic history only from

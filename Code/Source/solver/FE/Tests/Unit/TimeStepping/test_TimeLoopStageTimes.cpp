@@ -727,7 +727,7 @@ TEST(TimeLoopStageTimes, IssuesTheEndpointLevelBodyForBackwardEulerAndDG0)
         const bool backward_euler = scheme == ts::SchemeKind::BackwardEuler;
         SCOPED_TRACE(backward_euler ? "backward Euler" : "DG0");
         const auto options = schemeOptions(scheme, 0.5);
-        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto capabilities = ts::operatorStageCapabilities(options, 1);
         const auto record_name = ts::operatorStageRecordName(options);
         // The table rows of the two schemes that share this site (OD-F1-1 (b)): DG0 is observed only.
         EXPECT_EQ(record_name, backward_euler ? "BackwardEuler" : "DG0");
@@ -784,7 +784,7 @@ TEST(TimeLoopStageTimes, IssuesTheParameterLevelBodyForGeneralizedAlpha)
     for (const double rho_inf : {0.5, 0.0}) {
         SCOPED_TRACE("rho_inf = " + std::to_string(rho_inf));
         const auto options = schemeOptions(ts::SchemeKind::GeneralizedAlpha, rho_inf);
-        const auto capabilities = ts::operatorStageCapabilities(options);
+        const auto capabilities = ts::operatorStageCapabilities(options, 1);
         const auto record_name = ts::operatorStageRecordName(options);
         EXPECT_EQ(record_name, "GeneralizedAlphaFirstOrder");
         EXPECT_TRUE(capabilities.observation_available);
