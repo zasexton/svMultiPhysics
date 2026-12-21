@@ -230,6 +230,15 @@ void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& 
     blendStates(start, end, level.stage_fraction, out);
 }
 
+StagePath operatorStagePath(const systems::OperatorStageMeasurementMetadata& level) noexcept
+{
+    StagePath path;
+    path.kind = level.capabilities.exact_capture_required ? StagePathKind::LinearFromStart : StagePathKind::StageValue;
+    path.elapsed = level.dt * level.stage_fraction;
+    path.stage_weight = path.kind == StagePathKind::LinearFromStart ? path.elapsed / 2 : path.elapsed;
+    return path;
+}
+
 bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level, const TimeHistory& history,
                                int attempt) noexcept
 {

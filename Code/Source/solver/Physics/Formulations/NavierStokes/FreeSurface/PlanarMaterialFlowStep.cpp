@@ -174,11 +174,10 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
     const Real start_time = committed.time();
     const Real dt = requested.dt;
     const Real end_time = run ? requested.t_end : start_time + dt;
-    // The integrator's level of this attempt: where its stage lies, whether the stage is interior (exact capture
-    // with a carried rate) and the rate update of the endpoint transfer.
+    // The integrator's level of this attempt (where its stage lies and the rate update of the endpoint transfer)
+    // and the path on which it carries the transport field to the stage.
     FE::systems::OperatorStageMeasurementMetadata level;
-    Real stage_elapsed = dt;
-    bool interior = false;
+    ts::StagePath path{};
     FE::systems::runCollectivePreparation(comm, "prepare material fluid time step", [&] {
         if (!region || !create_solvers || !refresh_geometry || max_geometry_iterations <= 0 ||
             !std::isfinite(dt) || dt <= 0 || !std::isfinite(displacement_tolerance) || displacement_tolerance < 0 ||
@@ -186,12 +185,11 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
             system.temporalOrder() != 1 || !ts::operatorStageCapabilities(requested).observation_available)
             throw std::invalid_argument("invalid first-order planar material fluid step");
         level = ts::nextAttemptTimeLevel(requested, system.temporalOrder(), committed, dt, end_time, 0u);
-        stage_elapsed = dt * level.stage_fraction;
-        interior = level.capabilities.exact_capture_required;
+        path = ts::operatorStagePath(level);
     });
     const std::array<std::uint64_t, 6> policy{static_cast<std::uint64_t>(requested.scheme),
         static_cast<std::uint64_t>(max_geometry_iterations), std::bit_cast<std::uint64_t>(dt),
-        std::bit_cast<std::uint64_t>(stage_elapsed), std::bit_cast<std::uint64_t>(displacement_tolerance),
+        std::bit_cast<std::uint64_t>(path.elapsed), std::bit_cast<std::uint64_t>(displacement_tolerance),
         std::bit_cast<std::uint64_t>(region->transfer_weight)};
     if (!FE::systems::collectiveCanonicalWordsAgree(policy, comm, "material fluid step policy"))
         throw std::invalid_argument("ranks selected different material fluid step policies");
@@ -306,19 +304,19 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 }
                 trial.reserve(images.size());
                 for (std::size_t i = 0; i < images.size(); ++i) {
-                    if (interior) {
-                        trial.push_back(images[i].withLinearVelocityInTime(stage_elapsed, initial_velocity[i],
+                    if (path.kind == ts::StagePathKind::LinearFromStart) {
+                        trial.push_back(images[i].withLinearVelocityInTime(path.elapsed, initial_velocity[i],
                                                                            trial_velocity[i]));
                     } else {
                         auto displacement = trial_velocity[i];
                         for (auto& vertex : displacement)
                             for (Real& component : vertex)
-                                component *= stage_elapsed;
+                                component *= path.elapsed;
                         trial.push_back(images[i].withVertexDisplacements(displacement));
                     }
                 }
             });
-            auto arriving = stage_images(*source, trial, 0, stage_elapsed);
+            auto arriving = stage_images(*source, trial, 0, path.elapsed);
             auto install = [&](const PlanarMaterialCut& cut, Real elapsed, const ts::TimeHistory& previous) {
                 FE::systems::runCollectivePreparation(comm, "refresh material geometry", [&] { refresh_geometry(previous); });
                 auto stage = FE::systems::preparePlanarMaterialStage(system, cut, elapsed, elapsed);
@@ -326,7 +324,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 system.rebindCutFieldLayout();
                 return stage;
             };
-            auto stage = install(*arriving, stage_elapsed, committed);
+            auto stage = install(*arriving, path.elapsed, committed);
             verify_contact_support(*arriving, *stage.layout);
             auto solvers = make_solvers();
             auto candidate = restorePlanarMaterialHistory(saved, source_layout, *stage.layout, *arriving,
@@ -380,7 +378,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 std::vector<Real> values;
                 if (refined_trial) {
                     refined_update = FE::systems::correctPlanarMaterialP1Trajectories(
-                        trial, *arriving, *stage.layout, mesh, field, stage_elapsed, comm,
+                        trial, *arriving, *stage.layout, mesh, field, path.elapsed, comm,
                         FE::systems::PlanarMaterialFoldDetail::SourceIds);
                 } else {
                     values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout,
@@ -388,7 +386,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 }
                 Real local_defect = 0, velocity_change = refined_update.maximum_velocity_change;
                 FE::systems::runCollectivePreparation(comm, "measure material kinematic defect", [&] {
-                    local_defect = dt * arriving->maximumP1TrajectoryVelocityMismatch(stage_elapsed, [&](const auto& region) {
+                    local_defect = dt * arriving->maximumP1TrajectoryVelocityMismatch(path.elapsed, [&](const auto& region) {
                         return coefficients(field, region);
                     });
                     if (refined_trial) return;
@@ -403,7 +401,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 });
                 defect = FE::systems::collectiveMaxDouble(local_defect, comm);
                 velocity_change = FE::systems::collectiveMaxDouble(velocity_change, comm);
-                vertex_correction = (interior ? stage_elapsed / 2 : stage_elapsed) * velocity_change;
+                vertex_correction = path.stage_weight * velocity_change;
                 // Before adding a new mode, measure the ordinary corner
                 // residual in the same units as the full supremum defect.
                 fit_facets = defect > displacement_tolerance && dt * velocity_change <= displacement_tolerance &&
@@ -411,7 +409,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 if (fit_facets || (refined_update.status == CorrectionStatus::Folded &&
                                    std::max(defect, vertex_correction) > displacement_tolerance))
                     refinement_field = std::move(field);
-                else if (run && run->balances && stage_elapsed != dt)
+                else if (run && run->balances && path.elapsed != dt)
                     measured_stage_velocity = std::move(field);
                 if (observers.on_candidate_stage) {
                     auto stage_observation = observed;
@@ -420,7 +418,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 }
             };
             const auto prepare_endpoint = [&](ts::TimeHistory& pending) {
-                if (stage_elapsed == dt) return;
+                if (path.elapsed == dt) return;
                 const auto endpoint_fields = FE::systems::capturePlanarMaterialSlots(system,
                     planarMaterialHistorySlots(pending), *region, *stage.layout, *arriving,
                     FE::systems::PlanarMaterialSourceSlot::CandidateEndpoint);
@@ -430,12 +428,12 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     std::vector<PlanarMaterialTriangle> continuation;
                     std::vector<FE::interfaces::PlanarMaterialSourceId> origins;
                     FE::systems::runCollectivePreparation(comm, "continue converged material to the endpoint", [&] {
-                        continuation = arriving->continueTrajectory(mesh, stage_elapsed, dt, &origins);
+                        continuation = arriving->continueTrajectory(mesh, path.elapsed, dt, &origins);
                     });
                     endpoint_install_started = true;
-                    auto cut = stage_images(*arriving, continuation, stage_elapsed, dt, origins);
+                    auto cut = stage_images(*arriving, continuation, path.elapsed, dt, origins);
                     if (run && run->balances) endpoint_motion = std::move(continuation);
-                    auto endpoint = install(*cut, dt - stage_elapsed, pending);
+                    auto endpoint = install(*cut, dt - path.elapsed, pending);
                     verify_contact_support(*cut, *endpoint.layout);
                     system.updateConstraints(end_time, dt);
                     auto backend = make_solvers();
@@ -445,7 +443,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                         ts::distributeTransferredEndpoint(system, history, options.newton.residual_op, level);
                     result.layout = std::move(endpoint.layout);
                     result.material = std::move(cut);
-                    result.map_elapsed = dt - stage_elapsed;
+                    result.map_elapsed = dt - path.elapsed;
                     result.solvers = std::move(backend);
                     history.setAttemptInterval(dt, end_time);
                     transferred.emplace(std::move(history));
@@ -501,15 +499,15 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     const auto& first = transferred ? measured_stage_velocity : endpoint;
                     const auto from_source = [&](auto row, auto d) { return saved.value(transport, row, d); };
                     const auto from_first = [&](auto row, auto d) { return first.at(2 * row + d); };
-                    const auto first_end = stage_elapsed == dt ? end_time : start_time + stage_elapsed;
+                    const auto first_end = path.elapsed == dt ? end_time : start_time + path.elapsed;
                     balances.push_back(FE::systems::measurePlanarMaterialFieldBalance(*source, source_layout,
-                        *arriving, *stage.layout, trial, mesh, mesh, start_time, first_end, stage_elapsed,
+                        *arriving, *stage.layout, trial, mesh, mesh, start_time, first_end, path.elapsed,
                         {2, region->transfer_weight, from_source, from_first}, region->texts.balance, comm));
                     if (transferred) {
                         const auto at_end = [&](auto row, auto d) { return endpoint.at(2 * row + d); };
                         balances.push_back(FE::systems::measurePlanarMaterialFieldBalance(*arriving, *stage.layout,
                             *result.material, *result.layout, endpoint_motion, mesh, mesh, first_end, end_time,
-                            dt - stage_elapsed, {2, region->transfer_weight, from_first, at_end}, region->texts.balance, comm));
+                            dt - path.elapsed, {2, region->transfer_weight, from_first, at_end}, region->texts.balance, comm));
                     }
                 }
                 if (transferred) pending = std::move(*transferred);
@@ -544,7 +542,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 if (fit_facets) {
                     std::vector<std::uint64_t> local;
                     FE::systems::runCollectivePreparation(comm, "locate unresolved receiving facets", [&] {
-                        local = arriving->trajectoryCorrectionKnots(stage_elapsed, displacement_tolerance / dt,
+                        local = arriving->trajectoryCorrectionKnots(path.elapsed, displacement_tolerance / dt,
                             [&](const auto& region) { return coefficients(refinement_field, region); });
                     });
                     demand = FE::systems::collectiveGatherWords(local, comm, "exchange material refinement knots");
@@ -552,7 +550,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 auto* vertex_update = refined_trial && iteration < max_geometry_iterations ? &refined_update : nullptr;
                 using RefitStatus = FE::systems::PlanarMaterialTrajectoryRefit::Status;
                 auto fit = FE::systems::refitPlanarMaterialTrajectories(trial, *arriving, *stage.layout, mesh,
-                    refinement_field, stage_elapsed, std::move(demand), vertex_update, comm);
+                    refinement_field, path.elapsed, std::move(demand), vertex_update, comm);
                 if (fit.status == RefitStatus::Rejected)
                     throw RejectedMaterialStep("material velocity correction lacks a complete admissible map");
                 if (fit.status == RefitStatus::Updated)
@@ -567,7 +565,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 result.solvers = std::move(solvers);
                 result.material = std::move(arriving);
                 result.layout = std::move(stage.layout);
-                result.map_elapsed = stage_elapsed;
+                result.map_elapsed = path.elapsed;
             }
             result.history = std::move(candidate);
             result.geometry_iterations = iteration;

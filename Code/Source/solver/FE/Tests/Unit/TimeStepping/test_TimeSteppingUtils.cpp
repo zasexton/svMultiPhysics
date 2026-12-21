@@ -706,6 +706,76 @@ TEST(TimeLevel, StateAtTheStageIsTheBlendExpression)
     EXPECT_THROW(ts::operatorStageStateAtStage(nan_level, start, end, out), svmp::FE::InvalidArgumentException);
 }
 
+// The stage path is decided from the row the integrator wrote on the level: a row that requires exact capture
+// carries a transported quantity linearly from its start value to its stage value, also when the stage is the end;
+// every other row holds the stage value.  The elapsed time is the one product dt * stage_fraction, and the stage
+// weight is half of it on a linear path and all of it for a held value, bit for bit.
+TEST(TimeLevel, StagePathFollowsTheIssuedRow)
+{
+    using ts::StagePathKind;
+    const auto expect_path = [](const Level& level, StagePathKind kind) {
+        const auto path = ts::operatorStagePath(level);
+        EXPECT_EQ(path.kind, kind);
+        const Real elapsed = level.dt * level.stage_fraction;
+        EXPECT_EQ(bits(path.elapsed), bits(elapsed));
+        EXPECT_EQ(bits(path.stage_weight), bits(kind == StagePathKind::LinearFromStart ? elapsed / 2 : elapsed));
+        return path;
+    };
+    const std::vector<ts_test::IssuedAttempt> attempts{
+        {.step = 1u, .attempt = 0u, .start = fromBits(kOne), .end = fromBits(kT11), .dt = fromBits(kTenth)},
+        {.step = 3u, .attempt = 2u, .start = fromBits(kT12), .end = fromBits(kT125), .dt = fromBits(kRemainder)},
+        {.step = 1u, .attempt = 1u, .start = fromBits(kT02), .end = fromBits(kT09), .dt = fromBits(kT07)},
+    };
+    // Every row, through the level body its integrator issues.
+    int linear_rows = 0;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        const auto row = ts_test::issuedRow(scheme);
+        SCOPED_TRACE(std::string(row.record_name));
+        const auto kind =
+            row.capabilities.exact_capture_required ? StagePathKind::LinearFromStart : StagePathKind::StageValue;
+        linear_rows += kind == StagePathKind::LinearFromStart ? 1 : 0;
+        for (const auto& attempt : attempts) {
+            if (row.capabilities.exact_capture_required) {
+                for (const double rho_inf : {0.5, 0.0}) {
+                    expect_path(ts_test::issuedParameterLevel(rho_inf, attempt), kind);
+                }
+            } else {
+                const auto path = expect_path(ts_test::issuedEndpointLevel(scheme, attempt), kind);
+                EXPECT_EQ(bits(path.elapsed), bits(attempt.dt));  // an endpoint body's stage is its end
+            }
+        }
+    }
+    EXPECT_GT(linear_rows, 0);
+
+    // The bits on intervals of the F0.3 clock: with the stage fraction 2/3 of rho_inf = 0.5, and at alpha_f = 1,
+    // where the stage is the end and the path is still linear; an endpoint level holds its value.
+    const Level level = ts_test::issuedParameterLevel(0.5, attempts[0]);
+    ASSERT_EQ(bits(level.stage_fraction), 0x3fe5555555555555u);
+    auto path = expect_path(level, StagePathKind::LinearFromStart);
+    EXPECT_EQ(bits(path.elapsed), 0x3fb1111111111111u);
+    EXPECT_EQ(bits(path.stage_weight), 0x3fa1111111111111u);
+    path = expect_path(ts_test::issuedParameterLevel(0.5, attempts[1]), StagePathKind::LinearFromStart);
+    EXPECT_EQ(bits(path.elapsed), 0x3fa1111111111100u);
+    EXPECT_EQ(bits(path.stage_weight), 0x3f91111111111100u);
+    path = expect_path(ts_test::issuedParameterLevel(0.0, attempts[2]), StagePathKind::LinearFromStart);
+    EXPECT_EQ(bits(path.elapsed), kT07);
+    EXPECT_EQ(bits(path.stage_weight), 0x3fd6666666666666u);
+    path = expect_path(ts_test::issuedEndpointLevel(ts::SchemeKind::BackwardEuler, attempts[0]),
+                       StagePathKind::StageValue);
+    EXPECT_EQ(bits(path.elapsed), kTenth);
+    EXPECT_EQ(bits(path.stage_weight), kTenth);
+
+    // The row decides, not the body: an endpoint body under a row that requires exact capture is linear, and a
+    // parameter body under a row that does not is held.
+    const Capabilities capture{.observation_available = true, .exact_capture_required = true};
+    path = expect_path(ts::endpointTimeLevel(capture, "X", 1, 1u, 0u, 1.0, 1.1, 0.1), StagePathKind::LinearFromStart);
+    EXPECT_EQ(bits(path.stage_weight), bits(0.1 / 2));
+    const auto params = ts::utils::generalizedAlphaFirstOrderFromRhoInf(0.5);
+    expect_path(ts::generalizedAlphaTimeLevel({.observation_available = true}, "X", params, 1, 1u, 0u, 1.0, 1.1, 0.1,
+                                              1.0, 1.0),
+                StagePathKind::StageValue);
+}
+
 // The carried-rate rule is the parameter function of the selected step: the
 // previous step when the rate continues, the step itself when it starts anew.
 TEST(TimeLevel, CarriedRateRuleSelectsTheStep)

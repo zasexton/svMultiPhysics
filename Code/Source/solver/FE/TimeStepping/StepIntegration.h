@@ -162,6 +162,33 @@ nextAttemptTimeLevel(const TimeLoopOptions& options, int temporal_order, const T
 void operatorStageStateAtStage(const systems::OperatorStageMeasurementMetadata& level, std::span<const Real> start,
                                std::span<const Real> end, std::span<Real> out);
 
+/// How the integrator that issued a level carries a quantity it transports from the attempt start to the stage.
+enum class StagePathKind : std::uint8_t {
+    StageValue,       ///< the stage value, held over [start, stage]
+    LinearFromStart,  ///< linear in time from the start value to the stage value
+};
+
+/// The path of a transported quantity from the attempt start to the stage of a level (operatorStagePath).
+struct StagePath {
+    StagePathKind kind{StagePathKind::StageValue};
+    Real elapsed{0.0};       ///< the time from the attempt start to the stage: dt * stage_fraction
+    Real stage_weight{0.0};  ///< the weight of the stage value in the quantity's integral over that time
+};
+
+/**
+ * @brief The path on which the integrator that issued @p level carries a transported quantity from the attempt
+ *        start to the stage
+ *
+ * The kind is decided from the row the integrator wrote: a level that requires exact capture has a stage state
+ * that blends the start and end states, so the quantity is linear in time from its start value to its stage value
+ * (LinearFromStart, also when the stage is the end); every other level holds the stage value over the interval
+ * (StageValue).  `elapsed` is the one product level.dt * level.stage_fraction, and `stage_weight` is how far a unit
+ * change of the stage value moves the quantity's integral over [start, stage]: elapsed / 2 on a linear path,
+ * elapsed for a held value.  The two kinds cover every level this file issues; a level that carries a quantity on
+ * another path gets its kind where it is issued.  Pure.
+ */
+[[nodiscard]] StagePath operatorStagePath(const systems::OperatorStageMeasurementMetadata& level) noexcept;
+
 /// Whether @p level belongs to the current attempt of @p history: step stepIndex() + 1, attempt @p attempt, and
 /// start, dt and end equal to time(), dt() and attemptEndTime() within factor 512 (systems::finiteValuesAgree).
 [[nodiscard]] bool timeLevelBelongsToAttempt(const systems::OperatorStageMeasurementMetadata& level,
