@@ -198,6 +198,14 @@ struct StepResume {
 };
 
 struct TimeLoopCallbacks {
+    /**
+     * @brief Open an attempt: the history holds the attempt's interval and the accepted state as its candidate.
+     *
+     * The attempts a step opens are numbered from 0 in the order they open: the attempt's solve ordinal, which is
+     * the attempt word (`prospective_attempt`) of every level the loop issues for it.  @ref on_dt_updated's
+     * `attempt_index` counts the step controller's retries instead; the two are equal while every attempt a step
+     * opens is a controller retry.
+     */
     std::function<void(const TimeHistory&)> on_step_start{};
     /**
      * @brief Optional hook run after step-start history reset and before the physics solve.
@@ -243,6 +251,8 @@ struct TimeLoopCallbacks {
     std::function<void(TimeHistory&)> on_step_accepted{};
 
     std::function<void(const TimeHistory&, StepRejectReason, const NewtonReport&)> on_step_rejected{};
+    /// A step controller's decision of the next step; `attempt_index` is the controller's retries in the step
+    /// (StepAttemptInfo::attempt_index), not the solve ordinal of @ref on_step_start.
     std::function<void(double old_dt, double new_dt, int step_index, int attempt_index)> on_dt_updated{};
     /**
      * @brief Observe a converged operator stage before endpoint finalization.

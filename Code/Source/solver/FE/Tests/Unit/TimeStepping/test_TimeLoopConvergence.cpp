@@ -32,6 +32,7 @@
 #include "Systems/TimeIntegrator.h"
 #include "Systems/TransientSystem.h"
 
+#include "Tests/Support/RecordingStepParticipant.h"
 #include "Tests/Unit/Forms/FormsTestHelpers.h"
 #include "Tests/Unit/TimeStepping/TimeSteppingTestHelpers.h"
 
@@ -2452,6 +2453,96 @@ TEST(TimeLoopCallbacks,
     for (std::size_t i = 1u; i < observed_step_attempts.size(); ++i) {
         EXPECT_EQ(observed_step_attempts[i].second, 0);
     }
+}
+
+// A step's two attempt counters.  The solve ordinal numbers the attempts on_step_start opens in a step, and it is
+// the attempt word of the level the loop issues; the controller's count is StepAttemptInfo::attempt_index and
+// on_dt_updated's attempt_index.  In a run whose every attempt is a controller retry the two agree at every
+// attempt: a controller that rejects the first step's converged candidate twice sees the attempts 0, 1 and 2 of
+// that step, and every later step has one attempt, 0.  Each integrator whose row observes its attempts.
+TEST(TimeLoopCallbacks, LevelAttemptWordIsTheSolveOrdinalAndAgreesWithTheControllerCount)
+{
+#if !defined(FE_HAS_EIGEN) || !FE_HAS_EIGEN
+    GTEST_SKIP() << "TimeStepping tests require the Eigen backend (enable FE_ENABLE_EIGEN)";
+#endif
+    namespace ts = svmp::FE::timestepping;
+    int observing = 0;
+    for (const auto scheme : ts_test::kSchemeKinds) {
+        if (!ts_test::issuedRow(scheme).capabilities.observation_available) {
+            continue;
+        }
+        ++observing;
+        SCOPED_TRACE(std::string(ts_test::issuedRow(scheme).record_name));
+        ts::SimpleStepControllerOptions controller_options;
+        controller_options.decrease_factor = 0.5;
+        controller_options.increase_factor = 1.0;
+        controller_options.max_retries = 3;
+        std::optional<int> open_step;
+        int ordinal = -1;
+        std::vector<std::vector<int>> opened;  // the ordinals each step opened
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> levels;  // (step, attempt) words of each level
+        std::vector<int> dt_update_attempts;
+        int scripted_rejections = 0;
+        auto controller = std::make_shared<svmp::FE::test::RecordingStepController>(
+            std::make_shared<ts::SimpleStepController>(controller_options),
+            [&](const ts::StepAttemptInfo& info,
+                std::optional<ts::StepRejectReason> reason) -> std::optional<ts::StepDecision> {
+                EXPECT_EQ(info.attempt_index, ordinal);
+                if (!reason && info.step_index == 0 && scripted_rejections < 2) {
+                    ++scripted_rejections;
+                    return ts::StepDecision{.accept = false, .retry = true, .next_dt = 0.5 * info.dt};
+                }
+                return std::nullopt;
+            });
+        (void)runReactionProblem(
+            scheme, /*dt=*/0.2, /*t_end=*/0.2, /*lambda=*/1.0, /*history_depth=*/2, controller,
+            /*generalized_alpha_rho_inf=*/0.2, /*dg_degree=*/1, /*cg_degree=*/2,
+            ts::CollocationSolveStrategy::Monolithic, /*collocation_max_outer_iterations=*/4,
+            /*collocation_outer_tolerance=*/0.0, /*exact_initial_history=*/false, /*theta=*/0.5,
+            /*newton_max_iterations=*/8, /*newton_abs_tolerance=*/1.0e-12, /*newton_rel_tolerance=*/0.0,
+            [&](ts::TimeLoopCallbacks& callbacks, ts::TimeHistory&) {
+                callbacks.on_step_start = [&](const ts::TimeHistory& history) {
+                    if (open_step != history.stepIndex()) {
+                        open_step = history.stepIndex();
+                        ordinal = 0;
+                        opened.emplace_back();
+                    } else {
+                        ++ordinal;
+                    }
+                    opened.back().push_back(ordinal);
+                };
+                callbacks.on_candidate_stage = [&](const ts::CandidateStageObservation& observation) {
+                    const auto& level = observation.time_level;
+                    EXPECT_EQ(level.prospective_attempt, static_cast<std::uint64_t>(ordinal));
+                    levels.emplace_back(level.prospective_accepted_step, level.prospective_attempt);
+                };
+                callbacks.on_dt_updated = [&](double, double, int, int attempt_index) {
+                    EXPECT_EQ(attempt_index, ordinal);
+                    dt_update_attempts.push_back(attempt_index);
+                };
+            });
+        EXPECT_EQ(scripted_rejections, 2);
+        ASSERT_GE(opened.size(), 2u);
+        EXPECT_EQ(opened.front(), (std::vector<int>{0, 1, 2}));
+        for (std::size_t s = 1; s < opened.size(); ++s) {
+            EXPECT_EQ(opened[s], (std::vector<int>{0})) << "step " << s;
+        }
+        ASSERT_GE(levels.size(), 3u);
+        EXPECT_EQ(levels[0], (std::pair<std::uint64_t, std::uint64_t>{1u, 0u}));
+        EXPECT_EQ(levels[1], (std::pair<std::uint64_t, std::uint64_t>{1u, 1u}));
+        EXPECT_EQ(levels[2], (std::pair<std::uint64_t, std::uint64_t>{1u, 2u}));
+        ASSERT_GE(dt_update_attempts.size(), 2u);
+        EXPECT_EQ(dt_update_attempts[0], 0);
+        EXPECT_EQ(dt_update_attempts[1], 1);
+        std::vector<int> controller_attempts;
+        for (const auto& call : controller->calls) {
+            controller_attempts.push_back(call.info.attempt_index);
+        }
+        ASSERT_GE(controller_attempts.size(), 3u);
+        EXPECT_EQ(std::vector<int>(controller_attempts.begin(), controller_attempts.begin() + 3),
+                  (std::vector<int>{0, 1, 2}));
+    }
+    EXPECT_GT(observing, 0);
 }
 
 TEST(TimeLoopCallbacks, BeforeStepAcceptRejectsConvergedCandidateAndRetries)

@@ -2836,6 +2836,13 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
         bool accepted = false;
         NewtonReport nr;
 
+        // The step's two attempt counters: `attempt` counts the controller's
+        // retries (StepAttemptInfo and on_dt_updated carry it), and the solve
+        // ordinal counts the attempts that on_step_start opens in the step;
+        // the ordinal is the attempt word of every level the loop issues for
+        // the attempt.  Each attempt of this loop is a controller retry, so
+        // the two are equal.
+        int opened_attempts = 0;
         for (int attempt = 0; attempt <= max_retries; ++attempt) {
             // Candidate-rate updates are transactional until this attempt
             // reaches the irreversible system/history acceptance boundary.
@@ -2865,6 +2872,7 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
             const double solve_time = options_.adjust_last_step && dt == remaining ? t_end : t + dt;
             history.setAttemptInterval(dt, solve_time);
             history.resetCurrentToPrevious();
+            const int solve_ordinal = opened_attempts++;
             if (callbacks.on_step_start) {
                 callbacks.on_step_start(history);
             }
@@ -2919,14 +2927,15 @@ TimeLoopReport TimeLoop::run(systems::TransientSystem& transient,
                 // The issuing site's level body, called only for a listener:
                 // a run without one builds no level.  The level is the
                 // observation's only record of the attempt: its order, its
-                // step and attempt words (the loop's int counters as
-                // std::uint64_t, which the readiness predicates check against
-                // the int range), its times and its integrator parameters.
+                // step word and its attempt word (the solve ordinal), both
+                // int counts as std::uint64_t, which the readiness predicates
+                // check against the int range, its times and its integrator
+                // parameters.
                 const int level_order = transient.system().temporalOrder();
                 auto level = make_level(
                     level_order,
                     static_cast<std::uint64_t>(history.stepIndex() + 1),
-                    static_cast<std::uint64_t>(attempt));
+                    static_cast<std::uint64_t>(solve_ordinal));
 
                 auto stage_view =
                     makeAcceptedTimeStepStateView(history, level.state_time);
