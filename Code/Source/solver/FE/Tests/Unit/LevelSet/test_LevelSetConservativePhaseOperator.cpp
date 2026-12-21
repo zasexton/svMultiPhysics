@@ -184,7 +184,7 @@ struct PhaseSystemFixture {
 }
 
 [[nodiscard]] level_set::LevelSetP1PhaseSplitStageProvenance
-makeBackwardEulerSplitStageProvenance(
+makeEndpointAdvectionSplitStageProvenance(
     const level_set::LevelSetP1PhaseTransportGraph& graph,
     std::span<const FE::Real> previous_q,
     const level_set::LevelSetP1PhaseTransportStageResult& stage,
@@ -194,7 +194,7 @@ makeBackwardEulerSplitStageProvenance(
         level_set::levelSetP1PhaseGraphIdentity(graph);
     return level_set::LevelSetP1PhaseSplitStageProvenance{
         .scheme = level_set::LevelSetP1PhaseSplitScheme::
-            BackwardEulerExplicitIndicatorEndpointVelocity,
+            ExplicitIndicatorEndpointAdvection,
         .transport_mesh_policy =
             level_set::LevelSetP1PhaseTransportMeshPolicy::FixedBackground,
         .temporal_order = 1,
@@ -488,7 +488,7 @@ TEST(LevelSetConservativePhaseOperator, IntegratesTheBoundaryFluxOfAnAffineIndic
         constexpr FE::Real dt = 0.01;
         const auto stage = level_set::advanceLevelSetP1ConservativePhaseStage(graph, q, lower, upper, velocity, dt);
         ASSERT_TRUE(stage.success) << stage.diagnostic;
-        const auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage);
+        const auto provenance = makeEndpointAdvectionSplitStageProvenance(graph, q, stage);
         const auto replay = level_set::validateLevelSetP1PhaseSplitStage(graph, q, stage, provenance);
         EXPECT_TRUE(replay.valid) << replay.diagnostic;
         const FE::Real integral_y = dimension == 2 ? 1. / 6. : 1. / 24.;
@@ -532,7 +532,7 @@ TEST(LevelSetConservativePhaseOperator, IntegratesTheShearFluxOnAMappedQuadWithR
         // q=1/4+x/4, with x=1+y on the right and x=0 on the left.
         EXPECT_NEAR(stage.correction.total_physical_boundary_mass_transfer, -dt * 5./24., 2e-16);
         EXPECT_NEAR(stage.correction.total_discrete_divergence_mass_source, 0., 2e-16);
-        const auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage);
+        const auto provenance = makeEndpointAdvectionSplitStageProvenance(graph, q, stage);
         const auto replay = level_set::validateLevelSetP1PhaseSplitStage(graph, q, stage, provenance);
         EXPECT_TRUE(replay.valid) << replay.diagnostic;
     }
@@ -563,7 +563,7 @@ TEST(LevelSetConservativePhaseOperator,
     // of their two Courant numbers is 2*dt/5.
     EXPECT_NEAR(stage.flux_edges[1].raw_antidiffusive_mass_transfer,
                 dt / 60.0 - dt * (1.0 - 0.4 * dt) / 240.0, 2e-16);
-    const auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage);
+    const auto provenance = makeEndpointAdvectionSplitStageProvenance(graph, q, stage);
     const auto check = level_set::validateLevelSetP1PhaseSplitStage(
         graph, q, stage, provenance);
     EXPECT_TRUE(check.valid) << check.diagnostic;
@@ -607,7 +607,7 @@ TEST(LevelSetConservativePhaseOperator,
 }
 
 TEST(LevelSetConservativePhaseOperator,
-     ValidatesBackwardEulerExplicitIndicatorEndpointVelocityProvenance)
+     ValidatesExplicitIndicatorEndpointAdvectionProvenance)
 {
     auto fixture = makeUnitTriangleFixture();
     const auto graph = level_set::buildLevelSetP1PhaseTransportGraph(
@@ -634,7 +634,7 @@ TEST(LevelSetConservativePhaseOperator,
     EXPECT_EQ(stage.sampled_nodal_velocity, expected_endpoint_velocity);
     EXPECT_NE(stage.sampled_nodal_velocity.front()[0], FE::Real{0.0});
 
-    const auto provenance = makeBackwardEulerSplitStageProvenance(
+    const auto provenance = makeEndpointAdvectionSplitStageProvenance(
         graph, previous_q, stage);
     const auto validation = level_set::validateLevelSetP1PhaseSplitStage(
         graph, previous_q, stage, provenance);
@@ -669,7 +669,7 @@ TEST(LevelSetConservativePhaseOperator,
     const auto stage = level_set::advanceLevelSetP1ConservativePhaseStage(
         graph, q, lower, upper, velocity, dt);
     ASSERT_TRUE(stage.success) << stage.diagnostic;
-    auto provenance = makeBackwardEulerSplitStageProvenance(graph, q, stage, start);
+    auto provenance = makeEndpointAdvectionSplitStageProvenance(graph, q, stage, start);
     provenance.step_end_time = provenance.stage_state_time = end;
     const auto validate = [&] {
         return level_set::validateLevelSetP1PhaseSplitStage(graph, q, stage, provenance);
@@ -710,7 +710,7 @@ TEST(LevelSetConservativePhaseOperator,
         graph, previous_q, lower, upper, endpoint_velocity,
         /*time_step=*/FE::Real{0.03125});
     ASSERT_TRUE(stage.success) << stage.diagnostic;
-    const auto baseline = makeBackwardEulerSplitStageProvenance(
+    const auto baseline = makeEndpointAdvectionSplitStageProvenance(
         graph, previous_q, stage);
 
     const auto expect_invalid = [&](auto mutate, std::string_view text) {
@@ -816,7 +816,7 @@ TEST(LevelSetConservativePhaseOperator,
             zero_velocity, FE::Real{0.03125});
     ASSERT_TRUE(generic_stage.success) << generic_stage.diagnostic;
     const auto generic_provenance =
-        makeBackwardEulerSplitStageProvenance(
+        makeEndpointAdvectionSplitStageProvenance(
             graph, previous_q, generic_stage);
     const auto generic_validation =
         level_set::validateLevelSetP1PhaseSplitStage(
@@ -837,7 +837,7 @@ TEST(LevelSetConservativePhaseOperator,
             zero_velocity, FE::Real{0.03125});
     ASSERT_TRUE(clamped_stage.success) << clamped_stage.diagnostic;
     const auto clamped_provenance =
-        makeBackwardEulerSplitStageProvenance(
+        makeEndpointAdvectionSplitStageProvenance(
             graph, near_unit_q, clamped_stage);
     const auto clamped_validation =
         level_set::validateLevelSetP1PhaseSplitStage(
@@ -868,7 +868,7 @@ TEST(LevelSetConservativePhaseOperator,
     ASSERT_FALSE(stage.correction.nodes.empty());
     ASSERT_FALSE(stage.correction.edges.empty());
     ASSERT_FALSE(stage.correction.components.empty());
-    const auto provenance = makeBackwardEulerSplitStageProvenance(
+    const auto provenance = makeEndpointAdvectionSplitStageProvenance(
         graph, previous_q, stage);
 
     auto drifted_options_provenance = provenance;

@@ -2339,7 +2339,7 @@ ConservativePhaseCandidateResult applyConservativePhaseCandidates(
   bool local_stage_matches =
       temporal_stage.scheme ==
           svmp::FE::level_set::LevelSetP1PhaseSplitScheme::
-              BackwardEulerExplicitIndicatorEndpointVelocity &&
+              ExplicitIndicatorEndpointAdvection &&
       temporal_stage.temporal_order == 1 &&
       temporal_stage.prospective_step ==
           static_cast<std::uint64_t>(history.stepIndex() + 1) &&

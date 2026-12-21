@@ -222,13 +222,16 @@ struct LevelSetP1PhaseTransportStageResult {
 /**
  * @brief Supported identifier for an explicit-indicator split stage.
  *
- * The Backward-Euler entry advances q^n explicitly over dt while sampling the
- * converged operator advection field u^{n+1}. It does not describe an implicit
- * solve for q^{n+1}. The entry of a stage with integrator parameters is named
- * for fail-closed diagnostics only and is not supported by this contract.
+ * The endpoint-advection entry advances q^n explicitly over dt while sampling
+ * the advection field of the converged operator state at the attempt's
+ * endpoint, u^{n+1}. It does not describe an implicit solve for q^{n+1}, and
+ * the stage reads no rate. The entry of a stage with integrator parameters is
+ * named for fail-closed diagnostics only and is not supported by this
+ * contract. levelSetP1PhaseSplitSchemeName prints each entry's published
+ * record word, which keeps its bytes.
  */
 enum class LevelSetP1PhaseSplitScheme : std::uint8_t {
-    BackwardEulerExplicitIndicatorEndpointVelocity = 1u,
+    ExplicitIndicatorEndpointAdvection = 1u,
     StageParametersUnsupported = 2u,
 };
 
@@ -241,7 +244,8 @@ enum class LevelSetP1PhaseTransportMeshPolicy : std::uint8_t {
 };
 
 /**
- * @brief Bit-exact metadata and content provenance for one BE split stage.
+ * @brief Bit-exact metadata and content provenance for one explicit-indicator
+ *        split stage.
  *
  * A valid record has q_input_time == step_start_time, stage_state_time ==
  * step_end_time by exact `Real` object bits. The step either advances by the
@@ -255,8 +259,7 @@ enum class LevelSetP1PhaseTransportMeshPolicy : std::uint8_t {
  */
 struct LevelSetP1PhaseSplitStageProvenance {
     LevelSetP1PhaseSplitScheme scheme{
-        LevelSetP1PhaseSplitScheme::
-            BackwardEulerExplicitIndicatorEndpointVelocity};
+        LevelSetP1PhaseSplitScheme::ExplicitIndicatorEndpointAdvection};
     LevelSetP1PhaseTransportMeshPolicy transport_mesh_policy{
         LevelSetP1PhaseTransportMeshPolicy::FixedBackground};
     int temporal_order{0};
@@ -350,7 +353,8 @@ advanceLevelSetP1ConservativePhaseStage(
     std::span<const Real> integrated_velocity_couplings);
 
 /**
- * @brief Validate a fixed-mesh BE split-stage metadata/fingerprint binding.
+ * @brief Validate a fixed-mesh explicit-indicator split-stage
+ *        metadata/fingerprint binding.
  *
  * Distributed validation is collective on the graph communicator. Replicated
  * metadata and content digests must match exactly across ranks; rank-local

@@ -8899,7 +8899,7 @@ void ApplicationDriver::runTransient(SimulationComponents& sim, const Parameters
                   provenance->scheme ==
                       svmp::FE::level_set::
                           LevelSetP1PhaseSplitScheme::
-                              BackwardEulerExplicitIndicatorEndpointVelocity &&
+                              ExplicitIndicatorEndpointAdvection &&
                   provenance->transport_mesh_policy ==
                       svmp::FE::level_set::
                           LevelSetP1PhaseTransportMeshPolicy::

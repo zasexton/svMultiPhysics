@@ -115,7 +115,7 @@ TEST(LevelSetConservativePhaseArtifact,
     context.split_stage_provenance =
         level_set::LevelSetP1PhaseSplitStageProvenance{
             .scheme = level_set::LevelSetP1PhaseSplitScheme::
-                BackwardEulerExplicitIndicatorEndpointVelocity,
+                ExplicitIndicatorEndpointAdvection,
             .transport_mesh_policy =
                 level_set::LevelSetP1PhaseTransportMeshPolicy::
                     FixedBackground,

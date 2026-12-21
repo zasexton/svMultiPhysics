@@ -2568,8 +2568,7 @@ const char* levelSetP1PhaseSplitSchemeName(
     LevelSetP1PhaseSplitScheme scheme) noexcept
 {
     switch (scheme) {
-        case LevelSetP1PhaseSplitScheme::
-            BackwardEulerExplicitIndicatorEndpointVelocity:
+        case LevelSetP1PhaseSplitScheme::ExplicitIndicatorEndpointAdvection:
             return "backward_euler_explicit_indicator_endpoint_velocity";
         case LevelSetP1PhaseSplitScheme::StageParametersUnsupported:
             return "generalized_alpha_unsupported";
@@ -3906,8 +3905,7 @@ validateLevelSetP1PhaseSplitStage(
             reject("P1 conservative phase split-stage graph and field communicator metadata disagree");
         }
         if (provenance.scheme !=
-            LevelSetP1PhaseSplitScheme::
-                BackwardEulerExplicitIndicatorEndpointVelocity) {
+            LevelSetP1PhaseSplitScheme::ExplicitIndicatorEndpointAdvection) {
             reject("P1 conservative phase split-stage supports only the Backward-Euler explicit-indicator endpoint-velocity scheme");
         }
         if (provenance.transport_mesh_policy !=

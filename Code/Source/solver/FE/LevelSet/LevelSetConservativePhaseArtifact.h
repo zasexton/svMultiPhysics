@@ -75,10 +75,10 @@ struct LevelSetConservativePhaseArtifactContext {
     std::uint64_t graph_content_revision{0u};
     /**
      * Operator-stage binding for the accepted phase update.  Published
-     * artifacts require the fixed-background, endpoint-velocity
-     * Backward-Euler split and exact clamped q^n one-ring bounds implemented
-     * by the production application. The lower-level advance API remains
-     * generic and may execute other caller-supplied bounds.
+     * artifacts require the fixed-background, endpoint-advection
+     * explicit-indicator split and exact clamped q^n one-ring bounds
+     * implemented by the production application. The lower-level advance API
+     * remains generic and may execute other caller-supplied bounds.
      */
     std::optional<LevelSetP1PhaseSplitStageProvenance>
         split_stage_provenance{};

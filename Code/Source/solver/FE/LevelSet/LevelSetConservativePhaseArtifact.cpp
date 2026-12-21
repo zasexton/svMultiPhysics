@@ -459,8 +459,7 @@ template <typename... Values>
     }
     const auto& provenance = *context.split_stage_provenance;
     if (provenance.scheme !=
-            LevelSetP1PhaseSplitScheme::
-                BackwardEulerExplicitIndicatorEndpointVelocity ||
+            LevelSetP1PhaseSplitScheme::ExplicitIndicatorEndpointAdvection ||
         provenance.transport_mesh_policy !=
             LevelSetP1PhaseTransportMeshPolicy::FixedBackground ||
         provenance.temporal_order != 1 ||

@@ -17,7 +17,7 @@
  * - initializes q from the cut geometry on its fixed P1 phase graph;
  * - binds the accepted graph and checks that it and the background mesh stay
  *   unchanged through the physical solve;
- * - stages, once per step attempt, the Backward Euler endpoint velocity
+ * - stages, once per step attempt, the operator's endpoint advection field
  *   sampled at the graph nodes, with exact collective provenance checks;
  * - applies a candidate: advances q on the fixed graph, stages the
  *   transported and limited solutions, refreshes the cut geometry inside a
@@ -254,7 +254,7 @@ struct ConservativePhaseCandidateStageRequest {
 struct ConservativePhaseCandidateStageSnapshot {
   svmp::FE::level_set::LevelSetP1PhaseSplitScheme scheme{
       svmp::FE::level_set::LevelSetP1PhaseSplitScheme::
-          BackwardEulerExplicitIndicatorEndpointVelocity};
+          ExplicitIndicatorEndpointAdvection};
   int temporal_order{0};
   std::uint64_t prospective_step{0u};
   std::uint64_t attempt{0u};
@@ -471,8 +471,8 @@ void requireConservativePhaseFixedGraphBindingsCurrent(
     std::string_view phase);
 
 /**
- * @brief Stages the endpoint velocity and provenance of one Backward Euler
- *        step attempt.
+ * @brief Stages the endpoint advection field and provenance of one step
+ *        attempt, observed at its endpoint.
  *
  * Uses host.fe_system, host.prospective_request_schedule,
  * host.operator_state_fingerprint and the members that

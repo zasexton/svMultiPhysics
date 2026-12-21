@@ -6639,7 +6639,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
   maintenance_ledger.split_stage_provenance =
       svmp::FE::level_set::LevelSetP1PhaseSplitStageProvenance{
           .scheme = svmp::FE::level_set::LevelSetP1PhaseSplitScheme::
-              BackwardEulerExplicitIndicatorEndpointVelocity,
+              ExplicitIndicatorEndpointAdvection,
           .transport_mesh_policy =
               svmp::FE::level_set::LevelSetP1PhaseTransportMeshPolicy::
                   FixedBackground,
