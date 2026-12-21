@@ -860,6 +860,56 @@ TEST(AcceptedInterfaceRecords, TheFirstGroupCarriesNoSecantAndNoRecordsWithoutDe
               "FunctionalGroupHistory::record: records were supplied without declarations");
 }
 
+// The check derives: a per-boundary derive once per boundary row, so none
+// for a group without rows, and a table derive once.
+TEST(AcceptedInterfaceRecords, APerBoundaryDeriveRunsOncePerRowAndNotWithoutRows)
+{
+    auto catalogue = std::make_shared<RecordCatalogue>(*groupCatalogue());
+    catalogue->check_derives = {
+        ChannelDeclaration{.name = "{}expected_energy",
+                           .identity = {.rule = Rule::LinearCombination,
+                                        .terms = {ChannelTerm{.factors = {valueOf("declared.gain"),
+                                                                          valueOf("{}measure")}}}}},
+        ChannelDeclaration{.name = "expected_total",
+                           .identity = {.rule = Rule::LinearCombination,
+                                        .terms = {ChannelTerm{.factors = {valueOf("volume")}},
+                                                  ChannelTerm{.factors = {valueOf("area")}}}}}};
+    catalogue->checks[1].terms = {ChannelTerm{.factors = {valueOf("{}expected_energy")}}};
+    catalogue->checks[2].terms = {ChannelTerm{.factors = {valueOf("expected_total")}}};
+    const auto recorded = [&](bool with_boundaries) {
+        GroupSystem s;
+        auto group = declaration(s);
+        group.catalogue = catalogue;
+        auto record = recordAt(s, 0.1, 0.2, 0.3);
+        if (!with_boundaries) {
+            group.boundaries.clear();
+            record.boundaries.clear();
+            record.stages.clear();
+            record.values[1] = real(0.0);
+            record.values[2] = real(1.0);
+        }
+        record.declaration = group;
+        testing::internal::CaptureStdout();
+        functionalGroupHistory(*s.system).declare(group, groupTexts());
+        (void)testing::internal::GetCapturedStdout();
+        s.setup();
+        const auto outcome = refusal([&] {
+            testing::internal::CaptureStdout();
+            try {
+                functionalGroupHistory(*s.system)
+                    .record(endpointAt(1u, 0.1, 0.1), std::vector<FunctionalGroupRecord>{record});
+            } catch (...) {
+                (void)testing::internal::GetCapturedStdout();
+                throw;
+            }
+            (void)testing::internal::GetCapturedStdout();
+        });
+        return outcome;
+    };
+    EXPECT_EQ(recorded(true), "accepted");
+    EXPECT_EQ(recorded(false), "accepted");
+}
+
 TEST(AcceptedInterfaceRecords, TheRecordTableNamesEveryValueTheChecksRead)
 {
     GroupSystem s;

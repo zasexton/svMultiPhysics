@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -309,6 +310,23 @@ void enterSecant(RecordValues& row, const interfaces::CentroidSecantKinematics* 
         .set("secant.field_minus_geometric_speed", secant->field_minus_geometric_speed)
         .set("secant.previous_mean_position", secant->previous_mean_position)
         .set("secant.projection_direction", secant->projection_direction);
+}
+
+/// Enters the check derives of @p catalogue into @p table: a per-boundary
+/// ("{}") derive once per entry of its boundary_rows list, so none without
+/// rows, as a step over a list without names checks nothing; any other once.
+void enterCheckDerives(const RecordCatalogue& catalogue, RecordValues& table)
+{
+    const auto names = table.names("boundary_rows");
+    if (!names.empty()) {
+        const std::vector<std::string_view> instances(names.begin(), names.end());
+        systems::deriveChannels(catalogue.check_derives, table, instances);
+        return;
+    }
+    std::vector<systems::ChannelDeclaration> table_derives;
+    std::copy_if(catalogue.check_derives.begin(), catalogue.check_derives.end(), std::back_inserter(table_derives),
+                 [](const systems::ChannelDeclaration& derive) { return derive.name.find("{}") == std::string::npos; });
+    systems::deriveChannels(table_derives, table);
 }
 
 /// The check table of a stage block: its table row, its rows with the
@@ -977,9 +995,7 @@ void FunctionalGroupHistory::record(const FunctionalGroupEndpoint& endpoint,
         // The record's checks: its derives, then its ordered steps.
         {
             auto table = functionalGroupRecordValues(record, declaration, catalogue);
-            const auto names = table.names("boundary_rows");
-            const std::vector<std::string_view> instances(names.begin(), names.end());
-            systems::deriveChannels(catalogue.check_derives, table, instances);
+            enterCheckDerives(catalogue, table);
             if (const auto failure = systems::firstCatalogueCheckFailure(catalogue, flags[0], table)) {
                 refuse(std::string(*failure));
             }
@@ -1009,9 +1025,7 @@ void FunctionalGroupHistory::record(const FunctionalGroupEndpoint& endpoint,
                      texts.stage_geometry);
             const auto& stage_catalogue = stageCatalogueOf(declaration);
             auto table = stageCheckValues(*stage, declaration);
-            const auto names = table.names("boundary_rows");
-            const std::vector<std::string_view> instances(names.begin(), names.end());
-            systems::deriveChannels(stage_catalogue.check_derives, table, instances);
+            enterCheckDerives(stage_catalogue, table);
             if (const auto failure = systems::firstCatalogueCheckFailure(stage_catalogue, flags[1], table)) {
                 refuse(std::string(*failure));
             }
