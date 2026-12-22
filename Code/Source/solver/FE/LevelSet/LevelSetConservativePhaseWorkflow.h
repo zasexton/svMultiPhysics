@@ -127,7 +127,9 @@ struct ConservativePhaseGeometryRefresh {
  * level-set mesh fields and the refresh cache of the begin; commit()
  * publishes the current geometry.  Destroying an active transaction rolls it
  * back.  The host supplies it: LevelSetGeometryTransaction
- * (LevelSetGeometryService.h) implements it.
+ * (LevelSetGeometryService.h) implements it.  The interface-stage harness
+ * (evaluateAcceptedInterfaceStages) also installs its evaluation points
+ * through it.
  */
 class ConservativePhaseGeometryTransaction {
 public:

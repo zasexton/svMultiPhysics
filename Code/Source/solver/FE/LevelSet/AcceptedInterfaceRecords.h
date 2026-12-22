@@ -525,7 +525,10 @@ struct InterfaceStageFrameChannels {
  * @p coefficients_admissible.  It checks @p boundary_flags and
  * @p boundary_checks per boundary, derives @p boundary_derives (a derive
  * that replaces a sampled channel), enters the means and census labels,
- * derives the table's @p totals and checks @p total_flags.  The declared
+ * derives the table's @p totals and checks @p total_flags.  The stage
+ * catalogue's table channels are the @p totals: the block's table row is
+ * read from the totals alone (another table channel is a defect of the
+ * data, std::logic_error).  The declared
  * per-boundary functionals of @p boundary_functionals (quantity, the
  * instance channel it replaces) are evaluated after the reduction, and the
  * totals are derived again.  @p identity_factor is the factor of the level's
@@ -759,7 +762,8 @@ void finalizeInterfaceStage(AcceptedInterfaceStage& stage, const FunctionalGroup
  * For each point in order: when @p transaction is not null,
  * transaction->refresh(point.state) regenerates the cut context from the
  * point's state; then, at point.level and point.state, collective over the
- * system's communicator and with the texts of the first group's stage data:
+ * system's communicator and with the texts and the identity factor of the
+ * first group's stage data:
  * the groups' storage in an agreed phase and their count agreed; the
  * level's provenance (its time identities with the data's factor, the step
  * length and its parameters, nonzero state revisions), its state time and
