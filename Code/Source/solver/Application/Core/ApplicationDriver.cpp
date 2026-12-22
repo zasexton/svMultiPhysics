@@ -65,7 +65,6 @@
 #include "FE/Core/DeterministicParallel.h"
 #include "FE/Core/AggregationGuardDiagnostics.h"
 #include "FE/Core/HaloDiagnostics.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "Physics/Formulations/NavierStokes/TwoFluid/IncompressibleTwoFluidDiagnostics.h"
 #include "FE/Interfaces/MaterialInterfaceTransportVelocity.h"
@@ -2690,12 +2689,6 @@ void requireCollectivePhasePreparation(
       local_failure, feCollectiveCommunicator(comm), phase);
 }
 
-// The accepted contact stages are FE services: the operator-stage capture
-// (FE/TimeStepping/OperatorStageCapture.h), the contact-line stage
-// observables (FE/Interfaces/ContactLineStageObservables.h), the accepted
-// wall-contact cells (FE/LevelSet/Maintenance/LevelSetWallAwareMaintenance.h)
-// and the step participant (FE/LevelSet/LevelSetContactStageParticipant.h).
-using svmp::Physics::formulations::navier_stokes::free_surface::evaluateAcceptedFreeSurfaceContactStages;
 using svmp::FE::level_set::makeAcceptedSnapshotContactConstraint;
 using svmp::FE::level_set::canonicalizeAcceptedContactConstraints;
 
@@ -4320,22 +4313,16 @@ buildAcceptedFreeSurfaceContactStageCandidate(
 
   std::exception_ptr local_stage_failure;
   try {
-    // The level's own stage is the last evaluation point.
-    const std::span<const svmp::FE::Real> stage_solution(
-        contact_stage.evidence.stage_states.back().state);
-    (void)active_transaction->refresh(params, stage_solution);
+    // The geometry of each evaluation point is installed through the
+    // transaction before its stage blocks are evaluated.
     const auto declarations =
         svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
-    auto stages = evaluateAcceptedFreeSurfaceContactStages(
-        *sim.fe_system,
-        declarations,
-        stage_level,
-        step_length,
-        previous_state_revision,
-        endpoint_state_revision,
-        stage_solution);
     contact_stage.records = svmp::FE::level_set::stageOnlyRecords(
-        declarations, std::move(stages));
+        declarations,
+        svmp::FE::level_set::evaluateAcceptedInterfaceStages(
+            *sim.fe_system, declarations, contact_stage.evidence.stage_states,
+            active_transaction, step_length, previous_state_revision,
+            endpoint_state_revision));
     contact_stage.evidence.boundary_constraints =
         svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
             *sim.fe_system, declarations, contact_stage.records);
@@ -7218,18 +7205,21 @@ void ApplicationDriver::runSteadyState(SimulationComponents& sim, const Paramete
     // of the solve time.
     const auto steady_declarations =
         svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+    const svmp::FE::timestepping::AttemptStageState steady_point{
+        .level = svmp::FE::timestepping::endpointTimeLevel(
+            static_cast<svmp::FE::Real>(solve_time)),
+        .state = std::vector<svmp::FE::Real>(steady_solution.begin(),
+                                             steady_solution.end())};
     const auto steady_contact_stages = svmp::FE::level_set::stageOnlyRecords(
         steady_declarations,
-        evaluateAcceptedFreeSurfaceContactStages(
+        svmp::FE::level_set::evaluateAcceptedInterfaceStages(
             *sim.fe_system,
             steady_declarations,
-            svmp::FE::timestepping::endpointTimeLevel(
-                static_cast<svmp::FE::Real>(solve_time)),
+            std::span(&steady_point, 1u),
+            /*transaction=*/nullptr,
             sim.time_history->dt(),
             steady_state_revision,
-            steady_state_revision,
-            std::span<const svmp::FE::Real>(
-                steady_solution.data(), steady_solution.size())));
+            steady_state_revision));
     (void)recordAcceptedFunctionals(
         sim,
         /*accepted_step=*/1u,

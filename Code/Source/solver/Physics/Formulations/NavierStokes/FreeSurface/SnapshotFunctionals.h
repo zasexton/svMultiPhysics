@@ -60,9 +60,8 @@ struct FreeSurfaceDiscreteFunctionalParameters {
 };
 
 /// The coefficients of the declared functional group @p declaration in the
-/// recorder's and the contact-stage evaluator's own form: every declared wall
-/// a Young wall, each wall evaluated at the contact stage a dynamic-contact
-/// wall whose law is its tag word.
+/// recorder's own form: every declared wall a Young wall, each wall evaluated
+/// at the contact stage a dynamic-contact wall whose law is its tag word.
 [[nodiscard]] FreeSurfaceDiscreteFunctionalParameters freeSurfaceDiscreteFunctionalParameters(
     const FE::level_set::FunctionalGroupDeclaration& declaration);
 
@@ -130,82 +129,6 @@ struct FreeSurfaceDiscreteFunctionalVariationState {
     FE::Real young_wall_energy_variation{0.0};
     FE::Real volume_constraint_potential_variation{0.0};
     FE::Real total_potential_variation{0.0};
-};
-
-enum class FreeSurfaceContactMotion : std::uint8_t {
-    Absent,
-    Stationary,
-    Advancing,
-    Receding,
-    Mixed
-};
-
-/**
- * Rank-owned contact-law sample on one wall and one geometry snapshot.
- *
- * The integral fields are additive across ranks.  The mean fields are derived
- * from those integrals and are recomputed after communicator reduction.  The
- * mean frame vectors retain their magnitude: a value below one records frame
- * variation instead of disguising it through renormalization.  Prescribed
- * angle records set mobility and line-friction dissipation to zero while
- * retaining sharp wetted-wall Navier dissipation and geometric angle error.
- */
-struct FreeSurfaceDynamicContactWallState {
-    int boundary_marker{-1};
-    FE::Real equilibrium_contact_angle_radians{0.0};
-    FreeSurfaceContactLaw law{FreeSurfaceContactLaw::DynamicRenE};
-    FE::Real mobility{0.0};
-    FE::Real slip_length{0.0};
-    FE::Real dynamic_viscosity{0.0};
-    std::size_t owned_quadrature_point_count{0u};
-    std::size_t owned_advancing_point_count{0u};
-    std::size_t owned_receding_point_count{0u};
-    std::size_t owned_stationary_point_count{0u};
-    FE::Real owned_contact_measure{0.0};
-    FE::Real dynamic_angle_integral{0.0};
-    FE::Real dynamic_cosine_integral{0.0};
-    FE::Real contact_speed_integral{0.0};
-    FE::Real contact_speed_squared_integral{0.0};
-    FE::Real constitutive_residual_integral{0.0};
-    FE::Real absolute_constitutive_residual_integral{0.0};
-    FE::Real line_friction_dissipation{0.0};
-    std::size_t owned_wetted_wall_quadrature_point_count{0u};
-    FE::Real owned_wetted_wall_measure{0.0};
-    FE::Real wall_slip_speed_integral{0.0};
-    FE::Real wall_slip_speed_squared_integral{0.0};
-    FE::Real wall_slip_dissipation{0.0};
-    std::array<FE::Real, 3> wall_tangential_velocity_integral{
-        {0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> contact_position_integral{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> wall_normal_integral{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> footprint_direction_integral{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> contact_line_tangent_integral{{0.0, 0.0, 0.0}};
-    std::optional<FE::Real> mean_dynamic_angle_radians{};
-    std::optional<FE::Real> mean_dynamic_cosine{};
-    std::optional<FE::Real> mean_contact_speed{};
-    std::optional<FE::Real> mean_constitutive_residual{};
-    std::optional<FE::Real> mean_absolute_constitutive_residual{};
-    std::optional<FE::Real> mean_wall_slip_speed{};
-    std::array<FE::Real, 3> mean_wall_tangential_velocity{
-        {0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> mean_contact_position{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> mean_wall_normal{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> mean_footprint_direction{{0.0, 0.0, 0.0}};
-    std::array<FE::Real, 3> mean_contact_line_tangent{{0.0, 0.0, 0.0}};
-    FreeSurfaceContactMotion motion{FreeSurfaceContactMotion::Absent};
-};
-
-struct FreeSurfaceDynamicContactState {
-    std::uint64_t snapshot_revision_key{0};
-    FE::geometry::CutIntegrationSide active_side{
-        FE::geometry::CutIntegrationSide::Negative};
-    FE::Real surface_tension{0.0};
-    std::vector<FreeSurfaceDynamicContactWallState> walls{};
-    FE::Real owned_contact_measure{0.0};
-    FE::Real owned_wetted_wall_measure{0.0};
-    FE::Real line_friction_dissipation{0.0};
-    FE::Real wall_slip_dissipation{0.0};
-    FE::Real total_dissipation{0.0};
 };
 
 struct FreeSurfaceActiveVolumeEnergyParameters {
@@ -333,34 +256,6 @@ struct FreeSurfaceBackwardEulerKineticWorkState {
     FE::Real time_discretization_loss{0.0};
     FE::Real identity_residual{0.0};
 };
-
-/**
- * Recompute non-additive mean and motion fields after rank reduction: the
- * means and the motion are the wall samples' (FE::interfaces::
- * finalizeSnapshotSamples), the checks, dissipations and totals the law's.
- */
-void finalizeFreeSurfaceDynamicContactState(
-    FreeSurfaceDynamicContactState& state);
-
-/**
- * The rank-owned contact state of the snapshot: the contact and wetted-wall
- * samples of every wall with a dynamic-contact coefficient
- * (FE::interfaces::sampleSnapshot with the contact law), finalised locally.
- */
-[[nodiscard]] FreeSurfaceDynamicContactState
-evaluateFreeSurfaceDynamicContactState(
-    const FE::interfaces::LevelSetGeometrySnapshot& snapshot,
-    const FreeSurfaceDiscreteFunctionalParameters& parameters,
-    const FE::interfaces::SnapshotVectorEvaluator& velocity);
-
-/**
- * Sum the additive fields of every wall over the ranks of @p comm
- * (FE::interfaces::reduceSnapshotSamples); finalizeFreeSurfaceDynamicContactState
- * then recomputes the means and motion.  Collective.
- */
-void reduceFreeSurfaceDynamicContactState(
-    FreeSurfaceDynamicContactState& state,
-    const FE::systems::CollectiveCommunicator& comm);
 
 /**
  * The walls and parameters of the snapshot's capillary functional, every

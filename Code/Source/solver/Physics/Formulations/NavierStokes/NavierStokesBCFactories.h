@@ -803,6 +803,32 @@ struct ContactLaw {
     FE::forms::FormExpr slip_length{};   ///< l_s of the Navier slip; empty for a no-slip wall
     std::array<FE::Real, 3> wall_normal{};           ///< strong law: unit wall normal
     std::function<FE::Real(FE::Real)> contact_speed{};   ///< strong law: cos(theta_d) -> M gamma (cos(theta_e) - cos(theta_d))
+
+    /// The point law of the accepted contact stage (FE::interfaces::SnapshotPointLaw): at a contact point (frame
+    /// BoundarySubset, s the conormal component of the velocity, cos(theta_d) the interior cosine) the constitutive
+    /// residual L s - gamma (cos(theta_e) - cos(theta_d)) and the line-friction density L s s, with L = 1 / M on a
+    /// StageConstrained wall (DynamicRenE) and 0 otherwise; at a wetted-wall point (frame ExteriorBoundary) the
+    /// Navier slip density (mu / l) |u_t|^2.  Coefficients and outputs as post::FreeSurfaceContactLaw{Coefficient,
+    /// Output}.
+    static void pointLaw(const FE::interfaces::SnapshotPointFrame& frame, const FE::interfaces::SnapshotLawInputs& inputs,
+                         std::span<FE::Real> outputs)
+    {
+        using C = post::FreeSurfaceContactLawCoefficient;
+        using O = post::FreeSurfaceContactLawOutput;
+        const auto& c = inputs.coefficients;
+        if (frame.kind == FE::interfaces::SnapshotFrameKind::ExteriorBoundary) {
+            outputs[O::slip_dissipation_density] =
+                c[C::dynamic_viscosity] / c[C::slip_length] * frame.exterior_boundary->tangential_squared;
+            return;
+        }
+        const FE::Real line_friction =
+            (inputs.tags & free_surface::StageConstrained) != 0u ? FE::Real{1.0} / c[C::mobility] : FE::Real{0.0};
+        const FE::Real equilibrium_cosine = std::cos(c[C::equilibrium_contact_angle_radians]);
+        const FE::Real contact_speed = frame.boundary_subset->conormal_component;
+        outputs[O::constitutive_residual] =
+            line_friction * contact_speed - c[C::surface_tension] * (equilibrium_cosine - frame.boundary_subset->interior_cosine);
+        outputs[O::line_friction_density] = line_friction * contact_speed * contact_speed;
+    }
 };
 
 /// The PrescribedAngle and DynamicRenE contact lines of @p bc, in order.  The

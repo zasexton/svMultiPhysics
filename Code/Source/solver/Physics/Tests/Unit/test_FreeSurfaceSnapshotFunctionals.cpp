@@ -1,17 +1,48 @@
 #include "Physics/Formulations/NavierStokes/FreeSurface/SnapshotFunctionals.h"
+#include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
+#include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Tests/Support/QuadCutSnapshotFixture.h"
 
 #include <gtest/gtest.h>
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <numbers>
 
 namespace {
 namespace FE = svmp::FE;
 namespace interfaces = FE::interfaces;
 namespace free_surface = svmp::Physics::formulations::navier_stokes::free_surface;
+namespace test = svmp::Physics::test;
 using namespace FE::testing::quad_cut;
+
+/// The rank-local contact stage of @p declaration on @p snapshot with @p velocity (the stage harness's local step,
+/// FE::level_set::sampleInterfaceStage), wall by wall.
+test::FreeSurfaceDynamicContactState localContactState(const FE::interfaces::LevelSetGeometrySnapshot& snapshot,
+                                                       const FE::level_set::FunctionalGroupDeclaration& declaration,
+                                                       const FE::interfaces::SnapshotVectorEvaluator& velocity)
+{
+    return test::contactStateOf(FE::level_set::sampleInterfaceStage(snapshot, declaration, velocity), {});
+}
+
+/// The declaration of interface 104 with the contact wall 10 under @p law (mobility: none unless given), the given
+/// slip length and viscosity, surface tension 2 and the active side @p side.
+FE::level_set::FunctionalGroupDeclaration contactDeclaration(free_surface::FreeSurfaceContactLaw law,
+                                                             std::optional<FE::Real> mobility, FE::Real slip_length,
+                                                             FE::Real dynamic_viscosity,
+                                                             FE::geometry::CutIntegrationSide side =
+                                                                 FE::geometry::CutIntegrationSide::Negative)
+{
+    return test::FunctionalGroupDeclarationBuilder(104, FE::FieldId{0}, "snapshot_functionals",
+                                                   "FreeSurfaceSnapshotFunctionals.Contact")
+        .side(side)
+        .coefficient("surface_tension", FE::Real{2.0})
+        .coefficient("volume_multiplier", FE::Real{3.0})
+        .wall(10, std::acos(FE::Real{0.5}))
+        .contactWall(10, std::acos(FE::Real{0.5}), law, mobility, slip_length, dynamic_viscosity)
+        .build();
+}
 }
 
 TEST(FreeSurfaceSnapshotFunctionals, EvaluatesContactMotionAndValidatesWallLawsOnBothSides)
@@ -86,11 +117,11 @@ TEST(FreeSurfaceSnapshotFunctionals, EvaluatesContactMotionAndValidatesWallLawsO
                         const FE::geometry::CutQuadratureProvenance&) {
         return std::array<FE::Real, 3>{{0.25, 0.0, 0.0}};
     };
-    const auto dynamic_contact =
-        free_surface::evaluateFreeSurfaceDynamicContactState(
-            *snapshot, functional_parameters, velocity);
-    EXPECT_EQ(dynamic_contact.snapshot_revision_key,
-              snapshot->revision().snapshot_revision_key);
+    const auto dynamic_contact = localContactState(
+        *snapshot,
+        contactDeclaration(free_surface::FreeSurfaceContactLaw::DynamicRenE, FE::Real{0.5}, FE::Real{0.2},
+                           FE::Real{0.4}),
+        velocity);
     ASSERT_EQ(dynamic_contact.walls.size(), 1u);
     const auto& contact = dynamic_contact.walls.front();
     EXPECT_EQ(contact.boundary_marker, wall_marker);
@@ -98,7 +129,7 @@ TEST(FreeSurfaceSnapshotFunctionals, EvaluatesContactMotionAndValidatesWallLawsO
     EXPECT_EQ(contact.owned_advancing_point_count, 1u);
     EXPECT_EQ(contact.owned_receding_point_count, 0u);
     EXPECT_EQ(contact.motion,
-              free_surface::FreeSurfaceContactMotion::Advancing);
+              test::FreeSurfaceContactMotion::Advancing);
     EXPECT_NEAR(contact.owned_contact_measure,
                 expected_contact_measure,
                 1.0e-14);
@@ -169,20 +200,13 @@ TEST(FreeSurfaceSnapshotFunctionals, EvaluatesContactMotionAndValidatesWallLawsO
                     contact.wall_slip_dissipation,
                 1.0e-14);
 
-    auto prescribed_slip_parameters = functional_parameters;
-    auto& prescribed_slip_coefficient =
-        prescribed_slip_parameters.dynamic_contact_coefficients.front();
-    prescribed_slip_coefficient.law =
-        free_surface::FreeSurfaceContactLaw::PrescribedAngle;
-    prescribed_slip_coefficient.mobility = 0.0;
-    const auto prescribed_slip =
-        free_surface::evaluateFreeSurfaceDynamicContactState(
-            *snapshot, prescribed_slip_parameters, velocity);
+    const auto prescribed_slip = localContactState(
+        *snapshot,
+        contactDeclaration(free_surface::FreeSurfaceContactLaw::PrescribedAngle, std::nullopt, FE::Real{0.2},
+                           FE::Real{0.4}),
+        velocity);
     ASSERT_EQ(prescribed_slip.walls.size(), 1u);
     const auto& prescribed_wall = prescribed_slip.walls.front();
-    EXPECT_EQ(prescribed_wall.law,
-              free_surface::FreeSurfaceContactLaw::PrescribedAngle);
-    EXPECT_DOUBLE_EQ(prescribed_wall.mobility, 0.0);
     EXPECT_NEAR(prescribed_wall.wall_slip_dissipation,
                 contact.wall_slip_dissipation,
                 1.0e-14);
@@ -197,38 +221,29 @@ TEST(FreeSurfaceSnapshotFunctionals, EvaluatesContactMotionAndValidatesWallLawsO
                 prescribed_wall.wall_slip_dissipation,
                 1.0e-14);
 
+    using Law = free_surface::FreeSurfaceContactLaw;
     EXPECT_THROW(
-        (void)free_surface::evaluateFreeSurfaceDynamicContactState(
-            *snapshot, functional_parameters, {}),
+        (void)localContactState(*snapshot, contactDeclaration(Law::DynamicRenE, FE::Real{0.5}, FE::Real{0.2},
+                                                              FE::Real{0.4}), {}),
         std::invalid_argument);
-    auto invalid_contact_parameters = functional_parameters;
-    invalid_contact_parameters.dynamic_contact_coefficients.front()
-        .slip_length = 0.0;
     EXPECT_THROW(
-        (void)free_surface::evaluateFreeSurfaceDynamicContactState(
-            *snapshot, invalid_contact_parameters, velocity),
+        (void)localContactState(*snapshot, contactDeclaration(Law::DynamicRenE, FE::Real{0.5}, FE::Real{0.0},
+                                                              FE::Real{0.4}), velocity),
         std::invalid_argument);
-    invalid_contact_parameters = functional_parameters;
-    invalid_contact_parameters.dynamic_contact_coefficients.front()
-        .dynamic_viscosity = 0.0;
     EXPECT_THROW(
-        (void)free_surface::evaluateFreeSurfaceDynamicContactState(
-            *snapshot, invalid_contact_parameters, velocity),
+        (void)localContactState(*snapshot, contactDeclaration(Law::DynamicRenE, FE::Real{0.5}, FE::Real{0.2},
+                                                              FE::Real{0.0}), velocity),
         std::invalid_argument);
-    invalid_contact_parameters = prescribed_slip_parameters;
-    invalid_contact_parameters.dynamic_contact_coefficients.front()
-        .mobility = 0.5;
     EXPECT_THROW(
-        (void)free_surface::evaluateFreeSurfaceDynamicContactState(
-            *snapshot, invalid_contact_parameters, velocity),
+        (void)localContactState(*snapshot, contactDeclaration(Law::PrescribedAngle, FE::Real{0.5}, FE::Real{0.2},
+                                                              FE::Real{0.4}), velocity),
         std::invalid_argument);
 
-    auto positive_parameters = functional_parameters;
-    positive_parameters.active_side =
-        FE::geometry::CutIntegrationSide::Positive;
-    const auto positive_contact =
-        free_surface::evaluateFreeSurfaceDynamicContactState(
-            *snapshot, positive_parameters, velocity);
+    const auto positive_contact = localContactState(
+        *snapshot,
+        contactDeclaration(Law::DynamicRenE, FE::Real{0.5}, FE::Real{0.2}, FE::Real{0.4},
+                           FE::geometry::CutIntegrationSide::Positive),
+        velocity);
     ASSERT_EQ(positive_contact.walls.size(), 1u);
     ASSERT_TRUE(
         positive_contact.walls.front().mean_contact_speed.has_value());
@@ -236,7 +251,7 @@ TEST(FreeSurfaceSnapshotFunctionals, EvaluatesContactMotionAndValidatesWallLawsO
                 -0.25,
                 1.0e-14);
     EXPECT_EQ(positive_contact.walls.front().motion,
-              free_surface::FreeSurfaceContactMotion::Receding);
+              test::FreeSurfaceContactMotion::Receding);
 
     auto invalid_parameters = functional_parameters;
     invalid_parameters.surface_tension = -1.0;

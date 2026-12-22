@@ -624,7 +624,7 @@ void IncompressibleNavierStokesVMSModule::registerOn(fs::FESystem& system) const
     post::declareFreeSurfaceDiscreteFunctionals(free_surfaces, preflight.surface_identities, system, u_id, o.density, o.body_force,
                                           !o.has_body_force_spacetime && !source_table.isValid() &&
                                               body_force.id == FE::INVALID_FIELD_ID,
-                                          o.viscosity, o.viscosity_model == nullptr);
+                                          o.viscosity, o.viscosity_model == nullptr, &Factories::ContactLaw::pointLaw);
     // Exterior conditions act on the wetted part of a boundary when the liquid is a cut side.
     const auto wetted = FE::level_set::generatedActiveBoundaryResolver(system, preflight.generated_active_boundary_for);
 

@@ -437,17 +437,19 @@ fs::FreeSurfaceDiscreteFunctionalState plainState(std::uint64_t snapshot, Real l
     };
 }
 
-/// The two contact walls of the owner interface at one stage.  Wall 3
-/// (Ren-E) is wetted and stationary at the first stage and recedes at the
-/// second; wall 7 (prescribed angle) advances at the first stage and has no
-/// contact at the second, so its means are absent.
-fs::FreeSurfaceDynamicContactState contactState(std::uint64_t snapshot, bool second_stage)
+/// The two contact walls of the owner interface at one stage, finalised as
+/// a stage block of @p owner.  Wall 3 (Ren-E) is wetted and stationary at the
+/// first stage and recedes at the second; wall 7 (prescribed angle) advances
+/// at the first stage and has no contact at the second, so its means are
+/// absent.
+svmp::Physics::test::FreeSurfaceDynamicContactState contactState(
+    const svmp::FE::level_set::FunctionalGroupDeclaration& owner, std::uint64_t snapshot, bool second_stage)
 {
-    fs::FreeSurfaceDynamicContactState state;
+    svmp::Physics::test::FreeSurfaceDynamicContactState state;
     state.snapshot_revision_key = snapshot;
     state.active_side = CutIntegrationSide::Negative;
     state.surface_tension = kOwnerTension;
-    fs::FreeSurfaceDynamicContactWallState ren_e{
+    svmp::Physics::test::FreeSurfaceDynamicContactWallState ren_e{
         .boundary_marker = 3,
         .equilibrium_contact_angle_radians = kAngleA,
         .law = fs::FreeSurfaceContactLaw::DynamicRenE,
@@ -488,7 +490,7 @@ fs::FreeSurfaceDynamicContactState contactState(std::uint64_t snapshot, bool sec
     ren_e.wall_slip_dissipation =
         ren_e.dynamic_viscosity / ren_e.slip_length * ren_e.wall_slip_speed_squared_integral;
 
-    fs::FreeSurfaceDynamicContactWallState prescribed{
+    svmp::Physics::test::FreeSurfaceDynamicContactWallState prescribed{
         .boundary_marker = 7,
         .equilibrium_contact_angle_radians = kAngleB,
         .law = fs::FreeSurfaceContactLaw::PrescribedAngle,
@@ -513,7 +515,7 @@ fs::FreeSurfaceDynamicContactState contactState(std::uint64_t snapshot, bool sec
         prescribed.contact_line_tangent_integral = {{0.0, 0.0, -0.05}};
     }
     state.walls = {ren_e, prescribed};
-    fs::finalizeFreeSurfaceDynamicContactState(state);
+    svmp::Physics::test::finalizeContactState(state, owner);
     return state;
 }
 
@@ -599,7 +601,7 @@ std::vector<svmp::Physics::test::AcceptedFunctionalGroupStates> goldenStates(
             .stage_state_revision = second_step ? 202u : 201u,
             .geometry_revision = owner.geometry_revision,
         },
-        contactState(snapshot, second_step),
+        contactState(golden.ownerDeclaration(), snapshot, second_step),
     };
     if (second_step) {
         fs::FreeSurfaceBackwardEulerKineticWorkState work{
@@ -2064,9 +2066,9 @@ struct PinContactWall {
     std::array<Real, 3> tangent{};
 };
 
-fs::FreeSurfaceDynamicContactWallState pinContactWall(const PinContactWall& w)
+svmp::Physics::test::FreeSurfaceDynamicContactWallState pinContactWall(const PinContactWall& w)
 {
-    fs::FreeSurfaceDynamicContactWallState wall{
+    svmp::Physics::test::FreeSurfaceDynamicContactWallState wall{
         .boundary_marker = w.marker,
         .equilibrium_contact_angle_radians = w.angle,
         .law = fs::FreeSurfaceContactLaw::DynamicRenE,
@@ -2283,14 +2285,14 @@ svmp::Physics::test::AcceptedFunctionalGroupStates pinHistoryState(
         accepted.endpoint_difference_work = work;
     }
     const auto walls = pinContactWalls(second_step);
-    fs::FreeSurfaceDynamicContactState contact;
+    svmp::Physics::test::FreeSurfaceDynamicContactState contact;
     contact.snapshot_revision_key = second_step ? 142u : 141u;
     contact.active_side = CutIntegrationSide::Positive;
     contact.surface_tension = kPinTension;
     for (const auto& wall : walls) {
         contact.walls.push_back(pinContactWall(wall));
     }
-    fs::finalizeFreeSurfaceDynamicContactState(contact);
+    svmp::Physics::test::finalizeContactState(contact, pinOwnerDeclaration(pin));
     svmp::Physics::test::AcceptedContactStageStates stage{
         {
             .stage_level = svmp::FE::timestepping::test::issuedParameterLevel(

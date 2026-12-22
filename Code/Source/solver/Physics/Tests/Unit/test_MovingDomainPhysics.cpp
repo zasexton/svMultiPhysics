@@ -5573,13 +5573,13 @@ TEST(MovingDomainPhysics,
         .total_potential = gamma * FE::Real{0.4} -
                            gamma * std::cos(theta) * FE::Real{0.3},
     };
-    svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDynamicContactState contact_state;
+    svmp::Physics::test::FreeSurfaceDynamicContactState contact_state;
     contact_state.snapshot_revision_key = 102u;
     contact_state.active_side =
         FE::geometry::CutIntegrationSide::Negative;
     contact_state.surface_tension = gamma;
     contact_state.walls.push_back(
-        svmp::Physics::formulations::navier_stokes::free_surface::FreeSurfaceDynamicContactWallState{
+        svmp::Physics::test::FreeSurfaceDynamicContactWallState{
             .boundary_marker = wall_marker,
             .equilibrium_contact_angle_radians = theta,
             .mobility = mobility,
@@ -5610,7 +5610,8 @@ TEST(MovingDomainPhysics,
             .footprint_direction_integral = {{0.1, 0.0, 0.0}},
             .contact_line_tangent_integral = {{0.0, -0.1, 0.0}},
         });
-    svmp::Physics::formulations::navier_stokes::free_surface::finalizeFreeSurfaceDynamicContactState(contact_state);
+    svmp::Physics::test::finalizeContactState(
+        contact_state, svmp::FE::level_set::functionalGroupHistory(std::as_const(system)).declarations().front());
 
     // The level a generalized-alpha integrator issues at alpha_f = 1/2 for
     // the step from 0.30 to 0.35, with the stage time 0.325.

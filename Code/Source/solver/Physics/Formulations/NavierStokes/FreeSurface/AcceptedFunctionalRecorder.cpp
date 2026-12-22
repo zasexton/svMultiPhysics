@@ -19,7 +19,6 @@
 #include "FE/Geometry/CutQuadratureMapping.h"
 #include "FE/Geometry/GeometryMapping.h"
 #include "FE/Geometry/LinearMapping.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
 #include "FE/Interfaces/LevelSetGeometrySnapshot.h"
 #include "FE/LevelSet/LevelSetCutTopology.h"
 #include "FE/LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
@@ -1212,7 +1211,7 @@ void attachAcceptedFreeSurfaceBackwardEulerKineticWork(
 // (Systems/FunctionalForms.h) over the snapshot's contact lines of each
 // wall, which a record with contact lines requires; the contact stage
 // states the wall slip the same way
-// (Interfaces/ContactLineStageObservables.cpp), and the line friction stays
+// (FE level_set::evaluateAcceptedInterfaceStages), and the line friction stays
 // pointwise until a deck with a nonzero friction calibrates its form.
 
 /// The absolute masses sum |w f| of the declared functionals of one record.
@@ -2275,16 +2274,19 @@ void recordInitialAcceptedFunctionalBaseline(
   // level of the initial time, with no step.
   const auto declarations =
       functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
+  const svmp::FE::timestepping::AttemptStageState initial_point{
+      .level = svmp::FE::timestepping::endpointTimeLevel(initial_time),
+      .state = std::vector<svmp::FE::Real>(initial_solution.begin(), initial_solution.end())};
   const auto initial_contact_stages = stageOnlyRecords(
       declarations,
-      evaluateAcceptedFreeSurfaceContactStages(
+      svmp::FE::level_set::evaluateAcceptedInterfaceStages(
           *sim.fe_system,
           declarations,
-          svmp::FE::timestepping::endpointTimeLevel(initial_time),
+          std::span(&initial_point, 1u),
+          /*transaction=*/nullptr,
           svmp::FE::Real{0.0},
           initial_state_revision,
-          initial_state_revision,
-          initial_solution));
+          initial_state_revision));
   (void)recordAcceptedFunctionals(
       sim,
       initial_step,

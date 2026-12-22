@@ -9574,22 +9574,22 @@ TEST(ApplicationDriverLevelSetWorkflows,
           svmp::FE::level_set::kMaintenanceAlgebraicRevisionDivergenceText,
           svmp::Physics::formulations::navier_stokes::free_surface::acceptedContactStageTexts.endpoint_changed),
       std::runtime_error);
-  const auto endpoint_contact_stages =
-      evaluateAcceptedFreeSurfaceContactStages(
+  const auto endpoint_contact_stages = svmp::Physics::test::stageBlocks(
+      svmp::Physics::test::interfaceStagesAt(
           *sim.fe_system,
           svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
           svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.10}),
           svmp::FE::Real{0.05},
           previous_state_revision,
           pre_maintenance_endpoint_state_revision,
-          endpoint_solution);
+          endpoint_solution));
   ASSERT_EQ(endpoint_contact_stages.size(), 1u);
   ASSERT_EQ(endpoint_contact_stages.front().boundaries.size(), 1u);
   for (const auto step : {0.025, 0.075}) {
-    const auto stages = evaluateAcceptedFreeSurfaceContactStages(
+    const auto stages = svmp::Physics::test::stageBlocks(svmp::Physics::test::interfaceStagesAt(
         *sim.fe_system, contact_stage_declarations,
         svmp::FE::timestepping::endpointTimeLevel(0.20), step,
-        previous_state_revision, pre_maintenance_endpoint_state_revision, endpoint_solution);
+        previous_state_revision, pre_maintenance_endpoint_state_revision, endpoint_solution));
     ASSERT_EQ(stages.size(), 1u);
     ASSERT_EQ(stages.front().boundaries.size(), 1u);
     const auto& wall = stages.front().boundaries.front().values;
@@ -9735,8 +9735,8 @@ TEST(ApplicationDriverLevelSetWorkflows,
       collectiveLevelSetMaintenanceAlgebraicRevision(
           next_solution,
           activeFESystemCommunicator(*sim.fe_system));
-  const auto next_contact_stages =
-      evaluateAcceptedFreeSurfaceContactStages(
+  const auto next_contact_stage_lists =
+      svmp::Physics::test::interfaceStagesAt(
           *sim.fe_system,
           svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
           svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.15}),
@@ -9744,6 +9744,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
           accepted_state_revision,
           next_state_revision,
           next_solution);
+  const auto next_contact_stages = svmp::Physics::test::stageBlocks(next_contact_stage_lists);
   ASSERT_EQ(next_contact_stages.size(), 1u);
   ASSERT_EQ(next_contact_stages.front().boundaries.size(), 1u);
   EXPECT_NEAR(
@@ -9761,7 +9762,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       next_state_revision,
       svmp::FE::level_set::stageOnlyRecords(
           svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
-          next_contact_stages)));
+          next_contact_stage_lists)));
   const auto contact_kinematics_output =
       testing::internal::GetCapturedStdout();
   EXPECT_NE(
@@ -9848,7 +9849,7 @@ TEST(ApplicationDriverLevelSetWorkflows,
       next_state_revision,
       svmp::FE::level_set::stageOnlyRecords(
           svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
-          next_contact_stages)));
+          next_contact_stage_lists)));
   EXPECT_EQ(
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history().size(), 2u);
 #endif
@@ -10715,18 +10716,19 @@ TEST(ApplicationDriverLevelSetWorkflows,
       lifecycle, "mass-golden"));
   const auto revision = collectiveLevelSetMaintenanceAlgebraicRevision(
       solution, activeFESystemCommunicator(*sim.fe_system));
-  const auto stages = evaluateAcceptedFreeSurfaceContactStages(
+  const auto stage_lists = svmp::Physics::test::interfaceStagesAt(
       *sim.fe_system,
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(),
       svmp::FE::timestepping::endpointTimeLevel(0.10), 0.05, revision,
       revision, solution);
+  const auto stages = svmp::Physics::test::stageBlocks(stage_lists);
   ASSERT_EQ(stages.size(), 1u);
   ASSERT_FALSE(stages.front().declared_functional_masses.empty());
   const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
     ASSERT_NO_THROW((void)recordAcceptedFunctionals(
         sim, 2u, 0.10, 0.05, revision, revision,
         svmp::FE::level_set::stageOnlyRecords(
-            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(), stages),
+            svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations(), stage_lists),
         std::span<const svmp::FE::Real>(solution.data(), solution.size())));
   });
   const std::vector<std::string> expected{

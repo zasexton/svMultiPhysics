@@ -706,14 +706,15 @@ private:
  * @brief One stage-only record per declaration of @p declarations, in
  *        declaration order: each record holds only its stage blocks.
  *
- * @p stages holds one block per declaration with a boundary evaluated at a
- * stage (hasStageBoundary), in declaration order; each such record takes its
- * block, and every other record holds none.  Another count is a defect
- * (std::invalid_argument).
+ * @p stages holds one list of blocks per declaration, in declaration order
+ * (evaluateAcceptedInterfaceStages): a declaration with a boundary evaluated
+ * at a stage (hasStageBoundary) has at least one block, and every other
+ * declaration none.  Each record takes its declaration's list.  Another shape
+ * is a defect (std::invalid_argument).
  */
 [[nodiscard]] std::vector<FunctionalGroupRecord> stageOnlyRecords(
     std::span<const FunctionalGroupDeclaration> declarations,
-    std::vector<AcceptedInterfaceStage> stages);
+    std::vector<std::vector<AcceptedInterfaceStage>> stages);
 
 /**
  * @brief The rank-local stage block of @p declaration on @p snapshot, sampled

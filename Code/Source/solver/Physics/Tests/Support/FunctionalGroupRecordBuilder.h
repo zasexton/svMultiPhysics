@@ -15,13 +15,15 @@
  *        catalogues (NavierStokesPostProcessing.h).
  *
  * A declaration is built by name: coefficients by their Spec key, switches
- * by their catalogue name, walls by marker.  A record or a contact stage of
- * a test is stated in the recorder's and the contact evaluator's own forms
- * (SnapshotFunctionals' states, which those Physics files keep until the
- * records group moves them to FE) and written through their one mapping
- * each (free_surface::functionalGroupRecordOf, acceptedContactStageOf), so
- * the tests and production share one conversion and the builder walks no
- * catalogue.
+ * by their catalogue name, walls by marker.  A record of a test is stated in
+ * the recorder's own form (SnapshotFunctionals' states, which that Physics
+ * file keeps until the records group moves it to FE) and written through its
+ * one mapping (free_surface::functionalGroupRecordOf), so the tests and
+ * production share one conversion and the builder walks no catalogue.  A
+ * contact stage of a test is stated wall by wall (FreeSurfaceDynamicContactState)
+ * and written into the contact-stage catalogue's rows by channel name
+ * (acceptedContactStageOf); FE finalises it as it finalises an evaluated
+ * stage block (finalizeContactState, FE::level_set::finalizeInterfaceStage).
  */
 
 #include "FE/Core/LogRecord.h"
@@ -29,7 +31,7 @@
 #include "FE/LevelSet/AcceptedInterfaceRecords.h"
 #include "FE/Systems/EnergyBalanceLedger.h"
 #include "Physics/Formulations/NavierStokes/FreeSurface/AcceptedFunctionalRecorder.h"
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
+#include "Physics/Formulations/NavierStokes/NavierStokesBCFactories.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 
 #include <algorithm>
@@ -80,6 +82,7 @@ public:
         declaration_.owner = std::move(owner);
         declaration_.catalogue = post::freeSurfaceFunctionalGroupCatalogue();
         declaration_.stage_catalogue = post::freeSurfaceContactStageCatalogue();
+        declaration_.stage_evaluation = post::freeSurfaceContactStageEvaluation();
     }
 
     FunctionalGroupDeclarationBuilder& side(FE::geometry::CutIntegrationSide side)
@@ -147,7 +150,8 @@ public:
     }
 
     /// A contact-stage wall: the Young wall @p marker (its angle as given) evaluated at the contact stage under
-    /// @p law (its tag word), with its mobility (std::nullopt: none), slip length and viscosity.
+    /// @p law (its tag word, with the module's point law), with its mobility (std::nullopt: none), slip length and
+    /// viscosity.
     FunctionalGroupDeclarationBuilder& contactWall(int marker, FE::Real equilibrium_angle,
                                                    functional_group_detail::fs::FreeSurfaceContactLaw law,
                                                    std::optional<FE::Real> mobility, FE::Real slip_length,
@@ -156,6 +160,7 @@ public:
         using Wall = functional_group_detail::post::FreeSurfaceBoundaryCoefficient;
         auto& boundary = boundaryOf(marker);
         boundary.tags = static_cast<std::uint32_t>(law);
+        boundary.point_law = &svmp::Physics::formulations::navier_stokes::Factories::ContactLaw::pointLaw;
         boundary.coefficients[Wall::equilibrium_contact_angle_radians] = equilibrium_angle;
         boundary.coefficients[Wall::mobility] =
             mobility.has_value() ? std::optional<FE::params::Value>(*mobility) : std::nullopt;
@@ -183,14 +188,217 @@ private:
     FE::level_set::FunctionalGroupDeclaration declaration_{};
 };
 
+/// The motion of a test contact wall, in FE::interfaces::SignCensus order (Absent, Zero, Positive, Negative,
+/// Mixed): the contact-stage catalogue's census label.
+enum class FreeSurfaceContactMotion : std::uint8_t { Absent, Stationary, Advancing, Receding, Mixed };
+
+/// One contact wall of a test stage: its declared coefficients (which a stage block does not hold; FE reads them
+/// from the declaration) and the contact-stage catalogue's wall channels, member by member.
+struct FreeSurfaceDynamicContactWallState {
+    int boundary_marker{-1};
+    FE::Real equilibrium_contact_angle_radians{0.0};
+    functional_group_detail::fs::FreeSurfaceContactLaw law{functional_group_detail::fs::FreeSurfaceContactLaw::DynamicRenE};
+    FE::Real mobility{0.0};
+    FE::Real slip_length{0.0};
+    FE::Real dynamic_viscosity{0.0};
+    std::size_t owned_quadrature_point_count{0u};
+    std::size_t owned_advancing_point_count{0u};
+    std::size_t owned_receding_point_count{0u};
+    std::size_t owned_stationary_point_count{0u};
+    FE::Real owned_contact_measure{0.0};
+    FE::Real dynamic_angle_integral{0.0};
+    FE::Real dynamic_cosine_integral{0.0};
+    FE::Real contact_speed_integral{0.0};
+    FE::Real contact_speed_squared_integral{0.0};
+    FE::Real constitutive_residual_integral{0.0};
+    FE::Real absolute_constitutive_residual_integral{0.0};
+    FE::Real line_friction_dissipation{0.0};
+    std::size_t owned_wetted_wall_quadrature_point_count{0u};
+    FE::Real owned_wetted_wall_measure{0.0};
+    FE::Real wall_slip_speed_integral{0.0};
+    FE::Real wall_slip_speed_squared_integral{0.0};
+    FE::Real wall_slip_dissipation{0.0};
+    std::array<FE::Real, 3> wall_tangential_velocity_integral{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> contact_position_integral{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> wall_normal_integral{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> footprint_direction_integral{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> contact_line_tangent_integral{{0.0, 0.0, 0.0}};
+    std::optional<FE::Real> mean_dynamic_angle_radians{};
+    std::optional<FE::Real> mean_dynamic_cosine{};
+    std::optional<FE::Real> mean_contact_speed{};
+    std::optional<FE::Real> mean_constitutive_residual{};
+    std::optional<FE::Real> mean_absolute_constitutive_residual{};
+    std::optional<FE::Real> mean_wall_slip_speed{};
+    std::array<FE::Real, 3> mean_wall_tangential_velocity{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> mean_contact_position{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> mean_wall_normal{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> mean_footprint_direction{{0.0, 0.0, 0.0}};
+    std::array<FE::Real, 3> mean_contact_line_tangent{{0.0, 0.0, 0.0}};
+    FreeSurfaceContactMotion motion{FreeSurfaceContactMotion::Absent};
+};
+
+/// A contact stage of a test, wall by wall, with the contact-stage catalogue's totals.
+struct FreeSurfaceDynamicContactState {
+    std::uint64_t snapshot_revision_key{0};
+    FE::geometry::CutIntegrationSide active_side{FE::geometry::CutIntegrationSide::Negative};
+    FE::Real surface_tension{0.0};
+    std::vector<FreeSurfaceDynamicContactWallState> walls{};
+    FE::Real owned_contact_measure{0.0};
+    FE::Real owned_wetted_wall_measure{0.0};
+    FE::Real line_friction_dissipation{0.0};
+    FE::Real wall_slip_dissipation{0.0};
+    FE::Real total_dissipation{0.0};
+};
+
 /**
- * @brief An accepted contact stage of a test in the contact evaluator's form
- *        (SnapshotFunctionals' FreeSurfaceDynamicContactState): stage() is its
- *        FE stage block, through the evaluator's own mapping
- *        (free_surface::acceptedContactStageOf).
+ * @brief The stage block of @p provenance and @p state as the contact-stage catalogue's rows: its totals and one
+ *        row per wall, each value entered under its channel name and converted once (FE::systems::rowFromValues).
+ */
+inline FE::level_set::AcceptedInterfaceStage acceptedContactStageOf(
+    const FE::systems::AcceptedStageProvenance& provenance, const FreeSurfaceDynamicContactState& state,
+    std::vector<std::pair<std::string, FE::Real>> declared_functional_masses)
+{
+    const auto& catalogue = *functional_group_detail::post::freeSurfaceContactStageCatalogue();
+    FE::level_set::AcceptedInterfaceStage stage;
+    static_cast<FE::systems::AcceptedStageProvenance&>(stage) = provenance;
+    FE::RecordValues table;
+    FE::systems::setRowValues(table, catalogue,
+                              std::vector<FE::RecordValue>(FE::systems::catalogueRowSize(catalogue)));
+    table.set("contact_stage_measure", state.owned_contact_measure)
+        .set("contact_stage_wetted_wall_measure", state.owned_wetted_wall_measure)
+        .set("contact_stage_line_friction_dissipation", state.line_friction_dissipation)
+        .set("contact_stage_wall_slip_dissipation", state.wall_slip_dissipation)
+        .set("contact_stage_total_dissipation", state.total_dissipation);
+    stage.values = FE::systems::rowFromValues<FE::RecordValue>(catalogue, table);
+    for (const auto& wall : state.walls) {
+        FE::RecordValues row;
+        FE::systems::setRowValues(row, catalogue,
+                                  std::vector<FE::RecordValue>(FE::systems::catalogueRowSize(catalogue, true)), {}, "");
+        row.set("contact_qpoints", wall.owned_quadrature_point_count)
+            .set("contact_advancing_qpoints", wall.owned_advancing_point_count)
+            .set("contact_receding_qpoints", wall.owned_receding_point_count)
+            .set("contact_stationary_qpoints", wall.owned_stationary_point_count)
+            .set("contact_measure", wall.owned_contact_measure)
+            .set("contact_dynamic_angle_integral", wall.dynamic_angle_integral)
+            .set("contact_dynamic_cosine_integral", wall.dynamic_cosine_integral)
+            .set("contact_speed_integral", wall.contact_speed_integral)
+            .set("contact_speed_squared_integral", wall.contact_speed_squared_integral)
+            .set("contact_constitutive_residual_integral", wall.constitutive_residual_integral)
+            .set("contact_absolute_constitutive_residual_integral", wall.absolute_constitutive_residual_integral)
+            .set("contact_line_friction_dissipation", wall.line_friction_dissipation)
+            .set("contact_wetted_wall_qpoints", wall.owned_wetted_wall_quadrature_point_count)
+            .set("contact_wetted_wall_measure", wall.owned_wetted_wall_measure)
+            .set("contact_wall_slip_speed_integral", wall.wall_slip_speed_integral)
+            .set("contact_wall_slip_speed_squared_integral", wall.wall_slip_speed_squared_integral)
+            .set("contact_wall_slip_dissipation", wall.wall_slip_dissipation)
+            .set("contact_wall_tangential_velocity_integral", wall.wall_tangential_velocity_integral)
+            .set("contact_position_integral", wall.contact_position_integral)
+            .set("contact_wall_normal_integral", wall.wall_normal_integral)
+            .set("contact_footprint_direction_integral", wall.footprint_direction_integral)
+            .set("contact_line_tangent_integral", wall.contact_line_tangent_integral)
+            .set("contact_mean_dynamic_angle_radians", wall.mean_dynamic_angle_radians)
+            .set("contact_mean_dynamic_cosine", wall.mean_dynamic_cosine)
+            .set("contact_mean_speed", wall.mean_contact_speed)
+            .set("contact_mean_constitutive_residual", wall.mean_constitutive_residual)
+            .set("contact_mean_absolute_constitutive_residual", wall.mean_absolute_constitutive_residual)
+            .set("contact_mean_wall_slip_speed", wall.mean_wall_slip_speed)
+            .set("contact_mean_wall_tangential_velocity", wall.mean_wall_tangential_velocity)
+            .set("contact_mean_position", wall.mean_contact_position)
+            .set("contact_mean_wall_normal", wall.mean_wall_normal)
+            .set("contact_mean_footprint_direction", wall.mean_footprint_direction)
+            .set("contact_mean_contact_line_tangent", wall.mean_contact_line_tangent)
+            .set("contact_motion", static_cast<std::uint64_t>(wall.motion));
+        stage.boundaries.push_back(FE::level_set::GroupBoundaryRow{
+            .marker = wall.boundary_marker,
+            .values = FE::systems::rowFromValues<FE::RecordValue>(catalogue, row, {}, "")});
+    }
+    stage.declared_functional_masses = std::move(declared_functional_masses);
+    return stage;
+}
+
+/// The walls and totals of the stage block @p stage read back into @p state, whose walls keep their declared
+/// coefficients (a block holds none; its rows are the walls in order).
+inline FreeSurfaceDynamicContactState contactStateOf(const FE::level_set::AcceptedInterfaceStage& stage,
+                                                     FreeSurfaceDynamicContactState state)
+{
+    using Total = functional_group_detail::post::FreeSurfaceContactStageChannel;
+    using Wall = functional_group_detail::post::FreeSurfaceContactStageBoundaryChannel;
+    const auto real = [](const std::vector<FE::RecordValue>& row, std::size_t k) { return std::get<FE::Real>(row.at(k)); };
+    const auto count = [](const std::vector<FE::RecordValue>& row, std::size_t k) {
+        return static_cast<std::size_t>(std::get<std::uint64_t>(row.at(k)));
+    };
+    const auto vector = [](const std::vector<FE::RecordValue>& row, std::size_t k) {
+        const auto& values = std::get<std::vector<FE::Real>>(row.at(k));
+        return std::array<FE::Real, 3>{{values.at(0), values.at(1), values.at(2)}};
+    };
+    const auto mean = [](const std::vector<FE::RecordValue>& row, std::size_t k) -> std::optional<FE::Real> {
+        const auto* value = std::get_if<FE::Real>(&row.at(k));
+        return value == nullptr ? std::nullopt : std::optional<FE::Real>(*value);
+    };
+    state.owned_contact_measure = real(stage.values, Total::contact_stage_measure);
+    state.owned_wetted_wall_measure = real(stage.values, Total::contact_stage_wetted_wall_measure);
+    state.line_friction_dissipation = real(stage.values, Total::contact_stage_line_friction_dissipation);
+    state.wall_slip_dissipation = real(stage.values, Total::contact_stage_wall_slip_dissipation);
+    state.total_dissipation = real(stage.values, Total::contact_stage_total_dissipation);
+    state.walls.resize(stage.boundaries.size());
+    for (std::size_t i = 0; i < stage.boundaries.size(); ++i) {
+        const auto& r = stage.boundaries[i].values;
+        auto& wall = state.walls[i];
+        wall.boundary_marker = stage.boundaries[i].marker;
+        wall.owned_quadrature_point_count = count(r, Wall::contact_qpoints);
+        wall.owned_advancing_point_count = count(r, Wall::contact_advancing_qpoints);
+        wall.owned_receding_point_count = count(r, Wall::contact_receding_qpoints);
+        wall.owned_stationary_point_count = count(r, Wall::contact_stationary_qpoints);
+        wall.owned_contact_measure = real(r, Wall::contact_measure);
+        wall.dynamic_angle_integral = real(r, Wall::contact_dynamic_angle_integral);
+        wall.dynamic_cosine_integral = real(r, Wall::contact_dynamic_cosine_integral);
+        wall.contact_speed_integral = real(r, Wall::contact_speed_integral);
+        wall.contact_speed_squared_integral = real(r, Wall::contact_speed_squared_integral);
+        wall.constitutive_residual_integral = real(r, Wall::contact_constitutive_residual_integral);
+        wall.absolute_constitutive_residual_integral = real(r, Wall::contact_absolute_constitutive_residual_integral);
+        wall.line_friction_dissipation = real(r, Wall::contact_line_friction_dissipation);
+        wall.owned_wetted_wall_quadrature_point_count = count(r, Wall::contact_wetted_wall_qpoints);
+        wall.owned_wetted_wall_measure = real(r, Wall::contact_wetted_wall_measure);
+        wall.wall_slip_speed_integral = real(r, Wall::contact_wall_slip_speed_integral);
+        wall.wall_slip_speed_squared_integral = real(r, Wall::contact_wall_slip_speed_squared_integral);
+        wall.wall_slip_dissipation = real(r, Wall::contact_wall_slip_dissipation);
+        wall.wall_tangential_velocity_integral = vector(r, Wall::contact_wall_tangential_velocity_integral);
+        wall.contact_position_integral = vector(r, Wall::contact_position_integral);
+        wall.wall_normal_integral = vector(r, Wall::contact_wall_normal_integral);
+        wall.footprint_direction_integral = vector(r, Wall::contact_footprint_direction_integral);
+        wall.contact_line_tangent_integral = vector(r, Wall::contact_line_tangent_integral);
+        wall.mean_dynamic_angle_radians = mean(r, Wall::contact_mean_dynamic_angle_radians);
+        wall.mean_dynamic_cosine = mean(r, Wall::contact_mean_dynamic_cosine);
+        wall.mean_contact_speed = mean(r, Wall::contact_mean_speed);
+        wall.mean_constitutive_residual = mean(r, Wall::contact_mean_constitutive_residual);
+        wall.mean_absolute_constitutive_residual = mean(r, Wall::contact_mean_absolute_constitutive_residual);
+        wall.mean_wall_slip_speed = mean(r, Wall::contact_mean_wall_slip_speed);
+        wall.mean_wall_tangential_velocity = vector(r, Wall::contact_mean_wall_tangential_velocity);
+        wall.mean_contact_position = vector(r, Wall::contact_mean_position);
+        wall.mean_wall_normal = vector(r, Wall::contact_mean_wall_normal);
+        wall.mean_footprint_direction = vector(r, Wall::contact_mean_footprint_direction);
+        wall.mean_contact_line_tangent = vector(r, Wall::contact_mean_contact_line_tangent);
+        wall.motion = static_cast<FreeSurfaceContactMotion>(std::get<std::uint64_t>(r.at(Wall::contact_motion)));
+    }
+    return state;
+}
+
+/// @p state, a stage of @p declaration stated by its walls' samples, finalised as FE finalises an evaluated stage
+/// block (FE::level_set::finalizeInterfaceStage): checks, derived dissipations, means, motions and totals.
+inline void finalizeContactState(FreeSurfaceDynamicContactState& state,
+                                 const FE::level_set::FunctionalGroupDeclaration& declaration)
+{
+    auto stage = acceptedContactStageOf({}, state, {});
+    FE::level_set::finalizeInterfaceStage(stage, declaration);
+    state = contactStateOf(stage, std::move(state));
+}
+
+/**
+ * @brief An accepted contact stage of a test, wall by wall (FreeSurfaceDynamicContactState): stage() is its FE stage
+ *        block (acceptedContactStageOf).
  */
 struct AcceptedContactStageStates : FE::systems::AcceptedStageProvenance {
-    functional_group_detail::fs::FreeSurfaceDynamicContactState state{};
+    FreeSurfaceDynamicContactState state{};
     std::vector<std::pair<std::string, FE::Real>> declared_functional_masses{};
 
     // NOLINTNEXTLINE(google-explicit-constructor): a test passes either form where a stage is taken.
@@ -198,9 +406,34 @@ struct AcceptedContactStageStates : FE::systems::AcceptedStageProvenance {
 
     [[nodiscard]] FE::level_set::AcceptedInterfaceStage stage() const
     {
-        return functional_group_detail::fs::acceptedContactStageOf(*this, state, declared_functional_masses);
+        return acceptedContactStageOf(*this, state, declared_functional_masses);
     }
 };
+
+/// The stage blocks of @p declarations at the one evaluation point (@p level, @p state) on the installed geometry
+/// (FE::level_set::evaluateAcceptedInterfaceStages without a geometry transaction): one list per declaration.
+inline std::vector<std::vector<FE::level_set::AcceptedInterfaceStage>> interfaceStagesAt(
+    const FE::systems::FESystem& system, std::span<const FE::level_set::FunctionalGroupDeclaration> declarations,
+    const FE::systems::OperatorStageMeasurementMetadata& level, FE::Real step_length,
+    std::uint64_t previous_state_revision, std::uint64_t endpoint_state_revision, std::span<const FE::Real> state)
+{
+    const FE::timestepping::AttemptStageState point{.level = level,
+                                                    .state = std::vector<FE::Real>(state.begin(), state.end())};
+    return FE::level_set::evaluateAcceptedInterfaceStages(system, declarations, std::span(&point, 1u), nullptr,
+                                                          step_length, previous_state_revision,
+                                                          endpoint_state_revision);
+}
+
+/// The blocks of @p lists in declaration order.
+inline std::vector<FE::level_set::AcceptedInterfaceStage> stageBlocks(
+    const std::vector<std::vector<FE::level_set::AcceptedInterfaceStage>>& lists)
+{
+    std::vector<FE::level_set::AcceptedInterfaceStage> blocks;
+    for (const auto& list : lists) {
+        blocks.insert(blocks.end(), list.begin(), list.end());
+    }
+    return blocks;
+}
 
 /**
  * @brief An accepted group of a test: the recorder's own form

@@ -178,7 +178,7 @@ recordAcceptedFunctionals(
 /**
  * @brief Record the initial accepted functional group (dt = 0), with the
  *        accepted contact stages of the initial state
- *        (Interfaces/ContactLineStageObservables).
+ *        (FE level_set::evaluateAcceptedInterfaceStages).
  */
 void recordInitialAcceptedFunctionalBaseline(
     const FE::systems::FESystemHandle& sim,

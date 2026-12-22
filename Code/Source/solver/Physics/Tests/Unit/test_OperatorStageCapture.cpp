@@ -5,7 +5,6 @@
  * See Copyright-SimVascular.txt for additional details.
  */
 
-#include "Physics/Formulations/NavierStokes/FreeSurface/ContactLineStageObservables.h"
 #include "Physics/Formulations/NavierStokes/NavierStokesPostProcessing.h"
 #include "Physics/Tests/Support/FunctionalGroupRecordBuilder.h"
 
@@ -1001,8 +1000,9 @@ TEST(OperatorStageCapture, StageEvaluationRefusesAnIncompleteProvenance)
     const auto evaluate = [&](const Level& level, Real step_length, std::uint64_t previous = 3u,
                               std::uint64_t endpoint = 5u) {
         try {
-            (void)free_surface::evaluateAcceptedFreeSurfaceContactStages(system, declarations, level, step_length,
-                                                                         previous, endpoint, solution);
+            const std::vector<ts::AttemptStageState> points{{.level = level, .state = solution}};
+            (void)svmp::FE::level_set::evaluateAcceptedInterfaceStages(system, declarations, points, nullptr,
+                                                                       step_length, previous, endpoint);
         } catch (const std::runtime_error& error) {
             return std::string(error.what());
         }

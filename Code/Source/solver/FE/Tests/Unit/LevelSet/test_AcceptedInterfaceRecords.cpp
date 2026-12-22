@@ -1036,15 +1036,22 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     auto without_stage = declaration(s, 30);
     without_stage.boundaries[0].tags = 0u;
     const std::vector<FunctionalGroupDeclaration> declarations{declaration(s, 21), without_stage};
-    const auto records = stageOnlyRecords(declarations, {stageAt(s, 0.5, 0.2, 0.3, 7u)});
+    const auto records = stageOnlyRecords(declarations, {{stageAt(s, 0.5, 0.2, 0.3, 7u)}, {}});
     ASSERT_EQ(records.size(), 2u);
     ASSERT_EQ(records[0].stages.size(), 1u);
     EXPECT_EQ(records[0].stages[0].stage_level, timestepping::endpointTimeLevel(0.5));
     EXPECT_TRUE(records[1].stages.empty());
     EXPECT_TRUE(records[0].values.empty());
-    EXPECT_THROW((void)stageOnlyRecords(declarations, {}), std::invalid_argument);
-    EXPECT_THROW((void)stageOnlyRecords(declarations, {stageAt(s, 0.5, 0.2, 0.3, 7u), stageAt(s, 0.5, 0.2, 0.3, 7u)}),
-                 std::invalid_argument);
+    // One block per evaluation point: a list of two blocks is one record's.
+    EXPECT_EQ(stageOnlyRecords(declarations, {{stageAt(s, 0.5, 0.2, 0.3, 7u), stageAt(s, 0.5, 0.2, 0.3, 7u)}, {}})
+                  .front()
+                  .stages.size(),
+              2u);
+    EXPECT_THROW((void)stageOnlyRecords(declarations, {}), std::invalid_argument) << "no list per declaration";
+    EXPECT_THROW((void)stageOnlyRecords(declarations, {{}, {}}), std::invalid_argument) << "a stage group without blocks";
+    EXPECT_THROW((void)stageOnlyRecords(declarations, {{stageAt(s, 0.5, 0.2, 0.3, 7u)}, {stageAt(s, 0.5, 0.2, 0.3, 7u)}}),
+                 std::invalid_argument)
+        << "blocks of a group without a stage boundary";
 
     EXPECT_EQ(interfaceStageCapturedFields(declarations), (std::vector<FieldId>{s.phi, s.w}));
     {
@@ -1085,7 +1092,7 @@ TEST(AcceptedInterfaceRecords, TheStageBlocksOfAnAttemptAreStagedBoundAndDiscard
     const std::vector<Real> endpoint{1.0, -2.0, 0.5};
     std::vector<timestepping::AttemptStageState> states(1u);
     states[0].state = {0.25, -0.0, 4.0};
-    r.history.stagePendingStages(stageOnlyRecords(r.history.declarations(), {stageAt(r.s, 0.5, 0.2, 0.3, 7u)}),
+    r.history.stagePendingStages(stageOnlyRecords(r.history.declarations(), {{stageAt(r.s, 0.5, 0.2, 0.3, 7u)}}),
                                  PendingStageEvidence{.stage_states = states,
                                                       .boundary_constraints = {{.interface_marker = 21}},
                                                       .endpoint_state_revision = systems::stateRevision(endpoint)},

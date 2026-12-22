@@ -5282,12 +5282,12 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
           activeFESystemCommunicator(*sim.fe_system));
   const auto declarations =
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).declarations();
-  EXPECT_THROW((void)evaluateAcceptedFreeSurfaceContactStages(
+  EXPECT_THROW((void)svmp::Physics::test::interfaceStagesAt(
       *sim.fe_system, declarations,
       svmp::FE::timestepping::endpointTimeLevel(0.10),
       rank == 0 ? 0.05 : 0.025, previous_state_revision,
       endpoint_state_revision, solution), std::runtime_error);
-  auto contact_stages = evaluateAcceptedFreeSurfaceContactStages(
+  auto contact_stage_lists = svmp::Physics::test::interfaceStagesAt(
       *sim.fe_system,
       declarations,
       svmp::FE::timestepping::endpointTimeLevel(svmp::FE::Real{0.10}),
@@ -5295,12 +5295,14 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       previous_state_revision,
       endpoint_state_revision,
       std::span<const svmp::FE::Real>(solution.data(), solution.size()));
+  ASSERT_EQ(contact_stage_lists.size(), 1u);
+  auto& contact_stages = contact_stage_lists.front();
   ASSERT_EQ(contact_stages.size(), 1u);
   const auto contact_stage_constraints =
       svmp::FE::level_set::captureAcceptedStageBoundaryConstraints(
           *sim.fe_system,
           declarations,
-          svmp::FE::level_set::stageOnlyRecords(declarations, contact_stages));
+          svmp::FE::level_set::stageOnlyRecords(declarations, contact_stage_lists));
   application::core::ResolvedLevelSetMaintenanceCompatibilityConfiguration contact_protection_request_configuration;
   contact_protection_request_configuration.transport.conservative_phase.phase_indicator.field_name =
       "phi";
@@ -5404,7 +5406,7 @@ TEST(ApplicationDriverLevelSetWorkflowsMPI,
       svmp::FE::Real{0.05},
       pre_maintenance_endpoint_state_revision,
       accepted_state_revision,
-      svmp::FE::level_set::stageOnlyRecords(declarations, contact_stages)));
+      svmp::FE::level_set::stageOnlyRecords(declarations, contact_stage_lists)));
   const auto functional_history =
       svmp::FE::level_set::functionalGroupHistory(std::as_const(*sim.fe_system)).history();
   ASSERT_EQ(functional_history.size(), 1u);

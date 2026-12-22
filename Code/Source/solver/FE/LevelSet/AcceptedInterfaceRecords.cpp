@@ -1220,21 +1220,19 @@ void FunctionalGroupHistory::bindPendingStagesToEndpoint(std::span<const Real> e
 // ---------------------------------------------------------------------------
 
 std::vector<FunctionalGroupRecord> stageOnlyRecords(std::span<const FunctionalGroupDeclaration> declarations,
-                                                    std::vector<AcceptedInterfaceStage> stages)
+                                                    std::vector<std::vector<AcceptedInterfaceStage>> stages)
 {
-    const auto stage_groups = static_cast<std::size_t>(std::count_if(
-        declarations.begin(), declarations.end(),
-        [](const FunctionalGroupDeclaration& declaration) { return hasStageBoundary(declaration); }));
-    if (stage_groups != stages.size()) {
-        throw std::invalid_argument("stageOnlyRecords: one stage block per declaration with a stage boundary is required.");
+    bool shaped = stages.size() == declarations.size();
+    for (std::size_t i = 0; shaped && i < declarations.size(); ++i) {
+        shaped = hasStageBoundary(declarations[i]) != stages[i].empty();
+    }
+    if (!shaped) {
+        throw std::invalid_argument("stageOnlyRecords: each declaration with a stage boundary has its stage blocks, "
+                                    "and every other declaration none.");
     }
     std::vector<FunctionalGroupRecord> records(declarations.size());
-    auto next = stages.begin();
     for (std::size_t i = 0; i < declarations.size(); ++i) {
-        if (hasStageBoundary(declarations[i])) {
-            records[i].stages.push_back(std::move(*next));
-            ++next;
-        }
+        records[i].stages = std::move(stages[i]);
     }
     return records;
 }
