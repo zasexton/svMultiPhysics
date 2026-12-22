@@ -647,6 +647,32 @@ const ConservativePhaseRequest* matchingConservativePhaseRequest(
   return first == requests.end() ? nullptr : &*first;
 }
 
+void appendPhaseIntegralAuditWords(CanonicalWords& words, const PhaseIntegralAudit& audit)
+{
+    appendCanonicalZeroExtended(words, audit.interface_marker);
+    interfaces::appendLevelSetGeometryRevisionWords(words, audit.raw_geometry_revision);
+    interfaces::appendLevelSetGeometryRevisionWords(words, audit.corrected_geometry_revision);
+    appendCanonicalWord(words, audit.raw_algebraic_revision);
+    appendCanonicalWord(words, audit.corrected_algebraic_revision);
+    appendCanonicalReal(words, audit.relative_tolerance);
+    appendCanonicalWord(words, audit.field_update_applied ? 1u : 0u);
+    appendCanonicalWord(words, audit.satisfied ? 1u : 0u);
+    for (const auto& side : audit.sides) {
+        appendCanonicalZeroExtended(words, side.side);
+        for (const Real value : {side.coefficient, side.raw_measure, side.corrected_measure, side.raw_weighted_measure,
+                                 side.corrected_weighted_measure, side.delta_norm, side.maximum_pointwise_norm,
+                                 side.integral_scale, side.reference_norm, side.allowed_delta}) {
+            appendCanonicalReal(words, value);
+        }
+        for (const auto* vector : {&side.raw_integral, &side.corrected_integral, &side.delta}) {
+            for (const Real value : *vector) {
+                appendCanonicalReal(words, value);
+            }
+        }
+        appendCanonicalWord(words, side.satisfied ? 1u : 0u);
+    }
+}
+
 } // namespace level_set
 } // namespace FE
 } // namespace svmp

@@ -12,9 +12,11 @@
 #include "Core/FEConfig.h"
 #include "Core/FEException.h"
 #include "Forms/FormExpr.h"
+#include "Geometry/CutQuadratureMapping.h"
 #include "Interfaces/LevelSetInterfaceDomain.h"
 #include "LevelSet/LevelSetConservativePhaseWorkflow.h"
 #include "LevelSet/LevelSetCutTopology.h"
+#include "LevelSet/LevelSetOptions.h"
 #include "LevelSet/Maintenance/LevelSetMaintenanceRequestSchedule.h"
 #include "LevelSet/Maintenance/MaintenanceSubstageLedger.h"
 #include "PostProcessing/DerivedResultRegistry.h"
@@ -24,6 +26,7 @@
 #include "Systems/FunctionalForms.h"
 #include "Systems/SnapshotFieldAccess.h"
 #include "Systems/SystemCollectives.h"
+#include "Systems/SystemState.h"
 #include "TimeStepping/DiscreteEnergyLaw.h"
 #include "TimeStepping/StepIntegration.h"
 
@@ -1923,6 +1926,1280 @@ timestepping::AttemptStageContext stageCaptureContext(const systems::FESystem& s
         .texts = data.texts,
         .slice_texts = data.slice_texts,
     };
+}
+
+// ---------------------------------------------------------------------------
+// Two-sided groups
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::uint32_t kAuditSwitch = static_cast<std::uint32_t>(TwoSidedStageSwitch::PhaseIntegralAudit);
+constexpr std::uint32_t kEvidenceSwitch = static_cast<std::uint32_t>(TwoSidedStageSwitch::SolveEvidence);
+constexpr std::array<geometry::CutIntegrationSide, 2> kSides{geometry::CutIntegrationSide::Negative,
+                                                             geometry::CutIntegrationSide::Positive};
+
+/// The gathered check-step flags of one catalogue (systems::gatherCheckStepFlags).
+using CheckStepFlags = std::vector<std::vector<systems::ChannelDeclaration>>;
+
+const RecordCatalogue& recordCatalogueOf(const TwoSidedStageDeclaration& declaration)
+{
+    if (!declaration.catalogue) {
+        throw std::invalid_argument("A two-sided group declaration has no record catalogue.");
+    }
+    return *declaration.catalogue;
+}
+
+const RecordCatalogue& evaluationCatalogueOf(const TwoSidedStageDeclaration& declaration)
+{
+    if (!declaration.evaluation_catalogue) {
+        throw std::invalid_argument("A two-sided group declaration has no evaluation catalogue.");
+    }
+    return *declaration.evaluation_catalogue;
+}
+
+const TwoSidedEvaluationData& evaluationDataOf(const TwoSidedStageDeclaration& declaration)
+{
+    if (!declaration.evaluation) {
+        throw std::invalid_argument("A two-sided group declaration has no evaluation data.");
+    }
+    return *declaration.evaluation;
+}
+
+/// The side of a slot's interface side (Minus: negative, Plus: positive).
+geometry::CutIntegrationSide slotSide(const FieldSlot& slot) noexcept
+{
+    return slot.requirement.interface_side == assembly::FieldEvaluationSide::Plus
+               ? geometry::CutIntegrationSide::Positive
+               : geometry::CutIntegrationSide::Negative;
+}
+
+/// Coefficient @p key of a declaration: its spec and its value (std::nullopt
+/// when the declaration does not hold it).
+struct KeyedCoefficient {
+    const params::Spec& spec;
+    std::optional<params::Value> value;
+};
+
+/// Coefficient @p key of @p declaration (systems::coefficientSpecIndex); a
+/// key its record catalogue does not declare is a defect of the data.
+KeyedCoefficient keyedCoefficient(const TwoSidedStageDeclaration& declaration, std::string_view key)
+{
+    const auto& specs = recordCatalogueOf(declaration).coefficient_specs;
+    const auto position = systems::coefficientSpecIndex(specs, key);
+    if (!position.has_value()) {
+        throw std::invalid_argument("A two-sided group's data names the coefficient '" + std::string(key) +
+                                    "', which its catalogue does not declare.");
+    }
+    return {.spec = specs[*position],
+            .value = *position < declaration.coefficients.size() ? declaration.coefficients[*position]
+                                                                 : std::nullopt};
+}
+
+/// Whether the declaration holds coefficient @p key.
+bool holdsCoefficient(const TwoSidedStageDeclaration& declaration, std::string_view key)
+{
+    return keyedCoefficient(declaration, key).value.has_value();
+}
+
+/// The effective value of coefficient @p key: its value or its spec's default.
+std::optional<params::Value> effectiveCoefficient(const TwoSidedStageDeclaration& declaration, std::string_view key)
+{
+    const auto coefficient = keyedCoefficient(declaration, key);
+    return params::valueOrDefault(coefficient.spec, coefficient.value);
+}
+
+/// The declared stabilisation coefficient of @p declaration as a real
+/// (coefficientReal of its spec and value).
+Real stabilizationCoefficient(const TwoSidedStageDeclaration& declaration, const TwoSidedStageTexts& texts)
+{
+    const auto coefficient = keyedCoefficient(declaration, texts.stabilization_coefficient);
+    return coefficientReal(coefficient.spec, coefficient.value);
+}
+
+/// The law's coefficient inputs: each coefficient's effective value as its
+/// reals in spec order (a real, an integer or a boolean as one real, a vector
+/// as its components; absent without a value or a default: +0.0), and per
+/// real whether the declaration holds its coefficient.
+void lawCoefficients(const TwoSidedStageDeclaration& declaration, std::vector<Real>& values,
+                     std::vector<std::uint8_t>& present)
+{
+    const auto& specs = recordCatalogueOf(declaration).coefficient_specs;
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const std::optional<params::Value> held =
+            i < declaration.coefficients.size() ? declaration.coefficients[i] : std::nullopt;
+        const auto effective = params::valueOrDefault(specs[i], held);
+        const std::uint8_t holds = held.has_value() ? 1u : 0u;
+        const auto append = [&](Real x) {
+            values.push_back(x);
+            present.push_back(holds);
+        };
+        if (!effective.has_value()) {
+            append(Real{0.0});
+            continue;
+        }
+        std::visit(
+            [&](const auto& x) {
+                using T = std::decay_t<decltype(x)>;
+                if constexpr (std::is_same_v<T, Real>) {
+                    append(x);
+                } else if constexpr (std::is_same_v<T, int>) {
+                    append(static_cast<Real>(x));
+                } else if constexpr (std::is_same_v<T, bool>) {
+                    append(x ? Real{1.0} : Real{0.0});
+                } else if constexpr (std::is_same_v<T, params::Vector3>) {
+                    for (const Real component : x) append(component);
+                } else {
+                    throw std::invalid_argument(
+                        "A two-sided group's law reads a coefficient that is not a real, an integer, a boolean or a "
+                        "three-component vector.");
+                }
+            },
+            *effective);
+    }
+}
+
+/// Whether the declaration's time word applies: its switch coefficient holds
+/// true (no switch: always).
+bool timeWordApplies(const TwoSidedStageDeclaration& declaration)
+{
+    const auto& data = evaluationDataOf(declaration);
+    if (data.time_word_switch.empty()) {
+        return true;
+    }
+    const auto value = effectiveCoefficient(declaration, data.time_word_switch);
+    return value.has_value() && params::get<bool>(*value).value_or(false);
+}
+
+/// Whether moment @p moment is sampled for @p declaration.
+bool momentPresent(const TwoSidedStageDeclaration& declaration, const TwoSidedMoment& moment)
+{
+    return moment.present_with.empty() ||
+           std::any_of(moment.present_with.begin(), moment.present_with.end(),
+                       [&](const std::string& key) { return holdsCoefficient(declaration, key); });
+}
+
+/// Enters into @p table what the evaluation of @p declaration knows before
+/// its samples: the evaluated snapshot's key, the time word when it applies
+/// (absent otherwise), the declared values and the coefficients entered as
+/// declared.
+void enterEvaluationInputs(RecordValues& table, const TwoSidedStageDeclaration& declaration,
+                           std::uint64_t snapshot_revision, Real time_word)
+{
+    const auto& data = evaluationDataOf(declaration);
+    table.set(data.snapshot_revision, snapshot_revision);
+    if (timeWordApplies(declaration)) {
+        table.set(data.time_word, time_word);
+    } else {
+        table.setAbsent(data.time_word);
+    }
+    enterDeclaredGroupValues(table, declaration.switches, declaration.coefficients, recordCatalogueOf(declaration));
+    for (const auto& [key, channel] : data.declared_as_is) {
+        const auto coefficient = keyedCoefficient(declaration, key);
+        if (coefficient.value.has_value()) {
+            table.set(channel, recordValueOf(*coefficient.value));
+        } else {
+            table.setAbsent(channel);
+        }
+    }
+}
+
+/// Enters the group samples of @p samples under the channels of @p data: per
+/// part the point count and the measure, per present moment its sums (a real
+/// or a real array), every absent moment's channel absent.
+void enterGroupSamples(RecordValues& table, const TwoSidedStageDeclaration& declaration,
+                       const interfaces::SnapshotSampleAccumulators::Group& group)
+{
+    const auto& data = evaluationDataOf(declaration);
+    for (std::size_t part = 0; part < data.frames.size(); ++part) {
+        table.set(data.frames[part].point_count, group.point_counts[part]);
+        table.set(data.frames[part].measure, group.measures[part]);
+    }
+    std::size_t offset = 0u;
+    for (const auto& moment : data.moments) {
+        if (!momentPresent(declaration, moment)) {
+            table.setAbsent(moment.channel);
+            continue;
+        }
+        const auto width = interfaces::sampleMomentWidth(moment.moment);
+        const auto first = group.sums.begin() + static_cast<std::ptrdiff_t>(offset);
+        if (width == 1u) {
+            table.set(moment.channel, *first);
+        } else {
+            table.set(moment.channel, std::vector<Real>(first, first + static_cast<std::ptrdiff_t>(width)));
+        }
+        offset += width;
+    }
+}
+
+/// The side names of @p declaration as instance names.
+std::vector<std::string_view> sideInstances(const TwoSidedStageDeclaration& declaration)
+{
+    const auto& sides = evaluationDataOf(declaration).sides;
+    return {sides[0], sides[1]};
+}
+
+/// The evaluation table of @p declaration before its derives: its inputs,
+/// the group samples @p group and the side names as the name list "sides".
+RecordValues evaluationTable(const TwoSidedStageDeclaration& declaration, std::uint64_t snapshot_revision,
+                             const interfaces::SnapshotSampleAccumulators::Group& group, Real time_word)
+{
+    RecordValues table;
+    enterEvaluationInputs(table, declaration, snapshot_revision, time_word);
+    enterGroupSamples(table, declaration, group);
+    const auto& sides = evaluationDataOf(declaration).sides;
+    table.setNames("sides", {sides[0], sides[1]});
+    return table;
+}
+
+/// Enters a record's rows (the table row and each side's row) into @p values.
+void enterRecordRows(RecordValues& values, const TwoSidedStageRecord& record)
+{
+    const auto& catalogue = recordCatalogueOf(record.declaration);
+    const auto& sides = evaluationDataOf(record.declaration).sides;
+    systems::setRowValues(values, catalogue, record.values);
+    for (std::size_t side = 0; side < 2u; ++side) {
+        systems::setRowValues(values, catalogue, record.sides[side], {}, std::string_view(sides[side]));
+    }
+    values.setNames("sides", {sides[0], sides[1]});
+}
+
+/// The rows of @p record as one table (enterRecordRows).
+RecordValues recordRows(const TwoSidedStageRecord& record)
+{
+    RecordValues values;
+    enterRecordRows(values, record);
+    return values;
+}
+
+/// The value of channel @p pattern ("{}" the side's name) of side @p side in
+/// @p rows, the rows of a record of @p declaration (recordRows), as a real
+/// array (a real as one component); empty when absent.
+std::vector<Real> sideReals(const RecordValues& rows, const TwoSidedStageDeclaration& declaration, std::size_t side,
+                            const std::string& pattern)
+{
+    const auto name = RecordValues::instanceText(pattern, evaluationDataOf(declaration).sides[side]);
+    const RecordValue* value = rows.find(name);
+    if (value == nullptr) {
+        throw std::invalid_argument("A two-sided record holds no value '" + name + "'.");
+    }
+    if (const auto* x = std::get_if<Real>(value)) {
+        return {*x};
+    }
+    if (const auto* x = std::get_if<std::vector<Real>>(value)) {
+        return *x;
+    }
+    return {};
+}
+
+/// The evaluated snapshot key (TwoSidedEvaluationData::snapshot_revision) in
+/// @p rows, the rows of a record of @p declaration.
+std::uint64_t evaluatedSnapshotKey(const RecordValues& rows, const TwoSidedStageDeclaration& declaration)
+{
+    const RecordValue* value = rows.find(evaluationDataOf(declaration).snapshot_revision);
+    const auto* key = value == nullptr ? nullptr : std::get_if<std::uint64_t>(value);
+    return key == nullptr ? 0u : *key;
+}
+
+/// The words of a record's rows: its table row, then each side's instance
+/// row (systems::appendCatalogueRowWords over the record catalogue).
+void appendTwoSidedRowWords(CanonicalWords& words, const TwoSidedStageRecord& record)
+{
+    const auto& catalogue = recordCatalogueOf(record.declaration);
+    systems::appendCatalogueRowWords(words, catalogue, record.values);
+    systems::appendCatalogueRowWords(words, catalogue, record.sides[0], true);
+    systems::appendCatalogueRowWords(words, catalogue, record.sides[1], true);
+}
+
+void appendSideEvidenceWords(CanonicalWords& words, const SideSolveEvidence& side)
+{
+    appendCanonicalZeroExtended(words, side.side);
+    for (const auto& evidence : side.aggregation) {
+        constraints::appendSmallCutAggregationEvidenceTokens(words, evidence);
+    }
+    appendCanonicalReal(words, side.stabilization.coefficient);
+    appendCanonicalOptional(words, side.stabilization.accepted_stage_work, appendCanonicalReal);
+    appendCanonicalString(words, side.stabilization.work_reason);
+    appendCanonicalZeroExtended(words, side.linear_scope);
+    appendCanonicalOptional(words, side.linear_iterations, appendCanonicalZeroExtended<int>);
+    appendCanonicalString(words, side.linear_reason);
+    appendCanonicalZeroExtended(words, side.nonlinear_scope);
+    appendCanonicalOptional(words, side.nonlinear_iterations, appendCanonicalZeroExtended<int>);
+    appendCanonicalString(words, side.nonlinear_reason);
+}
+
+void appendSolveEvidenceWords(CanonicalWords& words, const TwoSidedSolveEvidence& evidence)
+{
+    timestepping::appendAcceptedSolveTelemetryTokens(words, evidence.solve);
+    appendSideEvidenceWords(words, evidence.sides[0]);
+    appendSideEvidenceWords(words, evidence.sides[1]);
+}
+
+/// The words of a record: its declaration, its level, its marker, its
+/// geometry revision (the rank-local mesh revision excluded), its rows and
+/// its bound evidence.
+void appendTwoSidedRecordWords(CanonicalWords& words, const TwoSidedStageRecord& record)
+{
+    const auto declaration_words = twoSidedStageDeclarationWords(record.declaration);
+    words.insert(words.end(), declaration_words.begin(), declaration_words.end());
+    systems::record_support::appendOperatorStageMeasurementMetadata(words, record.stage);
+    appendCanonicalSignExtended(words, record.geometry_revision.interface_marker);
+    interfaces::appendLevelSetGeometryRevisionWords(words, record.geometry_revision);
+    appendTwoSidedRowWords(words, record);
+    appendCanonicalOptional(words, record.phase_integral_audit, appendPhaseIntegralAuditWords);
+    appendCanonicalOptional(words, record.solve_evidence, appendSolveEvidenceWords);
+}
+
+/// The texts of the store, set by the first declaration.
+const TwoSidedStageTexts& storeTexts(const TwoSidedStageStore& store)
+{
+    if (!store.texts.has_value()) {
+        throw std::invalid_argument("No two-sided group declaration has given the owner's texts.");
+    }
+    return *store.texts;
+}
+
+/**
+ * The two-sided records as an accepted group family
+ * (systems::AcceptedGroupFamily): the record words above; an accepted stamp
+ * needs a set-up system, finite values and a positive step length; a record
+ * was staged for its level's stamp; a pending record repeats its declaration
+ * and the group's level and carries exactly the evidence its switches
+ * require, each consistent; a replay repeats the rank-local mesh revision
+ * and stage geometry the words exclude.
+ */
+struct TwoSidedStageFamily {
+    const systems::FESystem& system;
+    const TwoSidedStageTexts& texts;
+
+    [[nodiscard]] bool declarationWords(CanonicalWords& words, const TwoSidedStageDeclaration& declaration) const
+    {
+        const auto declaration_words = twoSidedStageDeclarationWords(declaration);
+        words.insert(words.end(), declaration_words.begin(), declaration_words.end());
+        return false;
+    }
+    [[nodiscard]] bool recordWords(CanonicalWords& words, const TwoSidedStageRecord& record) const
+    {
+        appendTwoSidedRecordWords(words, record);
+        return false;
+    }
+    void requireAdmissible(const systems::AcceptedGroupStamp& accepted) const
+    {
+        refuseIf(!system.isSetup() || !system.dofHandler().isFinalized() || !std::isfinite(accepted.time) ||
+                     !std::isfinite(accepted.dt) || !(accepted.dt > Real{0.0}),
+                 texts.commit_admissible);
+    }
+    [[nodiscard]] systems::AcceptedGroupStamp stampOf(const TwoSidedStageRecord& record) const noexcept
+    {
+        return systems::acceptedGroupStamp(record.stage);
+    }
+    void requireConsistent(const TwoSidedStageRecord& pending, const TwoSidedStageDeclaration& declaration,
+                           const TwoSidedStageRecord& first) const
+    {
+        refuseIf(!sameTwoSidedStageDeclaration(pending.declaration, declaration) || pending.stage != first.stage ||
+                     pending.geometry_revision.interface_marker != pending.declaration.interface.interface_marker ||
+                     ((pending.declaration.switches & kAuditSwitch) != 0u) != pending.phase_integral_audit.has_value() ||
+                     ((pending.declaration.switches & kEvidenceSwitch) != 0u) != pending.solve_evidence.has_value(),
+                 texts.commit_pending);
+        if (pending.phase_integral_audit.has_value()) {
+            try {
+                requireConsistentPhaseIntegralAudit(*pending.phase_integral_audit, texts.audit_texts);
+            } catch (const std::invalid_argument& error) {
+                throw InvalidArgumentException(texts.commit_audit_prefix + error.what());
+            }
+            refuseIf(!pending.phase_integral_audit->satisfied ||
+                         pending.phase_integral_audit->interface_marker !=
+                             pending.declaration.interface.interface_marker ||
+                         pending.phase_integral_audit->raw_algebraic_revision != pending.stage.state_revision,
+                     texts.commit_audit);
+        }
+        if (pending.solve_evidence.has_value()) {
+            timestepping::validateAcceptedSolveTelemetry(pending.solve_evidence->solve, texts.telemetry_texts);
+            const auto coefficient = stabilizationCoefficient(pending.declaration, texts);
+            bool matches = true;
+            for (std::size_t side = 0; side < 2u; ++side) {
+                const auto& evidence = pending.solve_evidence->sides[side];
+                matches = matches && evidence.side == kSides[side] && evidence.stabilization.coefficient == coefficient &&
+                          !evidence.stabilization.accepted_stage_work.has_value() &&
+                          evidence.linear_scope == SideSolveScope::SharedCoupledSolve &&
+                          !evidence.linear_iterations.has_value() &&
+                          evidence.nonlinear_scope == SideSolveScope::SharedCoupledSolve &&
+                          !evidence.nonlinear_iterations.has_value();
+            }
+            refuseIf(!matches, texts.commit_evidence);
+        }
+    }
+    [[nodiscard]] bool sameLocalProvenance(const TwoSidedStageRecord& pending,
+                                           const TwoSidedStageRecord& accepted) const noexcept
+    {
+        return pending.local_mesh_revision == accepted.local_mesh_revision &&
+               pending.stage.expected_stage_geometry == accepted.stage.expected_stage_geometry;
+    }
+};
+
+/// The parent-cell measure of a cell of @p mesh, cached per cell.
+std::function<Real(GlobalIndex)> cachedParentMeasure(const assembly::IMeshAccess& mesh)
+{
+    auto measures = std::make_shared<std::map<GlobalIndex, Real>>();
+    return [mesh = &mesh, measures](GlobalIndex cell) {
+        const auto existing = measures->find(cell);
+        if (existing != measures->end()) {
+            return existing->second;
+        }
+        const auto value = geometry::physicalCellMeasureFromMapping(*mesh, cell);
+        measures->emplace(cell, value);
+        return value;
+    };
+}
+
+/// The check-step flags of the evaluation catalogue of @p declaration,
+/// gathered when its interface's declaration was installed
+/// (TwoSidedStageStore); a declaration that no installed declaration of its
+/// interface marker and evaluation catalogue matches is a defect.
+const CheckStepFlags& installedEvaluationStepFlags(const systems::FESystem& system,
+                                                   const TwoSidedStageDeclaration& declaration)
+{
+    const auto* store = system.findAttachment<TwoSidedStageStore>();
+    const auto* installed =
+        store == nullptr ? nullptr
+                         : declarationForMarker(std::span<const TwoSidedStageDeclaration>(store->groups.declarations),
+                                                declaration.interface.interface_marker);
+    if (installed == nullptr || (installed->evaluation_catalogue != declaration.evaluation_catalogue &&
+                                 !(evaluationCatalogueOf(*installed) == evaluationCatalogueOf(declaration)))) {
+        throw std::invalid_argument("A two-sided group is evaluated without an installed declaration of its interface "
+                                    "and evaluation catalogue.");
+    }
+    return store->check_step_flags[static_cast<std::size_t>(installed - store->groups.declarations.data())][1];
+}
+
+/// The rank-local samples of @p declaration on @p snapshot at @p state, with
+/// the leading local check steps of its evaluation catalogue run on them
+/// (@p step_flags: the catalogue's gathered flags).
+interfaces::SnapshotSampleAccumulators sampleTwoSidedGroup(const systems::FESystem& system,
+                                                           const TwoSidedStageDeclaration& declaration,
+                                                           const CheckStepFlags& step_flags,
+                                                           const interfaces::LevelSetGeometrySnapshot& snapshot,
+                                                           std::span<const Real> state, Real time_word,
+                                                           const TwoSidedStageEvaluationTexts& texts)
+{
+    const auto& data = evaluationDataOf(declaration);
+    const bool applies = timeWordApplies(declaration);
+    if (data.slot_texts.size() != declaration.fields.size()) {
+        throw std::invalid_argument("A two-sided group's data does not hold one evaluator text per field slot.");
+    }
+    // One evaluator per slot, as its shape reads it; then the inputs.
+    std::vector<interfaces::SnapshotVectorEvaluator> vectors(declaration.fields.size());
+    std::vector<interfaces::LevelSetGeometryScalarEvaluator> scalars(declaration.fields.size());
+    interfaces::SnapshotSampleSpec spec;
+    for (std::size_t i = 0; i < declaration.fields.size(); ++i) {
+        const auto& slot = declaration.fields[i];
+        const auto access = systems::snapshotFieldAccess(system, slot.requirement.field);
+        interfaces::SnapshotSlotSample sample{.side = slotSide(slot)};
+        if (slot.shape == systems::FieldShapeKind::VectorField) {
+            vectors[i] = interfaces::makeSnapshotVectorFieldEvaluator(access, state, data.slot_texts[i].context,
+                                                                     /*allow_scalar_product_fast_path=*/true,
+                                                                     data.slot_texts[i].field_name);
+            sample.vector = &vectors[i];
+        } else {
+            scalars[i] = interfaces::makeSnapshotScalarFieldEvaluator(access, state, data.slot_texts[i].context);
+            sample.scalar = &scalars[i];
+        }
+        spec.slots.push_back(sample);
+    }
+    if (!snapshot.revision().complete() ||
+        snapshot.revision().interface_marker != declaration.interface.interface_marker || !std::isfinite(time_word) ||
+        (applies && !(time_word > Real{0.0}))) {
+        throw std::invalid_argument(std::string(texts.local_inputs));
+    }
+    spec.volume_reads = data.volume_reads;
+    spec.trace_reads = data.trace_reads;
+    spec.jump_pairs = data.jump_pairs;
+    spec.parent_measure = cachedParentMeasure(system.meshAccess());
+    lawCoefficients(declaration, spec.group_coefficients, spec.group_coefficient_present);
+    spec.group_coefficients.push_back(time_word);
+    spec.group_coefficient_present.push_back(applies ? 1u : 0u);
+    spec.law = declaration.point_law;
+    spec.law_output_count = data.law_output_count;
+    for (const auto& moment : data.moments) {
+        if (momentPresent(declaration, moment)) {
+            spec.moments.push_back(moment.moment);
+        }
+    }
+    spec.texts = texts.samples;
+    auto samples = interfaces::sampleSnapshot(snapshot, spec);
+    // The leading check steps on this rank's own samples.
+    if (data.local_check_steps > 0u) {
+        const auto table =
+            evaluationTable(declaration, snapshot.revision().snapshot_revision_key, *samples.group, time_word);
+        if (const auto failure = systems::firstCatalogueCheckFailure(evaluationCatalogueOf(declaration), step_flags,
+                                                                     table, data.local_check_steps)) {
+            throw std::invalid_argument(std::string(*failure));
+        }
+    }
+    return samples;
+}
+
+/// The evaluated record of @p declaration from its reduced samples: the
+/// evaluation table derived and checked (@p step_flags: the evaluation
+/// catalogue's gathered flags), the record's rows read from it.
+TwoSidedStageRecord finalizeTwoSidedGroup(const TwoSidedStageDeclaration& declaration,
+                                          const CheckStepFlags& step_flags,
+                                          const interfaces::LevelSetGeometrySnapshot& snapshot,
+                                          const interfaces::SnapshotSampleAccumulators::Group& group, Real time_word)
+{
+    const auto& catalogue = evaluationCatalogueOf(declaration);
+    auto table = evaluationTable(declaration, snapshot.revision().snapshot_revision_key, group, time_word);
+    const auto instances = sideInstances(declaration);
+    systems::deriveChannels(catalogue.channels, table, instances);
+    if (const auto failure = systems::firstCatalogueCheckFailure(catalogue, step_flags, table)) {
+        throw std::invalid_argument(std::string(*failure));
+    }
+    const auto& record_catalogue = recordCatalogueOf(declaration);
+    TwoSidedStageRecord record;
+    record.declaration = declaration;
+    record.geometry_revision = snapshot.revision();
+    record.local_mesh_revision = snapshot.localMeshRevision();
+    record.values = systems::rowFromValues<RecordValue>(record_catalogue, table);
+    for (std::size_t side = 0; side < 2u; ++side) {
+        record.sides[side] = systems::rowFromValues<RecordValue>(record_catalogue, table, {}, instances[side]);
+    }
+    return record;
+}
+
+} // namespace
+
+CanonicalWords twoSidedStageDeclarationWords(const TwoSidedStageDeclaration& declaration)
+{
+    CanonicalWords words;
+    appendInterfaceIdentityWords(words, declaration.interface);
+    appendFieldSlotWords(words, declaration.fields);
+    appendCanonicalString(words, declaration.operator_tag);
+    appendCanonicalWord(words, declaration.switches);
+    appendCoefficientWords(words, declaration.coefficients);
+    appendCanonicalString(words, declaration.owner);
+    return words;
+}
+
+bool sameTwoSidedStageDeclaration(const TwoSidedStageDeclaration& a, const TwoSidedStageDeclaration& b)
+{
+    return twoSidedStageDeclarationWords(a) == twoSidedStageDeclarationWords(b);
+}
+
+TwoSidedStageHistory::TwoSidedStageHistory(systems::FESystem& system)
+    : system_(&system), store_(&system.attachment<TwoSidedStageStore>())
+{
+}
+
+std::span<const TwoSidedStageDeclaration> TwoSidedStageHistory::declarations() const noexcept
+{
+    return store_->groups.declarations;
+}
+
+std::span<const TwoSidedStageRecord> TwoSidedStageHistory::pending() const noexcept
+{
+    return store_->groups.pending;
+}
+
+std::span<const TwoSidedStageRecord> TwoSidedStageHistory::history() const noexcept
+{
+    return store_->groups.history;
+}
+
+const std::optional<TwoSidedStageTexts>& TwoSidedStageHistory::texts() const noexcept
+{
+    return store_->texts;
+}
+
+void TwoSidedStageHistory::declare(TwoSidedStageDeclaration declaration, const TwoSidedStageTexts& texts)
+{
+    systems::AcceptedStageRecords groups(store_->groups);
+    const auto& catalogue = recordCatalogueOf(declaration);
+    const auto& evaluation_catalogue = evaluationCatalogueOf(declaration);
+    (void)evaluationDataOf(declaration);
+    refuseIf(system_->isSetup() || !groups.declarationsOpen(), texts.declarations_closed);
+    const int dimension = system_->hasMeshAccess() ? system_->meshAccess().dimension() : 0;
+    const auto& interface = declaration.interface;
+    if (declaration.coefficients.size() != catalogue.coefficient_specs.size()) {
+        throw std::invalid_argument("A two-sided group declaration does not hold one value per coefficient.");
+    }
+    refuseIf(interface.interface_marker < 0 || declaration.operator_tag.empty() || !namedText(interface.domain_id) ||
+                 !namedText(declaration.owner) || !std::isfinite(interface.isovalue) ||
+                 systems::firstInadmissibleCoefficient(catalogue.coefficient_specs, catalogue.coefficient_conditions,
+                                                       declaration.switches, declaration.coefficients, dimension)
+                     .has_value(),
+             texts.declaration_invalid);
+    // The fields (the level-set field, then each slot's): each registered and
+    // distinct from every later one, interleaved.
+    std::vector<FieldId> fields{interface.level_set_field};
+    for (const auto& slot : declaration.fields) {
+        fields.push_back(slot.requirement.field);
+    }
+    for (std::size_t index = 0; index < fields.size(); ++index) {
+        refuseIf(!system_->hasField(fields[index]), texts.field_unknown);
+        for (std::size_t other = index + 1u; other < fields.size(); ++other) {
+            refuseIf(fields[index] == fields[other], texts.fields_not_distinct);
+        }
+    }
+    bool shapes_hold = fieldShapeHolds(system_->fieldRecord(interface.level_set_field),
+                                       systems::FieldShapeKind::ScalarField, systems::FieldScope::VolumeCell, 0);
+    for (const auto& slot : declaration.fields) {
+        shapes_hold = shapes_hold && fieldSlotHolds(*system_, slot, dimension);
+    }
+    refuseIf(!shapes_hold, texts.field_shapes);
+    // An identical re-declaration is a replay; another one of the marker a conflict.
+    if (const auto* existing = declarationForMarker(groups.declarations(), interface.interface_marker)) {
+        refuseIf(!sameTwoSidedStageDeclaration(*existing, declaration), texts.conflicting_owner);
+        return;
+    }
+    std::array<std::vector<std::vector<systems::ChannelDeclaration>>, 2> step_flags{
+        systems::gatherCheckStepFlags(catalogue), systems::gatherCheckStepFlags(evaluation_catalogue)};
+    if (!store_->texts.has_value()) {
+        store_->texts = texts;
+    }
+    groups.declare(std::move(declaration));
+    store_->check_step_flags.push_back(std::move(step_flags));
+    sortByInterfaceMarker(store_->groups.declarations, store_->check_step_flags);
+}
+
+void TwoSidedStageHistory::stage(systems::OperatorStageMeasurementMetadata level,
+                                 std::span<const TwoSidedStageRecord> records)
+{
+    const auto& texts = storeTexts(*store_);
+    const auto collective = systems::activeCollectiveCommunicator(*system_);
+    systems::AcceptedStageRecords groups(store_->groups);
+    const auto& declarations = store_->groups.declarations;
+    // The words hold no value without cross-rank identity, so the opaque flag
+    // of the agreed word preflight stays clear.
+    const auto stage_words = [&](CanonicalWords& words, bool& /*opaque*/) {
+        std::sort(level.derivative_fields.begin(), level.derivative_fields.end());
+        level.derivative_fields.erase(std::unique(level.derivative_fields.begin(), level.derivative_fields.end()),
+                                      level.derivative_fields.end());
+        // The neutral identities of the issued level; a failure takes the text
+        // of the parameter shape its integrator certifies.
+        const auto identities = systems::operatorStageTimeIdentities(level, 64.0);
+        refuseIf(!system_->isSetup() || !system_->dofHandler().isFinalized() || groups.transactionActive() ||
+                     !store_->groups.pending.empty() || !level.capabilities.observation_available ||
+                     level.prospective_accepted_step == 0u || !identities.finite_times || !identities.positive_step ||
+                     !identities.stage_fraction || level.state_revision == 0u || level.rate_revision == 0u ||
+                     records.size() != declarations.size(),
+                 texts.stage_invalid);
+        refuseIf(!identities.end_time, texts.stage_end_time);
+        if (!level.capabilities.exact_capture_required) {
+            refuseIf(!identities.shape || !identities.state_time || !identities.rate_time, texts.stage_endpoint_times);
+        } else {
+            refuseIf(!identities.shape || !identities.rate_stencil_time || !identities.state_time ||
+                         !identities.rate_time,
+                     texts.stage_capture_times);
+        }
+        for (const auto field : level.derivative_fields) {
+            refuseIf(!system_->hasField(field), texts.stage_derivative_unknown);
+        }
+        if (!declarations.empty()) {
+            const auto& mesh = system_->meshAccess();
+            refuseIf(!level.expected_stage_geometry.has_value() || !mesh.revisionTrackingAvailable() ||
+                         systems::record_support::captureOperatorStageGeometry(mesh) != *level.expected_stage_geometry,
+                     texts.stage_geometry);
+        }
+        for (std::size_t index = 0; index < records.size(); ++index) {
+            const auto& declaration = declarations[index];
+            const auto& supplied = records[index];
+            const auto& revision = supplied.geometry_revision;
+            const auto& local = supplied.local_mesh_revision;
+            const auto& expected = *level.expected_stage_geometry;
+            const auto source_id =
+                interfaces::LevelSetInterfaceSource::fromField(declaration.interface.level_set_field).identifier();
+            refuseIf((index != 0u &&
+                      declaration.interface.interface_marker <= declarations[index - 1u].interface.interface_marker) ||
+                         supplied.declaration.interface.interface_marker != declaration.interface.interface_marker ||
+                         revision.source_id != source_id ||
+                         revision.interface_marker != declaration.interface.interface_marker ||
+                         revision.domain_id != declaration.interface.domain_id ||
+                         revision.isovalue != declaration.interface.isovalue || !revision.complete() ||
+                         revision.snapshot_revision_key !=
+                             evaluatedSnapshotKey(recordRows(supplied), supplied.declaration) ||
+                         local.mesh_geometry_revision != expected.geometry_revision ||
+                         local.mesh_topology_revision != expected.topology_revision ||
+                         local.ownership_revision != expected.ownership_revision ||
+                         local.numbering_revision != expected.numbering_revision,
+                     texts.stage_supplied_state);
+            // The record catalogue's check steps over the record's values, the
+            // declared values and the level's rate-stencil time.
+            RecordValues values;
+            enterRecordRows(values, supplied);
+            enterDeclaredGroupValues(values, declaration.switches, declaration.coefficients,
+                                     recordCatalogueOf(declaration));
+            values.set("level.rate_stencil_time", level.rate_stencil_time);
+            if (const auto failure = systems::firstCatalogueCheckFailure(
+                    recordCatalogueOf(declaration), store_->check_step_flags[index][0], values)) {
+                refuse(std::string(*failure));
+            }
+        }
+        appendCanonicalWord(words, static_cast<std::uint64_t>(declarations.size()));
+        appendCanonicalWord(words, groups.declarationsFrozen() ? 1u : 0u);
+        for (const auto& declaration : declarations) {
+            const auto declaration_words = twoSidedStageDeclarationWords(declaration);
+            words.insert(words.end(), declaration_words.begin(), declaration_words.end());
+        }
+        systems::record_support::appendOperatorStageMeasurementMetadata(words, level);
+        appendCanonicalWord(words, static_cast<std::uint64_t>(store_->groups.history.size()));
+        appendCanonicalSequence(words, records, [](CanonicalWords& out, const TwoSidedStageRecord& record) {
+            appendCanonicalSignExtended(out, record.geometry_revision.interface_marker);
+            interfaces::appendLevelSetGeometryRevisionWords(out, record.geometry_revision);
+            appendTwoSidedRowWords(out, record);
+        });
+    };
+    systems::requireAgreedRecordWords(collective, texts.stage_words, stage_words);
+    if (declarations.empty()) {
+        return;
+    }
+    // One record per declaration, staged with the accepted-history room
+    // reserved while the candidate can still be discarded.
+    const auto staged_group = [&] {
+        std::vector<TwoSidedStageRecord> staged;
+        staged.reserve(records.size());
+        for (std::size_t index = 0; index < records.size(); ++index) {
+            auto record = records[index];
+            record.declaration = declarations[index];
+            record.stage = level;
+            record.phase_integral_audit.reset();
+            record.solve_evidence.reset();
+            staged.push_back(std::move(record));
+        }
+        return staged;
+    };
+    groups.stagePendingCollectively(collective, staged_group, texts.stage_reserve_phase, texts.stage_reserve_remote,
+                                    texts.stage_reserve_overflow);
+}
+
+void TwoSidedStageHistory::bindPhaseIntegralAudits(std::span<const PhaseIntegralAudit> audits)
+{
+    const auto& texts = storeTexts(*store_);
+    const auto collective = systems::activeCollectiveCommunicator(*system_);
+    systems::AcceptedStageRecords groups(store_->groups);
+    const auto& declarations = store_->groups.declarations;
+    const auto& pending = store_->groups.pending;
+    std::vector<PhaseIntegralAudit> staged;
+    const auto binding_words = [&](CanonicalWords& words, bool& /*opaque*/) {
+        const auto required = static_cast<std::size_t>(
+            std::count_if(declarations.begin(), declarations.end(),
+                          [](const TwoSidedStageDeclaration& d) { return (d.switches & kAuditSwitch) != 0u; }));
+        refuseIf(!system_->isSetup() || groups.transactionActive() || pending.size() != declarations.size() ||
+                     audits.size() != required,
+                 texts.audit_coverage);
+        staged.assign(audits.begin(), audits.end());
+        std::size_t next = 0u;
+        for (const auto& record : pending) {
+            refuseIf(record.phase_integral_audit.has_value(), texts.audit_bound);
+            if ((record.declaration.switches & kAuditSwitch) == 0u) {
+                continue;
+            }
+            const auto& audit = staged[next++];
+            try {
+                requireConsistentPhaseIntegralAudit(audit, texts.audit_texts);
+            } catch (const std::invalid_argument& error) {
+                throw InvalidArgumentException(texts.audit_prefix + error.what());
+            }
+            const auto& channels = evaluationDataOf(record.declaration).audit_channels;
+            const auto rows = recordRows(record);
+            bool sides_match = true;
+            for (std::size_t side = 0; side < 2u; ++side) {
+                const auto& audited = audit.sides[side];
+                const auto coefficient = sideReals(rows, record.declaration, side, channels.coefficient);
+                const auto measure = sideReals(rows, record.declaration, side, channels.measure);
+                const auto weighted = sideReals(rows, record.declaration, side, channels.weighted_measure);
+                const auto integral = sideReals(rows, record.declaration, side, channels.integral);
+                sides_match = sides_match && audited.side == kSides[side] && coefficient.size() == 1u &&
+                              audited.coefficient == coefficient[0] && measure.size() == 1u &&
+                              audited.raw_measure == measure[0] && weighted.size() == 1u &&
+                              audited.raw_weighted_measure == weighted[0] && integral.size() == 3u &&
+                              std::equal(integral.begin(), integral.end(), audited.raw_integral.begin());
+            }
+            refuseIf(!audit.satisfied || audit.interface_marker != record.declaration.interface.interface_marker ||
+                         !sameGeometryRevision(audit.raw_geometry_revision, record.geometry_revision) ||
+                         audit.raw_algebraic_revision != record.stage.state_revision || !sides_match,
+                     texts.audit_mismatch);
+        }
+        appendCanonicalSequence(words, staged, appendPhaseIntegralAuditWords);
+    };
+    systems::requireAgreedRecordWords(collective, texts.audit_words, binding_words);
+    static_assert(std::is_nothrow_move_constructible_v<PhaseIntegralAudit>);
+    std::size_t next = 0u;
+    for (auto& record : groups.mutablePending()) {
+        if ((record.declaration.switches & kAuditSwitch) != 0u) {
+            record.phase_integral_audit.emplace(std::move(staged[next++]));
+        }
+    }
+}
+
+void TwoSidedStageHistory::bindSolveEvidence(timestepping::AcceptedSolveTelemetry solve,
+                                             std::span<const constraints::SmallCutAggregationRefreshReport> reports)
+{
+    const auto& texts = storeTexts(*store_);
+    const auto collective = systems::activeCollectiveCommunicator(*system_);
+    systems::AcceptedStageRecords groups(store_->groups);
+    const auto& declarations = store_->groups.declarations;
+    const auto& pending = store_->groups.pending;
+    std::vector<std::pair<std::size_t, TwoSidedSolveEvidence>> staged;
+    const auto binding_words = [&](CanonicalWords& words, bool& /*opaque*/) {
+        const auto required = static_cast<std::size_t>(
+            std::count_if(declarations.begin(), declarations.end(),
+                          [](const TwoSidedStageDeclaration& d) { return (d.switches & kEvidenceSwitch) != 0u; }));
+        refuseIf(!system_->isSetup() || groups.transactionActive() || pending.size() != declarations.size() ||
+                     required == 0u,
+                 texts.evidence_coverage);
+        timestepping::validateAcceptedSolveTelemetry(solve, texts.telemetry_texts);
+        staged.reserve(required);
+        for (std::size_t index = 0; index < pending.size(); ++index) {
+            const auto& record = pending[index];
+            refuseIf(record.solve_evidence.has_value(), texts.evidence_bound);
+            if ((record.declaration.switches & kEvidenceSwitch) == 0u) {
+                continue;
+            }
+            const auto& slots = record.declaration.fields;
+            std::vector<const constraints::SmallCutAggregationRefreshReport*> matched(slots.size(), nullptr);
+            for (const auto& report : reports) {
+                if (report.interface_marker != record.declaration.interface.interface_marker) {
+                    continue;
+                }
+                const auto slot = std::find_if(slots.begin(), slots.end(), [&](const FieldSlot& candidate) {
+                    return candidate.requirement.field == report.field;
+                });
+                refuseIf(slot == slots.end(), texts.evidence_unexpected_field);
+                const auto position = static_cast<std::size_t>(std::distance(slots.begin(), slot));
+                refuseIf(matched[position] != nullptr || report.active_side != slotSide(*slot),
+                         texts.evidence_duplicate);
+                matched[position] = &report;
+            }
+            refuseIf(std::any_of(matched.begin(), matched.end(),
+                                 [](const auto* report) { return report == nullptr; }),
+                     texts.evidence_incomplete);
+            std::vector<constraints::SmallCutAggregationEvidence> compact(slots.size());
+            for (std::size_t position = 0; position < slots.size(); ++position) {
+                compact[position] = constraints::compactSmallCutAggregationEvidence(
+                    *matched[position], record.geometry_revision, texts.aggregation_texts);
+                refuseIf(position != 0u && compact[position].geometry_identity != compact.front().geometry_identity,
+                         texts.evidence_geometry);
+            }
+            TwoSidedSolveEvidence evidence{.solve = solve};
+            const auto coefficient = stabilizationCoefficient(record.declaration, texts);
+            for (std::size_t side = 0; side < 2u; ++side) {
+                auto& entry = evidence.sides[side];
+                entry.side = kSides[side];
+                for (std::size_t position = 0; position < slots.size(); ++position) {
+                    if (slotSide(slots[position]) == kSides[side]) {
+                        entry.aggregation.push_back(std::move(compact[position]));
+                    }
+                }
+                entry.stabilization = StabilizationEvidence{
+                    .coefficient = coefficient, .accepted_stage_work = std::nullopt,
+                    .work_reason = texts.stabilization_reason};
+                entry.linear_reason = texts.iteration_reason;
+                entry.nonlinear_reason = texts.iteration_reason;
+            }
+            staged.emplace_back(index, std::move(evidence));
+        }
+        appendCanonicalSequence(words, staged, [](CanonicalWords& out, const auto& entry) {
+            appendCanonicalWord(out, static_cast<std::uint64_t>(entry.first));
+            appendSolveEvidenceWords(out, entry.second);
+        });
+    };
+    systems::requireAgreedRecordWords(collective, texts.evidence_words, binding_words);
+    static_assert(std::is_nothrow_move_constructible_v<TwoSidedSolveEvidence>);
+    for (auto& [index, evidence] : staged) {
+        groups.mutablePending()[index].solve_evidence.emplace(std::move(evidence));
+    }
+}
+
+void TwoSidedStageHistory::discardPending() noexcept
+{
+    systems::AcceptedStageRecords groups(store_->groups);
+    groups.discardPending();
+}
+
+void TwoSidedStageHistory::commitAccepted(std::uint64_t step, Real time, Real dt)
+{
+    const auto& texts = storeTexts(*store_);
+    const auto collective = systems::activeCollectiveCommunicator(*system_);
+    systems::AcceptedStageRecords groups(store_->groups);
+    const auto first = groups.commitAcceptedGroup(collective,
+                                                  systems::AcceptedGroupStamp{.step = step, .time = time, .dt = dt},
+                                                  TwoSidedStageFamily{.system = *system_, .texts = texts}, texts.commit);
+    if (!first.has_value() || collective.rank() != 0) {
+        return;
+    }
+    try {
+        const auto& history = store_->groups.history;
+        for (std::size_t index = *first; index < history.size(); ++index) {
+            logRecord(renderRecord(texts.record_layout, twoSidedStageRecordValues(history[index], step)));
+        }
+    } catch (...) {
+        // The accepted history is authoritative; its printed record is best effort.
+    }
+}
+
+ConstTwoSidedStageHistory::ConstTwoSidedStageHistory(const systems::FESystem& system) noexcept
+    : store_(system.findAttachment<TwoSidedStageStore>())
+{
+}
+
+std::span<const TwoSidedStageDeclaration> ConstTwoSidedStageHistory::declarations() const noexcept
+{
+    return store_ == nullptr ? std::span<const TwoSidedStageDeclaration>{}
+                             : std::span<const TwoSidedStageDeclaration>(store_->groups.declarations);
+}
+
+std::span<const TwoSidedStageRecord> ConstTwoSidedStageHistory::pending() const noexcept
+{
+    return store_ == nullptr ? std::span<const TwoSidedStageRecord>{}
+                             : std::span<const TwoSidedStageRecord>(store_->groups.pending);
+}
+
+std::span<const TwoSidedStageRecord> ConstTwoSidedStageHistory::history() const noexcept
+{
+    return store_ == nullptr ? std::span<const TwoSidedStageRecord>{}
+                             : std::span<const TwoSidedStageRecord>(store_->groups.history);
+}
+
+TwoSidedStageHistory twoSidedStageHistory(systems::FESystem& system)
+{
+    return TwoSidedStageHistory(system);
+}
+
+ConstTwoSidedStageHistory twoSidedStageHistory(const systems::FESystem& system) noexcept
+{
+    return ConstTwoSidedStageHistory(system);
+}
+
+std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(const systems::FESystem& system,
+                                                        std::span<const TwoSidedStageDeclaration> declarations,
+                                                        std::span<const Real> state, Real time_word,
+                                                        const systems::CollectiveCommunicator& comm,
+                                                        const TwoSidedStageEvaluationTexts& texts)
+{
+    const std::array<Real, 1> count{static_cast<Real>(declarations.size())};
+    systems::requireCoefficientWordConsensus(count, comm, texts.coverage_differs);
+    if (declarations.empty()) {
+        return {};
+    }
+    const auto* context = system.cutIntegrationContext();
+    if (systems::collectiveMinDouble(context != nullptr ? 1.0 : 0.0, comm) != 1.0 ||
+        systems::collectiveMinDouble(state.empty() ? 0.0 : 1.0, comm) != 1.0 ||
+        systems::collectiveMinDouble(static_cast<double>(state.size()), comm) !=
+            systems::collectiveMaxDouble(static_cast<double>(state.size()), comm)) {
+        throw std::runtime_error(std::string(texts.inputs_differ));
+    }
+    context->assertAllLevelSetGeometrySnapshotsCurrent(system.meshAccess());
+    std::vector<TwoSidedStageRecord> records;
+    records.reserve(declarations.size());
+    for (const auto& declaration : declarations) {
+        const auto source_id =
+            interfaces::LevelSetInterfaceSource::fromField(declaration.interface.level_set_field).identifier();
+        const auto found = context->levelSetGeometrySnapshotForInterface(
+            declaration.interface.interface_marker, declaration.interface.domain_id, source_id,
+            declaration.interface.isovalue);
+        if (systems::collectiveMinDouble(found != nullptr ? 1.0 : 0.0, comm) != 1.0) {
+            throw std::runtime_error(RecordValues::instanceText(
+                texts.snapshot_missing, std::to_string(declaration.interface.interface_marker)));
+        }
+        const auto& snapshot = *found;
+        const auto [minimum_revision, maximum_revision] =
+            systems::collectiveMinMaxUint64(snapshot.revision().snapshot_revision_key, comm);
+        if (minimum_revision == 0u || minimum_revision != maximum_revision) {
+            throw std::runtime_error(std::string(texts.snapshot_revision_differs));
+        }
+        std::optional<interfaces::SnapshotSampleAccumulators> local;
+        const CheckStepFlags* step_flags = nullptr;
+        std::exception_ptr local_failure;
+        try {
+            step_flags = &installedEvaluationStepFlags(system, declaration);
+            local.emplace(sampleTwoSidedGroup(system, declaration, *step_flags, snapshot, state, time_word, texts));
+        } catch (...) {
+            local_failure = std::current_exception();
+        }
+        if (systems::collectiveAnyTrue(local_failure != nullptr, comm)) {
+            if (local_failure != nullptr) {
+                std::rethrow_exception(local_failure);
+            }
+            throw std::runtime_error(std::string(texts.remote_failure));
+        }
+        auto samples = std::move(*local);
+        // The presence of each optional moment, agreed before the reduction.
+        for (const auto& moment : evaluationDataOf(declaration).moments) {
+            if (moment.present_with.empty()) {
+                continue;
+            }
+            const std::array<Real, 1> present{momentPresent(declaration, moment) ? Real{1.0} : Real{0.0}};
+            systems::requireCoefficientWordConsensus(present, comm, texts.presence_differs);
+        }
+        interfaces::reduceSnapshotSamples(samples, comm);
+        records.push_back(finalizeTwoSidedGroup(declaration, *step_flags, snapshot, *samples.group, time_word));
+    }
+    return records;
+}
+
+PhaseIntegralState twoSidedPhaseIntegralState(const TwoSidedStageRecord& record, std::uint64_t algebraic_revision)
+{
+    const auto& channels = evaluationDataOf(record.declaration).audit_channels;
+    const auto rows = recordRows(record);
+    PhaseIntegralState state{.geometry_revision = record.geometry_revision,
+                             .evaluated_snapshot_revision_key = evaluatedSnapshotKey(rows, record.declaration),
+                             .algebraic_revision = algebraic_revision};
+    // Each channel holds its components: a real, or the integral's three.
+    const auto reals = [&](std::size_t side, const std::string& pattern, std::size_t components) {
+        auto values = sideReals(rows, record.declaration, side, pattern);
+        if (values.size() != components) {
+            throw std::invalid_argument(
+                "A two-sided record's phase-integral channel '" +
+                RecordValues::instanceText(pattern, evaluationDataOf(record.declaration).sides[side]) +
+                "' is absent or does not hold " + std::to_string(components) + " components.");
+        }
+        return values;
+    };
+    for (std::size_t side = 0; side < 2u; ++side) {
+        auto& entry = state.sides[side];
+        entry.side = kSides[side];
+        entry.coefficient = reals(side, channels.coefficient, 1u)[0];
+        entry.measure = reals(side, channels.measure, 1u)[0];
+        entry.weighted_measure = reals(side, channels.weighted_measure, 1u)[0];
+        const auto integral = reals(side, channels.integral, entry.integral.size());
+        std::copy(integral.begin(), integral.end(), entry.integral.begin());
+        entry.maximum_pointwise_norm = reals(side, channels.maximum_pointwise_norm, 1u)[0];
+    }
+    return state;
+}
+
+std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(const systems::FESystem& system,
+                                                            std::span<const ConservativePhaseRequest> requests,
+                                                            std::span<const Real> corrected_state,
+                                                            std::uint64_t corrected_revision, Real time_word,
+                                                            const systems::CollectiveCommunicator& comm,
+                                                            const PhaseIntegralBatchTexts& texts)
+{
+    const ConstTwoSidedStageHistory history(system);
+    const auto declarations = history.declarations();
+    const auto pending = history.pending();
+    std::vector<TwoSidedStageDeclaration> required;
+    std::vector<std::size_t> required_indices;
+    std::vector<Real> tolerances;
+    systems::runCollectivePreparation(comm, texts.preparation_phase, [&] {
+        if (pending.size() != declarations.size() || corrected_revision == 0u || !std::isfinite(time_word) ||
+            !(time_word > Real{0.0})) {
+            throw std::runtime_error(std::string(texts.pending_incomplete));
+        }
+        for (std::size_t index = 0; index < declarations.size(); ++index) {
+            const auto& declaration = declarations[index];
+            if ((declaration.switches & kAuditSwitch) == 0u) {
+                continue;
+            }
+            const auto& level_set_name = system.fieldRecord(declaration.interface.level_set_field).name;
+            std::size_t count = 0u;
+            const auto* request =
+                matchingConservativePhaseRequest(requests, declaration.interface, level_set_name, count);
+            if (count != 1u || !sameTwoSidedStageDeclaration(pending[index].declaration, declaration)) {
+                throw std::runtime_error(std::string(texts.no_unique_request));
+            }
+            const auto tolerance =
+                request->configuration->transport.conservative_phase.phase_integral_relative_tolerance;
+            if (!std::isfinite(tolerance) || !(tolerance > Real{0.0})) {
+                throw std::runtime_error(std::string(texts.tolerance_invalid));
+            }
+            required.push_back(declaration);
+            required_indices.push_back(index);
+            tolerances.push_back(tolerance);
+        }
+    });
+    if (required.empty()) {
+        return {};
+    }
+    const auto& owner_texts = storeTexts(*system.findAttachment<TwoSidedStageStore>());
+    const auto corrected =
+        evaluateTwoSidedStages(system, required, corrected_state, time_word, comm, owner_texts.evaluation);
+    std::vector<PhaseIntegralAudit> audits;
+    systems::runCollectivePreparation(comm, texts.evaluation_phase, [&] {
+        audits.reserve(required.size());
+        for (std::size_t i = 0; i < required.size(); ++i) {
+            const auto& raw = pending[required_indices[i]];
+            audits.push_back(auditPhaseIntegral(raw.declaration.interface.interface_marker,
+                                                twoSidedPhaseIntegralState(raw, raw.stage.state_revision),
+                                                twoSidedPhaseIntegralState(corrected[i], corrected_revision),
+                                                tolerances[i], owner_texts.audit_texts));
+        }
+    });
+    return audits;
+}
+
+RecordValues twoSidedStageRecordValues(const TwoSidedStageRecord& record, std::uint64_t accepted_step)
+{
+    RecordValues values;
+    enterRecordRows(values, record);
+    values.set("scheme", record.stage.scheme_name)
+        .set("accepted_step", accepted_step)
+        .set("attempt", record.stage.prospective_attempt)
+        .set("state_time", record.stage.state_time)
+        .set("interface_marker", record.declaration.interface.interface_marker);
+    const auto& sides = evaluationDataOf(record.declaration).sides;
+    if (const auto& audit = record.phase_integral_audit) {
+        values.set("audit.corrected_snapshot_revision", audit->corrected_geometry_revision.snapshot_revision_key)
+            .set("audit.raw_algebraic_revision", audit->raw_algebraic_revision)
+            .set("audit.corrected_algebraic_revision", audit->corrected_algebraic_revision)
+            .set("audit.relative_tolerance", audit->relative_tolerance);
+        for (std::size_t side = 0; side < 2u; ++side) {
+            values.set("audit." + sides[side] + ".delta_norm", audit->sides[side].delta_norm)
+                .set("audit." + sides[side] + ".allowed_delta", audit->sides[side].allowed_delta);
+        }
+    } else {
+        values.setAbsent("audit.corrected_snapshot_revision");
+    }
+    if (const auto& evidence = record.solve_evidence) {
+        const auto& solve = evidence->solve;
+        values.set("solve.nonlinear.converged", solve.nonlinear.converged)
+            .set("solve.nonlinear.iterations", solve.nonlinear.iterations)
+            .set("solve.nonlinear.initial_residual_norm", solve.nonlinear.initial_residual_norm)
+            .set("solve.nonlinear.final_residual_norm", solve.nonlinear.final_residual_norm)
+            .set("solve.nonlinear.reason", solve.nonlinear.reason)
+            .set("solve.linear.converged", solve.linear.converged)
+            .set("solve.linear.iterations", solve.linear.iterations)
+            .set("solve.linear.relative_residual", solve.linear.relative_residual)
+            .set("solve.linear.reason", solve.linear.reason)
+            .set("solve.linear.outer_iterations", solve.linear.blockschur_outer_iterations);
+        const auto& slots = record.declaration.fields;
+        for (std::size_t side = 0; side < 2u; ++side) {
+            std::size_t next = 0u;
+            for (const auto& slot : slots) {
+                if (slotSide(slot) != kSides[side]) {
+                    continue;
+                }
+                const auto& aggregation = evidence->sides[side].aggregation;
+                if (next < aggregation.size()) {
+                    values.set(slot.name + ".aggregate_dofs", aggregation[next].canonical_owned_aggregate_dofs);
+                }
+                ++next;
+            }
+        }
+    } else {
+        values.setAbsent("solve.nonlinear.converged");
+    }
+    return values;
+}
+
+TwoSidedStageParticipant::TwoSidedStageParticipant(const timestepping::CandidateStageContext& context,
+                                                   const TwoSidedStageParticipantTexts& texts)
+    : context_(context), texts_(texts)
+{
+    const auto declarations = ConstTwoSidedStageHistory(*context_.system).declarations();
+    const std::array<std::uint64_t, 1> count{static_cast<std::uint64_t>(declarations.size())};
+    systems::requireWordConsensus(count, context_.run.comm, texts_.coverage_differs);
+    const std::array<std::uint64_t, 1> supported{
+        context_.run.transient_scheme.stage_capabilities.observation_available ? 1u : 0u};
+    systems::requireWordConsensus(supported, context_.run.comm, texts_.support_differs);
+    if (count[0] != 0u && supported[0] == 0u) {
+        throw std::runtime_error(std::string(texts_.unsupported));
+    }
+    armed_ = count[0] != 0u;
+    audits_ = std::any_of(declarations.begin(), declarations.end(), [](const TwoSidedStageDeclaration& declaration) {
+        return (declaration.switches & kAuditSwitch) != 0u;
+    });
+    state_size_ = context_.system->dofHandler().getNumDofs();
+}
+
+timestepping::StepHook TwoSidedStageParticipant::hooks() const noexcept
+{
+    return armed_ ? timestepping::StepHook::CandidateStage : timestepping::StepHook::None;
+}
+
+void TwoSidedStageParticipant::onCandidateStage(const timestepping::CandidateStageObservation& observation)
+{
+    const auto& comm = context_.run.comm;
+    timestepping::requireCandidateStageReady(observation, state_size_, context_.run, texts_.readiness);
+    const auto state_revision = context_.state_fingerprint(*observation.state_vector);
+    const auto rate_revision = context_.state_fingerprint(*observation.rate_vector);
+    std::vector<Real> state;
+    std::optional<systems::OperatorStageMeasurementMetadata> level;
+    systems::runCollectivePreparation(comm, texts_.preparation_phase, [&] {
+        systems::SystemStateView view;
+        view.u_vector = observation.state_vector;
+        state = systems::captureFeOrderedVectorCollectively(view, comm);
+        level.emplace(timestepping::certifiedStageLevel(observation, state_revision, rate_revision));
+    });
+    auto history = twoSidedStageHistory(*context_.system);
+    const auto declarations = history.declarations();
+    const auto& owner_texts = history.texts();
+    const auto evaluation_texts = owner_texts.has_value() ? owner_texts->evaluation : TwoSidedStageEvaluationTexts{};
+    // The level's rate-stencil time is the time word of the stage's rate.
+    const auto records =
+        evaluateTwoSidedStages(*context_.system, declarations, state, level->rate_stencil_time, comm, evaluation_texts);
+    history.stage(std::move(*level), records);
+    std::vector<constraints::SmallCutAggregationRefreshReport> captured;
+    systems::runCollectivePreparation(comm, texts_.capture_phase, [&] {
+        if (reports_captured_) {
+            throw std::logic_error(std::string(texts_.capture_not_one_shot));
+        }
+        const auto reports = context_.system->completedSmallCutAggregationRefreshReports();
+        for (const auto& report : reports) {
+            const bool declared = std::any_of(declarations.begin(), declarations.end(), [&](const auto& declaration) {
+                return report.interface_marker == declaration.interface.interface_marker &&
+                       std::any_of(declaration.fields.begin(), declaration.fields.end(),
+                                   [&](const FieldSlot& slot) { return slot.requirement.field == report.field; });
+            });
+            if (!declared) {
+                continue;
+            }
+            auto retained = report;
+            constraints::stripRankLocalLineage(retained);
+            captured.push_back(std::move(retained));
+        }
+    });
+    pending_reports_ = std::move(captured);
+    reports_captured_ = true;
+}
+
+void TwoSidedStageParticipant::bindCandidateEvidence(const timestepping::NewtonReport& report)
+{
+    if (!armed_) {
+        return;
+    }
+    if (!reports_captured_) {
+        throw std::logic_error(std::string(texts_.evidence_missing));
+    }
+    twoSidedStageHistory(*context_.system).bindSolveEvidence(timestepping::acceptedSolveTelemetry(report),
+                                                             pending_reports_);
+    pending_reports_.clear();
+    reports_captured_ = false;
+}
+
+void TwoSidedStageParticipant::resetAggregationEvidence() noexcept
+{
+    pending_reports_.clear();
+    reports_captured_ = false;
+}
+
+void TwoSidedStageParticipant::discardCandidate() noexcept
+{
+    twoSidedStageHistory(*context_.system).discardPending();
+}
+
+void TwoSidedStageParticipant::commitAccepted(const timestepping::TimeHistory& history)
+{
+    if (armed_) {
+        twoSidedStageHistory(*context_.system)
+            .commitAccepted(static_cast<std::uint64_t>(history.stepIndex()), static_cast<Real>(history.time()),
+                            static_cast<Real>(history.dt()));
+    }
+}
+
+bool TwoSidedStageParticipant::armed() const noexcept
+{
+    return armed_;
+}
+
+bool TwoSidedStageParticipant::auditsPhaseIntegrals() const noexcept
+{
+    return audits_;
+}
+
+GlobalIndex TwoSidedStageParticipant::stateSize() const noexcept
+{
+    return state_size_;
 }
 
 ConstFunctionalGroupHistory::ConstFunctionalGroupHistory(const systems::FESystem& system) noexcept

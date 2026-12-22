@@ -13,6 +13,7 @@
  * @brief Immutable, revision-complete geometry state for one level-set surface.
  */
 
+#include "Core/WordDigest.h"
 #include "Geometry/CutQuadratureMapping.h"
 #include "Interfaces/GeneratedActiveBoundaryDomain.h"
 #include "Interfaces/GeneratedInterfaceBoundaryIntersectionDomain.h"
@@ -111,6 +112,11 @@ struct LevelSetGeometryRevision {
     [[nodiscard]] bool sameSourceState(
         const LevelSetGeometryRevision& other) const noexcept;
 };
+
+/// The canonical words of @p revision: its source and domain ids, interface
+/// marker (sign-extended), isovalue and its eight revision words in member
+/// order.
+void appendLevelSetGeometryRevisionWords(CanonicalWords& words, const LevelSetGeometryRevision& revision);
 
 /** Rank-local mesh epochs retained for live-consumer staleness checks. */
 struct LevelSetGeometryLocalMeshRevision {

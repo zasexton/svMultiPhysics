@@ -258,6 +258,14 @@ struct PhaseIntegralAuditTexts {
 void requireConsistentPhaseIntegralAudit(const PhaseIntegralAudit& audit,
                                          const PhaseIntegralAuditTexts& texts);
 
+/// The canonical words of @p audit: the interface marker, the raw and the
+/// corrected geometry revisions (interfaces::appendLevelSetGeometryRevisionWords),
+/// the two algebraic revisions, the tolerance, the update and verdict flags,
+/// then each side: the side, its coefficient, measures, weighted measures,
+/// delta norm, largest pointwise norm, integral scale, reference norm,
+/// allowed delta, its raw and corrected integrals and delta, and its verdict.
+void appendPhaseIntegralAuditWords(CanonicalWords& words, const PhaseIntegralAudit& audit);
+
 /**
  * @brief The first conservative-phase request that maintains the level set
  *        @p interface, and in @p match_count how many do.

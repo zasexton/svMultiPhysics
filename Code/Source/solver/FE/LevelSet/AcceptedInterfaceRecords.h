@@ -48,6 +48,16 @@
  * and point law of its stage data (InterfaceStageData) sampled on the
  * agreed snapshot of its interface at each evaluation point of an attempt,
  * reduced across ranks and finalised by the data's rows.
+ *
+ * A two-sided group (TwoSidedStageDeclaration) is a declared group of
+ * quantities of both sides of one interface: its field slots of the two
+ * sides are sampled on the volume of each side and on the two-sided trace of
+ * the interface (evaluateTwoSidedStages) at the issued stage level of every
+ * converged attempt (TwoSidedStageParticipant), its records are staged,
+ * bound to the phase-integral audit of a maintenance step and to the
+ * accepted solve's evidence, and published with the accepted step
+ * (TwoSidedStageHistory), sharing the words and install checks of the
+ * functional groups.
  */
 
 #include "Core/LogRecord.h"
@@ -55,17 +65,20 @@
 #include "Core/Types.h"
 #include "Core/WordDigest.h"
 #include "Assembly/AssemblyKernel.h"
+#include "Constraints/SmallCutAggregationConstraint.h"
 #include "Geometry/CutQuadrature.h"
 #include "Interfaces/LevelSetGeometrySnapshot.h"
 #include "Interfaces/SnapshotFieldEvaluator.h"
 #include "LevelSet/LevelSetContactCellConstraint.h"
 #include "LevelSet/LevelSetGeometry.h"
+#include "LevelSet/LevelSetPhaseGeometryReconciliation.h"
 #include "Systems/AcceptedStageRecords.h"
 #include "Systems/EnergyBalanceLedger.h"
 #include "Systems/FieldRegistry.h"
 #include "Systems/MeshBoundaryRecordSupport.h"
 #include "Systems/OperatorStageMetadata.h"
 #include "Systems/SystemCollectives.h"
+#include "TimeStepping/NewtonSolver.h"
 #include "TimeStepping/StepParticipants.h"
 
 #include <array>
@@ -95,6 +108,7 @@ struct DiscreteEnergyLaw;
 namespace level_set {
 
 class ConservativePhaseGeometryTransaction;
+struct ConservativePhaseRequest;
 struct InterfaceStageData;
 struct InterfaceChannelValues;
 struct MaintenanceLedgerSchema;
@@ -1313,6 +1327,568 @@ void recordInitialFunctionalGroups(systems::FESystem& system,
     const systems::FESystem& system,
     std::span<const FunctionalGroupRecord> records,
     const MaintenanceLedgerSchema& schema);
+
+// ---------------------------------------------------------------------------
+// Two-sided groups: a declared group of quantities of both sides of one
+// interface, evaluated at the issued stage level of every converged attempt
+// ---------------------------------------------------------------------------
+
+/// The optional services a two-sided group's declaration turns on.
+enum class TwoSidedStageSwitch : std::uint32_t {
+    /// The group's phase-integral audit across a maintenance step
+    /// (bindPhaseIntegralAudits).
+    PhaseIntegralAudit = 1u,
+    /// The accepted solve's evidence per side (bindSolveEvidence).
+    SolveEvidence = 2u
+};
+
+struct TwoSidedEvaluationData;
+
+/**
+ * @brief A declared group of quantities of both sides of one generated
+ *        interface, evaluated on the authoritative snapshot of its interface
+ *        at the issued stage level of every converged attempt.
+ *
+ * The interface identity (holding the level-set field), the field slots of
+ * the two sides (requirement.interface_side Minus or Plus), the operator, the
+ * switch word (TwoSidedStageSwitch bits), the coefficient values in the
+ * catalogue's coefficient_specs order (absent: std::nullopt), the stateless
+ * per-point law of the volume and two-sided trace frames, the owner, the
+ * record catalogue (its channels, staging checks and coefficient specs), the
+ * evaluation catalogue (the derivations and checks of the reduced samples)
+ * and the evaluation data.  The law, the catalogues and the evaluation data
+ * are not words and take no part in equality.
+ *
+ * The law reads its coefficients (interfaces::SnapshotLawInputs) as reals:
+ * each coefficient's effective value in spec order (its value or its spec's
+ * default), a real, an integer or a boolean as one real and a Vector3 as its
+ * three components, a coefficient with neither as +0.0; then the time word.
+ * The presence entry of each real says whether the declaration holds its
+ * coefficient (of the time word: whether it applies).  A coefficient of any
+ * other kind (a real array among them) is refused when the law's inputs are
+ * built.
+ */
+struct TwoSidedStageDeclaration {
+    LevelSetGeometryDeclaration interface{};
+    std::vector<FieldSlot> fields{};
+    systems::OperatorTag operator_tag{};
+    std::uint32_t switches{0};
+    std::vector<std::optional<params::Value>> coefficients{};
+    interfaces::SnapshotPointLaw point_law{nullptr};
+    std::string owner{};
+    std::shared_ptr<const systems::RecordCatalogue> catalogue{};
+    std::shared_ptr<const systems::RecordCatalogue> evaluation_catalogue{};
+    std::shared_ptr<const TwoSidedEvaluationData> evaluation{};
+};
+
+/// The canonical words of @p declaration: the interface identity, each field
+/// slot, the operator tag, the switch word, each coefficient (a presence word,
+/// then its value) and the owner, every real equal to zero written as +0.
+[[nodiscard]] CanonicalWords twoSidedStageDeclarationWords(const TwoSidedStageDeclaration& declaration);
+
+/// Two declarations with the same words.
+[[nodiscard]] bool sameTwoSidedStageDeclaration(const TwoSidedStageDeclaration& a,
+                                                const TwoSidedStageDeclaration& b);
+
+/// The texts of one field slot's evaluator: its diagnostic context and the
+/// name of a vector field's quantity (makeSnapshotVectorFieldEvaluator).
+struct TwoSidedSlotTexts {
+    std::string context{};
+    std::string field_name{};
+};
+
+/// A declared moment of a two-sided evaluation and the evaluation table's
+/// channel its sums fill (a real, or the real array of its accumulators).  It
+/// is sampled when the declaration holds one of the coefficients named in
+/// @p present_with (empty: always); otherwise its channel is absent.
+struct TwoSidedMoment {
+    interfaces::SampleMoment moment{};
+    std::string channel{};
+    std::vector<std::string> present_with{};
+};
+
+/// The channels of a side's phase integral as the audit of a maintenance step
+/// reads them from a record's side row (PhaseIntegralSideState): its
+/// coefficient, measure, weighted measure, the integral of the audited field
+/// and that field's largest pointwise norm.
+struct PhaseIntegralChannels {
+    std::string coefficient{};
+    std::string measure{};
+    std::string weighted_measure{};
+    std::string integral{};
+    std::string maximum_pointwise_norm{};
+};
+
+/**
+ * @brief How a two-sided group is evaluated (evaluateTwoSidedStages).
+ *
+ * The frames' reads of the declaration's field slots (their indices) on a
+ * volume point and on a trace point, in order, and the jump pairs; the
+ * texts of each slot's evaluator; the law's output count; the moments with
+ * their channels; per group frame part (the negative side's volume, the
+ * positive side's volume, the trace) its point-count and measure channels;
+ * the channel of the evaluated snapshot's revision key; the time word's
+ * channel and the Bool coefficient under which it applies (empty: always);
+ * the coefficients entered as declared, absent when the declaration does not
+ * hold them ((key, channel) pairs); the names of the two sides' instances of
+ * the record catalogue (the negative side first); the number of leading
+ * check steps of the evaluation catalogue that also run on each rank's own
+ * samples before the reduction; and the side channels of the phase-integral
+ * audit.  The evaluation table and a record's check table hold the side
+ * names as the name list "sides" (a check step's instances).
+ */
+struct TwoSidedEvaluationData {
+    std::vector<interfaces::SnapshotSlotRead> volume_reads{};
+    std::vector<interfaces::SnapshotSlotRead> trace_reads{};
+    std::vector<interfaces::SnapshotJumpPair> jump_pairs{};
+    std::vector<TwoSidedSlotTexts> slot_texts{};
+    std::size_t law_output_count{0};
+    std::vector<TwoSidedMoment> moments{};
+    std::array<InterfaceStageFrameChannels, 3> frames{};
+    std::string snapshot_revision{};
+    std::string time_word{};
+    std::string time_word_switch{};
+    std::vector<std::pair<std::string, std::string>> declared_as_is{};
+    std::array<std::string, 2> sides{};
+    std::size_t local_check_steps{0};
+    PhaseIntegralChannels audit_channels{};
+};
+
+/// The stabilisation evidence of a side: the declared coefficient, the work
+/// of the accepted stage when it is resolved, and the reason when it is not.
+struct StabilizationEvidence {
+    Real coefficient{0.0};
+    std::optional<Real> accepted_stage_work{};
+    std::string work_reason{};
+
+    [[nodiscard]] friend bool operator==(const StabilizationEvidence&, const StabilizationEvidence&) = default;
+};
+
+/// Whether a side's iterations are its own or those of the solve the sides
+/// share.
+enum class SideSolveScope : std::uint8_t { SharedCoupledSolve, SideResolved };
+
+/// The solve evidence of one side: the small-cut aggregation evidence of
+/// each of its field slots (slot order), its stabilisation evidence, and the
+/// scope, count and reason of its linear and nonlinear iterations.
+struct SideSolveEvidence {
+    geometry::CutIntegrationSide side{geometry::CutIntegrationSide::Negative};
+    std::vector<constraints::SmallCutAggregationEvidence> aggregation{};
+    StabilizationEvidence stabilization{};
+    SideSolveScope linear_scope{SideSolveScope::SharedCoupledSolve};
+    std::optional<int> linear_iterations{};
+    std::string linear_reason{};
+    SideSolveScope nonlinear_scope{SideSolveScope::SharedCoupledSolve};
+    std::optional<int> nonlinear_iterations{};
+    std::string nonlinear_reason{};
+
+    [[nodiscard]] friend bool operator==(const SideSolveEvidence&, const SideSolveEvidence&) = default;
+};
+
+/// One accepted solve's telemetry and the evidence of both sides (negative
+/// first).
+struct TwoSidedSolveEvidence {
+    timestepping::AcceptedSolveTelemetry solve{};
+    std::array<SideSolveEvidence, 2> sides{};
+
+    [[nodiscard]] friend bool operator==(const TwoSidedSolveEvidence&, const TwoSidedSolveEvidence&) = default;
+};
+
+/**
+ * @brief One evaluated, staged or accepted record of a two-sided group.
+ *
+ * Its declaration, the issued level of its stage with the stage's state and
+ * rate revisions, the revision of the snapshot it was evaluated on and that
+ * snapshot's rank-local mesh revision (not a word), its values (a table row
+ * of the record catalogue, and one instance row per side, the negative side
+ * first), and the phase-integral audit and the solve evidence its switches
+ * require once bound.
+ */
+struct TwoSidedStageRecord {
+    TwoSidedStageDeclaration declaration{};
+    systems::OperatorStageMeasurementMetadata stage{};
+    interfaces::LevelSetGeometryRevision geometry_revision{};
+    interfaces::LevelSetGeometryLocalMeshRevision local_mesh_revision{};
+    std::vector<RecordValue> values{};
+    std::array<std::vector<RecordValue>, 2> sides{};
+    std::optional<PhaseIntegralAudit> phase_integral_audit{};
+    std::optional<TwoSidedSolveEvidence> solve_evidence{};
+};
+
+/**
+ * @brief The owner's texts of the evaluation of two-sided groups.
+ *
+ * The collective refusals, each thrown as std::runtime_error on every rank
+ * ("{}" in snapshot_missing takes the interface marker), the local refusal of
+ * an evaluation's inputs (std::invalid_argument, thrown on its rank, the
+ * other ranks throwing remote_failure), and the sampler's texts.
+ */
+struct TwoSidedStageEvaluationTexts {
+    /// The number of declarations differs across ranks.
+    std::string_view coverage_differs{};
+    /// Some rank has no cut integration context, an empty state, or a state
+    /// of another size.
+    std::string_view inputs_differ{};
+    /// Some rank cannot resolve the declared interface's snapshot ("{}").
+    std::string_view snapshot_missing{};
+    /// The snapshot's revision key is zero or differs across ranks.
+    std::string_view snapshot_revision_differs{};
+    /// Another rank's local evaluation failed.
+    std::string_view remote_failure{};
+    /// The presence of an optional moment differs across ranks.
+    std::string_view presence_differs{};
+    /// The snapshot is not revision-complete or not of the declared marker,
+    /// or the time word is not finite, or not positive where it applies.
+    std::string_view local_inputs{};
+    interfaces::SnapshotSampleTexts samples{};
+};
+
+/**
+ * @brief The owner's data of a two-sided group family: the refusal texts of
+ *        install, staging, the two bindings and the commit, in the order of
+ *        their checks, the record layout of an accepted record, the reasons
+ *        recorded for a shared solve, the coefficient that is the
+ *        stabilisation coefficient, and the evaluation texts.
+ *
+ * Every refusal throws InvalidArgumentException with its text, a text
+ * ending in a prefix taking the text of the FE service that refused after it.
+ */
+struct TwoSidedStageTexts {
+    // ---- install ----
+    std::string declarations_closed{};
+    std::string declaration_invalid{};
+    std::string field_unknown{};
+    std::string fields_not_distinct{};
+    std::string field_shapes{};
+    std::string conflicting_owner{};
+    // ---- staging ----
+    std::string stage_invalid{};
+    std::string stage_end_time{};
+    std::string stage_endpoint_times{};
+    std::string stage_capture_times{};
+    std::string stage_derivative_unknown{};
+    std::string stage_geometry{};
+    std::string stage_supplied_state{};
+    systems::AgreedRecordWordsTexts stage_words{};
+    const char* stage_reserve_phase{nullptr};
+    const char* stage_reserve_remote{nullptr};
+    const char* stage_reserve_overflow{nullptr};
+    // ---- the phase-integral audits ----
+    std::string audit_coverage{};
+    std::string audit_bound{};
+    std::string audit_prefix{};
+    std::string audit_mismatch{};
+    systems::AgreedRecordWordsTexts audit_words{};
+    PhaseIntegralAuditTexts audit_texts{};
+    // ---- the solve evidence ----
+    std::string evidence_coverage{};
+    std::string evidence_bound{};
+    std::string evidence_unexpected_field{};
+    std::string evidence_duplicate{};
+    std::string evidence_incomplete{};
+    std::string evidence_geometry{};
+    constraints::SmallCutAggregationEvidenceTexts aggregation_texts{};
+    timestepping::AcceptedSolveTelemetryTexts telemetry_texts{};
+    systems::AgreedRecordWordsTexts evidence_words{};
+    std::string stabilization_coefficient{};
+    std::string stabilization_reason{};
+    std::string iteration_reason{};
+    // ---- the commit ----
+    std::string commit_admissible{};
+    std::string commit_pending{};
+    std::string commit_audit_prefix{};
+    std::string commit_audit{};
+    std::string commit_evidence{};
+    systems::AcceptedGroupTexts commit{};
+    RecordLayout record_layout{};
+    // ---- the evaluation ----
+    TwoSidedStageEvaluationTexts evaluation{};
+};
+
+/// The two-sided groups of one FE system (its attachment): the declarations,
+/// the pending group of the current attempt and the accepted history, the
+/// owner's texts (set by the first declaration) and, per installed
+/// declaration, the gathered check-step flags of its record and evaluation
+/// catalogues.
+struct TwoSidedStageStore {
+    systems::AcceptedStageRecordStore<TwoSidedStageDeclaration, TwoSidedStageRecord> groups{};
+    std::optional<TwoSidedStageTexts> texts{};
+    std::vector<std::array<std::vector<std::vector<systems::ChannelDeclaration>>, 2>> check_step_flags{};
+};
+
+/// A handle on the two-sided groups of an FE system.
+class TwoSidedStageHistory {
+public:
+    explicit TwoSidedStageHistory(systems::FESystem& system);
+
+    /**
+     * @brief Installs @p declaration, or accepts an identical re-declaration,
+     *        and keeps the declarations sorted by interface marker.
+     *
+     * The checks, each with its text: declarations still open; one text for
+     * a nonnegative marker, an operator tag, a named domain id and owner, a
+     * finite isovalue and every coefficient admissible under its effective
+     * spec (systems::firstInadmissibleCoefficient with the switch word and
+     * the spatial dimension); each field (the level-set field, then each
+     * slot's) registered, then distinct from every later one; the level-set
+     * field a scalar volume field and each slot's field its slot's
+     * (fieldSlotHolds); then a declaration of the same marker is a replay
+     * when it has the same words and a conflict otherwise.  A declaration
+     * without its catalogues or evaluation data is a defect
+     * (std::invalid_argument).
+     */
+    void declare(TwoSidedStageDeclaration declaration, const TwoSidedStageTexts& texts);
+
+    [[nodiscard]] std::span<const TwoSidedStageDeclaration> declarations() const noexcept;
+    [[nodiscard]] std::span<const TwoSidedStageRecord> pending() const noexcept;
+    [[nodiscard]] std::span<const TwoSidedStageRecord> history() const noexcept;
+    /// The owner's texts; std::nullopt before the first declaration.
+    [[nodiscard]] const std::optional<TwoSidedStageTexts>& texts() const noexcept;
+
+    /**
+     * @brief Stages @p records (evaluateTwoSidedStages, one per declaration)
+     *        as the pending group of the attempt of @p level, on every rank or
+     *        on none (collective).
+     *
+     * In one agreed word preflight: the system set up, no transaction and no
+     * pending group, the level observed, of a prospective step, with nonzero
+     * revisions and its time identities (systems::operatorStageTimeIdentities
+     * with factor 64), one record per declaration; the end time; the times of
+     * its shape (texts.stage_endpoint_times without exact capture,
+     * texts.stage_capture_times with it); its derivative fields known; the
+     * live mesh the level's stage geometry; per record its provenance
+     * (texts.stage_supplied_state) and the record catalogue's check steps
+     * over its values, the declared values ("declared.<name>") and
+     * "level.rate_stencil_time".  Then the words, and the staging with the
+     * history room reserved.
+     */
+    void stage(systems::OperatorStageMeasurementMetadata level, std::span<const TwoSidedStageRecord> records);
+
+    /**
+     * @brief Binds @p audits, one per pending record whose declaration
+     *        requires the phase-integral audit in record order, to the pending
+     *        group (collective).
+     *
+     * Each audit must be consistent (requireConsistentPhaseIntegralAudit),
+     * satisfied, of the record's marker, and its raw state the record's: the
+     * same geometry revision, the stage's state revision, and per side the
+     * record's coefficient, measure, weighted measure and integral
+     * (TwoSidedEvaluationData::audit_channels).
+     */
+    void bindPhaseIntegralAudits(std::span<const PhaseIntegralAudit> audits);
+
+    /**
+     * @brief Binds the accepted solve's evidence to the pending records whose
+     *        declaration requires it (collective): @p solve, valid, and per
+     *        record one report of @p reports per field slot (of the record's
+     *        marker, the slot's field and side), compacted against the
+     *        record's geometry revision and sharing one geometry identity.
+     */
+    void bindSolveEvidence(timestepping::AcceptedSolveTelemetry solve,
+                           std::span<const constraints::SmallCutAggregationRefreshReport> reports);
+
+    /// Discards the pending group of a rejected attempt.
+    void discardPending() noexcept;
+
+    /**
+     * @brief Publishes the pending group at the accepted @p step, @p time and
+     *        @p dt (systems::AcceptedStageRecords::commitAcceptedGroup), then
+     *        prints each appended record on rank 0 (texts.record_layout over
+     *        twoSidedStageRecordValues).  Collective.
+     */
+    void commitAccepted(std::uint64_t step, Real time, Real dt);
+
+private:
+    systems::FESystem* system_;
+    TwoSidedStageStore* store_;
+};
+
+/// The two-sided groups of an FE system, read-only; empty without them.
+class ConstTwoSidedStageHistory {
+public:
+    explicit ConstTwoSidedStageHistory(const systems::FESystem& system) noexcept;
+
+    [[nodiscard]] std::span<const TwoSidedStageDeclaration> declarations() const noexcept;
+    [[nodiscard]] std::span<const TwoSidedStageRecord> pending() const noexcept;
+    [[nodiscard]] std::span<const TwoSidedStageRecord> history() const noexcept;
+
+private:
+    const TwoSidedStageStore* store_{nullptr};
+};
+
+/// The two-sided groups of @p system (created on first use).
+[[nodiscard]] TwoSidedStageHistory twoSidedStageHistory(systems::FESystem& system);
+
+/// The two-sided groups of @p system, read-only.
+[[nodiscard]] ConstTwoSidedStageHistory twoSidedStageHistory(const systems::FESystem& system) noexcept;
+
+/**
+ * @brief The record of each declaration of @p declarations evaluated at the
+ *        state @p state (FE ordered) on the authoritative snapshot of its
+ *        interface, with the time word @p time_word.  Collective over
+ *        @p comm.
+ *
+ * The declarations' count agreed (texts.coverage_differs); a cut
+ * integration context, a non-empty state and one state size on every rank
+ * (texts.inputs_differ); every snapshot of the context current on this rank
+ * (CutIntegrationContext::assertAllLevelSetGeometrySnapshotsCurrent).  Per
+ * declaration: its interface's snapshot found on every rank by identity
+ * (texts.snapshot_missing) with a nonzero revision key the same on every
+ * rank; the rank-local samples (the evaluation catalogue's check-step flags
+ * gathered at the install of the declaration of the same interface marker
+ * and evaluation catalogue on @p system, a declaration without one being a
+ * defect; the inputs checked, texts.local_inputs; each slot's evaluator on
+ * @p state; the leading local check steps of the evaluation catalogue), a
+ * local failure agreed (rethrown on its rank, texts.remote_failure
+ * elsewhere); the presence of each optional moment agreed; the samples
+ * reduced (interfaces::reduceSnapshotSamples); the evaluation table derived
+ * and checked by the evaluation catalogue (std::invalid_argument with its
+ * text); the record's rows read from it.  The records hold their
+ * declaration, the snapshot's revisions and their rows; their stage is the
+ * caller's.
+ */
+[[nodiscard]] std::vector<TwoSidedStageRecord> evaluateTwoSidedStages(
+    const systems::FESystem& system,
+    std::span<const TwoSidedStageDeclaration> declarations,
+    std::span<const Real> state,
+    Real time_word,
+    const systems::CollectiveCommunicator& comm,
+    const TwoSidedStageEvaluationTexts& texts);
+
+/**
+ * @brief The phase-integral state of the record @p record at the state of
+ *        @p algebraic_revision: the record's geometry revision and evaluated
+ *        snapshot, and each side's channels named by its evaluation data.
+ *
+ * Throws std::invalid_argument for a channel that is absent or holds another
+ * number of components than its member (one; the integral three).
+ */
+[[nodiscard]] PhaseIntegralState twoSidedPhaseIntegralState(const TwoSidedStageRecord& record,
+                                                            std::uint64_t algebraic_revision);
+
+/// The texts of auditTwoSidedPhaseIntegrals (std::runtime_error, agreed in
+/// the two phases).
+struct PhaseIntegralBatchTexts {
+    std::string_view pending_incomplete{};
+    std::string_view no_unique_request{};
+    std::string_view tolerance_invalid{};
+    std::string_view preparation_phase{};
+    std::string_view evaluation_phase{};
+};
+
+/**
+ * @brief The phase-integral audit of each pending record of @p system whose
+ *        declaration requires it, its raw state the pending record's and its
+ *        corrected state the declaration evaluated at @p corrected_state of
+ *        @p corrected_revision.  Collective over @p comm.
+ *
+ * In an agreed phase: one pending record per declaration, a nonzero
+ * corrected revision and a finite, positive @p time_word; per such
+ * declaration exactly one of @p requests maintains its interface
+ * (matchingConservativePhaseRequest) and the pending record repeats the
+ * declaration; that request's relative tolerance finite and positive.  Then
+ * the declarations are evaluated at the corrected state
+ * (evaluateTwoSidedStages with the store's evaluation texts) and, in a second
+ * agreed phase, audited (auditPhaseIntegral with the owner's audit texts).
+ */
+[[nodiscard]] std::vector<PhaseIntegralAudit> auditTwoSidedPhaseIntegrals(
+    const systems::FESystem& system,
+    std::span<const ConservativePhaseRequest> requests,
+    std::span<const Real> corrected_state,
+    std::uint64_t corrected_revision,
+    Real time_word,
+    const systems::CollectiveCommunicator& comm,
+    const PhaseIntegralBatchTexts& texts);
+
+/**
+ * @brief The named values of an accepted record @p record at @p accepted_step
+ *        (texts.record_layout prints them).
+ *
+ * Its table row under the record catalogue's channel names and each side's
+ * row with "{}" taking the side's name; scheme, accepted_step, attempt,
+ * state_time and interface_marker; with an audit
+ * audit.corrected_snapshot_revision, audit.raw_algebraic_revision,
+ * audit.corrected_algebraic_revision, audit.relative_tolerance and per side
+ * "audit.<side>.delta_norm" and "audit.<side>.allowed_delta" (without one
+ * audit.corrected_snapshot_revision absent); with solve evidence
+ * solve.nonlinear.converged, solve.nonlinear.iterations,
+ * solve.nonlinear.initial_residual_norm, solve.nonlinear.final_residual_norm,
+ * solve.nonlinear.reason, solve.linear.converged, solve.linear.iterations,
+ * solve.linear.relative_residual, solve.linear.reason,
+ * solve.linear.outer_iterations and per field slot
+ * "<slot name>.aggregate_dofs" (without it solve.nonlinear.converged
+ * absent).
+ */
+[[nodiscard]] RecordValues twoSidedStageRecordValues(const TwoSidedStageRecord& record, std::uint64_t accepted_step);
+
+/// The texts of the two-sided participant: data of its owner.
+struct TwoSidedStageParticipantTexts {
+    std::string_view coverage_differs{};   ///< std::runtime_error: the declaration count differs
+    std::string_view support_differs{};    ///< std::runtime_error: the integrator's observation differs
+    std::string_view unsupported{};        ///< std::runtime_error: declared, and attempts are not observed
+    timestepping::CandidateStageReadinessTexts readiness{};
+    std::string_view preparation_phase{};
+    std::string_view capture_phase{};
+    std::string_view capture_not_one_shot{};   ///< std::logic_error
+    std::string_view evidence_missing{};       ///< std::logic_error at the final gate
+};
+
+/**
+ * @brief The step participant of the two-sided groups of a run's FE system.
+ *
+ * At construction (collective) the ranks agree on the number of declarations
+ * and on whether the run's integrator observes every attempt
+ * (systems::requireWordConsensus), and a run with declarations whose
+ * attempts are not observed is refused.  At the candidate stage of an armed
+ * run it requires the stage ready (timestepping::requireCandidateStageReady),
+ * certifies the stage's level with the state and rate fingerprints, captures
+ * the FE-ordered stage state, evaluates the declarations at the level's
+ * rate-stencil time (evaluateTwoSidedStages), stages them, and captures the
+ * aggregation reports of the declared slots' fields once per candidate.  The
+ * host binds the solve evidence at the final gate, discards the candidate or
+ * publishes the accepted step.
+ */
+class TwoSidedStageParticipant : public timestepping::IStepParticipant {
+public:
+    TwoSidedStageParticipant(const timestepping::CandidateStageContext& context,
+                             const TwoSidedStageParticipantTexts& texts);
+
+    /// CandidateStage when the run is armed.
+    [[nodiscard]] timestepping::StepHook hooks() const noexcept override;
+
+    /// Evaluates and stages the declared groups at a converged stage
+    /// (collective).
+    void onCandidateStage(const timestepping::CandidateStageObservation& observation) override;
+
+    /// Binds the solve evidence of @p report and the captured aggregation
+    /// reports to the pending group when armed (collective).
+    void bindCandidateEvidence(const timestepping::NewtonReport& report);
+
+    /// Forgets the captured aggregation reports.
+    void resetAggregationEvidence() noexcept;
+
+    /// Drops the pending group of a discarded candidate.
+    void discardCandidate() noexcept;
+
+    /// Publishes the pending group of the accepted step @p history when armed.
+    void commitAccepted(const timestepping::TimeHistory& history);
+
+    /// Whether the run evaluates declared two-sided groups.
+    [[nodiscard]] bool armed() const noexcept;
+    /// Whether a declaration requires the phase-integral audit.
+    [[nodiscard]] bool auditsPhaseIntegrals() const noexcept;
+    /// The size of the stage state of a ready observation.
+    [[nodiscard]] GlobalIndex stateSize() const noexcept;
+
+private:
+    timestepping::CandidateStageContext context_;
+    TwoSidedStageParticipantTexts texts_;
+    bool armed_{false};
+    bool audits_{false};
+    GlobalIndex state_size_{0};
+    std::vector<constraints::SmallCutAggregationRefreshReport> pending_reports_{};
+    bool reports_captured_{false};
+};
 
 } // namespace level_set
 } // namespace FE

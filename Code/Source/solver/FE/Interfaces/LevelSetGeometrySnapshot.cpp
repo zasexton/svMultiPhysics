@@ -3976,6 +3976,22 @@ private:
 
 } // namespace
 
+void appendLevelSetGeometryRevisionWords(CanonicalWords& words, const LevelSetGeometryRevision& revision)
+{
+    appendCanonicalString(words, revision.source_id);
+    appendCanonicalString(words, revision.domain_id);
+    appendCanonicalSignExtended(words, revision.interface_marker);
+    appendCanonicalReal(words, revision.isovalue);
+    appendCanonicalWord(words, revision.source_layout_revision);
+    appendCanonicalWord(words, revision.source_value_revision);
+    appendCanonicalWord(words, revision.mesh_geometry_revision);
+    appendCanonicalWord(words, revision.mesh_topology_revision);
+    appendCanonicalWord(words, revision.ownership_revision);
+    appendCanonicalWord(words, revision.numbering_revision);
+    appendCanonicalWord(words, revision.quadrature_policy_key);
+    appendCanonicalWord(words, revision.snapshot_revision_key);
+}
+
 namespace snapshot_detail {
 
 bool representedSimplexCoordinates(

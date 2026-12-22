@@ -77,31 +77,6 @@ void appendMaintenanceScheduleActiveCutRequest(
       request.require_production_qualified_implicit_cut_backend);
 }
 
-void appendCanonicalLevelSetGeometryRevision(
-    std::vector<std::uint64_t>& words,
-    const svmp::FE::interfaces::LevelSetGeometryRevision& revision)
-{
-  appendCanonicalString(words, revision.source_id);
-  appendCanonicalString(words, revision.domain_id);
-  appendCanonicalSignExtended(words, revision.interface_marker);
-  appendCanonicalReal(words, revision.isovalue);
-  appendCanonicalWord(
-      words, revision.source_layout_revision);
-  appendCanonicalWord(
-      words, revision.source_value_revision);
-  appendCanonicalWord(
-      words, revision.mesh_geometry_revision);
-  appendCanonicalWord(
-      words, revision.mesh_topology_revision);
-  appendCanonicalWord(
-      words, revision.ownership_revision);
-  appendCanonicalWord(
-      words, revision.numbering_revision);
-  appendCanonicalWord(
-      words, revision.quadrature_policy_key);
-  appendCanonicalWord(
-      words, revision.snapshot_revision_key);
-}
 
 void appendMaintenanceScheduleGraphWords(
     std::vector<std::uint64_t>& words,
@@ -485,7 +460,7 @@ canonicalLevelSetMaintenanceGeometryState(
     appendCanonicalBool(
         words, has_bound_snapshot);
     if (has_bound_snapshot) {
-      appendCanonicalLevelSetGeometryRevision(
+      svmp::FE::interfaces::appendLevelSetGeometryRevisionWords(
           words, found->revision());
     } else {
       state.supported = false;
@@ -540,7 +515,7 @@ canonicalLevelSetMaintenanceGeometryState(
         words,
         snapshot,
         [](CanonicalWords& out, const GeometrySnapshot& value) {
-          appendCanonicalLevelSetGeometryRevision(out, value.revision());
+          svmp::FE::interfaces::appendLevelSetGeometryRevisionWords(out, value.revision());
         });
     if (!present) {
       state.supported = false;

@@ -8,6 +8,8 @@
 #include <gtest/gtest.h>
 
 #include "Core/FEException.h"
+#include "Geometry/CutQuadratureMapping.h"
+#include "Interfaces/SnapshotFieldEvaluator.h"
 #include "Forms/FormExpr.h"
 #include "LevelSet/AcceptedInterfaceRecords.h"
 #include "LevelSet/LevelSetCutTopology.h"
@@ -2579,6 +2581,1035 @@ TEST(AcceptedInterfaceRecords, TheMaintenanceValuesReadTheRecordsThroughTheSchem
     EXPECT_EQ(bitsOf(*values[0].values[0]),
               bitsOf(Real{2.0} * std::get<Real>(records[0].values[channelAt("volume")])));
     EXPECT_TRUE(interfaceChannelValuesOf(e.system(), {}, schema).empty());
+}
+
+
+// ---------------------------------------------------------------------------
+// Two-sided groups: words and install, the evaluation on both sides and the
+// trace, staging, the two bindings, commit and the printed record
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kAudit = static_cast<std::uint32_t>(TwoSidedStageSwitch::PhaseIntegralAudit);
+constexpr std::uint32_t kEvidence = static_cast<std::uint32_t>(TwoSidedStageSwitch::SolveEvidence);
+
+/// Coefficient positions of the test family's specs.
+enum TwoSidedCoefficient : std::size_t { dim, minus_c, plus_c, gain, stabilization, step_switch, target, force, count };
+
+/// The test law over the flattened coefficients (one real each, force three,
+/// then the time word): on the trace, output 0 the gain times the squared
+/// jump of pair 0, output 1 the squared error of pair 1's jump against the
+/// target when the target is held, output 2 the time word times h_n when it
+/// applies; nothing on a volume.
+void twoSidedTestLaw(const interfaces::SnapshotPointFrame& frame, const interfaces::SnapshotLawInputs& inputs,
+                     std::span<Real> outputs)
+{
+    if (frame.kind != interfaces::SnapshotFrameKind::TwoSidedTrace) {
+        return;
+    }
+    const auto& trace = *frame.two_sided_trace;
+    outputs[0] = inputs.coefficients[3] * trace.jumps[0].squared_norm;
+    if (inputs.present[6] != 0u) {
+        const Real error = trace.jumps[1].jump[0] - inputs.coefficients[6];
+        outputs[1] = error * error;
+    }
+    if (inputs.present[10] != 0u) {
+        outputs[2] = inputs.coefficients[10] * trace.normal_length;
+    }
+}
+
+std::vector<params::Spec> twoSidedSpecs()
+{
+    using params::ValueType;
+    return {
+        params::Spec{.key = "dimension", .type = ValueType::Int, .lower_bound = 2.0, .upper_bound = 3.0},
+        params::Spec{.key = "minus_coefficient", .type = ValueType::Real, .lower_bound = 0.0,
+                     .lower_bound_open = true, .require_finite = true},
+        params::Spec{.key = "plus_coefficient", .type = ValueType::Real, .lower_bound = 0.0,
+                     .lower_bound_open = true, .require_finite = true},
+        params::Spec{.key = "gain", .type = ValueType::Real, .require_finite = true},
+        params::Spec{.key = "stabilization", .type = ValueType::Real, .lower_bound = 0.0, .require_finite = true},
+        params::Spec{.key = "step_switch", .type = ValueType::Bool},
+        params::Spec{.key = "target", .type = ValueType::Real, .required = false,
+                     .default_value = params::Value{0.0}, .require_finite = true},
+        params::Spec{.key = "force", .type = ValueType::Vec3, .require_finite = true, .zero_beyond_dimension = true},
+    };
+}
+
+/// The record catalogue: the table values, the sides' instance values, the
+/// coefficient specs (the stabilisation strictly positive under kEvidence)
+/// and two staging steps (the table, then each side).
+std::shared_ptr<const RecordCatalogue> twoSidedRecordCatalogue()
+{
+    using Read = ChannelFactor::Read;
+    RecordCatalogue catalogue{
+        .subject = "test two-sided record",
+        .channels = {{.name = "snapshot", .positive = true},
+                     {.name = "time_word", .positive = true, .presence = ChannelPresence::Optional},
+                     {.name = "trace_points", .positive = true},
+                     {.name = "trace_measure", .positive = true},
+                     {.name = "jump_sq", .nonnegative = true},
+                     {.name = "normal_sq", .nonnegative = true},
+                     {.name = "tangential_sq", .nonnegative = true},
+                     {.name = "flux_minus"},
+                     {.name = "flux_plus"},
+                     {.name = "flux_jump"},
+                     {.name = "law_work", .nonnegative = true},
+                     {.name = "step_work", .presence = ChannelPresence::Optional},
+                     {.name = "target", .presence = ChannelPresence::Optional},
+                     {.name = "target_error", .nonnegative = true, .presence = ChannelPresence::Optional},
+                     {.name = "{}.points", .positive = true},
+                     {.name = "{}.measure", .positive = true},
+                     {.name = "{}.coefficient", .positive = true},
+                     {.name = "{}.weighted"},
+                     {.name = "{}.integral", .components = 3},
+                     {.name = "{}.mean", .components = 3},
+                     {.name = "{}.max_norm", .nonnegative = true},
+                     {.name = "{}.force_work"}},
+        .checks = {ChannelIdentity{.rule = Rule::LinearCombination,
+                                   .operands = {"jump_sq"},
+                                   .terms = {ChannelTerm{.factors = {valueOf("normal_sq")}},
+                                             ChannelTerm{.factors = {valueOf("tangential_sq")}}},
+                                   .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0}},
+                   ChannelIdentity{.rule = Rule::PresentIff, .operands = {"time_word", "declared.step_switch"}},
+                   ChannelIdentity{.rule = Rule::LinearCombination,
+                                   .operands = {"time_word"},
+                                   .terms = {ChannelTerm{.factors = {valueOf("level.rate_stencil_time")}}},
+                                   .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0}},
+                   ChannelIdentity{.rule = Rule::PresentIff, .operands = {"target_error", "target"}},
+                   ChannelIdentity{.rule = Rule::LinearCombination,
+                                   .operands = {"{}.weighted"},
+                                   .terms = {ChannelTerm{.factors = {valueOf("declared.{}_coefficient"),
+                                                                     valueOf("{}.measure")}}},
+                                   .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0},
+                                   .failure = "a side's weighted measure is inconsistent"},
+                   ChannelIdentity{.rule = Rule::LinearCombination,
+                                   .operands = {"{}.force_work"},
+                                   .terms = {ChannelTerm{.factors = {ChannelFactor{.name = "declared.force",
+                                                                                   .read = Read::Dot,
+                                                                                   .paired = "{}.integral"}}}},
+                                   .tolerance = {.kind = Tolerance::Agree, .factor = 1024.0}}},
+        .coefficient_specs = twoSidedSpecs(),
+        .coefficient_conditions = {ConditionalSpec{.key = "stabilization",
+                                                   .when = kEvidence,
+                                                   .spec = params::Spec{.key = "stabilization",
+                                                                        .type = params::ValueType::Real,
+                                                                        .lower_bound = 0.0,
+                                                                        .lower_bound_open = true,
+                                                                        .require_finite = true}}},
+        .check_steps = {CheckStep{.flags = {"snapshot", "time_word", "trace_points", "trace_measure", "jump_sq",
+                                            "normal_sq", "tangential_sq", "flux_minus", "flux_plus", "flux_jump",
+                                            "law_work", "step_work", "target", "target_error"},
+                                  .rows = 4u,
+                                  .failure = "the supplied table is invalid"},
+                        CheckStep{.flags = {"{}.points", "{}.measure", "{}.coefficient", "{}.weighted", "{}.integral",
+                                            "{}.mean", "{}.max_norm", "{}.force_work"},
+                                  .rows = 2u,
+                                  .instances = "sides",
+                                  .failure = "a supplied side is invalid"}},
+        .switch_names = {"audit", "evidence"},
+    };
+    return std::make_shared<const RecordCatalogue>(std::move(catalogue));
+}
+
+/// The evaluation catalogue: the sampled channels, the derived ones and
+/// three steps (finiteness alone, run locally too; signs and presence; a
+/// difference identity with its own text).
+std::shared_ptr<const RecordCatalogue> twoSidedEvaluationCatalogue()
+{
+    using Read = ChannelFactor::Read;
+    const auto derive = [](std::string name, std::vector<ChannelTerm> terms, std::vector<int> signs = {},
+                           std::size_t components = 0u) {
+        return ChannelDeclaration{.name = std::move(name),
+                                  .identity = {.rule = Rule::LinearCombination,
+                                               .terms = std::move(terms),
+                                               .signs = std::move(signs),
+                                               .components = components},
+                                  .components = components == 0u ? 1u : components};
+    };
+    RecordCatalogue catalogue{
+        .subject = "test two-sided evaluation",
+        .channels = {{.name = "trace_points"},
+                     {.name = "trace_measure"},
+                     {.name = "jump_sq"},
+                     {.name = "normal_sq"},
+                     {.name = "tangential_sq"},
+                     {.name = "flux_minus"},
+                     {.name = "flux_plus"},
+                     {.name = "law_work"},
+                     {.name = "step_work", .presence = ChannelPresence::Optional},
+                     {.name = "target_error", .presence = ChannelPresence::Optional},
+                     {.name = "time_word", .presence = ChannelPresence::Optional},
+                     {.name = "{}.points"},
+                     {.name = "{}.measure"},
+                     {.name = "{}.integral", .components = 3},
+                     {.name = "{}.max_sq"},
+                     derive("flux_jump", {ChannelTerm{.factors = {valueOf("flux_minus")}},
+                                          ChannelTerm{.factors = {valueOf("flux_plus")}}},
+                            {1, -1}),
+                     derive("{}.coefficient", {ChannelTerm{.factors = {valueOf("declared.{}_coefficient")}}}),
+                     derive("{}.weighted",
+                            {ChannelTerm{.factors = {valueOf("declared.{}_coefficient"), valueOf("{}.measure")}}}),
+                     derive("{}.mean",
+                            {ChannelTerm{.factors = {ChannelFactor{.name = "{}.integral", .read = Read::Component}},
+                                         .divisors = {valueOf("{}.measure")}}},
+                            {}, 3u),
+                     ChannelDeclaration{.name = "{}.max_norm",
+                                        .identity = {.rule = Rule::RootOfMaximum,
+                                                     .terms = {ChannelTerm{.factors = {valueOf("{}.max_sq")}}}}},
+                     derive("{}.force_work", {ChannelTerm{.factors = {ChannelFactor{.name = "declared.force",
+                                                                                     .read = Read::Dot,
+                                                                                     .paired = "{}.integral"}}}})},
+        .checks = {ChannelIdentity{.rule = Rule::PresentIff, .operands = {"time_word", "declared.step_switch"}},
+                   ChannelIdentity{.rule = Rule::DifferenceIdentity,
+                                   .operands = {"tangential_sq", "jump_sq", "normal_sq"},
+                                   .tolerance = {.kind = Tolerance::DifferenceIdentity, .factor = 512.0},
+                                   .failure = "the projection identity failed"}},
+        .check_steps = {CheckStep{.flags = {"trace_measure", "jump_sq", "normal_sq", "tangential_sq", "flux_minus",
+                                            "flux_plus", "law_work", "step_work", "target_error", "time_word"},
+                                  .failure = "a sum is not finite",
+                                  .finite_only = true},
+                        CheckStep{.flags = {"trace_points", "trace_measure", "jump_sq"},
+                                  .rows = 1u,
+                                  .failure = "the coverage is invalid"},
+                        CheckStep{.rows = 1u}},
+    };
+    return std::make_shared<const RecordCatalogue>(std::move(catalogue));
+}
+
+/// The evaluation data: the slots u- (vector), p- (scalar), u+ (vector), p+
+/// (scalar), the frames' reads, the pairs (u-, u+) and (p-, p+), the moments
+/// and their channels.
+std::shared_ptr<const TwoSidedEvaluationData> twoSidedEvaluationData()
+{
+    using interfaces::SnapshotFrameKind;
+    using interfaces::SnapshotJumpPart;
+    using interfaces::SnapshotSlotData;
+    using Kind = interfaces::SampleMomentKind;
+    const auto trace = [](interfaces::SampleQuantity q, Kind kind, std::string channel,
+                          std::vector<std::string> present_with = {}) {
+        return TwoSidedMoment{.moment = {.frame = SnapshotFrameKind::TwoSidedTrace, .quantity = q, .kind = kind},
+                              .channel = std::move(channel),
+                              .present_with = std::move(present_with)};
+    };
+    const auto volume = [](interfaces::SampleQuantity q, Kind kind, Side side, std::string channel) {
+        return TwoSidedMoment{
+            .moment = {.frame = SnapshotFrameKind::Volume, .quantity = q, .kind = kind, .side = side},
+            .channel = std::move(channel)};
+    };
+    TwoSidedEvaluationData data{
+        .volume_reads = {{0, SnapshotSlotData::Value}, {2, SnapshotSlotData::Value}},
+        .trace_reads = {{0, SnapshotSlotData::Value},
+                        {2, SnapshotSlotData::Value},
+                        {1, SnapshotSlotData::Value},
+                        {3, SnapshotSlotData::Value}},
+        .jump_pairs = {{0, 2}, {1, 3}},
+        .slot_texts = {{"minus side", "vector"}, {"minus side", ""}, {"plus side", "vector"}, {"plus side", ""}},
+        .law_output_count = 3u,
+        .moments = {trace(interfaces::slotValue(0, 3), Kind::NormalComponent, "flux_minus"),
+                    trace(interfaces::slotValue(2, 3), Kind::NormalComponent, "flux_plus"),
+                    trace(interfaces::jumpPart(0, SnapshotJumpPart::SquaredNorm), Kind::Integral, "jump_sq"),
+                    trace(interfaces::jumpPart(0, SnapshotJumpPart::NormalPartSquared), Kind::Integral, "normal_sq"),
+                    trace(interfaces::jumpPart(0, SnapshotJumpPart::TangentialRemainder), Kind::Integral,
+                          "tangential_sq"),
+                    trace(interfaces::lawOutput(0), Kind::Integral, "law_work"),
+                    trace(interfaces::lawOutput(1), Kind::Integral, "target_error", {"target"}),
+                    trace(interfaces::lawOutput(2), Kind::Integral, "step_work", {"step_switch"}),
+                    volume(interfaces::slotValue(0, 3), Kind::Integral, Side::Negative, "minus.integral"),
+                    volume(interfaces::slotValue(0, 3), Kind::MaximumSquaredNorm, Side::Negative, "minus.max_sq"),
+                    volume(interfaces::slotValue(2, 3), Kind::Integral, Side::Positive, "plus.integral"),
+                    volume(interfaces::slotValue(2, 3), Kind::MaximumSquaredNorm, Side::Positive, "plus.max_sq")},
+        .frames = {InterfaceStageFrameChannels{.point_count = "minus.points", .measure = "minus.measure"},
+                   InterfaceStageFrameChannels{.point_count = "plus.points", .measure = "plus.measure"},
+                   InterfaceStageFrameChannels{.point_count = "trace_points", .measure = "trace_measure"}},
+        .snapshot_revision = "snapshot",
+        .time_word = "time_word",
+        .time_word_switch = "step_switch",
+        .declared_as_is = {{"target", "target"}},
+        .sides = {"minus", "plus"},
+        .local_check_steps = 1u,
+        .audit_channels = {.coefficient = "{}.coefficient",
+                           .measure = "{}.measure",
+                           .weighted_measure = "{}.weighted",
+                           .integral = "{}.integral",
+                           .maximum_pointwise_norm = "{}.max_norm"},
+    };
+    return std::make_shared<const TwoSidedEvaluationData>(std::move(data));
+}
+
+constexpr systems::AgreedRecordWordsTexts twoSidedWordsTexts(const char* phase)
+{
+    return {.phase = phase,
+            .remote_failure = "another rank refused",
+            .remote_kind = systems::RemoteRankFailure::Kind::InvalidArgument,
+            .opaque_words = "opaque words",
+            .word_count = "word count",
+            .consensus = systems::record_support::wordConsensusTexts("test/consensus")};
+}
+
+TwoSidedStageTexts twoSidedTexts()
+{
+    TwoSidedStageTexts texts;
+    texts.declarations_closed = "declarations closed";
+    texts.declaration_invalid = "declaration invalid";
+    texts.field_unknown = "field unknown";
+    texts.fields_not_distinct = "fields not distinct";
+    texts.field_shapes = "field shapes";
+    texts.conflicting_owner = "conflicting owner";
+    texts.stage_invalid = "stage invalid";
+    texts.stage_end_time = "stage end time";
+    texts.stage_endpoint_times = "stage endpoint times";
+    texts.stage_capture_times = "stage capture times";
+    texts.stage_derivative_unknown = "stage derivative unknown";
+    texts.stage_geometry = "stage geometry";
+    texts.stage_supplied_state = "stage supplied state";
+    texts.stage_words = twoSidedWordsTexts("test/stage");
+    texts.stage_reserve_phase = "test/reserve";
+    texts.stage_reserve_remote = "reserve remote";
+    texts.stage_reserve_overflow = "reserve overflow";
+    texts.audit_coverage = "audit coverage";
+    texts.audit_bound = "audit bound";
+    texts.audit_prefix = "audit: ";
+    texts.audit_mismatch = "audit mismatch";
+    texts.audit_words = twoSidedWordsTexts("test/audit");
+    texts.audit_texts = {.invalid_side_states = "invalid side states",
+                         .side_invalid = "side invalid",
+                         .delta_inconsistent = "delta inconsistent",
+                         .side_gate_inconsistent = "side gate inconsistent",
+                         .provenance_invalid = "provenance invalid",
+                         .metadata_invalid = "metadata invalid",
+                         .verdict_inconsistent = "verdict inconsistent"};
+    texts.evidence_coverage = "evidence coverage";
+    texts.evidence_bound = "evidence bound";
+    texts.evidence_unexpected_field = "evidence unexpected field";
+    texts.evidence_duplicate = "evidence duplicate";
+    texts.evidence_incomplete = "evidence incomplete";
+    texts.evidence_geometry = "evidence geometry";
+    texts.aggregation_texts = {.geometry_mismatch = "aggregation geometry",
+                               .transition_invalid = "aggregation transition",
+                               .guards_invalid = "aggregation guards",
+                               .transition_end_mismatch = "aggregation end"};
+    texts.telemetry_texts = {.nonlinear_invalid = "nonlinear invalid", .linear_invalid = "linear invalid"};
+    texts.evidence_words = twoSidedWordsTexts("test/evidence");
+    texts.stabilization_coefficient = "stabilization";
+    texts.stabilization_reason = "shared operator";
+    texts.iteration_reason = "shared solve";
+    texts.commit_admissible = "commit admissible";
+    texts.commit_pending = "commit pending";
+    texts.commit_audit_prefix = "commit audit: ";
+    texts.commit_audit = "commit audit";
+    texts.commit_evidence = "commit evidence";
+    texts.commit = {.busy = "busy",
+                    .incomplete_group = "incomplete group",
+                    .stamp_mismatch = "stamp mismatch",
+                    .incomplete_history = "incomplete history",
+                    .step_order = "step order",
+                    .time_order = "time order",
+                    .replay_differs = "replay differs",
+                    .unreserved = "unreserved",
+                    .preflight = twoSidedWordsTexts("test/commit"),
+                    .publish_phase = "test/publish",
+                    .publish_remote = "publish remote"};
+    texts.record_layout = RecordLayout{
+        .owner = "TestTwoSided",
+        .message = "accepted two-sided record",
+        .diagnostic = "test_two_sided",
+        .entries = {recordField("accepted_step"), recordField("interface_marker"), recordField("snapshot"),
+                    recordFieldOrText("time_word", "none"), recordField("jump_sq"),
+                    recordInstances({"minus", "plus"}, {recordField("{}_measure", RecordFormat::ByType, "{}.measure")}),
+                    recordPresence("audited", "audit.corrected_snapshot_revision"),
+                    recordGroup(recordPresent("audit.corrected_snapshot_revision"),
+                                {recordField("minus_delta", RecordFormat::ByType, "audit.minus.delta_norm")}),
+                    recordPresence("evidenced", "solve.nonlinear.converged"),
+                    recordGroup(recordPresent("solve.nonlinear.converged"),
+                                {recordField("dofs", RecordFormat::ByType, "u_minus.aggregate_dofs")})}};
+    texts.evaluation = {
+        .coverage_differs = "coverage differs",
+        .inputs_differ = "inputs differ",
+        .snapshot_missing = "no snapshot for {}",
+        .snapshot_revision_differs = "snapshot revision differs",
+        .remote_failure = "remote failure",
+        .presence_differs = "presence differs",
+        .local_inputs = "local inputs",
+        .samples = {.missing_slot_data = "missing slot data",
+                    .invalid_volume_rule = "invalid volume rule",
+                    .classification_only_volume = "classification only",
+                    .invalid_volume_point = "invalid volume point",
+                    .nonfinite_volume_point = "nonfinite volume point",
+                    .invalid_trace_rule = "invalid trace rule",
+                    .invalid_normal_length = "invalid normal length",
+                    .invalid_trace_point = "invalid trace point",
+                    .nonfinite_trace_slot = "nonfinite trace slot",
+                    .trace_projection = "trace projection"}};
+    return texts;
+}
+
+/// The fields of a two-sided test system on @p system (P1 on @p type, two
+/// components for a vector): u- (0), p- (1), u+ (2), p+ (3) and the level set
+/// phi (4, the snapshot fixture's source field), then the setup.
+void addTwoSidedFields(systems::FESystem& system, ElementType type)
+{
+    const auto scalar = std::make_shared<spaces::H1Space>(type, 1);
+    const auto vector = std::make_shared<spaces::ProductSpace>(scalar, 2);
+    (void)system.addField(systems::FieldSpec{.name = "u_minus", .space = vector, .components = 2});
+    (void)system.addField(systems::FieldSpec{.name = "p_minus", .space = scalar, .components = 1});
+    (void)system.addField(systems::FieldSpec{.name = "u_plus", .space = vector, .components = 2});
+    (void)system.addField(systems::FieldSpec{.name = "p_plus", .space = scalar, .components = 1});
+    (void)system.addField(systems::FieldSpec{.name = "phi", .space = scalar, .components = 1});
+}
+
+FieldSlot twoSidedSlot(std::string name, FieldId field, bool vector, Side side)
+{
+    return FieldSlot{.name = std::move(name),
+                     .requirement = {.field = field,
+                                     .required = assembly::RequiredData::SolutionValues,
+                                     .interface_side = side == Side::Negative ? assembly::FieldEvaluationSide::Minus
+                                                                              : assembly::FieldEvaluationSide::Plus},
+                     .shape = vector ? systems::FieldShapeKind::VectorField : systems::FieldShapeKind::ScalarField,
+                     .scope = systems::FieldScope::VolumeCell,
+                     .in_unknown_vector = true};
+}
+
+/// A valid declaration of the snapshot fixture's interface @p marker.
+TwoSidedStageDeclaration twoSidedDeclaration(int marker, std::uint32_t switches = 0u)
+{
+    std::vector<std::optional<params::Value>> coefficients(TwoSidedCoefficient::count);
+    coefficients[dim] = params::Value{2};
+    coefficients[minus_c] = params::Value{1.5};
+    coefficients[plus_c] = params::Value{0.75};
+    coefficients[gain] = params::Value{2.0};
+    coefficients[stabilization] = params::Value{0.25};
+    coefficients[step_switch] = params::Value{true};
+    coefficients[force] = params::Value{params::Vector3{0.5, -2.0, 0.0}};
+    return TwoSidedStageDeclaration{
+        .interface = {.level_set_field = 4, .domain_id = "sharp_boundary_test", .isovalue = 0.0,
+                      .interface_marker = marker},
+        .fields = {twoSidedSlot("u_minus", 0, true, Side::Negative), twoSidedSlot("p_minus", 1, false, Side::Negative),
+                   twoSidedSlot("u_plus", 2, true, Side::Positive), twoSidedSlot("p_plus", 3, false, Side::Positive)},
+        .operator_tag = "two_sided_operator",
+        .switches = switches,
+        .coefficients = std::move(coefficients),
+        .point_law = &twoSidedTestLaw,
+        .owner = "test_owner",
+        .catalogue = twoSidedRecordCatalogue(),
+        .evaluation_catalogue = twoSidedEvaluationCatalogue(),
+        .evaluation = twoSidedEvaluationData(),
+    };
+}
+
+std::string twoSidedRefusal(const std::function<void()>& call)
+{
+    try {
+        call();
+    } catch (const InvalidArgumentException& error) {
+        return error.message();
+    } catch (const FEException& error) {
+        return error.message();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return "accepted";
+}
+
+// The words: the identity, the slots, the operator tag, the switch word, the
+// coefficients with their presence, and the owner; -0 is +0; the law, the
+// catalogues and the evaluation data are not words.
+TEST(TwoSidedStages, DeclarationWordsAreItsIdentitySlotsSwitchesCoefficientsAndOwner)
+{
+    const auto base = twoSidedDeclaration(107);
+    EXPECT_TRUE(sameTwoSidedStageDeclaration(base, base));
+    auto signed_zero = base;
+    signed_zero.interface.isovalue = -0.0;
+    EXPECT_TRUE(sameTwoSidedStageDeclaration(base, signed_zero));
+    auto no_law = base;
+    no_law.point_law = nullptr;
+    no_law.catalogue.reset();
+    no_law.evaluation_catalogue.reset();
+    no_law.evaluation.reset();
+    EXPECT_TRUE(sameTwoSidedStageDeclaration(base, no_law));
+    auto with_target = base;
+    with_target.coefficients[target] = params::Value{0.0};
+    EXPECT_FALSE(sameTwoSidedStageDeclaration(base, with_target)) << "presence is a word";
+    auto tag = base;
+    tag.operator_tag = "other";
+    EXPECT_FALSE(sameTwoSidedStageDeclaration(base, tag));
+    auto switches = base;
+    switches.switches = kAudit;
+    EXPECT_FALSE(sameTwoSidedStageDeclaration(base, switches));
+    auto side = base;
+    side.fields[1].requirement.interface_side = assembly::FieldEvaluationSide::Plus;
+    EXPECT_FALSE(sameTwoSidedStageDeclaration(base, side));
+    auto owner = base;
+    owner.owner = "other";
+    EXPECT_FALSE(sameTwoSidedStageDeclaration(base, owner));
+    // The identity's words are the functional groups' identity words.
+    FunctionalGroupDeclaration functional{.interface = base.interface};
+    const auto identity = functionalGroupDeclarationWords(functional);
+    const auto words = twoSidedStageDeclarationWords(base);
+    ASSERT_GE(words.size(), 5u);
+    EXPECT_TRUE(std::equal(words.begin(), words.begin() + 5, identity.begin()));
+}
+
+// Install: each check refuses with its text, in order; an identical
+// re-declaration is a replay, another one of the marker a conflict.
+TEST(TwoSidedStages, InstallChecksEachDefectInOrderAndReplaysAnIdenticalDeclaration)
+{
+    auto s = quad_cut::quadSystem([](systems::FESystem& system) {
+        addTwoSidedFields(system, ElementType::Quad4);
+        system.setup();
+    });
+    auto& system = *s.system;
+    const auto texts = twoSidedTexts();
+    // Declarations close once the system is set up.
+    EXPECT_EQ(twoSidedRefusal([&] { twoSidedStageHistory(system).declare(twoSidedDeclaration(s.interface_marker), texts); }),
+              "declarations closed");
+
+    systems::FESystem open(s.mesh);
+    addTwoSidedFields(open, ElementType::Quad4);
+    const auto quad_scalar = std::make_shared<spaces::H1Space>(ElementType::Quad4, 1);
+    auto history = twoSidedStageHistory(open);
+    const auto declare = [&](TwoSidedStageDeclaration declaration) {
+        return twoSidedRefusal([&] { history.declare(std::move(declaration), texts); });
+    };
+    // Metadata and coefficients: one text.
+    for (const auto& defect : std::vector<std::function<void(TwoSidedStageDeclaration&)>>{
+             [](auto& d) { d.interface.interface_marker = -1; },
+             [](auto& d) { d.operator_tag.clear(); },
+             [](auto& d) { d.interface.domain_id = " \t"; },
+             [](auto& d) { d.owner = "\n"; },
+             [](auto& d) { d.interface.isovalue = std::numeric_limits<Real>::infinity(); },
+             [](auto& d) { d.coefficients[minus_c] = params::Value{0.0}; },
+             [](auto& d) { d.coefficients[dim] = params::Value{4}; },
+             [](auto& d) { d.coefficients[force] = params::Value{params::Vector3{0.0, 0.0, 1.0}}; },
+             [](auto& d) {
+                 d.switches = kEvidence;
+                 d.coefficients[stabilization] = params::Value{0.0};
+             }}) {
+        auto declaration = twoSidedDeclaration(107);
+        defect(declaration);
+        EXPECT_EQ(declare(declaration), "declaration invalid");
+    }
+    // The fields: an unknown field before a later duplicate, interleaved.
+    auto unknown = twoSidedDeclaration(107);
+    unknown.fields[0].requirement.field = 77;
+    unknown.fields[3].requirement.field = 1;
+    EXPECT_EQ(declare(unknown), "field unknown");
+    auto duplicate = twoSidedDeclaration(107);
+    duplicate.fields[2].requirement.field = 0;
+    duplicate.fields[3].requirement.field = 99;
+    EXPECT_EQ(declare(duplicate), "fields not distinct");
+    // The shapes: a scalar slot on a vector field, a vector slot on a scalar
+    // field, another scope, a level set that is a vector field.
+    auto scalar_on_vector = twoSidedDeclaration(107);
+    scalar_on_vector.fields[0].shape = systems::FieldShapeKind::ScalarField;
+    EXPECT_EQ(declare(scalar_on_vector), "field shapes");
+    auto vector_on_scalar = twoSidedDeclaration(107);
+    vector_on_scalar.fields[1].shape = systems::FieldShapeKind::VectorField;
+    EXPECT_EQ(declare(vector_on_scalar), "field shapes");
+    auto scope = twoSidedDeclaration(107);
+    scope.fields[2].scope = systems::FieldScope::InterfaceFace;
+    EXPECT_EQ(declare(scope), "field shapes");
+    auto level_set = twoSidedDeclaration(107);
+    level_set.interface.level_set_field = 0;
+    level_set.fields[0].requirement.field = 4;
+    EXPECT_EQ(declare(level_set), "field shapes");
+    // A vector slot on a field with more components than the dimension holds
+    // (the functional groups' slot rule), checked on a declaration that is not
+    // kept.
+    {
+        systems::FESystem other(s.mesh);
+        addTwoSidedFields(other, ElementType::Quad4);
+        const FieldId other_wide = other.addField(systems::FieldSpec{
+            .name = "wide", .space = std::make_shared<spaces::ProductSpace>(quad_scalar, 3), .components = 3});
+        auto widened = twoSidedDeclaration(107);
+        widened.fields[0].requirement.field = other_wide;
+        EXPECT_EQ(twoSidedRefusal([&] { twoSidedStageHistory(other).declare(widened, texts); }), "accepted");
+    }
+    // A slot that requires the unknown vector on a prescribed field is
+    // refused; one that does not require it holds.
+    {
+        systems::FESystem other(s.mesh);
+        addTwoSidedFields(other, ElementType::Quad4);
+        const FieldId data = other.addField(systems::FieldSpec{
+            .name = "data", .space = quad_scalar, .components = 1, .source_kind = systems::FieldSourceKind::PrescribedData});
+        auto prescribed = twoSidedDeclaration(107);
+        prescribed.fields[1].requirement.field = data;
+        EXPECT_EQ(twoSidedRefusal([&] { twoSidedStageHistory(other).declare(prescribed, texts); }), "field shapes");
+        prescribed.fields[1].in_unknown_vector = false;
+        EXPECT_EQ(twoSidedRefusal([&] { twoSidedStageHistory(other).declare(prescribed, texts); }), "accepted");
+    }
+    // A system without mesh access has dimension 0: a slot never holds
+    // (with a zero vector coefficient, so that the coefficients admit).
+    {
+        systems::FESystem meshless(std::shared_ptr<const assembly::IMeshAccess>{});
+        addTwoSidedFields(meshless, ElementType::Quad4);
+        auto flat = twoSidedDeclaration(107);
+        flat.coefficients[force] = params::Value{params::Vector3{0.0, 0.0, 0.0}};
+        EXPECT_EQ(twoSidedRefusal([&] { twoSidedStageHistory(meshless).declare(flat, texts); }), "field shapes");
+        EXPECT_EQ(twoSidedRefusal([&] { twoSidedStageHistory(meshless).declare(twoSidedDeclaration(107), texts); }),
+                  "declaration invalid");
+    }
+    // Accepted; an equal one is a replay, another one of the marker a conflict.
+    EXPECT_EQ(declare(twoSidedDeclaration(107)), "accepted");
+    EXPECT_EQ(declare(twoSidedDeclaration(107)), "accepted");
+    EXPECT_EQ(history.declarations().size(), 1u);
+    auto conflict = twoSidedDeclaration(107);
+    conflict.coefficients[gain] = params::Value{3.0};
+    EXPECT_EQ(declare(conflict), "conflicting owner");
+    // Sorted by marker; the texts are the first declaration's.
+    auto lower = twoSidedDeclaration(50);
+    EXPECT_EQ(declare(lower), "accepted");
+    ASSERT_EQ(history.declarations().size(), 2u);
+    EXPECT_EQ(history.declarations()[0].interface.interface_marker, 50);
+    EXPECT_EQ(history.declarations()[1].interface.interface_marker, 107);
+    ASSERT_TRUE(history.texts().has_value());
+    EXPECT_EQ(history.texts()->declarations_closed, "declarations closed");
+    // Without catalogues or evaluation data: a defect.
+    auto bare = twoSidedDeclaration(60);
+    bare.evaluation.reset();
+    EXPECT_THROW(history.declare(bare, texts), std::invalid_argument);
+}
+
+/// The FE-ordered state of a test system: value 0.25 + i/16 at DOF i.
+std::vector<Real> twoSidedState(const systems::FESystem& system)
+{
+    std::vector<Real> state(static_cast<std::size_t>(system.dofHandler().getNumDofs()));
+    for (std::size_t i = 0; i < state.size(); ++i) {
+        state[i] = 0.25 + static_cast<Real>(i) / 16.0;
+    }
+    return state;
+}
+
+/// A system of @p make (a snapshot fixture) with the test fields and one
+/// declaration of its interface with @p switches.
+quad_cut::SnapshotSystem twoSidedSystem(quad_cut::SnapshotSystem (*make)(const quad_cut::SnapshotSystemPreparation&),
+                                        ElementType type, std::uint32_t switches,
+                                        std::optional<Real> target_value = std::nullopt)
+{
+    int marker = -1;
+    auto s = make([&](systems::FESystem& system) {
+        addTwoSidedFields(system, type);
+        // The fixture's marker is known only once it returns; both fixtures' markers are fixed.
+        marker = type == ElementType::Quad4 ? 107 : 151;
+        auto declaration = twoSidedDeclaration(marker, switches);
+        if (target_value.has_value()) {
+            declaration.coefficients[target] = params::Value{*target_value};
+        }
+        twoSidedStageHistory(system).declare(std::move(declaration), twoSidedTexts());
+        system.setup();
+    });
+    EXPECT_EQ(s.interface_marker, marker);
+    return s;
+}
+
+// The evaluation on both cell kinds: the record's rows hold the group's
+// samples under their channels and the evaluation catalogue's derives in
+// today's association; an optional moment without its coefficient is
+// absent; the time word applies under its switch.
+TEST(TwoSidedStages, TheEvaluationSamplesBothSidesAndTheTraceOnBothCellKinds)
+{
+    const auto check = [](ElementType type,
+                          quad_cut::SnapshotSystem (*make)(const quad_cut::SnapshotSystemPreparation&)) {
+        for (const std::optional<Real> target_value : {std::optional<Real>{}, std::optional<Real>{0.125}}) {
+            SCOPED_TRACE(target_value.has_value() ? "target" : "no target");
+            auto s = twoSidedSystem(make, type, 0u, target_value);
+            const auto& system = *s.system;
+            const auto declarations = twoSidedStageHistory(system).declarations();
+            ASSERT_EQ(declarations.size(), 1u);
+            const auto state = twoSidedState(system);
+            const auto comm = systems::activeCollectiveCommunicator(system);
+            const auto records = evaluateTwoSidedStages(system, declarations, state, 0.0625, comm,
+                                                        twoSidedTexts().evaluation);
+            ASSERT_EQ(records.size(), 1u);
+            const auto& record = records[0];
+            EXPECT_EQ(record.geometry_revision.snapshot_revision_key, s.revision());
+            RecordValues values;
+            systems::setRowValues(values, *declarations[0].catalogue, record.values);
+            systems::setRowValues(values, *declarations[0].catalogue, record.sides[0], {}, std::string_view("minus"));
+            systems::setRowValues(values, *declarations[0].catalogue, record.sides[1], {}, std::string_view("plus"));
+            // The hand evaluation: the same spec sampled directly.
+            const auto u_minus = interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 0),
+                                                                              state, "x", true, "vector");
+            const auto p_minus =
+                interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 1), state, "x");
+            const auto u_plus = interfaces::makeSnapshotVectorFieldEvaluator(systems::snapshotFieldAccess(system, 2),
+                                                                             state, "x", true, "vector");
+            const auto p_plus =
+                interfaces::makeSnapshotScalarFieldEvaluator(systems::snapshotFieldAccess(system, 3), state, "x");
+            interfaces::SnapshotSampleSpec spec;
+            spec.slots = {{.vector = &u_minus, .side = Side::Negative},
+                          {.scalar = &p_minus, .side = Side::Negative},
+                          {.vector = &u_plus, .side = Side::Positive},
+                          {.scalar = &p_plus, .side = Side::Positive}};
+            const auto& data = *declarations[0].evaluation;
+            spec.volume_reads = data.volume_reads;
+            spec.trace_reads = data.trace_reads;
+            spec.jump_pairs = data.jump_pairs;
+            spec.parent_measure = [&system](GlobalIndex cell) {
+                return geometry::physicalCellMeasureFromMapping(system.meshAccess(), cell);
+            };
+            spec.group_coefficients = {2.0, 1.5, 0.75, 2.0, 0.25, 1.0, target_value.value_or(0.0), 0.5, -2.0, 0.0,
+                                       0.0625};
+            spec.group_coefficient_present = {1u, 1u, 1u, 1u, 1u, 1u,
+                                              static_cast<std::uint8_t>(target_value.has_value() ? 1u : 0u),
+                                              1u, 1u, 1u, 1u};
+            spec.law = &twoSidedTestLaw;
+            spec.law_output_count = 3u;
+            for (const auto& moment : data.moments) {
+                if (moment.channel != "target_error" || target_value.has_value()) {
+                    spec.moments.push_back(moment.moment);
+                }
+            }
+            const auto samples = interfaces::sampleSnapshot(*s.snapshot, spec);
+            const auto& group = *samples.group;
+            const auto bits = [](const RecordValue* value) { return std::bit_cast<std::uint64_t>(std::get<Real>(*value)); };
+            EXPECT_EQ(std::get<std::uint64_t>(*values.find("trace_points")), group.point_counts[2]);
+            EXPECT_EQ(bits(values.find("trace_measure")), std::bit_cast<std::uint64_t>(group.measures[2]));
+            EXPECT_EQ(bits(values.find("minus.measure")), std::bit_cast<std::uint64_t>(group.measures[0]));
+            EXPECT_EQ(bits(values.find("flux_minus")), std::bit_cast<std::uint64_t>(group.sums[0]));
+            EXPECT_EQ(bits(values.find("jump_sq")), std::bit_cast<std::uint64_t>(group.sums[2]));
+            EXPECT_EQ(bits(values.find("law_work")), std::bit_cast<std::uint64_t>(group.sums[5]));
+            // The derives, in the association of the inline expressions.
+            EXPECT_EQ(bits(values.find("flux_jump")), std::bit_cast<std::uint64_t>(group.sums[0] - group.sums[1]));
+            EXPECT_EQ(bits(values.find("minus.weighted")), std::bit_cast<std::uint64_t>(1.5 * group.measures[0]));
+            const auto offset = target_value.has_value() ? 7u : 6u;
+            const std::array<Real, 3> integral{group.sums[offset + 1u], group.sums[offset + 2u],
+                                               group.sums[offset + 3u]};
+            const auto& mean = std::get<std::vector<Real>>(*values.find("minus.mean"));
+            ASSERT_EQ(mean.size(), 3u);
+            for (std::size_t k = 0; k < 3; ++k) {
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(mean[k]),
+                          std::bit_cast<std::uint64_t>(integral[k] / group.measures[0]));
+            }
+            EXPECT_EQ(bits(values.find("minus.max_norm")),
+                      std::bit_cast<std::uint64_t>(std::sqrt(std::max(0.0, group.sums[offset + 4u]))));
+            EXPECT_EQ(bits(values.find("minus.force_work")),
+                      std::bit_cast<std::uint64_t>(((0.0 + 0.5 * integral[0]) + -2.0 * integral[1]) +
+                                                   0.0 * integral[2]));
+            EXPECT_EQ(bits(values.find("time_word")), std::bit_cast<std::uint64_t>(0.0625));
+            if (target_value.has_value()) {
+                EXPECT_EQ(bits(values.find("target")), std::bit_cast<std::uint64_t>(0.125));
+                EXPECT_EQ(bits(values.find("target_error")), std::bit_cast<std::uint64_t>(group.sums[6]));
+            } else {
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(*values.find("target")));
+                EXPECT_TRUE(std::holds_alternative<std::monostate>(*values.find("target_error")));
+            }
+        }
+    };
+    {
+        SCOPED_TRACE("Quad4");
+        check(ElementType::Quad4, quad_cut::quadSystem);
+    }
+    {
+        SCOPED_TRACE("Triangle3");
+        check(ElementType::Triangle3, quad_cut::triangleSystem);
+    }
+}
+
+// The evaluation's collective and local refusals.
+TEST(TwoSidedStages, TheEvaluationRefusesWithItsTexts)
+{
+    auto s = twoSidedSystem(quad_cut::quadSystem, ElementType::Quad4, 0u);
+    const auto& system = *s.system;
+    const auto declarations = twoSidedStageHistory(system).declarations();
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const auto texts = twoSidedTexts().evaluation;
+    const auto state = twoSidedState(system);
+    const auto evaluate = [&](std::span<const TwoSidedStageDeclaration> declared, std::span<const Real> at, Real word) {
+        return twoSidedRefusal([&] { (void)evaluateTwoSidedStages(system, declared, at, word, comm, texts); });
+    };
+    EXPECT_EQ(evaluate(declarations, state, 0.0625), "accepted");
+    EXPECT_TRUE(evaluateTwoSidedStages(system, {}, state, 0.0625, comm, texts).empty());
+    EXPECT_EQ(evaluate(declarations, {}, 0.0625), "inputs differ");
+    // A time word that applies must be positive and finite.
+    EXPECT_EQ(evaluate(declarations, state, 0.0), "local inputs");
+    EXPECT_EQ(evaluate(declarations, state, std::numeric_limits<Real>::infinity()), "local inputs");
+    // An interface whose snapshot the context does not hold.
+    auto elsewhere = declarations[0];
+    elsewhere.interface.isovalue = 0.5;
+    const std::array<TwoSidedStageDeclaration, 1> missing{elsewhere};
+    EXPECT_EQ(evaluate(missing, state, 0.0625), "no snapshot for 107");
+    // A non-finite sum fails the local finite-only step.
+    auto non_finite = declarations[0];
+    non_finite.coefficients[gain] = params::Value{std::numeric_limits<Real>::max()};
+    std::vector<Real> large = state;
+    for (auto& x : large) x *= 1.0e200;
+    const std::array<TwoSidedStageDeclaration, 1> overflowing{non_finite};
+    EXPECT_EQ(evaluate(overflowing, large, 0.0625), "a sum is not finite");
+    // The check-step flags are those gathered at install: an installed
+    // declaration's copy with an equal evaluation catalogue is evaluated, one
+    // with another catalogue is refused.
+    auto equal_catalogue = declarations[0];
+    equal_catalogue.evaluation_catalogue =
+        std::make_shared<const RecordCatalogue>(*declarations[0].evaluation_catalogue);
+    const std::array<TwoSidedStageDeclaration, 1> equal{equal_catalogue};
+    EXPECT_EQ(evaluate(equal, state, 0.0625), "accepted");
+    auto other_catalogue = declarations[0];
+    auto changed = *declarations[0].evaluation_catalogue;
+    changed.subject = "another evaluation";
+    other_catalogue.evaluation_catalogue = std::make_shared<const RecordCatalogue>(std::move(changed));
+    const std::array<TwoSidedStageDeclaration, 1> other{other_catalogue};
+    EXPECT_EQ(evaluate(other, state, 0.0625),
+              "A two-sided group is evaluated without an installed declaration of its interface and evaluation "
+              "catalogue.");
+    // Local check steps beyond the evaluation catalogue's steps.
+    auto too_many = declarations[0];
+    auto data = *declarations[0].evaluation;
+    data.local_check_steps = 4u;
+    too_many.evaluation = std::make_shared<const TwoSidedEvaluationData>(std::move(data));
+    const std::array<TwoSidedStageDeclaration, 1> beyond{too_many};
+    EXPECT_EQ(evaluate(beyond, state, 0.0625), "Test two-sided evaluation checks are run for 4 steps of 3.");
+}
+
+/// An issued backward-Euler-like level of attempt 0 of step 1 at the live
+/// mesh of @p system, with nonzero revisions.
+systems::OperatorStageMeasurementMetadata twoSidedLevel(const systems::FESystem& system)
+{
+    auto level = ts_test::issuedEndpointLevel(timestepping::SchemeKind::BackwardEuler);
+    level.state_revision = 31u;
+    level.rate_revision = 32u;
+    level.expected_stage_geometry = systems::record_support::captureOperatorStageGeometry(system.meshAccess());
+    return level;
+}
+
+/// One aggregation report per slot of @p record's declaration, certifying its
+/// geometry revision.
+std::vector<constraints::SmallCutAggregationRefreshReport> twoSidedReports(const TwoSidedStageRecord& record)
+{
+    std::vector<constraints::SmallCutAggregationRefreshReport> reports;
+    for (const auto& slot : record.declaration.fields) {
+        constraints::SmallCutAggregationRefreshReport report;
+        report.field = slot.requirement.field;
+        report.active_side = slot.requirement.interface_side == assembly::FieldEvaluationSide::Plus ? Side::Positive
+                                                                                                    : Side::Negative;
+        report.interface_marker = record.declaration.interface.interface_marker;
+        const auto& revision = record.geometry_revision;
+        auto& identity = report.geometry_identity;
+        identity.kind = constraints::SmallCutAggregationGeometryIdentityKind::AuthoritativeLevelSetSnapshot;
+        identity.available = true;
+        identity.communicator_fingerprint_consensus_validated = true;
+        identity.source_id = revision.source_id;
+        identity.domain_id = revision.domain_id;
+        identity.interface_marker = revision.interface_marker;
+        identity.isovalue = revision.isovalue;
+        identity.source_layout_revision = revision.source_layout_revision;
+        identity.source_value_revision = revision.source_value_revision;
+        identity.quadrature_policy_key = revision.quadrature_policy_key;
+        identity.snapshot_revision_key = revision.snapshot_revision_key;
+        identity.distributed_mesh_geometry_revision = revision.mesh_geometry_revision;
+        identity.distributed_mesh_topology_revision = revision.mesh_topology_revision;
+        identity.distributed_ownership_revision = revision.ownership_revision;
+        identity.distributed_numbering_revision = revision.numbering_revision;
+        identity.canonical_fingerprint = 700u;
+        const auto field = static_cast<std::size_t>(slot.requirement.field);
+        report.canonical_feature_class_fingerprint = 800u + field;
+        report.canonical_slave_set_fingerprint = 900u + field;
+        report.maximum_root_path_length = 4u;
+        report.maximum_observed_root_path = 2u;
+        report.maximum_reference_extrapolation_distance = 1.5;
+        report.maximum_observed_reference_extrapolation = 0.25;
+        report.maximum_absolute_coefficient = 8.0;
+        report.maximum_observed_absolute_coefficient = 1.25;
+        report.maximum_row_l1_norm = 12.0;
+        report.maximum_observed_row_l1_norm = 2.0;
+        report.canonical_candidate_vertices = 2u + field;
+        report.canonical_rooted_candidate_vertices = 2u + field;
+        report.canonical_owned_aggregate_dofs = 5u + field;
+        report.canonical_active_feature_count = 1u;
+        report.canonical_rooted_active_feature_count = 1u;
+        reports.push_back(std::move(report));
+    }
+    return reports;
+}
+
+// Staging, the two bindings and the commit: one record per declaration at
+// the issued level, its audit and its solve evidence bound, published and
+// printed through the owner's layout; an identical replay publishes nothing.
+TEST(TwoSidedStages, StagingBindingAndCommitPublishAndPrintTheRecord)
+{
+    auto s = twoSidedSystem(quad_cut::quadSystem, ElementType::Quad4, kAudit | kEvidence);
+    auto& system = *s.system;
+    auto history = twoSidedStageHistory(system);
+    const auto state = twoSidedState(system);
+    const auto comm = systems::activeCollectiveCommunicator(system);
+    const auto level = twoSidedLevel(system);
+    const auto evaluate = [&] {
+        return evaluateTwoSidedStages(system, history.declarations(), state, level.rate_stencil_time, comm,
+                                      twoSidedTexts().evaluation);
+    };
+    auto records = evaluate();
+    ASSERT_EQ(records.size(), 1u);
+    // Staging refusals: a level that is not observed, a record of another snapshot.
+    auto unobserved = level;
+    unobserved.capabilities.observation_available = false;
+    EXPECT_EQ(twoSidedRefusal([&] { history.stage(unobserved, records); }), "stage invalid");
+    auto other_snapshot = records;
+    other_snapshot[0].geometry_revision.snapshot_revision_key += 1u;
+    EXPECT_EQ(twoSidedRefusal([&] { history.stage(level, other_snapshot); }), "stage supplied state");
+    // A side row whose weighted measure is off by far more than the tolerance.
+    auto bad_row = records;
+    {
+        RecordValues values;
+        systems::setRowValues(values, *records[0].declaration.catalogue, records[0].sides[0], {},
+                              std::string_view("minus"));
+        values.set("minus.weighted", 1.0e6);
+        bad_row[0].sides[0] =
+            systems::rowFromValues<RecordValue>(*records[0].declaration.catalogue, values, {}, std::string_view("minus"));
+    }
+    EXPECT_EQ(twoSidedRefusal([&] { history.stage(level, bad_row); }), "a side's weighted measure is inconsistent");
+    EXPECT_TRUE(history.pending().empty());
+    // Staged.
+    EXPECT_EQ(twoSidedRefusal([&] { history.stage(level, records); }), "accepted");
+    ASSERT_EQ(history.pending().size(), 1u);
+    EXPECT_EQ(history.pending()[0].stage, level);
+    // The audit: refusals, then bound.
+    const auto& pending = history.pending()[0];
+    const auto raw = twoSidedPhaseIntegralState(pending, pending.stage.state_revision);
+    EXPECT_EQ(raw.sides[0].coefficient, 1.5);
+    EXPECT_EQ(raw.sides[1].coefficient, 0.75);
+    // A phase-integral channel that is absent is refused, not read as zeros.
+    auto no_integral = pending;
+    {
+        RecordValues values;
+        systems::setRowValues(values, *pending.declaration.catalogue, pending.sides[1], {}, std::string_view("plus"));
+        values.setAbsent("plus.integral");
+        no_integral.sides[1] =
+            systems::rowFromValues<RecordValue>(*pending.declaration.catalogue, values, {}, std::string_view("plus"));
+    }
+    EXPECT_EQ(twoSidedRefusal([&] { (void)twoSidedPhaseIntegralState(no_integral, 77u); }),
+              "A two-sided record's phase-integral channel 'plus.integral' is absent or does not hold 3 components.");
+    const auto audit = auditPhaseIntegral(pending.declaration.interface.interface_marker, raw,
+                                          twoSidedPhaseIntegralState(pending, 77u), 1.0e-8,
+                                          twoSidedTexts().audit_texts);
+    EXPECT_TRUE(audit.satisfied);
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits({}); }), "audit coverage");
+    auto foreign = audit;
+    foreign.raw_algebraic_revision += 1u;
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits(std::span(&foreign, 1u)); }), "audit mismatch");
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits(std::span(&audit, 1u)); }), "accepted");
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindPhaseIntegralAudits(std::span(&audit, 1u)); }), "audit bound");
+    // The solve evidence: refusals, then bound.
+    const timestepping::AcceptedSolveTelemetry telemetry{
+        .nonlinear = {.converged = true,
+                      .iterations = 3,
+                      .outer_iterations = 1,
+                      .inner_iterations_total = 3,
+                      .initial_residual_norm = 2.0,
+                      .final_residual_norm = 1.0e-9,
+                      .reason = "converged"},
+        .linear = {.converged = true,
+                   .numerical_breakdown = false,
+                   .iterations = 17,
+                   .initial_residual_norm = 1.0,
+                   .final_residual_norm = 2.0e-10,
+                   .relative_residual = 2.0e-10,
+                   .blockschur_outer_iterations = 6,
+                   .blockschur_primary_solve_calls = 6,
+                   .blockschur_primary_iterations = 12,
+                   .blockschur_schur_solve_calls = 6,
+                   .blockschur_schur_iterations = 9,
+                   .reason = "relative residual target reached"}};
+    const auto reports = twoSidedReports(pending);
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindSolveEvidence(telemetry, std::span(reports).first(3u)); }),
+              "evidence incomplete");
+    auto stranger = reports;
+    stranger[1].field = 4;
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindSolveEvidence(telemetry, stranger); }), "evidence unexpected field");
+    auto wrong_side = reports;
+    wrong_side[0].active_side = Side::Positive;
+    EXPECT_EQ(twoSidedRefusal([&] { history.bindSolveEvidence(telemetry, wrong_side); }), "evidence duplicate");
+    const auto bound = twoSidedRefusal([&] { history.bindSolveEvidence(telemetry, reports); });
+    ASSERT_EQ(bound, "accepted");
+    const auto& evidence = *history.pending()[0].solve_evidence;
+    EXPECT_EQ(evidence.sides[0].aggregation.size(), 2u);
+    EXPECT_EQ(evidence.sides[1].aggregation.size(), 2u);
+    EXPECT_EQ(evidence.sides[0].stabilization.coefficient, 0.25);
+    EXPECT_EQ(evidence.sides[1].stabilization.work_reason, "shared operator");
+    EXPECT_EQ(evidence.sides[0].linear_reason, "shared solve");
+    // The commit prints the record through the owner's layout.
+    ::testing::internal::CaptureStdout();
+    history.commitAccepted(level.prospective_accepted_step, level.step_end_time, level.dt);
+    const auto lines = FE::test::capturedLogLines(::testing::internal::GetCapturedStdout());
+    ASSERT_EQ(history.history().size(), 1u);
+    EXPECT_TRUE(history.pending().empty());
+    ASSERT_EQ(lines.size(), 1u);
+    EXPECT_NE(lines[0].find("accepted_step=1"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("interface_marker=107"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("audited=true"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("evidenced=true"), std::string::npos) << lines[0];
+    EXPECT_NE(lines[0].find("dofs=5"), std::string::npos) << lines[0];
+    // The record's named values.
+    const auto values = twoSidedStageRecordValues(history.history()[0], 1u);
+    EXPECT_EQ(std::get<std::uint64_t>(*values.find("audit.raw_algebraic_revision")), 31u);
+    EXPECT_EQ(std::get<std::uint64_t>(*values.find("u_plus.aggregate_dofs")), 7u);
+    // A replay of the same step with the same record publishes nothing.
+    records = evaluate();
+    history.stage(level, records);
+    history.bindPhaseIntegralAudits(std::span(&audit, 1u));
+    history.bindSolveEvidence(telemetry, reports);
+    ::testing::internal::CaptureStdout();
+    history.commitAccepted(level.prospective_accepted_step, level.step_end_time, level.dt);
+    const auto replay = FE::test::capturedLogLines(::testing::internal::GetCapturedStdout());
+    EXPECT_TRUE(replay.empty());
+    EXPECT_EQ(history.history().size(), 1u);
+    // A replay of the step with another record is refused.
+    auto other_state = state;
+    other_state.front() += 1.0;
+    history.stage(level, evaluateTwoSidedStages(system, history.declarations(), other_state, level.rate_stencil_time,
+                                                comm, twoSidedTexts().evaluation));
+    const auto other_raw = twoSidedPhaseIntegralState(history.pending()[0], history.pending()[0].stage.state_revision);
+    const auto other_audit = auditPhaseIntegral(107, other_raw, twoSidedPhaseIntegralState(history.pending()[0], 77u),
+                                                1.0e-8, twoSidedTexts().audit_texts);
+    history.bindPhaseIntegralAudits(std::span(&other_audit, 1u));
+    history.bindSolveEvidence(telemetry, twoSidedReports(history.pending()[0]));
+    EXPECT_EQ(twoSidedRefusal([&] {
+                  history.commitAccepted(level.prospective_accepted_step, level.step_end_time, level.dt);
+              }),
+              "replay differs");
+    history.discardPending();
+    // A discarded candidate leaves no pending group.
+    history.stage(level, evaluate());
+    history.discardPending();
+    EXPECT_TRUE(history.pending().empty());
+}
+
+// The participant: armed by declarations under an integrator that observes
+// every attempt, refused when it does not; it stages the declared groups at
+// a ready stage.
+TEST(TwoSidedStages, TheParticipantArmsOnDeclarationsAndAnObservingIntegrator)
+{
+    auto s = twoSidedSystem(quad_cut::quadSystem, ElementType::Quad4, kAudit);
+    auto& system = *s.system;
+    const TwoSidedStageParticipantTexts texts{.coverage_differs = "coverage differs",
+                                              .support_differs = "support differs",
+                                              .unsupported = "unsupported",
+                                              .readiness = {.local = "not ready", .remote = "another not ready"},
+                                              .preparation_phase = "test/preparation",
+                                              .capture_phase = "test/capture",
+                                              .capture_not_one_shot = "not one shot",
+                                              .evidence_missing = "evidence missing"};
+    timestepping::CandidateStageContext context{.system = &system};
+    context.run.transient_scheme.stage_capabilities = ts_test::issuedRow(timestepping::SchemeKind::BackwardEuler).capabilities;
+    const TwoSidedStageParticipant participant(context, texts);
+    EXPECT_TRUE(participant.armed());
+    EXPECT_TRUE(participant.auditsPhaseIntegrals());
+    EXPECT_EQ(participant.hooks(), timestepping::StepHook::CandidateStage);
+    EXPECT_EQ(participant.stateSize(), system.dofHandler().getNumDofs());
+    auto unobserved = context;
+    unobserved.run.transient_scheme.stage_capabilities = ts_test::issuedRow(timestepping::SchemeKind::BDF2).capabilities;
+    EXPECT_EQ(twoSidedRefusal([&] { (void)TwoSidedStageParticipant(unobserved, texts); }), "unsupported");
+    // Without declarations it is not armed under any integrator.
+    auto plain = quad_cut::quadSystem([](systems::FESystem& plain_system) {
+        addTwoSidedFields(plain_system, ElementType::Quad4);
+        plain_system.setup();
+    });
+    unobserved.system = plain.system.get();
+    const TwoSidedStageParticipant idle(unobserved, texts);
+    EXPECT_FALSE(idle.armed());
+    EXPECT_EQ(idle.hooks(), timestepping::StepHook::None);
+    // The evidence is bound only after a capture.
+    timestepping::NewtonReport report;
+    TwoSidedStageParticipant fresh(context, texts);
+    EXPECT_EQ(twoSidedRefusal([&] { fresh.bindCandidateEvidence(report); }), "evidence missing");
 }
 
 } // namespace
