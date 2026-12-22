@@ -630,6 +630,107 @@ TEST(ApplicationDriverTwoFluidAcceptedStageTelemetry,
             "not_required_exact_entry_convergence");
 }
 
+/// The two-fluid momentum reconciliation of interface @p marker between two
+/// snapshots of one level set: the negative phase (density 1000, volume
+/// 0.25) moves from momentum (100, 0) to (@p corrected_negative_momentum,
+/// 0), the positive phase (density 1, volume 0.75) keeps (0.5, 0); every
+/// printed value is exact.
+svmp::Physics::formulations::navier_stokes::two_fluid::IncompressibleTwoFluidMomentumReconciliation
+twoFluidMomentumReconciliation(int marker, svmp::FE::Real corrected_negative_momentum,
+                               svmp::FE::Real tolerance)
+{
+  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+  tf::IncompressibleTwoFluidDiagnosticState raw;
+  raw.snapshot_revision_key = 301u;
+  raw.negative_phase.side = svmp::FE::geometry::CutIntegrationSide::Negative;
+  raw.negative_phase.density = 1000.0;
+  raw.negative_phase.volume = 0.25;
+  raw.negative_phase.mass = 250.0;
+  raw.negative_phase.momentum = {{100.0, 0.0, 0.0}};
+  raw.positive_phase.side = svmp::FE::geometry::CutIntegrationSide::Positive;
+  raw.positive_phase.density = 1.0;
+  raw.positive_phase.volume = 0.75;
+  raw.positive_phase.mass = 0.75;
+  raw.positive_phase.momentum = {{0.5, 0.0, 0.0}};
+  auto corrected = raw;
+  corrected.snapshot_revision_key = 302u;
+  corrected.negative_phase.momentum[0] = corrected_negative_momentum;
+  svmp::FE::interfaces::LevelSetGeometryRevision raw_geometry;
+  raw_geometry.source_id = "field:0";
+  raw_geometry.domain_id = "material_interface";
+  raw_geometry.interface_marker = marker;
+  raw_geometry.source_value_revision = 11u;
+  raw_geometry.snapshot_revision_key = 301u;
+  auto corrected_geometry = raw_geometry;
+  corrected_geometry.source_value_revision = 12u;
+  corrected_geometry.snapshot_revision_key = 302u;
+  return tf::buildIncompressibleTwoFluidMomentumReconciliation(
+      marker, raw_geometry, raw, 401u, corrected_geometry, corrected, 402u, tolerance);
+}
+
+// CL0 rule 6 (R1.180): the candidate gate prints the record of every
+// reconciliation, then rejects the candidate with the reason
+// momentum_reconciliation_rejection when one is not satisfied.  The record
+// of the rejected interface ends status=rejected, and the records leave the
+// console at 17 digits.  The rejection callback is the gate's rollback of the
+// pending candidate (rollback_and_reject_pending_phase); the time loop that
+// calls the gate restores the accepted state when it returns false
+// (TimeLoopAcceptedState.RejectedCandidateRestoresStoredSolutionsAndRatesBeforeObservers).
+TEST(ApplicationDriverTwoFluidMomentumReconciliation,
+     AnUnsatisfiedReconciliationPrintsRejectedAndRejectsTheCandidate)
+{
+  TwoFluidMomentumReconciliationBatch batch;
+  batch.records.push_back(twoFluidMomentumReconciliation(71, 100.0, 1.0e-12));
+  // A delta of 0.5 against 2^-8 times the larger momentum norm, 100.5.
+  batch.records.push_back(twoFluidMomentumReconciliation(72, 100.5, 0.00390625));
+  batch.satisfied = batch.records[0].satisfied && batch.records[1].satisfied;
+  ASSERT_TRUE(batch.records[0].satisfied);
+  ASSERT_FALSE(batch.records[1].satisfied);
+  ASSERT_FALSE(batch.satisfied);
+
+  std::vector<std::string> rejections;
+  bool accepted = true;
+  const auto lines = svmp::FE::test::capturedLogLinesAfterPrecisionChange(
+      [&] {
+        accepted = reportTwoFluidMomentumReconciliations(
+            batch, [&](std::string_view reason) { rejections.emplace_back(reason); });
+      },
+      svmp::FE::test::kDefaultConsolePrecision);
+  EXPECT_FALSE(accepted);
+  EXPECT_EQ(rejections, (std::vector<std::string>{"momentum_reconciliation_rejection"}));
+  svmp::FE::test::expectSameLines(
+      lines,
+      {"[INFO] TwoFluidAcceptedStage: momentum reconciliation "
+       "diagnostic=two_fluid_momentum_reconciliation marker=71 raw_snapshot=301 corrected_snapshot=302 "
+       "raw_algebraic_revision=401 corrected_algebraic_revision=402 tolerance=1e-12 "
+       "negative_delta_norm=0 negative_momentum_scale=0 negative_allowed_delta=1e-10 "
+       "positive_delta_norm=0 positive_momentum_scale=0 positive_allowed_delta=5e-13 "
+       "velocity_update_applied=false status=satisfied",
+       "[INFO] TwoFluidAcceptedStage: momentum reconciliation "
+       "diagnostic=two_fluid_momentum_reconciliation marker=72 raw_snapshot=301 corrected_snapshot=302 "
+       "raw_algebraic_revision=401 corrected_algebraic_revision=402 tolerance=0.00390625 "
+       "negative_delta_norm=0.5 negative_momentum_scale=0 negative_allowed_delta=0.392578125 "
+       "positive_delta_norm=0 positive_momentum_scale=0 positive_allowed_delta=0.001953125 "
+       "velocity_update_applied=false status=rejected",
+       svmp::FE::test::kConsoleLineAfterPrecisionChange},
+      "R1.180 of a satisfied and an unsatisfied reconciliation");
+
+  // Every reconciliation satisfied: the records print and the candidate is kept.
+  batch.records.pop_back();
+  batch.satisfied = true;
+  rejections.clear();
+  accepted = false;
+  const auto kept = svmp::FE::test::capturedLogLinesAfterPrecisionChange([&] {
+    accepted = reportTwoFluidMomentumReconciliations(
+        batch, [&](std::string_view reason) { rejections.emplace_back(reason); });
+  });
+  EXPECT_TRUE(accepted);
+  EXPECT_TRUE(rejections.empty());
+  ASSERT_EQ(lines.size(), 3u);
+  EXPECT_EQ(kept, (std::vector<std::string>{
+                      lines[0], svmp::FE::test::kConsoleLineAfterPrecisionChange}));
+}
+
 std::shared_ptr<svmp::Mesh> makeWorkflowTriangleMesh()
 {
   auto base = std::make_shared<svmp::MeshBase>();

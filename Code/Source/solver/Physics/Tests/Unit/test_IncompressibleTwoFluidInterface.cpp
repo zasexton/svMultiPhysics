@@ -1842,6 +1842,43 @@ TEST(IncompressibleTwoFluidDiagnostics,
       std::invalid_argument);
 }
 
+// Every operand of the negative phase's mass identity is finite, but the
+// product it is compared with, density * volume = 1e300 * 1e10, overflows.
+// The reconciliation accepts the phase, and the record is satisfied.
+TEST(IncompressibleTwoFluidDiagnostics,
+     MomentumReconciliationAcceptsAnOverflowedMassOperand) {
+  namespace tf = svmp::Physics::formulations::navier_stokes::two_fluid;
+  tf::IncompressibleTwoFluidDiagnosticState raw;
+  raw.snapshot_revision_key = 701u;
+  raw.negative_phase.side = FE::geometry::CutIntegrationSide::Negative;
+  raw.negative_phase.density = FE::Real{1.0e300};
+  raw.negative_phase.volume = FE::Real{1.0e10};
+  raw.negative_phase.mass = FE::Real{1.0e300};
+  raw.positive_phase.side = FE::geometry::CutIntegrationSide::Positive;
+  raw.positive_phase.density = FE::Real{1.0};
+  raw.positive_phase.volume = FE::Real{0.8};
+  raw.positive_phase.mass = FE::Real{0.8};
+  auto corrected = raw;
+  corrected.snapshot_revision_key = 702u;
+  ASSERT_TRUE(std::isinf(raw.negative_phase.density * raw.negative_phase.volume));
+
+  FE::interfaces::LevelSetGeometryRevision raw_geometry;
+  raw_geometry.source_id = "field:0";
+  raw_geometry.domain_id = "material_interface";
+  raw_geometry.interface_marker = 71;
+  raw_geometry.source_value_revision = 41u;
+  raw_geometry.snapshot_revision_key = 701u;
+  auto corrected_geometry = raw_geometry;
+  corrected_geometry.source_value_revision = 42u;
+  corrected_geometry.snapshot_revision_key = 702u;
+
+  const auto record = tf::buildIncompressibleTwoFluidMomentumReconciliation(
+      71, raw_geometry, raw, 801u, corrected_geometry, corrected, 802u, FE::Real{1.0e-10});
+  EXPECT_TRUE(record.satisfied);
+  EXPECT_EQ(record.negative_phase.raw_mass, FE::Real{1.0e300});
+  EXPECT_NO_THROW(tf::validateIncompressibleTwoFluidMomentumReconciliation(record));
+}
+
 TEST(IncompressibleTwoFluidInterface,
      InternalInterfacePenaltyAssemblesWithTheCutInterfaceMeasure) {
   TwoFluidRegistrationFixture fixture;
