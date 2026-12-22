@@ -122,11 +122,11 @@ TEST(PlanarMaterialCutMPI, IndependentDonorsOnAdjoiningContactSpansRequireTheirO
             u1.fill({dx,.375,0});
             C stage_rate;
             stage_rate.fill({dx,.15625,0});
-            stage.push_back(t.withLinearVelocityInTime(.125,u0,stage_rate));
-            auto predicted=t.withLinearVelocityInTime(1,u0,u0);
+            stage.push_back(t.withLinearRateInTime(.125,u0,stage_rate));
+            auto predicted=t.withLinearRateInTime(1,u0,u0);
             selected.push_back(predicted);
             (g<13?selected_lo:selected_hi).push_back(predicted);
-            t=t.withLinearVelocityInTime(1,u0,u1);
+            t=t.withLinearRateInTime(1,u0,u1);
             moving.push_back(t);
             (g<13?lo:hi).push_back(t);
         }
@@ -233,7 +233,7 @@ TEST(PlanarMaterialCutMPI, ExactWetContactHasOppositeTracesAcrossTwoZeroHaloOwne
             t.arrival=t.departure;
             PlanarTriangleCoordinates velocity;
             velocity.fill({speed,speed,0});
-            owned.push_back(t.withLinearVelocityInTime(1,velocity,velocity));
+            owned.push_back(t.withLinearRateInTime(1,velocity,velocity));
         });
         const auto event=systems::firstDistributedPlanarMaterialContact(owned,0,0,1,comm);
         ASSERT_TRUE(event && event->positive_span && event->at_leg_end);
@@ -408,14 +408,14 @@ TEST(PlanarMaterialCutMPI, TransportsStageRateIndependentlyOfItsSecantAcrossZero
                 PlanarTriangleCoordinates u0{}, us{};
                 u0.fill({.5 - acceleration, .5, 0.});
                 us.fill({.5 + acceleration, .5, 0.});
-                owned.push_back(source.withLinearVelocityInTime(1., u0, us));
+                owned.push_back(source.withLinearRateInTime(1., u0, us));
             });
             const auto cut = systems::buildDistributedPlanarMaterialCut(materialRequest(), access, owned, comm);
             if (acceleration != 0.) {
                 EXPECT_NE(cut.trajectorySourceDigest(), previous_digest);
             }
             previous_digest = cut.trajectorySourceDigest();
-            const auto mismatch = cut.maximumP1TrajectoryVelocityMismatch(1., [](const auto&) {
+            const auto mismatch = cut.maximumP1TrajectoryRateMismatch(1., [](const auto&) {
                 PlanarTriangleCoordinates secant{};
                 secant.fill({.5, .5, 0.});
                 return secant;

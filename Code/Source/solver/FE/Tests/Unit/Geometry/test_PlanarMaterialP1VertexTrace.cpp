@@ -78,19 +78,19 @@ TEST(PlanarMaterialP1VertexTrace, ChecksRangeOfTheMaximumVelocityChange)
     const auto correct = [&](Real elapsed = 1.) {
         return correctPlanarMaterialP1Trajectories({&t, 1}, cut, rows, mesh, field, elapsed);
     };
-    EXPECT_EQ(correct().maximum_velocity_change, 0.);
+    EXPECT_EQ(correct().maximum_rate_change, 0.);
     const auto unit = std::numeric_limits<Real>::denorm_min();
     for (GlobalIndex row = 0; row < rows.numRows(); ++row)
         if (rows.key(row).vertex_global_id == 1) field[2 * row] = unit;
     // Ux = unit*x. The largest exact correction is unit/4.
     EXPECT_THROW((void)correct(), std::range_error);
     for (auto& value : field) value *= 4;
-    EXPECT_EQ(correct().maximum_velocity_change, unit);
+    EXPECT_EQ(correct().maximum_rate_change, unit);
 
     const auto largest = std::numeric_limits<Real>::max();
     for (GlobalIndex row = 0; row < rows.numRows(); ++row) field[2 * row] = largest;
     // A short interval keeps the proposed geometry finite at this velocity.
-    EXPECT_EQ(correct(unit).maximum_velocity_change, largest);
+    EXPECT_EQ(correct(unit).maximum_rate_change, largest);
     for (GlobalIndex row = 0; row < rows.numRows(); ++row) field[2 * row + 1] = largest;
     EXPECT_THROW((void)correct(unit), std::range_error);
 }
@@ -117,7 +117,7 @@ TEST(PlanarMaterialP1VertexTrace, ResolvesTheVelocityOverflowMidpoint)
     for (GlobalIndex i = 0; i < rows.numRows(); ++i)
         if (rows.key(i).vertex_global_id == 2) field[2*i] = std::nextafter(largest, Real{0});
     // The smallest y weight puts the maximum 2^-180 ulps below that tie.
-    EXPECT_EQ(correct().maximum_velocity_change, largest);
+    EXPECT_EQ(correct().maximum_rate_change, largest);
 }
 
 TEST(PlanarMaterialP1VertexTrace, ResolvesTheHalfSubnormalVelocityBoundary)
@@ -135,7 +135,7 @@ TEST(PlanarMaterialP1VertexTrace, ResolvesTheHalfSubnormalVelocityBoundary)
     for (GlobalIndex i = 0; i < rows.numRows(); ++i)
         if (rows.key(i).vertex_global_id == 2) field[2*i+1] = unit;
     // At the second vertex the exact vector is unit*(1/2, 2^-90).
-    EXPECT_EQ(correct().maximum_velocity_change, unit);
+    EXPECT_EQ(correct().maximum_rate_change, unit);
 }
 
 TEST(PlanarMaterialP1VertexTrace, SamplesEachSideOfAPointContactInSourceAndVertexOrder)
@@ -379,7 +379,7 @@ PlanarMaterialTriangle translatedAcrossTheSharedFacet()
     auto seed = patch(17, {{{.125,.375,0}, {.625,.375,0}, {.375,.625,0}}});
     PlanarTriangleCoordinates drift{};
     drift.fill({.125,.125,0});
-    return seed.withLinearVelocityInTime(1., drift, drift);
+    return seed.withLinearRateInTime(1., drift, drift);
 }
 
 // Knots inside the translated source: one where the kinked field below folds
@@ -429,7 +429,7 @@ TEST(PlanarMaterialP1VertexTrace, CorrectsExactChildTrajectoriesAcrossAffineAndK
                 for (std::size_t j = 0; j < 3; ++j) u[j] = {.125, .125 + nodes[j][0] / 8, 0};
                 return u;
             };
-            EXPECT_EQ(updated.maximumP1TrajectoryVelocityMismatch(1., velocity), 0.);
+            EXPECT_EQ(updated.maximumP1TrajectoryRateMismatch(1., velocity), 0.);
         } else {
             EXPECT_EQ(update.status, PlanarMaterialCorrectionStatus::Folded);
             EXPECT_TRUE(update.trajectories.empty());

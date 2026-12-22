@@ -99,7 +99,7 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
             EXPECT_GE(t.source_coordinates[j][1], 0.);
             EXPECT_LE(t.source_coordinates[j][0]+t.source_coordinates[j][1], 1.);
         }
-        return t.withLinearVelocityInTime(1, u, u);
+        return t.withLinearRateInTime(1, u, u);
     };
     std::vector<Triangle> roots;
     mesh.forEachOwnedCell([&](auto cell) {
@@ -165,7 +165,7 @@ void checkSiblingRefit(const S::CollectiveCommunicator& comm)
     const auto fitted = S::refitPlanarMaterialTrajectories(roots, frozen, layout, mesh, field, 1, demand, nullptr, comm);
     ASSERT_EQ(fitted.status, RefitStatus::Updated);
     const auto accepted = build(fitted.trajectories);
-    EXPECT_EQ(S::collectiveMaxDouble(accepted.maximumP1TrajectoryVelocityMismatch(1, velocity), comm), 0.);
+    EXPECT_EQ(S::collectiveMaxDouble(accepted.maximumP1TrajectoryRateMismatch(1, velocity), comm), 0.);
     const auto final_layout = FE::dofs::buildPlanarMaterialP1Layout(accepted, mesh, comm);
     EXPECT_EQ(final_layout.canonicalVolumeWords(), layout.canonicalVolumeWords());
 
@@ -269,7 +269,7 @@ TEST(PlanarMaterialFlow, RejectsAnIntrinsicMidstageFoldAfterFittingItsOriginalGr
             initial[j][0] = -4*x;
             final[j][0] = 6*x;
         }
-        roots.push_back(t.withLinearVelocityInTime(1, initial, final));
+        roots.push_back(t.withLinearRateInTime(1, initial, final));
     }
     const auto frozen = S::buildDistributedPlanarMaterialCut(request(), mesh, roots, {});
     const auto layout = FE::dofs::buildPlanarMaterialP1Layout(frozen, mesh);

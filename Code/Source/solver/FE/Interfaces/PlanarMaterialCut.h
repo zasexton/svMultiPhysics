@@ -96,7 +96,7 @@ struct PlanarMaterialTriangle {
     withVertexDisplacements(const PlanarTriangleCoordinates& displacements) const;
     /// Follow a trajectory with velocity linear in time at each material
     /// vertex. Both velocity arrays use the original simplex vertex order.
-    [[nodiscard]] PlanarMaterialTriangle withLinearVelocityInTime(
+    [[nodiscard]] PlanarMaterialTriangle withLinearRateInTime(
         Real elapsed, const PlanarTriangleCoordinates& initial, const PlanarTriangleCoordinates& final) const;
 };
 
@@ -210,7 +210,7 @@ class PlanarMaterialCut
 
     /// Maximum Euclidean mismatch between a P1 field and instantaneous
     /// trajectory velocity over all the owner's wet overlaps.
-    [[nodiscard]] Real maximumP1TrajectoryVelocityMismatch(
+    [[nodiscard]] Real maximumP1TrajectoryRateMismatch(
         Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity) const;
 
     /// Receiving-facet segments in their source charts and shared departure knots

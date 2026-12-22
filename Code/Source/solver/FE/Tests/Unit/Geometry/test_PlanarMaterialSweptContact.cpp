@@ -37,7 +37,7 @@ PlanarMaterialTriangle move(PlanarMaterialTriangle t, Real elapsed, Real initial
     PlanarTriangleCoordinates velocity, end_velocity;
     velocity.fill({initial, 0, 0});
     end_velocity.fill({final, 0, 0});
-    return t.withLinearVelocityInTime(elapsed, velocity, end_velocity);
+    return t.withLinearRateInTime(elapsed, velocity, end_velocity);
 }
 
 TEST(PlanarMaterialSweep, AcceleratedBranchTouchesAlthoughTheEndpointChordIsStationary)
@@ -111,7 +111,7 @@ TEST(PlanarMaterialSweep, QuarticOrientationFindsTheFirstTransverseEntry)
     b.interface_edges = {4, 5, 6};
     PlanarTriangleCoordinates acceleration{};
     acceleration[2][1] = 2;
-    const std::array paths{a.withLinearVelocityInTime(1, {}, acceleration), move(b, 1, 0, 2)};
+    const std::array paths{a.withLinearRateInTime(1, {}, acceleration), move(b, 1, 0, 2)};
     const auto hit = firstDistributedPlanarMaterialContact(paths, 0, 0, 1, {});
     ASSERT_TRUE(hit);
     EXPECT_FALSE(hit->positive_span);
@@ -127,7 +127,7 @@ TEST(PlanarMaterialSweep, SimultaneousSpanCannotResolveAPointEnteringAtAnotherLo
     d.departure = d.arrival = {{{0, 4.5, 0}, {0, 5.5, 0}, {-.25, 4.5, 0}}};
     PlanarTriangleCoordinates down;
     down.fill({0, -1, 0});
-    const std::array paths{a, b, c, d.withLinearVelocityInTime(1, down, down)};
+    const std::array paths{a, b, c, d.withLinearRateInTime(1, down, down)};
     const auto hit = firstDistributedPlanarMaterialContact(paths, 0, 0, 1, {});
     ASSERT_TRUE(hit);
     EXPECT_FALSE(hit->positive_span);
@@ -146,7 +146,7 @@ TEST(PlanarMaterialSweep, IndependentPointEntryAtTheProjectedSpanCannotBeHidden)
     d.departure = d.arrival = {{{0,1,1},{0,2,1},{-.25,1,1}}};
     PlanarTriangleCoordinates down;
     down.fill({0,-1,0});
-    const std::array paths{a,b,c,d.withLinearVelocityInTime(1,down,down)};
+    const std::array paths{a,b,c,d.withLinearRateInTime(1,down,down)};
     const auto hit = firstDistributedPlanarMaterialContact(paths,0,0,1,{});
     ASSERT_TRUE(hit);
     EXPECT_FALSE(hit->positive_span);
@@ -206,7 +206,7 @@ T reaching(unsigned group, Real x, Real y0, Real y1, P tip, P move, bool left){
     for(auto& p:t.departure)for(int d=0;d<2;++d)p[d]-=move[d];
     t.source_coordinates=t.departure;
     t.interface_edges={3u*group+1,3u*group+2,3u*group+3};
-    C u{};u.fill(move);return t.withLinearVelocityInTime(1,u,u);
+    C u{};u.fill(move);return t.withLinearRateInTime(1,u,u);
 }
 TEST(PlanarMaterialSweep, SimultaneousAdmissibleAndClipped) {
     forms::test::SingleTriangleMeshAccess mesh;
@@ -365,7 +365,7 @@ TEST(PlanarMaterialSweep, AnExteriorBranchAtTheSubdivisionVertexPreservesTheInte
     lobe.interface_edges={41,42,43};
     lobe.arrival=lobe.departure=lobe.source_coordinates={{{.3125,.4375,0},{.328125,.4375,0},{.328125,.453125,0}}};
     C upward; upward.fill({.0625,.625,0});
-    const std::array paths{lower,upper,other,lobe.withLinearVelocityInTime(1,upward,upward)};
+    const std::array paths{lower,upper,other,lobe.withLinearRateInTime(1,upward,upward)};
     const auto contact=firstDistributedPlanarMaterialContact(paths,0,0,1,{});
     ASSERT_TRUE(contact && contact->positive_span);
     EXPECT_EQ(contact->time,(std::array<Real,2>{1,1}));
@@ -440,7 +440,7 @@ TEST(PlanarMaterialSweep, TwoContactsOfTheSameConnectedDonorsStayIndependentAtAP
                     if (count.at(std::minmax(tri[i],tri[(i+1)%3]))==1) t.interface_edges[i]=t.source_region;
                 seeds.push_back(t);
                 C u; u.fill({velocity,.25,0});
-                paths.push_back(t.withLinearVelocityInTime(1,u,u));
+                paths.push_back(t.withLinearRateInTime(1,u,u));
             }
         }
         const auto initial=buildDistributedPlanarMaterialCut(request,mesh,seeds,{});
@@ -476,7 +476,7 @@ TEST(PlanarMaterialSweep, ConnectedSelfContactOutsideTheReceivingMesh){
         t.departure=end;
         for(int i=0;i<3;++i)for(int j=0;j<2;++j)t.departure[i][j]-=vel[i][j];
         t.source_coordinates=t.departure;t.arrival=end;t.interface_edges=edges;
-        pieces.push_back(t.withLinearVelocityInTime(1,vel,vel));
+        pieces.push_back(t.withLinearRateInTime(1,vel,vel));
     };
     add({B,H,qL},{pl,pl,pl},{1,0,2});add({qL,H,L},{pl,pl,pl},{0,3,0});
     add({H,B,qR},{pr,pr,pr},{4,5,0});add({H,qR,R},{pr,pr,pr},{0,0,6});

@@ -171,7 +171,7 @@ TEST(PlanarMaterialComponentBalance, AcceleratingStrainAndRotationIntegrateTheFi
             const auto x = t.departure[i][0] - .25, y = t.departure[i][1] - .25;
             final[i] = {x-y, x+.5*y, 0};
         }
-        return t.withLinearVelocityInTime(1., initial, final);
+        return t.withLinearRateInTime(1., initial, final);
     });
     ASSERT_EQ(b.sources.size(), 1u);
     ASSERT_EQ(b.transfers.size(), 1u);
@@ -191,7 +191,7 @@ TEST(PlanarMaterialComponentBalance, TheRateIntegralResolvesAnAreaChangeBelowEnd
         const auto angular_rate = std::ldexp(1., -29);
         for (std::size_t i = 0; i < 3; ++i)
             final[i] = {-angular_rate*(t.departure[i][1]-.25), angular_rate*(t.departure[i][0]-.25), 0};
-        return t.withLinearVelocityInTime(1., initial, final);
+        return t.withLinearRateInTime(1., initial, final);
     });
     ASSERT_EQ(b.sources.size(), 1u);
     ASSERT_EQ(b.transfers.size(), 1u);
@@ -698,7 +698,7 @@ TEST(PlanarMaterialComponentBalance, CurvedClippingIsInvariantUnderReorderedOwne
             initial[j] = {0, .5 * (x - .25), 0};
             final[j] = {2 * (x + .25) / dt, -initial[j][1], 0};
         }
-        return t.withLinearVelocityInTime(dt, initial, final);
+        return t.withLinearRateInTime(dt, initial, final);
     };
     const auto reference = step({large}, curve, {}, 0, false, false, dt);
     EXPECT_EQ(step({large}, curve, {}, 0, false, true, dt, true), reference);

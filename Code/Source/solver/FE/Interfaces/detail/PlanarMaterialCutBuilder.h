@@ -120,7 +120,7 @@ struct PlanarMaterialCutBuilder {
     /// for an overflowing maximum or a folded map on this registered source.
     static bool correctVertexTrajectory(const PlanarMaterialTriangle& source,
         const std::array<std::span<const std::uint64_t>, 3>& stencils, std::span<const Real> field,
-        Real elapsed, PlanarMaterialTriangle& next, Real& maximum_velocity_change, bool& any_velocity_change);
+        Real elapsed, PlanarMaterialTriangle& next, Real& maximum_rate_change, bool& any_rate_change);
     /// Receiving-facet preimages for the given global (parent, region, simplex) triples.
     static std::vector<std::uint64_t> correctionFacets(const PlanarMaterialCut& cut,
                                                        std::span<const std::uint64_t> source_ids);

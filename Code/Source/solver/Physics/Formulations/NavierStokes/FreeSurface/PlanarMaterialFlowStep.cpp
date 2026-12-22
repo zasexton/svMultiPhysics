@@ -306,7 +306,7 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                 trial.reserve(images.size());
                 for (std::size_t i = 0; i < images.size(); ++i) {
                     if (path.kind == ts::StagePathKind::LinearFromStart) {
-                        trial.push_back(images[i].withLinearVelocityInTime(path.elapsed, initial_velocity[i],
+                        trial.push_back(images[i].withLinearRateInTime(path.elapsed, initial_velocity[i],
                                                                            trial_velocity[i]));
                     } else {
                         auto displacement = trial_velocity[i];
@@ -385,9 +385,9 @@ PlanarMaterialFlowStep advanceInterval(FE::systems::TransientSystem& transient,
                     values = FE::systems::samplePlanarMaterialP1Vertices(trial, *arriving, *stage.layout,
                                                                        mesh, field, 2, comm);
                 }
-                Real local_defect = 0, velocity_change = refined_update.maximum_velocity_change;
+                Real local_defect = 0, velocity_change = refined_update.maximum_rate_change;
                 FE::systems::runCollectivePreparation(comm, "measure material kinematic defect", [&] {
-                    local_defect = dt * arriving->maximumP1TrajectoryVelocityMismatch(path.elapsed, [&](const auto& region) {
+                    local_defect = dt * arriving->maximumP1TrajectoryRateMismatch(path.elapsed, [&](const auto& region) {
                         return coefficients(field, region);
                     });
                     if (refined_trial) return;

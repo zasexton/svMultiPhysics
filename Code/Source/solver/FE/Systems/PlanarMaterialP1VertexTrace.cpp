@@ -247,7 +247,7 @@ PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
         range.first != range.second || !std::isfinite(elapsed) || elapsed <= 0)
         throw std::invalid_argument("material correction requires one positive finite interval");
     PlanarMaterialP1Correction result;
-    bool any_velocity_change = false;
+    bool any_rate_change = false;
     withVertexStencils(owned, cut, target, mesh, coefficients, 2, comm, [&](const auto& sources) {
         result.trajectories.resize(owned.size());
         for (const auto& [id, source] : sources) {
@@ -257,15 +257,15 @@ PlanarMaterialP1Correction correctPlanarMaterialP1Trajectories(
             }
             const auto i = source.position;
             if (!Builder::correctVertexTrajectory(owned[i], source.stencils, coefficients, elapsed,
-                                                  result.trajectories[i], result.maximum_velocity_change, any_velocity_change)) {
-                if (!std::isfinite(result.maximum_velocity_change)) return;
+                                                  result.trajectories[i], result.maximum_rate_change, any_rate_change)) {
+                if (!std::isfinite(result.maximum_rate_change)) return;
                 result.owned_folded_sources.push_back(id);
             }
         }
     });
-    result.maximum_velocity_change = collectiveMaxDouble(result.maximum_velocity_change, comm);
-    if (!std::isfinite(result.maximum_velocity_change) ||
-        (result.maximum_velocity_change == 0 && collectiveAnyTrue(any_velocity_change, comm)))
+    result.maximum_rate_change = collectiveMaxDouble(result.maximum_rate_change, comm);
+    if (!std::isfinite(result.maximum_rate_change) ||
+        (result.maximum_rate_change == 0 && collectiveAnyTrue(any_rate_change, comm)))
         throw std::range_error("unrepresentable material velocity correction");
     const bool missing = collectiveAnyTrue(result.status == Status::MissingTrace, comm);
     const bool folded = collectiveAnyTrue(!result.owned_folded_sources.empty(), comm);

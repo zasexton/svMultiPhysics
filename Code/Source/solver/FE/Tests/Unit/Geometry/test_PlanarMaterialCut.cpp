@@ -141,7 +141,7 @@ TEST(PlanarMaterialCut, AcceleratingAffineChartBindsItsInstantaneousVelocityGrad
         u0[i][0] = velocity(0., seed.departure[i]);
         us[i][0] = velocity(stage_time, seed.departure[i]);
     }
-    const auto traced = seed.withLinearVelocityInTime(stage_time, u0, us);
+    const auto traced = seed.withLinearRateInTime(stage_time, u0, us);
     const auto stage = I::buildPlanarMaterialCut(request(), mesh, {&traced, 1});
     const auto check = [&](const I::PlanarMaterialCut& cut, double t, double source_time, double interval) {
         double area = 0., volume_rate = 0.;
@@ -202,7 +202,7 @@ TEST(PlanarMaterialCut, RejectsATrajectoryThatFoldsAndReopensBetweenIdenticalEnd
             u0[i][0] = -slope * seed.departure[i][0];
             u1[i][0] =  slope * seed.departure[i][0];
         }
-        const auto motion = [&] { seed.withLinearVelocityInTime(1., u0, u1).validate(); };
+        const auto motion = [&] { seed.withLinearRateInTime(1., u0, u1).validate(); };
         if (slope >= 4.) {
             EXPECT_THROW(motion(), std::invalid_argument);
         } else {
@@ -1090,7 +1090,7 @@ TEST(PlanarMaterialCut, SeparatesOriginalVertexConvergenceFromInternalConvergenc
             // Implicit stage Y=X+.125*(1+u(Y)); u(y)=1+2*max(0,y.x+y.y-1).
             stage[j][0] = 1. + 2. * std::max(0., sum - .75) / .75;
         }
-        return source.withLinearVelocityInTime(.25, initial, stage);
+        return source.withLinearRateInTime(.25, initial, stage);
     };
     const auto field = [&](const I::CutInterfaceVolumeRegion& region) {
         std::vector<Point> nodes;
@@ -1112,7 +1112,7 @@ TEST(PlanarMaterialCut, SeparatesOriginalVertexConvergenceFromInternalConvergenc
     }
     const auto vertices=FE::systems::samplePlanarMaterialP1Vertices({&image,1},unsplit,layout,mesh,regional,2,{});
     ASSERT_EQ(vertices,(std::vector<double>{1.,0.,1.25,0.,1.25,0.}));
-    EXPECT_DOUBLE_EQ(unsplit.maximumP1TrajectoryVelocityMismatch(.25, field),3./28.);
+    EXPECT_DOUBLE_EQ(unsplit.maximumP1TrajectoryRateMismatch(.25, field),3./28.);
     const auto knots = unsplit.trajectoryCorrectionKnots(.25, .01, field);
     ASSERT_FALSE(knots.empty());
     const auto refined = I::refinePlanarMaterialTrajectories({&image,1}, knots);
@@ -1120,7 +1120,7 @@ TEST(PlanarMaterialCut, SeparatesOriginalVertexConvergenceFromInternalConvergenc
     const auto same = I::buildPlanarMaterialCut(request(), mesh, refined);
     const auto partitions = FE::dofs::buildPlanarMaterialP1Layout(same,mesh);
     EXPECT_EQ(partitions.canonicalVolumeWords(),layout.canonicalVolumeWords());
-    EXPECT_DOUBLE_EQ(same.maximumP1TrajectoryVelocityMismatch(.25, field), 3./28.);
+    EXPECT_DOUBLE_EQ(same.maximumP1TrajectoryRateMismatch(.25, field), 3./28.);
     const auto traced_values = FE::systems::samplePlanarMaterialP1Vertices(refined,same,partitions,mesh,regional,2,{});
     std::vector<I::PlanarMaterialTriangle> fitted;
     double old_mass=0., split_mass=0.;
@@ -1133,13 +1133,13 @@ TEST(PlanarMaterialCut, SeparatesOriginalVertexConvergenceFromInternalConvergenc
             start[j][0]=1.;
             final[j][0]=traced_values[(3*i+j)*2];
         }
-        fitted.push_back(refined[i].withLinearVelocityInTime(.25,start,final));
+        fitted.push_back(refined[i].withLinearRateInTime(.25,start,final));
     }
     const auto corrected=I::buildPlanarMaterialCut(request(),mesh,fitted);
-    EXPECT_NEAR(corrected.maximumP1TrajectoryVelocityMismatch(.25,field),3./124.,2.e-15);
+    EXPECT_NEAR(corrected.maximumP1TrajectoryRateMismatch(.25,field),3./124.,2.e-15);
     const std::array cut_images{traced({a,d,e},0,{21,0,23}), traced({d,b,c},1,{21,22,0}), traced({d,c,e},2,{0,23,0})};
     const auto fitted_motion=I::buildPlanarMaterialCut(request(),mesh,cut_images);
-    EXPECT_DOUBLE_EQ(fitted_motion.maximumP1TrajectoryVelocityMismatch(.25,field),0.);
+    EXPECT_DOUBLE_EQ(fitted_motion.maximumP1TrajectoryRateMismatch(.25,field),0.);
     double old_area=0.,new_area=0.;
     for (const auto& overlap : unsplit.overlaps) old_area+=overlap.source_measure;
     for (const auto& overlap : fitted_motion.overlaps) new_area+=overlap.source_measure;
@@ -1176,7 +1176,7 @@ TEST(PlanarMaterialCut, MeasuresTheLargestVelocityDefectAtNewlyCutVertices)
         }
     }
     EXPECT_LT(quadrature_max, .999);
-    EXPECT_DOUBLE_EQ(cut.maximumP1TrajectoryVelocityMismatch(1., coefficients), 1.);
+    EXPECT_DOUBLE_EQ(cut.maximumP1TrajectoryRateMismatch(1., coefficients), 1.);
 }
 
 TEST(PlanarMaterialCut, BoundsTheVelocityDefectWhenDistinctOverlapVerticesRoundTogether)
@@ -1186,7 +1186,7 @@ TEST(PlanarMaterialCut, BoundsTheVelocityDefectWhenDistinctOverlapVerticesRoundT
     Triangle u0{}, us{};
     u0[0][0] = u0[2][0] = .5;
     u0[1][0] = std::ldexp(1., -55);
-    const auto image = seed.withLinearVelocityInTime(1., u0, us);
+    const auto image = seed.withLinearRateInTime(1., u0, us);
     const auto cut = I::buildPlanarMaterialCut(request(), mesh, {&image, 1});
     const auto field = [](const auto&) {
         const double a = std::ldexp(1., 39);
@@ -1196,7 +1196,7 @@ TEST(PlanarMaterialCut, BoundsTheVelocityDefectWhenDistinctOverlapVerticesRoundT
     for (const auto& overlap : cut.overlaps)
         for (const auto& xi : overlap.target_coordinates)
             EXPECT_DOUBLE_EQ(xi[0], .5);
-    EXPECT_DOUBLE_EQ(cut.maximumP1TrajectoryVelocityMismatch(1., field), std::ldexp(1., -16));
+    EXPECT_DOUBLE_EQ(cut.maximumP1TrajectoryRateMismatch(1., field), std::ldexp(1., -16));
 }
 
 TEST(PlanarMaterialCut, PredictsIdenticalVelocitiesAtSharedMaterialVerticesInAdjacentP1Charts)
@@ -1215,8 +1215,8 @@ TEST(PlanarMaterialCut, PredictsIdenticalVelocitiesAtSharedMaterialVerticesInAdj
     EXPECT_EQ(ul[0], ur[0]);
     EXPECT_EQ(ul[2], ur[1]);
     constexpr double h = 1./32.;
-    const std::array moved{left.withLinearVelocityInTime(h, ul, ul),
-                           right.withLinearVelocityInTime(h, ur, ur)};
+    const std::array moved{left.withLinearRateInTime(h, ul, ul),
+                           right.withLinearRateInTime(h, ur, ur)};
     EXPECT_NO_THROW((void)I::buildPlanarMaterialCut(request(), mesh, moved));
 }
 

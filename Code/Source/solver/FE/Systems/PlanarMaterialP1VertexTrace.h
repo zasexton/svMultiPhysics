@@ -28,7 +28,7 @@ enum class PlanarMaterialCorrectionStatus { Ready, MissingTrace, Folded };
 
 struct PlanarMaterialP1Correction {
     PlanarMaterialCorrectionStatus status{PlanarMaterialCorrectionStatus::Ready};
-    Real maximum_velocity_change{}; // global maximum over original material vertices
+    Real maximum_rate_change{}; // global maximum over original material vertices
     std::vector<interfaces::PlanarMaterialTriangle> trajectories; // present only on success
     /// On a fold, exact receiving facets crossing those charts on the frozen map.
     /// Every owner can refine its original trajectories with the same stream.

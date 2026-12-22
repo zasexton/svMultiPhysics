@@ -91,7 +91,7 @@ TEST(PlanarMaterialP1ProjectionMPI, ChecksVelocityCorrectionRangeAcrossSourceOwn
                 if (layout.key(row).anchor_parent_global_id == 1) field[2 * row] = .25;
             const auto mixed = correct();
             EXPECT_EQ(mixed.status, PlanarMaterialCorrectionStatus::Ready);
-            EXPECT_EQ(mixed.maximum_velocity_change, .25);
+            EXPECT_EQ(mixed.maximum_rate_change, .25);
             EXPECT_EQ(mixed.trajectories.size(), owned.size());
         }
         for (auto& entry : field) entry = std::numeric_limits<Real>::max();

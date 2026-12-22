@@ -2202,8 +2202,8 @@ void detail::PlanarMaterialCutBuilder::evaluateVertexStencil(std::span<const std
 
 bool detail::PlanarMaterialCutBuilder::correctVertexTrajectory(
     const PlanarMaterialTriangle& t, const std::array<std::span<const std::uint64_t>, 3>& stencils,
-    std::span<const Real> field, Real elapsed, PlanarMaterialTriangle& next, Real& maximum_velocity_change,
-    bool& any_velocity_change)
+    std::span<const Real> field, Real elapsed, PlanarMaterialTriangle& next, Real& maximum_rate_change,
+    bool& any_rate_change)
 {
     const Source source(t);
     if (source.motion && source.motion->elapsed != elapsed)
@@ -2221,10 +2221,10 @@ bool detail::PlanarMaterialCutBuilder::correctVertexTrajectory(
         const Vertex delta{interval * end[0] - (y.x - x.x + k.x),
                            interval * end[1] - (y.y - x.y + k.y)};
         if (delta.x != 0 || delta.y != 0) {
-            any_velocity_change = true;
-            maximum_velocity_change = std::max(maximum_velocity_change,
+            any_rate_change = true;
+            maximum_rate_change = std::max(maximum_rate_change,
                                                velocityChangeNorm(delta.x / interval, delta.y / interval));
-            if (!std::isfinite(maximum_velocity_change)) return false;
+            if (!std::isfinite(maximum_rate_change)) return false;
         }
         if (source.motion) {
             // Half the endpoint-velocity change enters each of Y and K.
@@ -2372,7 +2372,7 @@ PlanarMaterialCut::trajectoryQuadrature(Real map_elapsed, Real assembly_elapsed,
     return rules;
 }
 
-Real PlanarMaterialCut::maximumP1TrajectoryVelocityMismatch(
+Real PlanarMaterialCut::maximumP1TrajectoryRateMismatch(
     Real elapsed, const PlanarMaterialP1Coefficients& receiving_velocity) const
 {
     return measureTrajectoryMismatch(elapsed, receiving_velocity, 0, nullptr);
@@ -2878,7 +2878,7 @@ PlanarTriangleCoordinates PlanarMaterialTriangle::sourceP1VertexValues(const Pla
     return result;
 }
 
-PlanarMaterialTriangle PlanarMaterialTriangle::withLinearVelocityInTime(
+PlanarMaterialTriangle PlanarMaterialTriangle::withLinearRateInTime(
     Real elapsed, const PlanarTriangleCoordinates& initial, const PlanarTriangleCoordinates& final) const
 {
     if (!std::isfinite(elapsed) || elapsed <= 0 || initial[0][2] != 0 || final[0][2] != 0)
